@@ -1,0 +1,184 @@
+//! Self-signed Ed25519 certificate persistence and SHA-256 fingerprint pinning.
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, ring, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use sha2::{Digest, Sha256};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const CERT_FILE: &str = "quic-cert.der";
+pub const KEY_FILE: &str = "quic-key.der";
+
+/// Persisted self-signed Ed25519 certificate and private key (DER-encoded).
+#[derive(Clone)]
+pub struct Identity {
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Computes lowercase hex SHA-256 fingerprint of a DER-encoded certificate.
+pub fn cert_sha256_hex(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Parses a 64-character hex SHA-256 fingerprint (optional `sha256:` prefix or colons).
+pub fn parse_sha256_hex(input: &str) -> Result<[u8; 32], String> {
+    let cleaned: String = input
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(input.trim())
+        .chars()
+        .filter(|c| *c != ':')
+        .collect();
+    if cleaned.len() != 64 {
+        return Err(format!("invalid SHA-256 fingerprint length: expected 64 hex chars, got {}", cleaned.len()));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("invalid hex in SHA-256 fingerprint at byte {i}"))?;
+    }
+    Ok(out)
+}
+
+/// Generates a fresh Ed25519 self-signed certificate in memory.
+pub fn generate() -> io::Result<Identity> {
+    let key_pair =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|e| io::Error::other(format!("rcgen key: {e}")))?;
+    let mut params = rcgen::CertificateParams::new(vec!["regina.local".into()])
+        .map_err(|e| io::Error::other(format!("rcgen params: {e}")))?;
+    params.distinguished_name.push(rcgen::DnType::CommonName, "regina");
+    let cert = params.self_signed(&key_pair).map_err(|e| io::Error::other(format!("rcgen cert: {e}")))?;
+    let cert_der = cert.der().to_vec();
+    let key_der = key_pair.serialize_der();
+    let sha256 = cert_sha256_hex(&cert_der);
+    Ok(Identity { cert_der, key_der, sha256 })
+}
+
+/// Loads `quic-cert.der` and `quic-key.der` from `state_dir`, generating and
+/// persisting a new Ed25519 pair if either file is missing.
+pub fn load_or_generate(state_dir: &Path) -> io::Result<Identity> {
+    let cert_path = state_dir.join(CERT_FILE);
+    let key_path = state_dir.join(KEY_FILE);
+    if cert_path.exists() && key_path.exists() {
+        let cert_der = std::fs::read(&cert_path)?;
+        let key_der = std::fs::read(&key_path)?;
+        if !cert_der.is_empty() && !key_der.is_empty() {
+            let sha256 = cert_sha256_hex(&cert_der);
+            return Ok(Identity { cert_der, key_der, sha256 });
+        }
+    }
+    std::fs::create_dir_all(state_dir)?;
+    let id = generate()?;
+    crate::paths::write_atomic(&cert_path, &id.cert_der)?;
+    crate::paths::write_atomic(&key_path, &id.key_der)?;
+    Ok(id)
+}
+
+/// Builds a `quinn::ServerConfig` using the Ed25519 identity and ring TLS 1.3.
+pub fn server_config(id: &Identity) -> io::Result<quinn::ServerConfig> {
+    let provider = Arc::new(ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| io::Error::other(format!("rustls server versions: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(id.cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_der.clone())),
+        )
+        .map_err(|e| io::Error::other(format!("rustls server cert: {e}")))?;
+    tls.alpn_protocols = vec![super::ALPN.to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .map_err(|e| io::Error::other(format!("quinn server crypto: {e}")))?;
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    cfg.transport_config(super::transport_config());
+    Ok(cfg)
+}
+
+/// Builds a `quinn::ClientConfig` pinned to `expected_sha256` (no CA required).
+pub fn client_config(expected_sha256: &str) -> io::Result<quinn::ClientConfig> {
+    let verifier = PinnedCertVerifier::new(expected_sha256).map_err(io::Error::other)?;
+    let provider = Arc::new(ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| io::Error::other(format!("rustls client versions: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![super::ALPN.to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| io::Error::other(format!("quinn client crypto: {e}")))?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    cfg.transport_config(super::transport_config());
+    Ok(cfg)
+}
+
+/// Verifies a server's leaf certificate solely by its pinned SHA-256 digest.
+#[derive(Debug)]
+pub struct PinnedCertVerifier {
+    expected: [u8; 32],
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedCertVerifier {
+    pub fn new(expected_hex: &str) -> Result<Self, String> {
+        let expected = parse_sha256_hex(expected_hex)?;
+        let algs = ring::default_provider().signature_verification_algorithms;
+        Ok(Self { expected, algs })
+    }
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        // Constant-time comparison of the 32-byte digest.
+        let mut diff = 0u8;
+        for (a, b) in actual.iter().zip(self.expected.iter()) {
+            diff |= a ^ b;
+        }
+        if diff == 0 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::InvalidCertificate(rustls::CertificateError::BadSignature))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}

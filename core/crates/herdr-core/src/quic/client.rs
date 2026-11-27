@@ -1,0 +1,201 @@
+//! QUIC client: dials a remote core with pinned SHA-256 cert verification,
+//! opens stream 0 for the framed protocol, and manages `KeyDatagram`
+//! retransmission until acknowledged by `EchoSyncDatagram`.
+
+use super::cert;
+use super::proto::{EchoSyncDatagram, KeyDatagram, MAX_DATAGRAM_BYTES};
+use crate::rpc::RpcError;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(75);
+const MAX_RETRANSMITS: u8 = 8;
+
+/// An open QUIC connection to a remote core, past its `hello` handshake.
+pub struct QuicDialed {
+    pub endpoint: quinn::Endpoint,
+    pub connection: quinn::Connection,
+    pub send: quinn::SendStream,
+    pub recv: BufReader<quinn::RecvStream>,
+    pub hello: Value,
+}
+
+/// Unacked `KeyDatagram` tracker for retransmission over QUIC datagrams.
+#[derive(Default)]
+pub struct RetransmitQueue {
+    /// Per-channel queue of (datagram, last_sent, attempts).
+    pending: HashMap<u32, VecDeque<(KeyDatagram, Instant, u8)>>,
+}
+
+impl RetransmitQueue {
+    pub fn push(&mut self, dg: KeyDatagram, now: Instant) {
+        self.pending.entry(dg.channel).or_default().push_back((dg, now, 1));
+    }
+
+    /// Removes all pending datagrams for `channel` with `seq <= ack_seq`.
+    pub fn ack(&mut self, channel: u32, ack_seq: u64) {
+        if let Some(q) = self.pending.get_mut(&channel) {
+            while q.front().is_some_and(|(d, _, _)| d.seq <= ack_seq) {
+                q.pop_front();
+            }
+            if q.is_empty() {
+                self.pending.remove(&channel);
+            }
+        }
+    }
+
+    /// Returns datagrams due for retransmission at `now` and drops any that
+    /// exceeded `MAX_RETRANSMITS`.
+    pub fn due(&mut self, now: Instant, interval: Duration) -> Vec<KeyDatagram> {
+        let mut out = Vec::new();
+        self.pending.retain(|_, q| {
+            q.retain_mut(|(dg, last_sent, attempts)| {
+                if *attempts >= MAX_RETRANSMITS {
+                    return false;
+                }
+                if now.duration_since(*last_sent) >= interval {
+                    *last_sent = now;
+                    *attempts += 1;
+                    out.push(dg.clone());
+                }
+                true
+            });
+            !q.is_empty()
+        });
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.values().map(VecDeque::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Handle for sending keystrokes as QUIC datagrams with automatic retransmit.
+#[derive(Clone)]
+pub struct DatagramClient {
+    connection: quinn::Connection,
+    queue: Arc<Mutex<RetransmitQueue>>,
+}
+
+impl DatagramClient {
+    pub fn new(connection: quinn::Connection) -> Self {
+        Self { connection, queue: Arc::new(Mutex::new(RetransmitQueue::default())) }
+    }
+
+    /// Sends a `KeyDatagram` immediately and tracks it for retransmission until acked.
+    /// Returns `false` if the datagram exceeds the MTU payload cap or fails to send.
+    pub fn send_key(&self, dg: KeyDatagram) -> bool {
+        let Ok(encoded) = dg.encode() else { return false };
+        if encoded.len() > MAX_DATAGRAM_BYTES {
+            return false;
+        }
+        if self.connection.send_datagram(encoded.into()).is_err() {
+            return false;
+        }
+        self.queue.lock().unwrap_or_else(|p| p.into_inner()).push(dg, Instant::now());
+        true
+    }
+
+    pub fn on_ack(&self, ack: &EchoSyncDatagram) {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner()).ack(ack.channel, ack.ack_seq);
+    }
+
+    /// Spawns the retransmit timer loop; terminates when the QUIC connection closes.
+    pub fn spawn_retransmit(&self) -> tokio::task::JoinHandle<()> {
+        let conn = self.connection.clone();
+        let queue = self.queue.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(RETRANSMIT_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let due = queue.lock().unwrap_or_else(|p| p.into_inner()).due(Instant::now(), RETRANSMIT_INTERVAL);
+                        for dg in due {
+                            if let Ok(encoded) = dg.encode() {
+                                let _ = conn.send_datagram(encoded.into());
+                            }
+                        }
+                    }
+                    _ = conn.closed() => break,
+                }
+            }
+        })
+    }
+}
+
+/// Dials a remote QUIC endpoint, verifies its pinned SHA-256 cert, opens stream 0,
+/// and performs the `hello` JSON-RPC handshake.
+pub async fn dial(addr: &str, cert_sha256: &str, hello: Value) -> Result<QuicDialed, RpcError> {
+    let remote: SocketAddr = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| RpcError::new("unreachable", format!("cannot resolve quic_addr {addr:?}: {e}"), ""))?
+        .next()
+        .ok_or_else(|| RpcError::new("unreachable", format!("quic_addr {addr:?} resolved to no address"), ""))?;
+
+    let client_cfg = cert::client_config(cert_sha256)
+        .map_err(|e| RpcError::new("unreachable", format!("invalid quic cert pin: {e}"), ""))?;
+
+    let bind_addr = match remote.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)
+        .map_err(|e| RpcError::new("unreachable", format!("cannot bind QUIC UDP socket: {e}"), ""))?;
+    endpoint.set_default_client_config(client_cfg);
+
+    let connecting = endpoint
+        .connect(remote, "regina.local")
+        .map_err(|e| RpcError::new("unreachable", format!("QUIC connect error: {e}"), ""))?;
+    let connection = tokio::time::timeout(Duration::from_secs(10), connecting)
+        .await
+        .map_err(|_| RpcError::new("unreachable", format!("QUIC handshake to {addr} timed out"), ""))?
+        .map_err(|e| RpcError::new("unreachable", format!("QUIC handshake to {addr} failed: {e}"), ""))?;
+
+    let (mut send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|e| RpcError::new("unreachable", format!("QUIC open_bi failed: {e}"), ""))?;
+
+    let mut params = json!({"generation": crate::api::GENERATION});
+    params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
+    send.write_all(format!("{req}\n").as_bytes())
+        .await
+        .map_err(|e| RpcError::new("unreachable", format!("QUIC hello write failed: {e}"), ""))?;
+
+    let mut lines = BufReader::new(recv);
+    let reply = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match lines.read_line(&mut line).await {
+                Ok(1..) => match serde_json::from_str::<Value>(&line) {
+                    Ok(reply) if reply["id"] == 1 => return Some(reply),
+                    _ => continue,
+                },
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .map_err(|_| RpcError::new("unreachable", format!("QUIC hello from {addr} timed out"), ""))?
+    .ok_or_else(|| RpcError::new("unreachable", format!("QUIC stream to {addr} closed before hello"), ""))?;
+
+    match reply.get("error") {
+        Some(e) if e["data"]["kind"] == "unsupported_generation" => Err(RpcError::new(
+            "incompatible",
+            format!("regina core on {addr} speaks another protocol generation"),
+            "",
+        )),
+        Some(e) => Err(RpcError::from_json(e)),
+        None => Ok(QuicDialed { endpoint, connection, send, recv: lines, hello: reply["result"].clone() }),
+    }
+}

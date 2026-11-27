@@ -1,0 +1,497 @@
+//! Zero-flash local echo prediction for remote terminals.
+//!
+//! Pure-Rust state machine (no GPUI dependency) so it can be thoroughly
+//! unit-tested without a window system.
+
+use std::collections::VecDeque;
+
+/// Termios flag bit 0: ECHO is enabled on the remote PTY.
+pub const FLAG_ECHO: u8 = 1;
+/// Termios flag bit 1: ICANON is enabled on the remote PTY.
+pub const FLAG_ICANON: u8 = 2;
+
+/// Maximum input bytes buffered during a transient disconnect (4 KiB).
+pub const MAX_DISCONNECT_BUFFER: usize = 4096;
+
+/// Decoded remote PTY termios flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PtyFlags {
+    pub echo: bool,
+    pub icanon: bool,
+}
+
+impl PtyFlags {
+    pub fn from_bits(bits: u8) -> Self {
+        Self { echo: (bits & FLAG_ECHO) != 0, icanon: (bits & FLAG_ICANON) != 0 }
+    }
+
+    #[cfg(test)]
+    pub fn to_bits(self) -> u8 {
+        (if self.echo { FLAG_ECHO } else { 0 }) | (if self.icanon { FLAG_ICANON } else { 0 })
+    }
+}
+
+/// Terminal state snapshot needed to decide whether local echo prediction is safe.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PredictContext {
+    pub alt_screen: bool,
+    pub mouse_tracking: bool,
+    pub kitty_keyboard_flags: u8,
+    pub from_bottom: u64,
+    pub marked: bool,
+    pub cursor: (u16, u16),
+    pub cols: u16,
+}
+
+/// A single predicted edit at the current line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredictedOp {
+    /// Insert a single-width printable character at the current predicted cursor.
+    Char(char),
+    /// Erase the previous character within the current predicted run.
+    Backspace,
+}
+
+/// A predicted cell to overlay on the grid in normal cell fg/bg (no underline/dim/flash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PredictedCell {
+    pub col: u16,
+    pub row: u16,
+    pub ch: char,
+}
+
+/// Local echo predictor + bounded disconnect input buffer.
+pub struct Predictor {
+    is_remote: bool,
+    server_supports_regina_echo: bool,
+    flags: PtyFlags,
+    next_seq: u64,
+    ack_seq: u64,
+    /// Anchor `(col, row)` where the current predicted run began.
+    origin: Option<(u16, u16)>,
+    /// Pending unconfirmed operations with their assigned input sequence numbers.
+    pending: VecDeque<(u64, PredictedOp)>,
+    /// Bounded 4 KiB buffer for keystrokes typed while temporarily disconnected.
+    disconnect_buf: Vec<u8>,
+}
+
+impl Predictor {
+    pub fn new(is_remote: bool, server_supports_regina_echo: bool) -> Self {
+        Self {
+            is_remote,
+            server_supports_regina_echo,
+            flags: PtyFlags::default(),
+            next_seq: 1,
+            ack_seq: 0,
+            origin: None,
+            pending: VecDeque::new(),
+            disconnect_buf: Vec::new(),
+        }
+    }
+
+    /// Whether local echo prediction is currently permitted.
+    pub fn is_active(&self, ctx: &PredictContext) -> bool {
+        self.is_remote
+            && self.server_supports_regina_echo
+            && self.flags.echo
+            && self.flags.icanon
+            && !ctx.alt_screen
+            && !ctx.mouse_tracking
+            && ctx.kitty_keyboard_flags == 0
+            && ctx.from_bottom == 0
+            && !ctx.marked
+    }
+
+    #[cfg(test)]
+    pub fn flags(&self) -> PtyFlags {
+        self.flags
+    }
+
+    pub fn has_predictions(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn clear_predictions(&mut self) {
+        self.pending.clear();
+        self.origin = None;
+    }
+
+    /// Records outgoing human input and returns the sequence number assigned to it
+    /// (`0` if not sequenced / prediction inactive).
+    pub fn on_input(&mut self, bytes: &[u8], ctx: &PredictContext) -> u64 {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+
+        if !self.is_active(ctx) {
+            self.clear_predictions();
+            return if self.is_remote && self.server_supports_regina_echo { seq } else { 0 };
+        }
+
+        // Single backspace (DEL 0x7f or BS 0x08): only predict within the current predicted run.
+        if bytes == [0x7f] || bytes == [0x08] {
+            if self.predicted_chars().is_empty() {
+                // Erasing into unpredicted server text: clear predictions and let server paint.
+                self.clear_predictions();
+            } else {
+                self.pending.push_back((seq, PredictedOp::Backspace));
+            }
+            return seq;
+        }
+
+        // Multi-byte pastes, control characters, Escape sequences, Enter, Tab, arrows clear predictions.
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            self.clear_predictions();
+            return seq;
+        };
+        let mut chars = s.chars();
+        let Some(ch) = chars.next() else {
+            return seq;
+        };
+        if chars.next().is_some() || !is_predictable_char(ch) {
+            self.clear_predictions();
+            return seq;
+        }
+
+        if self.origin.is_none() {
+            self.origin = Some(ctx.cursor);
+        }
+
+        // Never predict past the right edge of the viewport (line wrap belongs to the server).
+        let (orig_col, _) = self.origin.unwrap();
+        let current_len = self.predicted_chars().len() as u16;
+        if orig_col.saturating_add(current_len).saturating_add(1) >= ctx.cols {
+            self.clear_predictions();
+            return seq;
+        }
+
+        self.pending.push_back((seq, PredictedOp::Char(ch)));
+        seq
+    }
+
+    /// Updates remote PTY termios flags and ack sequence from `Stream::PtyState`.
+    /// Immediately suppresses and clears predictions if `!flags.echo` or `!flags.icanon`.
+    pub fn on_pty_state(&mut self, flags_bits: u8, ack_seq: u64) {
+        self.flags = PtyFlags::from_bits(flags_bits);
+        self.ack_seq = self.ack_seq.max(ack_seq);
+        if !self.flags.echo || !self.flags.icanon {
+            self.clear_predictions();
+            return;
+        }
+        while self.pending.front().is_some_and(|(seq, _)| *seq <= self.ack_seq) {
+            let Some((_, op)) = self.pending.pop_front() else { break };
+            if let Some((col, row)) = self.origin {
+                match op {
+                    PredictedOp::Char(_) => self.origin = Some((col.saturating_add(1), row)),
+                    PredictedOp::Backspace => self.origin = Some((col.saturating_sub(1), row)),
+                }
+            }
+        }
+        if self.pending.is_empty() {
+            self.origin = None;
+        }
+    }
+
+    /// Silently reconciles pending predictions against the authoritative terminal
+    /// grid cells and cursor position after `Stream::Data` is ingested.
+    ///
+    /// - Matching prefix is consumed with zero visual change.
+    /// - Any mismatch (or cursor jumping to another row / before origin) silently clears predictions.
+    pub fn reconcile_grid<F>(&mut self, cursor: (u16, u16), mut cell_at: F)
+    where
+        F: FnMut(u16, u16) -> Option<char>,
+    {
+        let Some((orig_col, orig_row)) = self.origin else {
+            return;
+        };
+        if self.pending.is_empty() {
+            self.origin = None;
+            return;
+        }
+        // If the server moved the cursor to a different row or left of origin, discard predictions.
+        if cursor.1 != orig_row || cursor.0 < orig_col {
+            self.clear_predictions();
+            return;
+        }
+
+        let predicted = self.predicted_chars();
+        let advanced = (cursor.0 - orig_col) as usize;
+        if advanced == 0 {
+            // Server hasn't echoed our predicted chars yet (e.g. unrelated output or partial wait).
+            return;
+        }
+        if advanced > predicted.len() {
+            // Server printed more than we predicted (e.g. autocomplete or prompt redraw).
+            self.clear_predictions();
+            return;
+        }
+
+        // Verify every cell from orig_col..cursor.0 matches our predicted prefix.
+        for (i, &expected_ch) in predicted[..advanced].iter().enumerate() {
+            let actual = cell_at(orig_col + i as u16, orig_row);
+            if actual != Some(expected_ch) {
+                self.clear_predictions();
+                return;
+            }
+        }
+
+        // Exact prefix match! Consume the matched operations silently and advance origin.
+        let remaining_target = predicted.len() - advanced;
+        let mut net = 0usize;
+        let mut to_pop = 0usize;
+        for (_, op) in &self.pending {
+            to_pop += 1;
+            match op {
+                PredictedOp::Char(_) => net += 1,
+                PredictedOp::Backspace => net = net.saturating_sub(1),
+            }
+            if net == advanced && self.pending.len().saturating_sub(to_pop) >= remaining_target {
+                break;
+            }
+        }
+        for _ in 0..to_pop {
+            self.pending.pop_front();
+        }
+        if self.pending.is_empty() {
+            self.origin = None;
+        } else {
+            self.origin = Some((cursor.0, orig_row));
+        }
+    }
+
+    /// Computes the net visible predicted characters starting from `origin`.
+    pub fn predicted_chars(&self) -> Vec<char> {
+        let mut chars = Vec::new();
+        for (_, op) in &self.pending {
+            match *op {
+                PredictedOp::Char(c) => chars.push(c),
+                PredictedOp::Backspace => {
+                    chars.pop();
+                }
+            }
+        }
+        chars
+    }
+
+    /// Returns the predicted cells to render and the predicted cursor `(col, row)`.
+    pub fn overlay(&self, ctx: &PredictContext) -> Option<(Vec<PredictedCell>, (u16, u16))> {
+        if !self.is_active(ctx) || self.pending.is_empty() {
+            return None;
+        }
+        let (orig_col, orig_row) = self.origin?;
+        let chars = self.predicted_chars();
+        let cells: Vec<PredictedCell> = chars
+            .iter()
+            .enumerate()
+            .map(|(i, &ch)| PredictedCell { col: orig_col + i as u16, row: orig_row, ch })
+            .collect();
+        let cursor = (orig_col + cells.len() as u16, orig_row);
+        Some((cells, cursor))
+    }
+
+    /// Buffers input bytes while disconnected (capped at 4 KiB).
+    /// Ctrl+C (`0x03`) clears the buffer immediately.
+    pub fn buffer_disconnect(&mut self, bytes: &[u8]) {
+        if bytes.contains(&0x03) {
+            self.disconnect_buf.clear();
+            return;
+        }
+        let room = MAX_DISCONNECT_BUFFER.saturating_sub(self.disconnect_buf.len());
+        self.disconnect_buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+
+    /// Takes and clears the disconnect buffer on reconnect.
+    pub fn take_disconnect_buffer(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.disconnect_buf)
+    }
+
+    #[cfg(test)]
+    pub fn disconnect_buffer_len(&self) -> usize {
+        self.disconnect_buf.len()
+    }
+}
+
+/// Printable single-width ASCII / Latin characters safe to predict without width ambiguity.
+fn is_predictable_char(ch: char) -> bool {
+    if ch.is_control() {
+        return false;
+    }
+    // Single-width printable ASCII (0x20..=0x7e).
+    ch.is_ascii_graphic() || ch == ' '
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_ctx(col: u16, row: u16) -> PredictContext {
+        PredictContext {
+            alt_screen: false,
+            mouse_tracking: false,
+            kitty_keyboard_flags: 0,
+            from_bottom: 0,
+            marked: false,
+            cursor: (col, row),
+            cols: 80,
+        }
+    }
+
+    fn remote_predictor() -> Predictor {
+        let mut p = Predictor::new(true, true);
+        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 0);
+        p
+    }
+
+    #[test]
+    fn normal_typing_prediction_and_cursor_offset() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(5, 2);
+        assert_eq!(p.on_input(b"h", &ctx), 1);
+        assert_eq!(p.on_input(b"i", &ctx), 2);
+        assert_eq!(p.on_input(b"!", &ctx), 3);
+
+        let (cells, cursor) = p.overlay(&ctx).unwrap();
+        assert_eq!(
+            cells,
+            vec![
+                PredictedCell { col: 5, row: 2, ch: 'h' },
+                PredictedCell { col: 6, row: 2, ch: 'i' },
+                PredictedCell { col: 7, row: 2, ch: '!' },
+            ]
+        );
+        assert_eq!(cursor, (8, 2));
+    }
+
+    #[test]
+    fn backspace_within_run_and_past_origin() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(10, 0);
+        p.on_input(b"a", &ctx);
+        p.on_input(b"b", &ctx);
+        p.on_input(b"\x7f", &ctx); // DEL erases 'b'
+
+        let (cells, cursor) = p.overlay(&ctx).unwrap();
+        assert_eq!(cells, vec![PredictedCell { col: 10, row: 0, ch: 'a' }]);
+        assert_eq!(cursor, (11, 0));
+
+        // Backspace past origin clears predictions.
+        p.on_input(b"\x7f", &ctx); // erases 'a'
+        p.on_input(b"\x7f", &ctx); // past origin -> clear
+        assert!(!p.has_predictions());
+    }
+
+    #[test]
+    fn password_prompt_echo_false_immediately_suppresses_and_clears() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(10, 1);
+        p.on_input(b"s", &ctx);
+        assert!(p.has_predictions());
+
+        // Remote PTY turns ECHO off (sudo / ssh password prompt).
+        p.on_pty_state(FLAG_ICANON, 1);
+        assert!(!p.has_predictions());
+        assert!(!p.is_active(&ctx));
+
+        // Further keystrokes are NOT predicted while ECHO is false.
+        p.on_input(b"e", &ctx);
+        p.on_input(b"c", &ctx);
+        assert!(!p.has_predictions());
+        assert!(p.overlay(&ctx).is_none());
+    }
+
+    #[test]
+    fn alt_screen_vim_mouse_kitty_scroll_and_ime_suppress_prediction() {
+        let mut p = remote_predictor();
+        let base = active_ctx(0, 0);
+        assert!(p.is_active(&base));
+
+        let cases = [
+            PredictContext { alt_screen: true, ..base },
+            PredictContext { mouse_tracking: true, ..base },
+            PredictContext { kitty_keyboard_flags: 1, ..base },
+            PredictContext { from_bottom: 3, ..base },
+            PredictContext { marked: true, ..base },
+        ];
+        for ctx in cases {
+            assert!(!p.is_active(&ctx));
+            p.on_input(b"x", &ctx);
+            assert!(!p.has_predictions());
+        }
+
+        // Local terminal never predicts.
+        let mut local = Predictor::new(false, true);
+        local.on_pty_state(FLAG_ECHO | FLAG_ICANON, 0);
+        assert!(!local.is_active(&base));
+
+        // Control keys / Enter / Tab / Esc / arrows / paste clear predictions.
+        p.on_input(b"a", &base);
+        assert!(p.has_predictions());
+        for clearing in [b"\r".as_slice(), b"\t", b"\x1b", b"\x1b[A", b"\x03", b"pasted"] {
+            p.on_input(b"a", &base);
+            assert!(p.has_predictions());
+            p.on_input(clearing, &base);
+            assert!(!p.has_predictions(), "input {clearing:?} must clear predictions");
+        }
+    }
+
+    #[test]
+    fn silent_match_reconciliation_consumes_echoed_prefix() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(4, 3);
+        p.on_input(b"l", &ctx);
+        p.on_input(b"s", &ctx);
+        p.on_input(b" ", &ctx);
+
+        // Server echoes "ls" (cursor moved from 4 to 6).
+        let grid = [(4u16, 'l'), (5, 's')];
+        p.reconcile_grid((6, 3), |col, row| {
+            if row != 3 {
+                return None;
+            }
+            grid.iter().find(|(c, _)| *c == col).map(|(_, ch)| *ch)
+        });
+
+        // Remaining prediction is just ' ' at col 6, cursor at 7.
+        let (cells, cursor) = p.overlay(&active_ctx(6, 3)).unwrap();
+        assert_eq!(cells, vec![PredictedCell { col: 6, row: 3, ch: ' ' }]);
+        assert_eq!(cursor, (7, 3));
+
+        // Server echoes ' ' (cursor moves to 7) -> predictions fully consumed.
+        p.reconcile_grid((7, 3), |col, row| (row == 3 && col == 6).then_some(' '));
+        assert!(!p.has_predictions());
+    }
+
+    #[test]
+    fn mismatch_rollback_silently_clears_predictions() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(4, 3);
+        p.on_input(b"a", &ctx);
+        p.on_input(b"b", &ctx);
+
+        // Server echoed 'X' instead of 'a' -> mismatch clears predictions cleanly.
+        p.reconcile_grid((5, 3), |col, row| (row == 3 && col == 4).then_some('X'));
+        assert!(!p.has_predictions());
+    }
+
+    #[test]
+    fn disconnect_buffer_caps_at_4kib_and_ctrl_c_clears() {
+        let mut p = remote_predictor();
+        p.buffer_disconnect(b"echo hi");
+        assert_eq!(p.disconnect_buffer_len(), 7);
+
+        // Ctrl+C clears buffered disconnect input.
+        p.buffer_disconnect(b"\x03");
+        assert_eq!(p.disconnect_buffer_len(), 0);
+
+        // Bounded at 4 KiB.
+        let big = vec![b'a'; MAX_DISCONNECT_BUFFER + 500];
+        p.buffer_disconnect(&big);
+        assert_eq!(p.disconnect_buffer_len(), MAX_DISCONNECT_BUFFER);
+
+        let flushed = p.take_disconnect_buffer();
+        assert_eq!(flushed.len(), MAX_DISCONNECT_BUFFER);
+        assert_eq!(p.disconnect_buffer_len(), 0);
+    }
+}
