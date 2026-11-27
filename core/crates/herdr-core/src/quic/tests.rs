@@ -1,10 +1,30 @@
 use super::cert;
-use super::client::{DatagramClient, RetransmitQueue};
-use super::proto::{Datagram, EchoSyncDatagram, KeyDatagram, MAX_DATAGRAM_BYTES, SeqDeduper};
+use super::client::{self, DatagramClient, RetransmitQueue};
+use super::proto::{Datagram, EchoSyncDatagram, KeyDatagram, MAX_DATAGRAM_BYTES, MAX_OOO_SEQS, SeqDeduper};
 use super::server::QuicServer;
+use crate::api::CoreInfo;
+use crate::paths::Paths;
+use crate::runtime::Core;
 use crate::wire;
+use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const TEST_AUTH_TOKEN: &str = "regina-test-secret-token-1234";
+
+fn test_core(name: &str) -> (std::path::PathBuf, Arc<Core>) {
+    let root = crate::test_tmp().join(format!("regina-quic-{name}-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, CoreInfo { id: "quic-test".into(), name: "quic-test".into() }).unwrap();
+    (root, core)
+}
 
 #[test]
 fn cert_generation_persists_and_pins_deterministically() {
@@ -54,13 +74,41 @@ fn datagram_codec_round_trips_and_enforces_mtu_cap() {
 #[test]
 fn seq_deduper_and_retransmit_queue_handle_duplicates_and_acks() {
     let mut deduper = SeqDeduper::default();
-    assert!(!deduper.accept(1, 0), "seq 0 is rejected");
-    assert!(deduper.accept(1, 1));
-    assert!(!deduper.accept(1, 1), "duplicate seq rejected");
-    assert!(deduper.accept(1, 3));
-    assert!(!deduper.accept(1, 2), "out-of-order older seq rejected");
+    assert!(deduper.accept_ordered(1, 0, b"x").is_empty(), "seq 0 is rejected");
+    assert_eq!(deduper.accept_ordered(1, 1, b"a"), vec![(1, b"a".to_vec())]);
+    assert!(deduper.accept_ordered(1, 1, b"a").is_empty(), "duplicate seq rejected");
+    assert_eq!(deduper.last(1), 1);
+    assert_eq!(deduper.next_expected(1), 2);
+
+    // Out-of-order seq 3 is buffered without advancing applied_seq across the gap.
+    assert!(deduper.accept_ordered(1, 3, b"c").is_empty());
+    assert_eq!(deduper.last(1), 1, "applied_seq must not jump across gap");
+    assert_eq!(deduper.next_expected(1), 2);
+    // Duplicate of buffered seq 3 is ignored.
+    assert!(deduper.accept_ordered(1, 3, b"c").is_empty());
+
+    // Closing the gap with seq 2 drains 2 and 3 in strict order.
+    assert_eq!(
+        deduper.accept_ordered(1, 2, b"b"),
+        vec![(2, b"b".to_vec()), (3, b"c".to_vec())]
+    );
     assert_eq!(deduper.last(1), 3);
+    assert_eq!(deduper.next_expected(1), 4);
+    assert!(deduper.accept_ordered(1, 2, b"b").is_empty(), "already applied seq rejected");
     assert!(deduper.accept(2, 1), "independent channel starts fresh");
+
+    // Out-of-order buffering is bounded to MAX_OOO_SEQS (64) and drains in order.
+    for seq in 2..=(MAX_OOO_SEQS as u64 + 1) {
+        assert!(deduper.accept_ordered(3, seq, &[seq as u8]).is_empty());
+    }
+    assert_eq!(deduper.last(3), 0);
+    // Entry beyond capacity (seq 66) is dropped instead of growing unboundedly.
+    assert!(deduper.accept_ordered(3, MAX_OOO_SEQS as u64 + 2, b"overflow").is_empty());
+    let drained = deduper.accept_ordered(3, 1, &[1]);
+    assert_eq!(drained.len(), MAX_OOO_SEQS + 1);
+    assert_eq!(drained.first().unwrap().0, 1);
+    assert_eq!(drained.last().unwrap().0, MAX_OOO_SEQS as u64 + 1);
+    assert_eq!(deduper.last(3), MAX_OOO_SEQS as u64 + 1);
 
     let mut q = RetransmitQueue::default();
     let t0 = Instant::now();
@@ -74,18 +122,33 @@ fn seq_deduper_and_retransmit_queue_handle_duplicates_and_acks() {
     let due = q.due(t0 + Duration::from_millis(60), Duration::from_millis(50));
     assert_eq!(due.len(), 2);
 
+    // Exhausted retries move into ordered fallback instead of silently dropping.
+    for step in 2..=10 {
+        let _ = q.due(t0 + Duration::from_millis(60 * step), Duration::from_millis(50));
+    }
+    assert!(q.is_empty());
+    let exhausted = q.take_exhausted(7);
+    assert_eq!(exhausted.len(), 2);
+
     // Ack seq 1 leaves only seq 2.
-    q.ack(7, 1);
+    q.push(KeyDatagram { channel: 8, seq: 1, bytes: b"a".to_vec() }, t0);
+    q.push(KeyDatagram { channel: 8, seq: 2, bytes: b"b".to_vec() }, t0);
+    q.ack(8, 1);
     assert_eq!(q.len(), 1);
     // Ack seq 2 empties queue.
-    q.ack(7, 2);
+    q.ack(8, 2);
     assert!(q.is_empty());
 }
 
 #[tokio::test]
 async fn loopback_quic_cert_pinning_accepts_match_and_rejects_mismatch() {
     let id = cert::generate().unwrap();
-    let server = QuicServer::bind_with_identity(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), id.clone()).unwrap();
+    let server = QuicServer::bind_with_identity(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        id.clone(),
+        TEST_AUTH_TOKEN,
+    )
+    .unwrap();
     let addr = server.local_addr();
     let endpoint = server.endpoint().clone();
 
@@ -118,7 +181,12 @@ async fn loopback_quic_cert_pinning_accepts_match_and_rejects_mismatch() {
 #[tokio::test]
 async fn loopback_quic_stream_frames_and_datagrams_end_to_end() {
     let id = cert::generate().unwrap();
-    let server = QuicServer::bind_with_identity(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), id.clone()).unwrap();
+    let server = QuicServer::bind_with_identity(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        id.clone(),
+        TEST_AUTH_TOKEN,
+    )
+    .unwrap();
     let addr = server.local_addr();
     let server_ep = server.endpoint().clone();
 
@@ -131,8 +199,8 @@ async fn loopback_quic_stream_frames_and_datagrams_end_to_end() {
             let mut received = Vec::new();
             while let Ok(raw) = dg_conn.read_datagram().await {
                 if let Ok(Datagram::Key(k)) = Datagram::decode(&raw) {
-                    if deduper.accept(k.channel, k.seq) {
-                        received.push((k.channel, k.seq, k.bytes.clone()));
+                    for (seq, bytes) in deduper.accept_ordered(k.channel, k.seq, &k.bytes) {
+                        received.push((k.channel, seq, bytes));
                     }
                     let ack = EchoSyncDatagram {
                         channel: k.channel,
@@ -196,4 +264,65 @@ async fn loopback_quic_stream_frames_and_datagrams_end_to_end() {
     let received = tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap().unwrap();
     assert_eq!(received, vec![(5, 1, b"a".to_vec()), (5, 2, b"b".to_vec())]);
     conn.close(0u32.into(), b"ok");
+}
+
+#[tokio::test]
+async fn quic_server_refuses_missing_or_short_auth_token() {
+    let id = cert::generate().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    for bad in ["", "   ", "too-short-15chr"] {
+        assert!(QuicServer::bind_with_identity(addr, id.clone(), bad).is_err(), "token {bad:?} must be refused");
+    }
+    assert!(QuicServer::bind_with_identity(addr, id, TEST_AUTH_TOKEN).is_ok());
+}
+
+#[tokio::test]
+async fn quic_server_rejects_unauthenticated_clients_and_pre_auth_datagrams_and_accepts_valid_auth() {
+    let (root, core) = test_core("auth");
+    let id = cert::generate().unwrap();
+    let server = QuicServer::bind_with_identity(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        id.clone(),
+        TEST_AUTH_TOKEN,
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let srv_task = tokio::spawn(server.run(core));
+
+    // 1. Raw client sending hello JSON-RPC without REGINA-AUTH preamble is immediately closed.
+    let mut raw_ep = quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    raw_ep.set_default_client_config(cert::client_config(&id.sha256).unwrap());
+    let conn = raw_ep.connect(addr, "regina.local").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let read_res = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(1024)).await.unwrap();
+    assert!(
+        read_res.as_ref().is_err() || read_res.as_ref().is_ok_and(|b| b.is_empty()),
+        "unauthenticated RPC must be rejected: {read_res:?}"
+    );
+    conn.close(0u32.into(), b"done");
+
+    // 2. Client with wrong auth token via client::dial is rejected.
+    let bad_dial = client::dial(&addr.to_string(), &id.sha256, "wrong-token-1234567890", json!({})).await;
+    assert!(bad_dial.is_err(), "wrong auth token must be rejected");
+
+    // 3. Client sending a KeyDatagram before authenticating is rejected and receives no EchoSyncDatagram.
+    let dg_conn = raw_ep.connect(addr, "regina.local").unwrap().await.unwrap();
+    let (_dg_send, _dg_recv) = dg_conn.open_bi().await.unwrap();
+    let dg = KeyDatagram { channel: 1, seq: 1, bytes: b"ls\r".to_vec() }.encode().unwrap();
+    dg_conn.send_datagram(dg.into()).unwrap();
+    let closed_or_err = tokio::time::timeout(Duration::from_secs(2), dg_conn.read_datagram()).await.unwrap();
+    assert!(closed_or_err.is_err(), "pre-auth datagram must close connection without ack");
+
+    // 4. Authenticated client succeeds.
+    let dialed = client::dial(&addr.to_string(), &id.sha256, TEST_AUTH_TOKEN, json!({"framed": true}))
+        .await
+        .expect("valid auth token must succeed");
+    assert_eq!(dialed.hello["core"]["id"], "quic-test");
+    dialed.connection.close(0u32.into(), b"ok");
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(root);
 }

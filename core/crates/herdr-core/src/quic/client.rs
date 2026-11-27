@@ -29,6 +29,8 @@ pub struct QuicDialed {
 pub struct RetransmitQueue {
     /// Per-channel queue of (datagram, last_sent, attempts).
     pending: HashMap<u32, VecDeque<(KeyDatagram, Instant, u8)>>,
+    /// Datagrams whose retransmit budget elapsed without ACK, retained for ordered fallback.
+    exhausted: HashMap<u32, VecDeque<KeyDatagram>>,
 }
 
 impl RetransmitQueue {
@@ -36,7 +38,7 @@ impl RetransmitQueue {
         self.pending.entry(dg.channel).or_default().push_back((dg, now, 1));
     }
 
-    /// Removes all pending datagrams for `channel` with `seq <= ack_seq`.
+    /// Removes all pending and exhausted datagrams for `channel` with `seq <= ack_seq`.
     pub fn ack(&mut self, channel: u32, ack_seq: u64) {
         if let Some(q) = self.pending.get_mut(&channel) {
             while q.front().is_some_and(|(d, _, _)| d.seq <= ack_seq) {
@@ -46,15 +48,25 @@ impl RetransmitQueue {
                 self.pending.remove(&channel);
             }
         }
+        if let Some(q) = self.exhausted.get_mut(&channel) {
+            while q.front().is_some_and(|d| d.seq <= ack_seq) {
+                q.pop_front();
+            }
+            if q.is_empty() {
+                self.exhausted.remove(&channel);
+            }
+        }
     }
 
-    /// Returns datagrams due for retransmission at `now` and drops any that
-    /// exceeded `MAX_RETRANSMITS`.
+    /// Returns datagrams due for retransmission at `now` and moves any that
+    /// exceeded `MAX_RETRANSMITS` into `exhausted` for ordered stream fallback.
     pub fn due(&mut self, now: Instant, interval: Duration) -> Vec<KeyDatagram> {
         let mut out = Vec::new();
-        self.pending.retain(|_, q| {
+        let exhausted = &mut self.exhausted;
+        self.pending.retain(|&channel, q| {
             q.retain_mut(|(dg, last_sent, attempts)| {
                 if *attempts >= MAX_RETRANSMITS {
+                    exhausted.entry(channel).or_default().push_back(dg.clone());
                     return false;
                 }
                 if now.duration_since(*last_sent) >= interval {
@@ -67,6 +79,10 @@ impl RetransmitQueue {
             !q.is_empty()
         });
         out
+    }
+
+    pub fn take_exhausted(&mut self, channel: u32) -> Vec<KeyDatagram> {
+        self.exhausted.remove(&channel).map(Vec::from).unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {
@@ -108,6 +124,12 @@ impl DatagramClient {
         self.queue.lock().unwrap_or_else(|p| p.into_inner()).ack(ack.channel, ack.ack_seq);
     }
 
+    /// Drains datagrams whose retransmission budget elapsed without ACK so a caller
+    /// can resend them over the reliable stream.
+    pub fn take_exhausted(&self, channel: u32) -> Vec<KeyDatagram> {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner()).take_exhausted(channel)
+    }
+
     /// Spawns the retransmit timer loop; terminates when the QUIC connection closes.
     pub fn spawn_retransmit(&self) -> tokio::task::JoinHandle<()> {
         let conn = self.connection.clone();
@@ -132,8 +154,8 @@ impl DatagramClient {
 }
 
 /// Dials a remote QUIC endpoint, verifies its pinned SHA-256 cert, opens stream 0,
-/// and performs the `hello` JSON-RPC handshake.
-pub async fn dial(addr: &str, cert_sha256: &str, hello: Value) -> Result<QuicDialed, RpcError> {
+/// authenticates with `auth_token`, and performs the `hello` JSON-RPC handshake.
+pub async fn dial(addr: &str, cert_sha256: &str, auth_token: &str, hello: Value) -> Result<QuicDialed, RpcError> {
     let remote: SocketAddr = tokio::net::lookup_host(addr)
         .await
         .map_err(|e| RpcError::new("unreachable", format!("cannot resolve quic_addr {addr:?}: {e}"), ""))?
@@ -163,6 +185,10 @@ pub async fn dial(addr: &str, cert_sha256: &str, hello: Value) -> Result<QuicDia
         .open_bi()
         .await
         .map_err(|e| RpcError::new("unreachable", format!("QUIC open_bi failed: {e}"), ""))?;
+
+    cert::write_auth_preamble(&mut send, auth_token)
+        .await
+        .map_err(|e| RpcError::new("unreachable", format!("QUIC auth write failed: {e}"), ""))?;
 
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());

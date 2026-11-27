@@ -23,6 +23,8 @@ pub struct Terminal {
     pub keep: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_foreground_argv: Vec<String>,
     /// Only caller overrides, never the inherited core environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restart_env: BTreeMap<String, String>,
@@ -271,6 +273,7 @@ impl Registry {
                 cwd: new.cwd,
                 keep: new.keep,
                 last_cwd: None,
+                last_foreground_argv: Vec::new(),
                 restart_env: BTreeMap::new(),
                 restart_after_ms: 0,
                 restart_delay_ms: 0,
@@ -345,9 +348,16 @@ impl Registry {
                     reason,
                     "holder_lost" | "stopped_by_restart" | "server_stop" | "host_shutdown" | "signaled"
                 );
+            let was_lost = t.program_lost();
             t.state = if pending { "live" } else { "finished" }.into();
             if let Some(f) = &t.foreground {
                 t.last_cwd = Some(f.cwd.clone());
+                t.last_foreground_argv = f.argv.clone();
+            } else if !was_lost {
+                t.last_foreground_argv.clear();
+            }
+            if !pending {
+                t.last_foreground_argv.clear();
             }
             if pending {
                 if let Some(resume) = &mut t.resume {
@@ -434,6 +444,7 @@ const PRIVATE: &[&str] = &[
     "win32_input",
     "afar",
     "last_cwd",
+    "last_foreground_argv",
     "restart_env",
     "restart_after_ms",
     "restart_delay_ms",
@@ -580,5 +591,67 @@ mod tests {
         let old = r.expired(RETAIN_MS + 100);
         assert_eq!(old.len(), 100);
         assert!(!old.contains(&live));
+    }
+
+    #[test]
+    fn finish_preserves_last_foreground_argv_on_loss_and_excludes_from_public() {
+        let mut r = Registry::default();
+        let id = r
+            .create(
+                NewTerminal {
+                    argv: vec!["bash".into()],
+                    cwd: "/start".into(),
+                    keep: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.pid = Some(100);
+        t.foreground = Some(crate::foreground::Foreground {
+            pid: 200,
+            name: "nvim".into(),
+            argv: vec!["nvim".into(), "src/lib.rs".into()],
+            cwd: "/work".into(),
+        });
+
+        let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+        let schema = serde_json::to_string(&Public::json_schema(&mut generator)).unwrap();
+        assert!(!schema.contains("last_foreground_argv"));
+
+        r.finish(id, None, Some(15), "holder_lost", 100);
+        let lost = &r.terminals[&id];
+        assert!(lost.foreground.is_none());
+        assert_eq!(lost.last_cwd.as_deref(), Some("/work"));
+        assert_eq!(lost.last_foreground_argv, vec!["nvim", "src/lib.rs"]);
+
+        let public = serde_json::to_value(Public(lost.clone())).unwrap();
+        assert!(public.get("last_foreground_argv").is_none());
+        assert!(public.get("last_cwd").is_none());
+
+        // Repeated finish while already lost preserves saved foreground argv.
+        r.finish(id, None, None, "stopped_by_restart", 200);
+        assert_eq!(r.terminals[&id].last_foreground_argv, vec!["nvim", "src/lib.rs"]);
+
+        // Fresh loss after recovery without foreground clears stale last_foreground_argv.
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.pid = Some(300);
+        t.reason = None;
+        r.finish(id, None, None, "holder_lost", 300);
+        assert!(r.terminals[&id].last_foreground_argv.is_empty());
+
+        // Non-pending finish clears last_foreground_argv too.
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.pid = Some(301);
+        t.reason = None;
+        t.foreground = Some(crate::foreground::Foreground {
+            pid: 302,
+            name: "vim".into(),
+            argv: vec!["vim".into()],
+            cwd: "/work".into(),
+        });
+        r.finish(id, Some(0), None, "exited", 400);
+        assert!(r.terminals[&id].last_foreground_argv.is_empty());
     }
 }

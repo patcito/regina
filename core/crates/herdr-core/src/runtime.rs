@@ -506,6 +506,9 @@ impl Core {
                 }
             }
             let tail = tails.remove(&id).unwrap_or_default();
+            if let Some(flags) = h.termios_flags {
+                st.termios_flags.insert(id, flags);
+            }
             if let Some(resume) = &mut st.reg.terminals.get_mut(&id).expect("adopted").resume {
                 resume.adopt(h.pid, h.raw_offset);
                 self.resume_output(st, id, &tail, now_ms());

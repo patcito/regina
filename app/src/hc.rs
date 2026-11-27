@@ -256,6 +256,41 @@ pub fn legacy_child_lifetime(version: &Value) -> bool {
     version.as_str().is_some_and(|v| semver(v) < (0, 1, 13))
 }
 
+/// Features advertised in a core's `hello` reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub regina_echo: bool,
+    pub automatic_input: bool,
+    pub features: Vec<String>,
+}
+
+/// Returns whether a core's `hello` reply advertises `feature` in `hello.features`.
+pub fn has_feature(hello: &Value, feature: &str) -> bool {
+    hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == feature))
+}
+
+/// Returns whether a core's `hello` reply advertises Regina's low-latency echo protocol (`regina_echo`).
+pub fn supports_regina_echo(hello: &Value) -> bool {
+    has_feature(hello, "regina_echo")
+}
+
+/// Extracts advertised capabilities from a core's `hello` reply.
+pub fn capabilities(hello: &Value) -> Capabilities {
+    let features: Vec<String> = hello
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Capabilities {
+        regina_echo: features.iter().any(|f| f == "regina_echo"),
+        automatic_input: features.iter().any(|f| f == "automatic_input"),
+        features,
+    }
+}
+
 /// Whether a core's hello says it can serve this app.
 pub fn check(hello: &Value) -> Result<(), Mismatch> {
     let generation = hello.get("generation").and_then(Value::as_u64).unwrap_or(0);
@@ -382,8 +417,12 @@ impl Core {
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (lost_tx, lost) = async_channel::bounded::<()>(1);
+        let hello_result = hello.get("result").cloned().unwrap_or(Value::Null);
+        if !supports_regina_echo(&hello_result) {
+            tracing::warn!("connected herdr-core lacks regina_echo feature; local echo prediction disabled");
+        }
         let core = Arc::new(Core {
-            hello: hello.get("result").cloned().unwrap_or(Value::Null),
+            hello: hello_result,
             writer,
             routes: routes.clone(),
             next_id: AtomicU64::new(1),
@@ -515,7 +554,7 @@ impl Core {
             let _ = tx.try_send(item);
         }
         r.streams.insert(channel, tx);
-        if self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "automatic_input")) && result["automatic_input"] == true {
+        if has_feature(&self.hello, "automatic_input") && result["automatic_input"] == true {
             r.automatic_input.insert(channel);
         }
         Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone() })
@@ -527,8 +566,12 @@ impl Core {
         }
     }
 
+    pub fn capabilities(&self) -> Capabilities {
+        capabilities(&self.hello)
+    }
+
     pub fn supports_regina_echo(&self) -> bool {
-        self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "regina_echo"))
+        supports_regina_echo(&self.hello)
     }
 
     pub fn input_seq(&self, channel: u32, seq: u64, bytes: &[u8]) {
@@ -865,5 +908,34 @@ mod tests {
             assert_eq!(check(&hello(GENERATION, have, USES)), Ok(()));
         }
         assert!(matches!(check(&hello(GENERATION, "0.1.10", USES)), Err(Mismatch::TooOld { .. })));
+    }
+
+    #[test]
+    fn capabilities_expose_regina_echo_and_other_features_cleanly() {
+        let upstream = json!({
+            "generation": GENERATION,
+            "version": "9.9.9",
+            "methods": USES,
+            "features": ["framed", "attach", "automatic_input"]
+        });
+        assert!(!supports_regina_echo(&upstream));
+        assert!(has_feature(&upstream, "automatic_input"));
+        assert_eq!(
+            capabilities(&upstream),
+            Capabilities {
+                regina_echo: false,
+                automatic_input: true,
+                features: vec!["framed".into(), "attach".into(), "automatic_input".into()],
+            }
+        );
+
+        let regina = json!({
+            "generation": GENERATION,
+            "version": "9.9.9",
+            "methods": USES,
+            "features": ["framed", "attach", "automatic_input", "regina_echo"]
+        });
+        assert!(supports_regina_echo(&regina));
+        assert!(capabilities(&regina).regina_echo);
     }
 }

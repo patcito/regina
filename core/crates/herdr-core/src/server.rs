@@ -85,24 +85,7 @@ pub fn serve() -> io::Result<()> {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
         crate::remote::start_all(&core);
-        if let Some(listen) = core.settings().quic_listen {
-            match listen.parse::<std::net::SocketAddr>() {
-                Ok(addr) => match crate::quic::server::QuicServer::bind(addr, &core.paths.state) {
-                    Ok(server) => {
-                        let advertised = server.local_addr().to_string();
-                        let sha = server.cert_sha256().to_string();
-                        *core.quic_info.lock().unwrap_or_else(|p| p.into_inner()) = Some((advertised, sha));
-                        tokio::spawn(server.run(core.clone()));
-                    }
-                    Err(e) => {
-                        let _ = writeln!(io::stderr(), "core: cannot bind quic_listen {listen:?}: {e}");
-                    }
-                },
-                Err(e) => {
-                    let _ = writeln!(io::stderr(), "core: invalid quic_listen {listen:?}: {e}");
-                }
-            }
-        }
+        bind_remote_listeners(&core, &core.settings()).await;
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
@@ -125,6 +108,69 @@ pub fn serve() -> io::Result<()> {
         platform::remove_endpoint(&socket);
         finish(&core).await
     })
+}
+
+async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Config) {
+    let auth_token = if settings.quic_listen.is_some() || settings.tcp_listen.is_some() {
+        match crate::quic::cert::validate_auth_token(settings.quic_auth_token.as_deref()) {
+            Ok(token) => Some(token.to_string()),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "core: refusing to bind remote listeners: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(listen) = &settings.quic_listen {
+        if let Some(token) = &auth_token {
+            match listen.parse::<std::net::SocketAddr>() {
+                Ok(addr) => match crate::quic::server::QuicServer::bind(addr, &core.paths.state, token) {
+                    Ok(server) => {
+                        let advertised = server.local_addr().to_string();
+                        let sha = server.cert_sha256().to_string();
+                        *core.quic_info.lock().unwrap_or_else(|p| p.into_inner()) = Some((advertised, sha));
+                        tokio::spawn(server.run(core.clone()));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(io::stderr(), "core: cannot bind quic_listen {listen:?}: {e}");
+                    }
+                },
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "core: invalid quic_listen {listen:?}: {e}");
+                }
+            }
+        } else {
+            let _ = writeln!(
+                io::stderr(),
+                "core: refusing to bind quic_listen {listen:?}: quic_auth_token must be configured (at least 16 chars)"
+            );
+        }
+    }
+
+    if let Some(listen) = &settings.tcp_listen {
+        if let Some(token) = &auth_token {
+            match listen.parse::<std::net::SocketAddr>() {
+                Ok(addr) => match crate::quic::tcp::TcpTlsServer::bind(addr, &core.paths.state, token).await {
+                    Ok(server) => {
+                        tokio::spawn(server.run(core.clone()));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(io::stderr(), "core: cannot bind tcp_listen {listen:?}: {e}");
+                    }
+                },
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "core: invalid tcp_listen {listen:?}: {e}");
+                }
+            }
+        } else {
+            let _ = writeln!(
+                io::stderr(),
+                "core: refusing to bind tcp_listen {listen:?}: quic_auth_token must be configured (at least 16 chars)"
+            );
+        }
+    }
 }
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
@@ -429,14 +475,28 @@ async fn write_frames_io<W: tokio::io::AsyncWrite + Unpin>(
     mut write: W,
 ) -> io::Result<()> {
     loop {
-        conn.wake.notified().await;
         core.prepare_repaints(&conn);
-        loop {
-            let next = conn.outbox().next_frame();
+        let pace_deadline = loop {
+            let (next, deadline) = {
+                let mut out = conn.outbox();
+                let next = out.next_frame();
+                let deadline = if next.is_none() { out.next_pace_deadline() } else { None };
+                (next, deadline)
+            };
             match next {
                 Some(frame) => write.write_all(&frame).await?,
-                None => break,
+                None => break deadline,
             }
+        };
+        write.flush().await?;
+        match pace_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    () = conn.wake.notified() => {}
+                    () = tokio::time::sleep_until(deadline.into()) => {}
+                }
+            }
+            None => conn.wake.notified().await,
         }
     }
 }
@@ -663,5 +723,96 @@ mod tests {
         assert_eq!(id(Some("c")), "old");
         assert_ne!(id(Some("d")), "old", "and from then on a copy is told apart");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_listeners_require_valid_auth_token_and_bind_both_quic_and_tcp_tls() {
+        let root = crate::test_tmp().join(format!("hc-listeners-{}", platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "srv-test".into(), name: "srv-test".into() }).unwrap();
+
+        // Missing / short tokens refuse both QUIC and TCP-TLS listeners.
+        for bad in [None, Some(String::new()), Some("short-token".into())] {
+            let cfg = crate::config::Config {
+                quic_listen: Some("127.0.0.1:0".into()),
+                tcp_listen: Some("127.0.0.1:0".into()),
+                quic_auth_token: bad,
+                ..Default::default()
+            };
+            bind_remote_listeners(&core, &cfg).await;
+            assert!(core.quic_info.lock().unwrap().is_none(), "quic_listen must not bind without valid token");
+        }
+
+        // Valid token binds both QUIC and TCP-TLS listeners.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let token = "valid-remote-listener-token-1234";
+        let cfg = crate::config::Config {
+            quic_listen: Some("127.0.0.1:0".into()),
+            tcp_listen: Some(tcp_addr.to_string()),
+            quic_auth_token: Some(token.into()),
+            ..Default::default()
+        };
+        bind_remote_listeners(&core, &cfg).await;
+
+        let (quic_addr, sha) = core.quic_info.lock().unwrap().clone().expect("quic_info set");
+        let qd = crate::quic::client::dial(&quic_addr, &sha, token, serde_json::json!({"framed": true}))
+            .await
+            .expect("authenticated QUIC dial succeeds");
+        assert_eq!(qd.hello["core"]["id"], "srv-test");
+        qd.connection.close(0u32.into(), b"done");
+
+        let td = crate::quic::tcp::dial_framed(&tcp_addr.to_string(), &sha, token, serde_json::json!({"framed": true}))
+            .await
+            .expect("authenticated TCP-TLS dial succeeds");
+        assert_eq!(td.hello["core"]["id"], "srv-test");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn writer_wakes_at_250ms_pace_deadline_for_degraded_background_stream() {
+        let root = crate::test_tmp().join(format!("hc-pace-wake-{}", platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "pace-test".into(), name: "pace-test".into() }).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let conn = Arc::new(Conn::default());
+        conn.with(|out| {
+            out.open(1);
+            out.set_link_health(wire::LinkHealth { rtt_ms: 250, loss_bps: 400, degraded: true });
+            assert!(out.data(1, &vec![b'b'; 20 * 1024])); // 16 KiB chunk 1 + 4 KiB chunk 2
+        });
+        let writer = tokio::spawn(write_frames_io(core, conn.clone(), server_io));
+
+        let mut reader = client_io;
+        let (ch1, kind1, p1) = wire::read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!((ch1, kind1, p1.len()), (1, wire::DATA, 16 * 1024));
+
+        // Second chunk must arrive promptly after ~250ms without any external wake signal.
+        let started = std::time::Instant::now();
+        let (ch2, kind2, p2) = tokio::time::timeout(std::time::Duration::from_millis(700), wire::read_frame(&mut reader))
+            .await
+            .expect("paced chunk must wake without waiting for 1s health tick")
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch2, kind2, p2.len()), (1, wire::DATA, 4 * 1024));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+
+        writer.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

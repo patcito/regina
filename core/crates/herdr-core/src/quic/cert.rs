@@ -8,9 +8,88 @@ use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const CERT_FILE: &str = "quic-cert.der";
 pub const KEY_FILE: &str = "quic-key.der";
+pub const AUTH_MAGIC: &[u8] = b"REGINA-AUTH\n";
+pub const MIN_AUTH_TOKEN_LEN: usize = 16;
+pub const MAX_AUTH_TOKEN_LEN: usize = 4096;
+
+/// Validates a configured shared bearer token for `quic_listen` / `tcp_listen`.
+/// Rejects missing, blank, overly long, or short (< 16 chars) tokens.
+pub fn validate_auth_token(token: Option<&str>) -> io::Result<&str> {
+    let token = token.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quic_auth_token must be configured (at least 16 chars)",
+        )
+    })?;
+    if token.trim().is_empty() || token.chars().count() < MIN_AUTH_TOKEN_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("quic_auth_token must be non-empty and at least {MIN_AUTH_TOKEN_LEN} chars"),
+        ));
+    }
+    if token.len() > MAX_AUTH_TOKEN_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("quic_auth_token exceeds {MAX_AUTH_TOKEN_LEN} bytes"),
+        ));
+    }
+    Ok(token)
+}
+
+/// Constant-time equality comparison for bearer tokens and fixed-width digests.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = if a.len() == b.len() { 0u8 } else { 1u8 };
+    for (i, &expected_byte) in b.iter().enumerate() {
+        let actual_byte = a.get(i).copied().unwrap_or(0);
+        diff |= actual_byte ^ expected_byte;
+    }
+    diff == 0
+}
+
+/// Writes the pre-RPC transport auth preamble: `b"REGINA-AUTH\n" + len (u32 LE) + token`.
+pub async fn write_auth_preamble<W: AsyncWrite + Unpin>(w: &mut W, token: &str) -> io::Result<()> {
+    if token.len() > MAX_AUTH_TOKEN_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("auth token exceeds {MAX_AUTH_TOKEN_LEN} bytes"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(AUTH_MAGIC.len() + 4 + token.len());
+    buf.extend_from_slice(AUTH_MAGIC);
+    buf.extend_from_slice(&(token.len() as u32).to_le_bytes());
+    buf.extend_from_slice(token.as_bytes());
+    w.write_all(&buf).await?;
+    w.flush().await
+}
+
+/// Reads and verifies the pre-RPC transport auth preamble directly from `r` without
+/// buffering ahead into subsequent JSON-RPC / framed bytes.
+pub async fn read_and_verify_auth_preamble<R: AsyncRead + Unpin>(
+    r: &mut R,
+    expected_token: &str,
+) -> io::Result<()> {
+    let mut magic = [0u8; 12];
+    r.read_exact(&mut magic).await?;
+    if !constant_time_eq(&magic, AUTH_MAGIC) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "missing or invalid REGINA-AUTH header"));
+    }
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_AUTH_TOKEN_LEN {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid REGINA-AUTH token length"));
+    }
+    let mut token_buf = vec![0u8; len];
+    r.read_exact(&mut token_buf).await?;
+    if !constant_time_eq(&token_buf, expected_token.as_bytes()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid REGINA-AUTH token"));
+    }
+    Ok(())
+}
 
 /// Persisted self-signed Ed25519 certificate and private key (DER-encoded).
 #[derive(Clone)]

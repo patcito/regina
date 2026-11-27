@@ -159,6 +159,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
     }
 }
 
+/// Per-channel state for relayed viewers, preserving `INPUT_SEQ` sequence identity
+/// across reconnects and translating sequence offsets across reattachment.
+#[derive(Default)]
+pub struct RelayViewerMeta {
+    pub pending_input: VecDeque<(Option<u64>, Vec<u8>)>,
+    pub pending_bytes: usize,
+    pub seq_base: u64,
+    pub next_reattach_base: u64,
+}
+
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
 #[derive(Default)]
 pub struct Conn {
@@ -176,6 +186,8 @@ pub struct Conn {
     pub end: tokio::sync::Notify,
     /// A viewer on it may have a resize repaint waiting, so its writer must look in the state.
     pub repaints: std::sync::atomic::AtomicBool,
+    /// Per-channel relayed input buffers & sequence translation offsets.
+    relay_meta: std::sync::Mutex<std::collections::HashMap<u32, RelayViewerMeta>>,
 }
 
 impl Conn {
@@ -197,11 +209,51 @@ impl Conn {
         drop(out);
         self.wake.notify_one();
     }
+
+    pub fn relay_meta(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u32, RelayViewerMeta>> {
+        self.relay_meta.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Translates a client-supplied `INPUT_SEQ` for the current upstream attachment.
+    pub fn rebase_relayed_seq(&self, channel: u32, seq: u64) -> u64 {
+        let meta = self.relay_meta();
+        let base = meta.get(&channel).map_or(0, |m| m.seq_base);
+        seq.saturating_sub(base).max(1)
+    }
+
+    /// Records that client `seq` was forwarded upstream on the active line.
+    pub fn note_relayed_seq_sent(&self, channel: u32, seq: u64) {
+        let mut meta = self.relay_meta();
+        let m = meta.entry(channel).or_default();
+        m.next_reattach_base = m.next_reattach_base.max(seq);
+    }
+
+    /// Sets `seq_base` on reattach so the new upstream stream starts cleanly at sequence 1.
+    pub fn on_relayed_reattach(&self, channel: u32) -> u64 {
+        let mut meta = self.relay_meta();
+        let m = meta.entry(channel).or_default();
+        m.seq_base = m.next_reattach_base;
+        m.seq_base
+    }
+
+    /// Translates an upstream `ack_seq` back to the client's `INPUT_SEQ` numbering.
+    pub fn adjust_relayed_ack_seq(&self, channel: u32, ack_seq: u64) -> u64 {
+        if ack_seq == 0 {
+            return 0;
+        }
+        let base = self.relay_meta().get(&channel).map_or(0, |m| m.seq_base);
+        ack_seq.saturating_add(base)
+    }
+
+    pub fn remove_relay_meta(&self, channel: u32) {
+        self.relay_meta().remove(&channel);
+    }
 }
 
 struct Stream {
     pending: VecDeque<u8>,
     resizes: VecDeque<(usize, Vec<u8>)>,
+    pty_states: VecDeque<(usize, u8, u64)>,
     paused: bool,
     credit: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
@@ -249,6 +301,7 @@ impl Outbox {
             Stream {
                 pending: VecDeque::new(),
                 resizes: VecDeque::new(),
+                pty_states: VecDeque::new(),
                 paused: false,
                 credit: WINDOW,
                 ending: None,
@@ -303,6 +356,19 @@ impl Outbox {
         self.streams.get(&channel).is_some_and(|s| !s.paused && s.credit > 0)
     }
 
+    /// Queues a `PTY_STATE` frame in-order behind previously queued `DATA` on `channel`
+    /// so it cannot overtake output bytes or fire ahead of an attach reply.
+    pub fn pty_state(&mut self, channel: u32, flags: u8, ack_seq: u64) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            let at = s.pending.len();
+            if let Some(last) = s.pty_states.back_mut().filter(|(pos, _, _)| *pos == at) {
+                *last = (at, flags, ack_seq);
+            } else {
+                s.pty_states.push_back((at, flags, ack_seq));
+            }
+        }
+    }
+
     /// Supersede pending output with a new grid and an authoritative repaint.
     /// A partly delivered escape sequence is cancelled by the repaint's CAN.
     pub fn resize(&mut self, channel: u32, size: &[u8]) {
@@ -310,6 +376,10 @@ impl Outbox {
             s.pending.clear();
             s.resizes.clear();
             s.resizes.push_back((0, size.to_vec()));
+            if let Some((_, flags, ack_seq)) = s.pty_states.pop_back() {
+                s.pty_states.clear();
+                s.pty_states.push_back((0, flags, ack_seq));
+            }
         }
     }
 
@@ -349,6 +419,10 @@ impl Outbox {
             if let Some((_, size)) = latest {
                 s.resizes.push_back((0, size));
             }
+            if let Some((_, flags, ack_seq)) = s.pty_states.pop_back() {
+                s.pty_states.clear();
+                s.pty_states.push_back((0, flags, ack_seq));
+            }
             return false;
         }
         s.pending.extend(bytes);
@@ -379,6 +453,19 @@ impl Outbox {
         }
     }
 
+    /// Earliest instant at which a paced background stream becomes eligible to send
+    /// when the link is degraded.
+    pub fn next_pace_deadline(&self) -> Option<Instant> {
+        if self.overflowed || !self.link_health.degraded {
+            return None;
+        }
+        self.streams
+            .values()
+            .filter(|s| !s.focused && !s.paused && s.credit > 0 && !s.pending.is_empty())
+            .filter_map(|s| s.last_sent.map(|t| t + BACKGROUND_DEGRADED_INTERVAL))
+            .min()
+    }
+
     pub fn next_frame(&mut self) -> Option<Vec<u8>> {
         self.next_frame_at(Instant::now())
     }
@@ -388,8 +475,18 @@ impl Outbox {
             self.control_bytes -= frame.len();
             return Some(frame);
         }
-        if let Some((&channel, _)) =
-            self.streams.iter().find(|(_, s)| !s.paused && s.ending.is_some() && s.pending.is_empty())
+        if let Some((&channel, _)) = self.streams.iter().find(|(_, s)| {
+            !s.paused
+                && s.resizes.front().is_none_or(|(at, _)| *at > 0)
+                && s.pty_states.front().is_some_and(|(at, _, _)| *at == 0)
+        }) {
+            let (_, flags, ack_seq) = self.streams.get_mut(&channel).unwrap().pty_states.pop_front().unwrap();
+            return Some(encode(channel, PTY_STATE, &encode_pty_state(flags, ack_seq)));
+        }
+        if let Some((&channel, _)) = self
+            .streams
+            .iter()
+            .find(|(_, s)| !s.paused && s.ending.is_some() && s.pending.is_empty() && s.pty_states.is_empty())
         {
             let reason = self.streams.remove(&channel).and_then(|s| s.ending).unwrap_or_default();
             return Some(encode(channel, CLOSE, &reason));
@@ -424,10 +521,15 @@ impl Outbox {
             let (_, size) = s.resizes.pop_front().unwrap();
             return Some(encode(channel, RESIZE, &size));
         }
-        let boundary = s.resizes.front().map_or(usize::MAX, |(at, _)| *at);
+        let resize_boundary = s.resizes.front().map_or(usize::MAX, |(at, _)| *at);
+        let pty_boundary = s.pty_states.front().map_or(usize::MAX, |(at, _, _)| if *at == 0 { usize::MAX } else { *at });
+        let boundary = resize_boundary.min(pty_boundary);
         let n = s.pending.len().min(s.credit).min(CHUNK).min(boundary);
         for (at, _) in &mut s.resizes {
             *at -= n;
+        }
+        for (at, _, _) in &mut s.pty_states {
+            *at = at.saturating_sub(n);
         }
         s.credit -= n;
         if !s.focused {
@@ -717,5 +819,54 @@ mod tests {
         assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_some());
         assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_some());
         assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_none());
+    }
+
+    #[test]
+    fn pty_state_drains_in_order_after_attach_reply_and_preceding_data() {
+        let mut out = Outbox::default();
+        out.open_paused(1);
+        out.data(1, b"paint");
+        out.pty_state(1, 3, 0);
+        // Must not emit PTY_STATE while channel is paused ahead of attach reply.
+        assert!(out.next_frame().is_none());
+
+        out.control(encode(0, DATA, b"attach reply"));
+        out.resume(1);
+        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"attach reply");
+        let data = out.next_frame().unwrap();
+        assert_eq!((data[4], &data[HEADER..]), (DATA, b"paint".as_slice()));
+        let state = out.next_frame().unwrap();
+        assert_eq!(state[4], PTY_STATE);
+        assert_eq!(decode_pty_state(&state[HEADER..]), Some((3, 0)));
+
+        // Subsequent live output followed by PTY_STATE preserves DATA -> PTY_STATE ordering.
+        out.data(1, b"echo");
+        out.pty_state(1, 3, 5);
+        out.data(1, b"more");
+        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"echo");
+        let st = out.next_frame().unwrap();
+        assert_eq!(decode_pty_state(&st[HEADER..]), Some((3, 5)));
+        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"more");
+        assert!(out.next_frame().is_none());
+    }
+
+    #[test]
+    fn next_pace_deadline_reports_earliest_throttled_background_stream() {
+        let mut out = Outbox::default();
+        out.open(2);
+        out.open(3);
+        out.set_link_health(LinkHealth { rtt_ms: 200, loss_bps: 300, degraded: true });
+        assert!(out.next_pace_deadline().is_none());
+
+        out.data(2, &vec![b'b'; CHUNK * 2]);
+        out.data(3, &vec![b'c'; CHUNK * 2]);
+        let t0 = Instant::now();
+        assert!(out.next_frame_at(t0).is_some());
+        assert!(out.next_frame_at(t0 + Duration::from_millis(10)).is_some());
+        assert!(out.next_frame_at(t0 + Duration::from_millis(20)).is_none());
+        assert_eq!(out.next_pace_deadline(), Some(t0 + BACKGROUND_DEGRADED_INTERVAL));
+
+        out.set_link_health(LinkHealth { rtt_ms: 20, loss_bps: 0, degraded: false });
+        assert!(out.next_pace_deadline().is_none());
     }
 }

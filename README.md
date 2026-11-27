@@ -10,24 +10,26 @@
 
 - **QUIC/UDP transport (`core/crates/herdr-core/src/quic/`)**:
   - Built on `quinn` + `rustls` (Ed25519 self-signed cert persisted in the daemon state dir with SHA-256 fingerprint pinning — no CA needed over Tailscale).
+  - Requires explicit client authentication (`quic_auth_token`, minimum 16 characters, constant-time verified in a pre-RPC auth preamble on stream 0) before binding `quic_listen` or `tcp_listen` and before any RPC, input, or datagram is dispatched.
   - Tuned for Tailscale / WireGuard (`initial_mtu = 1200`, `min_mtu = 1200`, no PMTU blackholing, 5s keepalive, 30s idle timeout).
-  - Dual-plane wire protocol: reliable QUIC stream 0 carries the framed JSON-RPC / scrollback / bulk VT stream, while RFC 9221 QUIC Datagrams carry interactive keystrokes (`KeyDatagram`) and low-latency echo sync frames (`EchoSyncDatagram`) with zero head-of-line blocking, sequence deduplication, and retransmission.
-  - Automatic QUIC-first dial with seamless SSH fallback, plus a 4 KiB disconnect input buffer so keystrokes typed during brief drops are flushed on reconnect instead of discarded.
+  - Contiguous ordered input sequence ledger (`SeqLedger`) prevents duplicate or out-of-order key execution across retries; mixed-version hops automatically downgrade `INPUT_SEQ` to legacy `DATA` when the peer does not advertise `regina_echo`.
+  - Automatic QUIC-first dial with seamless SSH fallback, prompt line retirement on writer failure, and a 4 KiB disconnect input buffer that retains sequence identity across reconnects.
+  - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`tcp_listen` / `TcpTlsServer` / `dial_tcp_tls`, sharing the same Ed25519 cert pinning and mandatory `quic_auth_token` auth) plus `DatagramClient` and `TransportSelector` library primitives (live sessions currently send ordered input on stream 0 with echo-sync datagrams).
 - **Zero-flash local echo prediction (`app/src/echo_predict.rs`)**:
-  - The remote PTY holder reports live kernel `termios` (`ECHO`, `ICANON`) and `ack_seq` to the desktop client (`PTY_STATE` / `INPUT_SEQ`).
-  - Predicts printable keystrokes and backspace immediately in the GPUI renderer using normal cell colors (no Mosh-style underline flash) and offsets the cursor locally.
+  - The remote PTY holder reports live kernel `termios` (`ECHO`, `ICANON`) on attach/handover and state changes, plus contiguous `ack_seq` to the desktop client (`PTY_STATE` / `INPUT_SEQ`).
+  - Predicts printable keystrokes and backspace immediately in the GPUI renderer using normal cell colors (no Mosh-style underline flash) and keeps predicted cells visible until matching server output paints (never vanishing early on ACK before paint).
   - Automatically suppresses and clears prediction on password prompts (`ECHO` off), vim / alternate screens, mouse tracking, Kitty keyboard mode, scrollback view, or IME composition.
   - Silently reconciles against authoritative server frames when they arrive, rolling back cleanly on any mismatch.
-- **Focus-aware priority, network-aware throttling & pinned-TLS TCP (`core/crates/herdr-core/src/{wire.rs,viewers.rs,quic/tcp.rs}`)**:
-  - Focused terminals always drain before background streams; under degraded network conditions (sampled live from `quinn` RTT/loss stats), background streams are paced while the focused terminal stays 100% unthrottled.
-  - Window-active state is factored into `wire::FOCUS` from the desktop app so inactive OS windows don't keep background panes prioritized.
-  - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`TcpTlsServer` / `dial_tcp_tls`, sharing Ed25519 certs + SHA-256 pinning) and `TransportSelector` for QUIC ↔ direct TLS-TCP migration decisions.
+- **Focus-aware priority & network-aware throttling (`core/crates/herdr-core/src/{wire.rs,viewers.rs,server.rs}`)**:
+  - Focused terminals always drain before background streams; under degraded network conditions (sampled live from `quinn` RTT/loss stats), background streams are paced at 250 ms intervals with an explicit writer deadline timer while the focused terminal stays 100% unthrottled.
+  - Window-active state is factored into `wire::FOCUS` from the desktop app, and relayed focus state is restored automatically after remote reattachment.
 - **Remote Kitty graphics interception (`core/crates/herdr-core/src/relay/graphics.rs`)**:
-  - Zero-allocation fast-path scan intercepts `\x1b_G` `t=f` (file) and `t=t` (temp file) transfers on remote hosts, reads bounded files (<= 16 MiB, safely unlinking spec temp files), and rewrites them into 4096-byte chunked `t=d` inline base64 frames so Kitty graphics work over remote links.
+  - Disabled by default for security; operators opt in by configuring explicit `kitty_file_rewrite_roots = ["/path/to/allowed"]` in `config.toml`.
+  - Zero-allocation fast-path scan intercepts `\x1b_G` `t=f` (file) and `t=t` (temp file) transfers strictly inside authorized canonical roots (capped at 2 MiB raw so rewritten chunks fit inside the 4 MiB viewer queue; `t=t` temp files are verified non-symlink regular files under `temp_dir` with `tty-graphics-protocol` before unlinking) and rewrites them into 4096-byte chunked `t=d` inline base64 frames.
 - **Adaptive thread-to-epoll/kqueue PTY reader (`core/crates/herdr-core/src/{platform/unix.rs,holder.rs}`)**:
-  - Active PTYs stream on a dedicated fast-path reader thread; after 2s idle, the PTY fd parks in a single shared `PtyIdleReactor` (`epoll` on Linux, `kqueue` on macOS/BSD) freeing the OS thread until bytes arrive.
-- **Opt-in OSC 7577 resume ruleset (`core/crates/herdr-core/src/{config.rs,kept.rs}`)**:
-  - Configurable `[[resume_rules]]` in `config.toml` matching `program`, `path`, `cwd_prefix`, and `args_contains` to explicitly allow, deny, or override restart commands across daemon restarts.
+  - Active PTYs stream on a dedicated fast-path reader thread; after 2s idle, the PTY fd parks in a single shared `PtyIdleReactor` (`epoll` on Linux, `kqueue` on macOS/BSD) freeing the OS thread until bytes arrive. Failed handoffs preserve `PtyIo` ownership and fall back cleanly to active streaming reads.
+- **Opt-in OSC 7577 resume ruleset (`core/crates/herdr-core/src/{config.rs,kept.rs,terminals.rs}`)**:
+  - Configurable `[[resume_rules]]` in `config.toml` matching `program`, `path`, `cwd_prefix`, and `args_contains` (preserving the last foreground argv on terminal loss). First matching rule wins; unmatched authenticated OSC 7577 records retain legacy allow behavior unless you append a final `{ allow = false }` catch-all rule.
 
 ## Repository Layout
 

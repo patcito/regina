@@ -44,7 +44,7 @@ mod tests {
             format!("\x1b_Ga=T,f=100,s=10,v=20,i=7,p=1,q=1,o=z,c=2,r=3,x=1,y=2,z=-1,U=1,t=f;{encoded_path}\x1b\\");
 
         let mut screen = super::super::Screen::new(80, 24, 1 << 20);
-        let mut relay = super::super::Relay::default();
+        let mut relay = super::super::Relay::with_allowed_roots(&[std::env::temp_dir()]);
         let out = relay.feed(&mut screen, apc.as_bytes());
         let out_str = String::from_utf8(out).unwrap();
         assert!(path.exists(), "t=f must never delete the source file");
@@ -85,7 +85,7 @@ mod tests {
         std::fs::write(&other_tmp, b"KEEPDATA").unwrap();
 
         let mut screen = super::super::Screen::new(80, 24, 1 << 20);
-        let mut relay = super::super::Relay::default();
+        let mut relay = super::super::Relay::with_allowed_roots(&[std::env::temp_dir()]);
 
         let spec_apc =
             format!("\x1b_Ga=T,t=t,f=100,i=1;{}\x1b\\", encode_base64(spec_tmp.to_str().unwrap().as_bytes()));
@@ -96,7 +96,7 @@ mod tests {
         let other_apc =
             format!("\x1b_Ga=T,t=t,f=100,i=2;{}\x07", encode_base64(other_tmp.to_str().unwrap().as_bytes()));
         let out2 = String::from_utf8(relay.feed(&mut screen, other_apc.as_bytes())).unwrap();
-        assert_eq!(out2, format!("\x1b_Ga=T,t=d,f=100,i=2,m=0;{}\x1b\\", encode_base64(b"KEEPDATA")));
+        assert_eq!(out2, other_apc, "non-tty-graphics-protocol temp file must NOT be read or rewritten");
         assert!(other_tmp.exists(), "non-tty-graphics-protocol temp file must NOT be unlinked");
         let _ = std::fs::remove_file(&other_tmp);
 
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn direct_transmission_passes_through_and_fragmented_apc_rewrites() {
         let mut screen = super::super::Screen::new(80, 24, 1 << 20);
-        let mut relay = super::super::Relay::default();
+        let mut relay = super::super::Relay::with_allowed_roots(&[std::env::temp_dir()]);
 
         let direct = b"before\x1b_Ga=T,t=d,f=24,s=1,v=1,i=3;AAAA\x1b\\after";
         assert_eq!(relay.feed(&mut screen, direct), direct);
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn missing_directory_invalid_base64_and_oversize_files_pass_through_safely() {
         let mut screen = super::super::Screen::new(80, 24, 1 << 20);
-        let mut relay = super::super::Relay::default();
+        let mut relay = super::super::Relay::with_allowed_roots(&[std::env::temp_dir()]);
 
         let missing = format!("\x1b_Ga=T,t=f,i=1;{}\x1b\\", encode_base64(b"/nonexistent/kitty-image-xyz.png"));
         assert_eq!(relay.feed(&mut screen, missing.as_bytes()), missing.as_bytes());
@@ -160,15 +160,105 @@ mod tests {
         assert!(big.exists(), "oversize t=t file must not be deleted on fallback");
         let _ = std::fs::remove_file(&big);
     }
+
+    #[test]
+    fn default_empty_roots_and_unauthorized_paths_are_not_read_or_unlinked() {
+        let base = temp_path("sec");
+        let allowed = base.join("allowed");
+        let evil_prefix = base.join("allowed-evil");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&evil_prefix).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let in_allowed_tf = allowed.join("img.png");
+        let outside_tf = outside.join("secret.png");
+        let prefix_tf = evil_prefix.join("prefix.png");
+        let outside_tt = outside.join(format!("tty-graphics-protocol-outside-{}", std::process::id()));
+        let tmp_tt = std::env::temp_dir().join(format!("tty-graphics-protocol-sec-{}", std::process::id()));
+        std::fs::write(&in_allowed_tf, b"ALLOWED").unwrap();
+        std::fs::write(&outside_tf, b"SECRET").unwrap();
+        std::fs::write(&prefix_tf, b"PREFIX").unwrap();
+        std::fs::write(&outside_tt, b"OUT_TT").unwrap();
+        std::fs::write(&tmp_tt, b"TMP_TT").unwrap();
+
+        let apc_tf = |p: &Path| format!("\x1b_Ga=T,t=f,i=1;{}\x1b\\", encode_base64(p.to_str().unwrap().as_bytes()));
+        let apc_tt = |p: &Path| format!("\x1b_Ga=T,t=t,i=2;{}\x1b\\", encode_base64(p.to_str().unwrap().as_bytes()));
+
+        // Default Relay (empty allowed_roots) must pass through untouched and never read or unlink.
+        let mut screen = super::super::Screen::new(80, 24, 1 << 20);
+        let mut default_relay = super::super::Relay::default();
+        assert_eq!(default_relay.feed(&mut screen, apc_tf(&in_allowed_tf).as_bytes()), apc_tf(&in_allowed_tf).as_bytes());
+        assert_eq!(default_relay.feed(&mut screen, apc_tt(&tmp_tt).as_bytes()), apc_tt(&tmp_tt).as_bytes());
+        assert!(tmp_tt.exists(), "default empty allowed_roots must not unlink t=t files");
+
+        // Relay authorized only for `allowed` must reject outside, sibling-prefix, and temp_dir outside `allowed`.
+        let mut scoped_relay = super::super::Relay::with_allowed_roots(std::slice::from_ref(&allowed));
+        assert_eq!(scoped_relay.feed(&mut screen, apc_tf(&outside_tf).as_bytes()), apc_tf(&outside_tf).as_bytes());
+        assert_eq!(scoped_relay.feed(&mut screen, apc_tf(&prefix_tf).as_bytes()), apc_tf(&prefix_tf).as_bytes());
+        assert_eq!(scoped_relay.feed(&mut screen, apc_tt(&outside_tt).as_bytes()), apc_tt(&outside_tt).as_bytes());
+        assert!(outside_tt.exists(), "unauthorized t=t outside root must not be unlinked");
+        assert_eq!(scoped_relay.feed(&mut screen, apc_tt(&tmp_tt).as_bytes()), apc_tt(&tmp_tt).as_bytes());
+        assert!(tmp_tt.exists(), "t=t outside configured allowed_roots must not be read or unlinked");
+
+        #[cfg(unix)]
+        {
+            let link_in_allowed = allowed.join("escape.png");
+            std::os::unix::fs::symlink(&outside_tf, &link_in_allowed).unwrap();
+            assert_eq!(
+                scoped_relay.feed(&mut screen, apc_tf(&link_in_allowed).as_bytes()),
+                apc_tf(&link_in_allowed).as_bytes()
+            );
+
+            let tmp_link = std::env::temp_dir().join(format!("tty-graphics-protocol-link-{}", std::process::id()));
+            std::os::unix::fs::symlink(&tmp_tt, &tmp_link).unwrap();
+            let mut tmp_relay = super::super::Relay::with_allowed_roots(&[std::env::temp_dir()]);
+            assert_eq!(tmp_relay.feed(&mut screen, apc_tt(&tmp_link).as_bytes()), apc_tt(&tmp_link).as_bytes());
+            assert!(tmp_link.symlink_metadata().is_ok(), "symlink t=t target must not be unlinked");
+            assert!(tmp_tt.exists());
+            let _ = std::fs::remove_file(&tmp_link);
+        }
+
+        // Authorized file inside `allowed` still rewrites cleanly.
+        let ok_out = String::from_utf8(scoped_relay.feed(&mut screen, apc_tf(&in_allowed_tf).as_bytes())).unwrap();
+        assert_eq!(ok_out, format!("\x1b_Ga=T,t=d,i=1,m=0;{}\x1b\\", encode_base64(b"ALLOWED")));
+
+        let _ = std::fs::remove_file(&tmp_tt);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn max_kitty_file_bytes_fits_wire_outbox_without_dropping() {
+        assert_eq!(MAX_KITTY_FILE_BYTES, 2 * 1024 * 1024);
+        let dir = temp_path("size-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("max.bin");
+        let payload = vec![0x5au8; MAX_KITTY_FILE_BYTES];
+        std::fs::write(&path, &payload).unwrap();
+
+        let mut screen = super::super::Screen::new(80, 24, 1 << 20);
+        let mut relay = super::super::Relay::with_allowed_roots(std::slice::from_ref(&dir));
+        let apc = format!("\x1b_Ga=T,t=f,i=7;{}\x1b\\", encode_base64(path.to_str().unwrap().as_bytes()));
+        let out = relay.feed(&mut screen, apc.as_bytes());
+        assert!(out.starts_with(b"\x1b_Ga=T,t=d,i=7,m=1;"));
+        assert!(out.len() <= crate::wire::MAX_PENDING);
+
+        let mut outbox = crate::wire::Outbox::default();
+        outbox.open(1);
+        assert!(outbox.data(1, &out), "valid max-sized rewritten image must fit Outbox::data without repaint drop");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) const MAX_KITTY_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// 2 MiB raw -> ~2.67 MiB base64 (+ chunk framing), safely under `wire::MAX_PENDING` (4 MiB).
+pub(super) const MAX_KITTY_FILE_BYTES: usize = 2 * 1024 * 1024;
 const KITTY_CHUNK_B64_BYTES: usize = 4096;
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_PATH_APC_BYTES: usize = 64 * 1024;
@@ -276,7 +366,7 @@ impl Rewriter {
         std::mem::take(&mut self.buf)
     }
 
-    pub(super) fn push(&mut self, byte: u8) -> Option<RewriteOutcome> {
+    pub(super) fn push(&mut self, byte: u8, allowed_roots: &[PathBuf]) -> Option<RewriteOutcome> {
         match self.state {
             RewriteState::Idle => None,
             RewriteState::AwaitingG => {
@@ -321,7 +411,7 @@ impl Rewriter {
                 self.prev = byte;
                 if byte == b';' {
                     let header = &self.buf[3..self.buf.len() - 1];
-                    if header.split(|&b| b == b',').any(|f| f == b"t=f" || f == b"t=t") {
+                    if !allowed_roots.is_empty() && header.split(|&b| b == b',').any(|f| f == b"t=f" || f == b"t=t") {
                         self.state = RewriteState::Payload;
                         return None;
                     }
@@ -347,13 +437,13 @@ impl Rewriter {
                     self.buf.push(byte);
                     self.state = RewriteState::Idle;
                     self.prev = 0;
-                    return Some(rewrite_or_fallback(std::mem::take(&mut self.buf), 2));
+                    return Some(rewrite_or_fallback(std::mem::take(&mut self.buf), 2, allowed_roots));
                 }
                 if byte == 0x07 {
                     self.buf.push(byte);
                     self.state = RewriteState::Idle;
                     self.prev = 0;
-                    return Some(rewrite_or_fallback(std::mem::take(&mut self.buf), 1));
+                    return Some(rewrite_or_fallback(std::mem::take(&mut self.buf), 1, allowed_roots));
                 }
                 if matches!(byte, 0x18 | 0x1a) {
                     self.buf.push(byte);
@@ -387,17 +477,70 @@ impl Rewriter {
     }
 }
 
-fn should_unlink_temp_file(path: &Path) -> bool {
-    let Ok(canon_file) = std::fs::canonicalize(path) else { return false };
-    let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir()) else { return false };
-    if !canon_file.starts_with(&canon_tmp) {
-        return false;
-    }
+fn has_kitty_temp_name(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("tty-graphics-protocol"))
-        && canon_file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("tty-graphics-protocol"))
 }
 
-fn try_rewrite(seq: &[u8], term_len: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+fn is_authorized_path(canonical_file: &Path, allowed_roots: &[PathBuf]) -> bool {
+    allowed_roots
+        .iter()
+        .filter(|r| !r.as_os_str().is_empty())
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|root| root.is_dir())
+        .any(|root| canonical_file.starts_with(&root))
+}
+
+fn open_verified_regular_file(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > MAX_KITTY_FILE_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_KITTY_FILE_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return None;
+        }
+    }
+    Some((file, fmeta))
+}
+
+fn same_regular_file(path: &Path, opened_meta: &std::fs::Metadata) -> bool {
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else { return false };
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        lmeta.dev() == opened_meta.dev() && lmeta.ino() == opened_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opened_meta;
+        true
+    }
+}
+
+fn try_rewrite(seq: &[u8], term_len: usize, allowed_roots: &[PathBuf]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
     let body = seq.get(3..seq.len().checked_sub(term_len)?)?;
     let sep = body.iter().position(|&b| b == b';')?;
     let (header, payload) = (&body[..sep], &body[sep + 1..]);
@@ -446,16 +589,25 @@ fn try_rewrite(seq: &[u8], term_len: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     }
     let path_str = std::str::from_utf8(&path_bytes).ok()?;
     let path = Path::new(path_str);
+    let canonical_file = std::fs::canonicalize(path).ok()?;
+    if !is_authorized_path(&canonical_file, allowed_roots) {
+        return None;
+    }
+    if mode == TransmissionMode::Temp {
+        let canon_tmp = std::fs::canonicalize(std::env::temp_dir()).ok()?;
+        if !canonical_file.starts_with(&canon_tmp)
+            || !has_kitty_temp_name(path)
+            || !has_kitty_temp_name(&canonical_file)
+        {
+            return None;
+        }
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return None;
+        }
+    }
 
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_KITTY_FILE_BYTES as u64 {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let fmeta = file.metadata().ok()?;
-    if !fmeta.is_file() || fmeta.len() > MAX_KITTY_FILE_BYTES as u64 {
-        return None;
-    }
+    let (file, fmeta) = open_verified_regular_file(&canonical_file)?;
     let mut raw = Vec::with_capacity(fmeta.len() as usize);
     file.take(MAX_KITTY_FILE_BYTES as u64 + 1).read_to_end(&mut raw).ok()?;
     if raw.len() > MAX_KITTY_FILE_BYTES {
@@ -470,7 +622,7 @@ fn try_rewrite(seq: &[u8], term_len: usize) -> Option<(Vec<u8>, Vec<u8>)> {
         None => slice,
     };
 
-    if mode == TransmissionMode::Temp && should_unlink_temp_file(path) {
+    if mode == TransmissionMode::Temp && same_regular_file(path, &fmeta) {
         let _ = std::fs::remove_file(path);
     }
 
@@ -523,8 +675,8 @@ fn try_rewrite(seq: &[u8], term_len: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((out, first_frame))
 }
 
-fn rewrite_or_fallback(seq: Vec<u8>, term_len: usize) -> RewriteOutcome {
-    match try_rewrite(&seq, term_len) {
+fn rewrite_or_fallback(seq: Vec<u8>, term_len: usize, allowed_roots: &[PathBuf]) -> RewriteOutcome {
+    match try_rewrite(&seq, term_len, allowed_roots) {
         Some((bytes, first_frame)) => RewriteOutcome::Rewritten { bytes, first_frame },
         None => RewriteOutcome::CompletePassthrough { seq, st_terminated: term_len == 2 },
     }

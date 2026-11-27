@@ -37,6 +37,16 @@ pub struct Config {
     pub machine_timeout: Option<f64>,
     /// Optional UDP address (`host:port`) to serve QUIC connections on.
     pub quic_listen: Option<String>,
+    /// Optional TCP address (`host:port`) to serve direct pinned-TLS TCP connections on.
+    #[serde(default)]
+    pub tcp_listen: Option<String>,
+    /// Shared secret bearer token required (non-empty) to bind `quic_listen` or `tcp_listen`.
+    #[serde(default)]
+    pub quic_auth_token: Option<String>,
+    /// Explicit opt-in directory roots authorized for Kitty graphics `t=f`/`t=t` file rewriting.
+    /// Empty by default (rewriting disabled).
+    #[serde(default)]
+    pub kitty_file_rewrite_roots: Vec<String>,
     /// Rules controlling OSC 7577 resume and opt-in restart commands for kept terminals.
     #[serde(default)]
     pub resume_rules: Vec<ResumeRule>,
@@ -95,6 +105,14 @@ impl Config {
 
     pub fn history_bytes(&self) -> usize {
         (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
+    }
+
+    pub fn kitty_file_rewrite_roots(&self) -> Vec<std::path::PathBuf> {
+        self.kitty_file_rewrite_roots
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect()
     }
 }
 
@@ -215,5 +233,29 @@ allow = false
                 command: None,
             }
         );
+    }
+
+    #[test]
+    fn remote_listener_and_kitty_rewrite_config_defaults_and_parses() {
+        let def = Config::default();
+        assert_eq!(def.tcp_listen, None);
+        assert_eq!(def.quic_auth_token, None);
+        assert!(def.kitty_file_rewrite_roots.is_empty());
+        assert!(def.kitty_file_rewrite_roots().is_empty());
+
+        let cfg: Config = toml::from_str(
+            r#"
+quic_listen = "127.0.0.1:4433"
+tcp_listen = "127.0.0.1:4434"
+quic_auth_token = "secret-token"
+kitty_file_rewrite_roots = ["/tmp/kitty", ""]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.quic_listen.as_deref(), Some("127.0.0.1:4433"));
+        assert_eq!(cfg.tcp_listen.as_deref(), Some("127.0.0.1:4434"));
+        assert_eq!(cfg.quic_auth_token.as_deref(), Some("secret-token"));
+        assert_eq!(cfg.kitty_file_rewrite_roots, vec!["/tmp/kitty", ""]);
+        assert_eq!(cfg.kitty_file_rewrite_roots(), vec![std::path::PathBuf::from("/tmp/kitty")]);
     }
 }

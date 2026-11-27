@@ -166,6 +166,15 @@ fn plan_recovery(
     }
 }
 
+fn candidate_argv(t: &Terminal) -> &[String] {
+    t.foreground
+        .as_ref()
+        .map(|f| f.argv.as_slice())
+        .filter(|a| !a.is_empty())
+        .or_else(|| (!t.last_foreground_argv.is_empty()).then_some(t.last_foreground_argv.as_slice()))
+        .unwrap_or(&t.argv)
+}
+
 impl Core {
     pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
         let t = st.reg.terminals.get_mut(&id).expect("failed spawn");
@@ -242,8 +251,7 @@ impl Core {
                 .take()
                 .filter(|_| resume.is_some())
                 .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd));
-            let candidate_argv =
-                t.foreground.as_ref().map(|f| f.argv.as_slice()).filter(|a| !a.is_empty()).unwrap_or(&t.argv);
+            let candidate_argv = candidate_argv(t);
             let plan = plan_recovery(&self.paths.state, &resume_rules, attempt, candidate_argv, &cwd, &shell);
             let resuming = plan.resuming;
             let (env, scope) = crate::api::terminal_env(&self, id, &plan.cwd, env, resume.as_ref());
@@ -413,6 +421,63 @@ mod tests {
         assert_eq!(overridden.cwd, "/home/u/work/app");
         assert!(overridden.resuming);
         assert!(!dir.join(launch_name).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lost_kept_terminal_matches_non_osc_resume_rule_using_preserved_foreground_argv() {
+        let mut reg = Registry::default();
+        let id = reg
+            .create(
+                NewTerminal {
+                    argv: vec!["bash".into()],
+                    cwd: "/start".into(),
+                    keep: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        {
+            let t = reg.terminals.get_mut(&id).unwrap();
+            t.pid = Some(42);
+            t.foreground = Some(crate::foreground::Foreground {
+                pid: 77,
+                name: "nvim".into(),
+                argv: vec!["nvim".into(), "--clean".into(), "notes.md".into()],
+                cwd: "/home/u/work".into(),
+            });
+        }
+        reg.finish(id, None, None, "holder_lost", 500);
+        let t = &reg.terminals[&id];
+        assert!(t.foreground.is_none());
+        assert_eq!(t.last_foreground_argv, vec!["nvim", "--clean", "notes.md"]);
+
+        let rules = vec![
+            ResumeRule {
+                program: Some("nvim".into()),
+                cwd_prefix: Some("/home/u/work".into()),
+                args_contains: Some("--clean".into()),
+                allow: true,
+                command: Some(vec!["nvim".into(), "-S".into()]),
+                ..Default::default()
+            },
+            ResumeRule { allow: false, ..Default::default() },
+        ];
+        let dir = crate::test_tmp().join(format!("hc-kept-fg-argv-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan = plan_recovery(
+            &dir,
+            &rules,
+            None,
+            candidate_argv(t),
+            t.last_cwd.as_deref().unwrap_or(&t.cwd),
+            &["bash".into()],
+        );
+        assert!(plan.resuming);
+        assert_eq!(plan.argv, vec!["nvim", "-S"]);
+        assert_eq!(plan.term_argv, vec!["nvim", "-S"]);
+        assert_eq!(plan.cwd, "/home/u/work");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

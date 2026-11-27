@@ -4,6 +4,7 @@
 //! unit-tested without a window system.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Termios flag bit 0: ECHO is enabled on the remote PTY.
 pub const FLAG_ECHO: u8 = 1;
@@ -12,6 +13,10 @@ pub const FLAG_ICANON: u8 = 2;
 
 /// Maximum input bytes buffered during a transient disconnect (4 KiB).
 pub const MAX_DISCONNECT_BUFFER: usize = 4096;
+/// Maximum age for an acknowledged prediction that has not yet been rendered on the grid.
+pub const STALE_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum acknowledged-but-unrendered predictions retained before expiring stale entries.
+const MAX_ACKED_PENDING: usize = 64;
 
 /// Decoded remote PTY termios flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +65,13 @@ pub struct PredictedCell {
     pub ch: char,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPrediction {
+    seq: u64,
+    op: PredictedOp,
+    acked_at: Option<Instant>,
+}
+
 /// Local echo predictor + bounded disconnect input buffer.
 pub struct Predictor {
     is_remote: bool,
@@ -69,8 +81,8 @@ pub struct Predictor {
     ack_seq: u64,
     /// Anchor `(col, row)` where the current predicted run began.
     origin: Option<(u16, u16)>,
-    /// Pending unconfirmed operations with their assigned input sequence numbers.
-    pending: VecDeque<(u64, PredictedOp)>,
+    /// Pending unrendered operations with their assigned input sequence numbers.
+    pending: VecDeque<PendingPrediction>,
     /// Bounded 4 KiB buffer for keystrokes typed while temporarily disconnected.
     disconnect_buf: Vec<u8>,
 }
@@ -87,6 +99,16 @@ impl Predictor {
             pending: VecDeque::new(),
             disconnect_buf: Vec::new(),
         }
+    }
+
+    /// Resets stream-scoped sequence & prediction state when attaching to a new core/channel,
+    /// while keeping `disconnect_buf` intact for replay after attach.
+    pub fn reset_for_core(&mut self, server_supports_regina_echo: bool) {
+        self.server_supports_regina_echo = server_supports_regina_echo;
+        self.flags = PtyFlags::default();
+        self.next_seq = 1;
+        self.ack_seq = 0;
+        self.clear_predictions();
     }
 
     /// Whether local echo prediction is currently permitted.
@@ -136,7 +158,7 @@ impl Predictor {
                 // Erasing into unpredicted server text: clear predictions and let server paint.
                 self.clear_predictions();
             } else {
-                self.pending.push_back((seq, PredictedOp::Backspace));
+                self.pending.push_back(PendingPrediction { seq, op: PredictedOp::Backspace, acked_at: None });
             }
             return seq;
         }
@@ -167,31 +189,66 @@ impl Predictor {
             return seq;
         }
 
-        self.pending.push_back((seq, PredictedOp::Char(ch)));
+        self.pending.push_back(PendingPrediction { seq, op: PredictedOp::Char(ch), acked_at: None });
         seq
     }
 
     /// Updates remote PTY termios flags and ack sequence from `Stream::PtyState`.
     /// Immediately suppresses and clears predictions if `!flags.echo` or `!flags.icanon`.
+    /// Predicted cells stay visible until authoritative output arrives in `reconcile_grid` /
+    /// `reconcile_output`, using `ack_seq` only to bound/expire stale un-rendered predictions.
     pub fn on_pty_state(&mut self, flags_bits: u8, ack_seq: u64) {
+        self.on_pty_state_at(flags_bits, ack_seq, Instant::now());
+    }
+
+    pub fn on_pty_state_at(&mut self, flags_bits: u8, ack_seq: u64, now: Instant) {
         self.flags = PtyFlags::from_bits(flags_bits);
         self.ack_seq = self.ack_seq.max(ack_seq);
         if !self.flags.echo || !self.flags.icanon {
             self.clear_predictions();
             return;
         }
-        while self.pending.front().is_some_and(|(seq, _)| *seq <= self.ack_seq) {
-            let Some((_, op)) = self.pending.pop_front() else { break };
-            if let Some((col, row)) = self.origin {
-                match op {
-                    PredictedOp::Char(_) => self.origin = Some((col.saturating_add(1), row)),
-                    PredictedOp::Backspace => self.origin = Some((col.saturating_sub(1), row)),
-                }
+        let mut acked_count = 0usize;
+        for entry in &mut self.pending {
+            if entry.seq <= self.ack_seq {
+                entry.acked_at.get_or_insert(now);
+                acked_count += 1;
             }
         }
-        if self.pending.is_empty() {
-            self.origin = None;
+        if acked_count > MAX_ACKED_PENDING {
+            self.clear_predictions();
         }
+    }
+
+    /// Expires stale acknowledged predictions whose output has not materialized within `max_age`.
+    /// Returns `true` if predictions were cleared.
+    pub fn expire_stale_at(&mut self, now: Instant, max_age: Duration) -> bool {
+        if self
+            .pending
+            .front()
+            .and_then(|p| p.acked_at)
+            .is_some_and(|acked| now.saturating_duration_since(acked) >= max_age)
+        {
+            self.clear_predictions();
+            return true;
+        }
+        false
+    }
+
+    pub fn expire_stale(&mut self) -> bool {
+        self.expire_stale_at(Instant::now(), STALE_ACK_TIMEOUT)
+    }
+
+    /// Reconciles predictions against authoritative output bytes/cells and expires stale
+    /// acknowledged predictions.
+    pub fn reconcile_output<F>(&mut self, cursor: (u16, u16), cell_at: F) -> bool
+    where
+        F: FnMut(u16, u16) -> Option<char>,
+    {
+        let before = self.pending.len();
+        self.reconcile_grid(cursor, cell_at);
+        self.expire_stale();
+        self.pending.len() != before
     }
 
     /// Silently reconciles pending predictions against the authoritative terminal
@@ -241,9 +298,9 @@ impl Predictor {
         let remaining_target = predicted.len() - advanced;
         let mut net = 0usize;
         let mut to_pop = 0usize;
-        for (_, op) in &self.pending {
+        for entry in &self.pending {
             to_pop += 1;
-            match op {
+            match entry.op {
                 PredictedOp::Char(_) => net += 1,
                 PredictedOp::Backspace => net = net.saturating_sub(1),
             }
@@ -264,8 +321,8 @@ impl Predictor {
     /// Computes the net visible predicted characters starting from `origin`.
     pub fn predicted_chars(&self) -> Vec<char> {
         let mut chars = Vec::new();
-        for (_, op) in &self.pending {
-            match *op {
+        for entry in &self.pending {
+            match entry.op {
                 PredictedOp::Char(c) => chars.push(c),
                 PredictedOp::Backspace => {
                     chars.pop();
@@ -493,5 +550,58 @@ mod tests {
         let flushed = p.take_disconnect_buffer();
         assert_eq!(flushed.len(), MAX_DISCONNECT_BUFFER);
         assert_eq!(p.disconnect_buffer_len(), 0);
+    }
+
+    #[test]
+    fn ack_seq_keeps_predictions_visible_until_output_renders_and_expires_stale() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(4, 1);
+        let seq1 = p.on_input(b"h", &ctx);
+        let seq2 = p.on_input(b"i", &ctx);
+        assert_eq!((seq1, seq2), (1, 2));
+
+        // PTY_STATE acks seq=2 before echoed bytes arrive: cells must NOT disappear!
+        let t0 = Instant::now();
+        p.on_pty_state_at(FLAG_ECHO | FLAG_ICANON, 2, t0);
+        let (cells, cursor) = p.overlay(&ctx).unwrap();
+        assert_eq!(
+            cells,
+            vec![
+                PredictedCell { col: 4, row: 1, ch: 'h' },
+                PredictedCell { col: 5, row: 1, ch: 'i' },
+            ]
+        );
+        assert_eq!(cursor, (6, 1));
+
+        // Echoed bytes arrive -> reconcile_grid consumes matching prefix silently.
+        p.reconcile_grid((5, 1), |col, row| (row == 1 && col == 4).then_some('h'));
+        let (cells, cursor) = p.overlay(&active_ctx(5, 1)).unwrap();
+        assert_eq!(cells, vec![PredictedCell { col: 5, row: 1, ch: 'i' }]);
+        assert_eq!(cursor, (6, 1));
+
+        // Before stale timeout elapses, remaining acked prediction stays visible.
+        assert!(!p.expire_stale_at(t0 + Duration::from_millis(500), STALE_ACK_TIMEOUT));
+        assert!(p.has_predictions());
+
+        // Past STALE_ACK_TIMEOUT, un-rendered acked prediction is expired cleanly.
+        assert!(p.expire_stale_at(t0 + STALE_ACK_TIMEOUT, STALE_ACK_TIMEOUT));
+        assert!(!p.has_predictions());
+    }
+
+    #[test]
+    fn reset_for_core_resets_sequence_and_flags_while_keeping_disconnect_buffer() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(0, 0);
+        assert_eq!(p.on_input(b"a", &ctx), 1);
+        p.buffer_disconnect(b"queued");
+        assert!(p.has_predictions());
+
+        p.reset_for_core(false);
+        assert!(!p.has_predictions());
+        assert_eq!(p.flags(), PtyFlags::default());
+        assert_eq!(p.disconnect_buffer_len(), 6);
+
+        p.reset_for_core(true);
+        assert_eq!(p.on_input(b"b", &ctx), 1, "sequence restarts at 1 on new core/channel");
     }
 }

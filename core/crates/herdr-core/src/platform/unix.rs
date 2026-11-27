@@ -692,6 +692,7 @@ pub enum PtyReady {
 
 /// Cancels blocked IO when the holder releases the terminal, even if a
 /// detached program keeps its slave open.
+#[derive(Debug)]
 pub struct PtyIo {
     master: File,
     stop: Stream,
@@ -802,10 +803,11 @@ impl PtyIdleReactor {
     }
 
     /// Parks `io` for terminal `id` until its PTY becomes readable/closed or stop is signaled.
-    pub fn park(&self, id: u32, io: PtyIo) -> io::Result<()> {
+    /// Returns ownership of `io` if registration fails or the reactor is stopped.
+    pub fn park(&self, id: u32, io: PtyIo) -> Result<(), (PtyIo, io::Error)> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.stopped {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "reactor stopped"));
+            return Err((io, io::Error::new(io::ErrorKind::BrokenPipe, "reactor stopped")));
         }
         if let Some(old) = st.parked.remove(&id) {
             st.by_token.remove(&old.master_token);
@@ -817,10 +819,12 @@ impl PtyIdleReactor {
         let stop_token = Self::alloc_token(&mut st);
         let master_fd = io.master.as_raw_fd();
         let stop_fd = io.stop.as_raw_fd();
-        self.poller.add(master_fd, master_token)?;
+        if let Err(err) = self.poller.add(master_fd, master_token) {
+            return Err((io, err));
+        }
         if let Err(err) = self.poller.add(stop_fd, stop_token) {
             self.poller.del(master_fd);
-            return Err(err);
+            return Err((io, err));
         }
         st.by_token.insert(master_token, id);
         st.by_token.insert(stop_token, id);
@@ -863,17 +867,28 @@ impl PtyIdleReactor {
         }
     }
 
-    /// Signals any blocked `wait` caller to exit and drops parked handles.
-    pub fn stop(&self) {
+    /// Drains all parked PTYs and marks the reactor stopped so later `park` calls return `Err((io, ...))`.
+    pub fn drain_and_stop(&self) -> Vec<(u32, PtyIo)> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.stopped = true;
-        for (_, parked) in st.parked.drain() {
-            self.poller.del(parked.io.master.as_raw_fd());
-            self.poller.del(parked.io.stop.as_raw_fd());
-        }
+        let drained: Vec<(u32, PtyIo)> = st
+            .parked
+            .drain()
+            .map(|(id, parked)| {
+                self.poller.del(parked.io.master.as_raw_fd());
+                self.poller.del(parked.io.stop.as_raw_fd());
+                (id, parked.io)
+            })
+            .collect();
         st.by_token.clear();
         drop(st);
         self.poller.wake();
+        drained
+    }
+
+    /// Signals any blocked `wait` caller to exit and drops parked handles.
+    pub fn stop(&self) {
+        drop(self.drain_and_stop());
     }
 
     #[cfg(test)]
@@ -1521,5 +1536,49 @@ mod pty_reactor_tests {
 
         reactor.stop();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn park_failure_and_drain_and_stop_preserve_pty_io_ownership() {
+        let reactor = PtyIdleReactor::new().unwrap();
+        let (r1, mut w1) = make_pipe().unwrap();
+        let (stop1, _stop1_tx) = Stream::pair().unwrap();
+        reactor.park(1, PtyIo { master: r1, stop: stop1 }).unwrap();
+        assert_eq!(reactor.parked_count(), 1);
+
+        let mut drained = reactor.drain_and_stop();
+        assert_eq!(reactor.parked_count(), 0);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, 1);
+
+        w1.write_all(b"still-readable").unwrap();
+        let mut buf = [0u8; 32];
+        let n = drained[0].1.try_read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"still-readable");
+
+        let (r2, mut w2) = make_pipe().unwrap();
+        let (stop2, _stop2_tx) = Stream::pair().unwrap();
+        let (mut returned, err) = reactor.park(2, PtyIo { master: r2, stop: stop2 }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        w2.write_all(b"fallback").unwrap();
+        let n = returned.try_read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"fallback");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn park_epoll_add_failure_rolls_back_and_returns_pty_io() {
+        let reactor = PtyIdleReactor::new().unwrap();
+        let (r1, mut w1) = make_pipe().unwrap();
+        let (stop1, _stop1_tx) = Stream::pair().unwrap();
+        reactor.poller.add(stop1.as_raw_fd(), 999).unwrap();
+
+        let (mut returned, _err) = reactor.park(1, PtyIo { master: r1, stop: stop1 }).unwrap_err();
+        assert_eq!(reactor.parked_count(), 0);
+        w1.write_all(b"recovered").unwrap();
+        let mut buf = [0u8; 16];
+        let n = returned.try_read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"recovered");
+        reactor.poller.del(returned.stop.as_raw_fd());
     }
 }

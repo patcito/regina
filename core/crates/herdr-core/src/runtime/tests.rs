@@ -209,6 +209,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
                 exit: None,
                 raw_offset: 0,
                 saved_offset: 0,
+                termios_flags: None,
             }],
         };
         successor.adopt(&mut st, &welcome, HashMap::new());
@@ -547,7 +548,7 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
         id
     };
-    let held = proto::HeldTerminal { id, pid: 0, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0 };
+    let held = proto::HeldTerminal { id, pid: 0, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0, termios_flags: None };
     let welcome = proto::Welcome {
         version: proto::VERSION,
         instance: "fake".into(),
@@ -761,6 +762,7 @@ fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<Value> {
             exit: None,
             raw_offset: 0,
             saved_offset: 0,
+            termios_flags: None,
         }],
     };
     {

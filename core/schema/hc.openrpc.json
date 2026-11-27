@@ -356,6 +356,20 @@
             },
             "type": "array"
           },
+          "quic_addr": {
+            "description": "Optional QUIC UDP address advertised by this core.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quic_cert_sha256": {
+            "description": "Optional pinned SHA-256 fingerprint of this core's QUIC Ed25519 certificate.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "version": {
             "type": "string"
           }
@@ -552,6 +566,20 @@
             "description": "What this core calls it: `rohan` in `rohan/t7`.",
             "type": "string"
           },
+          "quic_addr": {
+            "description": "Optional QUIC UDP address (`host:port`) for low-latency transport.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quic_cert_sha256": {
+            "description": "Optional pinned SHA-256 fingerprint of the remote QUIC certificate.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "description": "The hc session there (null: its default).",
             "type": [
@@ -631,6 +659,20 @@
           "name": {
             "description": "What this core calls it: `rohan` in `rohan/t7`.",
             "type": "string"
+          },
+          "quic_addr": {
+            "description": "Optional QUIC UDP address (`host:port`) for low-latency transport.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quic_cert_sha256": {
+            "description": "Optional pinned SHA-256 fingerprint of the remote QUIC certificate.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "session": {
             "description": "The hc session there (null: its default).",
@@ -1155,6 +1197,20 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "quic_addr": {
+            "description": "Optional QUIC UDP address advertised by this core.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quic_cert_sha256": {
+            "description": "Optional pinned SHA-256 fingerprint of this core's QUIC Ed25519 certificate.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "uptime_ms": {
             "format": "uint64",
@@ -4108,6 +4164,30 @@
           "required": false,
           "schema": {
             "description": "What to call it here (default: the target's host).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional QUIC UDP address (`host:port`) for low-latency transport.",
+          "name": "quic_addr",
+          "required": false,
+          "schema": {
+            "description": "Optional QUIC UDP address (`host:port`) for low-latency transport.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional SHA-256 fingerprint of the remote QUIC certificate.",
+          "name": "quic_cert_sha256",
+          "required": false,
+          "schema": {
+            "description": "Optional SHA-256 fingerprint of the remote QUIC certificate.",
             "type": [
               "string",
               "null"

@@ -270,20 +270,24 @@ pub struct TcpTlsServer {
     local_addr: SocketAddr,
     identity: Identity,
     server_config: Arc<rustls::ServerConfig>,
+    auth_token: Arc<str>,
 }
 
 impl TcpTlsServer {
     /// Binds a pinned-TLS TCP server on `addr`, loading or generating its Ed25519 cert in `state_dir`.
-    pub async fn bind(addr: SocketAddr, state_dir: &Path) -> io::Result<Self> {
+    /// Requires a non-empty `auth_token` of at least 16 characters.
+    pub async fn bind(addr: SocketAddr, state_dir: &Path, auth_token: &str) -> io::Result<Self> {
+        cert::validate_auth_token(Some(auth_token))?;
         let identity = cert::load_or_generate(state_dir)?;
-        Self::bind_with_identity(addr, identity).await
+        Self::bind_with_identity(addr, identity, auth_token).await
     }
 
-    pub async fn bind_with_identity(addr: SocketAddr, identity: Identity) -> io::Result<Self> {
+    pub async fn bind_with_identity(addr: SocketAddr, identity: Identity, auth_token: &str) -> io::Result<Self> {
+        let auth_token = cert::validate_auth_token(Some(auth_token))?;
         let server_config = server_tls_config(&identity)?;
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        Ok(Self { listener, local_addr, identity, server_config })
+        Ok(Self { listener, local_addr, identity, server_config, auth_token: Arc::from(auth_token) })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -294,22 +298,48 @@ impl TcpTlsServer {
         &self.identity.sha256
     }
 
-    /// Accepts one incoming TCP connection and completes the TLS 1.3 handshake.
+    /// Accepts one incoming TCP connection, completes the TLS 1.3 handshake,
+    /// and verifies the pre-RPC bearer token preamble before returning the stream.
     pub async fn accept(&self) -> io::Result<(TcpTlsStream, SocketAddr)> {
+        let (tcp, peer) = self.listener.accept().await?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut stream = accept_tls_stream(tcp, self.server_config.clone()).await?;
+            if let Err(e) = cert::read_and_verify_auth_preamble(&mut stream, &self.auth_token).await {
+                let _ = stream.shutdown().await;
+                return Err(e);
+            }
+            Ok((stream, peer))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS-TCP handshake/auth timed out"))?
+    }
+
+    #[cfg(test)]
+    async fn accept_tls_only(&self) -> io::Result<(TcpTlsStream, SocketAddr)> {
         let (tcp, peer) = self.listener.accept().await?;
         let stream = accept_tls_stream(tcp, self.server_config.clone()).await?;
         Ok((stream, peer))
     }
 
-    /// Runs the accept loop, wiring each accepted TLS-TCP stream into `Core`.
+    /// Runs the accept loop, authenticating each TLS-TCP stream before wiring it into `Core`.
     pub async fn run(self, core: Arc<Core>) {
         loop {
             match self.listener.accept().await {
                 Ok((tcp, _peer)) => {
                     let core = core.clone();
                     let cfg = self.server_config.clone();
+                    let auth_token = self.auth_token.clone();
                     tokio::spawn(async move {
-                        match tokio::time::timeout(HANDSHAKE_TIMEOUT, accept_tls_stream(tcp, cfg)).await {
+                        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                            let mut stream = accept_tls_stream(tcp, cfg).await?;
+                            if let Err(e) = cert::read_and_verify_auth_preamble(&mut stream, &auth_token).await {
+                                let _ = stream.shutdown().await;
+                                return Err(e);
+                            }
+                            Ok(stream)
+                        })
+                        .await;
+                        match accepted {
                             Ok(Ok(stream)) => {
                                 let (read, write) = tokio::io::split(stream);
                                 let wire_conn = Arc::new(Conn::default());
@@ -318,10 +348,10 @@ impl TcpTlsServer {
                                 }
                             }
                             Ok(Err(e)) => {
-                                let _ = writeln!(io::stderr(), "core: tcp-tls handshake failed: {e}");
+                                let _ = writeln!(io::stderr(), "core: tcp-tls handshake/auth failed: {e}");
                             }
                             Err(_) => {
-                                let _ = writeln!(io::stderr(), "core: tcp-tls handshake timed out");
+                                let _ = writeln!(io::stderr(), "core: tcp-tls handshake/auth timed out");
                             }
                         }
                     });
@@ -358,12 +388,21 @@ pub struct TcpTlsDialed {
 }
 
 /// Dials a remote TLS-TCP core endpoint, verifies its pinned SHA-256 cert,
-/// and performs the `hello` JSON-RPC handshake.
-pub async fn dial_framed(addr: &str, cert_sha256: &str, hello: Value) -> Result<TcpTlsDialed, RpcError> {
+/// authenticates with `auth_token`, and performs the `hello` JSON-RPC handshake.
+pub async fn dial_framed(
+    addr: &str,
+    cert_sha256: &str,
+    auth_token: &str,
+    hello: Value,
+) -> Result<TcpTlsDialed, RpcError> {
     let stream = dial_tcp_tls(addr, cert_sha256)
         .await
         .map_err(|e| RpcError::new("unreachable", format!("TLS-TCP connect to {addr} failed: {e}"), ""))?;
     let (recv, mut send) = tokio::io::split(stream);
+
+    cert::write_auth_preamble(&mut send, auth_token)
+        .await
+        .map_err(|e| RpcError::new("unreachable", format!("TLS-TCP auth write failed: {e}"), ""))?;
 
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
@@ -583,21 +622,41 @@ impl TransportSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::CoreInfo;
+    use crate::paths::Paths;
     use crate::wire::LinkHealth;
     use std::net::{IpAddr, Ipv4Addr};
+
+    const TEST_AUTH_TOKEN: &str = "regina-tcp-test-auth-token-1234";
+
+    #[tokio::test]
+    async fn tcp_tls_server_refuses_missing_or_short_auth_token() {
+        let id = cert::generate().unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        for bad in ["", "   ", "short-token-123"] {
+            assert!(
+                TcpTlsServer::bind_with_identity(addr, id.clone(), bad).await.is_err(),
+                "token {bad:?} must be refused"
+            );
+        }
+        assert!(TcpTlsServer::bind_with_identity(addr, id, TEST_AUTH_TOKEN).await.is_ok());
+    }
 
     #[tokio::test]
     async fn pinned_tls_tcp_handshake_and_pin_mismatch_rejection() {
         let id = cert::generate().unwrap();
-        let server =
-            TcpTlsServer::bind_with_identity(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), id.clone())
-                .await
-                .unwrap();
+        let server = TcpTlsServer::bind_with_identity(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            id.clone(),
+            TEST_AUTH_TOKEN,
+        )
+        .await
+        .unwrap();
         let addr = server.local_addr();
 
         let server_task = tokio::spawn(async move {
             // First client fails verification; second client completes handshake.
-            let _ = server.accept().await;
+            let _ = server.accept_tls_only().await;
             let (mut stream, _) = server.accept().await.unwrap();
             stream.write_all(b"ok").await.unwrap();
             stream.shutdown().await.unwrap();
@@ -609,6 +668,7 @@ mod tests {
 
         let mut good = dial_tcp_tls(addr, &id.sha256).await.unwrap();
         assert_eq!(good.alpn_protocol(), Some(super::super::ALPN));
+        cert::write_auth_preamble(&mut good, TEST_AUTH_TOKEN).await.unwrap();
         let mut reply = [0u8; 2];
         tokio::io::AsyncReadExt::read_exact(&mut good, &mut reply).await.unwrap();
         assert_eq!(&reply, b"ok");
@@ -619,10 +679,13 @@ mod tests {
     #[tokio::test]
     async fn pinned_tls_tcp_bidirectional_round_trip() {
         let id = cert::generate().unwrap();
-        let server =
-            TcpTlsServer::bind_with_identity(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), id.clone())
-                .await
-                .unwrap();
+        let server = TcpTlsServer::bind_with_identity(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            id.clone(),
+            TEST_AUTH_TOKEN,
+        )
+        .await
+        .unwrap();
         let addr = server.local_addr();
 
         let server_task = tokio::spawn(async move {
@@ -637,7 +700,8 @@ mod tests {
             write.shutdown().await.unwrap();
         });
 
-        let stream = dial_tcp_tls(addr, &id.sha256).await.unwrap();
+        let mut stream = dial_tcp_tls(addr, &id.sha256).await.unwrap();
+        cert::write_auth_preamble(&mut stream, TEST_AUTH_TOKEN).await.unwrap();
         let (mut read, mut write) = tokio::io::split(stream);
         let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
         write.write_all(&payload).await.unwrap();
@@ -649,6 +713,57 @@ mod tests {
         assert_eq!(echoed, expected);
 
         tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_tls_server_rejects_unauthenticated_clients_and_accepts_valid_token() {
+        let root = crate::test_tmp().join(format!("regina-tcp-auth-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "tcp-test".into(), name: "tcp-test".into() }).unwrap();
+        let id = cert::generate().unwrap();
+        let server = TcpTlsServer::bind_with_identity(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            id.clone(),
+            TEST_AUTH_TOKEN,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let srv_task = tokio::spawn(server.run(core));
+
+        // 1. Unauthenticated raw TLS client sending hello JSON-RPC directly is immediately rejected.
+        let mut raw = dial_tcp_tls(addr, &id.sha256).await.unwrap();
+        raw.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        raw.flush().await.unwrap();
+        let mut reply = Vec::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_end(&mut raw, &mut reply),
+        )
+        .await
+        .unwrap();
+        assert!(read_res.is_err() || reply.is_empty(), "unauthenticated TCP-TLS RPC must be rejected: {reply:?}");
+
+        // 2. Wrong auth token via dial_framed is rejected.
+        let wrong = dial_framed(&addr.to_string(), &id.sha256, "wrong-tcp-token-123456", json!({})).await;
+        assert!(wrong.is_err(), "wrong TCP-TLS auth token must be rejected");
+
+        // 3. Valid auth token via dial_framed succeeds.
+        let dialed = dial_framed(&addr.to_string(), &id.sha256, TEST_AUTH_TOKEN, json!({"framed": true}))
+            .await
+            .expect("valid TCP-TLS auth token must succeed");
+        assert_eq!(dialed.hello["core"]["id"], "tcp-test");
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

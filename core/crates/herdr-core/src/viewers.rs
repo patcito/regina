@@ -43,8 +43,8 @@ pub struct Viewer {
     /// An unfinished sequence exceeded continuation tracking; skip its tail.
     pub(crate) recovering: bool,
     answers: crate::relay::Answers,
-    /// Highest `INPUT_SEQ` sequence number received from this viewer.
-    last_input_seq: u64,
+    /// Contiguous ordered delivery ledger for `INPUT_SEQ` across stream 0 & datagrams.
+    input_ledger: crate::quic::proto::SeqLedger,
     /// Last `(termios_flags, ack_seq)` sent in a `PTY_STATE` frame.
     last_sent_pty_state: Option<(u8, u64)>,
 }
@@ -99,7 +99,7 @@ impl Core {
             display: req.display,
             recovering,
             answers: Default::default(),
-            last_input_seq: 0,
+            input_ledger: Default::default(),
             last_sent_pty_state: None,
         });
         if !req.observe {
@@ -119,14 +119,10 @@ impl Core {
                 let size = [t.cols.to_le_bytes(), t.rows.to_le_bytes()].concat();
                 out.resize(channel, &size);
             }
-            if let Some(flags) = initial_flags {
-                out.control(crate::wire::encode(
-                    channel,
-                    crate::wire::PTY_STATE,
-                    &crate::wire::encode_pty_state(flags, 0),
-                ));
-            }
             out.data(channel, &paint);
+            if let Some(flags) = initial_flags {
+                out.pty_state(channel, flags, 0);
+            }
         });
         Ok(channel)
     }
@@ -225,21 +221,17 @@ impl Core {
             } else {
                 &out
             };
+            let applied_seq = v.input_ledger.applied_seq();
             let send_pty_state =
-                !out.is_empty() && v.last_input_seq > 0 && v.last_sent_pty_state != Some((termios_flags, v.last_input_seq));
+                !out.is_empty() && applied_seq > 0 && v.last_sent_pty_state != Some((termios_flags, applied_seq));
             if send_pty_state {
-                v.last_sent_pty_state = Some((termios_flags, v.last_input_seq));
+                v.last_sent_pty_state = Some((termios_flags, applied_seq));
             }
             v.conn.with(|ob| {
                 if !ob.data(v.channel, bytes) {
-                    behind.push(index);
-                }
-                if send_pty_state {
-                    ob.control(crate::wire::encode(
-                        v.channel,
-                        crate::wire::PTY_STATE,
-                        &crate::wire::encode_pty_state(termios_flags, v.last_input_seq),
-                    ));
+                    behind.push((index, send_pty_state.then_some((termios_flags, applied_seq))));
+                } else if send_pty_state {
+                    ob.pty_state(v.channel, termios_flags, applied_seq);
                 }
             });
         }
@@ -247,11 +239,14 @@ impl Core {
             let paint = first_paint(st, id, 0);
             let recovering = st.screens[&id].continuation().is_none();
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
-            for index in behind {
+            for (index, pty_state) in behind {
                 let v = &mut viewers[index];
                 v.recovering = recovering;
                 v.conn.with(|ob| {
                     ob.data(v.channel, &paint);
+                    if let Some((flags, ack_seq)) = pty_state {
+                        ob.pty_state(v.channel, flags, ack_seq);
+                    }
                 });
             }
         }
@@ -332,13 +327,17 @@ impl Core {
 
     pub fn viewer_input(&self, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
         let mut st = self.lock();
+        self.viewer_input_locked(&mut st, conn, channel, bytes, automatic);
+    }
+
+    fn viewer_input_locked(&self, st: &mut State, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
         let id = if automatic {
-            Self::viewer(&mut st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
+            Self::viewer(st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
         } else {
-            self.touch(&mut st, conn, channel, |_| {})
+            self.touch(st, conn, channel, |_| {})
         };
         if let Some(id) = id {
-            let (bytes, answered) = Self::viewer(&mut st, conn, channel).unwrap().1.answers.input(bytes, automatic);
+            let (bytes, answered) = Self::viewer(st, conn, channel).unwrap().1.answers.input(bytes, automatic);
             let mut now = Vec::new();
             let mut from = 0;
             let viewer = Some((conn, channel));
@@ -357,15 +356,21 @@ impl Core {
         }
     }
 
-    /// Sequenced human input (`INPUT_SEQ`): tracks `last_input_seq` per viewer for echo reconciliation.
-    pub fn viewer_input_seq(&self, conn: &Arc<Conn>, channel: u32, seq: u64, bytes: &[u8]) {
-        {
-            let mut st = self.lock();
-            if let Some((_, v)) = Self::viewer(&mut st, conn, channel) {
-                v.last_input_seq = v.last_input_seq.max(seq);
-            }
+    /// Sequenced human input (`INPUT_SEQ` / `KeyDatagram`): enforces the contiguous
+    /// ordered delivery ledger across transports and returns `(termios_flags, applied_seq)`.
+    pub fn viewer_input_seq(&self, conn: &Arc<Conn>, channel: u32, seq: u64, bytes: &[u8]) -> Option<(u8, u64)> {
+        let mut st = self.lock();
+        let (id, ready) = {
+            let (id, v) = Self::viewer(&mut st, conn, channel)?;
+            let ready = v.input_ledger.accept(seq, bytes);
+            (id, ready)
+        };
+        for (_, ready_bytes) in ready {
+            self.viewer_input_locked(&mut st, conn, channel, &ready_bytes, false);
         }
-        self.viewer_input(conn, channel, bytes, false);
+        let flags = st.termios_flags.get(&id).copied().unwrap_or(0);
+        let applied_seq = Self::viewer(&mut st, conn, channel).map_or(0, |(_, v)| v.input_ledger.applied_seq());
+        Some((flags, applied_seq))
     }
 
     /// Returns the last known PTY termios flags for the terminal attached to `(conn, channel)`.
@@ -375,17 +380,17 @@ impl Core {
         st.termios_flags.get(&id).copied().unwrap_or(0)
     }
 
-    /// Emits `PTY_STATE` to every viewer of terminal `id` when its termios flags change.
+    /// Emits `PTY_STATE` in-order to every viewer of terminal `id` when its termios flags change.
     pub fn termios_changed(&self, st: &mut State, id: u32, flags: u8) {
         for v in st.viewers.get_mut(&id).into_iter().flatten() {
-            let state = (flags, v.last_input_seq);
+            let ack_seq = v.input_ledger.applied_seq();
+            let state = (flags, ack_seq);
             if v.last_sent_pty_state == Some(state) {
                 continue;
             }
             v.last_sent_pty_state = Some(state);
-            let payload = crate::wire::encode_pty_state(flags, v.last_input_seq);
             v.conn.with(|ob| {
-                ob.control(crate::wire::encode(v.channel, crate::wire::PTY_STATE, &payload));
+                ob.pty_state(v.channel, flags, ack_seq);
             });
         }
     }
@@ -597,4 +602,89 @@ fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
         paint.extend(status.encode(rid).as_bytes());
     }
     paint
+}
+
+#[cfg(test)]
+mod regina_tests {
+    use super::*;
+    use crate::wire;
+
+    #[test]
+    fn viewer_input_seq_enforces_contiguous_ordering_and_duplicate_protection() {
+        let root = crate::test_tmp().join(format!("hc-seq-ledger-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let id = {
+            let mut st = core.lock();
+            let id = st
+                .reg
+                .create(
+                    crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                    0,
+                )
+                .unwrap();
+            st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 20));
+            st.termios_flags.insert(id, 3);
+            id
+        };
+        let v1 = Arc::new(Conn::default());
+        let v2 = Arc::new(Conn::default());
+        let req = |cols| AttachRequest {
+            observe: false,
+            resize_notifications: false,
+            history: 0,
+            size: (cols, 24),
+            display: Display::default(),
+            resumed: false,
+        };
+        let ch1 = core.attach(&v1, id, req(80)).unwrap();
+        let ch2 = core.attach(&v2, id, req(100)).unwrap();
+
+        // Initial attach pauses PTY_STATE behind paint until resumed after attach reply.
+        v1.with(|out| {
+            assert!(out.next_frame().is_none());
+            out.control(wire::encode(0, wire::DATA, b"reply"));
+            out.resume(ch1);
+            assert_eq!(&out.next_frame().unwrap()[wire::HEADER..], b"reply");
+            assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+            let pty = out.next_frame().unwrap();
+            assert_eq!(pty[4], wire::PTY_STATE);
+            assert_eq!(wire::decode_pty_state(&pty[wire::HEADER..]), Some((3, 0)));
+        });
+
+        assert_eq!(core.lock().reg.terminals[&id].cols, 100);
+        // Out-of-order seq 2 arrives before seq 1 -> buffered, NOT applied, ack remains 0.
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 2, b"b"), Some((3, 0)));
+        assert_eq!(core.lock().reg.terminals[&id].cols, 100, "buffered seq must not execute yet");
+
+        // Gap filler seq 1 arrives -> executes 1 then 2 in order, ack becomes 2.
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 1, b"a"), Some((3, 2)));
+        assert_eq!(core.lock().reg.terminals[&id].cols, 80, "v1 took activity on contiguous delivery");
+
+        // Switch size leader to v2, then replay duplicate seq 1 & seq 2 on v1 -> rejected!
+        core.viewer_focus(&v2, ch2, true);
+        assert_eq!(core.lock().reg.terminals[&id].cols, 100);
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 1, b"a"), Some((3, 2)));
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 2, b"b"), Some((3, 2)));
+        assert_eq!(core.lock().reg.terminals[&id].cols, 100, "duplicate retries must never execute");
+
+        // Output emits DATA before PTY_STATE in-order.
+        core.output(&mut core.lock(), id, b"ab");
+        v1.with(|out| {
+            let f1 = out.next_frame().unwrap();
+            let f2 = out.next_frame().unwrap();
+            assert_eq!((f1[4], &f1[wire::HEADER..]), (wire::DATA, b"ab".as_slice()));
+            assert_eq!(f2[4], wire::PTY_STATE);
+            assert_eq!(wire::decode_pty_state(&f2[wire::HEADER..]), Some((3, 2)));
+        });
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

@@ -2,7 +2,7 @@
 //! plus unreliable datagrams for low-latency `KeyDatagram` / `EchoSyncDatagram`.
 
 use super::cert::{self, Identity};
-use super::proto::{Datagram, EchoSyncDatagram, SeqDeduper};
+use super::proto::{Datagram, EchoSyncDatagram};
 use crate::runtime::Core;
 use crate::wire::{Conn, LinkHealth};
 use std::io::{self, Write};
@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const LINK_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 const DEGRADED_RTT_MS: u32 = 150;
 const DEGRADED_LOSS_BPS: u32 = 200;
@@ -32,20 +33,24 @@ pub struct QuicServer {
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
     identity: Identity,
+    auth_token: Arc<str>,
 }
 
 impl QuicServer {
     /// Binds a QUIC server on `addr`, loading or generating its Ed25519 cert in `state_dir`.
-    pub fn bind(addr: SocketAddr, state_dir: &Path) -> io::Result<Self> {
+    /// Requires a non-empty `auth_token` of at least 16 characters.
+    pub fn bind(addr: SocketAddr, state_dir: &Path, auth_token: &str) -> io::Result<Self> {
+        cert::validate_auth_token(Some(auth_token))?;
         let identity = cert::load_or_generate(state_dir)?;
-        Self::bind_with_identity(addr, identity)
+        Self::bind_with_identity(addr, identity, auth_token)
     }
 
-    pub fn bind_with_identity(addr: SocketAddr, identity: Identity) -> io::Result<Self> {
+    pub fn bind_with_identity(addr: SocketAddr, identity: Identity, auth_token: &str) -> io::Result<Self> {
+        let auth_token = cert::validate_auth_token(Some(auth_token))?;
         let server_cfg = cert::server_config(&identity)?;
         let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
         let local_addr = endpoint.local_addr()?;
-        Ok(Self { endpoint, local_addr, identity })
+        Ok(Self { endpoint, local_addr, identity, auth_token: Arc::from(auth_token) })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -64,10 +69,11 @@ impl QuicServer {
     pub async fn run(self, core: Arc<Core>) {
         while let Some(incoming) = self.endpoint.accept().await {
             let core = core.clone();
+            let auth_token = self.auth_token.clone();
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(conn) => {
-                        if let Err(e) = serve_connection(core, conn).await {
+                        if let Err(e) = serve_connection(core, conn, auth_token).await {
                             let _ = writeln!(io::stderr(), "core: quic connection ended: {e}");
                         }
                     }
@@ -80,29 +86,58 @@ impl QuicServer {
     }
 }
 
-async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection) -> io::Result<()> {
-    let (send, recv) = quic_conn
-        .accept_bi()
-        .await
-        .map_err(|e| io::Error::other(format!("quic accept_bi: {e}")))?;
+async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection, auth_token: Arc<str>) -> io::Result<()> {
+    // Reject any datagram or stream RPC before pre-RPC bearer token authentication succeeds.
+    let auth = tokio::time::timeout(AUTH_TIMEOUT, async {
+        let accept_and_auth = async {
+            let (send, mut recv) = quic_conn
+                .accept_bi()
+                .await
+                .map_err(|e| io::Error::other(format!("quic accept_bi: {e}")))?;
+            cert::read_and_verify_auth_preamble(&mut recv, &auth_token).await?;
+            Ok::<_, io::Error>((send, recv))
+        };
+        tokio::pin!(accept_and_auth);
+        tokio::select! {
+            biased;
+            res = &mut accept_and_auth => res,
+            dg = quic_conn.read_datagram() => match dg {
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unauthenticated QUIC datagram rejected",
+                )),
+                Err(e) => Err(io::Error::other(format!("quic closed before auth: {e}"))),
+            }
+        }
+    })
+    .await;
+
+    let (send, recv) = match auth {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(e)) => {
+            quic_conn.close(1u32.into(), b"unauthorized");
+            return Err(e);
+        }
+        Err(_) => {
+            quic_conn.close(1u32.into(), b"auth timeout");
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "QUIC client auth timed out"));
+        }
+    };
 
     let wire_conn = Arc::new(Conn::default());
 
-    // Spawn datagram loop for low-latency KeyDatagram -> EchoSyncDatagram.
+    // Spawn datagram loop for low-latency KeyDatagram -> EchoSyncDatagram using the shared contiguous ledger.
     let dg_core = core.clone();
     let dg_wire = wire_conn.clone();
     let dg_quic = quic_conn.clone();
     let dg_task = tokio::spawn(async move {
-        let mut deduper = SeqDeduper::default();
         while let Ok(raw) = dg_quic.read_datagram().await {
-            if let Ok(Datagram::Key(k)) = Datagram::decode(&raw) {
-                if deduper.accept(k.channel, k.seq) {
-                    dg_core.viewer_input_seq(&dg_wire, k.channel, k.seq, &k.bytes);
-                }
-                let flags = dg_core.viewer_termios_flags(&dg_wire, k.channel);
+            if let Ok(Datagram::Key(k)) = Datagram::decode(&raw)
+                && let Some((flags, ack_seq)) = dg_core.viewer_input_seq(&dg_wire, k.channel, k.seq, &k.bytes)
+            {
                 let ack = EchoSyncDatagram {
                     channel: k.channel,
-                    ack_seq: deduper.last(k.channel),
+                    ack_seq,
                     flags,
                     payload: Vec::new(),
                 };

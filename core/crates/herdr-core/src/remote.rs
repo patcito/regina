@@ -77,8 +77,12 @@ impl Line {
 
     fn close(&self) {
         let mut pending = lock(&self.pending);
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::SeqCst);
         pending.clear();
+    }
+
+    pub(super) fn supports_regina_echo(&self) -> bool {
+        self.features.iter().any(|f| f == "regina_echo")
     }
 
     /// A reply to one of our calls: to whoever waits for it.
@@ -293,8 +297,13 @@ async fn supervise(core: Arc<Core>, id: String) {
             core.changed.notify_waiters();
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
-        if let (Some(quic_addr), Some(quic_pin)) = (m.quic_addr.as_deref(), m.quic_cert_sha256.as_deref())
-            && let Ok(qd) = crate::quic::client::dial(quic_addr, quic_pin, hello.clone()).await
+        let settings = core.settings();
+        if let (Some(quic_addr), Some(quic_pin), Ok(auth_token)) = (
+            m.quic_addr.as_deref(),
+            m.quic_cert_sha256.as_deref(),
+            crate::quic::cert::validate_auth_token(settings.quic_auth_token.as_deref()),
+        )
+            && let Ok(qd) = crate::quic::client::dial(quic_addr, quic_pin, auth_token, hello.clone()).await
             && qd.hello["core"]["id"] == m.id.as_str()
         {
             backoff = Duration::from_millis(250);
@@ -419,23 +428,31 @@ async fn hold_io<R, W>(
     let id = line.next.fetch_add(1, Ordering::Relaxed);
     lock(&line.mirror).0 = id;
     line.message(&json!({"jsonrpc": "2.0", "id": id, "method": "events.subscribe", "params": {}}));
-    let writer = tokio::spawn(async move {
+    let writer_line = Arc::downgrade(&line);
+    let mut writer = tokio::spawn(async move {
         while let Some(frame) = out.recv().await {
-            if writer_io.write_all(&frame).await.is_err() {
+            if writer_io.write_all(&frame).await.is_err()
+                || (out.is_empty() && writer_io.flush().await.is_err())
+            {
+                if let Some(line) = writer_line.upgrade() {
+                    line.close();
+                    line.retired.notify_one();
+                }
                 return;
             }
         }
     });
     let dg_task = quic_conn.map(|qc| {
-        let dg_line = line.clone();
+        let dg_line = Arc::downgrade(&line);
         tokio::spawn(async move {
             while let Ok(raw) = qc.read_datagram().await {
+                let Some(line) = dg_line.upgrade() else { break };
                 if let Ok(crate::quic::proto::Datagram::EchoSync(sync)) = crate::quic::proto::Datagram::decode(&raw)
-                    && let Some((conn, here)) = lock(&dg_line.streams).get(&sync.channel)
+                    && let Some((conn, here)) = lock(&line.streams).get(&sync.channel).cloned()
                 {
-                    let p = wire::encode_pty_state(sync.flags, sync.ack_seq);
+                    let ack_seq = conn.adjust_relayed_ack_seq(here, sync.ack_seq);
                     conn.with(|out| {
-                        out.control(wire::encode(*here, wire::PTY_STATE, &p));
+                        out.pty_state(here, sync.flags, ack_seq);
                     });
                 }
             }
@@ -449,8 +466,12 @@ async fn hold_io<R, W>(
     let mut stdout = heard.watch(&mut reader);
     let mut sends = crate::server::Sends::default();
     loop {
+        if line.closed.load(Ordering::Acquire) {
+            break;
+        }
         let (channel, kind, payload) = tokio::select! {
             () = &mut refresh => break,
+            _ = &mut writer => break,
             frame = wire::read_frame(&mut stdout) => match frame {
                 Ok(Some(frame)) => frame,
                 _ => break,
@@ -498,9 +519,12 @@ async fn hold_io<R, W>(
                 }
             }
             (there, wire::PTY_STATE) if payload.len() == 9 => {
-                if let Some((conn, here)) = lock(&line.streams).get(&there) {
+                if let Some((flags, ack_seq)) = wire::decode_pty_state(&payload)
+                    && let Some((conn, here)) = lock(&line.streams).get(&there).cloned()
+                {
+                    let ack_seq = conn.adjust_relayed_ack_seq(here, ack_seq);
                     conn.with(|out| {
-                        out.control(wire::encode(*here, wire::PTY_STATE, &payload));
+                        out.pty_state(here, flags, ack_seq);
                     });
                 }
             }
@@ -1156,4 +1180,48 @@ fn localize_in(core: &Core, st: &State, name: &str, aliases: &[&str], mut v: Val
     };
     map_addresses(&mut v, &map);
     v
+}
+
+#[cfg(test)]
+mod regina_tests {
+    use super::*;
+    use crate::paths::Paths;
+
+    #[tokio::test]
+    async fn writer_failure_retires_line_promptly() {
+        let root = crate::test_tmp().join(format!("hc-writer-retire-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+        let machine: Machine = serde_json::from_value(json!({
+            "name": "away", "target": "away", "id": "away", "host": "away", "version": "test"
+        }))
+        .unwrap();
+        core.lock().machines.push(machine.clone());
+
+        let (reader_end, _reader_peer) = tokio::io::duplex(1024);
+        let (writer_end, writer_peer) = tokio::io::duplex(1024);
+        // Drop the peer read half so writer_end immediately fails on write_all.
+        drop(writer_peer);
+
+        let owner = core.clone();
+        let m = machine.clone();
+        let task = tokio::spawn(async move {
+            hold_io(&owner, &m, json!({}), reader_end, writer_end, None).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("hold_io must exit promptly when writer fails instead of waiting for silence timeout")
+            .unwrap();
+        assert!(!matches!(core.lock().lines.get("away"), Some(LineState::Connected(_))));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

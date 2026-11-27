@@ -109,6 +109,9 @@ pub struct HeldTerminal {
     /// Raw stream position up to which the handover snapshot covers output.
     #[serde(default)]
     pub saved_offset: u64,
+    /// Freshly sampled PTY termios flags (bit 0 = ECHO, bit 1 = ICANON) for live terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termios_flags: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]

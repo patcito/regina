@@ -201,6 +201,9 @@ impl Holder {
                 _ => drop(core.stream.shutdown(std::net::Shutdown::Both)),
             }
         }
+        for t in st.terms.values_mut() {
+            t.termios_flags = None;
+        }
         st.previous = how;
         st.core_left = Instant::now();
     }
@@ -252,7 +255,14 @@ impl Holder {
                 terminals: ids
                     .iter()
                     .map(|id| {
-                        let t = &st.terms[id];
+                        let t = st.terms.get_mut(id).expect("held terminal");
+                        let termios_flags = if t.exit.is_none() {
+                            let flags = t.pty.termios_flags();
+                            t.termios_flags = Some(flags);
+                            Some(flags)
+                        } else {
+                            None
+                        };
                         HeldTerminal {
                             id: *id,
                             pid: t.pid,
@@ -261,6 +271,7 @@ impl Holder {
                             exit: t.exit,
                             raw_offset: t.raw_offset + tail_start(t) as u64,
                             saved_offset: t.saved_offset,
+                            termios_flags,
                         }
                     })
                     .collect(),
@@ -435,8 +446,8 @@ impl Holder {
         let excess = t.tail.len().saturating_sub(TAIL_BYTES);
         t.tail.drain(..excess);
         t.raw_offset += excess as u64;
-        self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, data));
         self.emit_termios(&mut st, id);
+        self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, data));
         // A core that falls behind slows its programs, as a PTY nobody reads would.
         let Some(backlog) = st.core.as_ref().map(|c| c.backlog.clone()).filter(|b| b.over(BACKLOG_BYTES)) else {
             return true;
@@ -459,17 +470,38 @@ impl Holder {
     }
 
     #[cfg(unix)]
-    fn drive_idle_reactor(self: &Arc<Self>) {
-        while let Ok(ready) = self.idle_reactor.wait() {
-            if ready.is_empty() {
-                break;
+    fn recover_parked_readers(self: &Arc<Self>) {
+        for (id, reader) in self.idle_reactor.drain_and_stop() {
+            if !self.lock().terms.contains_key(&id) {
+                continue;
             }
-            for (id, reader) in ready {
-                if !self.lock().terms.contains_key(&id) {
-                    continue;
+            let holder = self.clone();
+            std::thread::spawn(move || holder.pump_active(id, reader));
+        }
+    }
+
+    #[cfg(unix)]
+    fn drive_idle_reactor(self: &Arc<Self>) {
+        loop {
+            match self.idle_reactor.wait() {
+                Ok(ready) if ready.is_empty() => break,
+                Ok(ready) => {
+                    for (id, reader) in ready {
+                        if !self.lock().terms.contains_key(&id) {
+                            continue;
+                        }
+                        let holder = self.clone();
+                        std::thread::spawn(move || holder.pump(id, reader));
+                    }
                 }
-                let holder = self.clone();
-                std::thread::spawn(move || holder.pump(id, reader));
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "holder: idle reactor wait failed ({err}); recovering parked PTY readers"
+                    );
+                    self.recover_parked_readers();
+                    break;
+                }
             }
         }
     }
@@ -481,19 +513,34 @@ impl Holder {
     }
 
     #[cfg(unix)]
+    fn pump_active(self: &Arc<Self>, id: u32, reader: platform::PtyIo) {
+        self.pump_with_idle(id, reader, -1);
+    }
+
+    #[cfg(unix)]
     fn pump_with_idle(self: &Arc<Self>, id: u32, mut reader: platform::PtyIo, idle_ms: i32) {
         let mut buf = vec![0u8; 64 * 1024];
+        let mut wait_ms = idle_ms;
         loop {
-            match reader.ready_timeout(idle_ms) {
+            match reader.ready_timeout(wait_ms) {
                 Ok(platform::PtyReady::Data) => {}
                 Ok(platform::PtyReady::Idle) => {
                     if !self.lock().terms.contains_key(&id) {
                         return;
                     }
-                    if self.idle_reactor.park(id, reader).is_ok() {
-                        return;
+                    match self.idle_reactor.park(id, reader) {
+                        Ok(()) => return,
+                        Err((returned, err)) => {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "holder: {}: idle handoff failed ({err}); continuing active reads",
+                                crate::terminals::address(id)
+                            );
+                            reader = returned;
+                            wait_ms = -1;
+                            continue;
+                        }
                     }
-                    break;
                 }
                 Ok(platform::PtyReady::Stop) | Err(_) => break,
             }
@@ -604,21 +651,9 @@ impl Holder {
 mod tests {
     use super::*;
 
-    #[test]
-    fn active_reader_parks_in_idle_reactor_and_wakes_on_output_until_eof() {
-        let dir = crate::test_tmp().join(format!("hc-holder-idle-{}", platform::random_hex()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (pty, mut child) = platform::spawn_pty(
-            &["sh".into(), "-c".into(), "sleep 0.15; printf 'WOKE_FROM_IDLE\\n'".into()],
-            &std::collections::BTreeMap::new(),
-            "/tmp",
-            80,
-            24,
-        )
-        .unwrap();
-        let reader = pty.reader().unwrap();
+    fn test_holder(dir: &std::path::Path, id: u32, pty: Pty, pid: u32) -> (Arc<Holder>, Receiver<Vec<u8>>, Stream) {
         let (frames, rx) = std::sync::mpsc::channel();
-        let (stream, _peer) = Stream::pair().unwrap();
+        let (stream, peer) = Stream::pair().unwrap();
         let core = Core {
             generation: 1,
             frames,
@@ -628,9 +663,9 @@ mod tests {
         let (input, _in_rx) = std::sync::mpsc::channel();
         let mut terms = HashMap::new();
         terms.insert(
-            1,
+            id,
             Term {
-                pid: child.id(),
+                pid,
                 pty: Arc::new(pty),
                 input,
                 cols: 80,
@@ -660,13 +695,40 @@ mod tests {
             paths: Paths {
                 socket: dir.join("core.sock"),
                 holder_socket: dir.join("core.holder.sock"),
-                state: dir.clone(),
+                state: dir.to_path_buf(),
                 config: dir.join("config.toml"),
             },
             socket: dir.join("holder.sock"),
             draining: Default::default(),
             idle_reactor: Arc::new(platform::PtyIdleReactor::new().unwrap()),
         });
+        (holder, rx, peer)
+    }
+
+    fn wait_reader_done(holder: &Holder, id: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = holder.lock();
+        while !st.terms[&id].reader_done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "reader_done never reached after child exit");
+            st = holder.changed.wait_timeout(st, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    #[test]
+    fn active_reader_parks_in_idle_reactor_and_wakes_on_output_until_eof() {
+        let dir = crate::test_tmp().join(format!("hc-holder-idle-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pty, mut child) = platform::spawn_pty(
+            &["sh".into(), "-c".into(), "sleep 0.15; printf 'WOKE_FROM_IDLE\\n'".into()],
+            &std::collections::BTreeMap::new(),
+            "/tmp",
+            80,
+            24,
+        )
+        .unwrap();
+        let reader = pty.reader().unwrap();
+        let (holder, rx, _peer) = test_holder(&dir, 1, pty, child.id());
 
         let reactor_holder = holder.clone();
         let reactor_thread = std::thread::spawn(move || reactor_holder.drive_idle_reactor());
@@ -697,20 +759,142 @@ mod tests {
         );
 
         let _ = child.wait();
-        let mut st = holder.lock();
-        while !st.terms[&1].reader_done {
-            st = holder.changed.wait_timeout(st, Duration::from_secs(2)).unwrap_or_else(|p| p.into_inner()).0;
-            if st.terms[&1].reader_done {
-                break;
-            }
-            if Instant::now() >= deadline + Duration::from_secs(2) {
-                panic!("reader_done never reached after child exit");
-            }
-        }
-        drop(st);
+        wait_reader_done(&holder, 1, Duration::from_secs(3));
 
         holder.idle_reactor.stop();
         reactor_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_reemits_fresh_termios_on_reconnect_even_when_cached() {
+        let dir = crate::test_tmp().join(format!("hc-holder-termios-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pty, mut child) = platform::spawn_pty(
+            &["sh".into(), "-c".into(), "sleep 5".into()],
+            &std::collections::BTreeMap::new(),
+            "/tmp",
+            80,
+            24,
+        )
+        .unwrap();
+        let expected_flags = pty.termios_flags();
+        let (holder, _rx, _peer) = test_holder(&dir, 1, pty, child.id());
+        // Simulate a stale change-only cache on the holder before a new core attaches.
+        holder.lock().terms.get_mut(&1).unwrap().termios_flags = Some(expected_flags ^ 0xff);
+
+        for cached in [Some(expected_flags ^ 0xff), Some(expected_flags)] {
+            holder.lock().terms.get_mut(&1).unwrap().termios_flags = cached;
+            let (mut client, server) = Stream::pair().unwrap();
+            let serve_holder = holder.clone();
+            let serve_thread = std::thread::spawn(move || serve_holder.serve(server));
+            client
+                .write_all(&proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }))
+                .unwrap();
+            let (welcome_kind, _, welcome_payload) = proto::read(&mut client).unwrap().unwrap();
+            assert_eq!(welcome_kind, proto::WELCOME);
+            let welcome: proto::Welcome = proto::parse(&welcome_payload).unwrap();
+            assert_eq!(welcome.terminals.len(), 1);
+            assert_eq!(welcome.terminals[0].termios_flags, Some(expected_flags));
+            assert_eq!(proto::read(&mut client).unwrap().unwrap().0, proto::TAIL);
+            assert_eq!(holder.lock().terms[&1].termios_flags, Some(expected_flags));
+            drop(client);
+            serve_thread.join().unwrap().unwrap();
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_park_falls_back_to_active_reads_until_eof() {
+        let dir = crate::test_tmp().join(format!("hc-holder-park-err-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pty, mut child) = platform::spawn_pty(
+            &["sh".into(), "-c".into(), "sleep 0.12; printf 'FALLBACK_ACTIVE\\n'".into()],
+            &std::collections::BTreeMap::new(),
+            "/tmp",
+            80,
+            24,
+        )
+        .unwrap();
+        let reader = pty.reader().unwrap();
+        let (holder, rx, _peer) = test_holder(&dir, 1, pty, child.id());
+        holder.idle_reactor.stop();
+
+        let pump_holder = holder.clone();
+        let pump_thread = std::thread::spawn(move || pump_holder.pump_with_idle(1, reader, 20));
+
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(50))
+                && frame.first().copied() == Some(proto::OUTPUT)
+                && frame.len() > 9
+            {
+                output.extend_from_slice(&frame[9..]);
+                if output.windows(15).any(|w| w == b"FALLBACK_ACTIVE") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            output.windows(15).any(|w| w == b"FALLBACK_ACTIVE"),
+            "expected output after failed park fallback, got {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        let _ = child.wait();
+        pump_thread.join().unwrap();
+        assert!(holder.lock().terms[&1].reader_done);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_parked_readers_wakes_parked_terminals_into_active_reads() {
+        let dir = crate::test_tmp().join(format!("hc-holder-recover-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pty, mut child) = platform::spawn_pty(
+            &["sh".into(), "-c".into(), "sleep 0.25; printf 'RECOVERED_PARKED\\n'".into()],
+            &std::collections::BTreeMap::new(),
+            "/tmp",
+            80,
+            24,
+        )
+        .unwrap();
+        let reader = pty.reader().unwrap();
+        let (holder, rx, _peer) = test_holder(&dir, 1, pty, child.id());
+
+        let pump_holder = holder.clone();
+        let initial_pump = std::thread::spawn(move || pump_holder.pump_with_idle(1, reader, 20));
+        initial_pump.join().unwrap();
+        assert_eq!(holder.idle_reactor.parked_count(), 1);
+        assert!(!holder.lock().terms[&1].reader_done);
+
+        holder.recover_parked_readers();
+        assert_eq!(holder.idle_reactor.parked_count(), 0);
+
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(50))
+                && frame.first().copied() == Some(proto::OUTPUT)
+                && frame.len() > 9
+            {
+                output.extend_from_slice(&frame[9..]);
+                if output.windows(16).any(|w| w == b"RECOVERED_PARKED") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            output.windows(16).any(|w| w == b"RECOVERED_PARKED"),
+            "expected output after recovering parked reader, got {:?}",
+            String::from_utf8_lossy(&output)
+        );
+
+        let _ = child.wait();
+        wait_reader_done(&holder, 1, Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

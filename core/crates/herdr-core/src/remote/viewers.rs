@@ -59,6 +59,7 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         let reply = reply.ok();
         if r.automatic_input && reply.as_ref().is_some_and(|reply| !automatic_input(&line, reply)) {
             st.relayed.remove(&key);
+            r.conn.remove_relay_meta(here);
             close_remote_viewer(&line, reply.as_ref().unwrap());
             r.conn.with(|out| out.close(here, b""));
             continue;
@@ -81,6 +82,11 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
                 current.line = line.clone();
                 current.there = there;
                 current.terminal = terminal;
+                let seq_base = current.conn.on_relayed_reattach(here);
+                let supports_echo = line.supports_regina_echo();
+                if r.line.supports_regina_echo() && !supports_echo {
+                    current.conn.with(|out| out.pty_state(here, 0, 0));
+                }
                 current.size_pending =
                     current.params["cols"] != r.params["cols"] || current.params["rows"] != r.params["rows"];
                 // A resize also claims size control. Replay only missed activity,
@@ -96,13 +102,14 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
                         current.params["display"].to_string().as_bytes(),
                     ));
                 }
-                if !current.pending_input.is_empty() {
-                    let buffered = std::mem::take(&mut current.pending_input);
-                    let _ = line.frames.send(wire::encode(there, wire::DATA, &buffered));
+                if current.conn.outbox().is_focused(here) && (!newer || current.params["observe"] == true) {
+                    let _ = line.frames.send(wire::encode(there, wire::FOCUS, &[1]));
                 }
+                flush_pending_input(current, here, &line, there, seq_base, supports_echo);
             }
             None => {
                 st.relayed.remove(&key);
+                r.conn.remove_relay_meta(here);
                 // A downgraded path must not deliver paints sized for the old
                 // contract; any other failure still hands over what arrived.
                 if lost_resize {
@@ -111,6 +118,80 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
                     r.conn.with(|out| out.finish(here, b""));
                 }
             }
+        }
+    }
+}
+
+fn buffer_pending_input(r: &mut Relayed, here: u32, seq_opt: Option<u64>, raw: &[u8]) {
+    if raw.contains(&0x03) {
+        r.pending_input.clear();
+        if let Some(m) = r.conn.relay_meta().get_mut(&here) {
+            m.pending_input.clear();
+            m.pending_bytes = 0;
+        }
+        return;
+    }
+    if raw.is_empty() {
+        return;
+    }
+    let mut meta = r.conn.relay_meta();
+    let m = meta.entry(here).or_default();
+    let used = r.pending_input.len().max(m.pending_bytes);
+    let room = MAX_PENDING_INPUT.saturating_sub(used);
+    if room == 0 {
+        return;
+    }
+    let chunk = &raw[..raw.len().min(room)];
+    r.pending_input.extend_from_slice(chunk);
+    m.pending_bytes += chunk.len();
+    m.pending_input.push_back((seq_opt, chunk.to_vec()));
+}
+
+fn flush_pending_input(
+    current: &mut Relayed,
+    here: u32,
+    line: &Arc<Line>,
+    there: u32,
+    seq_base: u64,
+    supports_echo: bool,
+) {
+    loop {
+        if line.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let next = current.conn.relay_meta().get(&here).and_then(|m| m.pending_input.front().cloned());
+        let Some((seq_opt, bytes)) = next else {
+            break;
+        };
+        let frame = match (seq_opt, supports_echo) {
+            (Some(seq), true) => {
+                let upstream_seq = seq.saturating_sub(seq_base).max(1);
+                wire::encode(there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, &bytes))
+            }
+            _ => wire::encode(there, wire::DATA, &bytes),
+        };
+        if line.frames.send(frame).is_err() {
+            line.close();
+            return;
+        }
+        let mut meta = current.conn.relay_meta();
+        if let Some(m) = meta.get_mut(&here)
+            && let Some((popped_seq, popped_bytes)) = m.pending_input.pop_front()
+        {
+            m.pending_bytes = m.pending_bytes.saturating_sub(popped_bytes.len());
+            if let Some(seq) = popped_seq {
+                m.next_reattach_base = m.next_reattach_base.max(seq);
+            }
+            let drain_len = popped_bytes.len().min(current.pending_input.len());
+            current.pending_input.drain(..drain_len);
+        }
+    }
+    if !current.pending_input.is_empty() && !line.closed.load(Ordering::Acquire) {
+        let frame = wire::encode(there, wire::DATA, &current.pending_input);
+        if line.frames.send(frame).is_ok() {
+            current.pending_input.clear();
+        } else {
+            line.close();
         }
     }
 }
@@ -198,6 +279,10 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
     let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
     let resize = kind == wire::RESIZE && payload.len() == 4;
     let is_input = kind == wire::DATA || kind == wire::INPUT_SEQ;
+    if kind == wire::FOCUS {
+        let focused = payload.first() == Some(&1);
+        conn.with(|out| out.set_focused(here, focused));
+    }
     if r.params["observe"] != true
         && (is_input || resize || (kind == wire::FOCUS && payload.first() == Some(&1)))
     {
@@ -221,24 +306,45 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
     if kind == wire::CREDIT && payload.len() == 4 {
         conn.with(|out| out.credit(here, u32::from_le_bytes(payload.try_into().unwrap()) as usize));
     }
+    let (seq_opt, raw): (Option<u64>, &[u8]) = if kind == wire::INPUT_SEQ {
+        match wire::decode_input_seq(payload) {
+            Some((seq, bytes)) => (Some(seq), bytes),
+            None => return true,
+        }
+    } else {
+        (None, payload)
+    };
     // During transient reconnects, buffer up to 4 KiB of human input instead of dropping keystrokes.
-    if r.line.closed.load(Ordering::Relaxed) {
+    if r.line.closed.load(Ordering::Acquire) {
         if is_input {
-            let raw = if kind == wire::INPUT_SEQ {
-                wire::decode_input_seq(payload).map_or(&[][..], |(_, b)| b)
-            } else {
-                payload
-            };
-            if raw.contains(&0x03) {
-                r.pending_input.clear();
-            } else {
-                let room = MAX_PENDING_INPUT.saturating_sub(r.pending_input.len());
-                r.pending_input.extend_from_slice(&raw[..raw.len().min(room)]);
-            }
+            buffer_pending_input(r, here, seq_opt, raw);
         }
         return true;
     }
-    let _ = r.line.frames.send(wire::encode(r.there, kind, payload));
+    let frame = match (kind, seq_opt, r.line.supports_regina_echo()) {
+        (wire::INPUT_SEQ, Some(seq), true) => {
+            if raw.is_empty() {
+                return true;
+            }
+            let upstream_seq = conn.rebase_relayed_seq(here, seq);
+            wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw))
+        }
+        (wire::INPUT_SEQ, Some(_), false) => {
+            if raw.is_empty() {
+                return true;
+            }
+            wire::encode(r.there, wire::DATA, raw)
+        }
+        _ => wire::encode(r.there, kind, payload),
+    };
+    if r.line.frames.send(frame).is_err() {
+        r.line.close();
+        if is_input {
+            buffer_pending_input(r, here, seq_opt, raw);
+        }
+    } else if let Some(seq) = seq_opt {
+        conn.note_relayed_seq_sent(here, seq);
+    }
     true
 }
 
@@ -254,7 +360,123 @@ pub fn conn_gone(core: &Core, conn: &Arc<Conn>) {
         .collect();
     for (here, line, there) in gone {
         st.relayed.remove(&(key, here));
+        conn.remove_relay_meta(here);
         lock(&line.streams).remove(&there);
         let _ = line.frames.send(wire::encode(there, wire::CLOSE, b""));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+
+    fn test_machine() -> Machine {
+        Machine {
+            name: "away".into(),
+            target: "away".into(),
+            via: false,
+            temporary: false,
+            session: None,
+            id: "remote".into(),
+            host: "away".into(),
+            version: "test".into(),
+            keeps_running_after_logout: None,
+            logout_linger_user: None,
+            quic_addr: None,
+            quic_cert_sha256: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn input_seq_falls_back_to_data_without_regina_echo_and_survives_reconnect() {
+        let root = crate::test_tmp().join(format!("hc-relay-echo-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+        let machine = test_machine();
+        let conn = Arc::new(Conn::default());
+        conn.with(|out| {
+            out.open(7);
+            out.set_relayed(7, true);
+        });
+
+        // 1. Legacy remote (without regina_echo): INPUT_SEQ converts to DATA.
+        let (legacy_frames, mut legacy_rx) = mpsc::unbounded_channel();
+        let legacy_line = Line::new(legacy_frames, &json!({"features": []}));
+        core.lock().relayed.insert(
+            (conn_key(&conn), 7),
+            Relayed {
+                automatic_input: false,
+                line: legacy_line.clone(),
+                there: 9,
+                conn: conn.clone(),
+                machine: machine.id.clone(),
+                terminal: "t1".into(),
+                params: json!({"terminal": "t1"}),
+                active_at: Instant::now(),
+                size_pending: false,
+                pending_input: Vec::new(),
+            },
+        );
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"ab")));
+        assert_eq!(legacy_rx.recv().await.unwrap(), wire::encode(9, wire::DATA, b"ab"));
+
+        // 2. Focus persists across disconnect, and buffered input is retained if reattach send fails.
+        assert!(relay_in(&core, &conn, 7, wire::FOCUS, &[1]));
+        let _ = legacy_rx.recv().await.unwrap();
+        legacy_line.close();
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(2, b"cd")));
+        assert_eq!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input, b"cd");
+
+        // Reattach receives channel 11, then upstream receiver drops before flush -> buffered input retained!
+        let (drop_frames, mut drop_rx) = mpsc::unbounded_channel();
+        let drop_line = Line::new(drop_frames, &json!({"features": ["regina_echo"]}));
+        let t1 = tokio::spawn(reattach(core.clone(), machine.clone(), drop_line.clone()));
+        let req1 = drop_rx.recv().await.unwrap();
+        let req1: Value = serde_json::from_slice(&req1[wire::HEADER..]).unwrap();
+        drop(drop_rx);
+        drop_line.take_reply(json!({"id": req1["id"], "result": {"channel": 11}}));
+        t1.await.unwrap();
+        assert_eq!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input, b"cd");
+
+        // Reattach to healthy regina_echo line -> replays FOCUS and preserves INPUT_SEQ (rebased from 2 -> 1).
+        let (echo_frames, mut echo_rx) = mpsc::unbounded_channel();
+        let echo_line = Line::new(echo_frames, &json!({"features": ["regina_echo"]}));
+        let t2 = tokio::spawn(reattach(core.clone(), machine.clone(), echo_line.clone()));
+        let req2 = echo_rx.recv().await.unwrap();
+        let req2: Value = serde_json::from_slice(&req2[wire::HEADER..]).unwrap();
+        echo_line.take_reply(json!({"id": req2["id"], "result": {"channel": 12}}));
+        t2.await.unwrap();
+        assert_eq!(echo_rx.recv().await.unwrap(), wire::encode(12, wire::FOCUS, &[1]));
+        assert_eq!(
+            echo_rx.recv().await.unwrap(),
+            wire::encode(12, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"cd"))
+        );
+        assert!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input.is_empty());
+
+        // Capability downgrade on subsequent reattach to legacy line clears downstream flags and converts live INPUT_SEQ -> DATA.
+        echo_line.close();
+        let (ok_frames, mut ok_rx) = mpsc::unbounded_channel();
+        let ok_line = Line::new(ok_frames, &json!({"features": []}));
+        let t3 = tokio::spawn(reattach(core.clone(), machine, ok_line.clone()));
+        let req3 = ok_rx.recv().await.unwrap();
+        let req3: Value = serde_json::from_slice(&req3[wire::HEADER..]).unwrap();
+        ok_line.take_reply(json!({"id": req3["id"], "result": {"channel": 13}}));
+        t3.await.unwrap();
+        let pty_reset = conn.outbox().next_frame().unwrap();
+        assert_eq!(pty_reset[4], wire::PTY_STATE);
+        assert_eq!(wire::decode_pty_state(&pty_reset[wire::HEADER..]), Some((0, 0)));
+        assert_eq!(ok_rx.recv().await.unwrap(), wire::encode(13, wire::FOCUS, &[1]));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(3, b"ef")));
+        assert_eq!(ok_rx.recv().await.unwrap(), wire::encode(13, wire::DATA, b"ef"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

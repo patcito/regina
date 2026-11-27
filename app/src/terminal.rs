@@ -419,6 +419,7 @@ impl TerminalView {
             g.told_display = None;
             g.core = core.clone();
             g.channel = None;
+            g.predictor.reset_for_core(core.supports_regina_echo());
             if g.attach_ready {
                 None
             } else {
@@ -614,6 +615,9 @@ impl TerminalView {
                             // What the core leaves to viewers (e.g. kitty graphics replies).
                             let replies = g.vt.take_replies();
                             g.core.automatic_input(ch, &replies);
+                        }
+                        if g.predictor.has_predictions() && g.predictor.expire_stale() {
+                            prediction_changed = true;
                         }
                     }
                     Stream::PtyState { flags, ack_seq } => {
@@ -2227,7 +2231,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     if g.predictor.has_predictions()
         && let Some(cur_xy) = frame.cursor_cell
     {
-        g.predictor.reconcile_grid(cur_xy, |col, row| {
+        g.predictor.reconcile_output(cur_xy, |col, row| {
             frame
                 .rows
                 .get(row as usize)

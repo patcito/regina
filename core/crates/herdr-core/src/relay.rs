@@ -8,6 +8,8 @@
 //! DA1 after an image waits for the viewer's answer, briefly.
 
 use ghostty_vt::Terminal as Screen;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 mod graphics;
@@ -44,6 +46,7 @@ pub struct Relay {
     wait_started: bool,
     graphics: graphics::Parser,
     rewriter: graphics::Rewriter,
+    allowed_roots: Arc<[PathBuf]>,
     query: u64,
     queries: Vec<(graphics::Key, std::sync::Arc<graphics::Query>)>,
     unanswered: Vec<u64>,
@@ -55,6 +58,16 @@ enum Seq {
 }
 
 impl Relay {
+    /// Constructs a `Relay` authorizing Kitty `t=f`/`t=t` file rewriting under `allowed_roots`.
+    pub fn with_allowed_roots(allowed_roots: &[PathBuf]) -> Self {
+        Self { allowed_roots: Arc::from(allowed_roots), ..Self::default() }
+    }
+
+    /// Updates the authorized directory roots for Kitty `t=f`/`t=t` file rewriting.
+    /// Empty disables file rewriting (`t=f`/`t=t` sequences pass through untouched).
+    pub fn set_allowed_roots(&mut self, allowed_roots: &[PathBuf]) {
+        self.allowed_roots = Arc::from(allowed_roots);
+    }
     /// In-band resize belongs to the viewer, which knows the pixel geometry.
     /// Ghostty also emits it when 2048 is enabled and when its screen resizes.
     pub fn take_responses(screen: &mut Screen) -> Vec<u8> {
@@ -148,6 +161,17 @@ impl Relay {
             screen.write(input);
             return input.to_vec();
         }
+        let allowed_roots = self.allowed_roots.clone();
+        self.feed_with_roots(screen, input, &allowed_roots)
+    }
+
+    /// Feeds program output with an explicit set of authorized Kitty file-rewrite roots.
+    pub fn feed_with_roots(&mut self, screen: &mut Screen, input: &[u8], allowed_roots: &[PathBuf]) -> Vec<u8> {
+        if self.held.is_empty() && self.rewriter.is_idle() && self.graphics.can_skip_plain() && !input.contains(&ESC) {
+            self.graphics.note_plain(input);
+            screen.write(input);
+            return input.to_vec();
+        }
         let mut out = Vec::with_capacity(input.len());
         let mut run = 0;
         let mut i = 0;
@@ -165,7 +189,7 @@ impl Relay {
             }
             let b = input[i];
             if !self.rewriter.is_idle() {
-                match self.rewriter.push(b) {
+                match self.rewriter.push(b, allowed_roots) {
                     None => {}
                     Some(graphics::RewriteOutcome::ReleaseOpen { prefix, replay_byte }) => {
                         for &pb in &prefix[2..] {
@@ -236,7 +260,7 @@ impl Relay {
                         self.win32_input = Some(on);
                     }
                     if seq == b"\x1b_" {
-                        if !self.graphics.in_paste() {
+                        if !self.graphics.in_paste() && !allowed_roots.is_empty() {
                             self.rewriter.begin();
                         } else {
                             self.apc = Some(screen.pending_responses());

@@ -116,29 +116,86 @@ impl Datagram {
     }
 }
 
+/// Maximum out-of-order sequence entries buffered per channel before dropping further gaps.
+pub const MAX_OOO_SEQS: usize = 64;
+
+/// Per-channel contiguous ordered delivery ledger.
+///
+/// Tracks `applied_seq` (`next_expected_seq == applied_seq + 1`), rejects duplicates
+/// (`seq == 0 || seq <= applied_seq`), and buffers bounded out-of-order entries until
+/// any gap closes so input is always delivered strictly in sequence order.
+#[derive(Default, Debug)]
+pub struct SeqLedger {
+    applied_seq: u64,
+    buffered: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl SeqLedger {
+    pub fn applied_seq(&self) -> u64 {
+        self.applied_seq
+    }
+
+    pub fn next_expected_seq(&self) -> u64 {
+        self.applied_seq.saturating_add(1)
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buffered.len()
+    }
+
+    /// Accepts `(seq, bytes)` into the contiguous ledger and returns every contiguous
+    /// `(seq, bytes)` entry now ready to apply in order.
+    pub fn accept(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        if seq == 0 || seq <= self.applied_seq {
+            return Vec::new();
+        }
+        if seq == self.applied_seq + 1 {
+            let mut ready = vec![(seq, bytes.to_vec())];
+            self.applied_seq = seq;
+            while let Some(next_bytes) = self.buffered.remove(&(self.applied_seq + 1)) {
+                self.applied_seq += 1;
+                ready.push((self.applied_seq, next_bytes));
+            }
+            return ready;
+        }
+        if !self.buffered.contains_key(&seq) {
+            if self.buffered.len() < MAX_OOO_SEQS {
+                self.buffered.insert(seq, bytes.to_vec());
+            } else if self.buffered.keys().next_back().is_some_and(|&max| seq < max) {
+                self.buffered.pop_last();
+                self.buffered.insert(seq, bytes.to_vec());
+            }
+        }
+        Vec::new()
+    }
+}
+
 /// Per-channel sequence deduplication/ordering tracker for incoming `KeyDatagram`s.
 #[derive(Default)]
 pub struct SeqDeduper {
-    last_seq: std::collections::HashMap<u32, u64>,
+    channels: std::collections::HashMap<u32, SeqLedger>,
 }
 
 impl SeqDeduper {
-    /// Returns `true` if `seq` is strictly newer than the last seen sequence for `channel`
-    /// (advancing the watermark), or `false` if it is a duplicate / out-of-order retransmit.
-    pub fn accept(&mut self, channel: u32, seq: u64) -> bool {
-        if seq == 0 {
-            return false;
-        }
-        let entry = self.last_seq.entry(channel).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
-            true
-        } else {
-            false
-        }
+    /// Accepts `(channel, seq, bytes)` into that channel's contiguous ordered ledger,
+    /// returning any contiguous `(seq, bytes)` entries ready to apply in order.
+    pub fn accept_ordered(&mut self, channel: u32, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        self.channels.entry(channel).or_default().accept(seq, bytes)
     }
 
+    /// Returns `true` if `seq` immediately advances contiguous applied state for `channel`
+    /// (empty-payload convenience wrapper around [`Self::accept_ordered`]).
+    pub fn accept(&mut self, channel: u32, seq: u64) -> bool {
+        !self.accept_ordered(channel, seq, &[]).is_empty()
+    }
+
+    /// Highest contiguous applied sequence for `channel`.
     pub fn last(&self, channel: u32) -> u64 {
-        self.last_seq.get(&channel).copied().unwrap_or(0)
+        self.channels.get(&channel).map_or(0, SeqLedger::applied_seq)
+    }
+
+    /// Next contiguous sequence expected on `channel`.
+    pub fn next_expected(&self, channel: u32) -> u64 {
+        self.channels.get(&channel).map_or(1, SeqLedger::next_expected_seq)
     }
 }
