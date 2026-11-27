@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/regina-logo.png" alt="Regina logo" width="180" />
+</p>
+
 # Regina
 
 **Open-source Rex based on Herdr** — a native GPU-accelerated terminal workspace manager with **QUIC/UDP transport** and **zero-flash local echo prediction** built for high-latency remote servers (such as Tailscale / Headscale links across continents).
