@@ -18,6 +18,16 @@
   - Predicts printable keystrokes and backspace immediately in the GPUI renderer using normal cell colors (no Mosh-style underline flash) and offsets the cursor locally.
   - Automatically suppresses and clears prediction on password prompts (`ECHO` off), vim / alternate screens, mouse tracking, Kitty keyboard mode, scrollback view, or IME composition.
   - Silently reconciles against authoritative server frames when they arrive, rolling back cleanly on any mismatch.
+- **Focus-aware priority, network-aware throttling & pinned-TLS TCP (`core/crates/herdr-core/src/{wire.rs,viewers.rs,quic/tcp.rs}`)**:
+  - Focused terminals always drain before background streams; under degraded network conditions (sampled live from `quinn` RTT/loss stats), background streams are paced while the focused terminal stays 100% unthrottled.
+  - Window-active state is factored into `wire::FOCUS` from the desktop app so inactive OS windows don't keep background panes prioritized.
+  - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`TcpTlsServer` / `dial_tcp_tls`, sharing Ed25519 certs + SHA-256 pinning) and `TransportSelector` for QUIC ↔ direct TLS-TCP migration decisions.
+- **Remote Kitty graphics interception (`core/crates/herdr-core/src/relay/graphics.rs`)**:
+  - Zero-allocation fast-path scan intercepts `\x1b_G` `t=f` (file) and `t=t` (temp file) transfers on remote hosts, reads bounded files (<= 16 MiB, safely unlinking spec temp files), and rewrites them into 4096-byte chunked `t=d` inline base64 frames so Kitty graphics work over remote links.
+- **Adaptive thread-to-epoll/kqueue PTY reader (`core/crates/herdr-core/src/{platform/unix.rs,holder.rs}`)**:
+  - Active PTYs stream on a dedicated fast-path reader thread; after 2s idle, the PTY fd parks in a single shared `PtyIdleReactor` (`epoll` on Linux, `kqueue` on macOS/BSD) freeing the OS thread until bytes arrive.
+- **Opt-in OSC 7577 resume ruleset (`core/crates/herdr-core/src/{config.rs,kept.rs}`)**:
+  - Configurable `[[resume_rules]]` in `config.toml` matching `program`, `path`, `cwd_prefix`, and `args_contains` to explicitly allow, deny, or override restart commands across daemon restarts.
 
 ## Repository Layout
 

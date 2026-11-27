@@ -43,6 +43,7 @@ pub struct Relay {
     wait: u64,
     wait_started: bool,
     graphics: graphics::Parser,
+    rewriter: graphics::Rewriter,
     query: u64,
     queries: Vec<(graphics::Key, std::sync::Arc<graphics::Query>)>,
     unanswered: Vec<u64>,
@@ -121,18 +122,104 @@ impl Relay {
         std::mem::take(&mut self.behind)
     }
 
+    fn finish_apc(&mut self, screen: &mut Screen, keep: usize, image: Option<Vec<u8>>) {
+        if screen.pending_responses() > keep
+            && let Some(image) = image.filter(|s| graphics::expects_answer(s))
+            && let Some(key) = graphics::key(&image)
+        {
+            self.query += 1;
+            self.queries.push((key, graphics::Query::new(self.query)));
+            self.unanswered.push(self.query);
+            if !self.waiting {
+                self.waiting = true;
+                self.wait += 1;
+                self.wait_started = true;
+                self.behind_from = Some(keep);
+            }
+        }
+        screen.drop_responses_after(keep);
+    }
+
     /// Feeds program output; returns what viewers should get. Replies the
     /// screen produced are left in it for the caller to send to the program.
     pub fn feed(&mut self, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
+        if self.held.is_empty() && self.rewriter.is_idle() && self.graphics.can_skip_plain() && !input.contains(&ESC) {
+            self.graphics.note_plain(input);
+            screen.write(input);
+            return input.to_vec();
+        }
         let mut out = Vec::with_capacity(input.len());
         let mut run = 0;
-        for (i, &b) in input.iter().enumerate() {
+        let mut i = 0;
+        while i < input.len() {
+            if self.held.is_empty() && self.rewriter.is_idle() && self.graphics.can_skip_plain() {
+                if let Some(rel) = input[i..].iter().position(|&b| b == ESC) {
+                    if rel > 0 {
+                        self.graphics.note_plain(&input[i..i + rel]);
+                        i += rel;
+                    }
+                } else {
+                    self.graphics.note_plain(&input[i..]);
+                    break;
+                }
+            }
+            let b = input[i];
+            if !self.rewriter.is_idle() {
+                match self.rewriter.push(b) {
+                    None => {}
+                    Some(graphics::RewriteOutcome::ReleaseOpen { prefix, replay_byte }) => {
+                        for &pb in &prefix[2..] {
+                            self.graphics.push(pb);
+                        }
+                        self.apc = Some(screen.pending_responses());
+                        pass(screen, &mut out, &prefix);
+                        if replay_byte {
+                            run = i;
+                            continue;
+                        }
+                    }
+                    Some(graphics::RewriteOutcome::CompletePassthrough { seq, st_terminated }) => {
+                        let keep = screen.pending_responses();
+                        pass(screen, &mut out, &seq);
+                        if st_terminated {
+                            let mut image = None;
+                            for &sb in &seq[2..] {
+                                image = self.graphics.push(sb);
+                            }
+                            self.finish_apc(screen, keep, image);
+                        } else {
+                            self.graphics.reset_apc();
+                            screen.drop_responses_after(keep);
+                        }
+                    }
+                    Some(graphics::RewriteOutcome::Rewritten { bytes, first_frame }) => {
+                        self.graphics.reset_apc();
+                        let keep = screen.pending_responses();
+                        pass(screen, &mut out, &bytes);
+                        self.finish_apc(screen, keep, Some(first_frame));
+                    }
+                    Some(graphics::RewriteOutcome::AbortEsc { prefix }) => {
+                        self.graphics.reset_apc();
+                        let keep = screen.pending_responses();
+                        pass(screen, &mut out, &prefix);
+                        screen.drop_responses_after(keep);
+                        self.graphics.push(ESC);
+                        self.held.push(ESC);
+                        run = i;
+                        continue;
+                    }
+                }
+                run = i + 1;
+                i += 1;
+                continue;
+            }
             let image = self.graphics.push(b);
             if self.held.is_empty() {
                 if b == ESC {
                     pass(screen, &mut out, &input[run..i]);
                     self.held.push(b);
                 }
+                i += 1;
                 continue;
             }
             self.held.push(b);
@@ -149,35 +236,28 @@ impl Relay {
                         self.win32_input = Some(on);
                     }
                     if seq == b"\x1b_" {
-                        self.apc = Some(screen.pending_responses());
-                    }
-                    pass(screen, &mut out, &seq);
-                    // An APC ends with ST; whatever the screen answered to it goes,
-                    // and an answer means a viewer that shows images answers too.
-                    if seq == b"\x1b\\"
-                        && let Some(keep) = self.apc.take()
-                    {
-                        if screen.pending_responses() > keep
-                            && let Some(image) = image.filter(|s| graphics::expects_answer(s))
-                            && let Some(key) = graphics::key(&image)
-                        {
-                            self.query += 1;
-                            self.queries.push((key, graphics::Query::new(self.query)));
-                            self.unanswered.push(self.query);
-                            if !self.waiting {
-                                self.waiting = true;
-                                self.wait += 1;
-                                self.wait_started = true;
-                                self.behind_from = Some(keep);
-                            }
+                        if !self.graphics.in_paste() {
+                            self.rewriter.begin();
+                        } else {
+                            self.apc = Some(screen.pending_responses());
+                            pass(screen, &mut out, &seq);
                         }
-                        screen.drop_responses_after(keep);
+                    } else {
+                        pass(screen, &mut out, &seq);
+                        // An APC ends with ST; whatever the screen answered to it goes,
+                        // and an answer means a viewer that shows images answers too.
+                        if seq == b"\x1b\\"
+                            && let Some(keep) = self.apc.take()
+                        {
+                            self.finish_apc(screen, keep, image);
+                        }
                     }
                 }
                 run = i + 1;
             }
+            i += 1;
         }
-        if self.held.is_empty() {
+        if self.held.is_empty() && self.rewriter.is_idle() {
             pass(screen, &mut out, &input[run..]);
         }
         out
@@ -186,7 +266,14 @@ impl Relay {
     /// A viewer missed a sequence too large to replay. Consume just its tail,
     /// capturing a repaint at ground even if this read also starts another image.
     pub fn feed_to_ground(&mut self, screen: &mut Screen, input: &[u8]) -> (Vec<u8>, Option<(usize, Vec<u8>)>) {
-        let mut bytes = std::mem::take(&mut self.held);
+        let held = std::mem::take(&mut self.held);
+        let rewrote = self.rewriter.take_buffered();
+        let mut bytes = if rewrote.is_empty() {
+            held
+        } else {
+            self.graphics.reset_apc();
+            [rewrote, held].concat()
+        };
         bytes.extend_from_slice(input);
         let Some(n) = screen.write_until_ground(&bytes) else {
             return (bytes, None);
@@ -202,6 +289,10 @@ impl Relay {
 
     /// Writes a half-received sequence to the screen (before a snapshot).
     pub fn flush(&mut self, screen: &mut Screen) {
+        let rewrote = self.rewriter.take_buffered();
+        if !rewrote.is_empty() {
+            screen.write(&rewrote);
+        }
         screen.write(&std::mem::take(&mut self.held));
     }
 

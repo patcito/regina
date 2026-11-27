@@ -37,6 +37,27 @@ pub struct Config {
     pub machine_timeout: Option<f64>,
     /// Optional UDP address (`host:port`) to serve QUIC connections on.
     pub quic_listen: Option<String>,
+    /// Rules controlling OSC 7577 resume and opt-in restart commands for kept terminals.
+    #[serde(default)]
+    pub resume_rules: Vec<ResumeRule>,
+}
+
+/// Opt-in rule controlling OSC 7577 resume and restart commands for kept terminals.
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
+pub struct ResumeRule {
+    /// Program basename to match against the candidate argv[0] (e.g. `"nvim"`).
+    pub program: Option<String>,
+    /// Exact executable path to match against the candidate argv[0].
+    pub path: Option<String>,
+    /// Directory prefix to match against the working directory (component-wise).
+    pub cwd_prefix: Option<String>,
+    /// Substring to match against candidate command arguments.
+    pub args_contains: Option<String>,
+    /// Whether resume is allowed (`true`) or denied (`false`).
+    #[serde(default)]
+    pub allow: bool,
+    /// Optional opt-in restart command to run when `allow` is `true`.
+    pub command: Option<Vec<String>>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -151,5 +172,48 @@ mod tests {
         for bad in ["alt+x", "ctrl+", "ctrl+ab", "ctrl+1", "x"] {
             assert_eq!(key(bad).unwrap_err().kind, "config", "{bad}");
         }
+    }
+
+    #[test]
+    fn resume_rules_parse_from_toml_and_default_empty() {
+        assert!(Config::default().resume_rules.is_empty());
+        let cfg: Config = toml::from_str(
+            r#"
+[[resume_rules]]
+program = "claude"
+cwd_prefix = "/home/user/work"
+args_contains = "--model"
+allow = true
+command = ["claude", "--continue"]
+
+[[resume_rules]]
+path = "/usr/local/bin/unsafe-tool"
+allow = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.resume_rules.len(), 2);
+        assert_eq!(
+            cfg.resume_rules[0],
+            ResumeRule {
+                program: Some("claude".into()),
+                path: None,
+                cwd_prefix: Some("/home/user/work".into()),
+                args_contains: Some("--model".into()),
+                allow: true,
+                command: Some(vec!["claude".into(), "--continue".into()]),
+            }
+        );
+        assert_eq!(
+            cfg.resume_rules[1],
+            ResumeRule {
+                program: None,
+                path: Some("/usr/local/bin/unsafe-tool".into()),
+                cwd_prefix: None,
+                args_contains: None,
+                allow: false,
+                command: None,
+            }
+        );
     }
 }

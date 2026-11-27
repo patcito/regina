@@ -498,6 +498,9 @@ impl TerminalView {
                     return None;
                 }
                 g.channel = Some(attached.channel);
+                if self.was_focused {
+                    g.core.focus(attached.channel, true);
+                }
                 let buffered = g.predictor.take_disconnect_buffer();
                 if !buffered.is_empty() {
                     g.core.input(attached.channel, &buffered);
@@ -2572,8 +2575,9 @@ impl Render for TerminalView {
         // The find input is part of this terminal's interaction, not a loss of
         // attention to the terminal itself. Keep core focus/cursor state, while
         // only installing the terminal's IME handler when its own focus handle
-        // owns keyboard input.
-        let focused = terminal_focused || search_focused;
+        // owns keyboard input. Also require the OS window to be active so an
+        // inactive window does not keep a pane marked focused on the remote server.
+        let focused = window.is_window_active() && (terminal_focused || search_focused);
         if focused != self.was_focused {
             self.was_focused = focused;
             let g = self.grid.borrow();
@@ -2971,6 +2975,7 @@ mod tests {
                         assert_eq!(received, payload);
                         ended = true;
                     }
+                    Stream::PtyState { .. } => {}
                     Stream::Lost => panic!("unexpected lost connection"),
                 }
             }

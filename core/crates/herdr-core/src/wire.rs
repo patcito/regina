@@ -2,6 +2,7 @@
 //! Channel 0 carries JSON-RPC messages; attach streams get their own channels.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const HEADER: usize = 9;
@@ -64,6 +65,16 @@ pub const MAX_PENDING: usize = 4 << 20;
 /// Replies kept for a client that stopped reading; past it, it is dropped.
 pub const MAX_CONTROL: usize = 64 << 20;
 const CHUNK: usize = 16 * 1024;
+/// Minimum interval between chunks of an unfocused background stream when the link is degraded.
+pub const BACKGROUND_DEGRADED_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Live link telemetry pushed by a transport layer into an [`Outbox`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkHealth {
+    pub rtt_ms: u32,
+    pub loss_bps: u32,
+    pub degraded: bool,
+}
 
 pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
@@ -197,11 +208,17 @@ struct Stream {
     ending: Option<Vec<u8>>,
     /// This channel is relayed to another core.
     relayed: bool,
+    /// Focused streams always drain before unfocused background streams.
+    focused: bool,
+    /// Last time a `DATA` chunk was emitted for this stream (for degraded pacing).
+    last_sent: Option<Instant>,
 }
 
 /// What one connection still has to send. Control frames always go first;
-/// streams share what's left in turn, each limited by its own credit, so a
-/// viewer that stops reading never holds up typing, replies or other viewers.
+/// focused streams always drain before unfocused background streams (and when
+/// the link is degraded, unfocused streams are paced to `BACKGROUND_DEGRADED_INTERVAL`),
+/// each limited by its own credit, so a viewer that stops reading never holds up
+/// typing, replies, focused panes, or other viewers.
 #[derive(Default)]
 pub struct Outbox {
     control: VecDeque<Vec<u8>>,
@@ -210,6 +227,7 @@ pub struct Outbox {
     overflowed: bool,
     streams: BTreeMap<u32, Stream>,
     turn: u32,
+    link_health: LinkHealth,
 }
 
 impl Outbox {
@@ -235,8 +253,28 @@ impl Outbox {
                 credit: WINDOW,
                 ending: None,
                 relayed: false,
+                focused: false,
+                last_sent: None,
             },
         );
+    }
+
+    pub fn set_focused(&mut self, channel: u32, focused: bool) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.focused = focused;
+        }
+    }
+
+    pub fn is_focused(&self, channel: u32) -> bool {
+        self.streams.get(&channel).is_some_and(|s| s.focused)
+    }
+
+    pub fn set_link_health(&mut self, health: LinkHealth) {
+        self.link_health = health;
+    }
+
+    pub fn link_health(&self) -> LinkHealth {
+        self.link_health
     }
 
     pub fn set_relayed(&mut self, channel: u32, relayed: bool) {
@@ -342,6 +380,10 @@ impl Outbox {
     }
 
     pub fn next_frame(&mut self) -> Option<Vec<u8>> {
+        self.next_frame_at(Instant::now())
+    }
+
+    pub(crate) fn next_frame_at(&mut self, now: Instant) -> Option<Vec<u8>> {
         if let Some(frame) = self.control.pop_front() {
             self.control_bytes -= frame.len();
             return Some(frame);
@@ -352,12 +394,29 @@ impl Outbox {
             let reason = self.streams.remove(&channel).and_then(|s| s.ending).unwrap_or_default();
             return Some(encode(channel, CLOSE, &reason));
         }
-        let ready: Vec<u32> = self
+        let degraded = self.link_health.degraded;
+        let focused_ready: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, s)| !s.paused && s.credit > 0 && !s.pending.is_empty())
+            .filter(|(_, s)| s.focused && !s.paused && s.credit > 0 && !s.pending.is_empty())
             .map(|(ch, _)| *ch)
             .collect();
+        let ready: Vec<u32> = if !focused_ready.is_empty() {
+            focused_ready
+        } else {
+            self.streams
+                .iter()
+                .filter(|(_, s)| {
+                    !s.paused
+                        && s.credit > 0
+                        && !s.pending.is_empty()
+                        && (!degraded
+                            || s.last_sent
+                                .is_none_or(|t| now.saturating_duration_since(t) >= BACKGROUND_DEGRADED_INTERVAL))
+                })
+                .map(|(ch, _)| *ch)
+                .collect()
+        };
         let channel = *ready.iter().find(|ch| **ch > self.turn).or(ready.first())?;
         self.turn = channel;
         let s = self.streams.get_mut(&channel).expect("ready stream");
@@ -371,6 +430,9 @@ impl Outbox {
             *at -= n;
         }
         s.credit -= n;
+        if !s.focused {
+            s.last_sent = Some(now);
+        }
         let chunk: Vec<u8> = s.pending.drain(..n).collect();
         Some(encode(channel, DATA, &chunk))
     }
@@ -534,5 +596,126 @@ mod tests {
 
         // Too far behind: the backlog is dropped so the caller can repaint.
         assert!(!out.data(1, &vec![b'b'; MAX_PENDING]));
+    }
+
+    #[test]
+    fn focused_streams_always_drain_before_background_streams() {
+        let mut out = Outbox::default();
+        out.open(1); // unfocused background
+        out.open(2); // focused
+        out.open(3); // unfocused background
+        out.open(4); // focused
+        out.set_focused(2, true);
+        out.set_focused(4, true);
+        assert!(!out.is_focused(1));
+        assert!(out.is_focused(2));
+
+        // Queue multi-chunk output on background streams first, then focused streams.
+        assert!(out.data(1, &vec![b'1'; CHUNK * 2]));
+        assert!(out.data(3, &vec![b'3'; CHUNK * 2]));
+        assert!(out.data(2, &vec![b'2'; CHUNK * 2]));
+        assert!(out.data(4, &vec![b'4'; CHUNK * 2]));
+
+        let t0 = Instant::now();
+        let mut channels = Vec::new();
+        while let Some(f) = out.next_frame_at(t0) {
+            channels.push(u32::from_le_bytes(f[..4].try_into().unwrap()));
+        }
+        assert_eq!(channels.len(), 8);
+        assert!(
+            channels[..4].iter().all(|ch| *ch == 2 || *ch == 4),
+            "focused streams must drain completely before background: {channels:?}"
+        );
+        assert!(
+            channels[4..].iter().all(|ch| *ch == 1 || *ch == 3),
+            "background streams drain after focused streams: {channels:?}"
+        );
+
+        // Dynamic focus flip immediately reprioritizes the newly focused channel.
+        out.set_focused(2, false);
+        out.set_focused(1, true);
+        assert!(out.data(2, &vec![b'2'; CHUNK * 2]));
+        assert!(out.data(1, &vec![b'1'; CHUNK * 2]));
+        let mut flipped = Vec::new();
+        while let Some(f) = out.next_frame_at(t0) {
+            flipped.push(u32::from_le_bytes(f[..4].try_into().unwrap()));
+        }
+        assert_eq!(flipped, vec![1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn degraded_link_paces_background_streams_while_focused_stays_unthrottled() {
+        let mut out = Outbox::default();
+        out.open(1); // focused
+        out.open(2); // unfocused background
+        out.open(3); // unfocused background
+        out.set_focused(1, true);
+        let degraded = LinkHealth { rtt_ms: 180, loss_bps: 300, degraded: true };
+        out.set_link_health(degraded);
+        assert_eq!(out.link_health(), degraded);
+
+        assert!(out.data(1, &vec![b'f'; CHUNK * 3]));
+        assert!(out.data(2, &vec![b'b'; CHUNK * 3]));
+        assert!(out.data(3, &vec![b'c'; CHUNK * 3]));
+
+        let t0 = Instant::now();
+        // Focused stream drains all 3 chunks immediately without pacing.
+        for _ in 0..3 {
+            let f = out.next_frame_at(t0).expect("focused stream unthrottled");
+            assert_eq!(u32::from_le_bytes(f[..4].try_into().unwrap()), 1);
+        }
+
+        // Each unfocused stream gets at most 1 chunk in this 250ms window.
+        let b1 = out.next_frame_at(t0).expect("first chunk for background stream 2");
+        assert_eq!(u32::from_le_bytes(b1[..4].try_into().unwrap()), 2);
+        let b2 = out.next_frame_at(t0 + Duration::from_millis(10)).expect("first chunk for background stream 3");
+        assert_eq!(u32::from_le_bytes(b2[..4].try_into().unwrap()), 3);
+
+        // Before 250ms elapses, both background streams are throttled.
+        assert!(out.next_frame_at(t0 + Duration::from_millis(200)).is_none());
+        assert!(out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL - Duration::from_millis(1)).is_none());
+
+        // Stream 2 becomes eligible again at t0 + 250ms, while stream 3 waits until t0 + 260ms.
+        let b1_next = out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL).expect("stream 2 paced chunk");
+        assert_eq!(u32::from_le_bytes(b1_next[..4].try_into().unwrap()), 2);
+        assert!(out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL).is_none());
+
+        let b2_next =
+            out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL + Duration::from_millis(10)).expect("stream 3 paced");
+        assert_eq!(u32::from_le_bytes(b2_next[..4].try_into().unwrap()), 3);
+
+        // If paced background chatter fills past MAX_PENDING, the backlog naturally coalesces.
+        assert!(!out.data(2, &vec![b'z'; MAX_PENDING]));
+        assert_eq!(out.queued(2), 0);
+    }
+
+    #[test]
+    fn healthy_link_delivers_background_streams_unthrottled() {
+        let mut out = Outbox::default();
+        out.open(1);
+        out.open(2);
+        out.set_link_health(LinkHealth { rtt_ms: 25, loss_bps: 0, degraded: false });
+
+        assert!(out.data(1, &vec![b'a'; CHUNK * 4]));
+        assert!(out.data(2, &vec![b'b'; CHUNK * 4]));
+
+        let t0 = Instant::now();
+        let mut count = 0usize;
+        while out.next_frame_at(t0).is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 8, "all background chunks must drain without pacing when degraded == false");
+
+        // Recovering from degraded -> healthy immediately releases throttled chunks.
+        out.set_link_health(LinkHealth { rtt_ms: 200, loss_bps: 0, degraded: true });
+        assert!(out.data(1, &vec![b'x'; CHUNK * 3]));
+        let t1 = t0 + BACKGROUND_DEGRADED_INTERVAL;
+        assert!(out.next_frame_at(t1).is_some());
+        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_none(), "throttled while degraded");
+
+        out.set_link_health(LinkHealth { rtt_ms: 30, loss_bps: 0, degraded: false });
+        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_some());
+        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_some());
+        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_none());
     }
 }

@@ -7,7 +7,9 @@ use crate::holder_proto::{self as proto, Exit, Goodbye, HeldTerminal};
 use crate::paths::Paths;
 use crate::platform::{self, Process, Pty, Stream};
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{self, Write};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,6 +18,9 @@ const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 /// Output queued for a core that reads slowly before programs have to wait for it.
 const BACKLOG_BYTES: usize = 8 << 20;
+/// Active PTY reader threads park in the shared reactor after this long without output.
+#[cfg(unix)]
+const IDLE_HANDOFF_MS: i32 = 2_000;
 
 struct Term {
     pid: u32,
@@ -88,6 +93,8 @@ struct Holder {
     socket: std::path::PathBuf,
     /// A newer build took over: exit once the last terminal is gone.
     draining: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    idle_reactor: Arc<platform::PtyIdleReactor>,
 }
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
@@ -103,6 +110,8 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .map_or(Duration::from_secs(3), Duration::from_millis);
+    #[cfg(unix)]
+    let idle_reactor = Arc::new(platform::PtyIdleReactor::new()?);
     let holder = Arc::new(Holder {
         login_session,
         state: Mutex::new(State {
@@ -119,7 +128,14 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         paths,
         socket,
         draining: Default::default(),
+        #[cfg(unix)]
+        idle_reactor,
     });
+    #[cfg(unix)]
+    {
+        let reactor_holder = holder.clone();
+        std::thread::spawn(move || reactor_holder.drive_idle_reactor());
+    }
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
     for stream in listener.incoming() {
@@ -136,6 +152,8 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
 
 impl Holder {
     fn exit(&self) -> ! {
+        #[cfg(unix)]
+        self.idle_reactor.stop();
         platform::remove_endpoint(&self.socket);
         std::process::exit(0);
     }
@@ -410,7 +428,100 @@ impl Holder {
         self.to_core(&mut st, &frame);
     }
 
+    fn forward_output(&self, id: u32, data: &[u8]) -> bool {
+        let mut st = self.lock();
+        let Some(t) = st.terms.get_mut(&id) else { return false };
+        t.tail.extend(data);
+        let excess = t.tail.len().saturating_sub(TAIL_BYTES);
+        t.tail.drain(..excess);
+        t.raw_offset += excess as u64;
+        self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, data));
+        self.emit_termios(&mut st, id);
+        // A core that falls behind slows its programs, as a PTY nobody reads would.
+        let Some(backlog) = st.core.as_ref().map(|c| c.backlog.clone()).filter(|b| b.over(BACKLOG_BYTES)) else {
+            return true;
+        };
+        st.terms.get_mut(&id).expect("just found").drains_since = None;
+        drop(st);
+        backlog.wait(BACKLOG_BYTES, Duration::MAX);
+        if let Some(t) = self.lock().terms.get_mut(&id) {
+            t.drains_since = Some(Instant::now());
+        }
+        self.changed.notify_all();
+        true
+    }
+
+    fn finish_reader(&self, id: u32) {
+        if let Some(t) = self.lock().terms.get_mut(&id) {
+            t.reader_done = true;
+        }
+        self.changed.notify_all();
+    }
+
+    #[cfg(unix)]
+    fn drive_idle_reactor(self: &Arc<Self>) {
+        while let Ok(ready) = self.idle_reactor.wait() {
+            if ready.is_empty() {
+                break;
+            }
+            for (id, reader) in ready {
+                if !self.lock().terms.contains_key(&id) {
+                    continue;
+                }
+                let holder = self.clone();
+                std::thread::spawn(move || holder.pump(id, reader));
+            }
+        }
+    }
+
     /// Always reads, core or not, so programs never stall on a full PTY.
+    #[cfg(unix)]
+    fn pump(self: &Arc<Self>, id: u32, reader: platform::PtyIo) {
+        self.pump_with_idle(id, reader, IDLE_HANDOFF_MS);
+    }
+
+    #[cfg(unix)]
+    fn pump_with_idle(self: &Arc<Self>, id: u32, mut reader: platform::PtyIo, idle_ms: i32) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match reader.ready_timeout(idle_ms) {
+                Ok(platform::PtyReady::Data) => {}
+                Ok(platform::PtyReady::Idle) => {
+                    if !self.lock().terms.contains_key(&id) {
+                        return;
+                    }
+                    if self.idle_reactor.park(id, reader).is_ok() {
+                        return;
+                    }
+                    break;
+                }
+                Ok(platform::PtyReady::Stop) | Err(_) => break,
+            }
+            loop {
+                match reader.try_read(&mut buf) {
+                    Ok(0) => {
+                        self.finish_reader(id);
+                        return;
+                    }
+                    Ok(n) => {
+                        if !self.forward_output(id, &buf[..n]) {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.finish_reader(id);
+                        return;
+                    }
+                }
+            }
+        }
+        self.finish_reader(id);
+    }
+
+    /// Always reads, core or not, so programs never stall on a full PTY.
+    #[cfg(not(unix))]
     fn pump(&self, id: u32, mut reader: impl Read) {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -420,30 +531,11 @@ impl Holder {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break, // EIO: every slave side closed
             };
-            let mut st = self.lock();
-            let Some(t) = st.terms.get_mut(&id) else { break };
-            t.tail.extend(&buf[..n]);
-            let excess = t.tail.len().saturating_sub(TAIL_BYTES);
-            t.tail.drain(..excess);
-            t.raw_offset += excess as u64;
-            self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, &buf[..n]));
-            self.emit_termios(&mut st, id);
-            // A core that falls behind slows its programs, as a PTY nobody reads would.
-            let Some(backlog) = st.core.as_ref().map(|c| c.backlog.clone()).filter(|b| b.over(BACKLOG_BYTES)) else {
-                continue;
-            };
-            st.terms.get_mut(&id).expect("just found").drains_since = None;
-            drop(st);
-            backlog.wait(BACKLOG_BYTES, Duration::MAX);
-            if let Some(t) = self.lock().terms.get_mut(&id) {
-                t.drains_since = Some(Instant::now());
+            if !self.forward_output(id, &buf[..n]) {
+                break;
             }
-            self.changed.notify_all();
         }
-        if let Some(t) = self.lock().terms.get_mut(&id) {
-            t.reader_done = true;
-        }
-        self.changed.notify_all();
+        self.finish_reader(id);
     }
 
     /// The exit code comes from here, after the last output has been forwarded.
@@ -505,5 +597,120 @@ impl Holder {
                 let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}");
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_reader_parks_in_idle_reactor_and_wakes_on_output_until_eof() {
+        let dir = crate::test_tmp().join(format!("hc-holder-idle-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pty, mut child) = platform::spawn_pty(
+            &["sh".into(), "-c".into(), "sleep 0.15; printf 'WOKE_FROM_IDLE\\n'".into()],
+            &std::collections::BTreeMap::new(),
+            "/tmp",
+            80,
+            24,
+        )
+        .unwrap();
+        let reader = pty.reader().unwrap();
+        let (frames, rx) = std::sync::mpsc::channel();
+        let (stream, _peer) = Stream::pair().unwrap();
+        let core = Core {
+            generation: 1,
+            frames,
+            backlog: Arc::new(Backlog { bytes: Mutex::new(Some(0)), changed: Condvar::new() }),
+            stream,
+        };
+        let (input, _in_rx) = std::sync::mpsc::channel();
+        let mut terms = HashMap::new();
+        terms.insert(
+            1,
+            Term {
+                pid: child.id(),
+                pty: Arc::new(pty),
+                input,
+                cols: 80,
+                rows: 24,
+                tail: VecDeque::new(),
+                raw_offset: 0,
+                saved_offset: 0,
+                exit: None,
+                reader_done: false,
+                drains_since: Some(Instant::now()),
+                termios_flags: None,
+            },
+        );
+        let holder = Arc::new(Holder {
+            login_session: None,
+            state: Mutex::new(State {
+                terms,
+                core: Some(core),
+                generation: 1,
+                previous: "none",
+                core_left: Instant::now(),
+                restarts: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            instance: "test".into(),
+            grace: Duration::from_secs(1),
+            paths: Paths {
+                socket: dir.join("core.sock"),
+                holder_socket: dir.join("core.holder.sock"),
+                state: dir.clone(),
+                config: dir.join("config.toml"),
+            },
+            socket: dir.join("holder.sock"),
+            draining: Default::default(),
+            idle_reactor: Arc::new(platform::PtyIdleReactor::new().unwrap()),
+        });
+
+        let reactor_holder = holder.clone();
+        let reactor_thread = std::thread::spawn(move || reactor_holder.drive_idle_reactor());
+
+        let pump_holder = holder.clone();
+        let initial_pump = std::thread::spawn(move || pump_holder.pump_with_idle(1, reader, 20));
+        // The initial OS thread must exit after 20ms idle, leaving the PTY parked.
+        initial_pump.join().unwrap();
+        assert!(!holder.lock().terms[&1].reader_done);
+
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(50))
+                && frame.first().copied() == Some(proto::OUTPUT)
+                && frame.len() > 9
+            {
+                output.extend_from_slice(&frame[9..]);
+                if output.windows(14).any(|w| w == b"WOKE_FROM_IDLE") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            output.windows(14).any(|w| w == b"WOKE_FROM_IDLE"),
+            "expected output after reactor wake, got {:?}",
+            String::from_utf8_lossy(&output)
+        );
+
+        let _ = child.wait();
+        let mut st = holder.lock();
+        while !st.terms[&1].reader_done {
+            st = holder.changed.wait_timeout(st, Duration::from_secs(2)).unwrap_or_else(|p| p.into_inner()).0;
+            if st.terms[&1].reader_done {
+                break;
+            }
+            if Instant::now() >= deadline + Duration::from_secs(2) {
+                panic!("reader_done never reached after child exit");
+            }
+        }
+        drop(st);
+
+        holder.idle_reactor.stop();
+        reactor_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

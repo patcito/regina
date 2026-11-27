@@ -1,7 +1,11 @@
-//! Kitty reply framing and per-viewer correlation, independent of input scheduling.
+//! Kitty reply framing, remote file-to-direct rewriting, and per-viewer correlation.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("herdr-kitty-{tag}-{}", std::process::id()))
+    }
 
     #[test]
     fn non_kitty_apcs_do_not_affect_answer_correlation() {
@@ -29,11 +33,502 @@ mod tests {
         assert!(answers.pending.is_empty());
         assert!(answers.feed(b"\x1b_Gi=31;OK\x1b\\").is_empty(), "uncertain history cannot release a newer wait");
     }
+
+    #[test]
+    fn rewrites_file_transmission_into_chunked_direct_frames_and_keeps_file() {
+        let path = temp_path("tf-multi");
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let encoded_path = encode_base64(path.to_str().unwrap().as_bytes());
+        let apc =
+            format!("\x1b_Ga=T,f=100,s=10,v=20,i=7,p=1,q=1,o=z,c=2,r=3,x=1,y=2,z=-1,U=1,t=f;{encoded_path}\x1b\\");
+
+        let mut screen = super::super::Screen::new(80, 24, 1 << 20);
+        let mut relay = super::super::Relay::default();
+        let out = relay.feed(&mut screen, apc.as_bytes());
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(path.exists(), "t=f must never delete the source file");
+        let _ = std::fs::remove_file(&path);
+
+        let frames: Vec<&str> = out_str.strip_suffix("\x1b\\").unwrap().split("\x1b\\").collect();
+        assert!(frames.len() >= 4, "expected >12KB base64 split into 4096-byte chunks: {}", frames.len());
+        let (first_hdr, first_data) = frames[0].strip_prefix("\x1b_G").unwrap().split_once(';').unwrap();
+        assert!(first_hdr.contains("t=d"));
+        assert!(!first_hdr.contains("t=f"));
+        assert!(first_hdr.ends_with(",m=1"));
+        for k in ["a=T", "f=100", "s=10", "v=20", "i=7", "p=1", "q=1", "o=z", "c=2", "r=3", "x=1", "y=2", "z=-1", "U=1"]
+        {
+            assert!(first_hdr.split(',').any(|f| f == k), "missing {k} in {first_hdr}");
+        }
+        assert_eq!(first_data.len(), KITTY_CHUNK_B64_BYTES);
+
+        let mut b64_all = first_data.to_string();
+        for (idx, frame) in frames[1..].iter().enumerate() {
+            let (hdr, data) = frame.strip_prefix("\x1b_G").unwrap().split_once(';').unwrap();
+            let is_last = idx + 2 == frames.len();
+            let expected_m = if is_last { "m=0" } else { "m=1" };
+            assert!(hdr.split(',').any(|f| f == expected_m), "bad chunk header {hdr}");
+            if !is_last {
+                assert_eq!(data.len(), KITTY_CHUNK_B64_BYTES);
+            }
+            b64_all.push_str(data);
+        }
+        assert_eq!(decode_base64(b64_all.as_bytes()).unwrap(), payload);
+    }
+
+    #[test]
+    fn rewrites_temp_transmission_and_unlinks_only_spec_temp_files() {
+        let dir = std::env::temp_dir();
+        let spec_tmp = dir.join(format!("tty-graphics-protocol-herdr-test-{}", std::process::id()));
+        let other_tmp = dir.join(format!("other-herdr-test-{}", std::process::id()));
+        std::fs::write(&spec_tmp, b"PNGDATA").unwrap();
+        std::fs::write(&other_tmp, b"KEEPDATA").unwrap();
+
+        let mut screen = super::super::Screen::new(80, 24, 1 << 20);
+        let mut relay = super::super::Relay::default();
+
+        let spec_apc =
+            format!("\x1b_Ga=T,t=t,f=100,i=1;{}\x1b\\", encode_base64(spec_tmp.to_str().unwrap().as_bytes()));
+        let out1 = String::from_utf8(relay.feed(&mut screen, spec_apc.as_bytes())).unwrap();
+        assert_eq!(out1, format!("\x1b_Ga=T,t=d,f=100,i=1,m=0;{}\x1b\\", encode_base64(b"PNGDATA")));
+        assert!(!spec_tmp.exists(), "spec temp file must be unlinked after t=t rewrite");
+
+        let other_apc =
+            format!("\x1b_Ga=T,t=t,f=100,i=2;{}\x07", encode_base64(other_tmp.to_str().unwrap().as_bytes()));
+        let out2 = String::from_utf8(relay.feed(&mut screen, other_apc.as_bytes())).unwrap();
+        assert_eq!(out2, format!("\x1b_Ga=T,t=d,f=100,i=2,m=0;{}\x1b\\", encode_base64(b"KEEPDATA")));
+        assert!(other_tmp.exists(), "non-tty-graphics-protocol temp file must NOT be unlinked");
+        let _ = std::fs::remove_file(&other_tmp);
+
+        // Pasted t=t inside bracketed paste must neither rewrite nor unlink.
+        let pasted_file = dir.join(format!("tty-graphics-protocol-pasted-{}", std::process::id()));
+        std::fs::write(&pasted_file, b"SECRET").unwrap();
+        let pasted = format!(
+            "\x1b[200~\x1b_Ga=T,t=t;{}\x1b\\\x1b[201~",
+            encode_base64(pasted_file.to_str().unwrap().as_bytes())
+        );
+        let out3 = relay.feed(&mut screen, pasted.as_bytes());
+        assert_eq!(out3, pasted.as_bytes());
+        assert!(pasted_file.exists());
+        let _ = std::fs::remove_file(&pasted_file);
+    }
+
+    #[test]
+    fn direct_transmission_passes_through_and_fragmented_apc_rewrites() {
+        let mut screen = super::super::Screen::new(80, 24, 1 << 20);
+        let mut relay = super::super::Relay::default();
+
+        let direct = b"before\x1b_Ga=T,t=d,f=24,s=1,v=1,i=3;AAAA\x1b\\after";
+        assert_eq!(relay.feed(&mut screen, direct), direct);
+
+        let path = temp_path("fragmented");
+        std::fs::write(&path, b"FRAG").unwrap();
+        let apc = format!("hi \x1b_Ga=T,t=f,i=9;{}\x1b\\ bye", encode_base64(path.to_str().unwrap().as_bytes()));
+
+        let mut collected = Vec::new();
+        for chunk in apc.as_bytes().chunks(3) {
+            collected.extend(relay.feed(&mut screen, chunk));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            String::from_utf8(collected).unwrap(),
+            format!("hi \x1b_Ga=T,t=d,i=9,m=0;{}\x1b\\ bye", encode_base64(b"FRAG"))
+        );
+    }
+
+    #[test]
+    fn missing_directory_invalid_base64_and_oversize_files_pass_through_safely() {
+        let mut screen = super::super::Screen::new(80, 24, 1 << 20);
+        let mut relay = super::super::Relay::default();
+
+        let missing = format!("\x1b_Ga=T,t=f,i=1;{}\x1b\\", encode_base64(b"/nonexistent/kitty-image-xyz.png"));
+        assert_eq!(relay.feed(&mut screen, missing.as_bytes()), missing.as_bytes());
+
+        let dir_path = std::env::temp_dir();
+        let dir_apc = format!("\x1b_Ga=T,t=f,i=2;{}\x1b\\", encode_base64(dir_path.to_str().unwrap().as_bytes()));
+        assert_eq!(relay.feed(&mut screen, dir_apc.as_bytes()), dir_apc.as_bytes());
+
+        let bad_b64 = b"\x1b_Ga=T,t=f,i=3;not!valid*b64\x1b\\";
+        assert_eq!(relay.feed(&mut screen, bad_b64), bad_b64);
+
+        let big = std::env::temp_dir().join(format!("tty-graphics-protocol-big-{}", std::process::id()));
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_KITTY_FILE_BYTES as u64 + 1).unwrap();
+        drop(f);
+        let big_apc = format!("\x1b_Ga=T,t=t,i=4;{}\x1b\\", encode_base64(big.to_str().unwrap().as_bytes()));
+        assert_eq!(relay.feed(&mut screen, big_apc.as_bytes()), big_apc.as_bytes());
+        assert!(big.exists(), "oversize t=t file must not be deleted on fallback");
+        let _ = std::fs::remove_file(&big);
+    }
 }
 
 use std::collections::VecDeque;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) const MAX_KITTY_FILE_BYTES: usize = 16 * 1024 * 1024;
+const KITTY_CHUNK_B64_BYTES: usize = 4096;
+const MAX_HEADER_BYTES: usize = 4096;
+const MAX_PATH_APC_BYTES: usize = 64 * 1024;
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = match chunk.len() {
+            3 => (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]),
+            2 => (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8),
+            1 => u32::from(chunk[0]) << 16,
+            _ => unreachable!(),
+        };
+        out.push(B64[((n >> 18) & 63) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() >= 2 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() == 3 { B64[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some(u32::from(b - b'A')),
+        b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    let pad = input.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || (pad > 0 && !input.len().is_multiple_of(4)) {
+        return None;
+    }
+    let data = &input[..input.len() - pad];
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for &b in data {
+        acc = (acc << 6) | b64_val(b)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    (acc == 0).then_some(out)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RewriteState {
+    #[default]
+    Idle,
+    AwaitingG,
+    Header,
+    Payload,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransmissionMode {
+    File,
+    Temp,
+}
+
+pub(super) enum RewriteOutcome {
+    ReleaseOpen { prefix: Vec<u8>, replay_byte: bool },
+    CompletePassthrough { seq: Vec<u8>, st_terminated: bool },
+    Rewritten { bytes: Vec<u8>, first_frame: Vec<u8> },
+    AbortEsc { prefix: Vec<u8> },
+}
+
+#[derive(Default)]
+pub(super) struct Rewriter {
+    state: RewriteState,
+    buf: Vec<u8>,
+    prev: u8,
+}
+
+impl Rewriter {
+    pub(super) fn is_idle(&self) -> bool {
+        self.state == RewriteState::Idle
+    }
+
+    pub(super) fn begin(&mut self) {
+        self.buf.clear();
+        self.buf.extend_from_slice(b"\x1b_");
+        self.state = RewriteState::AwaitingG;
+        self.prev = b'_';
+    }
+
+    pub(super) fn take_buffered(&mut self) -> Vec<u8> {
+        self.state = RewriteState::Idle;
+        self.prev = 0;
+        std::mem::take(&mut self.buf)
+    }
+
+    pub(super) fn push(&mut self, byte: u8) -> Option<RewriteOutcome> {
+        match self.state {
+            RewriteState::Idle => None,
+            RewriteState::AwaitingG => {
+                if byte == b'G' {
+                    self.buf.push(b'G');
+                    self.state = RewriteState::Header;
+                    self.prev = b'G';
+                    None
+                } else {
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    Some(RewriteOutcome::ReleaseOpen { prefix: std::mem::take(&mut self.buf), replay_byte: true })
+                }
+            }
+            RewriteState::Header => {
+                if self.prev == 0x1b && byte == b'\\' {
+                    self.buf.push(byte);
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::CompletePassthrough {
+                        seq: std::mem::take(&mut self.buf),
+                        st_terminated: true,
+                    });
+                }
+                if matches!(byte, 0x07 | 0x18 | 0x1a) {
+                    self.buf.push(byte);
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::CompletePassthrough {
+                        seq: std::mem::take(&mut self.buf),
+                        st_terminated: false,
+                    });
+                }
+                if self.prev == 0x1b && byte != b'\\' {
+                    let prefix = self.buf[..self.buf.len() - 1].to_vec();
+                    self.buf.clear();
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::AbortEsc { prefix });
+                }
+                self.buf.push(byte);
+                self.prev = byte;
+                if byte == b';' {
+                    let header = &self.buf[3..self.buf.len() - 1];
+                    if header.split(|&b| b == b',').any(|f| f == b"t=f" || f == b"t=t") {
+                        self.state = RewriteState::Payload;
+                        return None;
+                    }
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::ReleaseOpen {
+                        prefix: std::mem::take(&mut self.buf),
+                        replay_byte: false,
+                    });
+                }
+                if self.buf.len() >= MAX_HEADER_BYTES && byte != 0x1b {
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::ReleaseOpen {
+                        prefix: std::mem::take(&mut self.buf),
+                        replay_byte: false,
+                    });
+                }
+                None
+            }
+            RewriteState::Payload => {
+                if self.prev == 0x1b && byte == b'\\' {
+                    self.buf.push(byte);
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(rewrite_or_fallback(std::mem::take(&mut self.buf), 2));
+                }
+                if byte == 0x07 {
+                    self.buf.push(byte);
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(rewrite_or_fallback(std::mem::take(&mut self.buf), 1));
+                }
+                if matches!(byte, 0x18 | 0x1a) {
+                    self.buf.push(byte);
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::CompletePassthrough {
+                        seq: std::mem::take(&mut self.buf),
+                        st_terminated: false,
+                    });
+                }
+                if self.prev == 0x1b && byte != b'\\' {
+                    let prefix = self.buf[..self.buf.len() - 1].to_vec();
+                    self.buf.clear();
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::AbortEsc { prefix });
+                }
+                self.buf.push(byte);
+                self.prev = byte;
+                if self.buf.len() >= MAX_PATH_APC_BYTES && byte != 0x1b {
+                    self.state = RewriteState::Idle;
+                    self.prev = 0;
+                    return Some(RewriteOutcome::ReleaseOpen {
+                        prefix: std::mem::take(&mut self.buf),
+                        replay_byte: false,
+                    });
+                }
+                None
+            }
+        }
+    }
+}
+
+fn should_unlink_temp_file(path: &Path) -> bool {
+    let Ok(canon_file) = std::fs::canonicalize(path) else { return false };
+    let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir()) else { return false };
+    if !canon_file.starts_with(&canon_tmp) {
+        return false;
+    }
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("tty-graphics-protocol"))
+        && canon_file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("tty-graphics-protocol"))
+}
+
+fn try_rewrite(seq: &[u8], term_len: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let body = seq.get(3..seq.len().checked_sub(term_len)?)?;
+    let sep = body.iter().position(|&b| b == b';')?;
+    let (header, payload) = (&body[..sep], &body[sep + 1..]);
+
+    let mut mode = None;
+    let mut offset: usize = 0;
+    let mut size: Option<usize> = None;
+    let mut quiet: Option<&[u8]> = None;
+    let mut first_keys: Vec<&[u8]> = Vec::new();
+    let mut saw_t = false;
+
+    for field in header.split(|&b| b == b',') {
+        if field.is_empty() {
+            continue;
+        }
+        if field == b"t=f" {
+            mode = Some(TransmissionMode::File);
+            if !saw_t {
+                first_keys.push(b"t=d");
+                saw_t = true;
+            }
+        } else if field == b"t=t" {
+            mode = Some(TransmissionMode::Temp);
+            if !saw_t {
+                first_keys.push(b"t=d");
+                saw_t = true;
+            }
+        } else if field.starts_with(b"m=") {
+            continue;
+        } else if let Some(val) = field.strip_prefix(b"O=") {
+            offset = std::str::from_utf8(val).ok()?.parse::<usize>().ok()?;
+        } else if let Some(val) = field.strip_prefix(b"S=") {
+            size = Some(std::str::from_utf8(val).ok()?.parse::<usize>().ok()?);
+        } else {
+            if field.starts_with(b"q=") {
+                quiet = Some(field);
+            }
+            first_keys.push(field);
+        }
+    }
+    let mode = mode?;
+
+    let path_bytes = decode_base64(payload)?;
+    if path_bytes.is_empty() || path_bytes.contains(&0) {
+        return None;
+    }
+    let path_str = std::str::from_utf8(&path_bytes).ok()?;
+    let path = Path::new(path_str);
+
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_KITTY_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_KITTY_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(fmeta.len() as usize);
+    file.take(MAX_KITTY_FILE_BYTES as u64 + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() > MAX_KITTY_FILE_BYTES {
+        return None;
+    }
+    if offset > raw.len() {
+        return None;
+    }
+    let slice = &raw[offset..];
+    let slice = match size {
+        Some(sz) => &slice[..sz.min(slice.len())],
+        None => slice,
+    };
+
+    if mode == TransmissionMode::Temp && should_unlink_temp_file(path) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    let b64 = encode_base64(slice);
+    let b64_bytes = b64.as_bytes();
+    let total_chunks = b64_bytes.len().div_ceil(KITTY_CHUNK_B64_BYTES).max(1);
+    let mut out = Vec::with_capacity(b64_bytes.len() + total_chunks * 64);
+    let mut first_frame = Vec::new();
+
+    if b64_bytes.is_empty() {
+        out.extend_from_slice(b"\x1b_G");
+        for (i, k) in first_keys.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(k);
+        }
+        out.extend_from_slice(b",m=0;\x1b\\");
+        first_frame.extend_from_slice(&out);
+    } else {
+        for (idx, chunk) in b64_bytes.chunks(KITTY_CHUNK_B64_BYTES).enumerate() {
+            let start = out.len();
+            let more = if idx + 1 < total_chunks { b'1' } else { b'0' };
+            out.extend_from_slice(b"\x1b_G");
+            if idx == 0 {
+                for (i, k) in first_keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(k);
+                }
+                out.extend_from_slice(b",m=");
+            } else {
+                if let Some(q) = quiet {
+                    out.extend_from_slice(q);
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"m=");
+            }
+            out.push(more);
+            out.push(b';');
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\x1b\\");
+            if idx == 0 {
+                first_frame.extend_from_slice(&out[start..]);
+            }
+        }
+    }
+
+    Some((out, first_frame))
+}
+
+fn rewrite_or_fallback(seq: Vec<u8>, term_len: usize) -> RewriteOutcome {
+    match try_rewrite(&seq, term_len) {
+        Some((bytes, first_frame)) => RewriteOutcome::Rewritten { bytes, first_frame },
+        None => RewriteOutcome::CompletePassthrough { seq, st_terminated: term_len == 2 },
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Parser {
@@ -45,6 +540,27 @@ pub(super) struct Parser {
 }
 
 impl Parser {
+    pub(super) fn in_paste(&self) -> bool {
+        self.paste
+    }
+
+    pub(super) fn can_skip_plain(&self) -> bool {
+        self.state == 0 || (self.state == 2 && self.overflow)
+    }
+
+    pub(super) fn note_plain(&mut self, bytes: &[u8]) {
+        if let Some(&last) = bytes.last() {
+            self.previous = last;
+        }
+    }
+
+    pub(super) fn reset_apc(&mut self) {
+        self.state = 0;
+        self.previous = 0;
+        self.overflow = false;
+        self.bytes.clear();
+    }
+
     fn partial_kitty_len(&self) -> usize {
         let opener = b"\x1b_G";
         match self.state {

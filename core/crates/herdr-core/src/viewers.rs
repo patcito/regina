@@ -35,6 +35,7 @@ pub struct Viewer {
     pub observe: bool,
     resize_notifications: bool,
     repaint_pending: bool,
+    pub focused: bool,
     size: (u16, u16),
     /// None: not active since it came back after a dropped line.
     active_at: Option<Instant>,
@@ -92,6 +93,7 @@ impl Core {
             observe: req.observe,
             resize_notifications: req.observe && req.resize_notifications,
             repaint_pending: false,
+            focused: false,
             size: req.size,
             active_at: (!req.resumed).then(Instant::now),
             display: req.display,
@@ -411,20 +413,36 @@ impl Core {
         }
     }
 
-    /// Focus changes count as activity, and reach programs that asked for them.
+    /// Focus changes count as activity, update scheduling priority, and reach programs that asked for them.
     pub fn viewer_focus(&self, conn: &Arc<Conn>, channel: u32, focused: bool) {
         let mut st = self.lock();
+        let mut found = false;
         let id = if focused {
-            self.touch(&mut st, conn, channel, |_| {})
+            self.touch(&mut st, conn, channel, |v| {
+                v.focused = true;
+                found = true;
+            })
+        } else if let Some((id, v)) = Self::viewer(&mut st, conn, channel) {
+            v.focused = false;
+            found = true;
+            (!v.observe).then_some(id)
         } else {
-            Self::viewer(&mut st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
+            None
         };
+        if found {
+            conn.with(|out| out.set_focused(channel, focused));
+        }
         if let Some(id) = id
             && st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
             && let Some(link) = st.link(id)
         {
             link.input(id, if focused { b"\x1b[I" } else { b"\x1b[O" });
         }
+    }
+
+    /// Pushes live RTT/loss telemetry from a transport into the connection's `Outbox`.
+    pub fn set_conn_link_health(&self, conn: &Arc<Conn>, health: crate::wire::LinkHealth) {
+        conn.with(|out| out.set_link_health(health));
     }
 
     /// A viewer left (`channel` = None: the whole connection went away).

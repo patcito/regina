@@ -6,6 +6,7 @@ pub mod cert;
 pub mod client;
 pub mod proto;
 pub mod server;
+pub mod tcp;
 
 #[cfg(test)]
 mod tests;

@@ -4,11 +4,29 @@
 use super::cert::{self, Identity};
 use super::proto::{Datagram, EchoSyncDatagram, SeqDeduper};
 use crate::runtime::Core;
-use crate::wire::Conn;
+use crate::wire::{Conn, LinkHealth};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+const LINK_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+const DEGRADED_RTT_MS: u32 = 150;
+const DEGRADED_LOSS_BPS: u32 = 200;
+
+fn sample_link_health(rtt: Duration, delta_sent: u64, delta_lost: u64) -> LinkHealth {
+    let rtt_ms = rtt.as_millis().min(u128::from(u32::MAX)) as u32;
+    let loss_bps = if delta_sent > 0 {
+        ((delta_lost as u128 * 10_000) / delta_sent as u128).min(10_000) as u32
+    } else if delta_lost > 0 {
+        10_000
+    } else {
+        0
+    };
+    let degraded = rtt_ms >= DEGRADED_RTT_MS || loss_bps >= DEGRADED_LOSS_BPS;
+    LinkHealth { rtt_ms, loss_bps, degraded }
+}
 
 pub struct QuicServer {
     endpoint: quinn::Endpoint,
@@ -95,7 +113,34 @@ async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection) -> io::
         }
     });
 
+    // Spawn 1 Hz link-health telemetry sampler pushing RTT/loss into Outbox.
+    let health_core = core.clone();
+    let health_wire = wire_conn.clone();
+    let health_quic = quic_conn.clone();
+    let health_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LINK_HEALTH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let initial = health_quic.stats().path;
+        let mut prev_sent = initial.sent_packets;
+        let mut prev_lost = initial.lost_packets;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let stats = health_quic.stats();
+                    let delta_sent = stats.path.sent_packets.saturating_sub(prev_sent);
+                    let delta_lost = stats.path.lost_packets.saturating_sub(prev_lost);
+                    prev_sent = stats.path.sent_packets;
+                    prev_lost = stats.path.lost_packets;
+                    let health = sample_link_health(health_quic.rtt(), delta_sent, delta_lost);
+                    health_core.set_conn_link_health(&health_wire, health);
+                }
+                _ = health_quic.closed() => break,
+            }
+        }
+    });
+
     let res = crate::server::serve_framed_io(core, wire_conn, recv, send).await;
     dg_task.abort();
+    health_task.abort();
     res
 }

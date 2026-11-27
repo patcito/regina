@@ -1,8 +1,11 @@
 //! Lost kept terminals stay live without a holder until recovery starts.
+use crate::config::ResumeRule;
 use crate::holder_proto as proto;
 use crate::runtime::{Core, now_ms};
 use crate::terminals::{KEEP_RETRY_MS, Terminal};
+use serde::Deserialize;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -29,6 +32,139 @@ impl Terminal {
 /// Under what the lost program left on screen, so it isn't taken for something still running.
 const RESTORED: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; this is a new shell --\x1b[0m\r\n";
 const RESUMING: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; starting it again --\x1b[0m\r\n";
+
+#[derive(Deserialize)]
+struct LaunchArgv {
+    argv: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResumeDecision {
+    AllowOsc,
+    Deny,
+    Command(Vec<String>),
+}
+
+fn rule_matches(rule: &ResumeRule, argv: &[String], cwd: &str) -> bool {
+    let exe = argv.first().map(String::as_str);
+    if let Some(program) = &rule.program {
+        let Some(exe) = exe else { return false };
+        let name = Path::new(exe).file_name().and_then(|s| s.to_str()).unwrap_or(exe);
+        let matched = name == program
+            || (cfg!(windows)
+                && Path::new(exe)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(program)));
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(path) = &rule.path {
+        let Some(exe) = exe else { return false };
+        if Path::new(exe) != Path::new(path) {
+            return false;
+        }
+    }
+    if let Some(prefix) = &rule.cwd_prefix
+        && !Path::new(cwd).starts_with(Path::new(prefix))
+    {
+        return false;
+    }
+    if let Some(needle) = &rule.args_contains {
+        let args = argv.get(1..).unwrap_or(&[]);
+        if !args.iter().any(|arg| arg.contains(needle)) && !args.join(" ").contains(needle) {
+            return false;
+        }
+    }
+    true
+}
+
+fn evaluate_resume_rules(rules: &[ResumeRule], argv: &[String], cwd: &str, has_osc_resume: bool) -> ResumeDecision {
+    for rule in rules {
+        if !rule_matches(rule, argv, cwd) {
+            continue;
+        }
+        if !rule.allow {
+            return ResumeDecision::Deny;
+        }
+        if let Some(cmd) = &rule.command
+            && cmd.first().is_some_and(|exe| !exe.is_empty())
+        {
+            return ResumeDecision::Command(cmd.clone());
+        }
+        return if has_osc_resume { ResumeDecision::AllowOsc } else { ResumeDecision::Deny };
+    }
+    if has_osc_resume { ResumeDecision::AllowOsc } else { ResumeDecision::Deny }
+}
+
+fn read_launch_argv(state: &Path, file: &str) -> Option<Vec<String>> {
+    let bytes = std::fs::read(state.join(file)).ok()?;
+    serde_json::from_slice::<LaunchArgv>(&bytes).ok().map(|l| l.argv)
+}
+
+struct RecoveryPlan {
+    launch: Option<String>,
+    argv: Vec<String>,
+    cwd: String,
+    term_argv: Vec<String>,
+    resuming: bool,
+}
+
+fn plan_recovery(
+    state: &Path,
+    rules: &[ResumeRule],
+    attempt: Option<(String, Vec<String>, String)>,
+    fallback_argv: &[String],
+    fallback_cwd: &str,
+    shell: &[String],
+) -> RecoveryPlan {
+    match attempt {
+        Some((file, helper_argv, osc_cwd)) => {
+            let launch_argv = read_launch_argv(state, &file);
+            let candidate = launch_argv.as_deref().unwrap_or(fallback_argv);
+            match evaluate_resume_rules(rules, candidate, &osc_cwd, true) {
+                ResumeDecision::AllowOsc => RecoveryPlan {
+                    launch: Some(file),
+                    argv: helper_argv,
+                    cwd: osc_cwd,
+                    term_argv: shell.to_vec(),
+                    resuming: true,
+                },
+                ResumeDecision::Command(cmd) => {
+                    crate::resume::remove_launch(state, Some(&file));
+                    RecoveryPlan { launch: None, argv: cmd.clone(), cwd: osc_cwd, term_argv: cmd, resuming: true }
+                }
+                ResumeDecision::Deny => {
+                    crate::resume::remove_launch(state, Some(&file));
+                    RecoveryPlan {
+                        launch: None,
+                        argv: shell.to_vec(),
+                        cwd: fallback_cwd.to_string(),
+                        term_argv: shell.to_vec(),
+                        resuming: false,
+                    }
+                }
+            }
+        }
+        None => match evaluate_resume_rules(rules, fallback_argv, fallback_cwd, false) {
+            ResumeDecision::Command(cmd) => RecoveryPlan {
+                launch: None,
+                argv: cmd.clone(),
+                cwd: fallback_cwd.to_string(),
+                term_argv: cmd,
+                resuming: true,
+            },
+            ResumeDecision::AllowOsc | ResumeDecision::Deny => RecoveryPlan {
+                launch: None,
+                argv: shell.to_vec(),
+                cwd: fallback_cwd.to_string(),
+                term_argv: shell.to_vec(),
+                resuming: false,
+            },
+        },
+    }
+}
 
 impl Core {
     pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
@@ -60,9 +196,9 @@ impl Core {
             let _ = writeln!(io::stderr(), "core: kept terminals waiting for a holder: {e}");
             return;
         }
-        let (shell, restore_screen) = match crate::config::load(&self.paths.config)
-            .and_then(|settings| settings.shell().map(|shell| (shell, settings.restore_screen.unwrap_or(false))))
-        {
+        let (shell, restore_screen, resume_rules) = match crate::config::load(&self.paths.config).and_then(|settings| {
+            settings.shell().map(|shell| (shell, settings.restore_screen.unwrap_or(false), settings.resume_rules))
+        }) {
             Ok(settings) => settings,
             Err(e) => {
                 let _ = writeln!(io::stderr(), "core: kept terminals waiting for a shell: {}", e.message);
@@ -94,8 +230,8 @@ impl Core {
             let cwd = t
                 .last_cwd
                 .as_ref()
-                .filter(|p| std::path::Path::new(p).is_dir())
-                .or_else(|| std::path::Path::new(&t.cwd).is_dir().then_some(&t.cwd))
+                .filter(|p| Path::new(p).is_dir())
+                .or_else(|| Path::new(&t.cwd).is_dir().then_some(&t.cwd))
                 .cloned()
                 .unwrap_or_else(|| {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
@@ -106,21 +242,20 @@ impl Core {
                 .take()
                 .filter(|_| resume.is_some())
                 .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd));
-            let (launch, argv, cwd) = match attempt {
-                Some((file, argv, cwd)) => (Some(file), argv, cwd),
-                None => (None, shell.clone(), cwd),
-            };
-            let resuming = launch.is_some();
-            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, resume.as_ref());
+            let candidate_argv =
+                t.foreground.as_ref().map(|f| f.argv.as_slice()).filter(|a| !a.is_empty()).unwrap_or(&t.argv);
+            let plan = plan_recovery(&self.paths.state, &resume_rules, attempt, candidate_argv, &cwd, &shell);
+            let resuming = plan.resuming;
+            let (env, scope) = crate::api::terminal_env(&self, id, &plan.cwd, env, resume.as_ref());
             if let Some(resume) = &mut resume {
-                resume.rearmed = resuming;
-                resume.launch = launch;
+                resume.rearmed = plan.launch.is_some();
+                resume.launch = plan.launch;
             }
             t.resume = resume;
             t.scope = Some(scope);
             t.holder = Some(instance);
-            t.argv = shell.clone();
-            t.cwd = cwd.clone();
+            t.argv = plan.term_argv;
+            t.cwd = plan.cwd.clone();
             t.template = None;
             t.reported = false;
             t.title.clear();
@@ -131,7 +266,7 @@ impl Core {
             t.submit = None;
             t.stop = None;
             t.paste_gap_ms = None;
-            let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
+            let spawn = proto::Spawn { argv: plan.argv, env, cwd: plan.cwd, cols: t.cols, rows: t.rows };
             let identity = t.identity.clone();
             if !restore_screen {
                 let _ = std::fs::remove_file(self.snapshot_path(id));
@@ -164,6 +299,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::terminals::{NewTerminal, Registry};
 
     #[test]
@@ -185,5 +321,98 @@ mod tests {
         t.schedule_restart(100_000);
         assert_eq!(t.restart_delay_ms, 3000);
         assert!(t.is_live());
+    }
+
+    #[test]
+    fn resume_rules_match_allow_deny_cwd_args_path_and_fallback() {
+        let rules = vec![
+            ResumeRule {
+                program: Some("claude".into()),
+                cwd_prefix: Some("/home/u/work".into()),
+                args_contains: Some("--model opus".into()),
+                allow: true,
+                command: Some(vec!["claude".into(), "--continue".into()]),
+                ..Default::default()
+            },
+            ResumeRule { path: Some("/usr/local/bin/nvim".into()), allow: true, ..Default::default() },
+            ResumeRule { program: Some("danger".into()), allow: false, ..Default::default() },
+            ResumeRule { allow: false, ..Default::default() },
+        ];
+
+        // Empty ruleset preserves default fallback behavior.
+        assert_eq!(evaluate_resume_rules(&[], &["nvim".into()], "/tmp", true), ResumeDecision::AllowOsc);
+        assert_eq!(evaluate_resume_rules(&[], &["nvim".into()], "/tmp", false), ResumeDecision::Deny);
+
+        // Matches program + cwd_prefix + args_contains -> opt-in restart command even without OSC 7577.
+        assert_eq!(
+            evaluate_resume_rules(
+                &rules,
+                &["/usr/bin/claude".into(), "--model".into(), "opus".into()],
+                "/home/u/work/repo",
+                false
+            ),
+            ResumeDecision::Command(vec!["claude".into(), "--continue".into()])
+        );
+
+        // Component-wise cwd_prefix must not match sibling `/home/u/workspace`.
+        assert_eq!(
+            evaluate_resume_rules(
+                &rules,
+                &["claude".into(), "--model".into(), "opus".into()],
+                "/home/u/workspace",
+                true
+            ),
+            ResumeDecision::Deny
+        );
+
+        // Exact path allow rule permits OSC 7577 resume, but rejects non-matching path via catch-all deny.
+        assert_eq!(
+            evaluate_resume_rules(&rules, &["/usr/local/bin/nvim".into()], "/tmp", true),
+            ResumeDecision::AllowOsc
+        );
+        assert_eq!(evaluate_resume_rules(&rules, &["nvim".into()], "/tmp", true), ResumeDecision::Deny);
+
+        // Explicit deny overrides OSC 7577.
+        assert_eq!(evaluate_resume_rules(&rules, &["danger".into()], "/tmp", true), ResumeDecision::Deny);
+
+        // plan_recovery cleans up unused OSC launch file on Deny and Command override.
+        let dir = crate::test_tmp().join(format!("hc-kept-rules-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launch_name = "resume-1-00000000000000000000000000000001.json";
+        std::fs::write(dir.join(launch_name), br#"{"argv":["danger"],"cwd":"/tmp","shell":["sh"]}"#).unwrap();
+        let denied = plan_recovery(
+            &dir,
+            &rules,
+            Some((launch_name.into(), vec!["helper".into()], "/osc/cwd".into())),
+            &["sh".into()],
+            "/fallback/cwd",
+            &["sh".into()],
+        );
+        assert_eq!(denied.launch, None);
+        assert_eq!(denied.argv, vec!["sh"]);
+        assert_eq!(denied.cwd, "/fallback/cwd");
+        assert!(!denied.resuming);
+        assert!(!dir.join(launch_name).exists());
+
+        std::fs::write(
+            dir.join(launch_name),
+            br#"{"argv":["claude","--model","opus"],"cwd":"/home/u/work/app","shell":["sh"]}"#,
+        )
+        .unwrap();
+        let overridden = plan_recovery(
+            &dir,
+            &rules,
+            Some((launch_name.into(), vec!["helper".into()], "/home/u/work/app".into())),
+            &["sh".into()],
+            "/fallback/cwd",
+            &["sh".into()],
+        );
+        assert_eq!(overridden.launch, None);
+        assert_eq!(overridden.argv, vec!["claude", "--continue"]);
+        assert_eq!(overridden.term_argv, vec!["claude", "--continue"]);
+        assert_eq!(overridden.cwd, "/home/u/work/app");
+        assert!(overridden.resuming);
+        assert!(!dir.join(launch_name).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

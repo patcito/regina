@@ -1,11 +1,13 @@
 //! Linux and macOS: Unix sockets, PTYs, process groups, termios.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 pub fn check_via(_target: &str) -> io::Result<()> {
@@ -366,7 +368,6 @@ fn wayland_is_live(display: &str, runtime: Option<&Path>) -> bool {
 /// Only absence or a refused connection proves a server is gone. In
 /// particular, a full listener backlog must not stall program startup.
 fn socket_is_live(path: &Path, abstract_socket: bool) -> bool {
-    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
     let name = path.as_os_str().as_bytes();
@@ -681,6 +682,14 @@ pub struct Pty {
     signaled_foreground: AtomicI32,
 }
 
+/// Readiness outcome when polling a PTY reader with a timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyReady {
+    Data,
+    Idle,
+    Stop,
+}
+
 /// Cancels blocked IO when the holder releases the terminal, even if a
 /// detached program keeps its slave open.
 pub struct PtyIo {
@@ -694,10 +703,473 @@ impl PtyIo {
             libc::pollfd { fd: self.master.as_raw_fd(), events, revents: 0 },
             libc::pollfd { fd: self.stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+        loop {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(fds[1].revents == 0);
+        }
+    }
+
+    /// Waits up to `timeout_ms` (or indefinitely if `< 0`) for PTY output, idle timeout, or stop.
+    pub fn ready_timeout(&self, timeout_ms: i32) -> io::Result<PtyReady> {
+        let mut fds = [
+            libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: self.stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let deadline =
+            (timeout_ms >= 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
+        let mut wait_ms = timeout_ms.max(-1);
+        loop {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    if let Some(at) = deadline {
+                        let left = at.saturating_duration_since(std::time::Instant::now());
+                        wait_ms = i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+            if fds[1].revents != 0 {
+                return Ok(PtyReady::Stop);
+            }
+            if fds[0].revents != 0 {
+                return Ok(PtyReady::Data);
+            }
+            return Ok(PtyReady::Idle);
+        }
+    }
+
+    /// Non-blocking read directly from the PTY master fd (`WouldBlock` when empty).
+    pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.master.read(buf)
+    }
+}
+
+const WAKE_TOKEN: usize = 0;
+
+struct ParkedPty {
+    io: PtyIo,
+    master_token: usize,
+    stop_token: usize,
+}
+
+struct ReactorState {
+    stopped: bool,
+    next_token: usize,
+    parked: HashMap<u32, ParkedPty>,
+    by_token: HashMap<usize, u32>,
+}
+
+/// Shared epoll/kqueue reactor that parks idle PTY readers without holding an OS thread per PTY.
+pub struct PtyIdleReactor {
+    poller: reactor_backend::Poller,
+    state: Mutex<ReactorState>,
+}
+
+impl PtyIdleReactor {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            poller: reactor_backend::Poller::new()?,
+            state: Mutex::new(ReactorState {
+                stopped: false,
+                next_token: 1,
+                parked: HashMap::new(),
+                by_token: HashMap::new(),
+            }),
+        })
+    }
+
+    fn alloc_token(st: &mut ReactorState) -> usize {
+        loop {
+            let tok = st.next_token;
+            st.next_token = st.next_token.wrapping_add(1).max(1);
+            if tok != WAKE_TOKEN && !st.by_token.contains_key(&tok) {
+                return tok;
+            }
+        }
+    }
+
+    /// Parks `io` for terminal `id` until its PTY becomes readable/closed or stop is signaled.
+    pub fn park(&self, id: u32, io: PtyIo) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stopped {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "reactor stopped"));
+        }
+        if let Some(old) = st.parked.remove(&id) {
+            st.by_token.remove(&old.master_token);
+            st.by_token.remove(&old.stop_token);
+            self.poller.del(old.io.master.as_raw_fd());
+            self.poller.del(old.io.stop.as_raw_fd());
+        }
+        let master_token = Self::alloc_token(&mut st);
+        let stop_token = Self::alloc_token(&mut st);
+        let master_fd = io.master.as_raw_fd();
+        let stop_fd = io.stop.as_raw_fd();
+        self.poller.add(master_fd, master_token)?;
+        if let Err(err) = self.poller.add(stop_fd, stop_token) {
+            self.poller.del(master_fd);
+            return Err(err);
+        }
+        st.by_token.insert(master_token, id);
+        st.by_token.insert(stop_token, id);
+        st.parked.insert(id, ParkedPty { io, master_token, stop_token });
+        drop(st);
+        self.poller.wake();
+        Ok(())
+    }
+
+    /// Blocks until one or more parked PTYs become ready (or returns empty if stopped).
+    pub fn wait(&self) -> io::Result<Vec<(u32, PtyIo)>> {
+        let mut tokens = Vec::with_capacity(64);
+        loop {
+            if self.state.lock().unwrap_or_else(|p| p.into_inner()).stopped {
+                return Ok(Vec::new());
+            }
+            tokens.clear();
+            self.poller.wait(&mut tokens)?;
+            let mut woke = Vec::new();
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.stopped {
+                return Ok(Vec::new());
+            }
+            for &token in &tokens {
+                if token == WAKE_TOKEN {
+                    continue;
+                }
+                let Some(id) = st.by_token.remove(&token) else { continue };
+                if let Some(parked) = st.parked.remove(&id) {
+                    st.by_token.remove(&parked.master_token);
+                    st.by_token.remove(&parked.stop_token);
+                    self.poller.del(parked.io.master.as_raw_fd());
+                    self.poller.del(parked.io.stop.as_raw_fd());
+                    woke.push((id, parked.io));
+                }
+            }
+            if !woke.is_empty() {
+                return Ok(woke);
+            }
+        }
+    }
+
+    /// Signals any blocked `wait` caller to exit and drops parked handles.
+    pub fn stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.stopped = true;
+        for (_, parked) in st.parked.drain() {
+            self.poller.del(parked.io.master.as_raw_fd());
+            self.poller.del(parked.io.stop.as_raw_fd());
+        }
+        st.by_token.clear();
+        drop(st);
+        self.poller.wake();
+    }
+
+    #[cfg(test)]
+    pub fn parked_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).parked.len()
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod reactor_backend {
+    use super::{WAKE_TOKEN, io};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub(super) struct Poller {
+        epfd: OwnedFd,
+        wake_fd: OwnedFd,
+    }
+
+    impl Poller {
+        pub(super) fn new() -> io::Result<Self> {
+            let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if epfd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let epfd = unsafe { OwnedFd::from_raw_fd(epfd) };
+            let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if wake_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let wake_fd = unsafe { OwnedFd::from_raw_fd(wake_fd) };
+            let poller = Self { epfd, wake_fd };
+            poller.add(poller.wake_fd.as_raw_fd(), WAKE_TOKEN)?;
+            Ok(poller)
+        }
+
+        pub(super) fn add(&self, fd: libc::c_int, token: usize) -> io::Result<()> {
+            let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: token as u64 };
+            if unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &raw mut ev) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn del(&self, fd: libc::c_int) {
+            unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+        }
+
+        pub(super) fn wake(&self) {
+            let val = 1u64;
+            let _ = unsafe { libc::write(self.wake_fd.as_raw_fd(), (&raw const val).cast(), size_of::<u64>()) };
+        }
+
+        fn drain_wake(&self) {
+            let mut val = 0u64;
+            while unsafe { libc::read(self.wake_fd.as_raw_fd(), (&raw mut val).cast(), size_of::<u64>()) } > 0 {}
+        }
+
+        pub(super) fn wait(&self, tokens: &mut Vec<usize>) -> io::Result<()> {
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+            loop {
+                let n = unsafe {
+                    libc::epoll_wait(self.epfd.as_raw_fd(), events.as_mut_ptr(), events.len() as libc::c_int, -1)
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                for ev in &events[..n as usize] {
+                    let token = ev.u64 as usize;
+                    if token == WAKE_TOKEN {
+                        self.drain_wake();
+                    }
+                    tokens.push(token);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+mod reactor_backend {
+    use super::{WAKE_TOKEN, io};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn set_cloexec_nonblock(fd: libc::c_int) -> io::Result<()> {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(fds[1].revents == 0)
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) struct Poller {
+        kq: OwnedFd,
+        wake_read: OwnedFd,
+        wake_write: OwnedFd,
+    }
+
+    impl Poller {
+        pub(super) fn new() -> io::Result<Self> {
+            let kq = unsafe { libc::kqueue() };
+            if kq < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+            if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut fds = [0i32; 2];
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            set_cloexec_nonblock(wake_read.as_raw_fd())?;
+            set_cloexec_nonblock(wake_write.as_raw_fd())?;
+            let poller = Self { kq, wake_read, wake_write };
+            poller.add(poller.wake_read.as_raw_fd(), WAKE_TOKEN)?;
+            Ok(poller)
+        }
+
+        pub(super) fn add(&self, fd: libc::c_int, token: usize) -> io::Result<()> {
+            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+            ev.ident = fd as libc::uintptr_t;
+            ev.filter = libc::EVFILT_READ;
+            ev.flags = libc::EV_ADD | libc::EV_ENABLE;
+            ev.udata = token as *mut libc::c_void;
+            loop {
+                let rc = unsafe {
+                    libc::kevent(self.kq.as_raw_fd(), &raw const ev, 1, std::ptr::null_mut(), 0, std::ptr::null())
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+
+        pub(super) fn del(&self, fd: libc::c_int) {
+            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+            ev.ident = fd as libc::uintptr_t;
+            ev.filter = libc::EVFILT_READ;
+            ev.flags = libc::EV_DELETE;
+            unsafe {
+                libc::kevent(self.kq.as_raw_fd(), &raw const ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+        }
+
+        pub(super) fn wake(&self) {
+            let byte = 1u8;
+            loop {
+                let rc = unsafe { libc::write(self.wake_write.as_raw_fd(), (&raw const byte).cast(), 1) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        fn drain_wake(&self) {
+            let mut buf = [0u8; 64];
+            loop {
+                let rc = unsafe { libc::read(self.wake_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if rc <= 0 {
+                    if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        pub(super) fn wait(&self, tokens: &mut Vec<usize>) -> io::Result<()> {
+            let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+            loop {
+                let n = unsafe {
+                    libc::kevent(
+                        self.kq.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        events.as_mut_ptr(),
+                        events.len() as libc::c_int,
+                        std::ptr::null(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                for ev in &events[..n as usize] {
+                    let token = ev.udata as usize;
+                    if token == WAKE_TOKEN {
+                        self.drain_wake();
+                    }
+                    tokens.push(token);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+mod reactor_backend {
+    use super::{WAKE_TOKEN, io};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Mutex;
+
+    pub(super) struct Poller {
+        wake_read: OwnedFd,
+        wake_write: OwnedFd,
+        watched: Mutex<Vec<(libc::c_int, usize)>>,
+    }
+
+    impl Poller {
+        pub(super) fn new() -> io::Result<Self> {
+            let mut fds = [0i32; 2];
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [wake_read.as_raw_fd(), wake_write.as_raw_fd()] {
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let watched = Mutex::new(vec![(wake_read.as_raw_fd(), WAKE_TOKEN)]);
+            Ok(Self { wake_read, wake_write, watched })
+        }
+
+        pub(super) fn add(&self, fd: libc::c_int, token: usize) -> io::Result<()> {
+            self.watched.lock().unwrap_or_else(|p| p.into_inner()).push((fd, token));
+            Ok(())
+        }
+
+        pub(super) fn del(&self, fd: libc::c_int) {
+            self.watched.lock().unwrap_or_else(|p| p.into_inner()).retain(|(f, _)| *f != fd);
+        }
+
+        pub(super) fn wake(&self) {
+            let byte = 1u8;
+            let _ = unsafe { libc::write(self.wake_write.as_raw_fd(), (&raw const byte).cast(), 1) };
+        }
+
+        fn drain_wake(&self) {
+            let mut buf = [0u8; 64];
+            while unsafe { libc::read(self.wake_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        }
+
+        pub(super) fn wait(&self, tokens: &mut Vec<usize>) -> io::Result<()> {
+            loop {
+                let pairs = self.watched.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let mut fds: Vec<libc::pollfd> =
+                    pairs.iter().map(|&(fd, _)| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                for (pfd, &(_, token)) in fds.iter().zip(&pairs) {
+                    if pfd.revents != 0 {
+                        if token == WAKE_TOKEN {
+                            self.drain_wake();
+                        }
+                        tokens.push(token);
+                    }
+                }
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -966,5 +1438,88 @@ pub mod console {
         let mut buf = [0u8; 8192];
         let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
         (n > 0).then(|| buf[..n as usize].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod pty_reactor_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn make_pipe() -> io::Result<(File, File)> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
+    }
+
+    #[test]
+    fn ready_timeout_reports_idle_data_and_stop() {
+        let (master_r, mut master_w) = make_pipe().unwrap();
+        let (stop_r, stop_w) = Stream::pair().unwrap();
+        let mut pty_io = PtyIo { master: master_r, stop: stop_r };
+
+        assert_eq!(pty_io.ready_timeout(20).unwrap(), PtyReady::Idle);
+
+        master_w.write_all(b"abc").unwrap();
+        assert_eq!(pty_io.ready_timeout(200).unwrap(), PtyReady::Data);
+        let mut buf = [0u8; 8];
+        let n = pty_io.try_read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"abc");
+
+        drop(stop_w);
+        assert_eq!(pty_io.ready_timeout(200).unwrap(), PtyReady::Stop);
+    }
+
+    #[test]
+    fn pty_idle_reactor_parks_multiple_fds_and_wakes_immediately() {
+        let reactor = Arc::new(PtyIdleReactor::new().unwrap());
+        let (r1, _w1) = make_pipe().unwrap();
+        let (stop1, stop1_tx) = Stream::pair().unwrap();
+        let (r2, mut w2) = make_pipe().unwrap();
+        let (stop2, _stop2_tx) = Stream::pair().unwrap();
+
+        reactor.park(1, PtyIo { master: r1, stop: stop1 }).unwrap();
+        reactor.park(2, PtyIo { master: r2, stop: stop2 }).unwrap();
+        assert_eq!(reactor.parked_count(), 2);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_reactor = reactor.clone();
+        let handle = std::thread::spawn(move || {
+            while let Ok(batch) = worker_reactor.wait() {
+                if batch.is_empty() {
+                    break;
+                }
+                for item in batch {
+                    let _ = tx.send(item);
+                }
+            }
+        });
+
+        w2.write_all(b"ping").unwrap();
+        let (id, mut woke2) = rx.recv_timeout(Duration::from_secs(2)).expect("wake on pipe write");
+        assert_eq!(id, 2);
+        assert_eq!(reactor.parked_count(), 1);
+        let mut buf = [0u8; 8];
+        let n = woke2.try_read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+
+        drop(stop1_tx);
+        let (id, woke1) = rx.recv_timeout(Duration::from_secs(2)).expect("wake on stop");
+        assert_eq!(id, 1);
+        assert_eq!(woke1.ready_timeout(0).unwrap(), PtyReady::Stop);
+        assert_eq!(reactor.parked_count(), 0);
+
+        reactor.stop();
+        handle.join().unwrap();
     }
 }
