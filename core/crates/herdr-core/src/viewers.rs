@@ -405,20 +405,38 @@ impl Core {
             );
             return None;
         };
-        for (seq, bytes) in batch {
-            if !self.viewer_input_locked(&mut st, conn, channel, &bytes, false) {
-                self.close_input(
-                    &mut st,
-                    conn,
-                    channel,
-                    br#"{"reason":"input handoff failed; check terminal before reattaching"}"#,
-                );
-                return None;
+        let mut batch = batch.into_iter();
+        while let Some((seq, bytes)) = batch.next() {
+            if self.viewer_input_locked(&mut st, conn, channel, &bytes, false) {
+                Self::viewer(&mut st, conn, channel)?.1.input_ledger.delivered(seq);
+                continue;
             }
-            Self::viewer(&mut st, conn, channel)?.1.input_ledger.delivered(seq);
+            // The holder did not take it. Lost for good, nobody should keep typing into a
+            // terminal this core cannot reach: end the attachment and say why. A holder
+            // that is relinking (its link is re-made at once after a read failure) is a
+            // moment, not a loss: park the tail without advancing the watermark.
+            let reason: &[u8] = if Self::holder_lost(&st, id) {
+                br#"{"reason":"input handoff failed; check terminal before reattaching"}"#
+            } else {
+                let mut rest = vec![(seq, bytes)];
+                rest.extend(batch);
+                let ledger = &mut Self::viewer(&mut st, conn, channel)?.1.input_ledger;
+                match ledger.undelivered(rest, contiguous) {
+                    Ok(()) => break,
+                    Err(()) => br#"{"reason":"input reorder buffer full; reattach to continue"}"#,
+                }
+            };
+            self.close_input(&mut st, conn, channel, reason);
+            return None;
         }
         let flags = st.termios_flags.get(&id).copied().unwrap_or(0);
         Some((flags, Self::viewer(&mut st, conn, channel)?.1.input_ledger.applied_seq()))
+    }
+
+    /// The holder running `id` closed its link and did not come back (`runtime::relink`):
+    /// its terminals wait for the next core start.
+    fn holder_lost(st: &State, id: u32) -> bool {
+        st.reg.terminals.get(&id).and_then(|t| t.holder.as_deref()).is_some_and(|h| st.disconnected.contains_key(h))
     }
 
     fn close_input(&self, st: &mut State, conn: &Arc<Conn>, channel: u32, reason: &[u8]) {
@@ -806,17 +824,66 @@ mod regina_tests {
             assert_eq!(wire::decode_pty_state(&f2[wire::HEADER..]), Some((3, 2)));
         });
 
-        // If holder link drops, viewer_input_seq must NOT advance applied_seq.
+        // Another viewer leaving the terminal does not disturb the ledgers of those that stay.
+        core.detach(&v2, Some(ch2));
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 47, b"w"), Some((3, 47)));
+        while holder_rx.try_recv().is_ok() {}
+        for (conn, _) in [(&v1, ch1), (&v3, ch3)] {
+            while conn.outbox().next_frame().is_some() {}
+        }
+
+        // The holder's writer is gone while its link is being re-made: a handoff fails,
+        // and the watermark must NOT advance. The viewer stays: contiguous mode keeps the
+        // frames for the sender's retry, stream-only mode lets later frames through.
         drop(holder_rx);
-        assert_eq!(core.viewer_input_seq(&v1, ch1, 3, b"z"), None);
-        assert_eq!(core.viewer_input_seq_stream(&v1, ch1, 4, b"z"), None);
-        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 47, b"z"), None);
-        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 47, b"z"), None);
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 3, b"z"), Some((3, 2)));
+        assert_eq!(core.viewer_input_seq_stream(&v1, ch1, 4, b"y"), Some((3, 2)));
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 48, b"z"), Some((3, 47)));
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 48, b"z"), Some((3, 47)));
+        for (conn, _) in [(&v1, ch1), (&v3, ch3)] {
+            assert!(conn.outbox().next_frame().is_none(), "a relinking holder must not end the attachment");
+        }
+
+        // The link is back: the retry of 3 drains 3 and 4 in order and the watermark catches up.
+        // The stream-only viewer keeps typing, but its watermark stays below the lost frame 48
+        // for the rest of the attachment: no ACK ever claims it.
+        let (holder_tx, holder_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        core.lock().holders[0] = crate::runtime::Link::for_test("test-holder", holder_tx);
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 3, b"z"), Some((3, 4)));
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 49, b"k"), Some((3, 47)));
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 49, b"k"), Some((3, 47)), "stream duplicates still drop");
+        let recovered: Vec<Vec<u8>> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+            .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+            .collect();
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(&recovered[0][recovered[0].len() - 1..], b"z");
+        assert_eq!(&recovered[1][recovered[1].len() - 1..], b"y");
+        assert_eq!(&recovered[2][recovered[2].len() - 1..], b"k");
+        v3.with(|out| {
+            out.resume(ch3);
+            while out.next_frame().is_some() {}
+        });
+        core.output(&mut core.lock(), id, b"q");
+        v3.with(|out| {
+            assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+            let pty = out.next_frame().unwrap();
+            assert_eq!(wire::decode_pty_state(&pty[wire::HEADER..]), Some((3, 47)), "frozen watermark on the wire");
+        });
+        while v1.outbox().next_frame().is_some() {}
+
+        // Lost for good (`runtime::relink` gave up): the attachment ends with a reason.
+        drop(holder_rx);
+        core.lock().disconnected.insert("test-holder".into(), root.join("holder.sock"));
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 5, b"z"), None);
+        assert_eq!(core.viewer_input_seq_stream(&v1, ch1, 6, b"z"), None);
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 50, b"z"), None);
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 50, b"z"), None);
         for (conn, channel) in [(&v1, ch1), (&v3, ch3)] {
             let frame = conn.outbox().next_frame().unwrap();
             assert_eq!(frame[4], wire::CLOSE);
             assert_eq!(&frame[..4], &channel.to_le_bytes());
             assert!(serde_json::from_slice::<serde_json::Value>(&frame[wire::HEADER..]).unwrap()["reason"].is_string());
+            assert!(conn.outbox().next_frame().is_none());
         }
 
         drop(core);
