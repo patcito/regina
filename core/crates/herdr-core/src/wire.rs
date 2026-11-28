@@ -159,14 +159,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
     }
 }
 
-/// Per-channel state for relayed viewers, preserving `INPUT_SEQ` sequence identity
-/// across reconnects and translating sequence offsets across reattachment.
+/// One relayed input chunk retained until peer confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayInputEntry {
+    pub client_seq: Option<u64>,
+    pub upstream_seq: Option<u64>,
+    pub bytes: Vec<u8>,
+}
+
+/// Per-channel state for relayed viewers: assigns contiguous upstream sequence numbers
+/// per attachment (avoiding holes on cancellation/overflow) and retains unconfirmed
+/// in-flight writes across writer/flush failures until peer confirmation.
 #[derive(Default)]
 pub struct RelayViewerMeta {
-    pub pending_input: VecDeque<(Option<u64>, Vec<u8>)>,
+    pub pending_input: VecDeque<RelayInputEntry>,
     pub pending_bytes: usize,
-    pub seq_base: u64,
-    pub next_reattach_base: u64,
+    pub in_flight: VecDeque<RelayInputEntry>,
+    pub in_flight_bytes: usize,
+    pub next_upstream_seq: u64,
+    pub upstream_to_client: BTreeMap<u64, u64>,
+    pub confirmed_client_seq: u64,
+    pub current_supports_echo: bool,
 }
 
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
@@ -214,35 +227,94 @@ impl Conn {
         self.relay_meta.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Translates a client-supplied `INPUT_SEQ` for the current upstream attachment.
-    pub fn rebase_relayed_seq(&self, channel: u32, seq: u64) -> u64 {
-        let meta = self.relay_meta();
-        let base = meta.get(&channel).map_or(0, |m| m.seq_base);
-        seq.saturating_sub(base).max(1)
-    }
-
-    /// Records that client `seq` was forwarded upstream on the active line.
-    pub fn note_relayed_seq_sent(&self, channel: u32, seq: u64) {
+    /// Allocates the next contiguous 1-based upstream sequence for `channel` and records
+    /// the frame as in-flight until confirmed by peer `PTY_STATE`/`EchoSync`.
+    pub fn allocate_relayed_send(
+        &self,
+        channel: u32,
+        client_seq: Option<u64>,
+        bytes: &[u8],
+        supports_echo: bool,
+    ) -> Option<u64> {
         let mut meta = self.relay_meta();
         let m = meta.entry(channel).or_default();
-        m.next_reattach_base = m.next_reattach_base.max(seq);
+        m.current_supports_echo = supports_echo;
+        let upstream_seq = if supports_echo && client_seq.is_some() {
+            let next = m.next_upstream_seq.max(1);
+            m.next_upstream_seq = next.saturating_add(1);
+            if let Some(cs) = client_seq {
+                m.upstream_to_client.insert(next, cs);
+            }
+            Some(next)
+        } else {
+            None
+        };
+        m.in_flight_bytes += bytes.len();
+        m.in_flight.push_back(RelayInputEntry { client_seq, upstream_seq, bytes: bytes.to_vec() });
+        upstream_seq
     }
 
-    /// Sets `seq_base` on reattach so the new upstream stream starts cleanly at sequence 1.
-    pub fn on_relayed_reattach(&self, channel: u32) -> u64 {
-        let mut meta = self.relay_meta();
-        let m = meta.entry(channel).or_default();
-        m.seq_base = m.next_reattach_base;
-        m.seq_base
-    }
-
-    /// Translates an upstream `ack_seq` back to the client's `INPUT_SEQ` numbering.
-    pub fn adjust_relayed_ack_seq(&self, channel: u32, ack_seq: u64) -> u64 {
-        if ack_seq == 0 {
+    /// Retires confirmed in-flight entries up to `upstream_ack_seq` and returns the
+    /// translated client `ack_seq` to forward downstream.
+    pub fn confirm_relayed_ack(&self, channel: u32, upstream_ack_seq: u64) -> u64 {
+        if upstream_ack_seq == 0 {
             return 0;
         }
-        let base = self.relay_meta().get(&channel).map_or(0, |m| m.seq_base);
-        ack_seq.saturating_add(base)
+        let mut meta = self.relay_meta();
+        let Some(m) = meta.get_mut(&channel) else {
+            return upstream_ack_seq;
+        };
+        while let Some(front) = m.in_flight.front() {
+            if front.upstream_seq.is_some_and(|u| u <= upstream_ack_seq) {
+                let popped = m.in_flight.pop_front().unwrap();
+                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(popped.bytes.len());
+            } else {
+                break;
+            }
+        }
+        let confirmed_keys: Vec<u64> =
+            m.upstream_to_client.range(..=upstream_ack_seq).map(|(&k, _)| k).collect();
+        for k in confirmed_keys {
+            if let Some(cs) = m.upstream_to_client.remove(&k) {
+                m.confirmed_client_seq = m.confirmed_client_seq.max(cs);
+            }
+        }
+        if m.confirmed_client_seq > 0 { m.confirmed_client_seq } else { upstream_ack_seq }
+    }
+
+    /// Resets per-attachment upstream sequence numbering when a relayed viewer attaches.
+    pub fn on_relayed_reattach(&self, channel: u32, supports_echo: bool) {
+        let mut meta = self.relay_meta();
+        let m = meta.entry(channel).or_default();
+        m.next_upstream_seq = 1;
+        m.upstream_to_client.clear();
+        m.current_supports_echo = supports_echo;
+    }
+
+    /// Handles a dropped upstream line: for `regina_echo` peers, restores unconfirmed
+    /// in-flight writes to the front of `pending_input` so they replay cleanly; for legacy
+    /// peers without peer confirmation, clears uncertain in-flight frames and returns `true`
+    /// so the user is notified of ambiguous delivery instead of blindly re-executing commands.
+    pub fn on_relayed_line_lost(&self, channel: u32) -> bool {
+        let mut meta = self.relay_meta();
+        let Some(m) = meta.get_mut(&channel) else { return false };
+        if m.in_flight.is_empty() {
+            return false;
+        }
+        if m.current_supports_echo {
+            while let Some(mut entry) = m.in_flight.pop_back() {
+                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(entry.bytes.len());
+                entry.upstream_seq = None;
+                m.pending_bytes += entry.bytes.len();
+                m.pending_input.push_front(entry);
+            }
+            m.upstream_to_client.clear();
+            false
+        } else {
+            m.in_flight.clear();
+            m.in_flight_bytes = 0;
+            true
+        }
     }
 
     pub fn remove_relay_meta(&self, channel: u32) {

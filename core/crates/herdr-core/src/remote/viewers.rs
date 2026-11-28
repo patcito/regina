@@ -43,11 +43,15 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         let mut params = r.params.clone();
         params["history"] = 0.into();
         params["resumed"] = true.into();
+        if r.conn.outbox().is_focused(here) {
+            params["focused"] = true.into();
+        }
         negotiate_resize(&line, &mut params);
         let deadline = deadline_for(&core, "terminal.attach", &params);
         let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
         let reply = line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await;
         let lost_resize = matches!(&reply, Err(e) if e.message == RESIZE_LOST);
+        let permanent_error = matches!(&reply, Err(e) if e.message == RESIZE_LOST || matches!(e.kind.as_str(), "finished" | "not_found" | "refused" | "invalid_params"));
         let mut st = core.lock();
         // Gone meanwhile (the viewer detached): nothing to resume.
         let Some(current) = st.relayed.get(&key).filter(|v| Arc::ptr_eq(&v.line, &r.line)) else {
@@ -82,8 +86,8 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
                 current.line = line.clone();
                 current.there = there;
                 current.terminal = terminal;
-                let seq_base = current.conn.on_relayed_reattach(here);
                 let supports_echo = line.supports_regina_echo();
+                current.conn.on_relayed_reattach(here, supports_echo);
                 if r.line.supports_regina_echo() && !supports_echo {
                     current.conn.with(|out| out.pty_state(here, 0, 0));
                 }
@@ -102,12 +106,14 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
                         current.params["display"].to_string().as_bytes(),
                     ));
                 }
-                if current.conn.outbox().is_focused(here) && (!newer || current.params["observe"] == true) {
-                    let _ = line.frames.send(wire::encode(there, wire::FOCUS, &[1]));
-                }
-                flush_pending_input(current, here, &line, there, seq_base, supports_echo);
+                flush_pending_input(current, here, &line, there, supports_echo);
             }
             None => {
+                if !permanent_error {
+                    // Transient attach failure (e.g. new line dropped mid-RPC): keep viewer
+                    // and buffered input intact for the next reconnect attempt.
+                    continue;
+                }
                 st.relayed.remove(&key);
                 r.conn.remove_relay_meta(here);
                 // A downgraded path must not deliver paints sized for the old
@@ -144,7 +150,11 @@ fn buffer_pending_input(r: &mut Relayed, here: u32, seq_opt: Option<u64>, raw: &
     let chunk = &raw[..raw.len().min(room)];
     r.pending_input.extend_from_slice(chunk);
     m.pending_bytes += chunk.len();
-    m.pending_input.push_back((seq_opt, chunk.to_vec()));
+    m.pending_input.push_back(wire::RelayInputEntry {
+        client_seq: seq_opt,
+        upstream_seq: None,
+        bytes: chunk.to_vec(),
+    });
 }
 
 fn flush_pending_input(
@@ -152,7 +162,6 @@ fn flush_pending_input(
     here: u32,
     line: &Arc<Line>,
     there: u32,
-    seq_base: u64,
     supports_echo: bool,
 ) {
     loop {
@@ -160,29 +169,36 @@ fn flush_pending_input(
             return;
         }
         let next = current.conn.relay_meta().get(&here).and_then(|m| m.pending_input.front().cloned());
-        let Some((seq_opt, bytes)) = next else {
+        let Some(entry) = next else {
             break;
         };
-        let frame = match (seq_opt, supports_echo) {
-            (Some(seq), true) => {
-                let upstream_seq = seq.saturating_sub(seq_base).max(1);
-                wire::encode(there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, &bytes))
-            }
-            _ => wire::encode(there, wire::DATA, &bytes),
+        let upstream_seq = current.conn.allocate_relayed_send(here, entry.client_seq, &entry.bytes, supports_echo);
+        let frame = match (upstream_seq, supports_echo) {
+            (Some(seq), true) => wire::encode(there, wire::INPUT_SEQ, &wire::encode_input_seq(seq, &entry.bytes)),
+            _ => wire::encode(there, wire::DATA, &entry.bytes),
         };
         if line.frames.send(frame).is_err() {
+            // Undo the in-flight move so the entry stays at the front of pending_input.
+            let mut meta = current.conn.relay_meta();
+            if let Some(m) = meta.get_mut(&here)
+                && let Some(popped) = m.in_flight.pop_back()
+            {
+                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(popped.bytes.len());
+                if let Some(u) = popped.upstream_seq {
+                    m.upstream_to_client.remove(&u);
+                    m.next_upstream_seq = m.next_upstream_seq.saturating_sub(1).max(1);
+                }
+            }
+            drop(meta);
             line.close();
             return;
         }
         let mut meta = current.conn.relay_meta();
         if let Some(m) = meta.get_mut(&here)
-            && let Some((popped_seq, popped_bytes)) = m.pending_input.pop_front()
+            && let Some(popped) = m.pending_input.pop_front()
         {
-            m.pending_bytes = m.pending_bytes.saturating_sub(popped_bytes.len());
-            if let Some(seq) = popped_seq {
-                m.next_reattach_base = m.next_reattach_base.max(seq);
-            }
-            let drain_len = popped_bytes.len().min(current.pending_input.len());
+            m.pending_bytes = m.pending_bytes.saturating_sub(popped.bytes.len());
+            let drain_len = popped.bytes.len().min(current.pending_input.len());
             current.pending_input.drain(..drain_len);
         }
     }
@@ -321,29 +337,45 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         }
         return true;
     }
-    let frame = match (kind, seq_opt, r.line.supports_regina_echo()) {
+    let supports_echo = r.line.supports_regina_echo();
+    let (frame, recorded_in_flight) = match (kind, seq_opt, supports_echo) {
         (wire::INPUT_SEQ, Some(seq), true) => {
             if raw.is_empty() {
                 return true;
             }
-            let upstream_seq = conn.rebase_relayed_seq(here, seq);
-            wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw))
+            let upstream_seq = conn.allocate_relayed_send(here, Some(seq), raw, true).unwrap();
+            (wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw)), true)
         }
-        (wire::INPUT_SEQ, Some(_), false) => {
+        (wire::INPUT_SEQ, Some(seq), false) => {
             if raw.is_empty() {
                 return true;
             }
-            wire::encode(r.there, wire::DATA, raw)
+            conn.allocate_relayed_send(here, Some(seq), raw, false);
+            (wire::encode(r.there, wire::DATA, raw), true)
         }
-        _ => wire::encode(r.there, kind, payload),
+        (wire::DATA, _, _) if !raw.is_empty() => {
+            conn.allocate_relayed_send(here, None, raw, supports_echo);
+            (wire::encode(r.there, kind, payload), true)
+        }
+        _ => (wire::encode(r.there, kind, payload), false),
     };
     if r.line.frames.send(frame).is_err() {
+        if recorded_in_flight {
+            let mut meta = conn.relay_meta();
+            if let Some(m) = meta.get_mut(&here)
+                && let Some(popped) = m.in_flight.pop_back()
+            {
+                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(popped.bytes.len());
+                if let Some(u) = popped.upstream_seq {
+                    m.upstream_to_client.remove(&u);
+                    m.next_upstream_seq = m.next_upstream_seq.saturating_sub(1).max(1);
+                }
+            }
+        }
         r.line.close();
         if is_input {
             buffer_pending_input(r, here, seq_opt, raw);
         }
-    } else if let Some(seq) = seq_opt {
-        conn.note_relayed_seq_sent(here, seq);
     }
     true
 }
@@ -445,23 +477,64 @@ mod tests {
         t1.await.unwrap();
         assert_eq!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input, b"cd");
 
-        // Reattach to healthy regina_echo line -> replays FOCUS and preserves INPUT_SEQ (rebased from 2 -> 1).
+        // Reattach to healthy regina_echo line -> passes focused=true in attach params (no wire::FOCUS resize hijack)
+        // and preserves INPUT_SEQ (allocated contiguously starting at 1).
         let (echo_frames, mut echo_rx) = mpsc::unbounded_channel();
         let echo_line = Line::new(echo_frames, &json!({"features": ["regina_echo"]}));
         let t2 = tokio::spawn(reattach(core.clone(), machine.clone(), echo_line.clone()));
         let req2 = echo_rx.recv().await.unwrap();
         let req2: Value = serde_json::from_slice(&req2[wire::HEADER..]).unwrap();
+        assert_eq!(req2["params"]["focused"], true);
         echo_line.take_reply(json!({"id": req2["id"], "result": {"channel": 12}}));
         t2.await.unwrap();
-        assert_eq!(echo_rx.recv().await.unwrap(), wire::encode(12, wire::FOCUS, &[1]));
         assert_eq!(
             echo_rx.recv().await.unwrap(),
             wire::encode(12, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"cd"))
         );
         assert!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input.is_empty());
 
-        // Capability downgrade on subsequent reattach to legacy line clears downstream flags and converts live INPUT_SEQ -> DATA.
+        // 3. Writer/flush failure AFTER local enqueue: unconfirmed in-flight frames are restored
+        // on line loss and replayed on next reconnect!
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(3, b"ef")));
+        assert_eq!(
+            echo_rx.recv().await.unwrap(),
+            wire::encode(12, wire::INPUT_SEQ, &wire::encode_input_seq(2, b"ef"))
+        );
+        // Simulate peer confirming seq 1 ("cd"), NOT seq 2 ("ef"), before line drops.
+        assert_eq!(conn.confirm_relayed_ack(7, 1), 2);
         echo_line.close();
+        assert!(!conn.on_relayed_line_lost(7));
+
+        // 4. Ctrl-C while disconnected cancels buffered input without creating a sequence gap!
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(4, b"drop")));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(5, b"\x03")));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(6, b"gh")));
+
+        // 5. Transient attach RPC error does NOT discard the buffered viewer.
+        let (fail_frames, mut fail_rx) = mpsc::unbounded_channel();
+        let fail_line = Line::new(fail_frames, &json!({"features": ["regina_echo"]}));
+        let t_fail = tokio::spawn(reattach(core.clone(), machine.clone(), fail_line.clone()));
+        let req_fail = fail_rx.recv().await.unwrap();
+        let req_fail: Value = serde_json::from_slice(&req_fail[wire::HEADER..]).unwrap();
+        fail_line.take_reply(json!({"id": req_fail["id"], "error": {"code": -32000, "message": "lost", "data": {"kind": "unavailable", "hint": "retry"}}}));
+        t_fail.await.unwrap();
+        assert!(core.lock().relayed.contains_key(&(conn_key(&conn), 7)));
+
+        // Reconnect to healthy regina_echo line: replays "gh" at contiguous seq 1 (no hole from cancelled seq 4/5!).
+        let (echo2_frames, mut echo2_rx) = mpsc::unbounded_channel();
+        let echo2_line = Line::new(echo2_frames, &json!({"features": ["regina_echo"]}));
+        let t_ok2 = tokio::spawn(reattach(core.clone(), machine.clone(), echo2_line.clone()));
+        let req_ok2 = echo2_rx.recv().await.unwrap();
+        let req_ok2: Value = serde_json::from_slice(&req_ok2[wire::HEADER..]).unwrap();
+        echo2_line.take_reply(json!({"id": req_ok2["id"], "result": {"channel": 14}}));
+        t_ok2.await.unwrap();
+        assert_eq!(
+            echo2_rx.recv().await.unwrap(),
+            wire::encode(14, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"gh"))
+        );
+
+        // Capability downgrade on subsequent reattach to legacy line clears downstream flags and converts live INPUT_SEQ -> DATA.
+        echo2_line.close();
         let (ok_frames, mut ok_rx) = mpsc::unbounded_channel();
         let ok_line = Line::new(ok_frames, &json!({"features": []}));
         let t3 = tokio::spawn(reattach(core.clone(), machine, ok_line.clone()));
@@ -472,9 +545,8 @@ mod tests {
         let pty_reset = conn.outbox().next_frame().unwrap();
         assert_eq!(pty_reset[4], wire::PTY_STATE);
         assert_eq!(wire::decode_pty_state(&pty_reset[wire::HEADER..]), Some((0, 0)));
-        assert_eq!(ok_rx.recv().await.unwrap(), wire::encode(13, wire::FOCUS, &[1]));
-        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(3, b"ef")));
-        assert_eq!(ok_rx.recv().await.unwrap(), wire::encode(13, wire::DATA, b"ef"));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(7, b"ij")));
+        assert_eq!(ok_rx.recv().await.unwrap(), wire::encode(13, wire::DATA, b"ij"));
 
         drop(core);
         let _ = std::fs::remove_dir_all(root);

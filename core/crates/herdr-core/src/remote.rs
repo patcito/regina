@@ -450,7 +450,7 @@ async fn hold_io<R, W>(
                 if let Ok(crate::quic::proto::Datagram::EchoSync(sync)) = crate::quic::proto::Datagram::decode(&raw)
                     && let Some((conn, here)) = lock(&line.streams).get(&sync.channel).cloned()
                 {
-                    let ack_seq = conn.adjust_relayed_ack_seq(here, sync.ack_seq);
+                    let ack_seq = conn.confirm_relayed_ack(here, sync.ack_seq);
                     conn.with(|out| {
                         out.pty_state(here, sync.flags, ack_seq);
                     });
@@ -522,7 +522,7 @@ async fn hold_io<R, W>(
                 if let Some((flags, ack_seq)) = wire::decode_pty_state(&payload)
                     && let Some((conn, here)) = lock(&line.streams).get(&there).cloned()
                 {
-                    let ack_seq = conn.adjust_relayed_ack_seq(here, ack_seq);
+                    let ack_seq = conn.confirm_relayed_ack(here, ack_seq);
                     conn.with(|out| {
                         out.pty_state(here, flags, ack_seq);
                     });
@@ -560,8 +560,17 @@ async fn hold_io<R, W>(
     // running there, and the viewers get them back with the line.
     let notice = lost_notice(&m.name);
     for (_, (conn, here)) in lock(&line.streams).drain() {
+        let ambiguous_legacy = conn.on_relayed_line_lost(here);
         conn.with(|out| {
+            // Clear cached remote PTY mode so desktop suppresses local echo until fresh confirmation.
+            out.pty_state(here, 0, 0);
             out.data(here, notice.as_bytes());
+            if ambiguous_legacy {
+                out.data(
+                    here,
+                    b"[recent unconfirmed input on legacy link may or may not have been delivered]\r\n",
+                );
+            }
         });
     }
 }

@@ -14,7 +14,7 @@
   - Tuned for Tailscale / WireGuard (`initial_mtu = 1200`, `min_mtu = 1200`, no PMTU blackholing, 5s keepalive, 30s idle timeout).
   - Contiguous ordered input sequence ledger (`SeqLedger`) prevents duplicate or out-of-order key execution across retries; mixed-version hops automatically downgrade `INPUT_SEQ` to legacy `DATA` when the peer does not advertise `regina_echo`.
   - Automatic QUIC-first dial with seamless SSH fallback, prompt line retirement on writer failure, and a 4 KiB disconnect input buffer that retains sequence identity across reconnects.
-  - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`tcp_listen` / `TcpTlsServer` / `dial_tcp_tls`, sharing the same Ed25519 cert pinning and mandatory `quic_auth_token` auth) plus `DatagramClient` and `TransportSelector` library primitives (live sessions currently send ordered input on stream 0 with echo-sync datagrams).
+  - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`tcp_listen` / `TcpTlsServer` / `dial_tcp_tls`, sharing the same Ed25519 cert pinning and mandatory `quic_auth_token` auth) plus `DatagramClient` and `TransportSelector` library primitives. Stock remote sessions currently use QUIC stream 0 (or SSH fallback) for ordered input and receive `PTY_STATE` over the stream; `tcp_listen` serves separately integrated clients using `dial_tcp_tls` / `TransportSelector`.
 - **Zero-flash local echo prediction (`app/src/echo_predict.rs`)**:
   - The remote PTY holder reports live kernel `termios` (`ECHO`, `ICANON`) on attach/handover and state changes, plus contiguous `ack_seq` to the desktop client (`PTY_STATE` / `INPUT_SEQ`).
   - Predicts printable keystrokes and backspace immediately in the GPUI renderer using normal cell colors (no Mosh-style underline flash) and keeps predicted cells visible until matching server output paints (never vanishing early on ACK before paint).
@@ -39,18 +39,20 @@
 ## Quick Start (Tailscale / Headscale)
 
 ### 1. Remote server (`core/`)
-Add `quic_listen` to your Regina daemon config (for example, bound to your Tailscale IP):
+Add `quic_listen` **and** a shared secret `quic_auth_token` (minimum 16 characters, file mode `0600`) to `~/.config/herdr-core/config.toml` on **both** the remote server and the client machine (for example, bound to your Tailscale IP):
 ```toml
 quic_listen = "100.64.x.x:4433"
+quic_auth_token = "replace-with-a-random-32-byte-secret"
 ```
-Start the daemon. On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine).
+Start the daemon (`hc` built from `core/`). On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine). To verify the active transport, check `hc machine list` (confirms `quic_addr` and `quic_cert_sha256`) and stderr logs on the client daemon when dialing.
 
 ### 2. Building from source
 Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:
 ```bash
-# Core daemon & tests
+# Core daemon & CLI (build this first so the desktop app uses Regina's core)
 cd core
 git submodule update --init --depth 1
+cargo build --release --bin hc
 cargo test -p herdr-core --lib
 
 # Desktop app
@@ -58,6 +60,7 @@ cd ../app
 git submodule update --init --depth 1
 cargo build --release --bin herdr-app
 ```
+Point the desktop app at your Regina `hc` binary by setting `core = "/absolute/path/to/regina/core/target/release/hc"` in `~/.config/herdr/config.toml` (otherwise first-run setup downloads the upstream Herdr core without `regina_echo` / QUIC).
 
 ## Credits
 

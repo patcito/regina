@@ -573,7 +573,7 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
             (ch, wire::AUTOMATIC_INPUT) => core.viewer_input(conn, ch, &payload, true),
             (ch, wire::INPUT_SEQ) => {
                 if let Some((seq, bytes)) = wire::decode_input_seq(&payload) {
-                    core.viewer_input_seq(conn, ch, seq, bytes);
+                    core.viewer_input_seq_stream(conn, ch, seq, bytes);
                 }
             }
             (ch, wire::CREDIT) if payload.len() == 4 => {

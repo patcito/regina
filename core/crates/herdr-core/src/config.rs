@@ -120,9 +120,24 @@ fn invalid(message: String) -> RpcError {
     RpcError::new("config", message, "fix ~/.config/herdr-core/config.toml")
 }
 
+fn format_toml_error(path: &Path, text: &str, err: &toml::de::Error) -> String {
+    let location = err.span().map(|span| {
+        let prefix = &text[..span.start.min(text.len())];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().map_or(1, |s| s.chars().count() + 1);
+        format!("line {line}, column {col}")
+    });
+    // Never include raw source excerpts in diagnostics: config.toml may contain bearer secrets.
+    let reason = err.message();
+    match location {
+        Some(loc) => format!("{}: {loc}: {reason}", path.display()),
+        None => format!("{}: {reason}", path.display()),
+    }
+}
+
 pub fn load(path: &Path) -> Result<Config, RpcError> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).map_err(|e| invalid(format!("{}: {e}", path.display()))),
+        Ok(text) => toml::from_str(&text).map_err(|e| invalid(format_toml_error(path, &text, &e))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(invalid(format!("{}: {e}", path.display()))),
     }
@@ -257,5 +272,20 @@ kitty_file_rewrite_roots = ["/tmp/kitty", ""]
         assert_eq!(cfg.quic_auth_token.as_deref(), Some("secret-token"));
         assert_eq!(cfg.kitty_file_rewrite_roots, vec!["/tmp/kitty", ""]);
         assert_eq!(cfg.kitty_file_rewrite_roots(), vec![std::path::PathBuf::from("/tmp/kitty")]);
+    }
+
+    #[test]
+    fn config_parse_error_never_leaks_bearer_secret() {
+        let dir = crate::test_tmp().join(format!("hc-cfg-redact-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let secret = "super-secret-bearer-token-999999";
+        std::fs::write(&path, format!("quic_auth_token = \"{secret}\"\nbad_line = [\n")).unwrap();
+        let err = load(&path).err().expect("malformed config must error");
+        assert!(!err.message.contains(secret), "config error leaked secret: {}", err.message);
+        std::fs::write(&path, format!("quic_auth_token = {secret}\n")).unwrap();
+        let err2 = load(&path).err().expect("malformed secret line must error");
+        assert!(!err2.message.contains(secret), "config error leaked secret: {}", err2.message);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

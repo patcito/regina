@@ -146,8 +146,24 @@ impl SeqLedger {
     /// Accepts `(seq, bytes)` into the contiguous ledger and returns every contiguous
     /// `(seq, bytes)` entry now ready to apply in order.
     pub fn accept(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        self.accept_inner(seq, bytes, false)
+    }
+
+    /// Accepts `(seq, bytes)` from an ordered reliable stream (`INPUT_SEQ`).
+    ///
+    /// On a fresh ledger with no prior state, anchors to the sender's initial sequence
+    /// number (`seq > 1`) so mixed-version rolling upgrades where an older sender resumes
+    /// above sequence 1 do not stall waiting for a nonexistent prefix.
+    pub fn accept_reliable(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        self.accept_inner(seq, bytes, true)
+    }
+
+    fn accept_inner(&mut self, seq: u64, bytes: &[u8], anchor_first: bool) -> Vec<(u64, Vec<u8>)> {
         if seq == 0 || seq <= self.applied_seq {
             return Vec::new();
+        }
+        if anchor_first && self.applied_seq == 0 && self.buffered.is_empty() && seq > 1 {
+            self.applied_seq = seq - 1;
         }
         if seq == self.applied_seq + 1 {
             let mut ready = vec![(seq, bytes.to_vec())];
@@ -167,6 +183,17 @@ impl SeqLedger {
             }
         }
         Vec::new()
+    }
+
+    /// Rewinds `applied_seq` when downstream holder delivery fails after taking `ready`,
+    /// preserving the undelivered entries in the ledger instead of falsely advancing ACK state.
+    pub fn rollback(&mut self, previous_applied: u64, failed: Vec<(u64, Vec<u8>)>) {
+        self.applied_seq = previous_applied;
+        for (seq, bytes) in failed {
+            if seq > previous_applied && self.buffered.len() < MAX_OOO_SEQS {
+                self.buffered.entry(seq).or_insert(bytes);
+            }
+        }
     }
 }
 

@@ -140,14 +140,21 @@ impl State {
 }
 
 impl Link {
-    pub fn send(&self, frame: &[u8]) {
-        let _ = self.writer.send(frame.to_vec());
+    #[cfg(test)]
+    pub(crate) fn for_test(instance: &str, writer: mpsc::Sender<Vec<u8>>) -> Self {
+        let (bye, _) = mpsc::channel();
+        Self { instance: instance.into(), writer, current: true, pid: 1, bye, bye_rx: None }
     }
 
-    pub fn input(&self, id: u32, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.send(&proto::frame(proto::INPUT, id, bytes));
+    pub fn send(&self, frame: &[u8]) -> bool {
+        self.writer.send(frame.to_vec()).is_ok()
+    }
+
+    pub fn input(&self, id: u32, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
         }
+        self.send(&proto::frame(proto::INPUT, id, bytes))
     }
 }
 

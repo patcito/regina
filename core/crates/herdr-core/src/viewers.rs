@@ -69,6 +69,7 @@ pub struct AttachRequest {
     pub size: (u16, u16),
     pub display: Display,
     pub resumed: bool,
+    pub focused: bool,
 }
 
 impl Core {
@@ -93,7 +94,7 @@ impl Core {
             observe: req.observe,
             resize_notifications: req.observe && req.resize_notifications,
             repaint_pending: false,
-            focused: false,
+            focused: req.focused,
             size: req.size,
             active_at: (!req.resumed).then(Instant::now),
             display: req.display,
@@ -114,6 +115,9 @@ impl Core {
         }
         conn.with(|out| {
             out.open_paused(channel);
+            if req.focused {
+                out.set_focused(channel, true);
+            }
             if req.observe && req.resize_notifications {
                 let t = &st.reg.terminals[&id];
                 let size = [t.cols.to_le_bytes(), t.rows.to_le_bytes()].concat();
@@ -330,7 +334,7 @@ impl Core {
         self.viewer_input_locked(&mut st, conn, channel, bytes, automatic);
     }
 
-    fn viewer_input_locked(&self, st: &mut State, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
+    fn viewer_input_locked(&self, st: &mut State, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) -> bool {
         let id = if automatic {
             Self::viewer(st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
         } else {
@@ -350,23 +354,68 @@ impl Core {
                 from = end;
             }
             now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
-            if let Some(link) = st.link(id) {
-                link.input(id, &now);
+            if now.is_empty() {
+                return true;
             }
+            if let Some(link) = st.link(id) {
+                return link.input(id, &now);
+            }
+            return false;
         }
+        false
     }
 
-    /// Sequenced human input (`INPUT_SEQ` / `KeyDatagram`): enforces the contiguous
-    /// ordered delivery ledger across transports and returns `(termios_flags, applied_seq)`.
+    /// Sequenced human input from unordered datagrams (`KeyDatagram`): enforces strict
+    /// contiguous ordered delivery from sequence 1 and returns `(termios_flags, applied_seq)`.
     pub fn viewer_input_seq(&self, conn: &Arc<Conn>, channel: u32, seq: u64, bytes: &[u8]) -> Option<(u8, u64)> {
+        self.viewer_input_seq_inner(conn, channel, seq, bytes, false)
+    }
+
+    /// Sequenced human input from a reliable stream (`INPUT_SEQ`): anchors on the first
+    /// sequence number for mixed-version rolling-upgrade compatibility, then enforces
+    /// contiguous ordered delivery and holder handoff before advancing ACK state.
+    pub fn viewer_input_seq_stream(
+        &self,
+        conn: &Arc<Conn>,
+        channel: u32,
+        seq: u64,
+        bytes: &[u8],
+    ) -> Option<(u8, u64)> {
+        self.viewer_input_seq_inner(conn, channel, seq, bytes, true)
+    }
+
+    fn viewer_input_seq_inner(
+        &self,
+        conn: &Arc<Conn>,
+        channel: u32,
+        seq: u64,
+        bytes: &[u8],
+        reliable_stream: bool,
+    ) -> Option<(u8, u64)> {
         let mut st = self.lock();
-        let (id, ready) = {
+        let (id, prev_applied, ready) = {
             let (id, v) = Self::viewer(&mut st, conn, channel)?;
-            let ready = v.input_ledger.accept(seq, bytes);
-            (id, ready)
+            let prev = v.input_ledger.applied_seq();
+            let ready = if reliable_stream {
+                v.input_ledger.accept_reliable(seq, bytes)
+            } else {
+                v.input_ledger.accept(seq, bytes)
+            };
+            (id, prev, ready)
         };
-        for (_, ready_bytes) in ready {
-            self.viewer_input_locked(&mut st, conn, channel, &ready_bytes, false);
+        let mut last_delivered = prev_applied;
+        let mut iter = ready.into_iter();
+        while let Some((entry_seq, ready_bytes)) = iter.next() {
+            if self.viewer_input_locked(&mut st, conn, channel, &ready_bytes, false) {
+                last_delivered = entry_seq;
+            } else {
+                let mut undelivered = vec![(entry_seq, ready_bytes)];
+                undelivered.extend(iter);
+                if let Some((_, v)) = Self::viewer(&mut st, conn, channel) {
+                    v.input_ledger.rollback(last_delivered, undelivered);
+                }
+                break;
+            }
         }
         let flags = st.termios_flags.get(&id).copied().unwrap_or(0);
         let applied_seq = Self::viewer(&mut st, conn, channel).map_or(0, |(_, v)| v.input_ledger.applied_seq());
@@ -620,8 +669,10 @@ mod regina_tests {
         };
         paths.create_dirs().unwrap();
         let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let (holder_tx, holder_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let id = {
             let mut st = core.lock();
+            st.holders.push(crate::runtime::Link::for_test("test-holder", holder_tx));
             let id = st
                 .reg
                 .create(
@@ -629,6 +680,7 @@ mod regina_tests {
                     0,
                 )
                 .unwrap();
+            st.reg.terminals.get_mut(&id).unwrap().holder = Some("test-holder".into());
             st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 20));
             st.termios_flags.insert(id, 3);
             id
@@ -642,6 +694,7 @@ mod regina_tests {
             size: (cols, 24),
             display: Display::default(),
             resumed: false,
+            focused: false,
         };
         let ch1 = core.attach(&v1, id, req(80)).unwrap();
         let ch2 = core.attach(&v2, id, req(100)).unwrap();
@@ -659,20 +712,61 @@ mod regina_tests {
         });
 
         assert_eq!(core.lock().reg.terminals[&id].cols, 100);
+        // Drain attach resize frames so holder_rx only observes subsequent input writes.
+        while holder_rx.try_recv().is_ok() {}
         // Out-of-order seq 2 arrives before seq 1 -> buffered, NOT applied, ack remains 0.
         assert_eq!(core.viewer_input_seq(&v1, ch1, 2, b"b"), Some((3, 0)));
         assert_eq!(core.lock().reg.terminals[&id].cols, 100, "buffered seq must not execute yet");
+        assert!(holder_rx.try_recv().is_err(), "no PTY write before gap closes");
 
-        // Gap filler seq 1 arrives -> executes 1 then 2 in order, ack becomes 2.
+        // Gap filler seq 1 arrives -> executes 1 then 2 in order to holder, ack becomes 2.
         assert_eq!(core.viewer_input_seq(&v1, ch1, 1, b"a"), Some((3, 2)));
         assert_eq!(core.lock().reg.terminals[&id].cols, 80, "v1 took activity on contiguous delivery");
+        let input_frames: Vec<Vec<u8>> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+            .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+            .collect();
+        assert_eq!(input_frames.len(), 2);
+        assert_eq!(&input_frames[0][input_frames[0].len() - 1..], b"a");
+        assert_eq!(&input_frames[1][input_frames[1].len() - 1..], b"b");
 
         // Switch size leader to v2, then replay duplicate seq 1 & seq 2 on v1 -> rejected!
         core.viewer_focus(&v2, ch2, true);
+        while holder_rx.try_recv().is_ok() {}
         assert_eq!(core.lock().reg.terminals[&id].cols, 100);
         assert_eq!(core.viewer_input_seq(&v1, ch1, 1, b"a"), Some((3, 2)));
         assert_eq!(core.viewer_input_seq(&v1, ch1, 2, b"b"), Some((3, 2)));
         assert_eq!(core.lock().reg.terminals[&id].cols, 100, "duplicate retries must never execute");
+        assert!(holder_rx.try_recv().is_err(), "duplicate retries must not write to PTY");
+
+        // Old-sender / new-receiver rolling upgrade: a fresh viewer receiving first reliable-stream
+        // INPUT_SEQ > 1 anchors cleanly instead of stalling behind a missing 1..N-1 prefix.
+        let v3 = Arc::new(Conn::default());
+        let ch3 = core
+            .attach(
+                &v3,
+                id,
+                AttachRequest {
+                    observe: false,
+                    resize_notifications: false,
+                    history: 0,
+                    size: (60, 24),
+                    display: Display::default(),
+                    resumed: true,
+                    focused: true,
+                },
+            )
+            .unwrap();
+        // Resumed focused attach restores scheduling priority WITHOUT stealing size from active v2 (100 cols).
+        assert!(v3.outbox().is_focused(ch3));
+        assert_eq!(core.lock().reg.terminals[&id].cols, 100, "resumed focused attach must not resize away from active viewer");
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 42, b"x"), Some((3, 42)));
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 43, b"y"), Some((3, 43)));
+        let legacy_frames: Vec<Vec<u8>> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+            .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+            .collect();
+        assert_eq!(legacy_frames.len(), 2);
+        assert_eq!(&legacy_frames[0][legacy_frames[0].len() - 1..], b"x");
+        assert_eq!(&legacy_frames[1][legacy_frames[1].len() - 1..], b"y");
 
         // Output emits DATA before PTY_STATE in-order.
         core.output(&mut core.lock(), id, b"ab");
@@ -683,6 +777,10 @@ mod regina_tests {
             assert_eq!(f2[4], wire::PTY_STATE);
             assert_eq!(wire::decode_pty_state(&f2[wire::HEADER..]), Some((3, 2)));
         });
+
+        // If holder link drops, viewer_input_seq must NOT advance applied_seq.
+        drop(holder_rx);
+        assert_eq!(core.viewer_input_seq(&v1, ch1, 3, b"z"), Some((3, 2)));
 
         drop(core);
         let _ = std::fs::remove_dir_all(root);

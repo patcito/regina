@@ -77,6 +77,11 @@ pub struct Predictor {
     is_remote: bool,
     server_supports_regina_echo: bool,
     flags: PtyFlags,
+    /// True only once the remote holder has confirmed `ECHO && ICANON` after the
+    /// latest attach, line loss, or command/prompt transition key (Enter, Ctrl-C/D/Z, Esc).
+    mode_confirmed: bool,
+    /// Sequence number of the last transition key that invalidated cached PTY mode.
+    mode_invalidated_at_seq: u64,
     next_seq: u64,
     ack_seq: u64,
     /// Anchor `(col, row)` where the current predicted run began.
@@ -93,6 +98,8 @@ impl Predictor {
             is_remote,
             server_supports_regina_echo,
             flags: PtyFlags::default(),
+            mode_confirmed: false,
+            mode_invalidated_at_seq: 0,
             next_seq: 1,
             ack_seq: 0,
             origin: None,
@@ -106,8 +113,17 @@ impl Predictor {
     pub fn reset_for_core(&mut self, server_supports_regina_echo: bool) {
         self.server_supports_regina_echo = server_supports_regina_echo;
         self.flags = PtyFlags::default();
+        self.mode_confirmed = false;
+        self.mode_invalidated_at_seq = 0;
         self.next_seq = 1;
         self.ack_seq = 0;
+        self.clear_predictions();
+    }
+
+    /// Clears cached PTY mode on transport loss so prediction stays suppressed until fresh confirmation.
+    pub fn on_line_lost(&mut self) {
+        self.flags = PtyFlags::default();
+        self.mode_confirmed = false;
         self.clear_predictions();
     }
 
@@ -115,6 +131,7 @@ impl Predictor {
     pub fn is_active(&self, ctx: &PredictContext) -> bool {
         self.is_remote
             && self.server_supports_regina_echo
+            && self.mode_confirmed
             && self.flags.echo
             && self.flags.icanon
             && !ctx.alt_screen
@@ -146,6 +163,16 @@ impl Predictor {
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
+
+        // Any line-submit or control transition may quietly switch the remote PTY to
+        // ECHO-off (e.g. `sudo`, `ssh`, `read -s`, `stty -echo`) before any output arrives.
+        // Require a fresh post-transition `PTY_STATE` confirmation before predicting again.
+        if bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04 | 0x1a | 0x1b)) {
+            self.mode_confirmed = false;
+            self.mode_invalidated_at_seq = seq;
+            self.clear_predictions();
+            return if self.is_remote && self.server_supports_regina_echo { seq } else { 0 };
+        }
 
         if !self.is_active(ctx) {
             self.clear_predictions();
@@ -205,8 +232,12 @@ impl Predictor {
         self.flags = PtyFlags::from_bits(flags_bits);
         self.ack_seq = self.ack_seq.max(ack_seq);
         if !self.flags.echo || !self.flags.icanon {
+            self.mode_confirmed = false;
             self.clear_predictions();
             return;
+        }
+        if ack_seq >= self.mode_invalidated_at_seq {
+            self.mode_confirmed = true;
         }
         let mut acked_count = 0usize;
         for entry in &mut self.pending {
@@ -486,10 +517,12 @@ mod tests {
         p.on_input(b"a", &base);
         assert!(p.has_predictions());
         for clearing in [b"\r".as_slice(), b"\t", b"\x1b", b"\x1b[A", b"\x03", b"pasted"] {
-            p.on_input(b"a", &base);
+            let s = p.on_input(b"a", &base);
             assert!(p.has_predictions());
-            p.on_input(clearing, &base);
+            let s_clear = p.on_input(clearing, &base);
             assert!(!p.has_predictions(), "input {clearing:?} must clear predictions");
+            // Re-confirm terminal mode after command/control transitions for the next iteration.
+            p.on_pty_state(FLAG_ECHO | FLAG_ICANON, s_clear.max(s));
         }
     }
 
@@ -603,5 +636,34 @@ mod tests {
 
         p.reset_for_core(true);
         assert_eq!(p.on_input(b"b", &ctx), 1, "sequence restarts at 1 on new core/channel");
+    }
+
+    #[test]
+    fn quiet_switch_to_password_mode_after_enter_never_echoes_first_char() {
+        let mut p = remote_predictor();
+        let ctx = active_ctx(4, 1);
+
+        // User types `s` + Enter.
+        let s1 = p.on_input(b"s", &ctx);
+        assert_eq!(s1, 1);
+        assert!(p.has_predictions());
+        let s_enter = p.on_input(b"\r", &ctx);
+        assert_eq!(s_enter, 2);
+        assert!(!p.has_predictions());
+
+        // Stale pre-Enter PTY_STATE(ECHO|ICANON, ack_seq=1) must NOT re-arm prediction.
+        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 1);
+        assert!(!p.is_active(&ctx));
+
+        // Program quietly disables ECHO without output: first password char must NOT predict.
+        let s_pw = p.on_input(b"p", &ctx);
+        assert_eq!(s_pw, 3);
+        assert!(!p.has_predictions(), "first character after quiet password switch must never be predicted");
+
+        // Fresh post-transition confirmation re-arms prediction; line loss clears it again.
+        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 3);
+        assert!(p.is_active(&ctx));
+        p.on_line_lost();
+        assert!(!p.is_active(&ctx));
     }
 }

@@ -434,6 +434,10 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub resumed: bool,
+    /// Restores scheduling priority on attach without claiming size or sending focus events.
+    #[arg(skip)]
+    #[serde(default)]
+    pub focused: bool,
     /// Who is calling (`HC_TERMINAL_ID` inside a terminal): never itself.
     #[arg(skip)]
     #[serde(default)]

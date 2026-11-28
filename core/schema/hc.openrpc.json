@@ -2548,6 +2548,16 @@
           }
         },
         {
+          "description": "Restores scheduling priority on attach without claiming size or sending focus events.",
+          "name": "focused",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Restores scheduling priority on attach without claiming size or sending focus events.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "Scrollback lines to show first (main screen only).",
           "name": "history",
           "required": false,
