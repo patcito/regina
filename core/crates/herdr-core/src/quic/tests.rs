@@ -39,6 +39,10 @@ async fn framed_hello_selects_input_order_before_attach() {
         (true, json!({"core":{"id":"peer","name":"peer"}}), false),
         (true, json!({"core":{"id":"peer","name":"peer"},"features":["ordered_key_datagrams"]}), false),
         (false, json!({"features":["ordered_key_datagrams"]}), false),
+        // Malformed feature lists never opt in: a bare string, or non-string entries.
+        (true, json!({"features":"ordered_key_datagrams"}), false),
+        (true, json!({"features":[1, null, {"ordered_key_datagrams": true}]}), false),
+        (true, json!({"features":{"ordered_key_datagrams": true}}), false),
     ] {
         let conn = Arc::new(wire::Conn::default());
         let (client, server) = tokio::io::duplex(65536);
@@ -51,8 +55,15 @@ async fn framed_hello_selects_input_order_before_attach() {
         let mut line = String::new();
         client.read_line(&mut line).await.unwrap();
         let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-        let features = reply["result"]["features"].as_array().unwrap();
-        assert_eq!(features.iter().any(|f| f == "ordered_key_datagrams"), mixed);
+        match reply["result"]["features"].as_array() {
+            Some(features) => assert_eq!(features.iter().any(|f| f == "ordered_key_datagrams"), mixed),
+            // A feature list that is not a list of strings is refused before anything is
+            // negotiated: no framed mode, no opt-in.
+            None => {
+                assert!(!mixed);
+                assert_eq!(reply["error"]["code"].as_i64(), Some(-32602), "{reply}");
+            }
+        }
         assert_eq!(conn.mixed_input.load(std::sync::atomic::Ordering::Acquire), mixed);
         drop(client);
         serving.await.unwrap().unwrap();

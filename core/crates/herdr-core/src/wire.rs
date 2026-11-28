@@ -812,6 +812,84 @@ mod tests {
     }
 
     #[test]
+    fn relay_ack_edges_never_confirm_more_than_was_sent() {
+        let conn = Conn::default();
+        // An ACK beyond anything sent (a peer counting its own numbers) confirms nothing new.
+        assert_eq!(conn.confirm_relayed_ack(1, u64::MAX), 0);
+        assert_eq!(conn.record_relayed_send(1, Some(u64::MAX - 1), true), Some(1));
+        assert_eq!(conn.record_relayed_send(1, Some(u64::MAX), true), Some(2));
+        assert_eq!(conn.confirm_relayed_ack(1, u64::MAX), 0, "out of range upstream numbers are not cumulative");
+        assert_eq!(conn.confirm_relayed_ack(1, 2), u64::MAX);
+        assert_eq!(conn.confirm_relayed_ack(1, 1), u64::MAX, "a stale lower ACK never lowers the translation");
+        // A downgraded (unsequenced) write blocks every later confirmation for the attachment.
+        let conn = Conn::default();
+        assert_eq!(conn.record_relayed_send(1, Some(1), true), Some(1));
+        conn.mark_relayed_unconfirmed_data(1, true);
+        assert_eq!(conn.record_relayed_send(1, Some(3), true), Some(2));
+        assert_eq!(conn.confirm_relayed_ack(1, 2), 0);
+        // Legacy DATA without a sequence does not block, and a relay without a sequence
+        // mapping (no regina_echo there) never invents one.
+        let conn = Conn::default();
+        conn.mark_relayed_unconfirmed_data(1, false);
+        assert_eq!(conn.record_relayed_send(1, Some(9), false), None);
+        assert_eq!(conn.confirm_relayed_ack(1, 1), 0);
+    }
+
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[tokio::test]
+    async fn frame_and_payload_codecs_survive_arbitrary_bytes() {
+        let mut state = 0xA076_1D64_78BD_642Fu64;
+        for _ in 0..20_000 {
+            let len = (rng(&mut state) % 40) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| rng(&mut state) as u8).collect();
+            match decode_input_seq(&bytes) {
+                Some((seq, rest)) => {
+                    assert!(bytes.len() >= 8);
+                    assert_eq!(encode_input_seq(seq, rest), bytes);
+                }
+                None => assert!(bytes.len() < 8),
+            }
+            match decode_pty_state(&bytes) {
+                Some((flags, ack)) => assert_eq!(encode_pty_state(flags, ack).as_slice(), bytes.as_slice()),
+                None => assert_ne!(bytes.len(), 9),
+            }
+            if let Ok(header) = <[u8; HEADER]>::try_from(bytes.as_slice()) {
+                match decode_header(&header) {
+                    Ok((_, _, len)) => assert!(len <= MAX_PAYLOAD),
+                    Err(_) => assert!(u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize > MAX_PAYLOAD),
+                }
+            }
+        }
+        // A header announcing more than a frame may carry is an error before any allocation,
+        // and a frame cut anywhere is a clean end or an error, never a panic or a hang.
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let mut oversized = encode(1, DATA, b"");
+        oversized[5..9].copy_from_slice(&((MAX_PAYLOAD as u32) + 1).to_le_bytes());
+        tokio::io::AsyncWriteExt::write_all(&mut client, &oversized).await.unwrap();
+        assert!(read_frame(&mut server).await.is_err());
+        let frame = encode(7, INPUT_SEQ, &encode_input_seq(3, b"abc"));
+        for cut in 0..=frame.len() {
+            let (mut client, mut server) = tokio::io::duplex(1 << 16);
+            tokio::io::AsyncWriteExt::write_all(&mut client, &frame[..cut]).await.unwrap();
+            drop(client);
+            match read_frame(&mut server).await {
+                Ok(Some(whole)) => {
+                    assert_eq!(cut, frame.len());
+                    assert_eq!(whole, (7, INPUT_SEQ, encode_input_seq(3, b"abc")));
+                }
+                Ok(None) => assert!(cut < HEADER, "a clean end is only between frames"),
+                Err(e) => assert!(cut >= HEADER && cut < frame.len(), "{e} at cut {cut}"),
+            }
+        }
+    }
+
+    #[test]
     fn focused_streams_always_drain_before_background_streams() {
         let mut out = Outbox::default();
         out.open(1); // unfocused background

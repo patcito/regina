@@ -472,6 +472,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relayed_input_seq_drops_malformed_and_stale_frames_and_refuses_oversized_buffering() {
+        let root = crate::test_tmp().join(format!("hc-relay-seq-edges-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+        let conn = Arc::new(Conn::default());
+        conn.with(|out| {
+            out.open(7);
+            out.set_relayed(7, true);
+        });
+        let (frames, mut rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({"features": ["regina_echo"]}));
+        core.lock().relayed.insert(
+            (conn_key(&conn), 7),
+            Relayed {
+                automatic_input: false,
+                line: line.clone(),
+                there: 9,
+                conn: conn.clone(),
+                machine: test_machine().id,
+                terminal: "t1".into(),
+                params: json!({"terminal": "t1"}),
+                active_at: Instant::now(),
+                size_pending: false,
+            },
+        );
+        // Too short for a sequence: swallowed on this hop, nothing forwarded, no state.
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &[1, 2, 3]));
+        assert!(rx.try_recv().is_err());
+        assert!(!conn.relay_meta().contains_key(&7));
+        // Zero is never a sequence, and empty input is nothing to type.
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(0, b"a")));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(5, b"")));
+        assert!(rx.try_recv().is_err());
+        // A legacy offset is fine. Anything not above the highest taken is a duplicate.
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(40, b"a")));
+        assert_eq!(rx.try_recv().unwrap(), wire::encode(9, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"a")));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(40, b"a")));
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(7, b"b")));
+        assert!(rx.try_recv().is_err());
+        // The same holds while the line is down: duplicates are not buffered either.
+        line.close();
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(40, b"a")));
+        assert!(conn.relay_meta()[&7].pending_input.is_empty());
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(41, b"c")));
+        assert_eq!(conn.relay_meta()[&7].pending_input.len(), 1);
+        // A frame that cannot fit the disconnected buffer whole ends the attachment: no
+        // truncated command may be completed by a later frame.
+        let paste = vec![b'x'; MAX_PENDING_INPUT];
+        assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(42, &paste)));
+        assert!(!core.lock().relayed.contains_key(&(conn_key(&conn), 7)));
+        assert!(!conn.relay_meta().contains_key(&7));
+        let close = conn.outbox().next_frame().unwrap();
+        assert_eq!((close[4], &close[..4]), (wire::CLOSE, &7u32.to_le_bytes()[..]));
+        // Frames for an attachment that no longer exists are not relayed and not buffered.
+        assert!(!relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(43, b"d")));
+        assert!(!conn.relay_meta().contains_key(&7));
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn input_seq_falls_back_to_data_without_regina_echo_and_survives_reconnect() {
         let root = crate::test_tmp().join(format!("hc-relay-echo-{}", crate::platform::random_hex()));
         let paths = Paths {

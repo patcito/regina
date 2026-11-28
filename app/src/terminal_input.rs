@@ -64,4 +64,23 @@ mod tests {
         input.buffer(&[3]);
         assert_eq!(input.take_buffer(), Ok(vec![]));
     }
+
+    #[test]
+    fn a_paste_larger_than_the_buffer_is_refused_whole_and_reported_once() {
+        let mut input = TerminalInput::default();
+        input.buffer(b"rm -rf ./build");
+        input.buffer(&vec![b'x'; MAX_DISCONNECTED_BYTES + 1]);
+        input.buffer(b"\r");
+        assert_eq!(input.take_buffer(), Err(()), "no partial command survives an overflow");
+        assert_eq!(input.take_buffer(), Ok(vec![]), "the overflow is reported once");
+        input.buffer(b"ok");
+        assert_eq!(input.take_buffer(), Ok(b"ok".to_vec()));
+        let exact = vec![b'y'; MAX_DISCONNECTED_BYTES];
+        input.buffer(&exact);
+        assert_eq!(input.take_buffer(), Ok(exact), "a frame that exactly fills the buffer fits");
+        input.buffer(&[0; MAX_DISCONNECTED_BYTES]);
+        input.buffer(&[3]);
+        input.buffer(b"after");
+        assert_eq!(input.take_buffer(), Ok(b"after".to_vec()), "Ctrl-C after an overflow starts over");
+    }
 }
