@@ -38,92 +38,112 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
     // Resumed viewers tie there; the last attached wins unless another viewer stayed active.
     waiting.sort_by_key(|(_, active_at)| *active_at);
     for (key @ (_, here), was_active_at) in waiting {
-        let Some(r) = core.lock().relayed.get(&key).cloned() else { continue };
-        // The screen is painted again; the viewer already has its history.
-        let mut params = r.params.clone();
-        params["history"] = 0.into();
-        params["resumed"] = true.into();
-        if r.conn.outbox().is_focused(here) {
-            params["focused"] = true.into();
-        }
-        negotiate_resize(&line, &mut params);
-        let deadline = deadline_for(&core, "terminal.attach", &params);
-        let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
-        let reply = line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await;
-        let lost_resize = matches!(&reply, Err(e) if e.message == RESIZE_LOST);
-        let permanent_error = matches!(&reply, Err(e) if e.message == RESIZE_LOST || matches!(e.kind.as_str(), "finished" | "not_found" | "refused" | "invalid_params"));
-        let mut st = core.lock();
-        // Gone meanwhile (the viewer detached): nothing to resume.
-        let Some(current) = st.relayed.get(&key).filter(|v| Arc::ptr_eq(&v.line, &r.line)) else {
-            if let Ok(reply) = reply {
-                close_remote_viewer(&line, &reply);
+        let mut attempts = 0u32;
+        loop {
+            let Some(r) = core.lock().relayed.get(&key).cloned() else { break };
+            // The screen is painted again; the viewer already has its history.
+            let mut params = r.params.clone();
+            params["history"] = 0.into();
+            params["resumed"] = true.into();
+            let sent_focused = r.conn.outbox().is_focused(here);
+            if sent_focused {
+                params["focused"] = true.into();
             }
-            continue;
-        };
-        let reply = reply.ok();
-        if r.automatic_input && reply.as_ref().is_some_and(|reply| !automatic_input(&line, reply)) {
-            st.relayed.remove(&key);
-            r.conn.remove_relay_meta(here);
-            close_remote_viewer(&line, reply.as_ref().unwrap());
-            r.conn.with(|out| out.close(here, b""));
-            continue;
-        }
-        match reply.as_ref().and_then(|reply| reply["channel"].as_u64()) {
-            Some(there) => {
-                let there = there as u32;
-                let terminal =
-                    reply.as_ref().and_then(|r| r["terminal"]["address"].as_str()).unwrap_or(&current.terminal);
-                let missed = current.active_at != was_active_at;
-                let newer = missed
-                    && st.relayed.values().any(|v| {
-                        Arc::ptr_eq(&v.line, &line)
-                            && v.terminal == terminal
-                            && v.params["observe"] != true
-                            && v.active_at > current.active_at
-                    });
-                let terminal = terminal.to_owned();
-                let current = st.relayed.get_mut(&key).expect("still attached");
-                current.line = line.clone();
-                current.there = there;
-                current.terminal = terminal;
-                let supports_echo = line.supports_regina_echo();
-                current.conn.on_relayed_reattach(here, supports_echo);
-                if r.line.supports_regina_echo() && !supports_echo {
-                    current.conn.with(|out| out.pty_state(here, 0, 0));
+            negotiate_resize(&line, &mut params);
+            let deadline = deadline_for(&core, "terminal.attach", &params);
+            let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
+            let reply = line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await;
+            let lost_resize = matches!(&reply, Err(e) if e.message == RESIZE_LOST);
+            let permanent_error = matches!(&reply, Err(e) if e.message == RESIZE_LOST || matches!(e.kind.as_str(), "finished" | "not_found" | "refused" | "invalid_params"));
+            let retry = {
+                let mut st = core.lock();
+                // Gone meanwhile (the viewer detached): nothing to resume.
+                let Some(current) = st.relayed.get(&key).filter(|v| Arc::ptr_eq(&v.line, &r.line)) else {
+                    if let Ok(reply) = reply {
+                        close_remote_viewer(&line, &reply);
+                    }
+                    break;
+                };
+                let reply = reply.ok();
+                if r.automatic_input && reply.as_ref().is_some_and(|reply| !automatic_input(&line, reply)) {
+                    st.relayed.remove(&key);
+                    r.conn.remove_relay_meta(here);
+                    close_remote_viewer(&line, reply.as_ref().unwrap());
+                    r.conn.with(|out| out.close(here, b""));
+                    break;
                 }
-                current.size_pending =
-                    current.params["cols"] != r.params["cols"] || current.params["rows"] != r.params["rows"];
-                // A resize also claims size control. Replay only missed activity,
-                // and leave a newer viewer on the same terminal in control.
-                if !newer && (missed || current.size_pending) {
-                    resend_size(current);
-                    current.size_pending = false;
+                match reply.as_ref().and_then(|reply| reply["channel"].as_u64()) {
+                    Some(there) => {
+                        let there = there as u32;
+                        let terminal =
+                            reply.as_ref().and_then(|r| r["terminal"]["address"].as_str()).unwrap_or(&current.terminal);
+                        let missed = current.active_at != was_active_at;
+                        let newer = missed
+                            && st.relayed.values().any(|v| {
+                                Arc::ptr_eq(&v.line, &line)
+                                    && v.terminal == terminal
+                                    && v.params["observe"] != true
+                                    && v.active_at > current.active_at
+                            });
+                        let terminal = terminal.to_owned();
+                        let current = st.relayed.get_mut(&key).expect("still attached");
+                        current.line = line.clone();
+                        current.there = there;
+                        current.terminal = terminal;
+                        let supports_echo = line.supports_regina_echo();
+                        current.conn.on_relayed_reattach(here);
+                        if r.line.supports_regina_echo() && !supports_echo {
+                            current.conn.with(|out| out.pty_state(here, 0, 0));
+                        }
+                        current.size_pending =
+                            current.params["cols"] != r.params["cols"] || current.params["rows"] != r.params["rows"];
+                        // A resize also claims size control. Replay only missed activity,
+                        // and leave a newer viewer on the same terminal in control.
+                        if !newer && (missed || current.size_pending) {
+                            resend_size(current);
+                            current.size_pending = false;
+                        }
+                        if current.params["display"] != r.params["display"] {
+                            let _ = line.frames.send(wire::encode(
+                                there,
+                                wire::FACTS,
+                                current.params["display"].to_string().as_bytes(),
+                            ));
+                        }
+                        // Reconcile focus if it changed while the attach RPC was in flight.
+                        let now_focused = current.conn.outbox().is_focused(here);
+                        if now_focused != sent_focused && (!now_focused || !newer || current.params["observe"] == true) {
+                            let _ = line.frames.send(wire::encode(there, wire::FOCUS, &[u8::from(now_focused)]));
+                        }
+                        flush_pending_input(current, here, &line, there, supports_echo);
+                        false
+                    }
+                    None => {
+                        if !permanent_error {
+                            true
+                        } else {
+                            st.relayed.remove(&key);
+                            r.conn.remove_relay_meta(here);
+                            // A downgraded path must not deliver paints sized for the old
+                            // contract; any other failure still hands over what arrived.
+                            if lost_resize {
+                                r.conn.with(|out| out.close(here, b""));
+                            } else {
+                                r.conn.with(|out| out.finish(here, b""));
+                            }
+                            false
+                        }
+                    }
                 }
-                if current.params["display"] != r.params["display"] {
-                    let _ = line.frames.send(wire::encode(
-                        there,
-                        wire::FACTS,
-                        current.params["display"].to_string().as_bytes(),
-                    ));
-                }
-                flush_pending_input(current, here, &line, there, supports_echo);
-            }
-            None => {
-                if !permanent_error {
-                    // Transient attach failure (e.g. new line dropped mid-RPC): keep viewer
-                    // and buffered input intact for the next reconnect attempt.
+            };
+            if retry {
+                attempts += 1;
+                if !line.closed.load(Ordering::Acquire) && attempts < 3 {
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempts))).await;
                     continue;
                 }
-                st.relayed.remove(&key);
-                r.conn.remove_relay_meta(here);
-                // A downgraded path must not deliver paints sized for the old
-                // contract; any other failure still hands over what arrived.
-                if lost_resize {
-                    r.conn.with(|out| out.close(here, b""));
-                } else {
-                    r.conn.with(|out| out.finish(here, b""));
-                }
             }
+            break;
         }
     }
 }
@@ -152,7 +172,6 @@ fn buffer_pending_input(r: &mut Relayed, here: u32, seq_opt: Option<u64>, raw: &
     m.pending_bytes += chunk.len();
     m.pending_input.push_back(wire::RelayInputEntry {
         client_seq: seq_opt,
-        upstream_seq: None,
         bytes: chunk.to_vec(),
     });
 }
@@ -172,24 +191,13 @@ fn flush_pending_input(
         let Some(entry) = next else {
             break;
         };
-        let upstream_seq = current.conn.allocate_relayed_send(here, entry.client_seq, &entry.bytes, supports_echo);
+        let upstream_seq = current.conn.record_relayed_send(here, entry.client_seq, supports_echo);
         let frame = match (upstream_seq, supports_echo) {
             (Some(seq), true) => wire::encode(there, wire::INPUT_SEQ, &wire::encode_input_seq(seq, &entry.bytes)),
             _ => wire::encode(there, wire::DATA, &entry.bytes),
         };
         if line.frames.send(frame).is_err() {
-            // Undo the in-flight move so the entry stays at the front of pending_input.
-            let mut meta = current.conn.relay_meta();
-            if let Some(m) = meta.get_mut(&here)
-                && let Some(popped) = m.in_flight.pop_back()
-            {
-                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(popped.bytes.len());
-                if let Some(u) = popped.upstream_seq {
-                    m.upstream_to_client.remove(&u);
-                    m.next_upstream_seq = m.next_upstream_seq.saturating_sub(1).max(1);
-                }
-            }
-            drop(meta);
+            current.conn.undo_relayed_send(here, upstream_seq);
             line.close();
             return;
         }
@@ -205,6 +213,7 @@ fn flush_pending_input(
     if !current.pending_input.is_empty() && !line.closed.load(Ordering::Acquire) {
         let frame = wire::encode(there, wire::DATA, &current.pending_input);
         if line.frames.send(frame).is_ok() {
+            current.conn.record_relayed_send(here, None, false);
             current.pending_input.clear();
         } else {
             line.close();
@@ -338,39 +347,30 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         return true;
     }
     let supports_echo = r.line.supports_regina_echo();
-    let (frame, recorded_in_flight) = match (kind, seq_opt, supports_echo) {
+    let (frame, recorded_seq) = match (kind, seq_opt, supports_echo) {
         (wire::INPUT_SEQ, Some(seq), true) => {
             if raw.is_empty() {
                 return true;
             }
-            let upstream_seq = conn.allocate_relayed_send(here, Some(seq), raw, true).unwrap();
-            (wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw)), true)
+            let upstream_seq = conn.record_relayed_send(here, Some(seq), true).unwrap();
+            (wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw)), Some(Some(upstream_seq)))
         }
         (wire::INPUT_SEQ, Some(seq), false) => {
             if raw.is_empty() {
                 return true;
             }
-            conn.allocate_relayed_send(here, Some(seq), raw, false);
-            (wire::encode(r.there, wire::DATA, raw), true)
+            conn.record_relayed_send(here, Some(seq), false);
+            (wire::encode(r.there, wire::DATA, raw), Some(None))
         }
         (wire::DATA, _, _) if !raw.is_empty() => {
-            conn.allocate_relayed_send(here, None, raw, supports_echo);
-            (wire::encode(r.there, kind, payload), true)
+            conn.record_relayed_send(here, None, false);
+            (wire::encode(r.there, kind, payload), Some(None))
         }
-        _ => (wire::encode(r.there, kind, payload), false),
+        _ => (wire::encode(r.there, kind, payload), None),
     };
     if r.line.frames.send(frame).is_err() {
-        if recorded_in_flight {
-            let mut meta = conn.relay_meta();
-            if let Some(m) = meta.get_mut(&here)
-                && let Some(popped) = m.in_flight.pop_back()
-            {
-                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(popped.bytes.len());
-                if let Some(u) = popped.upstream_seq {
-                    m.upstream_to_client.remove(&u);
-                    m.next_upstream_seq = m.next_upstream_seq.saturating_sub(1).max(1);
-                }
-            }
+        if let Some(upstream_seq) = recorded_seq {
+            conn.undo_relayed_send(here, upstream_seq);
         }
         r.line.close();
         if is_input {
@@ -493,48 +493,46 @@ mod tests {
         );
         assert!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input.is_empty());
 
-        // 3. Writer/flush failure AFTER local enqueue: unconfirmed in-flight frames are restored
-        // on line loss and replayed on next reconnect!
+        // 3. Unconfirmed live writes (both stock DATA and INPUT_SEQ with lost ACK) are NEVER
+        // automatically replayed on a new channel (avoiding duplicate execution), and line loss
+        // reports ambiguity instead.
+        assert!(relay_in(&core, &conn, 7, wire::DATA, b"ls\r"));
+        assert_eq!(echo_rx.recv().await.unwrap(), wire::encode(12, wire::DATA, b"ls\r"));
         assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(3, b"ef")));
         assert_eq!(
             echo_rx.recv().await.unwrap(),
             wire::encode(12, wire::INPUT_SEQ, &wire::encode_input_seq(2, b"ef"))
         );
-        // Simulate peer confirming seq 1 ("cd"), NOT seq 2 ("ef"), before line drops.
+        // Peer confirmed seq 1 ("cd"), NOT seq 2 ("ef") or DATA ("ls\r") before line drops.
         assert_eq!(conn.confirm_relayed_ack(7, 1), 2);
         echo_line.close();
-        assert!(!conn.on_relayed_line_lost(7));
+        assert!(conn.on_relayed_line_lost(7), "unconfirmed wire writes must report ambiguity");
+        assert!(core.lock().relayed[&(conn_key(&conn), 7)].pending_input.is_empty(), "already-sent writes must not be replayed");
 
-        // 4. Ctrl-C while disconnected cancels buffered input without creating a sequence gap!
+        // 4. Ctrl-C while disconnected cancels buffered input permanently without creating a sequence gap.
         assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(4, b"drop")));
         assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(5, b"\x03")));
         assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(6, b"gh")));
 
-        // 5. Transient attach RPC error does NOT discard the buffered viewer.
-        let (fail_frames, mut fail_rx) = mpsc::unbounded_channel();
-        let fail_line = Line::new(fail_frames, &json!({"features": ["regina_echo"]}));
-        let t_fail = tokio::spawn(reattach(core.clone(), machine.clone(), fail_line.clone()));
-        let req_fail = fail_rx.recv().await.unwrap();
+        // 5. Transient attach RPC error on a healthy replacement line retries and succeeds!
+        let (retry_frames, mut retry_rx) = mpsc::unbounded_channel();
+        let retry_line = Line::new(retry_frames, &json!({"features": ["regina_echo"]}));
+        let t_retry = tokio::spawn(reattach(core.clone(), machine.clone(), retry_line.clone()));
+        let req_fail = retry_rx.recv().await.unwrap();
         let req_fail: Value = serde_json::from_slice(&req_fail[wire::HEADER..]).unwrap();
-        fail_line.take_reply(json!({"id": req_fail["id"], "error": {"code": -32000, "message": "lost", "data": {"kind": "unavailable", "hint": "retry"}}}));
-        t_fail.await.unwrap();
-        assert!(core.lock().relayed.contains_key(&(conn_key(&conn), 7)));
-
-        // Reconnect to healthy regina_echo line: replays "gh" at contiguous seq 1 (no hole from cancelled seq 4/5!).
-        let (echo2_frames, mut echo2_rx) = mpsc::unbounded_channel();
-        let echo2_line = Line::new(echo2_frames, &json!({"features": ["regina_echo"]}));
-        let t_ok2 = tokio::spawn(reattach(core.clone(), machine.clone(), echo2_line.clone()));
-        let req_ok2 = echo2_rx.recv().await.unwrap();
+        retry_line.take_reply(json!({"id": req_fail["id"], "error": {"code": -32000, "message": "temporary", "data": {"kind": "unavailable", "hint": "retry"}}}));
+        let req_ok2 = retry_rx.recv().await.unwrap();
         let req_ok2: Value = serde_json::from_slice(&req_ok2[wire::HEADER..]).unwrap();
-        echo2_line.take_reply(json!({"id": req_ok2["id"], "result": {"channel": 14}}));
-        t_ok2.await.unwrap();
+        retry_line.take_reply(json!({"id": req_ok2["id"], "result": {"channel": 14}}));
+        t_retry.await.unwrap();
+        // Replays ONLY unsent "gh" at contiguous seq 1 (never "ls\r" or "ef", no hole from cancelled seq 4/5).
         assert_eq!(
-            echo2_rx.recv().await.unwrap(),
+            retry_rx.recv().await.unwrap(),
             wire::encode(14, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"gh"))
         );
 
         // Capability downgrade on subsequent reattach to legacy line clears downstream flags and converts live INPUT_SEQ -> DATA.
-        echo2_line.close();
+        retry_line.close();
         let (ok_frames, mut ok_rx) = mpsc::unbounded_channel();
         let ok_line = Line::new(ok_frames, &json!({"features": []}));
         let t3 = tokio::spawn(reattach(core.clone(), machine, ok_line.clone()));

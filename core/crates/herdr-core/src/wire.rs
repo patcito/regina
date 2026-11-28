@@ -159,27 +159,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
     }
 }
 
-/// One relayed input chunk retained until peer confirmation.
+/// One unsent relayed input chunk buffered strictly while the remote line is closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayInputEntry {
     pub client_seq: Option<u64>,
-    pub upstream_seq: Option<u64>,
     pub bytes: Vec<u8>,
 }
 
-/// Per-channel state for relayed viewers: assigns contiguous upstream sequence numbers
-/// per attachment (avoiding holes on cancellation/overflow) and retains unconfirmed
-/// in-flight writes across writer/flush failures until peer confirmation.
+/// Per-channel state for relayed viewers:
+/// - `pending_input` holds ONLY keystrokes typed while disconnected (bounded at 4 KiB).
+/// - Unconfirmed wire writes are tracked in O(1) without retaining payloads and are
+///   NEVER automatically replayed on a new channel (preventing duplicate execution).
 #[derive(Default)]
 pub struct RelayViewerMeta {
     pub pending_input: VecDeque<RelayInputEntry>,
     pub pending_bytes: usize,
-    pub in_flight: VecDeque<RelayInputEntry>,
-    pub in_flight_bytes: usize,
     pub next_upstream_seq: u64,
+    pub highest_sent_upstream_seq: u64,
+    pub confirmed_upstream_seq: u64,
+    pub has_unconfirmed_data: bool,
     pub upstream_to_client: BTreeMap<u64, u64>,
     pub confirmed_client_seq: u64,
-    pub current_supports_echo: bool,
 }
 
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
@@ -227,35 +227,52 @@ impl Conn {
         self.relay_meta.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Allocates the next contiguous 1-based upstream sequence for `channel` and records
-    /// the frame as in-flight until confirmed by peer `PTY_STATE`/`EchoSync`.
-    pub fn allocate_relayed_send(
+    /// Allocates the next contiguous 1-based upstream sequence for `channel` (when `supports_echo`
+    /// and `client_seq.is_some()`) and records in O(1) that an unconfirmed write was enqueued.
+    pub fn record_relayed_send(
         &self,
         channel: u32,
         client_seq: Option<u64>,
-        bytes: &[u8],
         supports_echo: bool,
     ) -> Option<u64> {
         let mut meta = self.relay_meta();
         let m = meta.entry(channel).or_default();
-        m.current_supports_echo = supports_echo;
-        let upstream_seq = if supports_echo && client_seq.is_some() {
+        if supports_echo && let Some(cs) = client_seq {
             let next = m.next_upstream_seq.max(1);
             m.next_upstream_seq = next.saturating_add(1);
-            if let Some(cs) = client_seq {
-                m.upstream_to_client.insert(next, cs);
+            m.highest_sent_upstream_seq = m.highest_sent_upstream_seq.max(next);
+            // Bound mapping size even if a quiet peer never sends PTY_STATE.
+            if m.upstream_to_client.len() >= 1024 {
+                m.upstream_to_client.pop_first();
             }
+            m.upstream_to_client.insert(next, cs);
             Some(next)
         } else {
+            m.has_unconfirmed_data = true;
             None
-        };
-        m.in_flight_bytes += bytes.len();
-        m.in_flight.push_back(RelayInputEntry { client_seq, upstream_seq, bytes: bytes.to_vec() });
-        upstream_seq
+        }
     }
 
-    /// Retires confirmed in-flight entries up to `upstream_ack_seq` and returns the
-    /// translated client `ack_seq` to forward downstream.
+    /// Reverts the O(1) bookkeeping from `record_relayed_send` when local channel send fails
+    /// before enqueue (the frame was never handed to the writer).
+    pub fn undo_relayed_send(&self, channel: u32, upstream_seq: Option<u64>) {
+        let mut meta = self.relay_meta();
+        let Some(m) = meta.get_mut(&channel) else { return };
+        if let Some(u) = upstream_seq {
+            m.upstream_to_client.remove(&u);
+            if m.next_upstream_seq == u.saturating_add(1) {
+                m.next_upstream_seq = u;
+            }
+            if m.highest_sent_upstream_seq == u {
+                m.highest_sent_upstream_seq = u.saturating_sub(1);
+            }
+        } else {
+            m.has_unconfirmed_data = false;
+        }
+    }
+
+    /// Retires confirmed upstream sequence numbers up to `upstream_ack_seq` and returns
+    /// the translated client `ack_seq` to forward downstream.
     pub fn confirm_relayed_ack(&self, channel: u32, upstream_ack_seq: u64) -> u64 {
         if upstream_ack_seq == 0 {
             return 0;
@@ -264,14 +281,7 @@ impl Conn {
         let Some(m) = meta.get_mut(&channel) else {
             return upstream_ack_seq;
         };
-        while let Some(front) = m.in_flight.front() {
-            if front.upstream_seq.is_some_and(|u| u <= upstream_ack_seq) {
-                let popped = m.in_flight.pop_front().unwrap();
-                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(popped.bytes.len());
-            } else {
-                break;
-            }
-        }
+        m.confirmed_upstream_seq = m.confirmed_upstream_seq.max(upstream_ack_seq);
         let confirmed_keys: Vec<u64> =
             m.upstream_to_client.range(..=upstream_ack_seq).map(|(&k, _)| k).collect();
         for k in confirmed_keys {
@@ -283,38 +293,28 @@ impl Conn {
     }
 
     /// Resets per-attachment upstream sequence numbering when a relayed viewer attaches.
-    pub fn on_relayed_reattach(&self, channel: u32, supports_echo: bool) {
+    pub fn on_relayed_reattach(&self, channel: u32) {
         let mut meta = self.relay_meta();
         let m = meta.entry(channel).or_default();
         m.next_upstream_seq = 1;
+        m.highest_sent_upstream_seq = 0;
+        m.confirmed_upstream_seq = 0;
+        m.has_unconfirmed_data = false;
         m.upstream_to_client.clear();
-        m.current_supports_echo = supports_echo;
     }
 
-    /// Handles a dropped upstream line: for `regina_echo` peers, restores unconfirmed
-    /// in-flight writes to the front of `pending_input` so they replay cleanly; for legacy
-    /// peers without peer confirmation, clears uncertain in-flight frames and returns `true`
-    /// so the user is notified of ambiguous delivery instead of blindly re-executing commands.
+    /// Handles a dropped upstream line: never restores already-sent writes into `pending_input`
+    /// (avoiding duplicate execution on a new channel and Ctrl-C cancellation races). Returns
+    /// `true` iff unconfirmed writes were in flight so the user is notified of ambiguous delivery.
     pub fn on_relayed_line_lost(&self, channel: u32) -> bool {
         let mut meta = self.relay_meta();
         let Some(m) = meta.get_mut(&channel) else { return false };
-        if m.in_flight.is_empty() {
-            return false;
-        }
-        if m.current_supports_echo {
-            while let Some(mut entry) = m.in_flight.pop_back() {
-                m.in_flight_bytes = m.in_flight_bytes.saturating_sub(entry.bytes.len());
-                entry.upstream_seq = None;
-                m.pending_bytes += entry.bytes.len();
-                m.pending_input.push_front(entry);
-            }
-            m.upstream_to_client.clear();
-            false
-        } else {
-            m.in_flight.clear();
-            m.in_flight_bytes = 0;
-            true
-        }
+        let ambiguous = m.has_unconfirmed_data || m.highest_sent_upstream_seq > m.confirmed_upstream_seq;
+        m.has_unconfirmed_data = false;
+        m.highest_sent_upstream_seq = 0;
+        m.confirmed_upstream_seq = 0;
+        m.upstream_to_client.clear();
+        ambiguous
     }
 
     pub fn remove_relay_meta(&self, channel: u32) {

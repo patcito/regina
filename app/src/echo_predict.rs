@@ -77,11 +77,13 @@ pub struct Predictor {
     is_remote: bool,
     server_supports_regina_echo: bool,
     flags: PtyFlags,
-    /// True only once the remote holder has confirmed `ECHO && ICANON` after the
-    /// latest attach, line loss, or command/prompt transition key (Enter, Ctrl-C/D/Z, Esc).
+    /// True only once the remote PTY has positively echoed a printable character on the
+    /// current line while `ECHO && ICANON` are enabled (cleared on attach, line loss,
+    /// command/control transitions, or unsolicited server output).
     mode_confirmed: bool,
-    /// Sequence number of the last transition key that invalidated cached PTY mode.
-    mode_invalidated_at_seq: u64,
+    /// Pending first-character echo probe `(origin, ch)` used to prove ECHO is actually active
+    /// on the current line before enabling prediction for subsequent characters.
+    echo_probe: Option<((u16, u16), char)>,
     next_seq: u64,
     ack_seq: u64,
     /// Anchor `(col, row)` where the current predicted run began.
@@ -99,7 +101,7 @@ impl Predictor {
             server_supports_regina_echo,
             flags: PtyFlags::default(),
             mode_confirmed: false,
-            mode_invalidated_at_seq: 0,
+            echo_probe: None,
             next_seq: 1,
             ack_seq: 0,
             origin: None,
@@ -114,16 +116,17 @@ impl Predictor {
         self.server_supports_regina_echo = server_supports_regina_echo;
         self.flags = PtyFlags::default();
         self.mode_confirmed = false;
-        self.mode_invalidated_at_seq = 0;
+        self.echo_probe = None;
         self.next_seq = 1;
         self.ack_seq = 0;
         self.clear_predictions();
     }
 
-    /// Clears cached PTY mode on transport loss so prediction stays suppressed until fresh confirmation.
+    /// Clears cached PTY mode on transport loss so prediction stays suppressed until fresh echo proof.
     pub fn on_line_lost(&mut self) {
         self.flags = PtyFlags::default();
         self.mode_confirmed = false;
+        self.echo_probe = None;
         self.clear_predictions();
     }
 
@@ -166,16 +169,41 @@ impl Predictor {
 
         // Any line-submit or control transition may quietly switch the remote PTY to
         // ECHO-off (e.g. `sudo`, `ssh`, `read -s`, `stty -echo`) before any output arrives.
-        // Require a fresh post-transition `PTY_STATE` confirmation before predicting again.
+        // Require positive echo proof of a printable character on the new line before predicting.
         if bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04 | 0x1a | 0x1b)) {
             self.mode_confirmed = false;
-            self.mode_invalidated_at_seq = seq;
+            self.echo_probe = None;
             self.clear_predictions();
             return if self.is_remote && self.server_supports_regina_echo { seq } else { 0 };
         }
 
         if !self.is_active(ctx) {
             self.clear_predictions();
+            // Arm a single-character echo probe when ECHO|ICANON are reported on a safe grid
+            // context: the character is NOT predicted locally, and only if the remote PTY
+            // authoritatively echoes it back do we confirm prediction for the rest of the line.
+            if self.is_remote
+                && self.server_supports_regina_echo
+                && !self.mode_confirmed
+                && self.flags.echo
+                && self.flags.icanon
+                && !ctx.alt_screen
+                && !ctx.mouse_tracking
+                && ctx.kitty_keyboard_flags == 0
+                && ctx.from_bottom == 0
+                && !ctx.marked
+                && let Ok(s) = std::str::from_utf8(bytes)
+            {
+                let mut chars = s.chars();
+                if let Some(ch) = chars.next()
+                    && chars.next().is_none()
+                    && is_predictable_char(ch)
+                {
+                    self.echo_probe = Some((ctx.cursor, ch));
+                } else {
+                    self.echo_probe = None;
+                }
+            }
             return if self.is_remote && self.server_supports_regina_echo { seq } else { 0 };
         }
 
@@ -233,11 +261,9 @@ impl Predictor {
         self.ack_seq = self.ack_seq.max(ack_seq);
         if !self.flags.echo || !self.flags.icanon {
             self.mode_confirmed = false;
+            self.echo_probe = None;
             self.clear_predictions();
             return;
-        }
-        if ack_seq >= self.mode_invalidated_at_seq {
-            self.mode_confirmed = true;
         }
         let mut acked_count = 0usize;
         for entry in &mut self.pending {
@@ -291,6 +317,20 @@ impl Predictor {
     where
         F: FnMut(u16, u16) -> Option<char>,
     {
+        if let Some(((probe_col, probe_row), probe_ch)) = self.echo_probe.take() {
+            if self.flags.echo
+                && self.flags.icanon
+                && cursor.1 == probe_row
+                && cursor.0 > probe_col
+                && cell_at(probe_col, probe_row) == Some(probe_ch)
+            {
+                self.mode_confirmed = true;
+            }
+        } else if self.pending.is_empty() {
+            // Unsolicited server output while idle (e.g. a program printing a password prompt
+            // or quietly changing terminal mode): require fresh echo proof on the next line.
+            self.mode_confirmed = false;
+        }
         let Some((orig_col, orig_row)) = self.origin else {
             return;
         };
@@ -429,6 +469,8 @@ mod tests {
     fn remote_predictor() -> Predictor {
         let mut p = Predictor::new(true, true);
         p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 0);
+        // Simulate an already-confirmed echoing line for unit tests that exercise mid-line prediction.
+        p.mode_confirmed = true;
         p
     }
 
@@ -517,12 +559,12 @@ mod tests {
         p.on_input(b"a", &base);
         assert!(p.has_predictions());
         for clearing in [b"\r".as_slice(), b"\t", b"\x1b", b"\x1b[A", b"\x03", b"pasted"] {
-            let s = p.on_input(b"a", &base);
+            p.on_input(b"a", &base);
             assert!(p.has_predictions());
-            let s_clear = p.on_input(clearing, &base);
+            p.on_input(clearing, &base);
             assert!(!p.has_predictions(), "input {clearing:?} must clear predictions");
-            // Re-confirm terminal mode after command/control transitions for the next iteration.
-            p.on_pty_state(FLAG_ECHO | FLAG_ICANON, s_clear.max(s));
+            // Re-confirm line echo for the next iteration.
+            p.mode_confirmed = true;
         }
     }
 
@@ -651,8 +693,9 @@ mod tests {
         assert_eq!(s_enter, 2);
         assert!(!p.has_predictions());
 
-        // Stale pre-Enter PTY_STATE(ECHO|ICANON, ack_seq=1) must NOT re-arm prediction.
-        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 1);
+        // Even if Enter itself is ACKed with ECHO|ICANON (sampled on newline echo before `sudo`
+        // disables ECHO), prediction MUST stay suppressed until a post-Enter printable char is echoed!
+        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, s_enter);
         assert!(!p.is_active(&ctx));
 
         // Program quietly disables ECHO without output: first password char must NOT predict.
@@ -660,9 +703,28 @@ mod tests {
         assert_eq!(s_pw, 3);
         assert!(!p.has_predictions(), "first character after quiet password switch must never be predicted");
 
-        // Fresh post-transition confirmation re-arms prediction; line loss clears it again.
-        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 3);
-        assert!(p.is_active(&ctx));
+        // When the server does NOT echo 'p', reconcile_grid keeps prediction disabled.
+        p.reconcile_grid((4, 1), |_, _| None);
+        assert!(!p.is_active(&ctx));
+
+        // On a normal echoing line, typing 'l' probes without predicting, and authoritative
+        // server echo of 'l' re-arms prediction for subsequent characters on that line.
+        let s_l = p.on_input(b"l", &ctx);
+        assert_eq!(s_l, 4);
+        assert!(!p.has_predictions(), "probe char itself is not predicted");
+        p.reconcile_grid((5, 1), |col, row| (row == 1 && col == 4).then_some('l'));
+        assert!(p.is_active(&active_ctx(5, 1)));
+        p.on_input(b"s", &active_ctx(5, 1));
+        assert!(p.has_predictions(), "subsequent char predicts once echo is proven");
+
+        // Unsolicited server output while idle (e.g. background password prompt) clears confirmed mode.
+        p.reconcile_grid((6, 1), |col, row| (row == 1 && col == 5).then_some('s'));
+        assert!(!p.has_predictions());
+        p.reconcile_grid((10, 2), |_, _| None);
+        assert!(!p.is_active(&active_ctx(10, 2)));
+
+        // Line loss also clears confirmed mode.
+        p.mode_confirmed = true;
         p.on_line_lost();
         assert!(!p.is_active(&ctx));
     }

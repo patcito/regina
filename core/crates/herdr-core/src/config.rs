@@ -127,11 +127,11 @@ fn format_toml_error(path: &Path, text: &str, err: &toml::de::Error) -> String {
         let col = prefix.rsplit('\n').next().map_or(1, |s| s.chars().count() + 1);
         format!("line {line}, column {col}")
     });
-    // Never include raw source excerpts in diagnostics: config.toml may contain bearer secrets.
-    let reason = err.message();
+    // Never include parser source excerpts or Serde unexpected-value messages:
+    // config.toml may contain bearer credentials (including unquoted numeric typos).
     match location {
-        Some(loc) => format!("{}: {loc}: {reason}", path.display()),
-        None => format!("{}: {reason}", path.display()),
+        Some(loc) => format!("{}: invalid configuration at {loc}", path.display()),
+        None => format!("{}: invalid configuration", path.display()),
     }
 }
 
@@ -286,6 +286,10 @@ kitty_file_rewrite_roots = ["/tmp/kitty", ""]
         std::fs::write(&path, format!("quic_auth_token = {secret}\n")).unwrap();
         let err2 = load(&path).err().expect("malformed secret line must error");
         assert!(!err2.message.contains(secret), "config error leaked secret: {}", err2.message);
+        let numeric_secret = "987654321098765432";
+        std::fs::write(&path, format!("quic_auth_token = {numeric_secret}\n")).unwrap();
+        let err3 = load(&path).err().expect("numeric bearer typo must error");
+        assert!(!err3.message.contains(numeric_secret), "config error leaked numeric secret: {}", err3.message);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

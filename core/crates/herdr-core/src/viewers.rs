@@ -412,7 +412,7 @@ impl Core {
                 let mut undelivered = vec![(entry_seq, ready_bytes)];
                 undelivered.extend(iter);
                 if let Some((_, v)) = Self::viewer(&mut st, conn, channel) {
-                    v.input_ledger.rollback(last_delivered, undelivered);
+                    v.input_ledger.rollback(last_delivered, undelivered, !reliable_stream);
                 }
                 break;
             }
@@ -761,12 +761,15 @@ mod regina_tests {
         assert_eq!(core.lock().reg.terminals[&id].cols, 100, "resumed focused attach must not resize away from active viewer");
         assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 42, b"x"), Some((3, 42)));
         assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 43, b"y"), Some((3, 43)));
+        // Later gap on a reliable stream (e.g. older relay dropped at cap) must NOT stall typing.
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 46, b"z"), Some((3, 46)));
         let legacy_frames: Vec<Vec<u8>> = std::iter::from_fn(|| holder_rx.try_recv().ok())
             .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
             .collect();
-        assert_eq!(legacy_frames.len(), 2);
+        assert_eq!(legacy_frames.len(), 3);
         assert_eq!(&legacy_frames[0][legacy_frames[0].len() - 1..], b"x");
         assert_eq!(&legacy_frames[1][legacy_frames[1].len() - 1..], b"y");
+        assert_eq!(&legacy_frames[2][legacy_frames[2].len() - 1..], b"z");
 
         // Output emits DATA before PTY_STATE in-order.
         core.output(&mut core.lock(), id, b"ab");

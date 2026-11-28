@@ -151,19 +151,25 @@ impl SeqLedger {
 
     /// Accepts `(seq, bytes)` from an ordered reliable stream (`INPUT_SEQ`).
     ///
-    /// On a fresh ledger with no prior state, anchors to the sender's initial sequence
-    /// number (`seq > 1`) so mixed-version rolling upgrades where an older sender resumes
-    /// above sequence 1 do not stall waiting for a nonexistent prefix.
+    /// Reliable stream frames arrive in sender order: deduplicate `seq <= applied_seq`
+    /// and deliver any higher `seq` immediately without blocking on missing gaps from
+    /// older relays or cancelled/dropped disconnect-buffer prefixes.
     pub fn accept_reliable(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        self.accept_inner(seq, bytes, true)
-    }
-
-    fn accept_inner(&mut self, seq: u64, bytes: &[u8], anchor_first: bool) -> Vec<(u64, Vec<u8>)> {
         if seq == 0 || seq <= self.applied_seq {
             return Vec::new();
         }
-        if anchor_first && self.applied_seq == 0 && self.buffered.is_empty() && seq > 1 {
-            self.applied_seq = seq - 1;
+        let mut ready = vec![(seq, bytes.to_vec())];
+        self.applied_seq = seq;
+        while let Some(next_bytes) = self.buffered.remove(&(self.applied_seq + 1)) {
+            self.applied_seq += 1;
+            ready.push((self.applied_seq, next_bytes));
+        }
+        ready
+    }
+
+    fn accept_inner(&mut self, seq: u64, bytes: &[u8], _anchor_first: bool) -> Vec<(u64, Vec<u8>)> {
+        if seq == 0 || seq <= self.applied_seq {
+            return Vec::new();
         }
         if seq == self.applied_seq + 1 {
             let mut ready = vec![(seq, bytes.to_vec())];
@@ -185,13 +191,16 @@ impl SeqLedger {
         Vec::new()
     }
 
-    /// Rewinds `applied_seq` when downstream holder delivery fails after taking `ready`,
-    /// preserving the undelivered entries in the ledger instead of falsely advancing ACK state.
-    pub fn rollback(&mut self, previous_applied: u64, failed: Vec<(u64, Vec<u8>)>) {
+    /// Rewinds `applied_seq` when downstream holder delivery fails after taking `ready`.
+    /// On a reliable stream (`rebuffer = false`), does not poison the out-of-order map
+    /// so retries and subsequent stream frames are never stalled behind an undelivered prefix.
+    pub fn rollback(&mut self, previous_applied: u64, failed: Vec<(u64, Vec<u8>)>, rebuffer: bool) {
         self.applied_seq = previous_applied;
-        for (seq, bytes) in failed {
-            if seq > previous_applied && self.buffered.len() < MAX_OOO_SEQS {
-                self.buffered.entry(seq).or_insert(bytes);
+        if rebuffer {
+            for (seq, bytes) in failed {
+                if seq > previous_applied && self.buffered.len() < MAX_OOO_SEQS {
+                    self.buffered.entry(seq).or_insert(bytes);
+                }
             }
         }
     }

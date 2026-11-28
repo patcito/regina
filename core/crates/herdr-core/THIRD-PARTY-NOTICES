@@ -31140,6 +31140,7 @@ yasna 0.5.2 — MIT OR Apache-2.0
 Source: https://github.com/qnighy/yasna.rs (crate package omits LICENSE file in Cargo.toml include list)
 
 Copyright (c) 2016 Masaki Hara
+Copyright (c) 2017-2019 Fortanix, Inc. (src/models/der.rs, src/reader/mod.rs, src/writer/mod.rs)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

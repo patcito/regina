@@ -39,12 +39,14 @@
 ## Quick Start (Tailscale / Headscale)
 
 ### 1. Remote server (`core/`)
-Add `quic_listen` **and** a shared secret `quic_auth_token` (minimum 16 characters, file mode `0600`) to `~/.config/herdr-core/config.toml` on **both** the remote server and the client machine (for example, bound to your Tailscale IP):
+On the **remote server**, add `quic_listen` and a shared secret `quic_auth_token` (minimum 16 characters, file mode `0600`) to `~/.config/herdr-core/config.toml` (for example, bound to your Tailscale IP):
 ```toml
 quic_listen = "100.64.x.x:4433"
 quic_auth_token = "replace-with-a-random-32-byte-secret"
 ```
-Start the daemon (`hc` built from `core/`). On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine). To verify the active transport, check `hc machine list` (confirms `quic_addr` and `quic_cert_sha256`) and stderr logs on the client daemon when dialing.
+On the **dial-only client machine**, configure the matching `quic_auth_token` in `~/.config/herdr-core/config.toml` (no `quic_listen` is required on a dial-only client).
+
+Start the server daemon (`herdr-core` built from `core/`). On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine). Run `hc machine ls --json` to inspect the configured `quic_addr` and `quic_cert_sha256` profile fields; note that if QUIC dialing fails, the supervisor falls back to SSH automatically, so verify live UDP/QUIC traffic (e.g. `ss -u` / firewall counters on your `quic_listen` port) if you need to confirm a live QUIC session rather than SSH fallback.
 
 ### 2. Building from source
 Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:
@@ -52,7 +54,7 @@ Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:
 # Core daemon & CLI (build this first so the desktop app uses Regina's core)
 cd core
 git submodule update --init --depth 1
-cargo build --release --bin hc
+cargo build --release --bin herdr-core
 cargo test -p herdr-core --lib
 
 # Desktop app
@@ -60,7 +62,7 @@ cd ../app
 git submodule update --init --depth 1
 cargo build --release --bin herdr-app
 ```
-Point the desktop app at your Regina `hc` binary by setting `core = "/absolute/path/to/regina/core/target/release/hc"` in `~/.config/herdr/config.toml` (otherwise first-run setup downloads the upstream Herdr core without `regina_echo` / QUIC).
+Point the desktop app at your Regina `herdr-core` binary by adding `"core": "/absolute/path/to/regina/core/target/release/herdr-core"` to the JSON object in `~/.config/herdr-app/settings.json` (on Linux; otherwise first-run setup downloads the upstream Herdr core without `regina_echo` / QUIC).
 
 ## Credits
 

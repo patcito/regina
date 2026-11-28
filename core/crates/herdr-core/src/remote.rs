@@ -269,6 +269,7 @@ pub fn forget(core: &Core, st: &mut State, id: &str) {
     let waiting: Vec<(usize, u32)> = st.relayed.iter().filter(|(_, r)| r.machine == id).map(|(k, _)| *k).collect();
     for key in waiting {
         if let Some(r) = st.relayed.remove(&key) {
+            r.conn.remove_relay_meta(key.1);
             r.conn.with(|out| out.finish(key.1, b""));
         }
     }
@@ -536,6 +537,7 @@ async fn hold_io<R, W>(
             (there, wire::CLOSE) => {
                 if let Some((conn, here)) = lock(&line.streams).remove(&there) {
                     core.lock().relayed.remove(&(conn_key(&conn), here));
+                    conn.remove_relay_meta(here);
                     conn.with(|out| out.finish(here, &payload));
                 }
             }
@@ -560,15 +562,15 @@ async fn hold_io<R, W>(
     // running there, and the viewers get them back with the line.
     let notice = lost_notice(&m.name);
     for (_, (conn, here)) in lock(&line.streams).drain() {
-        let ambiguous_legacy = conn.on_relayed_line_lost(here);
+        let ambiguous = conn.on_relayed_line_lost(here);
         conn.with(|out| {
             // Clear cached remote PTY mode so desktop suppresses local echo until fresh confirmation.
             out.pty_state(here, 0, 0);
             out.data(here, notice.as_bytes());
-            if ambiguous_legacy {
+            if ambiguous {
                 out.data(
                     here,
-                    b"[recent unconfirmed input on legacy link may or may not have been delivered]\r\n",
+                    b"[recent unconfirmed input may or may not have been delivered; not replayed automatically]\r\n",
                 );
             }
         });
