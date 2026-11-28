@@ -616,6 +616,9 @@ impl TerminalView {
                             let replies = g.vt.take_replies();
                             g.core.automatic_input(ch, &replies);
                         }
+                        if !bytes.is_empty() {
+                            g.predictor.note_server_output();
+                        }
                         if g.predictor.has_predictions() && g.predictor.expire_stale() {
                             prediction_changed = true;
                         }
@@ -630,12 +633,12 @@ impl TerminalView {
                     Stream::Closed(why) => {
                         open = false;
                         g.channel = None;
-                        g.predictor.clear_predictions();
+                        g.predictor.on_line_lost();
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
                     }
                     Stream::Lost => {
                         g.channel = None;
-                        g.predictor.clear_predictions();
+                        g.predictor.on_line_lost();
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -2227,8 +2230,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
-    // Reconcile local echo predictions silently against the authoritative frame cells.
-    if g.predictor.has_predictions()
+    // Reconcile local echo predictions and first-character echo probes against authoritative cells.
+    if g.predictor.needs_reconcile()
         && let Some(cur_xy) = frame.cursor_cell
     {
         g.predictor.reconcile_output(cur_xy, |col, row| {

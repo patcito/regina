@@ -126,7 +126,16 @@ pub const MAX_OOO_SEQS: usize = 64;
 /// any gap closes so input is always delivered strictly in sequence order.
 #[derive(Default, Debug)]
 pub struct SeqLedger {
+    /// Highest cumulative sequence confirmed delivered to the daemon/holder with no known failed prefix.
     applied_seq: u64,
+    /// Highest sequence processed (for deduplication even if an earlier write failed delivery).
+    accepted_seq: u64,
+    /// Lowest sequence that failed downstream holder delivery on a reliable stream and was not retried.
+    /// While `Some(_)`, `applied_seq` cannot advance past the pre-gap watermark so cumulative ACKs
+    /// never silently retire a known failed write.
+    failed_seq: Option<u64>,
+    /// True once unordered datagram mode (`accept`) has been observed on this ledger.
+    datagram_seen: bool,
     buffered: std::collections::BTreeMap<u64, Vec<u8>>,
 }
 
@@ -136,7 +145,7 @@ impl SeqLedger {
     }
 
     pub fn next_expected_seq(&self) -> u64 {
-        self.applied_seq.saturating_add(1)
+        self.accepted_seq.saturating_add(1)
     }
 
     pub fn buffered_len(&self) -> usize {
@@ -146,37 +155,57 @@ impl SeqLedger {
     /// Accepts `(seq, bytes)` into the contiguous ledger and returns every contiguous
     /// `(seq, bytes)` entry now ready to apply in order.
     pub fn accept(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        self.accept_inner(seq, bytes, false)
+        self.datagram_seen = true;
+        self.accept_inner(seq, bytes)
     }
 
     /// Accepts `(seq, bytes)` from an ordered reliable stream (`INPUT_SEQ`).
     ///
-    /// Reliable stream frames arrive in sender order: deduplicate `seq <= applied_seq`
-    /// and deliver any higher `seq` immediately without blocking on missing gaps from
-    /// older relays or cancelled/dropped disconnect-buffer prefixes.
+    /// In pure reliable-stream mode (no datagram mode observed and no buffered out-of-order entries),
+    /// frames arrive in sender order: deduplicate `seq <= accepted_seq` and deliver any higher `seq`
+    /// immediately without blocking on gaps from older relays. If an earlier write failed holder
+    /// delivery (`failed_seq.is_some()`), later sequences are still delivered once the holder
+    /// recovers, but cumulative `applied_seq` stays frozen below the failed write so ACKs never
+    /// silently retire discarded input.
+    ///
+    /// If datagram mode has been used on this channel, falls back to strict contiguous ordering so
+    /// stream fallback frames never skip over in-flight or buffered datagrams.
     pub fn accept_reliable(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        if seq == 0 || seq <= self.applied_seq {
+        if self.datagram_seen || !self.buffered.is_empty() {
+            return self.accept_inner(seq, bytes);
+        }
+        if seq == 0 || seq <= self.accepted_seq {
             return Vec::new();
         }
-        let mut ready = vec![(seq, bytes.to_vec())];
-        self.applied_seq = seq;
-        while let Some(next_bytes) = self.buffered.remove(&(self.applied_seq + 1)) {
-            self.applied_seq += 1;
-            ready.push((self.applied_seq, next_bytes));
+        if self.failed_seq == Some(seq) {
+            self.failed_seq = None;
         }
-        ready
+        self.accepted_seq = seq;
+        if self.failed_seq.is_none() {
+            self.applied_seq = seq;
+        }
+        vec![(seq, bytes.to_vec())]
     }
 
-    fn accept_inner(&mut self, seq: u64, bytes: &[u8], _anchor_first: bool) -> Vec<(u64, Vec<u8>)> {
-        if seq == 0 || seq <= self.applied_seq {
+    fn accept_inner(&mut self, seq: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        if seq == 0 || seq <= self.accepted_seq {
             return Vec::new();
         }
-        if seq == self.applied_seq + 1 {
+        if seq == self.accepted_seq + 1 {
             let mut ready = vec![(seq, bytes.to_vec())];
-            self.applied_seq = seq;
-            while let Some(next_bytes) = self.buffered.remove(&(self.applied_seq + 1)) {
-                self.applied_seq += 1;
-                ready.push((self.applied_seq, next_bytes));
+            self.accepted_seq = seq;
+            if self.failed_seq == Some(seq) {
+                self.failed_seq = None;
+            }
+            if self.failed_seq.is_none() {
+                self.applied_seq = seq;
+            }
+            while let Some(next_bytes) = self.buffered.remove(&(self.accepted_seq + 1)) {
+                self.accepted_seq += 1;
+                if self.failed_seq.is_none() {
+                    self.applied_seq = self.accepted_seq;
+                }
+                ready.push((self.accepted_seq, next_bytes));
             }
             return ready;
         }
@@ -191,17 +220,20 @@ impl SeqLedger {
         Vec::new()
     }
 
-    /// Rewinds `applied_seq` when downstream holder delivery fails after taking `ready`.
-    /// On a reliable stream (`rebuffer = false`), does not poison the out-of-order map
-    /// so retries and subsequent stream frames are never stalled behind an undelivered prefix.
+    /// Rewinds ledger state when downstream holder delivery fails after taking `ready`.
+    /// On a reliable stream (`rebuffer = false`), records the failed sequence so cumulative
+    /// `applied_seq` never advances past it unless that sequence is retried and succeeds.
     pub fn rollback(&mut self, previous_applied: u64, failed: Vec<(u64, Vec<u8>)>, rebuffer: bool) {
-        self.applied_seq = previous_applied;
+        self.applied_seq = self.applied_seq.min(previous_applied);
+        self.accepted_seq = previous_applied;
         if rebuffer {
             for (seq, bytes) in failed {
                 if seq > previous_applied && self.buffered.len() < MAX_OOO_SEQS {
                     self.buffered.entry(seq).or_insert(bytes);
                 }
             }
+        } else if let Some((first_failed, _)) = failed.first() {
+            self.failed_seq = Some(self.failed_seq.map_or(*first_failed, |f| f.min(*first_failed)));
         }
     }
 }
@@ -233,5 +265,55 @@ impl SeqDeduper {
     /// Next contiguous sequence expected on `channel`.
     pub fn next_expected(&self, channel: u32) -> u64 {
         self.channels.get(&channel).map_or(1, SeqLedger::next_expected_seq)
+    }
+}
+
+#[cfg(test)]
+mod seq_ledger_tests {
+    use super::SeqLedger;
+
+    #[test]
+    fn reliable_stream_failed_write_freezes_cumulative_ack_after_recovery() {
+        let mut ledger = SeqLedger::default();
+        assert_eq!(ledger.accept_reliable(1, b"a"), vec![(1, b"a".to_vec())]);
+        assert_eq!(ledger.applied_seq(), 1);
+
+        // seq 2 is accepted from stream, then fails holder delivery and rolls back.
+        let taken = ledger.accept_reliable(2, b"b");
+        assert_eq!(taken, vec![(2, b"b".to_vec())]);
+        ledger.rollback(1, taken, false);
+        assert_eq!(ledger.applied_seq(), 1);
+
+        // Once the holder recovers and seq 3 arrives, seq 3 is delivered (terminal does not stall)
+        // BUT cumulative applied_seq MUST stay frozen at 1 so no ACK silently retires failed seq 2.
+        assert_eq!(ledger.accept_reliable(3, b"c"), vec![(3, b"c".to_vec())]);
+        assert_eq!(ledger.applied_seq(), 1);
+
+        // Duplicate seq 3 is still deduplicated.
+        assert!(ledger.accept_reliable(3, b"c").is_empty());
+        assert_eq!(ledger.applied_seq(), 1);
+    }
+
+    #[test]
+    fn mixed_datagram_and_stream_does_not_skip_in_flight_datagram() {
+        let mut ledger = SeqLedger::default();
+        assert_eq!(ledger.accept(1, b"a"), vec![(1, b"a".to_vec())]);
+        assert_eq!(ledger.applied_seq(), 1);
+
+        // Datagram seq 3 arrives out of order (seq 2 still in flight).
+        assert!(ledger.accept(3, b"c").is_empty());
+        assert_eq!(ledger.applied_seq(), 1);
+
+        // Stream fallback seq 4 must NOT skip missing datagram seq 2.
+        assert!(ledger.accept_reliable(4, b"d").is_empty());
+        assert_eq!(ledger.applied_seq(), 1);
+
+        // Once datagram seq 2 arrives, 2, 3, and 4 drain contiguously in order.
+        assert_eq!(
+            ledger.accept(2, b"b"),
+            vec![(2, b"b".to_vec()), (3, b"c".to_vec()), (4, b"d".to_vec())]
+        );
+        assert_eq!(ledger.applied_seq(), 4);
+        assert_eq!(ledger.buffered_len(), 0);
     }
 }

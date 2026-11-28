@@ -84,6 +84,10 @@ pub struct Predictor {
     /// Pending first-character echo probe `(origin, ch)` used to prove ECHO is actually active
     /// on the current line before enabling prediction for subsequent characters.
     echo_probe: Option<((u16, u16), char)>,
+    /// True once fresh authoritative `Stream::Data` has been written to the VT since the last
+    /// grid reconciliation. Prevents arbitrary repaints from invalidating `mode_confirmed` or
+    /// consuming an un-echoed `echo_probe` before server output arrives.
+    output_dirty: bool,
     next_seq: u64,
     ack_seq: u64,
     /// Anchor `(col, row)` where the current predicted run began.
@@ -102,6 +106,7 @@ impl Predictor {
             flags: PtyFlags::default(),
             mode_confirmed: false,
             echo_probe: None,
+            output_dirty: false,
             next_seq: 1,
             ack_seq: 0,
             origin: None,
@@ -117,6 +122,7 @@ impl Predictor {
         self.flags = PtyFlags::default();
         self.mode_confirmed = false;
         self.echo_probe = None;
+        self.output_dirty = false;
         self.next_seq = 1;
         self.ack_seq = 0;
         self.clear_predictions();
@@ -127,7 +133,20 @@ impl Predictor {
         self.flags = PtyFlags::default();
         self.mode_confirmed = false;
         self.echo_probe = None;
+        self.output_dirty = false;
         self.clear_predictions();
+    }
+
+    /// Records that fresh authoritative `Stream::Data` was ingested into the VT and must be
+    /// reconciled on the next frame (even when `pending` is empty, so first-character probes
+    /// confirm and unsolicited output invalidates `mode_confirmed`).
+    pub fn note_server_output(&mut self) {
+        self.output_dirty = true;
+    }
+
+    /// True when the renderer should call `reconcile_output` against the latest authoritative grid.
+    pub fn needs_reconcile(&self) -> bool {
+        self.output_dirty || !self.pending.is_empty()
     }
 
     /// Whether local echo prediction is currently permitted.
@@ -317,6 +336,7 @@ impl Predictor {
     where
         F: FnMut(u16, u16) -> Option<char>,
     {
+        self.output_dirty = false;
         if let Some(((probe_col, probe_row), probe_ch)) = self.echo_probe.take() {
             if self.flags.echo
                 && self.flags.icanon
@@ -727,5 +747,45 @@ mod tests {
         p.mode_confirmed = true;
         p.on_line_lost();
         assert!(!p.is_active(&ctx));
+    }
+
+    #[test]
+    fn production_paint_gate_confirms_first_char_probe_and_ignores_idle_repaints() {
+        let mut p = Predictor::new(true, true);
+        let ctx = active_ctx(4, 1);
+        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 0);
+        assert!(!p.is_active(&ctx));
+
+        // First printable key arms echo_probe with empty pending queue.
+        assert_eq!(p.on_input(b"l", &ctx), 1);
+        assert!(!p.has_predictions());
+        // Arbitrary repaint before server output arrives must NOT consume the probe.
+        assert!(!p.needs_reconcile());
+
+        // Authoritative Stream::Data arrives -> paint gate opens even though pending is empty.
+        p.note_server_output();
+        assert!(p.needs_reconcile());
+        p.reconcile_output((5, 1), |col, row| (row == 1 && col == 4).then_some('l'));
+        assert!(!p.needs_reconcile());
+        assert!(p.is_active(&active_ctx(5, 1)));
+
+        // Subsequent key predicts immediately.
+        assert_eq!(p.on_input(b"s", &active_ctx(5, 1)), 2);
+        assert!(p.has_predictions());
+        assert!(p.needs_reconcile());
+
+        // Server echoes 's' -> predictions drained.
+        p.note_server_output();
+        p.reconcile_output((6, 1), |col, row| (row == 1 && col == 5).then_some('s'));
+        assert!(!p.has_predictions());
+        assert!(!p.needs_reconcile());
+        // Idle repaint with no new output keeps mode_confirmed intact.
+        assert!(p.is_active(&active_ctx(6, 1)));
+
+        // Unsolicited server output while idle invalidates mode_confirmed.
+        p.note_server_output();
+        assert!(p.needs_reconcile());
+        p.reconcile_output((12, 2), |_, _| None);
+        assert!(!p.is_active(&active_ctx(12, 2)));
     }
 }

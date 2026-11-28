@@ -46,9 +46,7 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
             params["history"] = 0.into();
             params["resumed"] = true.into();
             let sent_focused = r.conn.outbox().is_focused(here);
-            if sent_focused {
-                params["focused"] = true.into();
-            }
+            params["focused"] = sent_focused.into();
             negotiate_resize(&line, &mut params);
             let deadline = deadline_for(&core, "terminal.attach", &params);
             let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
@@ -138,9 +136,19 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
             };
             if retry {
                 attempts += 1;
-                if !line.closed.load(Ordering::Acquire) && attempts < 3 {
-                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempts))).await;
+                if !line.closed.load(Ordering::Acquire) && attempts < 14 {
+                    let backoff_ms = (50u64.saturating_mul(1u64 << (attempts - 1).min(5))).min(1000);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     continue;
+                }
+                if !line.closed.load(Ordering::Acquire) {
+                    let mut st = core.lock();
+                    if st.relayed.get(&key).is_some_and(|v| Arc::ptr_eq(&v.line, &r.line)) {
+                        st.relayed.remove(&key);
+                        r.conn.remove_relay_meta(here);
+                        r.conn.outbox().set_relayed(here, false);
+                        r.conn.with(|out| out.finish(here, b""));
+                    }
                 }
             }
             break;
@@ -201,6 +209,9 @@ fn flush_pending_input(
             line.close();
             return;
         }
+        if upstream_seq.is_none() {
+            current.conn.mark_relayed_unconfirmed_data(here);
+        }
         let mut meta = current.conn.relay_meta();
         if let Some(m) = meta.get_mut(&here)
             && let Some(popped) = m.pending_input.pop_front()
@@ -213,7 +224,7 @@ fn flush_pending_input(
     if !current.pending_input.is_empty() && !line.closed.load(Ordering::Acquire) {
         let frame = wire::encode(there, wire::DATA, &current.pending_input);
         if line.frames.send(frame).is_ok() {
-            current.conn.record_relayed_send(here, None, false);
+            current.conn.mark_relayed_unconfirmed_data(here);
             current.pending_input.clear();
         } else {
             line.close();
@@ -266,6 +277,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             params["resize_notifications"] = enabled.into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
+            let initial_focused = params["focused"] == true;
             let viewer = Relayed {
                 automatic_input,
                 line,
@@ -283,6 +295,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
                 pending_input: Vec::new(),
             };
             conn.outbox().set_relayed(here, true);
+            conn.with(|out| out.set_focused(here, initial_focused));
             core.lock().relayed.insert((conn_key(conn), here), viewer);
             r["channel"] = here.into();
             Ok(localize(core, &m.name, &[], r))
@@ -301,6 +314,19 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         return false;
     }
     let mut st = core.lock();
+    if kind == wire::CLOSE {
+        if let Some(r) = st.relayed.remove(&(conn_key(conn), here)) {
+            conn.remove_relay_meta(here);
+            conn.outbox().set_relayed(here, false);
+            conn.with(|out| out.close(here, b""));
+            if !r.line.closed.load(Ordering::Acquire) {
+                lock(&r.line.streams).remove(&r.there);
+                let _ = r.line.frames.send(wire::encode(r.there, wire::CLOSE, b""));
+            }
+            return true;
+        }
+        return false;
+    }
     let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
     let resize = kind == wire::RESIZE && payload.len() == 4;
     let is_input = kind == wire::DATA || kind == wire::INPUT_SEQ;
@@ -347,35 +373,38 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         return true;
     }
     let supports_echo = r.line.supports_regina_echo();
-    let (frame, recorded_seq) = match (kind, seq_opt, supports_echo) {
+    let (frame, recorded_seq, unsequenced_data) = match (kind, seq_opt, supports_echo) {
         (wire::INPUT_SEQ, Some(seq), true) => {
             if raw.is_empty() {
                 return true;
             }
             let upstream_seq = conn.record_relayed_send(here, Some(seq), true).unwrap();
-            (wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw)), Some(Some(upstream_seq)))
+            (
+                wire::encode(r.there, wire::INPUT_SEQ, &wire::encode_input_seq(upstream_seq, raw)),
+                Some(upstream_seq),
+                false,
+            )
         }
         (wire::INPUT_SEQ, Some(seq), false) => {
             if raw.is_empty() {
                 return true;
             }
-            conn.record_relayed_send(here, Some(seq), false);
-            (wire::encode(r.there, wire::DATA, raw), Some(None))
+            let _ = seq;
+            (wire::encode(r.there, wire::DATA, raw), None, true)
         }
-        (wire::DATA, _, _) if !raw.is_empty() => {
-            conn.record_relayed_send(here, None, false);
-            (wire::encode(r.there, kind, payload), Some(None))
-        }
-        _ => (wire::encode(r.there, kind, payload), None),
+        (wire::DATA, _, _) if !raw.is_empty() => (wire::encode(r.there, kind, payload), None, true),
+        _ => (wire::encode(r.there, kind, payload), None, false),
     };
     if r.line.frames.send(frame).is_err() {
         if let Some(upstream_seq) = recorded_seq {
-            conn.undo_relayed_send(here, upstream_seq);
+            conn.undo_relayed_send(here, Some(upstream_seq));
         }
         r.line.close();
         if is_input {
             buffer_pending_input(r, here, seq_opt, raw);
         }
+    } else if unsequenced_data {
+        conn.mark_relayed_unconfirmed_data(here);
     }
     true
 }

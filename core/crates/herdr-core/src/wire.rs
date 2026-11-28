@@ -248,26 +248,30 @@ impl Conn {
             m.upstream_to_client.insert(next, cs);
             Some(next)
         } else {
-            m.has_unconfirmed_data = true;
             None
         }
     }
 
-    /// Reverts the O(1) bookkeeping from `record_relayed_send` when local channel send fails
-    /// before enqueue (the frame was never handed to the writer).
+    /// Marks that an unsequenced `DATA` frame was successfully handed to the upstream writer.
+    /// Called only after enqueue succeeds so a failed send can never clear prior ambiguity state.
+    pub fn mark_relayed_unconfirmed_data(&self, channel: u32) {
+        let mut meta = self.relay_meta();
+        let m = meta.entry(channel).or_default();
+        m.has_unconfirmed_data = true;
+    }
+
+    /// Reverts the O(1) sequence bookkeeping from `record_relayed_send` when local channel send fails
+    /// before enqueue (the frame was never handed to the writer). Never clears `has_unconfirmed_data`.
     pub fn undo_relayed_send(&self, channel: u32, upstream_seq: Option<u64>) {
+        let Some(u) = upstream_seq else { return };
         let mut meta = self.relay_meta();
         let Some(m) = meta.get_mut(&channel) else { return };
-        if let Some(u) = upstream_seq {
-            m.upstream_to_client.remove(&u);
-            if m.next_upstream_seq == u.saturating_add(1) {
-                m.next_upstream_seq = u;
-            }
-            if m.highest_sent_upstream_seq == u {
-                m.highest_sent_upstream_seq = u.saturating_sub(1);
-            }
-        } else {
-            m.has_unconfirmed_data = false;
+        m.upstream_to_client.remove(&u);
+        if m.next_upstream_seq == u.saturating_add(1) {
+            m.next_upstream_seq = u;
+        }
+        if m.highest_sent_upstream_seq == u {
+            m.highest_sent_upstream_seq = u.saturating_sub(1);
         }
     }
 
