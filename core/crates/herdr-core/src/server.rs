@@ -445,7 +445,7 @@ where
                         .pointer_mut("/result/features")
                         .and_then(Value::as_array_mut)
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "framed hello lacks features"))?;
-                    features.push("ordered_key_datagrams".into());
+                    features.push(crate::quic::ORDERED_KEY_DATAGRAMS.into());
                 }
             }
             write.write_all(format!("{reply}\n").as_bytes()).await?;

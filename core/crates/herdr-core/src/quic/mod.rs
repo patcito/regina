@@ -29,8 +29,16 @@ pub fn transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(cfg)
 }
 
-/// Legacy core-to-core relays send exclusively on stream 0, including across reconnects.
-/// Direct QUIC clients can explicitly request the same offset/gap-compatible contract.
+pub(super) const ORDERED_KEY_DATAGRAMS: &str = "ordered_key_datagrams";
+
+fn has_feature(hello: &serde_json::Value, feature: &str) -> bool {
+    hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == feature))
+}
+
+/// Only a direct framed client can offer the contiguous stream/datagram contract.
 pub(crate) fn mixed_input_hello(params: &serde_json::Value) -> bool {
-    params["core"].is_null() && !params["features"].as_array().into_iter().flatten().any(|f| f == "stream_input_only")
+    params["framed"] == true
+        && params["core"].is_null()
+        && has_feature(params, ORDERED_KEY_DATAGRAMS)
+        && !has_feature(params, "stream_input_only")
 }

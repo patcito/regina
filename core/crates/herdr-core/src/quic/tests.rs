@@ -31,10 +31,14 @@ async fn framed_hello_selects_input_order_before_attach() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (root, core) = test_core("input-mode");
     for (quic, mut params, mixed) in [
-        (true, json!({}), true),
+        (true, json!({}), false),
+        (true, json!({"features":["regina_echo"]}), false),
+        (true, json!({"features":["ordered_key_datagrams"]}), true),
+        (true, json!({"features":["ordered_key_datagrams", "stream_input_only"]}), false),
         (true, json!({"features":["stream_input_only"]}), false),
         (true, json!({"core":{"id":"peer","name":"peer"}}), false),
-        (false, json!({}), false),
+        (true, json!({"core":{"id":"peer","name":"peer"},"features":["ordered_key_datagrams"]}), false),
+        (false, json!({"features":["ordered_key_datagrams"]}), false),
     ] {
         let conn = Arc::new(wire::Conn::default());
         let (client, server) = tokio::io::duplex(65536);
@@ -55,6 +59,66 @@ async fn framed_hello_selects_input_order_before_attach() {
     }
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn datagram_client_dial_negotiates_mixed_input_on_loopback() {
+    let (root, core) = test_core("datagram-dial");
+    let server = QuicServer::bind_with_identity(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        cert::generate().unwrap(),
+        TEST_AUTH_TOKEN,
+    )
+    .unwrap();
+    let addr = server.local_addr().to_string();
+    let pin = server.cert_sha256().to_owned();
+    let endpoint = server.endpoint().clone();
+    let serving = tokio::spawn(server.run(core));
+
+    let plain = client::dial(&addr, &pin, TEST_AUTH_TOKEN, json!({"framed":true})).await.unwrap();
+    assert!(DatagramClient::from_dialed(&plain).is_none());
+    let (mixed, keys) = DatagramClient::dial(&addr, &pin, TEST_AUTH_TOKEN).await.unwrap();
+    assert!(keys.is_some());
+    assert!(DatagramClient::from_dialed(&mixed).is_some());
+
+    drop((plain, mixed, keys));
+    endpoint.close(0u32.into(), b"done");
+    serving.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn datagram_client_dial_keeps_stream_when_only_one_peer_offers() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let id = cert::generate().unwrap();
+    let endpoint =
+        quinn::Endpoint::server(cert::server_config(&id).unwrap(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = endpoint.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        for client_offers in [false, true] {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            cert::read_and_verify_auth_preamble(&mut recv, TEST_AUTH_TOKEN).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(recv).read_line(&mut line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let expected = if client_offers { "ordered_key_datagrams" } else { "stream_input_only" };
+            assert_eq!(req["params"]["features"], json!([expected]));
+            let features = if client_offers { json!([]) } else { json!(["ordered_key_datagrams"]) };
+            let reply = json!({"id":1,"result":{"framed":true,"features":features}});
+            send.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            conn.closed().await;
+        }
+    });
+    let plain = client::dial(&addr, &id.sha256, TEST_AUTH_TOKEN, json!({"framed":true})).await.unwrap();
+    assert!(DatagramClient::from_dialed(&plain).is_none());
+    plain.connection.close(0u32.into(), b"done");
+    let (peer, keys) = DatagramClient::dial(&addr, &id.sha256, TEST_AUTH_TOKEN).await.unwrap();
+    assert!(keys.is_none());
+    assert_eq!(peer.hello["framed"], true);
+    peer.connection.close(0u32.into(), b"done");
+    server.await.unwrap();
 }
 
 #[test]

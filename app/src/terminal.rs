@@ -131,9 +131,6 @@ struct Grid {
     hover: Option<Point<Pixels>>,
     /// The link under the pointer to underline: (row, first column, last column).
     link_spans: vt::Spans,
-    /// Text an input method is still composing ("nihao" before "\u{4f60}\u{597d}"),
-    /// drawn at the cursor; the program sees only the finished text.
-    marked: Option<String>,
     /// The cursor's cell in window coordinates, from the last paint: where the
     /// input method puts its candidate window.
     cursor_at: Option<Bounds<Pixels>>,
@@ -173,6 +170,8 @@ pub struct TerminalView {
     /// Files on their way to this terminal's machine for over a second: what
     /// the pane says meanwhile, by send.
     sending: Vec<(u64, &'static str)>,
+    /// Uncommitted text queried by the platform IME. Keep it out of the painted grid.
+    marked: Option<String>,
     grid: Rc<RefCell<Grid>>,
     focus: FocusHandle,
     was_focused: bool,
@@ -332,6 +331,7 @@ impl TerminalView {
             link: None,
             right_click_to_program: false,
             sending: Vec::new(),
+            marked: None,
             grid: Rc::new(RefCell::new(Grid {
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
                 core: core.clone(),
@@ -347,7 +347,6 @@ impl TerminalView {
                 images: HashMap::new(),
                 hover: None,
                 link_spans: Vec::new(),
-                marked: None,
                 cursor_at: None,
                 thumb: None,
                 track: None,
@@ -2197,7 +2196,6 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     }
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
-    let marked = g.marked.clone();
     drop(g);
 
     window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
@@ -2383,26 +2381,6 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
             _ => window.paint_quad(outline(snap_box(Bounds::new(p, size(w, cell.height))), color, BorderStyle::Solid)),
         }
     }
-    // What an input method is composing, at the cursor (hidden or not):
-    // underlined, on the terminal's background so the cells under it don't
-    // show through.
-    if let (Some((cx_, cy_)), Some(text)) = (frame.cursor_cell, marked.filter(|t| !t.is_empty())) {
-        let p = at(cx_ as usize, cy_ as usize);
-        let fg = hsla(vt::theme().fg);
-        let run = TextRun {
-            len: text.len(),
-            font: cell_font(false, false),
-            color: fg,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], None);
-        window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
-        paint_cell_text(&line, p, metrics, window, cx);
-        let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
-        window.paint_quad(fill(snap_box(underline), fg));
-    }
     {
         let mut g = grid.borrow_mut();
         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
@@ -2435,7 +2413,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
 /// `key_bytes`. The program gets the finished text as it is.
 impl EntityInputHandler for TerminalView {
     fn text_for_range(&mut self, range: std::ops::Range<usize>, adjusted: &mut Option<std::ops::Range<usize>>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
-        let marked = self.grid.borrow().marked.clone().unwrap_or_default();
+        let marked = self.marked.as_deref().unwrap_or_default();
         let units: Vec<u16> = marked.encode_utf16().collect();
         let range = range.start.min(units.len())..range.end.min(units.len());
         *adjusted = Some(range.clone());
@@ -2443,21 +2421,21 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn selected_text_range(&mut self, _ignore_disabled: bool, _w: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
-        let len = self.grid.borrow().marked.as_ref().map_or(0, |m| m.encode_utf16().count());
+        let len = self.marked.as_ref().map_or(0, |m| m.encode_utf16().count());
         Some(UTF16Selection { range: len..len, reversed: false })
     }
 
     fn marked_text_range(&self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
-        self.grid.borrow().marked.as_ref().filter(|m| !m.is_empty()).map(|m| 0..m.encode_utf16().count())
+        self.marked.as_ref().filter(|m| !m.is_empty()).map(|m| 0..m.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
-        self.grid.borrow_mut().marked = None;
+        self.marked = None;
         cx.notify();
     }
 
     fn replace_text_in_range(&mut self, _range: Option<std::ops::Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.grid.borrow_mut().marked = None;
+        self.marked = None;
         // While the find field holds the keys, the input-method path must not
         // be a way around that (see `key_down`); with the terminal focused,
         // input methods type into the program as usual.
@@ -2475,12 +2453,11 @@ impl EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Composition previews stay out of the terminal too while the find
-        // field holds the keys; with the terminal focused they show as usual.
+        // The find field manages its own IME state while focused.
         if self.find_field_focused(window, cx) {
             return;
         }
-        self.grid.borrow_mut().marked = (!text.is_empty()).then(|| text.to_owned());
+        self.marked = (!text.is_empty()).then(|| text.to_owned());
         cx.notify();
     }
 
@@ -2932,6 +2909,44 @@ mod tests {
             assert_eq!(frame.cursor_cell, Some((2, 0)));
             assert_eq!(frame.rows[0][1].text.as_str(), "X");
         });
+    }
+
+    #[gpui::test]
+    fn ime_preedit_leaves_the_painted_terminal_alone_until_remote_output(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        cx.update(gpui_base::init);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            super::TerminalView::attach(crate::hc::offline(), "remote/t1".into(), (20, 3), cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.focus.focus(window, cx);
+            view.ingest([crate::hc::Stream::Data(b"a\x1b[?25l".to_vec())], cx);
+        });
+        let paint = |cx: &mut VisualTestContext| cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.painted_quads().into_iter().map(|q| (q.bounds, q.background)).collect::<Vec<_>>()
+        });
+        let before = paint(cx);
+        assert!(!before.is_empty());
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert_eq!(view.marked_text_range(window, cx), Some(0..2));
+            assert_eq!(view.text_for_range(0..2, &mut None, window, cx).as_deref(), Some("ni"));
+            assert!(view.grid.borrow_mut().input.take_buffer().unwrap().is_empty());
+        });
+        assert_eq!(paint(cx), before, "preedit added paint over terminal cells");
+        view.update_in(cx, |view, window, cx| {
+            view.replace_text_in_range(None, "你", window, cx);
+            assert_eq!(view.marked_text_range(window, cx), None);
+            assert_eq!(view.grid.borrow_mut().input.take_buffer().unwrap(), "你".as_bytes());
+            let frame = view.grid.borrow_mut().vt.frame();
+            assert_eq!(frame.cursor_cell, Some((1, 0)));
+            assert!(frame.cursor.is_none());
+            assert!(frame.rows[0][1].text.trim().is_empty());
+        });
+        assert_eq!(paint(cx), before, "commit added paint before terminal output");
     }
 
     #[gpui::test]
@@ -3676,7 +3691,7 @@ mod tests {
         root.read_with(cx, |root, cx| {
             let terminal = root.0.read(cx);
             assert!(terminal.typed_at.get().is_none(), "text reached the program while the find field held the keys");
-            assert!(terminal.grid.borrow().marked.is_none(), "composition previewed while the find field held the keys");
+            assert!(terminal.marked.is_none(), "composition previewed while the find field held the keys");
         });
 
         // The terminal canvas was clicked: the terminal root (not the find

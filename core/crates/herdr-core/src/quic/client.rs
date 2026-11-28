@@ -2,8 +2,8 @@
 //! opens stream 0 for the framed protocol, and manages `KeyDatagram`
 //! retransmission until acknowledged by `EchoSyncDatagram`.
 
-use super::cert;
 use super::proto::{EchoSyncDatagram, KeyDatagram, MAX_DATAGRAM_BYTES};
+use super::{ORDERED_KEY_DATAGRAMS, cert};
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +22,7 @@ pub struct QuicDialed {
     pub send: quinn::SendStream,
     pub recv: BufReader<quinn::RecvStream>,
     pub hello: Value,
+    mixed_input: bool,
 }
 
 /// Unacked `KeyDatagram` tracker for retransmission over QUIC datagrams.
@@ -102,13 +103,18 @@ pub struct DatagramClient {
 }
 
 impl DatagramClient {
-    /// Construct only after the remote hello confirmed ordered mixed input.
+    /// Offer ordered key datagrams on a direct framed connection. If the receiver
+    /// omits the feature, the returned stream is still usable and the handle is None.
+    pub async fn dial(addr: &str, cert_sha256: &str, auth_token: &str) -> Result<(QuicDialed, Option<Self>), RpcError> {
+        let hello = json!({"framed": true, "features": [ORDERED_KEY_DATAGRAMS]});
+        let peer = dial(addr, cert_sha256, auth_token, hello).await?;
+        let keys = Self::from_dialed(&peer);
+        Ok((peer, keys))
+    }
+
+    /// Construct only when both sides opted in during the original handshake.
     pub fn from_dialed(peer: &QuicDialed) -> Option<Self> {
-        peer.hello["features"]
-            .as_array()?
-            .iter()
-            .any(|f| f == "ordered_key_datagrams")
-            .then(|| Self::new(peer.connection.clone()))
+        peer.mixed_input.then(|| Self::new(peer.connection.clone()))
     }
 
     pub(super) fn new(connection: quinn::Connection) -> Self {
@@ -202,6 +208,20 @@ pub async fn dial(addr: &str, cert_sha256: &str, auth_token: &str, hello: Value)
 
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
+    let offer = super::mixed_input_hello(&params);
+    // Receivers predating positive opt-in may assume mixed mode for a plain direct hello.
+    if !offer
+        && params["framed"] == true
+        && params["core"].is_null()
+        && !super::has_feature(&params, "stream_input_only")
+    {
+        if params["features"].is_null() {
+            params["features"] = json!([]);
+        }
+        if let Some(features) = params["features"].as_array_mut() {
+            features.push("stream_input_only".into());
+        }
+    }
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
     send.write_all(format!("{req}\n").as_bytes())
         .await
@@ -232,6 +252,10 @@ pub async fn dial(addr: &str, cert_sha256: &str, auth_token: &str, hello: Value)
             "",
         )),
         Some(e) => Err(RpcError::from_json(e)),
-        None => Ok(QuicDialed { endpoint, connection, send, recv: lines, hello: reply["result"].clone() }),
+        None => {
+            let hello = &reply["result"];
+            let mixed_input = offer && hello["framed"] == true && super::has_feature(hello, ORDERED_KEY_DATAGRAMS);
+            Ok(QuicDialed { endpoint, connection, send, recv: lines, hello: hello.clone(), mixed_input })
+        }
     }
 }
