@@ -338,32 +338,35 @@ impl Core {
     }
 
     fn viewer_input_locked(&self, st: &mut State, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) -> bool {
-        let id = if automatic {
-            Self::viewer(st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
-        } else {
-            self.touch(st, conn, channel, |_| {})
-        };
-        if let Some(id) = id {
-            let (bytes, answered) = Self::viewer(st, conn, channel).unwrap().1.answers.input(bytes, automatic);
-            let mut now = Vec::new();
-            let mut from = 0;
-            let viewer = Some((conn, channel));
-            // Insert at the complete answer, before any trailing unfinished APC.
-            // Queue both through the gate so expiry cannot overtake them.
-            for (end, query) in answered {
-                now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..end], !automatic, viewer));
-                let waited = st.relays.get_mut(&id).map(|r| r.answered(&[(end, query)])).unwrap_or_default();
-                now.extend(st.gates.entry(id).or_default().viewer(&waited, false));
-                from = end;
-            }
-            now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
-            if now.is_empty() {
-                return true;
-            }
-            if let Some(link) = st.link(id) {
-                return link.input(id, &now);
-            }
+        let Some(id) = Self::viewer(st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id) else {
             return false;
+        };
+        // Check holder availability before mutating touch/answers/gates/relays so a
+        // parked frame retried after a relink never double-applies viewer state.
+        if st.link(id).is_none() {
+            return false;
+        }
+        if !automatic {
+            self.touch(st, conn, channel, |_| {});
+        }
+        let (bytes, answered) = Self::viewer(st, conn, channel).unwrap().1.answers.input(bytes, automatic);
+        let mut now = Vec::new();
+        let mut from = 0;
+        let viewer = Some((conn, channel));
+        // Insert at the complete answer, before any trailing unfinished APC.
+        // Queue both through the gate so expiry cannot overtake them.
+        for (end, query) in answered {
+            now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..end], !automatic, viewer));
+            let waited = st.relays.get_mut(&id).map(|r| r.answered(&[(end, query)])).unwrap_or_default();
+            now.extend(st.gates.entry(id).or_default().viewer(&waited, false));
+            from = end;
+        }
+        now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
+        if now.is_empty() {
+            return true;
+        }
+        if let Some(link) = st.link(id) {
+            return link.input(id, &now);
         }
         false
     }
@@ -431,6 +434,63 @@ impl Core {
         }
         let flags = st.termios_flags.get(&id).copied().unwrap_or(0);
         Some((flags, Self::viewer(&mut st, conn, channel)?.1.input_ledger.applied_seq()))
+    }
+
+    /// Delivers any sequenced input parked while `instance` was relinking, so
+    /// frames that are never retried (e.g. reliable stream `INPUT_SEQ`) flush as
+    /// soon as the holder link returns.
+    pub(crate) fn drain_parked_input(&self, instance: &str) {
+        let mut st = self.lock();
+        let targets: Vec<(u32, Arc<Conn>, u32)> = st
+            .viewers
+            .iter()
+            .filter(|(id, _)| {
+                st.reg.terminals.get(id).and_then(|t| t.holder.as_deref()) == Some(instance)
+            })
+            .flat_map(|(&id, vs)| {
+                vs.iter()
+                    .filter(|v| !v.observe)
+                    .map(move |v| (id, v.conn.clone(), v.channel))
+            })
+            .collect();
+        for (id, conn, channel) in targets {
+            let Some((_, viewer)) = Self::viewer(&mut st, &conn, channel) else {
+                continue;
+            };
+            let contiguous = conn.mixed_input.load(Ordering::Acquire);
+            if !contiguous {
+                continue;
+            }
+            let batch = viewer.input_ledger.drain_ready();
+            if batch.is_empty() {
+                continue;
+            }
+            let mut batch = batch.into_iter();
+            while let Some((seq, bytes)) = batch.next() {
+                if self.viewer_input_locked(&mut st, &conn, channel, &bytes, false) {
+                    if let Some((_, v)) = Self::viewer(&mut st, &conn, channel) {
+                        v.input_ledger.delivered(seq);
+                    }
+                    continue;
+                }
+                let reason: &[u8] = if Self::holder_lost(&st, id) {
+                    br#"{"reason":"input handoff failed; check terminal before reattaching"}"#
+                } else {
+                    let mut rest = vec![(seq, bytes)];
+                    rest.extend(batch);
+                    if let Some((_, v)) = Self::viewer(&mut st, &conn, channel) {
+                        match v.input_ledger.undelivered(rest, contiguous) {
+                            Ok(()) => break,
+                            Err(()) => br#"{"reason":"input reorder buffer full; reattach to continue"}"#,
+                        }
+                    } else {
+                        break;
+                    }
+                };
+                self.close_input(&mut st, &conn, channel, reason);
+                break;
+            }
+        }
     }
 
     /// The holder running `id` closed its link and did not come back (`runtime::relink`):

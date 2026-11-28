@@ -162,14 +162,16 @@ impl SeqLedger {
             return Ok(Vec::new());
         }
         if seq != self.next_expected_seq() {
-            if self.buffered.contains_key(&seq) {
-                return Ok(Vec::new());
+            if !self.buffered.contains_key(&seq) {
+                if !self.reserve(1, bytes.len()) {
+                    return Err(());
+                }
+                self.buffered.insert(seq, bytes.to_vec());
             }
-            if !self.reserve(1, bytes.len()) {
-                return Err(());
-            }
-            self.buffered.insert(seq, bytes.to_vec());
-            return Ok(Vec::new());
+            // A parked expected frame (e.g. a stream INPUT_SEQ that hit a holder
+            // relink and will not be retried by the sender) may already sit at
+            // next_expected_seq(); drain it so later frames cannot wedge behind it.
+            return Ok(self.drain_ready());
         }
         // The expected frame, whether first seen now or kept back after a failed
         // handoff: a retry carries the same bytes, so either copy will do.
@@ -186,6 +188,22 @@ impl SeqLedger {
             last = next;
         }
         Ok(batch)
+    }
+
+    /// Drains any contiguous prefix parked at `next_expected_seq()`, e.g. after a
+    /// holder relinks or when a newer frame arrives behind a parked stream frame.
+    pub(crate) fn drain_ready(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut batch = Vec::new();
+        let mut expected = self.next_expected_seq();
+        while let Some(bytes) = self.buffered.remove(&expected) {
+            self.buffered_bytes -= bytes.len();
+            batch.push((expected, bytes));
+            let Some(next) = expected.checked_add(1) else {
+                break;
+            };
+            expected = next;
+        }
+        batch
     }
 
     /// The daemon took `seq` and everything before it in this batch.
@@ -289,14 +307,16 @@ mod seq_ledger_tests {
         let batch = ledger.ready(2, b"b", true).unwrap();
         assert_eq!(batch, [(2, b"b".to_vec()), (3, b"c".to_vec())]);
         // The daemon took neither 2 nor 3: both wait, the watermark stays at 1, and a
-        // duplicate of a kept frame is not a second copy.
+        // duplicate of a kept frame is not a second copy. Any later arrival retries
+        // the parked prefix so stream frames that are never retried cannot wedge.
         ledger.undelivered(batch, true).unwrap();
         assert_eq!(ledger.applied_seq(), 1);
         assert_eq!(ledger.next_expected_seq(), 2);
-        assert!(ledger.ready(3, b"c", true).unwrap().is_empty());
-        assert!(ledger.ready(4, b"d", true).unwrap().is_empty());
-        // The sender's retry of 2 releases everything contiguous behind it.
-        let batch = ledger.ready(2, b"b", true).unwrap();
+        let retry = ledger.ready(3, b"c", true).unwrap();
+        assert_eq!(retry, [(2, b"b".to_vec()), (3, b"c".to_vec())]);
+        ledger.undelivered(retry, true).unwrap();
+        // A newer frame 4 joins the parked prefix and drains [2, 3, 4] together.
+        let batch = ledger.ready(4, b"d", true).unwrap();
         assert_eq!(batch, [(2, b"b".to_vec()), (3, b"c".to_vec()), (4, b"d".to_vec())]);
         for (seq, _) in &batch {
             ledger.delivered(*seq);
@@ -487,5 +507,32 @@ mod seq_ledger_tests {
             }
             assert!(delivered.len() > 10, "the walk must deliver something ({contiguous})");
         }
+    }
+
+    #[test]
+    fn parked_frame_drains_on_later_frame_and_on_relink() {
+        // Scenario 1: seq 1 parked during holder relink, then seq 2 arrives without
+        // seq 1 being retried (e.g. reliable stream INPUT_SEQ). ready(2) must drain [1, 2].
+        let mut ledger = SeqLedger::default();
+        let batch = ledger.ready(1, b"paste", true).unwrap();
+        assert_eq!(batch, vec![(1, b"paste".to_vec())]);
+        ledger.undelivered(batch, true).unwrap();
+        assert_eq!(ledger.applied_seq(), 0);
+        assert_eq!(ledger.buffered.len(), 1);
+
+        let drained = ledger.ready(2, b"x", true).unwrap();
+        assert_eq!(drained, vec![(1, b"paste".to_vec()), (2, b"x".to_vec())]);
+        assert!(ledger.buffered.is_empty());
+        assert_eq!(ledger.buffered_bytes, 0);
+
+        // Scenario 2: holder relinks before any further keystroke arrives -> drain_ready
+        // flushes the parked prefix immediately.
+        let mut ledger2 = SeqLedger::default();
+        let b1 = ledger2.ready(1, b"abc", true).unwrap();
+        ledger2.undelivered(b1, true).unwrap();
+        let flushed = ledger2.drain_ready();
+        assert_eq!(flushed, vec![(1, b"abc".to_vec())]);
+        assert!(ledger2.buffered.is_empty());
+        assert_eq!(ledger2.buffered_bytes, 0);
     }
 }

@@ -693,6 +693,7 @@ impl Core {
                 Ok(Ok(_))
             );
         if taken {
+            self.drain_parked_input(instance);
             let _ = writeln!(io::stderr(), "core: lost the link to holder {instance}, reconnected");
             return;
         }
