@@ -21,7 +21,23 @@ use tokio::sync::{mpsc, oneshot};
 /// A viewer here that a stream there goes to: its connection and channel.
 type Sink = (Arc<Conn>, u32);
 /// A pending reply, its stream sink and whether resize support is required.
-type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
+type Waiting = (oneshot::Sender<RoutedReply>, Option<(Sink, bool)>);
+
+/// Until the waiting future actually takes the reply, it owns any newly mapped stream.
+struct RoutedReply {
+    message: Value,
+    allocation: Option<(std::sync::Weak<Line>, u32)>,
+}
+
+impl Drop for RoutedReply {
+    fn drop(&mut self) {
+        if let Some((line, channel)) = self.allocation.take()
+            && let Some(line) = line.upgrade()
+        {
+            line.close_viewer(channel);
+        }
+    }
+}
 
 mod put;
 mod run;
@@ -86,20 +102,48 @@ impl Line {
     }
 
     /// A reply to one of our calls: to whoever waits for it.
-    fn take_reply(&self, mut reply: Value) {
-        let Some((waiter, sink)) = reply["id"].as_u64().and_then(|id| lock(&self.pending).remove(&id)) else { return };
-        if let (Some((sink, require_resize)), Some(there)) = (sink, reply["result"]["channel"].as_u64()) {
-            if require_resize && reply["result"]["resize_notifications"] != true {
-                let _ = self.frames.send(wire::encode(there as u32, wire::CLOSE, b""));
+    fn take_reply(self: &Arc<Self>, mut reply: Value) {
+        let Some(id) = reply["id"].as_u64() else { return };
+        let channel = reply["result"]["channel"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0);
+        let Some((waiter, sink)) = lock(&self.pending).remove(&id) else {
+            // Attach IDs have their own namespace. A late allocation can be released
+            // even after the timeout discarded the waiter, without retaining tombstones.
+            if id > 1
+                && id % 2 == 1
+                && id < self.next.load(Ordering::Relaxed)
+                && let Some(ch) = channel
+                && !lock(&self.streams).contains_key(&ch)
+            {
+                let _ = self.frames.send(wire::encode(ch, wire::CLOSE, b""));
+            }
+            return;
+        };
+        let mut allocation = None;
+        if let Some((sink, require_resize)) = sink {
+            if let Some(ch) = channel {
+                if require_resize && reply["result"]["resize_notifications"] != true {
+                    let _ = self.frames.send(wire::encode(ch, wire::CLOSE, b""));
+                    reply = crate::rpc::response(
+                        reply["id"].clone(),
+                        Err(RpcError::new("unavailable", RESIZE_LOST, "attach again")),
+                    );
+                } else {
+                    lock(&self.streams).insert(ch, sink);
+                    allocation = Some((Arc::downgrade(self), ch));
+                }
+            } else if reply.get("error").is_none() {
                 reply = crate::rpc::response(
                     reply["id"].clone(),
-                    Err(RpcError::new("unavailable", RESIZE_LOST, "attach again")),
+                    Err(RpcError::new("unavailable", "attach reply lacks a valid channel", "attach again")),
                 );
-            } else {
-                lock(&self.streams).insert(there as u32, sink);
             }
         }
-        let _ = waiter.send(reply);
+        let _ = waiter.send(RoutedReply { message: reply, allocation });
+    }
+
+    fn close_viewer(&self, channel: u32) {
+        lock(&self.streams).remove(&channel);
+        let _ = self.frames.send(wire::encode(channel, wire::CLOSE, b""));
     }
 
     fn message(&self, message: &Value) {
@@ -127,7 +171,7 @@ impl Line {
         sink: Option<(Sink, bool)>,
         deadline: Duration,
     ) -> Result<Value, RpcError> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let id = self.next.fetch_add(2, Ordering::Relaxed) + u64::from(sink.is_some());
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
         // Too big for one frame would end the whole line: refuse just this call.
         if req.len() > wire::MAX_PAYLOAD {
@@ -167,7 +211,9 @@ impl Line {
             })?,
             err = crate::server::send_cancelled(), if method == "terminal.send" => return Err(err),
         };
-        let reply = reply.map_err(|_| lost())?;
+        let mut routed = reply.map_err(|_| lost())?;
+        routed.allocation.take();
+        let reply = &routed.message;
         match reply.get("error") {
             Some(e) => Err(RpcError::from_json(e)),
             None => Ok(reply["result"].clone()),
@@ -426,7 +472,7 @@ async fn hold_io<R, W>(
     let refresh = refresh_status(core, m, &line);
     tokio::pin!(refresh);
     // Everything that happens there, to keep its mirror here and tell subscribers.
-    let id = line.next.fetch_add(1, Ordering::Relaxed);
+    let id = line.next.fetch_add(2, Ordering::Relaxed);
     lock(&line.mirror).0 = id;
     line.message(&json!({"jsonrpc": "2.0", "id": id, "method": "events.subscribe", "params": {}}));
     let writer_line = Arc::downgrade(&line);
@@ -535,8 +581,15 @@ async fn hold_io<R, W>(
                 }
             }
             (there, wire::CLOSE) => {
-                if let Some((conn, here)) = lock(&line.streams).remove(&there) {
-                    core.lock().relayed.remove(&(conn_key(&conn), here));
+                let mut st = core.lock();
+                let sink = lock(&line.streams).remove(&there);
+                if let Some((conn, here)) = sink
+                    && st
+                        .relayed
+                        .get(&(conn_key(&conn), here))
+                        .is_some_and(|v| Arc::ptr_eq(&v.line, &line) && v.there == there)
+                {
+                    st.relayed.remove(&(conn_key(&conn), here));
                     conn.remove_relay_meta(here);
                     conn.with(|out| out.finish(here, &payload));
                 }
@@ -564,7 +617,7 @@ async fn hold_io<R, W>(
     for (_, (conn, here)) in lock(&line.streams).drain() {
         let ambiguous = conn.on_relayed_line_lost(here);
         conn.with(|out| {
-            // Clear cached remote PTY mode so desktop suppresses local echo until fresh confirmation.
+            // Invalidate the previous upstream attachment’s termios sample.
             out.pty_state(here, 0, 0);
             out.data(here, notice.as_bytes());
             if ambiguous {

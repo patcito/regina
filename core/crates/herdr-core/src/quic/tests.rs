@@ -26,6 +26,37 @@ fn test_core(name: &str) -> (std::path::PathBuf, Arc<Core>) {
     (root, core)
 }
 
+#[tokio::test]
+async fn framed_hello_selects_input_order_before_attach() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (root, core) = test_core("input-mode");
+    for (quic, mut params, mixed) in [
+        (true, json!({}), true),
+        (true, json!({"features":["stream_input_only"]}), false),
+        (true, json!({"core":{"id":"peer","name":"peer"}}), false),
+        (false, json!({}), false),
+    ] {
+        let conn = Arc::new(wire::Conn::default());
+        let (client, server) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(server);
+        let serving = tokio::spawn(crate::server::serve_framed_io(core.clone(), conn.clone(), read, write, quic));
+        let mut client = BufReader::new(client);
+        params["framed"] = true.into();
+        let request = json!({"id":1, "jsonrpc":"2.0", "method":"hello", "params":params});
+        client.get_mut().write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let features = reply["result"]["features"].as_array().unwrap();
+        assert_eq!(features.iter().any(|f| f == "ordered_key_datagrams"), mixed);
+        assert_eq!(conn.mixed_input.load(std::sync::atomic::Ordering::Acquire), mixed);
+        drop(client);
+        serving.await.unwrap().unwrap();
+    }
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn cert_generation_persists_and_pins_deterministically() {
     let dir = crate::test_tmp().join(format!("regina-quic-cert-{}", crate::platform::random_hex()));

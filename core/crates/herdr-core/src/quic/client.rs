@@ -102,7 +102,16 @@ pub struct DatagramClient {
 }
 
 impl DatagramClient {
-    pub fn new(connection: quinn::Connection) -> Self {
+    /// Construct only after the remote hello confirmed ordered mixed input.
+    pub fn from_dialed(peer: &QuicDialed) -> Option<Self> {
+        peer.hello["features"]
+            .as_array()?
+            .iter()
+            .any(|f| f == "ordered_key_datagrams")
+            .then(|| Self::new(peer.connection.clone()))
+    }
+
+    pub(super) fn new(connection: quinn::Connection) -> Self {
         Self { connection, queue: Arc::new(Mutex::new(RetransmitQueue::default())) }
     }
 
@@ -113,10 +122,11 @@ impl DatagramClient {
         if encoded.len() > MAX_DATAGRAM_BYTES {
             return false;
         }
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         if self.connection.send_datagram(encoded.into()).is_err() {
             return false;
         }
-        self.queue.lock().unwrap_or_else(|p| p.into_inner()).push(dg, Instant::now());
+        queue.push(dg, Instant::now());
         true
     }
 

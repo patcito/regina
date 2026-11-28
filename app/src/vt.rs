@@ -1064,15 +1064,6 @@ impl Vt {
         }
     }
 
-    pub fn cursor_xy(&self) -> (u16, u16) {
-        let (mut col, mut row) = (0u16, 0u16);
-        unsafe {
-            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut col as *mut _ as *mut c_void);
-            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut row as *mut _ as *mut c_void);
-        }
-        (col, row)
-    }
-
     fn cursor_position(&self) -> CellPosition {
         let (mut col, mut row) = (0u16, 0u16);
         unsafe {

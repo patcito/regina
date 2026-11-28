@@ -155,7 +155,6 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
                 terminal: "t1".into(),
                 params: json!({"terminal": "t1"}),
                 size_pending: false,
-                pending_input: Vec::new(),
             },
         );
         assert!(relay_in(&core, &conn, 7, wire::AUTOMATIC_INPUT, b"\x1b"));
@@ -224,13 +223,25 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
                 terminal: target.into(),
                 params: json!({"terminal": target, "cols": 80, "rows": 24}),
                 size_pending: false,
-                pending_input: Vec::new(),
             },
         );
     }
+    // Leave an unrelated terminal's attach unanswered while both viewers of t1 resume.
+    {
+        let mut st = core.lock();
+        let mut other = st.relayed[&(conn_key(&conn), 7)].clone();
+        other.terminal = "t3".into();
+        other.params["terminal"] = "t3".into();
+        st.relayed.insert((conn_key(&conn), 10), other);
+    }
     let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
-    let frame = rx.recv().await.unwrap();
-    let first: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        requests.push(serde_json::from_slice::<Value>(&frame[wire::HEADER..]).unwrap());
+    }
+    let first = requests.iter().find(|r| r["params"]["terminal"] == "t1").unwrap();
+    let slow = requests.iter().find(|r| r["params"]["terminal"] == "t3").unwrap();
     let size = [132, 0, 45, 0];
     assert!(relay_in(&core, &conn, 7, wire::RESIZE, &size));
     line.take_reply(json!({"id": first["id"], "result": {"channel": 17}}));
@@ -239,12 +250,15 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
     let second: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
     let missed = [90, 0, 30, 0];
     assert!(relay_in(&core, &conn, 8, wire::RESIZE, &missed));
+    assert!(relay_in(&core, &conn, 8, wire::FOCUS, &[1]));
     assert!(relay_in(&core, &conn, 7, wire::FOCUS, &[1]));
     assert!(relay_in(&core, &conn, 9, wire::RESIZE, &size));
     assert_eq!(rx.try_recv().unwrap(), wire::encode(17, wire::FOCUS, &[1]));
     assert_eq!(rx.try_recv().unwrap(), wire::encode(9, wire::RESIZE, &size));
     line.take_reply(json!({"id": second["id"], "result": {"channel": 18}}));
+    line.take_reply(json!({"id": slow["id"], "result": {"channel": 20}}));
     task.await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), wire::encode(18, wire::SCHED_FOCUS, &[1]));
     assert!(rx.try_recv().is_err(), "a newer viewer is already in control and B was never disconnected");
     {
         let st = core.lock();
@@ -354,7 +368,6 @@ async fn failed_reattach_drains_pending_data_before_close() {
             terminal: "t1".into(),
             params: json!({"terminal": "t1"}),
             size_pending: false,
-            pending_input: Vec::new(),
         },
     );
     drop(old_rx); // The viewer survives its old line.
@@ -538,4 +551,39 @@ fn frames_on_a_local_channel_do_not_wait_for_the_state_lock_when_another_channel
     assert_eq!(relayed, Ok(false));
     drop(core);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn abandoned_attach_allocation_is_closed_on_either_side_of_reply() {
+    for replied in [false, true] {
+        let (frames, mut frames_rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({}));
+        let sink = Arc::new(Conn::default());
+        let mut call = Box::pin(line.call_into(
+            "away",
+            "terminal.attach",
+            json!({}),
+            Some(((sink, 7), false)),
+            Duration::from_secs(1),
+        ));
+        let frame = tokio::select! {
+            _ = &mut call => panic!("call needs a reply"),
+            frame = frames_rx.recv() => frame.unwrap(),
+        };
+        let request: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+        let reply = json!({"id":request["id"], "result":{"channel":9}});
+        if replied {
+            line.take_reply(reply.clone());
+        }
+        drop(call);
+        if !replied {
+            let cancel = frames_rx.try_recv().unwrap();
+            let cancel: Value = serde_json::from_slice(&cancel[wire::HEADER..]).unwrap();
+            assert_eq!(cancel["params"]["id"], request["id"]);
+            line.take_reply(reply);
+        }
+        assert_eq!(frames_rx.try_recv().unwrap(), wire::encode(9, wire::CLOSE, b""));
+        assert!(lock(&line.streams).is_empty());
+        assert!(lock(&line.pending).is_empty());
+    }
 }

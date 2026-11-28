@@ -19,13 +19,10 @@ pub const RESIZE: u8 = 3;
 pub const FOCUS: u8 = 4;
 pub const FACTS: u8 = 5;
 pub const AUTOMATIC_INPUT: u8 = 6;
-pub const PTY_STATE: u8 = 7;
 pub const INPUT_SEQ: u8 = 8;
 
 pub enum Stream {
     Data(Vec<u8>),
-    /// Remote PTY termios flags (bit 0 = ECHO, bit 1 = ICANON) + last acked input seq.
-    PtyState { flags: u8, ack_seq: u64 },
     /// The core ended the stream; the payload says why (e.g. the program exited).
     Closed(Value),
     /// The connection to the core dropped. The program is most likely still
@@ -418,9 +415,6 @@ impl Core {
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (lost_tx, lost) = async_channel::bounded::<()>(1);
         let hello_result = hello.get("result").cloned().unwrap_or(Value::Null);
-        if !supports_regina_echo(&hello_result) {
-            tracing::warn!("connected herdr-core lacks regina_echo feature; local echo prediction disabled");
-        }
         let core = Arc::new(Core {
             hello: hello_result,
             writer,
@@ -446,10 +440,6 @@ impl Core {
                 }
                 let item = match kind {
                     DATA => Stream::Data(payload),
-                    PTY_STATE if payload.len() == 9 => Stream::PtyState {
-                        flags: payload[0],
-                        ack_seq: u64::from_le_bytes(payload[1..9].try_into().unwrap()),
-                    },
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => continue,
                 };

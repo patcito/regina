@@ -39,7 +39,7 @@ fn output_turn(
             if ended || Instant::now() >= deadline { return None; }
             rx.try_recv().ok()?
         };
-        ended = !matches!(item, Stream::Data(_) | Stream::PtyState { .. });
+        ended = !matches!(item, Stream::Data(_));
         Some(item)
     })
 }
@@ -145,8 +145,7 @@ struct Grid {
     painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
     /// Font size, cell size, cell font, bold weight, loaded fonts and ligature setting used to draw.
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool),
-    /// Zero-flash local echo predictor and disconnect buffer for remote terminals.
-    predictor: crate::echo_predict::Predictor,
+    input: crate::terminal_input::TerminalInput,
 }
 
 pub struct TerminalView {
@@ -244,21 +243,12 @@ pub fn initial_display(window: &Window) -> serde_json::Value {
 }
 
 impl Grid {
-    fn predict_context(&self) -> crate::echo_predict::PredictContext {
-        let from_bottom = if self.vt.alt_screen() {
-            0
+    fn send_input(&mut self, channel: u32, remote: bool, bytes: &[u8]) {
+        if remote && self.core.supports_regina_echo() {
+            let seq = self.input.sequence();
+            self.core.input_seq(channel, seq, bytes);
         } else {
-            let sb = self.vt.scrollbar();
-            sb.total.saturating_sub(sb.offset.saturating_add(sb.len))
-        };
-        crate::echo_predict::PredictContext {
-            alt_screen: self.vt.alt_screen(),
-            mouse_tracking: self.vt.mouse_tracking(),
-            kitty_keyboard_flags: self.vt.kitty_keyboard_flags(),
-            from_bottom,
-            marked: self.marked.as_ref().is_some_and(|m| !m.is_empty()),
-            cursor: self.vt.cursor_xy(),
-            cols: self.vt.cols,
+            self.core.input(channel, bytes);
         }
     }
 
@@ -363,7 +353,7 @@ impl TerminalView {
                 track: None,
                 painted: Vec::new(),
                 painted_with: (0, Size::default(), font(""), 0, 0, false),
-                predictor: crate::echo_predict::Predictor::new(address.contains('/'), core.supports_regina_echo()),
+                input: Default::default(),
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -419,7 +409,7 @@ impl TerminalView {
             g.told_display = None;
             g.core = core.clone();
             g.channel = None;
-            g.predictor.reset_for_core(core.supports_regina_echo());
+            g.input.new_attachment();
             if g.attach_ready {
                 None
             } else {
@@ -502,9 +492,13 @@ impl TerminalView {
                 if self.was_focused {
                     g.core.focus(attached.channel, true);
                 }
-                let buffered = g.predictor.take_disconnect_buffer();
-                if !buffered.is_empty() {
-                    g.core.input(attached.channel, &buffered);
+                match g.input.take_buffer() {
+                    Ok(bytes) if !bytes.is_empty() => g.send_input(attached.channel, self.address.contains('/'), &bytes),
+                    Err(()) => cx.emit(TerminalEvent::Notice {
+                        title: "Disconnected input discarded".into(),
+                        body: "Typing exceeded the 4 KiB reconnect buffer. Re-enter the command.".into(),
+                    }),
+                    _ => {}
                 }
                 // The theme or cell may have changed while the attach was in flight.
                 let cell = device_cell(g.cell, g.scale);
@@ -592,7 +586,6 @@ impl TerminalView {
     /// Feeds relayed bytes in; returns false once the stream is over.
     fn ingest(&mut self, batch: impl IntoIterator<Item = Stream>, cx: &mut Context<Self>) -> bool {
         let mut open = true;
-        let mut prediction_changed = false;
         let title = {
             let mut g = self.grid.borrow_mut();
             for item in batch {
@@ -616,29 +609,14 @@ impl TerminalView {
                             let replies = g.vt.take_replies();
                             g.core.automatic_input(ch, &replies);
                         }
-                        if !bytes.is_empty() {
-                            g.predictor.note_server_output();
-                        }
-                        if g.predictor.has_predictions() && g.predictor.expire_stale() {
-                            prediction_changed = true;
-                        }
-                    }
-                    Stream::PtyState { flags, ack_seq } => {
-                        let had = g.predictor.has_predictions();
-                        g.predictor.on_pty_state(flags, ack_seq);
-                        if had && !g.predictor.has_predictions() {
-                            prediction_changed = true;
-                        }
                     }
                     Stream::Closed(why) => {
                         open = false;
                         g.channel = None;
-                        g.predictor.on_line_lost();
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
                     }
                     Stream::Lost => {
                         g.channel = None;
-                        g.predictor.on_line_lost();
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -672,7 +650,7 @@ impl TerminalView {
         // Output in a terminal nobody sees doesn't redraw the window; it's
         // drawn fresh when shown again. Nor does output that changed nothing
         // on screen (an agent spinning its title).
-        if self.shown_in.get() == FRAME.load(Ordering::Relaxed) && (prediction_changed || self.grid.borrow_mut().vt.shows_change()) {
+        if self.shown_in.get() == FRAME.load(Ordering::Relaxed) && self.grid.borrow_mut().vt.shows_change() {
             self.redraw_soon(cx);
         }
         open
@@ -727,26 +705,18 @@ impl TerminalView {
         self.shown_in.get() == FRAME.load(Ordering::Relaxed)
     }
 
-    fn send(&self, bytes: &[u8]) -> bool {
+    fn send(&self, bytes: &[u8]) {
         self.typed_at.set(Some(Instant::now()));
         if bytes.is_empty() {
-            return false;
+            return;
         }
         let mut g = self.grid.borrow_mut();
         let Some(ch) = g.channel else {
-            g.predictor.buffer_disconnect(bytes);
-            return false;
+            g.input.buffer(bytes);
+            return;
         };
         g.vt.scroll_to_bottom();
-        let ctx = g.predict_context();
-        let had = g.predictor.has_predictions();
-        let seq = g.predictor.on_input(bytes, &ctx);
-        if seq > 0 && g.core.supports_regina_echo() {
-            g.core.input_seq(ch, seq, bytes);
-        } else {
-            g.core.input(ch, bytes);
-        }
-        had || g.predictor.has_predictions()
+        g.send_input(ch, self.address.contains('/'), bytes);
     }
 
     fn paste_paths(&self, paths: impl IntoIterator<Item = String>) {
@@ -1090,9 +1060,7 @@ impl TerminalView {
         }
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, ev);
         if let Some(bytes) = bytes {
-            if self.send(&bytes) {
-                cx.notify();
-            }
+            self.send(&bytes);
             cx.stop_propagation();
         }
     }
@@ -2230,20 +2198,6 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
-    // Reconcile local echo predictions and first-character echo probes against authoritative cells.
-    if g.predictor.needs_reconcile()
-        && let Some(cur_xy) = frame.cursor_cell
-    {
-        g.predictor.reconcile_output(cur_xy, |col, row| {
-            frame
-                .rows
-                .get(row as usize)
-                .and_then(|r| r.get(col as usize))
-                .and_then(|c| c.text.chars().next().or(Some(' ')))
-        });
-    }
-    let predict_ctx = g.predict_context();
-    let prediction_overlay = g.predictor.overlay(&predict_ctx);
     drop(g);
 
     window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
@@ -2399,37 +2353,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
 
     paint_images(ImageLayer::AboveText, window);
 
-    // Zero-flash local echo overlay: render predicted characters in normal cell fg/bg
-    // (no underline, no dim, no flash) and offset the cursor to the predicted column.
-    let mut predicted_cursor: Option<(u16, u16)> = None;
-    if let Some((ref cells, pcur)) = prediction_overlay {
-        let fg = hsla(vt::theme().fg);
-        let bg = hsla(frame.bg);
-        for pc in cells {
-            let p = at(pc.col as usize, pc.row as usize);
-            window.paint_quad(fill(snap_box(Bounds::new(p, cell)), bg));
-            if pc.ch != ' ' {
-                let s = pc.ch.to_string();
-                let run = TextRun {
-                    len: s.len(),
-                    font: cell_font(false, false),
-                    color: fg,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(s.into(), px(crate::settings::font_size()), &[run], None);
-                paint_cell_text(&line, p, metrics, window, cx);
-            }
-        }
-        predicted_cursor = Some(pcur);
-    }
-
     if let Some(cur) = frame.cursor {
-        let (x, y) = match predicted_cursor {
-            Some((px_, py_)) => (px_ as usize, py_ as usize),
-            None => (cur.x as usize, cur.y as usize),
-        };
+        let (x, y) = (cur.x as usize, cur.y as usize);
         let wide = frame.rows.get(y).and_then(|r| r.get(x)).is_some_and(|c| c.wide);
         let w = cell.width * if wide { 2.0 } else { 1.0 };
         let color = hsla(cur.color);
@@ -2643,9 +2568,7 @@ impl Render for TerminalView {
                 match a.id().strip_prefix("send:") {
                     Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
                     Some(text) => {
-                        if this.send(text.as_bytes()) {
-                            cx.notify();
-                        }
+                        this.send(text.as_bytes());
                     }
                     None => cx.propagate(),
                 }
@@ -2982,13 +2905,33 @@ mod tests {
                         assert_eq!(received, payload);
                         ended = true;
                     }
-                    Stream::PtyState { .. } => {}
                     Stream::Lost => panic!("unexpected lost connection"),
                 }
             }
         }
         assert!(ended);
         assert!(rx.is_closed() && rx.is_empty());
+    }
+
+    #[gpui::test]
+    fn remote_input_waits_for_authoritative_cells_and_cursor(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let mut core = crate::hc::offline();
+        std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({"features":["regina_echo"]});
+        let view = cx.new(|cx| super::TerminalView::attach(core, "remote/t1".into(), (20, 3), cx));
+        view.update(cx, |view, cx| {
+            view.grid.borrow_mut().channel = Some(7);
+            view.ingest([crate::hc::Stream::Data(b"a".to_vec())], cx);
+            view.send(b"b");
+            let frame = view.grid.borrow_mut().vt.frame();
+            assert_eq!(frame.cursor_cell, Some((1, 0)));
+            assert_eq!(frame.rows[0][0].text.as_str(), "a");
+            assert!(frame.rows[0][1].text.trim().is_empty());
+            view.ingest([crate::hc::Stream::Data(b"X".to_vec())], cx);
+            let frame = view.grid.borrow_mut().vt.frame();
+            assert_eq!(frame.cursor_cell, Some((2, 0)));
+            assert_eq!(frame.rows[0][1].text.as_str(), "X");
+        });
     }
 
     #[gpui::test]

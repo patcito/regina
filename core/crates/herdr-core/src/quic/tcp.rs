@@ -343,7 +343,9 @@ impl TcpTlsServer {
                             Ok(Ok(stream)) => {
                                 let (read, write) = tokio::io::split(stream);
                                 let wire_conn = Arc::new(Conn::default());
-                                if let Err(e) = crate::server::serve_framed_io(core, wire_conn, read, write).await {
+                                if let Err(e) =
+                                    crate::server::serve_framed_io(core, wire_conn, read, write, false).await
+                                {
                                     let _ = writeln!(io::stderr(), "core: tcp-tls connection ended: {e}");
                                 }
                             }

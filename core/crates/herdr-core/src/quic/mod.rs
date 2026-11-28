@@ -28,3 +28,9 @@ pub fn transport_config() -> Arc<quinn::TransportConfig> {
     cfg.datagram_receive_buffer_size(Some(65536));
     Arc::new(cfg)
 }
+
+/// Legacy core-to-core relays send exclusively on stream 0, including across reconnects.
+/// Direct QUIC clients can explicitly request the same offset/gap-compatible contract.
+pub(crate) fn mixed_input_hello(params: &serde_json::Value) -> bool {
+    params["core"].is_null() && !params["features"].as_array().into_iter().flatten().any(|f| f == "stream_input_only")
+}

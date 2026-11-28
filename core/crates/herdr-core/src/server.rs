@@ -325,10 +325,10 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
             Ok(())
         }
     };
+    conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
-    conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = crate::remote::conn_key(&conn);
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
@@ -418,6 +418,7 @@ pub(crate) async fn serve_framed_io<R, W>(
     conn: Arc<Conn>,
     read: R,
     mut write: W,
+    quic: bool,
 ) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -433,8 +434,20 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let handled = handle(&core, None, None, line.as_bytes()).await;
-        if let Some(reply) = &handled.reply {
+        let mut handled = handle(&core, None, None, line.as_bytes()).await;
+        if let Some(reply) = handled.reply.as_mut() {
+            if quic && handled.framed {
+                let request: Value = serde_json::from_str(&line)?;
+                let mixed = crate::quic::mixed_input_hello(&request["params"]);
+                conn.mixed_input.store(mixed, std::sync::atomic::Ordering::Release);
+                if mixed {
+                    let features = reply
+                        .pointer_mut("/result/features")
+                        .and_then(Value::as_array_mut)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "framed hello lacks features"))?;
+                    features.push("ordered_key_datagrams".into());
+                }
+            }
             write.write_all(format!("{reply}\n").as_bytes()).await?;
         }
         handled.after(&core);
@@ -454,10 +467,10 @@ where
             Ok(())
         }
     };
+    conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
-    conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = crate::remote::conn_key(&conn);
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
@@ -563,7 +576,7 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
                     continue;
                 }
                 let task = tokio::spawn(call);
-                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
+                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.attach")) {
                     execs.0.retain(|(_, exec)| !exec.is_finished());
                     execs.0.push((request["id"].to_string(), task.abort_handle()));
                 }
@@ -582,6 +595,9 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
             }
             (ch, wire::RESIZE) if payload.len() == 4 => {
                 core.viewer_resize(conn, ch, u16_at(&payload, 0), u16_at(&payload, 2))
+            }
+            (ch, wire::SCHED_FOCUS) if payload.len() == 1 => {
+                core.viewer_schedule_focus(conn, ch, payload[0] == 1);
             }
             (ch, wire::FOCUS) => core.viewer_focus(conn, ch, payload.first() == Some(&1)),
             (ch, wire::FACTS) => {

@@ -4,7 +4,7 @@
 
 # Regina
 
-**Open-source Rex based on Herdr** — a native GPU-accelerated terminal workspace manager with **QUIC/UDP transport** and **zero-flash local echo prediction** built for high-latency remote servers (such as Tailscale / Headscale links across continents).
+**Open-source Rex based on Herdr** — a native GPU-accelerated terminal workspace manager with **QUIC/UDP transport** built for high-latency remote servers (such as Tailscale / Headscale links across continents).
 
 ## What Regina Adds
 
@@ -12,14 +12,10 @@
   - Built on `quinn` + `rustls` (Ed25519 self-signed cert persisted in the daemon state dir with SHA-256 fingerprint pinning — no CA needed over Tailscale).
   - Requires explicit client authentication (`quic_auth_token`, minimum 16 characters, constant-time verified in a pre-RPC auth preamble on stream 0) before binding `quic_listen` or `tcp_listen` and before any RPC, input, or datagram is dispatched.
   - Tuned for Tailscale / WireGuard (`initial_mtu = 1200`, `min_mtu = 1200`, no PMTU blackholing, 5s keepalive, 30s idle timeout).
-  - Ordered input sequence ledger (`SeqLedger`) deduplicates retried keystrokes and enforces contiguous ordering for `KeyDatagram` / mixed datagram-stream sessions while accepting monotonically increasing `INPUT_SEQ` frames on pure reliable streams for rolling-upgrade compatibility; if a holder write fails delivery, cumulative `ack_seq` stops advancing so ACKs never silently retire discarded input. Mixed-version hops automatically downgrade `INPUT_SEQ` to legacy `DATA` when the peer does not advertise `regina_echo`.
-  - Automatic QUIC-first dial with seamless SSH fallback, prompt line retirement on writer failure, and a 4 KiB disconnect input buffer that retains sequence identity across reconnects.
+  - Direct QUIC attachments order sequenced keystrokes across stream 0 and datagrams from sequence 1. Stream-only connections accept increasing legacy offsets and gaps. The framed hello selects the contract before the first key. See the [attach protocol](core/schema/README.md#sequenced-input).
+  - A sequenced handoff failure closes the affected viewer. A reconnecting relay keeps up to 4 KiB of whole unsent input frames. Overflow ends the attachment and discards the buffer. Input already sent on a lost line is never replayed automatically.
   - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`tcp_listen` / `TcpTlsServer` / `dial_tcp_tls`, sharing the same Ed25519 cert pinning and mandatory `quic_auth_token` auth) plus `DatagramClient` and `TransportSelector` library primitives. Stock remote sessions currently use QUIC stream 0 (or SSH fallback) for ordered input and receive `PTY_STATE` over the stream; `tcp_listen` serves separately integrated clients using `dial_tcp_tls` / `TransportSelector`.
-- **Zero-flash local echo prediction (`app/src/echo_predict.rs`)**:
-  - The remote PTY holder reports live kernel `termios` (`ECHO`, `ICANON`) on attach/handover and state changes, plus cumulative `ack_seq` (confirming daemon/holder-queue acceptance, not PTY write completion or application execution) to the desktop client (`PTY_STATE` / `INPUT_SEQ`).
-  - Requires positive first-character echo proof per line after attach, reconnect, Enter/control keys, or unsolicited server output before predicting subsequent printable keystrokes and backspace in the GPUI renderer using normal cell colors (no Mosh-style underline flash); keeps predicted cells visible until matching server output paints (never vanishing early on ACK before paint). Note: a silent mid-line `ECHO`-off transition that occurs after first-character proof and before the next termios sample is an inherent latency-window limitation of client-side prediction.
-  - Automatically suppresses and clears prediction on password prompts (`ECHO` off), vim / alternate screens, mouse tracking, Kitty keyboard mode, scrollback view, or IME composition.
-  - Silently reconciles against authoritative server frames when they arrive, rolling back cleanly on any mismatch.
+- **Desktop terminal echo** comes from the remote terminal's output. Submitted keys and their cursor movement become visible when the remote echo arrives, which can take a round trip on a high-latency link. The PTY can switch off echo between any two keystrokes. A previous echoed character, termios sample or input ACK cannot authorize displaying the next one.
 - **Focus-aware priority & network-aware throttling (`core/crates/herdr-core/src/{wire.rs,viewers.rs,server.rs}`)**:
   - Focused terminals always drain before background streams; under degraded network conditions (sampled live from `quinn` RTT/loss stats), background streams are paced at 250 ms intervals with an explicit writer deadline timer while the focused terminal stays 100% unthrottled.
   - Window-active state is factored into `wire::FOCUS` from the desktop app, and relayed focus state is restored automatically after remote reattachment.
@@ -34,7 +30,7 @@
 ## Repository Layout
 
 - `core/` — Regina daemon & CLI (`herdr-core` + `ghostty-vt` + `quic/` transport + `termios` state reporting).
-- `app/` — Regina native desktop app (GPUI + `ghostty-sys` + `echo_predict.rs`).
+- `app/` — Regina native desktop app (GPUI + `ghostty-sys`).
 
 ## Quick Start (Tailscale / Headscale)
 

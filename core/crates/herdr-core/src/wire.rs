@@ -26,6 +26,8 @@ pub const AUTOMATIC_INPUT: u8 = 6;
 pub const PTY_STATE: u8 = 7;
 /// Viewer → core: `[seq: u64 LE][bytes...]` (sequenced human input for local echo reconciliation).
 pub const INPUT_SEQ: u8 = 8;
+/// Restore scheduling priority after a resumed attach, without reporting terminal activity.
+pub const SCHED_FOCUS: u8 = 9;
 
 pub fn encode_pty_state(flags: u8, ack_seq: u64) -> [u8; 9] {
     let mut buf = [0u8; 9];
@@ -180,11 +182,17 @@ pub struct RelayViewerMeta {
     pub has_unconfirmed_data: bool,
     pub upstream_to_client: BTreeMap<u64, u64>,
     pub confirmed_client_seq: u64,
+    /// Downstream stream numbers may have legacy offsets, but are monotonically increasing.
+    pub highest_client_seq: u64,
+    /// An earlier client sequence can no longer be confirmed on this downstream attachment.
+    pub ack_blocked: bool,
 }
 
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
 #[derive(Default)]
 pub struct Conn {
+    /// Set once by QUIC hello, before any attach. All other connections are stream-only.
+    pub(crate) mixed_input: std::sync::atomic::AtomicBool,
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
@@ -254,10 +262,11 @@ impl Conn {
 
     /// Marks that an unsequenced `DATA` frame was successfully handed to the upstream writer.
     /// Called only after enqueue succeeds so a failed send can never clear prior ambiguity state.
-    pub fn mark_relayed_unconfirmed_data(&self, channel: u32) {
+    pub fn mark_relayed_unconfirmed_data(&self, channel: u32, downgraded_seq: bool) {
         let mut meta = self.relay_meta();
         let m = meta.entry(channel).or_default();
         m.has_unconfirmed_data = true;
+        m.ack_blocked |= downgraded_seq;
     }
 
     /// Reverts the O(1) sequence bookkeeping from `record_relayed_send` when local channel send fails
@@ -283,23 +292,29 @@ impl Conn {
         }
         let mut meta = self.relay_meta();
         let Some(m) = meta.get_mut(&channel) else {
-            return upstream_ack_seq;
+            return 0;
         };
+        if upstream_ack_seq > m.highest_sent_upstream_seq {
+            return m.confirmed_client_seq;
+        }
         m.confirmed_upstream_seq = m.confirmed_upstream_seq.max(upstream_ack_seq);
         let confirmed_keys: Vec<u64> =
             m.upstream_to_client.range(..=upstream_ack_seq).map(|(&k, _)| k).collect();
         for k in confirmed_keys {
-            if let Some(cs) = m.upstream_to_client.remove(&k) {
+            if let Some(cs) = m.upstream_to_client.remove(&k)
+                && !m.ack_blocked
+            {
                 m.confirmed_client_seq = m.confirmed_client_seq.max(cs);
             }
         }
-        if m.confirmed_client_seq > 0 { m.confirmed_client_seq } else { upstream_ack_seq }
+        m.confirmed_client_seq
     }
 
     /// Resets per-attachment upstream sequence numbering when a relayed viewer attaches.
     pub fn on_relayed_reattach(&self, channel: u32) {
         let mut meta = self.relay_meta();
         let m = meta.entry(channel).or_default();
+        m.ack_blocked |= m.highest_sent_upstream_seq > m.confirmed_upstream_seq;
         m.next_upstream_seq = 1;
         m.highest_sent_upstream_seq = 0;
         m.confirmed_upstream_seq = 0;
@@ -313,6 +328,7 @@ impl Conn {
     pub fn on_relayed_line_lost(&self, channel: u32) -> bool {
         let mut meta = self.relay_meta();
         let Some(m) = meta.get_mut(&channel) else { return false };
+        m.ack_blocked |= m.highest_sent_upstream_seq > m.confirmed_upstream_seq;
         let ambiguous = m.has_unconfirmed_data || m.highest_sent_upstream_seq > m.confirmed_upstream_seq;
         m.has_unconfirmed_data = false;
         m.highest_sent_upstream_seq = 0;
@@ -464,6 +480,11 @@ impl Outbox {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.resizes.push_back((s.pending.len(), size.to_vec()));
         }
+    }
+
+    /// Discard a paused allocation that was never returned to its client.
+    pub(crate) fn discard(&mut self, channel: u32) {
+        self.streams.remove(&channel);
     }
 
     /// Ends a stream now (the viewer detached): whatever is queued is dropped.
@@ -774,6 +795,20 @@ mod tests {
 
         // Too far behind: the backlog is dropped so the caller can repaint.
         assert!(!out.data(1, &vec![b'b'; MAX_PENDING]));
+    }
+
+    #[test]
+    fn relay_ack_requires_a_known_mapping_in_the_current_attachment() {
+        let conn = Conn::default();
+        assert_eq!(conn.confirm_relayed_ack(1, 30), 0);
+        assert_eq!(conn.record_relayed_send(1, Some(30), true), Some(1));
+        assert_eq!(conn.confirm_relayed_ack(1, 2), 0);
+        assert_eq!(conn.confirm_relayed_ack(1, 1), 30);
+        assert_eq!(conn.record_relayed_send(1, Some(31), true), Some(2));
+        assert!(conn.on_relayed_line_lost(1));
+        conn.on_relayed_reattach(1);
+        assert_eq!(conn.record_relayed_send(1, Some(32), true), Some(1));
+        assert_eq!(conn.confirm_relayed_ack(1, 1), 30);
     }
 
     #[test]

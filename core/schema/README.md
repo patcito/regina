@@ -58,6 +58,9 @@ most 16 MiB.
 | 4 | FOCUS | viewer → core: 1 gained focus, 0 lost it |
 | 5 | FACTS | viewer → core: JSON display facts (`Display` in the schema) |
 | 6 | AUTOMATIC_INPUT | viewer → core: terminal-generated reply bytes, not human activity |
+| 7 | PTY_STATE | sampled termios flags (u8), cumulative input ACK (u64 LE) |
+| 8 | INPUT_SEQ | human input sequence (u64 LE), then the frame's input bytes |
+| 9 | SCHED_FOCUS | restored scheduling priority (0 or 1) without changing the size owner or sending a program focus event |
 
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
@@ -111,6 +114,20 @@ A viewer detaches by sending CLOSE; the core answers with an empty CLOSE.
 When the program ends, the core sends CLOSE with
 `{"reason":"exited","exit_code":0,"signal":null}` (`reason` as in the
 terminal record: exited, killed, server_stop, ...).
+
+### Sequenced input
+
+The ordering contract lasts for the connection. Number each attachment independently.
+
+- A direct framed QUIC hello advertises `ordered_key_datagrams` in its reply. A mixed sender must check for this feature before using datagrams. `DatagramClient::from_dialed` performs the check. Start at 1 and use consecutive numbers for both `KeyDatagram` and stream `INPUT_SEQ`. Retry a key with the same number and bytes. A stream frame that arrives first waits for any lower number. Up to 64 out-of-order frames of at most 64 KiB each can wait. Exceeding either bound closes the viewer.
+- Local, SSH and TCP connections, and core-to-core QUIC hellos identifying the dialing core, accept increasing stream sequence numbers, including legacy offsets and gaps. A direct QUIC client can request this contract by including `stream_input_only` in its hello request's `features` array. Use it for relayed terminal addresses. Stream-only connections ignore key datagrams. An older direct QUIC sender that leaves its mode unspecified must start at 1 and use consecutive numbers on a new receiver. A sender needing legacy offsets can also use a stream transport.
+- With an older receiver that omits `ordered_key_datagrams`, send exclusively on the reliable stream. `regina_echo` permits `INPUT_SEQ`; a hop without it uses legacy DATA. DATA carries no per-key acknowledgement. Older hops retain the delivery guarantees of their installed versions.
+
+On a direct attachment, `PTY_STATE` on the stream and `EchoSyncDatagram` report the same committed watermark. A positive watermark covers the sequenced frames through that number under the selected ordering contract. It advances when the daemon accepts the whole frame into its input handling, including its input gate, or enqueues the resulting bytes to its holder writer. Socket transmission, the holder's PTY write, program execution and visible echo happen downstream. A failed sequenced handoff closes that attachment. Inspect the terminal before re-entering input on a new attachment.
+
+A relay translates confirmed upstream numbers to the original client numbers. Its disconnected buffer admits complete frames only. Ctrl-C clears unsent input. Overflow closes the viewer and discards the entire buffer. A canceled sequence, downgrade to DATA, or an unconfirmed sequenced write on a lost line prevents later ACKs from covering that gap for the life of the downstream attachment. The same downstream sequence is forwarded at most once. A zero ACK reports no positive confirmation. Output CREDIT counts bytes the viewer consumed in the opposite direction.
+
+When reattaching, a relay restores the focus snapshot and uses SCHED_FOCUS for changes during the call. Older hops may ignore that scheduling update until the next regular FOCUS. Terminals resume independently. Viewers of the same terminal resume in activity order to preserve size ownership.
 
 ## Events
 

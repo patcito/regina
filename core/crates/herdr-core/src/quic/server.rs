@@ -174,7 +174,7 @@ async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection, auth_to
         }
     });
 
-    let res = crate::server::serve_framed_io(core, wire_conn, recv, send).await;
+    let res = crate::server::serve_framed_io(core, wire_conn, recv, send, true).await;
     dg_task.abort();
     health_task.abort();
     res
