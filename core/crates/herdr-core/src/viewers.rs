@@ -781,15 +781,20 @@ mod regina_tests {
         assert_eq!(core.lock().reg.terminals[&id].cols, 100, "resumed focused attach must not resize away from active viewer");
         assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 42, b"x"), Some((3, 42)));
         assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 43, b"y"), Some((3, 43)));
+        // A key datagram on a connection that never negotiated mixed input is ignored outright:
+        // nothing reaches the holder, no ACK is produced and the stream ledger is untouched.
+        assert_eq!(core.viewer_input_seq(&v3, ch3, 44, b"q"), None);
+        assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 44, b"q"), Some((3, 44)));
         // Later gap on a reliable stream (e.g. older relay dropped at cap) must NOT stall typing.
         assert_eq!(core.viewer_input_seq_stream(&v3, ch3, 46, b"z"), Some((3, 46)));
         let legacy_frames: Vec<Vec<u8>> = std::iter::from_fn(|| holder_rx.try_recv().ok())
             .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
             .collect();
-        assert_eq!(legacy_frames.len(), 3);
+        assert_eq!(legacy_frames.len(), 4);
         assert_eq!(&legacy_frames[0][legacy_frames[0].len() - 1..], b"x");
         assert_eq!(&legacy_frames[1][legacy_frames[1].len() - 1..], b"y");
-        assert_eq!(&legacy_frames[2][legacy_frames[2].len() - 1..], b"z");
+        assert_eq!(&legacy_frames[2][legacy_frames[2].len() - 1..], b"q");
+        assert_eq!(&legacy_frames[3][legacy_frames[3].len() - 1..], b"z");
 
         // Output emits DATA before PTY_STATE in-order.
         core.output(&mut core.lock(), id, b"ab");
