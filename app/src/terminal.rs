@@ -41,9 +41,59 @@ fn output_turn(
             if ended || Instant::now() >= deadline { return None; }
             rx.try_recv().ok()?
         };
-        ended = !matches!(item, Stream::Data(_));
+        ended = matches!(item, Stream::Closed(_) | Stream::Lost);
         Some(item)
     })
+}
+
+/// History that a `deferred_history` attach sends after the screen.
+#[derive(Debug, Default, PartialEq)]
+pub struct HistoryLoad {
+    /// Lines READY announced, and received so far.
+    pub announced: u32,
+    pub received: u32,
+    /// Chunks not yet above the scrollback, newest first, as they came: the
+    /// alternate screen hides the scrollback, so they wait for its end.
+    pending: Vec<Vec<u8>>,
+    /// HISTORY_END came.
+    pub done: bool,
+}
+
+impl HistoryLoad {
+    pub fn new(announced: u32) -> Self {
+        HistoryLoad { announced, ..Default::default() }
+    }
+
+    pub fn add(&mut self, lines: u32, vt: Vec<u8>) {
+        self.received += lines;
+        if !vt.is_empty() {
+            self.pending.push(vt);
+        }
+    }
+
+    /// The waiting chunks as one run of rows, oldest first; they leave the queue.
+    pub fn take_older(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut chunks = std::mem::take(&mut self.pending);
+        chunks.reverse();
+        Some(chunks.join(&b"\r\n"[..]))
+    }
+
+    /// Puts chunks taken by `take_older` back (the screen could not take them yet).
+    pub fn put_back(&mut self, older: Vec<u8>) {
+        self.pending.insert(0, older);
+    }
+
+    /// What the top of the history says while it loads.
+    pub fn label(&self) -> String {
+        if self.announced == 0 {
+            "Loading history…".into()
+        } else {
+            format!("Loading history… {} of {} lines", self.received.min(self.announced), self.announced)
+        }
+    }
 }
 
 fn pad() -> (f32, f32) {
@@ -172,6 +222,8 @@ pub struct TerminalView {
     /// Files on their way to this terminal's machine for over a second: what
     /// the pane says meanwhile, by send.
     sending: Vec<(u64, &'static str)>,
+    /// Deferred history still arriving (core `deferred_history`): the loading line.
+    history: Option<HistoryLoad>,
     /// Uncommitted text queried by the platform IME. Keep it out of the painted grid.
     marked: Option<String>,
     grid: Rc<RefCell<Grid>>,
@@ -333,6 +385,7 @@ impl TerminalView {
             link: None,
             right_click_to_program: false,
             sending: Vec::new(),
+            history: None,
             marked: None,
             grid: Rc::new(RefCell::new(Grid {
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
@@ -396,6 +449,7 @@ impl TerminalView {
     /// take seconds, and the window must keep drawing meanwhile.
     fn connect(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         self._render_hold = None;
+        self.history = None;
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
             let (cols, rows) = (g.vt.cols, g.vt.rows);
@@ -611,6 +665,15 @@ impl TerminalView {
                             g.core.automatic_input(ch, &replies);
                         }
                     }
+                    Stream::Ready { lines } => self.history = Some(HistoryLoad::new(lines)),
+                    Stream::History { lines, cols: _, vt, credit } => {
+                        if let Some(ch) = g.channel {
+                            g.core.credit(ch, credit);
+                        }
+                        // Rows wider than the screen now wrap onto two, as after a resize.
+                        self.history.get_or_insert_with(HistoryLoad::default).add(lines, vt);
+                    }
+                    Stream::HistoryEnd { .. } => self.history.get_or_insert_with(HistoryLoad::default).done = true,
                     Stream::Closed(why) => {
                         open = false;
                         g.channel = None;
@@ -623,6 +686,23 @@ impl TerminalView {
                         return false;
                     }
                 }
+            }
+            if let Some(load) = self.history.as_mut() {
+                if let Some(older) = load.take_older() {
+                    match g.vt.with_history_above(&older) {
+                        Some(vt) => {
+                            g.vt = vt;
+                            if self.search_open {
+                                g.vt.start_search(&self.search_query);
+                            }
+                        }
+                        None => load.put_back(older),
+                    }
+                }
+                if (load.done && load.pending.is_empty()) || !open {
+                    self.history = None;
+                }
+                cx.notify();
             }
             g.vt.take_title()
         };
@@ -941,6 +1021,15 @@ impl TerminalView {
     /// The selected text, if any.
     pub fn selected_text(&self) -> Option<String> {
         self.grid.borrow().vt.selection_text()
+    }
+
+    /// The loading line over the top of the history, while more is on its way
+    /// and the view shows the oldest loaded row.
+    pub fn history_banner(&self) -> Option<String> {
+        let load = self.history.as_ref()?;
+        let g = self.grid.borrow();
+        let sb = g.vt.scrollbar();
+        (sb.total > sb.len && sb.offset == 0 && !g.vt.alt_screen()).then(|| load.label())
     }
 
     fn selection_changed(&mut self, cx: &mut Context<Self>) {
@@ -2867,6 +2956,24 @@ impl Render for TerminalView {
                         .child(format!("[{why}]")),
                 )
             })
+            // Scrolled to the top of what has loaded: more history is on its way.
+            .when_some(self.history_banner(), |d, label| {
+                d.child(
+                    div()
+                        .id("history-loading")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .py_1()
+                        .flex()
+                        .justify_center()
+                        .bg(crate::settings::color("raised"))
+                        .text_color(hsla(vt::theme().fg))
+                        .text_xs()
+                        .child(label),
+                )
+            })
             .when_some(self.sending.last(), |d, (_, label)| {
                 d.child(
                     div()
@@ -2946,6 +3053,7 @@ mod tests {
                         ended = true;
                     }
                     Stream::Lost => panic!("unexpected lost connection"),
+                    _ => panic!("no history frames here"),
                 }
             }
         }
@@ -5342,5 +5450,129 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(33));
         cx.run_until_parked();
         assert_eq!(notifies.get(), 1, "subsequent 33ms tick must not emit a duplicate notification");
+    }
+
+    /// Every row, scrollback and screen, as text; blank rows at the end left out.
+    fn all_rows(terminal: &super::TerminalView) -> Vec<String> {
+        let mut g = terminal.grid.borrow_mut();
+        g.vt.select_all();
+        let text = g.vt.selection_text().unwrap_or_default();
+        g.vt.clear_selection();
+        let mut lines: Vec<String> = text.lines().map(|l| l.trim_end().to_owned()).collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// A `deferred_history` attach: the screen first, then READY, then the
+    /// history newest chunk first. Each chunk goes above the rows already
+    /// there; the top of the history says it is loading until HISTORY_END.
+    #[gpui::test]
+    fn deferred_history_goes_above_the_screen_newest_chunk_first(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.ingest([Stream::Data(b"s1\r\ns2\r\n$ ".to_vec()), Stream::Ready { lines: 4 }], cx));
+            assert_eq!(terminal.history, Some(super::HistoryLoad::new(4)));
+            assert_eq!(terminal.history_banner(), None, "no history yet: nothing to scroll to");
+            assert!(terminal.ingest([Stream::History { lines: 2, cols: 20, vt: b"\x1b[0mh3\r\nh4\x1b[0m".to_vec(), credit: 20 }, Stream::Data(b"ls\r\nout\r\n$ ".to_vec())], cx));
+            assert_eq!(all_rows(terminal), ["h3", "h4", "s1", "s2", "$ ls", "out", "$"]);
+            assert_eq!(terminal.history_banner(), None, "at the bottom: the loading line is out of view");
+            terminal.grid.borrow_mut().vt.scroll_to_top();
+            assert_eq!(terminal.history_banner().as_deref(), Some("Loading history… 2 of 4 lines"));
+            assert!(terminal.ingest([Stream::History { lines: 2, cols: 20, vt: b"h1\r\nh2".to_vec(), credit: 12 }, Stream::HistoryEnd { lines: 4 }], cx));
+            assert_eq!(all_rows(terminal), ["h1", "h2", "h3", "h4", "s1", "s2", "$ ls", "out", "$"]);
+            assert_eq!(terminal.history, None, "all of it came");
+            assert_eq!(terminal.history_banner(), None);
+        });
+    }
+
+    /// Without READY (an older core) the first paint carries the history, as before.
+    #[gpui::test]
+    fn an_older_core_paints_history_first(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.ingest([Stream::Data(b"h1\r\nh2\r\ns1\r\ns2\r\n$ ".to_vec())], cx));
+            assert_eq!(terminal.history, None);
+            terminal.grid.borrow_mut().vt.scroll_to_top();
+            assert_eq!(terminal.history_banner(), None);
+            assert_eq!(all_rows(terminal), ["h1", "h2", "s1", "s2", "$"]);
+        });
+    }
+
+    /// While a full-screen program hides the scrollback, chunks wait for its end.
+    #[gpui::test]
+    fn deferred_history_waits_for_the_alternate_screen_to_end(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.ingest([Stream::Data(b"s1\r\n$ vim\x1b[?1049hVIM".to_vec()), Stream::Ready { lines: 1 }, Stream::History { lines: 1, cols: 20, vt: b"h1".to_vec(), credit: 8 }, Stream::HistoryEnd { lines: 1 }], cx));
+            assert!(terminal.history.as_ref().is_some_and(|h| h.done), "kept until the scrollback shows");
+            assert!(terminal.ingest([Stream::Data(b"\x1b[?1049l\r\n$ ".to_vec())], cx));
+            assert_eq!(terminal.history, None);
+            assert_eq!(all_rows(terminal)[..2], ["h1", "s1"]);
+        });
+    }
+
+    #[test]
+    fn history_chunks_join_oldest_first() {
+        let mut load = super::HistoryLoad::new(6);
+        load.add(2, b"c\r\nd".to_vec());
+        load.add(2, b"a\r\nb".to_vec());
+        assert_eq!(load.label(), "Loading history… 4 of 6 lines");
+        let older = load.take_older().unwrap();
+        assert_eq!(older, b"a\r\nb\r\nc\r\nd");
+        assert_eq!(load.take_older(), None);
+        load.put_back(older);
+        load.add(1, b"z".to_vec());
+        assert_eq!(load.take_older().unwrap(), b"z\r\na\r\nb\r\nc\r\nd", "a newer arrival is still older history");
+        assert_eq!(super::HistoryLoad::new(0).label(), "Loading history…");
+    }
+
+    /// A picture of a terminal scrolled to the top while its history loads, to look at:
+    /// `HERDR_HISTORY_SHOT=<file.png> cargo test -- --ignored deferred_history_picture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn deferred_history_picture() {
+        use super::*;
+        use crate::hc::Stream;
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+        ]).unwrap();
+        let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
+        let window = cx.open_window(size(px(520.), px(220.)), |_, cx| {
+            cx.new(|cx| TerminalView::attach(crate::hc::offline(), "vps/t1".into(), (56, 10), cx))
+        }).unwrap();
+        cx.update_window(window.into(), |view, window, cx| {
+            let _ = window.draw(cx);
+            let view = view.downcast::<TerminalView>().unwrap();
+            view.update(cx, |terminal, cx| {
+                let screen: String = (1..=10).map(|i| format!("\x1b[32m$\x1b[0m screen line {i}\r\n")).collect();
+                terminal.ingest([Stream::Data(format!("{screen}$ ").into_bytes()), Stream::Ready { lines: 2000 }], cx);
+                let chunk: Vec<String> = (1781..=2000).map(|i| format!("\x1b[2mhistory line {i}\x1b[0m")).collect();
+                terminal.ingest([Stream::History { lines: 220, cols: 56, vt: chunk.join("\r\n").into_bytes(), credit: 0 }], cx);
+                terminal.grid.borrow_mut().vt.scroll_to_top();
+                cx.notify();
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        let image = cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            window.render_to_image().unwrap()
+        }).unwrap();
+        if let Ok(path) = std::env::var("HERDR_HISTORY_SHOT") {
+            image.save(path).unwrap();
+        }
     }
 }

@@ -121,6 +121,10 @@ endpoints from `focused().selection` or `terminals()`; null means none (or no
 attached view). Use `selection.end` as a copy-mode cursor. Selection facts update
 when the selection changes, without refreshing readers on ordinary terminal output.
 
+A terminal that attaches to a herdr-core offering `deferred_history` shows its
+screen first; its history fills in above afterwards ("Loading history…" at the
+top while it does). `hc read` and the core API are unaffected.
+
 `terminal.search` opens a find bar in the focused terminal. It searches that
 terminal's screen and scrollback; Enter and Shift-Enter move between matches,
 Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).

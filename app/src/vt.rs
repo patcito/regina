@@ -2015,6 +2015,8 @@ impl Drop for Vt {
     }
 }
 
+mod history;
+
 #[cfg(test)]
 mod tests {
     use super::*;
