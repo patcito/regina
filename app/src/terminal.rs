@@ -2737,7 +2737,10 @@ impl Render for TerminalView {
                     && let Some((target, _)) = this.link_at(ev.position)
                 {
                     match target {
-                        LinkTarget::External(click) if !click.handlers.is_empty() => cx.emit(TerminalEvent::Link(click)),
+                        // A loopback link printed on another machine is forwarded first, by the window.
+                        LinkTarget::External(click) if !click.handlers.is_empty() || links::needs_forward(&this.address, click.native.as_ref()).is_some() => {
+                            cx.emit(TerminalEvent::Link(click));
+                        }
                         LinkTarget::External(click) => {
                             if let Some(target) = click.native {
                                 links::open(&target);

@@ -406,6 +406,94 @@ where
     Ok(false)
 }
 
+/// A dev server's loopback address in a URL printed on another machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loopback {
+    pub port: u16,
+    /// Written `localhost`: the forwarded URL keeps that name, so a
+    /// certificate made for `localhost` and name-based servers still match.
+    pub localhost: bool,
+    /// The loopback to reach there when the URL names one (`127.0.0.1` or
+    /// `::1`); `localhost` and `0.0.0.0` take either, 127.0.0.1 first.
+    pub there: Option<&'static str>,
+}
+
+/// The loopback address of an http(s) URL (`localhost`, `127.0.0.1`,
+/// `[::1]` or `0.0.0.0`), as dev servers print it; the scheme's default port
+/// when none is written. None for any other address.
+pub fn loopback(url: &str) -> Option<Loopback> {
+    let (scheme, authority, _) = split_url(url)?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            match after {
+                "" => (host, None),
+                _ => (host, Some(after.strip_prefix(':')?)),
+            }
+        }
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let host = host.to_ascii_lowercase();
+    let there = match host.as_str() {
+        "localhost" | "0.0.0.0" => None,
+        "127.0.0.1" => Some("127.0.0.1"),
+        "::1" => Some("::1"),
+        _ => return None,
+    };
+    let port = match port {
+        Some(p) => p.parse().ok().filter(|p| *p != 0)?,
+        None => if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 },
+    };
+    Some(Loopback { port, localhost: host == "localhost", there })
+}
+
+/// The port of a loopback URL (see `loopback`).
+#[cfg(test)]
+pub fn loopback_port(url: &str) -> Option<u16> {
+    loopback(url).map(|l| l.port)
+}
+
+/// The same address through a forward on `<local>` here: `localhost` stays
+/// `localhost` and an explicit IPv6 address stays IPv6. The scheme, path,
+/// query and fragment are kept.
+pub fn through_forward(url: &str, local: u16) -> Option<String> {
+    let address = loopback(url)?;
+    let host = match (address.localhost, address.there) {
+        (true, _) => "localhost",
+        (_, Some("::1")) => "[::1]",
+        _ => "127.0.0.1",
+    };
+    let (scheme, _, rest) = split_url(url)?;
+    Some(format!("{}://{host}:{local}{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// What a click on `native` in the terminal `address` needs forwarded first:
+/// a loopback URL printed on another machine, as (machine, its loopback).
+pub fn needs_forward(address: &str, native: Option<&Target>) -> Option<(String, Loopback)> {
+    let (machine, _) = address.split_once('/')?;
+    match native? {
+        Target::Url(url) => Some((machine.to_owned(), loopback(url)?)),
+        Target::File(_) => None,
+    }
+}
+
+/// `http(s)://` URLs as (scheme, authority, everything after it).
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, after) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    (!authority.is_empty()).then_some((scheme, authority, &after[end..]))
+}
+
 /// Hands the target to the system's default handler.
 pub fn open(target: &Target) {
     let arg = match target {
@@ -467,6 +555,56 @@ mod tests {
 
     fn rules(value: Value) -> std::rc::Rc<[Rule]> {
         serde_json::from_value::<Vec<Rule>>(value).unwrap().into()
+    }
+
+    #[test]
+    fn loopback_urls_name_the_port_a_dev_server_listens_on() {
+        for (url, port) in [
+            ("http://localhost:5173/", Some(5173)),
+            ("http://LOCALHOST:3000", Some(3000)),
+            ("https://127.0.0.1:8443/app?x=1#top", Some(8443)),
+            ("http://[::1]:8080/", Some(8080)),
+            ("http://0.0.0.0:4000", Some(4000)),
+            ("http://localhost/", Some(80)),
+            ("https://localhost", Some(443)),
+            ("http://[::1]/", Some(80)),
+            ("http://example.com:3000/", None),
+            ("http://127.0.0.2:3000/", None),
+            ("http://localhost.example:3000/", None),
+            ("http://user@localhost:3000/", None),
+            ("http://localhost:0/", None),
+            ("http://localhost:99999/", None),
+            ("http://[::1]x/", None),
+            ("ftp://localhost:21/", None),
+            ("/tmp/localhost:3000", None),
+        ] {
+            assert_eq!(loopback_port(url), port, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_forwarded_link_keeps_its_scheme_path_query_and_fragment() {
+        // `localhost` stays: a certificate made for it, and name-based servers, still match.
+        assert_eq!(through_forward("http://localhost:5173/a/b?q=1#x", 41000).as_deref(), Some("http://localhost:41000/a/b?q=1#x"));
+        assert_eq!(through_forward("https://LocalHost:5173/", 5173).as_deref(), Some("https://localhost:5173/"));
+        assert_eq!(through_forward("HTTPS://[::1]:8443", 8443).as_deref(), Some("https://[::1]:8443"));
+        assert_eq!(through_forward("http://0.0.0.0:3000?x", 3001).as_deref(), Some("http://127.0.0.1:3001?x"));
+        assert_eq!(through_forward("mailto:a@b", 1), None);
+    }
+
+    #[test]
+    fn only_remote_terminals_forward_loopback_links() {
+        let url = |u: &str| Target::Url(u.into());
+        let either = Loopback { port: 5173, localhost: true, there: None };
+        assert_eq!(needs_forward("vps/t3", Some(&url("http://localhost:5173/"))), Some(("vps".into(), either)));
+        // An explicit address names its loopback there: IPv6 reaches the IPv6 listener.
+        assert_eq!(needs_forward("vps/t3", Some(&url("http://[::1]:5173/"))).map(|(_, l)| l.there), Some(Some("::1")));
+        assert_eq!(needs_forward("vps/t3", Some(&url("http://127.0.0.1:5173/"))).map(|(_, l)| l.there), Some(Some("127.0.0.1")));
+        assert_eq!(needs_forward("vps/t3", Some(&url("http://0.0.0.0:5173/"))).map(|(_, l)| l.there), Some(None));
+        assert_eq!(needs_forward("t3", Some(&url("http://localhost:5173/"))), None, "local terminals open links directly");
+        assert_eq!(needs_forward("vps/t3", Some(&url("https://example.com/"))), None);
+        assert_eq!(needs_forward("vps/t3", Some(&Target::File("/tmp/x".into()))), None);
+        assert_eq!(needs_forward("vps/t3", None), None);
     }
 
     #[test]

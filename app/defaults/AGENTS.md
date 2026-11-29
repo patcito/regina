@@ -180,6 +180,14 @@ the highlighted line shows where it will land.
   Ctrl-click (Cmd-click on macOS) a live terminal address in terminal text to
   peek at it. Bare addresses refer to the machine of the terminal showing them;
   use `machine/address` for another machine. Names and non-live addresses aren't links.
+  Ctrl-clicking an http(s) link to `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0` (a dev
+  server) in a terminal on another machine forwards that port here first (`hc forward add`,
+  reused when it exists; a toast shows while it connects) and opens the same path on
+  `<local port>` here: `localhost` links stay `localhost` (certificates and name-based servers
+  still match). `[::1]` and `127.0.0.1` keep the literal address on both ends.
+  `0.0.0.0` opens at `127.0.0.1`. Local terminals open links directly. "Forwarded ports" in the
+  palette (the `forwards` mod) lists each forward (local port -> machine:port, connections
+  now, refreshed every second) with Stop (`hc forward rm`).
 - **Agent navigation order** belongs to the mods. A mod displaying agents calls
   `setAgentOrder(list.map(a => a.address))` on render so `agent.next`,
   `agent.prev` and `agent.select {index}` (1 = first) use that order. Herdr
@@ -1000,6 +1008,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
   `goto` (Go to folder: props `{machine, folder}`, lists folders with `exec(..., { on })`),
+  `forwards` (Forwarded ports: `hc forward ls`/`rm` from a mod),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts), and `worktree`
   (git worktrees as spaces: the space menu's and the + menu's New worktree,

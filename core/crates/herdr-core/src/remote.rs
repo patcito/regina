@@ -45,6 +45,7 @@ mod route;
 mod run;
 mod tunnel;
 pub use tunnel::carry;
+pub(crate) use tunnel::require_loopback_host;
 mod viewers;
 #[cfg(test)]
 use mirror::mirror_event;

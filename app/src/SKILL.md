@@ -79,6 +79,9 @@ Cmd+Shift+G on macOS), which lists that machine's folders as they type; from
 machine's file into this computer's Downloads folder (relative paths start at
 the terminal's folder); without `--path` it is the person's Download a file…
 prompt. For your own copies use `hc cp vps:/path ./`.
+A person's Ctrl/Cmd-click on a `localhost:<port>` link in a remote terminal
+forwards the port first (`hc forward add --on <machine> <port>`) and opens it
+here; "Forwarded ports" in the palette lists and stops forwards.
 `hc machine ls` lists machines; the person adds one with Add machine (the sidebar, Settings, or "Add a remote host" in the palette: `mod.open machine-add`). Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 

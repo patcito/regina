@@ -298,10 +298,11 @@ Arguments:
   <PORT>  The port there, on its 127.0.0.1 (or ::1)
 
 Options:
-      --json           JSON output even in a terminal
-      --on <MACHINE>   The machine whose port it is (see `hc machine ls`)
-      --local <LOCAL>  The port here (default: the same number when free and the machine is not this host, else any free one)
-  -h, --help           Print help
+      --json             JSON output even in a terminal
+      --on <MACHINE>     The machine whose port it is (see `hc machine ls`)
+      --host <LOOPBACK>  Keep this loopback address here and there: `localhost`, `127.0.0.1` or `::1`. The default listens on IPv4 here and accepts either there
+      --local <LOCAL>    The port here (default: the same number when free and the machine is not this host, else any free one)
+  -h, --help             Print help
 ```
 
 ## hc forward ls

@@ -2264,6 +2264,7 @@ impl AppWindow {
         }).collect();
         let native = click.native.clone();
         let id = mods::new_overlay_id();
+        let opener = address.to_owned();
         let task_id = id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = crate::links::dispatch(handlers, |name, (dir, link)| {
@@ -2285,7 +2286,7 @@ impl AppWindow {
                 match result {
                     Ok(false) => {
                         if let Some(target) = native {
-                            crate::links::open(&target);
+                            this.open_link(&opener, &target, window, cx);
                         }
                     }
                     Ok(true) => {}
@@ -2298,6 +2299,39 @@ impl AppWindow {
             });
         });
         self.link_tasks.insert(id, task);
+    }
+
+    /// Opens a clicked link from the terminal `address`. A dev server's
+    /// loopback URL printed on another machine is forwarded here first
+    /// (`forward.add`, idempotent), then its local URL opens; the first click
+    /// can take a moment, so a toast says what is happening.
+    fn open_link(&mut self, address: &str, target: &crate::links::Target, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((machine, there)) = crate::links::needs_forward(address, Some(target)) else {
+            crate::links::open(target);
+            return;
+        };
+        let crate::links::Target::Url(url) = target else { return };
+        let url = url.clone();
+        let port = there.port;
+        if forward_host(&there).is_some() && !crate::hc::has_feature(&self.core.hello, "forward_loopback_host") {
+            self.error_notice(
+                &format!("Cannot forward port {port} from {machine}"),
+                "Update herdr-core to open links at their original loopback address.",
+                window, cx,
+            );
+            return;
+        }
+        self.layout_notice(&format!("Opening port {port} from {machine}"), "Forwarding it to this computer…", window, cx);
+        let core = self.core.clone();
+        let params = forward_params(&machine, &there);
+        let call = cx.background_executor().spawn(async move { core.call_timeout("forward.add", params, std::time::Duration::from_secs(30)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = call.await;
+            let _ = this.update_in(cx, |this, window, cx| match forwarded_url(&url, result) {
+                Ok(local) => crate::links::open(&crate::links::Target::Url(local)),
+                Err(error) => this.error_notice(&format!("Cannot forward port {port} from {machine}"), &error, window, cx),
+            });
+        }).detach();
     }
 
     /// What a terminal view takes from the core's facts: its folder, where right-clicks go.
@@ -5536,6 +5570,40 @@ fn folder_tab_name(folder: &str) -> String {
     folder.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("shell").to_owned()
 }
 
+/// `forward.add` for a clicked link: that machine and port, and the loopback
+/// the link names (`[::1]` reaches the program listening on IPv6 there).
+fn forward_params(machine: &str, there: &crate::links::Loopback) -> Value {
+    let mut params = json!({ "on": machine, "port": there.port });
+    if let Some(host) = forward_host(there) {
+        params["host"] = host.into();
+    }
+    params
+}
+
+fn forward_host(there: &crate::links::Loopback) -> Option<&'static str> {
+    if there.localhost { Some("localhost") } else { there.there }
+}
+
+/// The local URL to open for a forwarded loopback link, from `forward.add`'s reply.
+fn forwarded_url(url: &str, reply: anyhow::Result<Value>) -> Result<String, String> {
+    let reply = reply.map_err(|e| {
+        let e = format!("{e:#}");
+        if e.contains("forward.add") && (e.contains("unknown") || e.contains("not found")) {
+            format!("This herdr-core cannot forward ports yet; update it. ({e})")
+        } else {
+            e
+        }
+    })?;
+    let local = reply.get("local").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("forward.add returned no local port: {reply}"))?;
+    let address = crate::links::loopback(url).ok_or_else(|| format!("not a forwardable link: {url}"))?;
+    if let Some(host) = forward_host(&address)
+        && reply["host"].as_str() != Some(host)
+    {
+        return Err("This herdr-core cannot select a loopback address. Update it to open this link.".into());
+    }
+    crate::links::through_forward(url, local).ok_or_else(|| format!("not a forwardable link: {url}"))
+}
+
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
@@ -8674,6 +8742,99 @@ export default class Probe extends View { render() { return div().child("probe")
             assert_eq!(super::swap_by(&neither), Err("pane.swap needs direction or target".into()), "{neither}");
         }
         assert_eq!(super::swap_by(&json!({"direction": "sideways"})), Err("pane.swap direction is left, right, up or down, not \"sideways\"".into()));
+    }
+
+    /// A picture of the Forwarded ports popup (two forwards) and the toasts a
+    /// remote localhost click shows, to look at:
+    /// `HERDR_FORWARD_SHOT=<file.png> cargo test -- --ignored forwarded_ports_picture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn forwarded_ports_picture() {
+        in_own_process("forwarded_ports_shot");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forwarded_ports_shot() {
+        use gpui::{AppContext as _, size};
+        use serde_json::json;
+        if !running_alone("forwarded_ports_shot") {
+            return;
+        }
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = gpui::HeadlessAppContext::with_platform(platform, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), json!({
+            "id": "root", "type": "block", "padding": 8, "content": { "tab": "active" }
+        }).to_string()).unwrap();
+        // The shipped mod with two forwards in place of `hc forward ls`.
+        let shot = crate::mods::mods_dir().join("forwards-shot");
+        std::fs::create_dir_all(&shot).unwrap();
+        std::fs::write(shot.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+        std::fs::write(shot.join("real.js"), include_str!("../defaults/mods/forwards/main.js")).unwrap();
+        std::fs::write(shot.join("main.js"), "import Real from './real.js';\nexport default class Shot extends Real {\n  load(cx) { this.forwards = [{ local: 5173, machine: 'vps', port: 5173, connections: 2 }, { local: 8080, machine: 'db', port: 80, connections: 0 }]; cx.notify(); }\n}\n").unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(1000.), px(640.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "vps/t1"));
+                this.documents.entry(String::new()).or_default().available = true;
+                this.sync(window, cx);
+                let spec = json!({ "mod": "forwards-shot", "kind": "popup", "at": "top", "offset": 60, "width": 620, "height": 0.7 });
+                this.open_overlay("forwards".into(), spec, window, cx);
+                // The offline core refuses the forward: the second toast says so.
+                this.open_link("vps/t1", &crate::links::Target::Url("http://localhost:5173/".into()), window, cx);
+            });
+        }).unwrap();
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let image = cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            window.render_to_image().unwrap()
+        }).unwrap();
+        if let Ok(path) = std::env::var("HERDR_FORWARD_SHOT") {
+            image.save(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_forwarded_link_opens_on_the_forwards_local_port() {
+        use serde_json::json;
+        let url = "http://localhost:5173/app?x=1";
+        let reply = json!({"local": 41000, "url": "http://127.0.0.1:41000", "machine": "vps", "port": 5173, "connections": 0, "created": true, "host": "localhost"});
+        assert_eq!(super::forwarded_url(url, Ok(reply.clone())), Ok("http://localhost:41000/app?x=1".into()), "localhost keeps its name");
+        assert!(super::forwarded_url("https://[::1]:5173/", Ok(reply.clone())).unwrap_err().contains("Update it"));
+        let mut six_reply = reply;
+        six_reply["host"] = "127.0.0.1".into();
+        assert!(super::forwarded_url("https://[::1]:5173/", Ok(six_reply.clone())).is_err());
+        six_reply["host"] = "::1".into();
+        assert_eq!(super::forwarded_url("https://[::1]:5173/", Ok(six_reply)), Ok("https://[::1]:41000/".into()));
+        // The clicked loopback goes with the forward: [::1] reaches the IPv6 listener there.
+        let six = crate::links::loopback("http://[::1]:5173/").unwrap();
+        assert_eq!(super::forward_params("vps", &six), json!({"on": "vps", "port": 5173, "host": "::1"}));
+        let any = crate::links::loopback("http://localhost:5173/").unwrap();
+        assert_eq!(super::forward_params("vps", &any), json!({"on": "vps", "port": 5173, "host": "localhost"}));
+        assert!(super::forwarded_url(url, Ok(json!({}))).unwrap_err().contains("no local port"));
+        let old = super::forwarded_url(url, Err(anyhow::anyhow!("forward.add: unknown method"))).unwrap_err();
+        assert!(old.contains("update it"), "{old}");
+        let down = super::forwarded_url(url, Err(anyhow::anyhow!("machine vps is offline"))).unwrap_err();
+        assert_eq!(down, "machine vps is offline");
     }
 
     #[test]

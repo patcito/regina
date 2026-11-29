@@ -242,6 +242,14 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "hc" if first == json!(["machine", "ls", "--json"]) => {
                     Some(json!({"code":0,"stdout":"{\"machines\":[{\"name\":\"remote\",\"state\":\"online\"}]}","stderr":""}))
                 }
+                "hc" if first == json!(["forward", "ls", "--json"]) => Some(json!({"code":0,"stdout":json!({"forwards":[
+                    {"local":8080,"url":"http://127.0.0.1:8080","machine":"db","port":80,"connections":1},
+                    {"local":5173,"url":"http://127.0.0.1:5173","machine":"vps","port":5173,"connections":2},
+                ]}).to_string(),"stderr":""})),
+                "hc" if first.get(0) == Some(&json!("forward")) && first.get(1) == Some(&json!("rm")) => {
+                    calls.borrow_mut().effects.push(("hc".into(), vec![first.clone()]));
+                    Some(json!({"code":0,"stdout":"{}","stderr":""}))
+                }
                 "hc" if first == json!(["machine", "add", "host", "--json"]) => {
                     Some(json!({"code":1,"stdout":"{\"error\":{\"kind\":\"host_key\",\"message\":\"unknown host key\"}}","stderr":""}))
                 }
@@ -1838,4 +1846,46 @@ fn the_download_prompt_asks_for_a_file_and_runs_the_download(cx: &mut TestAppCon
     let (tree, effects) = settled(cx, &staged, "mods/prompt", props(), "this.submit();");
     assert!(tree.contains("text \"Name\"") && tree.contains("text \"Save\""), "{tree}");
     assert!(effects.contains(&("run".into(), vec![json!("space.rename"), json!({"id":"s1","name":"Name"})])), "{effects:?}");
+}
+
+#[gpui::test]
+fn forwarded_ports_list_each_forward_with_its_connections_and_stop(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let (tree, _) = settled(cx, &staged, "mods/forwards", json!({"overlay":"o1"}), "");
+    assert!(tree.contains("127.0.0.1:5173") && tree.contains("vps:5173") && tree.contains("2 connections"), "{tree}");
+    assert!(tree.contains("127.0.0.1:8080") && tree.contains("db:80") && tree.contains("1 connection\""), "{tree}");
+    let first = tree.find("fw-5173").unwrap();
+    assert!(tree.find("fw-8080").unwrap() > first, "by local port: {tree}");
+    let (_, effects) = settled(cx, &staged, "mods/forwards", json!({"overlay":"o1"}), "this.stop(5173, cx);");
+    assert!(effects.contains(&("hc".into(), vec![json!(["forward", "rm", "5173", "--json"])])), "{effects:?}");
+}
+
+#[gpui::test]
+fn palette_offers_forwarded_ports(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("appHome".into(), json!(staged.0.to_string_lossy()));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let home = staged.0.join("login-home");
+    std::fs::create_dir(&home).unwrap();
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-palette.json"))
+        .with_capabilities(capabilities_at(home, staged.0.clone(), true))
+        .with_host_module(module(values, calls.clone())).unwrap();
+    let root = staged.wrapper("frame/palette", "this.query = 'forwarded ports'; cx.spawn(async (cx) => { this.mods = await modPalettes(appHome()); this.go(this.rows()[0]?.e); });");
+    let wrapped = std::fs::read_to_string(root.join("main.js")).unwrap();
+    std::fs::write(root.join("main.js"), format!("import {{ modPalettes }} from './frame/palette/main.js'; import {{ appHome }} from 'herdr'; {wrapped}")).unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+    }).unwrap();
+    cx.run_until_parked();
+    drop(session);
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    let calls = calls.borrow();
+    assert!(calls.unexpected.is_empty(), "{:?}", calls.unexpected);
+    assert!(calls.effects.contains(&("run".into(), vec![json!("mod.open"), json!({"name":"forwards"})])), "{:?}", calls.effects);
 }
