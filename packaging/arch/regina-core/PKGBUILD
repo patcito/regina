@@ -1,0 +1,20 @@
+# Maintainer: Patrick Aljord <patcito@gmail.com>
+pkgname=regina-core
+pkgver=0.1.22
+pkgrel=1
+pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / hc)"
+arch=('x86_64')
+url="https://github.com/patcito/regina"
+license=('Apache-2.0')
+provides=('herdr-core')
+conflicts=('herdr-core' 'regina-core-bin')
+options=('!strip' '!debug')
+source=("herdr-core-linux-x86_64.tar.gz::https://github.com/patcito/regina/releases/download/v${pkgver}/herdr-core-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/herdr-core" "${pkgdir}/usr/bin/herdr-core"
+  ln -s herdr-core "${pkgdir}/usr/bin/hc"
+  install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${srcdir}/THIRD-PARTY-NOTICES" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-NOTICES"
+}

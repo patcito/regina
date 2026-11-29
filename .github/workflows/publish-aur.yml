@@ -1,0 +1,130 @@
+name: Publish AUR
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish from, for example v0.1.22'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-aur:
+    name: Publish AUR (source + -bin)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout regina
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Skip when AUR_SSH_PRIVATE_KEY is unset
+        if: env.AUR_SSH_PRIVATE_KEY == ''
+        run: echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+
+      - name: Publish regina-core, regina-app, regina-core-bin, regina-app-bin to AUR
+        if: env.AUR_SSH_PRIVATE_KEY != ''
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e AUR_SSH_PRIVATE_KEY \
+            -e TAG \
+            -e GITHUB_REPOSITORY \
+            -v "$PWD:/work:ro" \
+            archlinux:latest \
+            bash -euo pipefail -c '
+              pacman -Syu --noconfirm --needed base-devel git openssh shadow curl
+
+              VERSION="$(printf "%s" "${TAG#v}" | tr "-" "_")"
+              DESKTOP_SHA256="$(sha256sum /work/packaging/arch/regina-app/herdr-app.desktop | awk "{print \$1}")"
+
+              id -u aurbuilder >/dev/null 2>&1 || useradd -m -U aurbuilder
+              install -d -m 700 -o aurbuilder -g aurbuilder /home/aurbuilder/.ssh
+              printf "%s\n" "$AUR_SSH_PRIVATE_KEY" > /home/aurbuilder/.ssh/aur
+              chmod 600 /home/aurbuilder/.ssh/aur
+              ssh-keyscan -H -t rsa,ecdsa,ed25519 aur.archlinux.org > /home/aurbuilder/.ssh/known_hosts
+              chmod 600 /home/aurbuilder/.ssh/known_hosts
+              printf "%s\n" \
+                "Host aur.archlinux.org" \
+                "  HostName aur.archlinux.org" \
+                "  User aur" \
+                "  IdentityFile /home/aurbuilder/.ssh/aur" \
+                "  IdentitiesOnly yes" \
+                "  StrictHostKeyChecking yes" \
+                "  UserKnownHostsFile /home/aurbuilder/.ssh/known_hosts" \
+                > /home/aurbuilder/.ssh/config
+              chmod 600 /home/aurbuilder/.ssh/config
+              chown -R aurbuilder:aurbuilder /home/aurbuilder/.ssh
+
+              su - aurbuilder -c "git config --global user.name \"regina-bot\""
+              su - aurbuilder -c "git config --global user.email \"regina-bot@users.noreply.github.com\""
+
+              prepare_aur_repo() {
+                local pkg="$1"
+                local dir="/tmp/aur-${pkg}"
+                rm -rf "$dir"
+                if su - aurbuilder -c "git ls-remote ssh://aur@aur.archlinux.org/${pkg}.git >/dev/null 2>&1"; then
+                  su - aurbuilder -c "git clone ssh://aur@aur.archlinux.org/${pkg}.git ${dir}"
+                else
+                  install -d -m 755 -o aurbuilder -g aurbuilder "$dir"
+                  su - aurbuilder -c "git init -b master ${dir}"
+                  su - aurbuilder -c "cd ${dir} && git remote add origin ssh://aur@aur.archlinux.org/${pkg}.git"
+                fi
+              }
+
+              commit_and_push_aur() {
+                local pkg="$1"
+                local dir="/tmp/aur-${pkg}"
+                chown -R aurbuilder:aurbuilder "$dir"
+                su - aurbuilder -c "
+                  set -euo pipefail
+                  cd ${dir}
+                  makepkg --printsrcinfo > .SRCINFO
+                  git add -A
+                  if git diff --cached --quiet; then
+                    echo \"No ${pkg} changes to publish\"
+                    exit 0
+                  fi
+                  git commit -m \"Update ${pkg} to ${VERSION}\"
+                  git push origin master
+                "
+              }
+
+              # 1. From-source AUR packages: regina-core and regina-app
+              for base in regina-core regina-app; do
+                prepare_aur_repo "$base"
+                sed \
+                  -e "s|@@VERSION@@|${VERSION}|g" \
+                  -e "s|@@TAG@@|${TAG}|g" \
+                  -e "s|@@DESKTOP_SHA256@@|${DESKTOP_SHA256}|g" \
+                  "/work/packaging/arch/${base}/PKGBUILD.src.in" > "/tmp/aur-${base}/PKGBUILD"
+                if [ "$base" = "regina-app" ]; then
+                  cp /work/packaging/arch/regina-app/herdr-app.desktop "/tmp/aur-${base}/herdr-app.desktop"
+                fi
+                commit_and_push_aur "$base"
+              done
+
+              # 2. Prebuilt -bin AUR packages: regina-core-bin and regina-app-bin
+              for base in regina-core regina-app; do
+                aur_pkg="${base}-bin"
+                asset="${base}-${VERSION}-1-x86_64.pkg.tar.zst"
+                asset_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
+                curl -fsSL "$asset_url" -o "/tmp/${asset}"
+                sha256="$(sha256sum "/tmp/${asset}" | awk "{print \$1}")"
+
+                prepare_aur_repo "$aur_pkg"
+                sed \
+                  -e "s|@@VERSION@@|${VERSION}|g" \
+                  -e "s|@@TAG@@|${TAG}|g" \
+                  -e "s|@@SHA256@@|${sha256}|g" \
+                  "/work/packaging/arch/${aur_pkg}/PKGBUILD.in" > "/tmp/aur-${aur_pkg}/PKGBUILD"
+                commit_and_push_aur "$aur_pkg"
+              done
+            '
