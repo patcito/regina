@@ -848,6 +848,10 @@ impl Core {
             relay.flush(screen);
         }
         self.queue_resize_paints(st, id, None);
+        // Its end closes every stream on it: each viewer's `detached` follows `finished`/`lost`.
+        for viewer in self.viewers_of(st, id) {
+            self.emit(st, "detached", id, serde_json::json!({"viewer": viewer}));
+        }
         for v in st.viewers.remove(&id).unwrap_or_default() {
             v.conn.with(|out| out.finish(v.channel, end.to_string().as_bytes()));
         }

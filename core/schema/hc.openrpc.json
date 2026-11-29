@@ -2060,8 +2060,11 @@
             "type": "string"
           },
           "owns_size": {
-            "description": "Its size is the terminal's: the most recently active typing viewer.",
-            "type": "boolean"
+            "description": "Its size is the terminal's: the most recently active typing viewer. Null for\na terminal on another machine: that machine decides (`hc get` there).",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "relay": {
             "description": "Through another core (that core's name here): its own viewer is over there.",
@@ -2099,7 +2102,6 @@
           "channel",
           "mode",
           "size",
-          "owns_size",
           "input",
           "focused",
           "since_ms"

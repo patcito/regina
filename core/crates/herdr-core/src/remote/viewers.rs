@@ -19,6 +19,8 @@ pub struct Relayed {
     pub params: Value,
     pub active_at: Instant,
     pub size_pending: bool,
+    /// When it attached, ms since the epoch (`hc clients`).
+    pub since_ms: u64,
 }
 
 /// Why an opted-in stream was refused: a hop on the way lost resize support.
@@ -321,6 +323,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
                 params,
                 active_at: Instant::now(),
                 size_pending: false,
+                since_ms: crate::runtime::now_ms(),
             };
             conn.outbox().set_relayed(here, true);
             conn.with(|out| out.set_focused(here, initial_focused));
@@ -501,6 +504,7 @@ mod tests {
                 params: json!({"terminal": "t1"}),
                 active_at: Instant::now(),
                 size_pending: false,
+                since_ms: 0,
             },
         );
         // Too short for a sequence: swallowed on this hop, nothing forwarded, no state.
@@ -571,6 +575,7 @@ mod tests {
                 params: json!({"terminal": "t1"}),
                 active_at: Instant::now(),
                 size_pending: false,
+                since_ms: 0,
             },
         );
         assert!(relay_in(&core, &conn, 7, wire::INPUT_SEQ, &wire::encode_input_seq(1, b"ab")));

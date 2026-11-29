@@ -65,6 +65,39 @@ fn get_and_clients_show_who_is_attached_and_events_say_when_they_come_and_go() {
     s.json(&["kill", &t]);
     let finished = next_event(&mut events, |m| m["params"]["type"] == "finished");
     assert_eq!(finished["params"]["data"]["reason"], "killed");
+    // The end closes the app's stream too, and says so after `finished`.
+    let gone = next_event(&mut events, |m| m["params"]["type"] == "detached");
+    assert_eq!(gone["params"]["data"]["viewer"]["kind"], "app");
+    assert!(gone["params"]["seq"].as_u64() > finished["params"]["seq"].as_u64());
     assert!(viewers(&s, &t).is_empty(), "a finished terminal has no viewers");
     drop(app);
+}
+
+#[test]
+fn clients_here_list_their_viewers_of_terminals_on_other_machines() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let there = run(&rohan, &["sh", "-c", "printf ready; exec sleep 60"]);
+    let address = format!("rohan/{there}");
+    let mut app =
+        Viewer::attach_on(Framed::open_with(&s, json!({"framed": true, "client": "app"})), &address, 90, 20, json!({}));
+    app.shows("ready");
+
+    let clients = s.json(&["clients"])["clients"].as_array().cloned().unwrap();
+    let mine = clients.iter().find(|c| c["kind"] == "app").expect("the app is a client here");
+    let v = &mine["viewers"][0];
+    assert_eq!(v["terminal"], address.as_str(), "{mine}");
+    assert_eq!((v["mode"].as_str(), v["size"].clone()), (Some("attach"), json!([90, 20])));
+    assert!(v["owns_size"].is_null(), "rohan decides that");
+    assert_eq!(v["client"], mine["id"]);
+    // Over there the stream is this core's, relayed.
+    let far = get(&rohan, &there)["viewers"].as_array().cloned().unwrap();
+    assert_eq!((far.len(), far[0]["kind"].as_str()), (1, Some("core")), "{far:?}");
+    drop(app);
+    wait_until("the relayed viewer is gone", || {
+        let clients = s.json(&["clients"])["clients"].as_array().cloned().unwrap();
+        clients.iter().all(|c| c["viewers"].as_array().unwrap().is_empty())
+    });
 }

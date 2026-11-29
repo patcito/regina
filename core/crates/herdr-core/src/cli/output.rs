@@ -266,7 +266,7 @@ fn for_how_long(v: &Value) -> Option<String> {
 
 /// One viewer on one line: `client 3 (app) attach 120x40, owns size, focused, for 5s`.
 pub(super) fn viewer_line(v: &Value) -> String {
-    let kind = v["kind"].as_str().map(|k| format!(" ({k})")).unwrap_or_default();
+    let kind = text(&v["kind"]).map(|k| format!(" ({k})")).unwrap_or_default();
     let mut facts = vec![format!("{}x{}", v["size"][0], v["size"][1])];
     if v["owns_size"] == true {
         facts.push("owns size".into());
@@ -274,11 +274,17 @@ pub(super) fn viewer_line(v: &Value) -> String {
     if v["focused"] == true {
         facts.push("focused".into());
     }
-    if let Some(relay) = v["relay"].as_str() {
+    if let Some(relay) = text(&v["relay"]) {
         facts.push(format!("via {relay}"));
     }
-    let mode = v["mode"].as_str().unwrap_or("?");
+    let mode = text(&v["mode"]).unwrap_or_else(|| "?".into());
     format!("client {}{kind} {mode} {}{}", v["client"], facts.join(", "), for_how_long(v).unwrap_or_default())
+}
+
+/// A string another program chose (a client's hello, a machine's reply), safe to
+/// print: control characters, which could drive the reader's terminal, become `?`.
+fn text(v: &Value) -> Option<String> {
+    v.as_str().map(|s| s.chars().map(|c| if c.is_control() { '?' } else { c }).collect())
 }
 
 /// `hc clients`: one line per client, then its viewers.
@@ -289,7 +295,7 @@ pub(super) fn clients_table(r: &Value) -> String {
     }
     let mut out = Vec::new();
     for c in clients {
-        let machine = c["machine"].as_str().map(|m| format!(" from {m}")).unwrap_or_default();
+        let machine = text(&c["machine"]).map(|m| format!(" from {m}")).unwrap_or_default();
         let events = match c["subscriptions"].as_u64() {
             Some(0) | None => String::new(),
             Some(n) => format!(", {n} event subscription{}", if n == 1 { "" } else { "s" }),
@@ -297,12 +303,12 @@ pub(super) fn clients_table(r: &Value) -> String {
         out.push(format!(
             "client {} {} over {}{machine}{}{events}",
             c["id"],
-            c["kind"].as_str().unwrap_or("(unnamed)"),
-            c["transport"].as_str().unwrap_or("?"),
+            text(&c["kind"]).unwrap_or_else(|| "(unnamed)".into()),
+            text(&c["transport"]).unwrap_or_else(|| "?".into()),
             for_how_long(c).unwrap_or_default(),
         ));
         for v in c["viewers"].as_array().into_iter().flatten() {
-            out.push(format!("  {} {}", v["terminal"].as_str().unwrap_or("?"), viewer_line(v)));
+            out.push(format!("  {} {}", text(&v["terminal"]).unwrap_or_else(|| "?".into()), viewer_line(v)));
         }
     }
     out.join("\n")

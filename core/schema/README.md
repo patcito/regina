@@ -160,7 +160,7 @@ Each event's `data`, and how to apply it to a snapshot:
 | `foreground` | `{pid, name, argv, cwd}`, or null: what runs in it now (the foreground process group's leader) and its folder; read about twice a second | set `foreground` |
 | `ports` | `{ports, added, removed}`: lists of `{proto, address, port, pid, process}`, the TCP sockets its programs listen on now and what changed, each with the process that opened or closed it; looked for about every 2 s, only while anyone subscribes (the first look after a quiet spell reports what changed since the previous look, at first everything as added) | nothing (not on the record; `terminal.ports` lists them) |
 | `attached` | `{viewer}`: a `ViewerView` (client, channel, kind, mode, relay, size, owns_size, input, focused, since_ms) | nothing in the record; `terminal.get` lists `viewers` |
-| `detached` | `{viewer}`: the `ViewerView` as it was | nothing in the record. A program's end closes its viewers without `detached`: `finished` (or `lost`) says it |
+| `detached` | `{viewer}`: the `ViewerView` as it was | nothing in the record. A program's end closes every viewer: one `detached` each follows its `finished` (or `lost`) |
 
 What a person watching a terminal wants maps onto these: a client connected
 is `attached`, a size change is `size`, the terminal closing is `finished`

@@ -56,8 +56,9 @@ pub struct ViewerView {
     pub relay: Option<String>,
     /// The size it asked for: `[cols, rows]`.
     pub size: [u16; 2],
-    /// Its size is the terminal's: the most recently active typing viewer.
-    pub owns_size: bool,
+    /// Its size is the terminal's: the most recently active typing viewer. Null for
+    /// a terminal on another machine: that machine decides (`hc get` there).
+    pub owns_size: Option<bool>,
     /// It can type (attach, not observe).
     pub input: bool,
     pub focused: bool,
@@ -65,10 +66,12 @@ pub struct ViewerView {
     pub since_ms: u64,
 }
 
-/// What `kind` a client is, from its hello: another core is `core`, else what it said.
+/// What `kind` a client is, from its hello: another core is `core`, else what it
+/// said, kept to letters, digits and `-_.` (it is printed to people as is).
 pub fn kind_from_hello(hello: &serde_json::Value) -> (Option<String>, Option<String>) {
     let peer = hello["core"]["id"].as_str().map(String::from);
-    let said = hello["client"].as_str().filter(|k| !k.is_empty()).map(|k| k.chars().take(32).collect());
+    let word = |k: &str| k.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(32).collect();
+    let said = hello["client"].as_str().map(word).filter(|k: &String| !k.is_empty());
     (if peer.is_some() { Some("core".into()) } else { said }, peer)
 }
 
@@ -117,7 +120,7 @@ impl Core {
             mode: if v.observe { "observe" } else { "attach" }.into(),
             relay,
             size: [v.size.0, v.size.1],
-            owns_size,
+            owns_size: Some(owns_size),
             input: !v.observe,
             focused: v.focused,
             since_ms: v.since_ms,
@@ -129,6 +132,7 @@ impl Core {
         let mut clients: Vec<(&usize, &Client)> = st.clients.iter().collect();
         clients.sort_by_key(|(_, c)| c.id);
         let mut viewers: Vec<ViewerView> = st.viewers.keys().flat_map(|id| self.viewers_of(st, *id)).collect();
+        viewers.extend(st.relayed.iter().map(|((key, here), r)| relayed_view(st, *key, *here, r)));
         viewers.sort_by_key(|v| (v.client, v.channel));
         clients
             .into_iter()
@@ -142,6 +146,28 @@ impl Core {
                 subscriptions: if c.plain_events { 1 } else { self.subscriptions_of(st, *key) },
             })
             .collect()
+    }
+}
+
+/// A viewer here on a terminal on another machine, through our line there.
+fn relayed_view(st: &State, key: usize, here: u32, r: &crate::remote::Relayed) -> ViewerView {
+    let client = st.clients.get(&key);
+    let machine = st.machines.iter().find(|m| m.id == r.machine).map_or(r.machine.as_str(), |m| m.name.as_str());
+    let terminal = r.terminal.rsplit('/').next().unwrap_or_default();
+    let size = |k: &str| r.params[k].as_u64().unwrap_or(0) as u16;
+    let observe = r.params["observe"] == true;
+    ViewerView {
+        terminal: format!("{machine}/{terminal}"),
+        client: client.map_or(0, |c| c.id),
+        channel: here,
+        kind: client.and_then(|c| c.kind.clone()),
+        mode: if observe { "observe" } else { "attach" }.into(),
+        relay: None,
+        size: [size("cols"), size("rows")],
+        owns_size: None,
+        input: !observe,
+        focused: r.conn.outbox().is_focused(here),
+        since_ms: r.since_ms,
     }
 }
 
@@ -159,5 +185,8 @@ mod tests {
         assert_eq!(kind_from_hello(&peer), (Some("core".into()), Some("c1".into())), "a core cannot pose as an app");
         let long = json!({"client": "x".repeat(100)});
         assert_eq!(kind_from_hello(&long).0.unwrap().len(), 32, "kept short");
+        let sneaky = json!({"client": "\u{1b}[2J\u{1b}]0;owned\u{7}app"});
+        assert_eq!(kind_from_hello(&sneaky).0.as_deref(), Some("2J0ownedapp"), "no control sequences reach a screen");
+        assert_eq!(kind_from_hello(&json!({"client": "\u{1b}\u{7}"})).0, None, "nothing printable left");
     }
 }

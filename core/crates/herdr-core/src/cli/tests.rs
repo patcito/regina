@@ -97,6 +97,17 @@ fn get_and_clients_name_each_viewer_for_people() {
         "client 2 app over local, 1 event subscription\n  t1 client 2 (app) attach 100x30, owns size, focused, via rohan for 0s\nclient 3 (unnamed) over quic from rohan"
     );
     assert_eq!(clients_table(&json!({"clients": []})), "no clients connected");
+    // What a client or another machine said is printed without its control characters.
+    let hostile = json!({"clients": [{"id": 4, "kind": "\u{1b}]0;x\u{7}", "transport": "tcp", "machine": "m\u{1b}[2J",
+        "subscriptions": 0, "viewers": [{"terminal": "t\u{9b}1", "client": 4, "channel": 1, "kind": "a\u{1b}b",
+        "mode": "attach", "relay": "r\u{7}", "size": [1, 1], "owns_size": null, "focused": false}]}]});
+    let table = clients_table(&hostile);
+    assert!(!table.chars().any(|c| c.is_control() && c != '\n'), "{table:?}");
+    assert!(
+        table.contains("client 4 ?]0;x? over tcp from m?[2J")
+            && table.contains("  t?1 client 4 (a?b) attach 1x1, via r?"),
+        "{table}"
+    );
 }
 
 #[test]
