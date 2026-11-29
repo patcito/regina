@@ -1,1 +1,8 @@
-{ "place": "none", "title": "Add a machine", "overlay": { "kind": "dialog", "width": 560 } }
+{
+  "place": "none",
+  "title": "Add a machine",
+  "overlay": { "kind": "dialog", "width": 560 },
+  "palette": [
+    { "title": "Add a remote host", "command": "mod.open", "args": { "name": "machine-add" }, "group": "Space", "words": "machine server vps ssh tailnet tailscale connect remote add host" }
+  ]
+}
