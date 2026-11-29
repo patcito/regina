@@ -25,8 +25,9 @@
 # lib/libghostty-vt.*.dylib|so (for a host-side smoke test only), include/ghostty
 # (the C headers), BUILDINFO.txt (zig version, target, sha256, patch sha).
 # When both iOS slices exist the script also assembles
-# mobile/libs/libghostty-vt.xcframework, which is what an Exact app takes in
-# mobile/regina-mobile/modules/apple (see mobile/README.md).
+# mobile/libs/libghostty-vt.xcframework, for a Swift module in
+# mobile/regina/modules/apple should one ever need the library directly; the
+# app itself links the .a through the regina-vt crate (see mobile/README.md).
 #
 # Android: ghostty's build asks for the NDK (it takes the bionic sysroot from
 # it), so the script finds an NDK under $ANDROID_HOME (default
@@ -44,7 +45,7 @@
 # Exit status: 0 when every requested target that can be built was built and
 # verified. A BLOCKED target is not a failure unless --strict is given.
 #
-# Under safewrap (vm-ft), which only sees the repo and clears the env, stage
+# Under safewrap, which only sees the repo and clears the env, stage
 # the SDK once outside the sandbox, then build inside it:
 #   GHOSTTY_APPLE_SDK=/path/to/darwin.artifactbundle \
 #     scripts/build-mobile-libs.sh --stage-sdk-only
@@ -163,8 +164,8 @@ resolve_zig() {
 
 if resolve_zig; then
   ZIG_VERSION="$("$ZIG" version)"
-elif [ "$VERIFY_ONLY" = 1 ]; then
-  ZIG="none"; ZIG_VERSION="(not needed for --verify-only)"
+elif [ "$VERIFY_ONLY" = 1 ] || [ "$STAGE_SDK" = 2 ]; then
+  ZIG="none"; ZIG_VERSION="(not needed to verify or stage)"
 else
   die "Zig not found: set ZIG, install it with 'mise install zig@0.16.0', or put zig on PATH"
 fi
@@ -249,12 +250,22 @@ fi
 
 # A staged copy wins: safewrap only sees the repo, so the SDK is copied in once
 # by --stage-sdk-only (outside the sandbox) and every later run finds it here.
+APPLE_SDK_STAGED=0
 if [ -d "$WORK_DIR/ios-sdk/iPhoneOS.sdk" ] && [ -d "$WORK_DIR/ios-sdk/iPhoneSimulator.sdk" ]; then
-  APPLE_SDK_DIR="$WORK_DIR/ios-sdk/iPhoneOS.sdk"
-  APPLE_SIM_SDK_DIR="$WORK_DIR/ios-sdk/iPhoneSimulator.sdk"
-  APPLE_SDK_STAGED=1
-else
-  APPLE_SDK_STAGED=0
+  staged_from="$(cat "$WORK_DIR/ios-sdk/.source" 2>/dev/null || true)"
+  if [ -n "$APPLE_SDK_DIR" ] && [ "$staged_from" != "$APPLE_SDK_DIR" ]; then
+    # Another SDK was named than the one staged: never build against the old
+    # copy in silence. --stage-sdk-only replaces it; a build stops here.
+    if [ "$STAGE_SDK" = 0 ]; then
+      die "mobile/.build/ios-sdk was staged from '${staged_from:-an unknown SDK}', not $APPLE_SDK_DIR: run --stage-sdk-only again (or --clean)"
+    fi
+    rm -rf -- "$WORK_DIR/ios-sdk"
+  else
+    APPLE_SDK_DIR="$WORK_DIR/ios-sdk/iPhoneOS.sdk"
+    APPLE_SIM_SDK_DIR="$WORK_DIR/ios-sdk/iPhoneSimulator.sdk"
+    APPLE_SDK_STAGED=1
+    APPLE_SDK_MISSING=""
+  fi
 fi
 
 # ------------------------------------------------------------------ helpers --
@@ -316,39 +327,51 @@ verify_archive() { # <target> <archive>
 # link does, stops with "duplicate symbol: memset". Every symbol compiler_rt.o
 # shares with another member is weakened, the ELF semantics ghostty relies on,
 # so ghostty's definition wins.
+NM_TOOL="$(llvm_tool llvm-nm || true)"
+OBJCOPY_TOOL="$(llvm_tool llvm-objcopy || true)"
+
+# Callers check NM_TOOL first: with no llvm-nm every object would look like it
+# defines nothing, and the duplicate check would pass without looking.
 strong_defs() { # <object> -> its non-weak external definitions, one per line
-  "$OBJDUMP_TOOL" --version >/dev/null 2>&1 || return 1
-  llvm_tool llvm-nm >/dev/null || return 1
-  "$(llvm_tool llvm-nm)" -m --defined-only "$1" 2>/dev/null \
-    | awk '/\(__/ && / external / && !/ weak / { print $NF }' | sort -u
+  local syms
+  syms="$("$NM_TOOL" -m --defined-only "$1")" || return 1
+  awk '/\(__/ && / external / && !/ weak / { print $NF }' <<<"$syms" | sort -u
 }
 
 weaken_darwin_compiler_rt() { # <archive>
-  local archive="$1" dir shared sym args=()
+  local archive="$1" dir shared sym args=() f
+  [ -n "$NM_TOOL" ] && [ -n "$OBJCOPY_TOOL" ] || { echo "  FAIL: llvm-nm and llvm-objcopy are needed for the iOS archives"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/weaken.XXXXXX")"
   (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; return 1; }
   if [ ! -f "$dir/compiler_rt.o" ]; then rm -rf -- "$dir"; return 0; fi
   : >"$dir/others"
   for f in "$dir"/*.o; do
-    [ "$(basename "$f")" = compiler_rt.o ] || strong_defs "$f" >>"$dir/others"
+    [ "$(basename "$f")" = compiler_rt.o ] && continue
+    strong_defs "$f" >>"$dir/others" || { rm -rf -- "$dir"; return 1; }
   done
-  shared="$(comm -12 <(strong_defs "$dir/compiler_rt.o") <(sort -u "$dir/others"))"
+  strong_defs "$dir/compiler_rt.o" >"$dir/rt" || { rm -rf -- "$dir"; return 1; }
+  shared="$(sort -u "$dir/others" | comm -12 "$dir/rt" -)"
   if [ -n "$shared" ]; then
     for sym in $shared; do args+=("--weaken-symbol=$sym"); done
     note "weakening compiler_rt's ${shared//$'\n'/ } (another member defines it)"
-    "$(llvm_tool llvm-objcopy)" "${args[@]}" "$dir/compiler_rt.o" "$dir/compiler_rt.weak.o"
+    "$OBJCOPY_TOOL" "${args[@]}" "$dir/compiler_rt.o" "$dir/compiler_rt.weak.o" || { rm -rf -- "$dir"; return 1; }
     mv -f "$dir/compiler_rt.weak.o" "$dir/compiler_rt.o"
-    (cd "$dir" && "$AR_TOOL" r "$archive" compiler_rt.o)
+    (cd "$dir" && "$AR_TOOL" r "$archive" compiler_rt.o) || { rm -rf -- "$dir"; return 1; }
   fi
   rm -rf -- "$dir"
 }
 
 # No symbol may have two strong definitions in one archive (Mach-O targets).
 verify_no_duplicates() { # <archive>
-  local archive="$1" dir dups
+  local archive="$1" dir dups f
+  [ -n "$NM_TOOL" ] || { echo "  FAIL: llvm-nm not found, cannot check $archive for duplicate symbols"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/dups.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive")
-  dups="$(for f in "$dir"/*.o; do strong_defs "$f"; done | sort | uniq -d)"
+  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
+  : >"$dir/defs"
+  for f in "$dir"/*.o; do
+    strong_defs "$f" >>"$dir/defs" || { rm -rf -- "$dir"; echo "  FAIL: llvm-nm cannot read $(basename "$f")"; return 1; }
+  done
+  dups="$(sort "$dir/defs" | uniq -d)"
   rm -rf -- "$dir"
   if [ -n "$dups" ]; then echo "  FAIL: defined strongly by two members: ${dups//$'\n'/ }"; return 1; fi
   echo "  symbols: no strong definition twice"
@@ -412,18 +435,17 @@ stage_ghostty() {
 
 stage_sdk() {
   # Copies the SDK into the repo once, so a sandboxed (safewrap) build can see it.
-  local dst="$WORK_DIR/ios-sdk" src
+  local dst="$WORK_DIR/ios-sdk"
   [ -n "$APPLE_SDK_DIR" ] || return 1
   [ "$APPLE_SDK_STAGED" = 1 ] && return 0
+  [ -n "$APPLE_SIM_SDK_DIR" ] || return 1
   note "staging the Apple SDK into $dst"
+  rm -rf -- "$dst"
   mkdir -p "$dst"
-  for src in "$APPLE_SDK_DIR" "$APPLE_SIM_SDK_DIR"; do
-    [ -n "$src" ] || continue
-    case "$src" in
-      *iPhoneSimulator*) cp -a "$src" "$dst/iPhoneSimulator.sdk" ;;
-      *) cp -a "$src" "$dst/iPhoneOS.sdk" ;;
-    esac
-  done
+  # Hard links cost nothing on the same filesystem; elsewhere it is a copy.
+  cp -al "$APPLE_SDK_DIR" "$dst/iPhoneOS.sdk" 2>/dev/null || { rm -rf -- "$dst/iPhoneOS.sdk"; cp -a "$APPLE_SDK_DIR" "$dst/iPhoneOS.sdk"; }
+  cp -al "$APPLE_SIM_SDK_DIR" "$dst/iPhoneSimulator.sdk" 2>/dev/null || { rm -rf -- "$dst/iPhoneSimulator.sdk"; cp -a "$APPLE_SIM_SDK_DIR" "$dst/iPhoneSimulator.sdk"; }
+  printf '%s\n' "$APPLE_SDK_DIR" >"$dst/.source"
   APPLE_SDK_DIR="$dst/iPhoneOS.sdk"
   APPLE_SIM_SDK_DIR="$dst/iPhoneSimulator.sdk"
   APPLE_SDK_STAGED=1
@@ -469,7 +491,21 @@ PLIST
 
 # --------------------------------------------------------------------- build --
 
-mkdir -p "$OUT_DIR" "$WORK_DIR"
+if [ "$STAGE_SDK" = 2 ]; then
+  # Stage and stop, whatever happens: a caller outside the sandbox relies on
+  # this never going on to build.
+  [ -n "$APPLE_SDK_DIR" ] || die "nothing to stage: ${APPLE_SDK_MISSING:-no Apple SDK found}"
+  [ -n "$APPLE_SIM_SDK_DIR" ] || die "nothing to stage: $APPLE_SDK_MISSING"
+  if [ "$APPLE_SDK_STAGED" = 0 ]; then
+    mkdir -p "$WORK_DIR"
+    stage_sdk || die "cannot stage the Apple SDK"
+  fi
+  echo "staged: $APPLE_SDK_DIR"
+  exit 0
+fi
+
+# A dry run creates nothing (verification needs the scratch dir for mktemp).
+[ "$DRY_RUN" = 1 ] || mkdir -p "$OUT_DIR" "$WORK_DIR"
 
 if [ "$VERIFY_ONLY" = 1 ]; then
   failed=0
@@ -518,12 +554,13 @@ if [ "$need_ios" = 1 ]; then
   fi
 fi
 
-if [ "$STAGE_SDK" != 0 ] && [ -n "$APPLE_SDK_DIR" ] && [ "$APPLE_SDK_STAGED" = 0 ]; then
+if [ "$STAGE_SDK" = 1 ] && [ "$need_ios" = 1 ] && [ -n "$APPLE_SDK_DIR" ] && [ "$APPLE_SDK_STAGED" = 0 ]; then
   stage_sdk || warn "cannot stage the Apple SDK"
-  [ "$STAGE_SDK" = 2 ] && { echo "staged: $APPLE_SDK_DIR"; exit 0; }
 fi
 
-if [ "${#BLOCKED[@]}" -eq 0 ]; then
+# Stage the sources whenever one requested target can still build: a blocked
+# iOS target must not leave an Android build without (or with stale) sources.
+if [ "${#BLOCKED[@]}" -lt "${#REQUESTED[@]}" ]; then
   stage_ghostty
 fi
 
