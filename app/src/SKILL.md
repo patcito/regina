@@ -91,6 +91,10 @@ the same tab. Give `direction` or `target`, not both. Focus stays with the same 
 herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
 ```
 
+`tab.overview` shows every tab of every space as live pictures, for the person to
+pick one (`--open false` closes it). It doesn't change anything; don't open it to
+find a tab yourself: use `ls`.
+
 `terminal.select_all {terminal?}` selects a terminal's whole screen and scrollback,
 ready for `terminal.copy`. Without a target it follows keyboard focus. In vim and
 other alternate-screen apps, it selects only that screen. Cmd+A runs it on macOS;

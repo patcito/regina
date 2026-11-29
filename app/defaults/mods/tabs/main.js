@@ -59,6 +59,18 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
+  // The hover preview follows the pointer: shown for the tab it rests on, gone when it leaves.
+  preview(id, bounds) {
+    if (bounds) {
+      if (this.previewing === id) return;
+      this.previewing = id;
+      run("tab.preview", { id, at: { x: bounds.x, y: bounds.y + bounds.height } });
+    } else if (this.previewing === id) {
+      this.previewing = null;
+      run("tab.preview", {});
+    }
+  }
+
   // The side panel is remembered per space: switching shows that space's choice
   // (closed if it never had one), and opening or closing it records it.
   syncPanel(space, panel, body, enabled) {
@@ -110,7 +122,10 @@ export default class Tabs extends View {
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        // Another tab shows a live picture of itself below once the pointer rests on it (Herdr waits 400 ms).
+        .on_mouse_move(e => { if (!c.active && e.bounds) this.preview(c.id, e.bounds); })
+        .on_hover(hovered => { if (!hovered) this.preview(c.id, null); })
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.preview(c.id, null); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });

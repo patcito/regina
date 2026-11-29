@@ -618,6 +618,15 @@ The main ones:
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
+  `tab.overview {open?}` (`ctrl-shift-a`, Mac `cmd-shift-a`; palette "Tab overview")
+  shows every tab of every space as a live picture of its panes, grouped under
+  its space's name and titled with what its focused pane runs and where
+  (`~/src/web: pnpm dev - pnpm`); a click, or the arrows and Enter, shows that
+  tab, Escape or a click beside the pictures closes it. A tab bar's hover
+  preview is `tab.preview {id, at}`: call it when the pointer enters a tab (at:
+  the tab's bottom left in window px, from a mouse event's `bounds`), and
+  `tab.preview {}` when it leaves; the picture shows after 400 ms. The shipped
+  tab bar does this.
 - New spaces and tabs are shown at once. `focus: false` on `space.new` or
   `tab.new` keeps the shown space and the target space's selected tab (with no
   space shown, the new space is shown), for work the person looks at later;
