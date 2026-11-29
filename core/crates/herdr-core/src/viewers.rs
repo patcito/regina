@@ -53,6 +53,13 @@ pub struct Viewer {
     since_ms: u64,
 }
 
+impl Viewer {
+    /// Has its first paint and no repaint owed: nothing it needs is waiting on the screen.
+    pub(crate) fn settled(&self) -> bool {
+        !self.repaint_pending && !self.recovering
+    }
+}
+
 impl Display {
     /// Answer the program's color and cell-size queries with these facts.
     pub(crate) fn apply(&self, screen: &mut ghostty_vt::Terminal) {
@@ -94,7 +101,7 @@ impl Core {
             ));
         }
         let channel = conn.new_channel();
-        let recovering = st.screens[&id].continuation().is_none();
+        let recovering = st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
         st.viewers.entry(id).or_default().push(Viewer {
             conn: conn.clone(),
             channel,
@@ -177,6 +184,8 @@ impl Core {
     /// Program output: through the relay to the screen and every viewer,
     /// then whatever status or title it reported.
     pub fn output(self: &Arc<Self>, st: &mut State, id: u32, bytes: &[u8]) {
+        // Output is what brings a parked screen back; nothing else needs it in memory.
+        self.unpark(st, id);
         self.resume_output(st, id, bytes, crate::runtime::now_ms());
         st.last_output.insert(id, Instant::now());
         *st.output_seq.entry(id).or_default() += 1;
@@ -251,7 +260,7 @@ impl Core {
         }
         if !behind.is_empty() {
             let paint = first_paint(st, id, 0);
-            let recovering = st.screens[&id].continuation().is_none();
+            let recovering = st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
             for (index, pty_state) in behind {
                 let v = &mut viewers[index];
@@ -633,6 +642,11 @@ impl Core {
         if !st.screens.contains_key(&id) {
             return;
         }
+        // A parked screen stays parked unless the program must hear of a change.
+        self.unpark_for(st, id, (cols, rows), display.as_ref());
+        if st.screens.is_parked(id) {
+            return;
+        }
         self.apply_display(st, id, display.as_ref());
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
         if (rec.cols, rec.rows) == (cols, rows) || cols == 0 || rows == 0 {
@@ -679,7 +693,7 @@ impl Core {
             return;
         }
         let paint = first_paint(st, id, 0);
-        let recovering = st.screens[&id].continuation().is_none();
+        let recovering = st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
             v.conn.with(|out| {
                 out.data(v.channel, &paint);
@@ -708,7 +722,7 @@ impl Core {
 
 /// DA1 must follow already queued viewer answers, even after their relay wait ended.
 /// Prompt queries and other screen replies remain immediate.
-fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
+pub(crate) fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
     let mut now = Vec::with_capacity(replies.len());
     let mut i = 0;
     while i < replies.len() {
@@ -735,7 +749,7 @@ fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
 pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
     #[cfg(test)]
     tests::PAINTS.with(|n| n.set(n.get() + 1));
-    let screen = &st.screens[&id];
+    let screen = st.screens.view(id, Some(history as u64)).expect("a live or parked screen");
     let mut paint = paint_state(st, id, screen.paint(history));
     if let Some(continuation) = screen.continuation() {
         paint.extend(continuation);

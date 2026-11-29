@@ -330,3 +330,59 @@ fn styled_text_matches_plain_text_line_for_line_and_keeps_styles_per_line() {
     );
     assert!(styled.iter().all(|l| !l.contains('\r')));
 }
+
+#[test]
+fn a_streamed_snapshot_restores_screen_history_modes_facts_and_half_a_sequence() {
+    let mut t = Terminal::new(30, 4, 1 << 20);
+    for i in 0..50 {
+        t.write(format!("\x1b[32mline {i}\x1b[0m\r\n").as_bytes());
+    }
+    t.write(b"\x1b]2;parked\x07\x1b[?2004h\x1b[?1h\x1b[>1u\x1b[?1000h\x1b[?1006h");
+    t.set_xtversion("hc test");
+    t.set_display(Some([1, 2, 3]), Some([250, 250, 250]), Some([4, 5, 6]), Some((7, 14)));
+    t.write(b"\x1b[3"); // half a sequence: the snapshot must carry it
+    let mut bytes = Vec::new();
+    t.encode_to(&mut bytes).unwrap();
+    let facts = t.facts();
+    let mut back = Terminal::decode_from(&mut bytes.as_slice(), &facts, None).unwrap();
+    assert!(back.take_responses().is_empty(), "restoring tells the program nothing");
+    assert_eq!(back.plain_text(), t.plain_text());
+    assert_eq!(back.screen_rows(), t.screen_rows());
+    assert_eq!(back.title(), "parked");
+    assert_eq!(back.continuation(), t.continuation());
+    for mode in [2004, 1, 1000, 1006] {
+        assert!(back.dec_mode(mode), "mode {mode}");
+    }
+    assert_eq!(back.encode_key(5, 2, "", 'c' as u32), t.encode_key(5, 2, "", 'c' as u32), "kitty keyboard");
+    assert_eq!(back.wheel(true), t.wheel(true), "mouse mode and cell size");
+    assert_eq!(back.facts(), facts);
+    let mut finished = Terminal::decode_from(&mut bytes.as_slice(), &facts, None).unwrap();
+    finished.write(b"1mred");
+    assert!(finished.plain_text().contains("red") && !finished.plain_text().contains("1mred"));
+    for q in [b"\x1b[>q".as_slice(), b"\x1b]11;?\x07", b"\x1b[16t", b"\x1b[?996n"] {
+        t.write(q);
+        back.write(q);
+        assert_eq!(back.take_responses(), t.take_responses(), "answer to {q:?}");
+    }
+}
+
+#[test]
+fn a_partial_restore_has_the_screen_and_only_the_history_asked_for() {
+    let mut t = Terminal::new(20, 3, 64 << 20);
+    for i in 0..20_000 {
+        t.write(format!("line {i}\r\n").as_bytes());
+    }
+    let mut bytes = Vec::new();
+    t.encode_to(&mut bytes).unwrap();
+    let screen = Terminal::decode_from(&mut bytes.as_slice(), &t.facts(), Some(0)).unwrap();
+    assert_eq!(screen.screen_rows(), t.screen_rows());
+    assert!(!screen.plain_text().contains("line 0\n"), "no old history was decoded");
+    let some = Terminal::decode_from(&mut bytes.as_slice(), &t.facts(), Some(10)).unwrap();
+    assert_eq!(some.paint(10), t.paint(10), "a viewer asking for 10 lines gets the same paint");
+    // Cut short or tampered: nothing comes back.
+    assert!(Terminal::decode_from(&mut &bytes[..bytes.len() - 1], &t.facts(), None).is_none());
+    let mut bad = bytes.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    assert!(Terminal::decode_from(&mut bad.as_slice(), &t.facts(), None).is_none());
+}

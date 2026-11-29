@@ -311,6 +311,11 @@ impl Relay {
         (out, Some((n, paint)))
     }
 
+    /// Nothing half-received, held back or awaited: the screen alone has the state.
+    pub fn settled(&self) -> bool {
+        self.held.is_empty() && self.apc.is_none() && !self.waiting && self.behind.is_empty() && self.rewriter.is_idle()
+    }
+
     /// Writes a half-received sequence to the screen (before a snapshot).
     pub fn flush(&mut self, screen: &mut Screen) {
         let rewrote = self.rewriter.take_buffered();

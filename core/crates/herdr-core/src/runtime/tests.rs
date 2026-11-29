@@ -188,7 +188,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
         st.reg = read_state(&successor.paths.state.join("terminals.json")).unwrap();
         st.gates.clear();
         st.relays.clear();
-        st.screens.clear();
+        st.screens = Default::default();
     }
     let (writer, frames) = mpsc::channel();
     let (bye, _) = mpsc::channel();

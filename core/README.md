@@ -103,6 +103,33 @@ Reverse sends allow at least the default 60-second draft hold.
 A parent configured above 60 seconds can still outwait a child configured below
 that parent's limit and cause its reverse send to time out.
 
+## Parked terminals
+
+A terminal whose program prints nothing for a minute parks: the core writes its
+whole screen state (screen, scrollback, modes, cursor, title, colors and any
+unfinished escape sequence) to `parked/` in its state folder, compressed and
+sealed (ChaCha20-Poly1305, files 0600) with a key that only lives in that core's
+memory, and frees it. The program's next output brings it back. Typing,
+`hc read` and attaching read the file and leave it parked, and a viewer's colors
+reach the program from it too. A viewer that resizes the terminal brings it back,
+since its screen must reflow. Reading a full-screen app's history scrolls the app, and
+its redraw brings it back too.
+
+```toml
+park_after = 60 # seconds of quiet before a terminal parks; 0 turns parking off
+```
+
+Unparking restores the full snapshot before the program's next output is
+shown. Large retained histories can delay that output and other core requests
+during the restore. Use a smaller `history_mb` or set `park_after = 0` when
+this delay outweighs the benefit of parking.
+
+A terminal showing Kitty images does not park (snapshots do not carry images),
+nor one waiting on a reply or an image answer. `hc server restart` hands parked
+screens to the next core the way it hands live ones. A core that crashes takes
+its key with it: the next one rebuilds those screens from the holder's last 1 MB
+of output, as it does live ones, and reports `screen: inexact`.
+
 ## Agents run agents
 
 Give an agent `hc --skill`. It prints the agent docs in one read, including how to delegate, wait, report back, and clean up.
