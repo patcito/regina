@@ -264,6 +264,9 @@ hc exec --on vps --cwd /srv/app git diff    # short command, exact output, no te
 hc file read --on vps /srv/app/src/x.rs --offset 200 --limit 100
 hc file edit --on vps /srv/app/src/x.rs --old 'exact text' --new 'replacement'
 hc file write --on vps /srv/app/src/y.rs < content.txt
+hc file read --bytes --on vps /srv/app/dist.tar.gz > dist.tar.gz   # any bytes, any size
+hc cp vps:/srv/app/logs/app.log ./          # download (a folder keeps the name)
+hc cp build.zip vps:/tmp/build.zip          # upload; machine:path to machine:path works too
 ```
 
 `exec` ends the command and everything it started after 60 s by default
@@ -275,6 +278,14 @@ file and create parent folders. Edits require the old text exactly once;
 text rewriting needed: only the edit travels.
 Remote paths start at that machine's home unless you set `--cwd`; local
 paths start at your current folder. Prefer explicit paths for remote work.
+`file read` without `--bytes` is text only (`not_text` otherwise, at most 8 MB).
+`--bytes` and `cp` carry any file in 1 MB pieces, `cp` up to 4 GB. The copy lands
+whole or not at all, keeps an existing file's mode, and fails with `changed`
+if the source changes while it is copied. A `cp` side is `machine:path` (as with
+scp, one-letter names too) or a path here; write `./a:b` for a local name with a
+colon. On Windows `C:\x` is a drive unless a machine is called `C`. Pieces of a
+copy that failed where its cleanup could not reach are removed on restart
+or after ten minutes of inactivity (longer if configured for slow links).
 
 ### Ports a terminal listens on
 

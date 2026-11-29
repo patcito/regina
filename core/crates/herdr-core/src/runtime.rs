@@ -386,6 +386,7 @@ impl Core {
         self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).collect());
         crate::exec::sweep_leftovers(&self.paths.state);
         crate::put::sweep(&self.paths.state);
+        crate::files::stages::sweep(&self.paths.state, None);
         self.prune(&mut st);
         self.save(&st);
         Ok(())

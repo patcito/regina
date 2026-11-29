@@ -171,6 +171,15 @@ methods! { Ctx<'_>;
     "file.read" => file_read, FileReadParams => FileReadResult,
         "Read a text file here or on a machine (`on`): lines from `offset`, at most `limit` and 8 MB, and how many it has.",
         errors ["invalid_params", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update"];
+    "file.read_bytes" => file_read_bytes, crate::files::FileReadBytesParams => crate::files::FileBytesResult,
+        "Read any file here or on a machine (`on`) as bytes, a piece at a time: from byte `offset`, at most `limit` and 1 MB, base64, with its size and change time so a reader in pieces sees whether it changed.",
+        errors ["invalid_params", "not_found", "io", "machine_unknown", "unavailable", "needs_update"];
+    "file.write_bytes" => file_write_bytes, crate::files::FileWriteBytesParams => FileResult,
+        "Write a file here or on a machine (`on`) in pieces of at most 1 MB under the caller's `transfer` name, each at exactly the bytes so far (0 starts over). The last piece swaps it in whole, as file.write does; `abort` removes what came.",
+        errors ["invalid_params", "io", "machine_unknown", "unavailable", "needs_update"];
+    "file.copy" => crate::copy::file_copy, crate::copy::FileCopyParams => crate::copy::FileCopyResult,
+        "Copy a file of any kind and size (at most 4 GB) from here or a machine to here or a machine, in pieces through this core. It lands whole or not at all; a source that changes meanwhile is an error. A destination ending in `/` is a folder.",
+        errors ["invalid_params", "not_found", "io", "too_big", "changed", "machine_unknown", "unavailable", "needs_update"];
     "file.write" => file_write, FileWriteParams => FileResult,
         "Write a file here or on a machine (`on`), making missing folders. Swapped in whole: a reader sees old or new, never half. An existing file keeps its mode; a symlink is followed.",
         errors ["invalid_params", "io", "machine_unknown", "unavailable", "needs_update"];
@@ -547,6 +556,20 @@ fn from_afar(core: Ctx<'_>) -> bool {
 async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
     let afar = from_afar(core);
     blocking(move || crate::files::read(p, afar)).await
+}
+
+async fn file_read_bytes(
+    core: Ctx<'_>,
+    p: crate::files::FileReadBytesParams,
+) -> Result<crate::files::FileBytesResult, RpcError> {
+    let afar = from_afar(core);
+    blocking(move || crate::files::read_bytes(p, afar)).await
+}
+
+async fn file_write_bytes(core: Ctx<'_>, p: crate::files::FileWriteBytesParams) -> Result<FileResult, RpcError> {
+    let afar = from_afar(core);
+    let state = core.paths.state.clone();
+    blocking(move || crate::files::write_bytes(&state, p, afar)).await
 }
 
 async fn file_write(core: Ctx<'_>, p: FileWriteParams) -> Result<FileResult, RpcError> {

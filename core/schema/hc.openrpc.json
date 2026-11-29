@@ -382,6 +382,95 @@
         },
         "type": "object"
       },
+      "FileAt": {
+        "description": "A file here or on a machine.",
+        "properties": {
+          "cwd": {
+            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The file: absolute, or from `cwd`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "FileBytesResult": {
+        "properties": {
+          "bytes": {
+            "description": "How many bytes `data` holds.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "data": {
+            "description": "The bytes, base64.",
+            "type": "string"
+          },
+          "eof": {
+            "description": "Nothing after these bytes.",
+            "type": "boolean"
+          },
+          "modified_ms": {
+            "description": "When it last changed (ms since the epoch; 0 when unknown): a reader in\npieces checks it stays the same.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "size": {
+            "description": "The file's size now.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "offset",
+          "bytes",
+          "size",
+          "modified_ms",
+          "eof"
+        ],
+        "type": "object"
+      },
+      "FileCopyResult": {
+        "properties": {
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "The file written, absolute, on its machine.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "bytes"
+        ],
+        "type": "object"
+      },
       "FileReadResult": {
         "properties": {
           "first": {
@@ -5018,6 +5107,345 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/FileReadResult"
+        }
+      }
+    },
+    {
+      "description": "Read any file here or on a machine (`on`) as bytes, a piece at a time: from byte `offset`, at most `limit` and 1 MB, base64, with its size and change time so a reader in pieces sees whether it changed.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "file.read_bytes",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "At most this many bytes (default and most: 1 MB).",
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "description": "At most this many bytes (default and most: 1 MB).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The first byte to give, from 0.",
+          "name": "offset",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "The first byte to give, from 0.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The file: absolute, or from `cwd`.",
+          "name": "path",
+          "required": true,
+          "schema": {
+            "description": "The file: absolute, or from `cwd`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileBytesResult"
+        }
+      }
+    },
+    {
+      "description": "Write a file here or on a machine (`on`) in pieces of at most 1 MB under the caller's `transfer` name, each at exactly the bytes so far (0 starts over). The last piece swaps it in whole, as file.write does; `abort` removes what came.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "file.write_bytes",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Give it up: what came is removed.",
+          "name": "abort",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Give it up: what came is removed.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The bytes, base64; at most 1 MB raw.",
+          "name": "data",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The bytes, base64; at most 1 MB raw.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The last piece: the file is swapped in whole.",
+          "name": "last",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "The last piece: the file is swapped in whole.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Where these bytes go: exactly the bytes received so far (0 starts over).",
+          "name": "offset",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "Where these bytes go: exactly the bytes received so far (0 starts over).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The file: absolute, or from `cwd`.",
+          "name": "path",
+          "required": true,
+          "schema": {
+            "description": "The file: absolute, or from `cwd`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The caller's name for this write, 16 to 64 hex characters: its pieces\ngather beside the file under it.",
+          "name": "transfer",
+          "required": true,
+          "schema": {
+            "description": "The caller's name for this write, 16 to 64 hex characters: its pieces\ngather beside the file under it.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileResult"
+        }
+      }
+    },
+    {
+      "description": "Copy a file of any kind and size (at most 4 GB) from here or a machine to here or a machine, in pieces through this core. It lands whole or not at all; a source that changes meanwhile is an error. A destination ending in `/` is a folder.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "too_big"
+          },
+          "message": "too_big"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "changed"
+          },
+          "message": "changed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "file.copy",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The file to copy.",
+          "name": "from",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/FileAt",
+            "description": "The file to copy."
+          }
+        },
+        {
+          "description": "Where it goes. A path ending in `/` is a folder: the file keeps its name there.",
+          "name": "to",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/FileAt",
+            "description": "Where it goes. A path ending in `/` is a folder: the file keeps its name there."
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileCopyResult"
         }
       }
     },

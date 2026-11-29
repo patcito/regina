@@ -95,6 +95,13 @@ enum Cmd {
     },
     /// Who you are, the core you reach, and how (--on: a machine's).
     Whoami(crate::api::WhoamiParams),
+    /// Copy a file of any kind between here and machines: hc cp vps:/srv/app.log ./ (a side is machine:path or a path here).
+    Cp {
+        /// The file: `machine:path`, or a path here.
+        from: String,
+        /// Where it goes; ending in `/`, a folder that keeps its name.
+        to: String,
+    },
     /// Start, stop or inspect the core.
     Server {
         #[command(subcommand)]
@@ -727,6 +734,17 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Whoami(p) => whoami(call("server.whoami", to(&p))?),
         Cmd::Machine { action } => machine(&paths, action, call)?,
+        Cmd::Cp { from, to } => {
+            let drives = crate::platform::drive_letters();
+            // Only a one-letter prefix where drives exist needs the machines' names.
+            let ask = drives && [&from, &to].iter().any(|s| machine_prefix(s).is_some_and(|m| m.len() == 1));
+            let machines = if ask { call("machine.list", json!({}))? } else { json!({}) };
+            let known = |m: &str| machines["machines"].as_array().into_iter().flatten().any(|x| x["name"] == m);
+            let (from, to) = (side(&from, drives, &known), side(&to, drives, &known));
+            let r = call("file.copy", json!({"from": from, "to": to}))?;
+            let human = format!("copied {} bytes to {}", r["bytes"], r["path"].as_str().unwrap_or_default());
+            Out { json: r, human }
+        }
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -949,6 +967,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("file read", "file.read"),
     ("file write", "file.write"),
     ("file edit", "file.edit"),
+    ("file read", "file.read_bytes"),
+    ("cp", "file.copy"),
     ("events", "events.subscribe"),
     ("clients", "server.clients"),
     ("templates", "templates.list"),
@@ -974,6 +994,7 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_chunk",
     "terminal.put_finish",
     "terminal.put_abort",
+    "file.write_bytes",
 ];
 
 #[cfg(test)]

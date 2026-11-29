@@ -252,3 +252,18 @@ fn whoami_reads_ssh_connection_and_names_each_hop() {
         "QUIC to 100.64.0.7:7777 (vps), certificate sha256 ab"
     );
 }
+
+#[test]
+fn cp_sides_name_machines_as_scp_and_drives_only_where_there_are_drives() {
+    let none = |_: &str| false;
+    let r = |m: &str| m == "r";
+    let on = |text: &str, drives: bool, known: &dyn Fn(&str) -> bool| {
+        let at = side(text, drives, known);
+        (at.on, at.path)
+    };
+    assert_eq!(on("r:/srv/x", false, &none), (Some("r".into()), "/srv/x".into()), "a one-letter alias");
+    assert_eq!(on("vps:x", false, &none), (Some("vps".into()), "x".into()));
+    assert_eq!(on("./a:b", false, &none), (None, "./a:b".into()));
+    assert_eq!(on("C:\\x", true, &none), (None, "C:\\x".into()), "a drive");
+    assert_eq!(on("r:/srv/x", true, &r), (Some("r".into()), "/srv/x".into()), "a machine called r beats the drive");
+}

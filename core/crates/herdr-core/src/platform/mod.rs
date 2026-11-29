@@ -217,6 +217,11 @@ pub fn writable_by_others(path: &std::path::Path) -> Option<String> {
     }
 }
 
+/// Whether `X:` at the start of a path can be a drive (Windows).
+pub fn drive_letters() -> bool {
+    cfg!(windows)
+}
+
 /// Whether foreground observations can distinguish a shell from its jobs.
 pub fn foreground_tracks_jobs() -> bool {
     cfg!(unix)
