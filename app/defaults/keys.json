@@ -58,7 +58,7 @@
     "ctrl-shift-w": "tab.close",
     "ctrl-shift-x": "pane.close",
     "ctrl-shift-z": "pane.zoom",
-    "ctrl-shift-g": "pane.float",
+    "ctrl-shift-u": "pane.float",
     "ctrl-shift-d": "pane.dock",
     "ctrl-shift-m": "float.minimize",
     "ctrl-shift-r": "float.restore",
