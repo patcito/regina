@@ -21,7 +21,8 @@ pub(super) fn frame(line: &Line, channel: u32, kind: u8, payload: Vec<u8>) {
     let accepted = match kind {
         wire::DATA if !payload.is_empty() => tunnel.give(payload),
         wire::CLOSE => tunnel.give(Vec::new()), // the remote service's EOF
-        wire::CREDIT if let Ok(bytes) = <[u8; 4]>::try_from(payload.as_slice()) => {
+        wire::CREDIT => {
+            let Ok(bytes) = <[u8; 4]>::try_from(payload.as_slice()) else { return };
             tunnel.grant(u32::from_le_bytes(bytes) as usize);
             true
         }

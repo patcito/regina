@@ -43,18 +43,15 @@ pub struct Inbox {
 
 pub struct Flow {
     waiting: AtomicUsize,
-    credit: AtomicUsize,
+    credit: Mutex<usize>,
     granted: Notify,
 }
 
 impl Tunnel {
     pub fn new() -> (Tunnel, Inbox) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let flow = Arc::new(Flow {
-            waiting: AtomicUsize::new(0),
-            credit: AtomicUsize::new(wire::WINDOW),
-            granted: Notify::new(),
-        });
+        let flow =
+            Arc::new(Flow { waiting: AtomicUsize::new(0), credit: Mutex::new(wire::WINDOW), granted: Notify::new() });
         let (keep_alive, cancelled) = oneshot::channel();
         let tunnel = Tunnel { tx, flow: flow.clone(), eof: AtomicBool::new(false), _keep_alive: keep_alive };
         (tunnel, Inbox { rx, flow, cancelled })
@@ -75,9 +72,10 @@ impl Tunnel {
 
     /// CREDIT never sits behind a stalled write to the local socket.
     pub fn grant(&self, bytes: usize) {
-        let _ = self.flow.credit.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |credit| {
-            Some(credit.saturating_add(bytes).min(wire::WINDOW))
-        });
+        {
+            let mut credit = lock(&self.flow.credit);
+            *credit = credit.saturating_add(bytes).min(wire::WINDOW);
+        }
         self.flow.granted.notify_one();
     }
 }
@@ -85,7 +83,7 @@ impl Tunnel {
 impl Flow {
     pub async fn room(&self) -> usize {
         loop {
-            let credit = self.credit.load(Ordering::Relaxed);
+            let credit = *lock(&self.credit);
             if credit > 0 {
                 return credit.min(CHUNK);
             }
@@ -94,7 +92,7 @@ impl Flow {
     }
 
     pub fn spent(&self, bytes: usize) {
-        self.credit.fetch_sub(bytes, Ordering::Relaxed);
+        *lock(&self.credit) -= bytes;
     }
 }
 
