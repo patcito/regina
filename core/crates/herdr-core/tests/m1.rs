@@ -851,3 +851,28 @@ fn an_hc_on_path_that_cannot_run_does_not_count() {
     let out = text(&s, &t);
     assert!(out.contains(&format!("hc {}", env!("CARGO_PKG_VERSION"))), "this build's hc goes first: {out}");
 }
+
+#[test]
+fn an_hc_on_a_relative_path_is_resolved_from_the_terminal_folder() {
+    let s = Session::new();
+    s.json(&["server", "status"]);
+    let bin = s.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(BIN, bin.join("hc")).unwrap();
+    let path = "bin:/usr/bin:/bin";
+    let started = s.connect().call(
+        1,
+        "terminal.run",
+        serde_json::json!({
+            "cwd": s.root,
+            "argv": ["sh", "-c", "command -v hc; hc --version; echo PATH=\"$PATH\"; sleep 100"],
+            "env": {"PATH": path},
+        }),
+    );
+    let terminal = started["result"]["address"].as_str().unwrap();
+    wait_text(&s, terminal, "PATH=");
+    let out = text(&s, terminal);
+    let found = bin.join("hc");
+    assert!(out.lines().any(|line| line == "bin/hc" || found.to_str() == Some(line)), "{out}");
+    assert!(out.lines().any(|line| line == format!("PATH={path}")), "{out}");
+}

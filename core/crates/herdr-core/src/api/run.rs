@@ -225,13 +225,20 @@ pub(crate) fn terminal_env(
     }
     // `hc` works in every terminal: this build's, unless PATH already has one.
     static HC_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let dir =
-        HC_DIR.get_or_init(|| crate::client::exe().and_then(|exe| crate::platform::hc_dir(&exe, &core.paths.state)));
+    static HC_EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let exe = HC_EXE.get_or_init(crate::client::exe);
+    let dir = HC_DIR.get_or_init(|| exe.as_ref().and_then(|exe| crate::platform::hc_dir(exe, &core.paths.state)));
     if let Some(dir) = dir {
         let key = env.keys().find(|k| crate::platform::environment_key_eq(k.as_ref(), "PATH")).cloned();
         let key = key.unwrap_or_else(|| "PATH".into());
-        if let Some(path) = path_with_hc(env.get(&key).map(String::as_str), dir, crate::platform::has_hc) {
+        let has_hc = |folder: &std::path::Path| crate::platform::has_hc(&std::path::Path::new(cwd).join(folder));
+        if let Some(path) = path_with_hc(env.get(&key).map(String::as_str), dir, has_hc) {
             env.insert(key, path);
+        }
+        #[cfg(windows)]
+        if let Some(exe) = exe.as_ref().and_then(|path| path.to_str()) {
+            env.retain(|key, _| !key.eq_ignore_ascii_case(crate::platform::HC_SHIM_EXE));
+            env.insert(crate::platform::HC_SHIM_EXE.into(), exe.into());
         }
     }
     (env, scope)
@@ -244,7 +251,7 @@ pub(crate) fn path_with_hc(
     has_hc: impl Fn(&std::path::Path) -> bool,
 ) -> Option<String> {
     let folders: Vec<std::path::PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
-    if folders.iter().any(|f| !f.as_os_str().is_empty() && has_hc(f)) {
+    if folders.iter().any(|f| has_hc(f)) {
         return None;
     }
     let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(folders)).ok()?;

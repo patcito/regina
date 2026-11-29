@@ -838,6 +838,11 @@ impl Process {
     }
 }
 
+pub(crate) const HC_SHIM_EXE: &str = "HC_CLI_EXE";
+/// Read the target from the Unicode environment. Keeping the path out of the
+/// batch source avoids code-page conversion and literal percent expansion.
+pub(super) const HC_SHIM: &str = "@setlocal DisableDelayedExpansion\r\n@\"%HC_CLI_EXE%\" %*\r\n";
+
 /// `program` as Windows starts it: found on PATH with PATHEXT, batch files
 /// through cmd (npm installs agents as `.cmd` shims).
 fn command_line(argv: &[String], env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
@@ -1250,5 +1255,31 @@ pub mod console {
             }
             Some(buf[..got as usize].to_vec())
         }
+    }
+}
+
+#[cfg(test)]
+mod hc_shim_tests {
+    use super::*;
+
+    #[test]
+    fn the_hc_shim_accepts_paths_with_percent_signs_and_non_ascii() {
+        let root = crate::test_tmp().join(format!("hc-shim-{}", super::super::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = root.join("state");
+        let target = root.join("hérdr %HC_UNDEFINED_TEST_VARIABLE%.exe");
+        let cmd = std::env::var_os("ComSpec").expect("cmd.exe path");
+        std::fs::copy(&cmd, &target).unwrap();
+        let bin = super::super::hc_dir(&target, &state).unwrap();
+        let out = Command::new(cmd)
+            .args(["/d", "/c", "hc", "/d", "/c", "echo", "shim-ready"])
+            .env("PATH", bin)
+            .env("PATHEXT", ".CMD")
+            .env(HC_SHIM_EXE, &target)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shim-ready");
     }
 }

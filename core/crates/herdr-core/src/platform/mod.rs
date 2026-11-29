@@ -94,7 +94,6 @@ pub fn logout_linger() -> (Option<bool>, Option<String>) {
     }
 }
 
-/// The file name `hc` has here.
 /// The names `hc` can have in a folder on PATH, the first being the one
 /// [`hc_dir`] writes. Windows: a `.cmd` shim, since a copy of the binary would
 /// not find the ConPTY files beside the real one.
@@ -106,8 +105,7 @@ pub fn has_hc(dir: &std::path::Path) -> bool {
         let Ok(meta) = std::fs::metadata(dir.join(name)) else { return false };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            meta.is_file() && unix::is_executable(&dir.join(name))
         }
         #[cfg(windows)]
         {
@@ -118,7 +116,7 @@ pub fn has_hc(dir: &std::path::Path) -> bool {
 
 /// A folder whose `hc` runs this build: its own folder when that has one,
 /// else `<state>/bin`, holding a link to it (Unix) or a `hc.cmd` that runs it
-/// (Windows), rewritten when the build's path changes.
+/// (Windows).
 pub fn hc_dir(exe: &std::path::Path, state: &std::path::Path) -> Option<std::path::PathBuf> {
     let dir = exe.parent()?;
     if exe.file_name().is_some_and(|n| HC.iter().any(|h| n == *h)) || has_hc(dir) {
@@ -129,16 +127,14 @@ pub fn hc_dir(exe: &std::path::Path, state: &std::path::Path) -> Option<std::pat
     #[cfg(unix)]
     let current = std::fs::read_link(&shim).ok().as_deref() == Some(exe);
     #[cfg(windows)]
-    let body = format!("@\"{}\" %*\r\n", exe.display());
-    #[cfg(windows)]
-    let current = std::fs::read_to_string(&shim).ok().as_deref() == Some(body.as_str());
+    let current = std::fs::read_to_string(&shim).ok().as_deref() == Some(windows::HC_SHIM);
     if !current {
         std::fs::create_dir_all(&bin).ok()?;
         let tmp = bin.join(format!(".hc-{}", random_hex()));
         #[cfg(unix)]
         std::os::unix::fs::symlink(exe, &tmp).ok()?;
         #[cfg(windows)]
-        std::fs::write(&tmp, &body).ok()?;
+        std::fs::write(&tmp, windows::HC_SHIM).ok()?;
         std::fs::rename(&tmp, &shim).inspect_err(|_| drop(std::fs::remove_file(&tmp))).ok()?;
     }
     Some(bin)
@@ -336,6 +332,8 @@ pub fn monitor_host_shutdown() -> impl Sized {
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::HC_SHIM_EXE;
 #[cfg(windows)]
 pub use windows::*;
 #[cfg(windows)]
