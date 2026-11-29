@@ -679,6 +679,13 @@ The main ones:
   as a tab in that space by default or right/down of the focused pane (which must be in it); without `folder` it asks the person with the `goto` mod,
   which lists that machine's folders as they type, remote ones through herdr-core too,
   starting at the focused terminal's folder; Tab completes, Enter opens; scripts must pass `folder`),
+  `terminal.download {path?, terminal?}` (Download a file… in the palette: copies a file from the
+  terminal's machine, default the focused terminal's, into this computer's Downloads folder through
+  herdr-core, like `hc cp vps:/path ~/Downloads/`, never replacing a file there (a second
+  `report.pdf` becomes `report (1).pdf`). Completed files are published atomically. A relative path starts at that terminal's folder,
+  `~/` at that machine's home; without `path` it asks the person, offering selected text that
+  looks like a path; toasts say when it starts and where it landed; scripts must pass `path`;
+  a terminal on this computer fails: its files are already here),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
   pane or `herdr.space` label; core still applies parent-lifetime rules),
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
@@ -1172,7 +1179,9 @@ for local paths; remote paths retain their source machine. Ordinary clicks
 still work; dropping outside a terminal cancels without pasting.
 A terminal on the source machine receives quoted paths without Enter.
 Local files dropped onto a remote terminal are copied there like an OS file
-drop; local folders and remote paths dropped onto another machine are refused.
+drop; remote files dropped onto a terminal on this computer are downloaded into
+Downloads (`terminal.download`) and their local paths pasted. Local folders, and
+remote paths dropped onto a third machine, are refused.
 Paths containing control characters are rejected, including clipboard files.
 `.on_hover((hovered, cx) => …)` reports pointer entry and exit on buttons
 and other interactive controls too.

@@ -731,6 +731,14 @@ impl TerminalView {
     }
 
     fn dropped_from_mod(&mut self, paths: &herdr_shell::DraggedPaths, window: &mut Window, cx: &mut Context<Self>) {
+        match drag_paths::download_from(paths, &self.address) {
+            Ok(Some(machine)) => {
+                self.focus.focus(window, cx);
+                return self.fetch_here(machine.to_owned(), paths.paths.clone(), cx);
+            }
+            Ok(None) => {}
+            Err(body) => return drag_paths::unavailable(body),
+        }
         match drag_paths::same_machine(paths, &self.address) {
             Ok(same) => {
                 self.focus.focus(window, cx);
@@ -753,6 +761,54 @@ impl TerminalView {
             return self.paste_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()));
         }
         self.put_there(paths, false, cx);
+    }
+
+    /// Downloads another machine's files into this computer's Downloads
+    /// folder (`file.copy`) and pastes their paths here.
+    fn fetch_here(&self, machine: String, paths: Vec<String>, cx: &mut Context<Self>) {
+        static FETCHES: AtomicU64 = AtomicU64::new(1 << 32);
+        let send = FETCHES.fetch_add(1, Ordering::Relaxed);
+        let label = if paths.len() == 1 { "Downloading file…" } else { "Downloading files…" };
+        let done = Rc::new(Cell::new(false));
+        let shown = done.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            if !shown.get() {
+                let _ = this.update(cx, |this, cx| {
+                    this.sending.push((send, label));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        let core = self.grid.borrow().core.clone();
+        cx.spawn(async move |this, cx| {
+            let (here, refused) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (mut here, mut refused) = (Vec::new(), Vec::new());
+                    for p in &paths {
+                        match crate::download::fetch(&core, &machine, p, None) {
+                            Ok(path) => here.push(path),
+                            Err(why) => refused.push((crate::download::name(p).to_owned(), why)),
+                        }
+                    }
+                    (here, refused)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                done.set(true);
+                this.sending.retain(|(s, _)| *s != send);
+                cx.notify();
+                if !here.is_empty() {
+                    this.paste_paths(here);
+                }
+                if let Some((title, body)) = refusal_notice(&refused) {
+                    cx.emit(TerminalEvent::Notice { title: title.replace("send", "download"), body });
+                }
+            });
+        })
+        .detach();
     }
 
     /// Copies files to this terminal's machine (`hc put`) and pastes their
@@ -880,6 +936,11 @@ impl TerminalView {
 
     pub fn selection(&self) -> Option<vt::SelectionPositions> {
         self.grid.borrow().vt.selection_positions()
+    }
+
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        self.grid.borrow().vt.selection_text()
     }
 
     fn selection_changed(&mut self, cx: &mut Context<Self>) {
