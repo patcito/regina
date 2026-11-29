@@ -250,9 +250,7 @@ pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<
         let found = st.machines.iter().find(|m| m.name == p.on).cloned();
         found.ok_or_else(|| crate::machines::unknown(&st.machines, &p.on))?
     };
-    let existing = lock(&core.forwards.0).iter().position(|f| f.machine == m.id && f.port == p.port);
-    if let Some(i) = existing {
-        let v = view(core, &lock(&core.forwards.0)[i]);
+    let existing_reply = |v: ForwardView| -> Result<ForwardAddResult, RpcError> {
         if p.local.is_some_and(|l| l != v.local) {
             return Err(RpcError::new(
                 "taken",
@@ -260,18 +258,30 @@ pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<
                 format!("use it, or hc forward rm {} first", v.local),
             ));
         }
-        return Ok(ForwardAddResult { forward: v, created: false });
+        Ok(ForwardAddResult { forward: v, created: false })
+    };
+    if let Some(v) =
+        lock(&core.forwards.0).iter().find(|f| f.machine == m.id && f.port == p.port).map(|f| view(core, f))
+    {
+        return existing_reply(v);
     }
     // The same number reads best, unless the machine is this host: there that
     // port is its own, and a forward to it with nothing there would reach itself.
     let same = (m.host != core.info.name).then_some(p.port);
     let listener = bind(p.local, same).await?;
     let local = listener.local_addr().map_err(|e| RpcError::internal(e.to_string()))?.port();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let task = tokio::spawn(accept(core.core.clone(), m.id.clone(), local, p.port, listener, connections.clone()));
-    let f = Forward { local, machine: m.id, port: p.port, connections, task: task.abort_handle() };
-    let v = view(core, &f);
-    lock(&core.forwards.0).push(f);
+    let v = {
+        let mut forwards = lock(&core.forwards.0);
+        if let Some(v) = forwards.iter().find(|f| f.machine == m.id && f.port == p.port).map(|f| view(core, f)) {
+            return existing_reply(v);
+        }
+        let connections = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(accept(core.core.clone(), m.id.clone(), local, p.port, listener, connections.clone()));
+        let f = Forward { local, machine: m.id, port: p.port, connections, task: task.abort_handle() };
+        let v = view(core, &f);
+        forwards.push(f);
+        v
+    };
     tell(core, "added", &v);
     Ok(ForwardAddResult { forward: v, created: true })
 }
