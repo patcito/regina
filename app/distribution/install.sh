@@ -92,13 +92,13 @@ if [ "$os" = linux ]; then
   cat > "$data/applications/herdr-app.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Herdr
+Name=Regina
 Comment=Terminals and coding agents that keep running
 Exec=$bin/herdr-app
 Icon=herdr-app
 Terminal=false
 Categories=Development;
-StartupWMClass=herdr-app
+StartupWMClass=regina
 EOF
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data/applications" 2>/dev/null || true
   [ -f "$data/icons/hicolor/icon-theme.cache" ] && gtk-update-icon-cache -f -t "$data/icons/hicolor" >/dev/null 2>&1 || true
