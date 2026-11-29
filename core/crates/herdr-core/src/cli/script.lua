@@ -185,9 +185,9 @@ setmetatable(hc.events, {
 --- or nil and why not.
 function hc.wait_event(filter, timeout)
     local stream = hc.events(filter)
-    local event, why = stream:next(timeout)
+    local event, why, missed = stream:wait(filter, timeout)
     stream:close()
-    return event, why
+    return event, why, missed
 end
 
 -- Runs the script; returns nothing, or the error's kind, message and hint.

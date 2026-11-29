@@ -1,6 +1,6 @@
 //! hc script: Lua over the API, with real terminals and the live event stream.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "script"))]
 
 mod common;
 

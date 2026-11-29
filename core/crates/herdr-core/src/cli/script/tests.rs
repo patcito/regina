@@ -211,3 +211,45 @@ fn falling_behind_reaches_a_stream_whatever_it_selects() {
     );
     assert_eq!(got, json!(["missed", 9, true, "missed", 10]));
 }
+
+#[test]
+fn sleep_rejects_non_finite_and_out_of_range_durations() {
+    let lua = lua_with(Rc::new(Stub::default()));
+    let got = eval(
+        &lua,
+        "local out = {}
+         for _, v in ipairs({math.huge, 1e30, 0/0}) do
+             local ok, err = pcall(hc.sleep, v)
+             out[#out + 1] = {ok, tostring(err):find('out of range') ~= nil}
+         end
+         return out",
+    );
+    assert_eq!(got, json!([[false, true], [false, true], [false, true]]));
+}
+
+#[test]
+fn wait_event_reports_missed_instead_of_returning_it_as_a_match() {
+    let stub = Rc::new(Stub::default());
+    let lua = lua_with(stub.clone());
+    let got = eval(
+        &lua,
+        "local orig = hc.events
+         hc.events = function(filter)
+             local s = orig(filter)
+             s.sub = sub
+             return s
+         end
+         return true",
+    );
+    assert_eq!(got, json!(true));
+    let (tx, rx) = mpsc::channel();
+    tx.send(json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 42, "terminals": []}})).unwrap();
+    stub.senders.borrow_mut().push(tx);
+    lua.globals().set("sub", lua.create_userdata(Sub::new(rx, None)).unwrap()).unwrap();
+    let got = eval(
+        &lua,
+        "local ev, why, missed = hc.wait_event({kind = 'finished'}, 1)
+         return {ev == nil, why, missed.data.seq}",
+    );
+    assert_eq!(got, json!([true, "missed", 42]));
+}

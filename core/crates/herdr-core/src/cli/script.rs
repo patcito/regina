@@ -158,9 +158,18 @@ impl Api for Client {
                 }
             }
         });
-        let reply = rx.recv().map_err(|_| RpcError::new("unavailable", "lost the core", ""))?;
+        let reply = match rx.recv() {
+            Ok(reply) => reply,
+            Err(_) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return Err(RpcError::new("unavailable", "lost the core", ""));
+            }
+        };
         match reply.get("error") {
-            Some(err) => Err(RpcError::from_json(err)),
+            Some(err) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                Err(RpcError::from_json(err))
+            }
             None => Ok((Sub::new(rx, Some(stream)), reply["result"].clone())),
         }
     }
@@ -312,7 +321,14 @@ fn load(lua: &Lua, on: Option<String>, api: Rc<dyn Api>) -> mlua::Result<(Table,
     raw.set(
         "sleep",
         lua.create_function(|_, s: f64| {
-            std::thread::sleep(Duration::from_secs_f64(s.max(0.0)));
+            if !s.is_finite() {
+                return Err(mlua::Error::runtime("sleep duration is out of range"));
+            }
+            let duration = Duration::try_from_secs_f64(s.max(0.0))
+                .ok()
+                .filter(|d| Instant::now().checked_add(*d).is_some())
+                .ok_or_else(|| mlua::Error::runtime("sleep duration is out of range"))?;
+            std::thread::sleep(duration);
             Ok(())
         })?,
     )?;
