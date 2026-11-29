@@ -307,9 +307,10 @@ pub enum EntryKind {
     Link,
 }
 
-/// A `terminal.complete` answer as entries, or `None` when it is not a complete listing.
+/// A `terminal.complete` answer as entries, or `None` when it is not a complete listing
+/// for bash (the only shell whose completion is modelled; zsh, fish and ksh differ).
 pub fn parse_listing(answer: &serde_json::Value) -> Option<Vec<(String, EntryKind)>> {
-    if answer["truncated"].as_bool() != Some(false) {
+    if answer["truncated"].as_bool() != Some(false) || answer["shell"].as_str() != Some("bash") {
         return None;
     }
     answer["entries"]
@@ -326,9 +327,10 @@ pub fn parse_listing(answer: &serde_json::Value) -> Option<Vec<(String, EntryKin
         .collect()
 }
 
-/// Characters readline completes without escaping (and the line model can follow).
+/// Characters readline completes without escaping (and the line model can follow). Not
+/// `@`: bash quotes it in file names and breaks words at it (hostname completion).
 fn completable(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '@' | '%' | ',')
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '%' | ',')
 }
 
 /// A key the predictor can model in `mode`.
@@ -579,6 +581,8 @@ pub struct Predictor {
     /// Directory listings for Tab, by the word's directory part as typed (`""`: the
     /// shell's working directory). `None`: asked, no answer yet. Cleared on Enter.
     listings: std::collections::HashMap<String, Option<Vec<(String, EntryKind)>>>,
+    /// Counts the times `listings` was dropped: an answer asked for before is not this line's.
+    listing_gen: u64,
     /// The remote core cannot list (an older core, no shell in front): no Tab predictions.
     tab_off: bool,
     /// Commands whose Tab was answered differently (programmable completion): not predicted again.
@@ -632,6 +636,7 @@ impl Predictor {
             hist_pos: Some(0),
             hist_saved: Vec::new(),
             listings: std::collections::HashMap::new(),
+            listing_gen: 0,
             tab_off: false,
             no_tab: Vec::new(),
             tab_command: String::new(),
@@ -830,6 +835,7 @@ impl Predictor {
         self.hist_saved.clear();
         // A command may have changed the directory or its files.
         self.listings.clear();
+        self.listing_gen += 1;
     }
 
     /// An unmodelled key or a rollback: the position in the history is unknown until
@@ -1016,19 +1022,26 @@ impl Predictor {
         Some((command, dir.to_string(), base.to_string()))
     }
 
-    /// A directory listing the app should fetch now for a later Tab, once per directory.
-    pub fn listing_wanted(&mut self) -> Option<String> {
+    /// A directory listing the app should fetch now for a later Tab, once per directory,
+    /// with the generation to hand back with the answer. The directory is typed text: it
+    /// is sent only once something typed on this line has echoed (not a silent prompt).
+    pub fn listing_wanted(&mut self) -> Option<(String, u64)> {
         let (_, dir, _) = self.tab_word()?;
-        if self.listings.contains_key(&dir) {
+        if self.listings.contains_key(&dir) || !(self.line_proven || dir.is_empty()) {
             return None;
         }
         self.listings.insert(dir.clone(), None);
-        Some(dir)
+        Some((dir, self.listing_gen))
     }
 
-    /// The remote core's answer for `dir`. `None` (no shell in front, an incomplete or
-    /// failed answer): Tab stays unpredicted in that directory until Enter.
-    pub fn listing(&mut self, dir: String, entries: Option<Vec<(String, EntryKind)>>) {
+    /// The remote core's answer for `dir`, asked for in `generation`. `None` (no shell in
+    /// front, an incomplete or failed answer): Tab stays unpredicted in that directory until
+    /// Enter. An answer asked for before the last Enter is dropped: the working directory
+    /// or the files may have changed since.
+    pub fn listing(&mut self, dir: String, generation: u64, entries: Option<Vec<(String, EntryKind)>>) {
+        if generation != self.listing_gen {
+            return;
+        }
         if let (Some(entries), Some(slot)) = (entries, self.listings.get_mut(&dir)) {
             *slot = Some(entries);
         }
@@ -2560,9 +2573,9 @@ mod tests {
         for (i, (key, out)) in steps.iter().enumerate() {
             let seq = i as u64 + 1;
             p.on_input(seq, key, &live(&vt), now, |c, r| vt.prediction_char(c, r));
-            if let Some(dir) = p.listing_wanted() {
+            if let Some((dir, generation)) = p.listing_wanted() {
                 let entries = listing(&dir);
-                p.listing(dir, entries);
+                p.listing(dir, generation, entries);
             }
             let overlay = p.overlay(&live(&vt));
             vt.write(out);
@@ -3294,7 +3307,7 @@ mod tests {
         screen.reconcile(&mut rig.p);
         rig.ack(RAW);
         // No listing yet: Tab is sent as usual.
-        assert_eq!(rig.p.listing_wanted(), Some(String::new()));
+        assert_eq!(rig.p.listing_wanted(), Some((String::new(), rig.p.listing_gen)));
         assert_eq!(rig.p.listing_wanted(), None, "asked once");
         rig.key("\t", &screen);
         assert!(!rig.p.is_showing());
@@ -3307,8 +3320,8 @@ mod tests {
         screen.echo("git ch");
         screen.reconcile(&mut rig.p);
         rig.ack(RAW);
-        let dir = rig.p.listing_wanted().unwrap();
-        rig.p.listing(dir, Some(vec![("changes.md".into(), EntryKind::File)]));
+        let (dir, generation) = rig.p.listing_wanted().unwrap();
+        rig.p.listing(dir, generation, Some(vec![("changes.md".into(), EntryKind::File)]));
         rig.key("\t", &screen);
         assert!(rig.p.is_showing());
         screen.draw(b"eckout ", "$ git checkout ", 15);
@@ -3355,18 +3368,24 @@ mod tests {
         screen.echo("cd ");
         screen.reconcile(&mut rig.p);
         rig.ack(RAW);
-        let dir = rig.p.listing_wanted().unwrap();
-        rig.p.listing(dir, Some(vec![("src".into(), EntryKind::Dir)]));
+        let (dir, generation) = rig.p.listing_wanted().unwrap();
+        rig.p.listing(dir, generation, Some(vec![("src".into(), EntryKind::Dir)]));
         submit(&mut rig, &mut screen, "");
         assert!(rig.p.listings.is_empty());
     }
 
     #[test]
     fn listing_answers_parse_only_when_complete() {
-        let ok = serde_json::json!({"cwd": "/w", "dir": "", "truncated": false, "entries": [{"name": "a", "kind": "dir"}, {"name": "b", "kind": "file"}, {"name": "c", "kind": "link"}]});
+        let ok = serde_json::json!({"cwd": "/w", "dir": "", "shell": "bash", "truncated": false, "entries": [{"name": "a", "kind": "dir"}, {"name": "b", "kind": "file"}, {"name": "c", "kind": "link"}]});
         assert_eq!(parse_listing(&ok), Some(vec![("a".into(), EntryKind::Dir), ("b".into(), EntryKind::File), ("c".into(), EntryKind::Link)]));
-        let cut = serde_json::json!({"truncated": true, "entries": []});
+        let cut = serde_json::json!({"shell": "bash", "truncated": true, "entries": []});
         assert_eq!(parse_listing(&cut), None);
+        for shell in ["zsh", "fish", "ksh", "dash", "sh"] {
+            let other = serde_json::json!({"shell": shell, "truncated": false, "entries": []});
+            assert_eq!(parse_listing(&other), None, "{shell} completes differently");
+        }
+        let unnamed = serde_json::json!({"truncated": false, "entries": []});
+        assert_eq!(parse_listing(&unnamed), None);
         assert_eq!(parse_listing(&serde_json::json!({})), None);
     }
 
@@ -3441,4 +3460,93 @@ mod tests {
         (b"\x09", b"a/"),
         (b"x", b"x"),
     ];
+
+    /// At the trusted prompt: `line` typed and echoed (the line is proven).
+    fn typed(line: &str) -> (Rig, Screen) {
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in line.chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        screen.echo(line);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        (rig, screen)
+    }
+
+    #[test]
+    fn tab_is_not_predicted_over_names_bash_quotes() {
+        // bash 5.3 answers `ls u<Tab>` with "ser\@host " for a file `user@host`.
+        let (mut rig, screen) = typed("ls u");
+        let (dir, generation) = rig.p.listing_wanted().unwrap();
+        rig.p.listing(dir, generation, Some(vec![("user@host".into(), EntryKind::File)]));
+        rig.key("\t", &screen);
+        assert!(!rig.p.is_showing(), "'@' is quoted by bash");
+        // `ls p<Tab>` with `plus+x`: "lus+x " (recorded), predicted.
+        let (mut rig, screen) = typed("ls p");
+        let (dir, generation) = rig.p.listing_wanted().unwrap();
+        rig.p.listing(dir, generation, Some(vec![("plus+x".into(), EntryKind::File)]));
+        rig.key("\t", &screen);
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap();
+        assert_eq!(o.cells.iter().map(|c| c.ch).collect::<String>(), "lus+x ");
+        // A word with '@' is not completed at all (bash breaks words there).
+        let (mut rig, _) = typed("ssh pe@h");
+        assert_eq!(rig.p.listing_wanted(), None);
+    }
+
+    #[test]
+    fn a_listing_asked_for_before_enter_is_not_used_after_it() {
+        let (mut rig, mut screen) = typed("cd sub");
+        let (dir, old) = rig.p.listing_wanted().unwrap();
+        assert_eq!(dir, "");
+        // Enter: `cd` changes the directory. The next line asks for "" again.
+        submit(&mut rig, &mut screen, "");
+        for k in "ls a".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        screen.echo("ls a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        let (dir, new) = rig.p.listing_wanted().unwrap();
+        assert_eq!(dir, "");
+        assert_ne!(old, new);
+        // The first answer (the old directory) arrives late: dropped.
+        rig.p.listing(String::new(), old, Some(vec![("alpha".into(), EntryKind::File)]));
+        rig.key("\t", &screen);
+        assert!(!rig.p.is_showing(), "a listing of the directory before `cd`");
+    }
+
+    #[test]
+    fn no_typed_directory_is_sent_before_the_line_has_echoed() {
+        // At a remembered prompt the keys show at once, but a program that does not echo
+        // them (a password) must not have them sent anywhere else.
+        let (mut rig, screen) = trusted_prompt();
+        for k in "pw sec/".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        assert!(rig.p.is_showing());
+        assert!(!rig.p.line_proven);
+        assert_eq!(rig.p.listing_wanted(), None, "the directory part is typed text");
+        // Only the working directory, which says nothing typed, may be asked for.
+        let (mut rig, screen) = trusted_prompt();
+        for k in "ls ".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        assert_eq!(rig.p.listing_wanted().map(|(d, _)| d), Some(String::new()));
+    }
+
+    #[test]
+    fn tab_to_a_single_symbolic_link_is_not_predicted() {
+        // Its suffix (`/` or a space) depends on what it points at.
+        let (mut rig, screen) = typed("ls l");
+        let (dir, generation) = rig.p.listing_wanted().unwrap();
+        rig.p.listing(dir, generation, Some(vec![("lnk".into(), EntryKind::Link)]));
+        rig.key("\t", &screen);
+        assert!(!rig.p.is_showing());
+        // Among several matches only the common prefix is inserted: no suffix to guess.
+        let (mut rig, screen) = typed("ls l");
+        let (dir, generation) = rig.p.listing_wanted().unwrap();
+        rig.p.listing(dir, generation, Some(vec![("lnk".into(), EntryKind::Link), ("lnkb".into(), EntryKind::File)]));
+        rig.key("\t", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cells.iter().map(|c| c.ch).collect::<String>(), "nk");
+    }
 }

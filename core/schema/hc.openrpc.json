@@ -159,19 +159,24 @@
             "type": "string"
           },
           "entries": {
-            "description": "Entries of that directory whose names start with the word's last\ncomponent, sorted by name; never `.` or `..`.",
+            "description": "Entries of that directory whose names start with the word's last\ncomponent, sorted by name; never `.` or `..`. A name that is not UTF-8\ncomes with U+FFFD in place of what is not.",
             "items": {
               "$ref": "#/components/schemas/CompleteEntry"
             },
             "type": "array"
           },
+          "shell": {
+            "description": "The foreground shell's name (`bash`, `zsh`, ...): completion differs between shells.",
+            "type": "string"
+          },
           "truncated": {
-            "description": "More entries matched than `entries` holds.",
+            "description": "More entries matched than `entries` holds, or the directory had more\nentries than one answer reads.",
             "type": "boolean"
           }
         },
         "required": [
           "cwd",
+          "shell",
           "dir",
           "entries",
           "truncated"

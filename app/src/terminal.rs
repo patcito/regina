@@ -503,6 +503,10 @@ impl TerminalView {
             g.input.new_attachment();
             let predict = self.address.contains('/') && crate::settings::get().echo_prediction && core.supports_regina_echo();
             g.predictor.attach(predict);
+            if !core.supports_terminal_complete() {
+                // Older cores (herdr 0.1.19, Regina before terminal.complete) are never asked.
+                g.predictor.listing_unsupported();
+            }
             if g.attach_ready {
                 None
             } else {
@@ -869,16 +873,16 @@ impl TerminalView {
         if showing || g.predictor.is_showing() {
             cx.notify();
         }
-        let wanted = g.predictor.listing_wanted().map(|dir| (dir, g.core.clone()));
+        let wanted = g.predictor.listing_wanted().map(|(dir, generation)| (dir, generation, g.core.clone()));
         drop(g);
-        if let Some((dir, core)) = wanted {
-            self.fetch_listing(core, dir, cx);
+        if let Some((dir, generation, core)) = wanted {
+            self.fetch_listing(core, dir, generation, cx);
         }
         self.arm_prediction_expiry(cx);
     }
 
     /// Asks the remote core for the directory a Tab may complete in, ahead of the Tab.
-    fn fetch_listing(&mut self, core: Arc<Core>, dir: String, cx: &mut Context<Self>) {
+    fn fetch_listing(&mut self, core: Arc<Core>, dir: String, generation: u64, cx: &mut Context<Self>) {
         let address = self.address.clone();
         cx.spawn(async move |this, cx| {
             let params = serde_json::json!({"terminal": address, "word": dir});
@@ -889,9 +893,12 @@ impl TerminalView {
             let _ = this.update(cx, |this, _| {
                 let predictor = &mut this.grid.borrow_mut().predictor;
                 match answer {
-                    Ok(r) => predictor.listing(dir, crate::echo_predict::parse_listing(&r)),
-                    Err(e) if format!("{e:#}").contains("unknown method") => predictor.listing_unsupported(),
-                    Err(_) => predictor.listing(dir, None),
+                    Ok(r) => predictor.listing(dir, generation, crate::echo_predict::parse_listing(&r)),
+                    // A relay to a core without it: not asked again on this attachment.
+                    Err(e) if crate::hc::error_kind(&e) == Some("unknown_method") || format!("{e:#}").contains("unknown method") => {
+                        predictor.listing_unsupported()
+                    }
+                    Err(_) => predictor.listing(dir, generation, None),
                 }
             });
         })

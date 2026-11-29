@@ -27,6 +27,7 @@ pub const FEATURES: &[&str] = &[
     "regina_echo",
     "regina_seq_v2",
     "deferred_history",
+    "terminal_complete",
     crate::forward::LOOPBACK_HOST,
 ];
 pub const FINISHED_LINES: usize = 1000;

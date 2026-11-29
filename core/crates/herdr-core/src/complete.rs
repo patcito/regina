@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 
 /// The most entries one answer carries.
 pub const MAX_ENTRIES: usize = 512;
+/// The most directory entries one answer reads, matching or not.
+pub const MAX_SCANNED: usize = 65_536;
+/// Listings read at once by this core; more are refused (`unavailable`).
+const MAX_IN_FLIGHT: usize = 4;
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Foreground programs whose completion is filename completion by default.
 const SHELLS: &[&str] = &["bash", "sh", "dash", "zsh", "fish", "ksh", "mksh"];
 
@@ -29,12 +34,16 @@ pub struct CompleteParams {
 pub struct CompleteResult {
     /// The foreground shell's working directory now.
     pub cwd: String,
+    /// The foreground shell's name (`bash`, `zsh`, ...): completion differs between shells.
+    pub shell: String,
     /// The word's directory part as typed (`""` for the working directory), ending in `/`.
     pub dir: String,
     /// Entries of that directory whose names start with the word's last
-    /// component, sorted by name; never `.` or `..`.
+    /// component, sorted by name; never `.` or `..`. A name that is not UTF-8
+    /// comes with U+FFFD in place of what is not.
     pub entries: Vec<CompleteEntry>,
-    /// More entries matched than `entries` holds.
+    /// More entries matched than `entries` holds, or the directory had more
+    /// entries than one answer reads.
     pub truncated: bool,
 }
 
@@ -57,16 +66,37 @@ pub(crate) async fn terminal_complete(core: &crate::api::Call<'_>, p: CompletePa
     };
     let pid = fg.pid;
     let word = p.word;
+    // A slow or hung file system must not pile up blocking threads.
+    let slot = InFlight::take().ok_or_else(|| unavailable("too many listings at once"))?;
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         // The shell's working directory now, not when the foreground last changed.
         let fg = crate::foreground::about(pid).ok_or_else(|| unavailable("the foreground program is gone"))?;
         if !SHELLS.contains(&fg.name.as_str()) {
             return Err(unavailable("no shell in the foreground"));
         }
-        list(Path::new(&fg.cwd), &word).map_err(|why| unavailable(&why))
+        let mut result = list(Path::new(&fg.cwd), &word).map_err(|why| unavailable(&why))?;
+        result.shell = fg.name;
+        Ok(result)
     })
     .await
     .map_err(|e| RpcError::internal(e.to_string()))?
+}
+
+/// One of the `MAX_IN_FLIGHT` listings; given back when dropped.
+struct InFlight;
+
+impl InFlight {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        IN_FLIGHT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_IN_FLIGHT).then_some(n + 1)).ok().map(|_| InFlight)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// The entries `word` could complete to, from the directory it names under `cwd`.
@@ -81,9 +111,14 @@ pub fn list(cwd: &Path, word: &str) -> Result<CompleteResult, String> {
     let path: PathBuf = if dir.starts_with('/') { PathBuf::from(dir) } else { cwd.join(dir) };
     let mut entries = Vec::new();
     let mut truncated = false;
-    for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+    for (scanned, entry) in std::fs::read_dir(&path).map_err(|e| e.to_string())?.enumerate() {
+        if scanned == MAX_SCANNED {
+            truncated = true;
+            break;
+        }
         let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else { continue };
+        // Not skipped: a match the caller cannot see would make one match look unique.
+        let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(base) || name == "." || name == ".." {
             continue;
         }
@@ -99,7 +134,7 @@ pub fn list(cwd: &Path, word: &str) -> Result<CompleteResult, String> {
         entries.push(CompleteEntry { name, kind: kind.into() });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(CompleteResult { cwd: cwd.to_string_lossy().into_owned(), dir: dir.to_string(), entries, truncated })
+    Ok(CompleteResult { cwd: cwd.to_string_lossy().into_owned(), shell: String::new(), dir: dir.to_string(), entries, truncated })
 }
 
 #[cfg(test)]
@@ -128,5 +163,27 @@ mod tests {
         assert_eq!(list(&root, "~/x").unwrap_err(), "the shell expands this word itself");
         assert!(list(&root, "missing/x").is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_utf8_are_listed_so_no_match_looks_unique() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = crate::test_tmp().join(format!("hc-complete-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ab"), "").unwrap();
+        std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"a\xff")), "").unwrap();
+        let r = list(&root, "a").unwrap();
+        let names: Vec<&str> = r.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["ab", "a\u{fffd}"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn at_most_max_in_flight_listings_run_at_once() {
+        let slots: Vec<_> = std::iter::from_fn(InFlight::take).take(MAX_IN_FLIGHT + 1).collect();
+        assert_eq!(slots.len(), MAX_IN_FLIGHT);
+        drop(slots);
+        assert!(InFlight::take().is_some(), "given back when done");
     }
 }
