@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Builds all Regina Linux release artifacts locally on vm-ft (core static musl
+# tarball, desktop app tarball, and Arch .pkg.tar.zst packages), uploads them
+# to the GitHub Release for <tag>, and optionally triggers the publishing-only
+# GitHub Actions workflow (`release.yml`) to write SHA256SUMS.txt, release
+# notes, and publish the 4 AUR packages.
+#
+# Usage:
+#   scripts/build-release-local.sh v0.1.23 [--upload] [--publish]
+set -euo pipefail
+
+if [ "$#" -lt 1 ]; then
+  echo "usage: $0 <tag> [--upload] [--publish]" >&2
+  exit 2
+fi
+
+TAG="$1"
+shift
+UPLOAD=0
+PUBLISH=0
+for arg in "$@"; do
+  case "$arg" in
+    --upload) UPLOAD=1 ;;
+    --publish) UPLOAD=1; PUBLISH=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
+OUT_DIR="${ROOT}/dist/${TAG}"
+mkdir -p "$OUT_DIR"
+
+echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl)"
+(
+  cd "${ROOT}/core"
+  CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-musl-gcc}" \
+    cargo build --release --locked --target x86_64-unknown-linux-musl -p herdr-core
+  bin="target/x86_64-unknown-linux-musl/release/herdr-core"
+  "$bin" --version
+  file "$bin" | grep -q 'static' || { file "$bin"; echo "herdr-core is not statically linked" >&2; exit 1; }
+  sh scripts/package "$bin" "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
+)
+
+echo "==> Building herdr-app (${TAG}, linux-x86_64)"
+(
+  cd "${ROOT}/app"
+  scripts/package
+  cp dist/herdr-app-linux-x86_64.tar.gz "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz"
+)
+
+echo "==> Building Arch packages (regina-core, regina-app)"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+core_sha="$(sha256sum "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" | awk '{print $1}')"
+app_sha="$(sha256sum "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" | awk '{print $1}')"
+desktop_sha="$(sha256sum "${ROOT}/packaging/arch/regina-app/herdr-app.desktop" | awk '{print $1}')"
+
+mkdir -p "${STAGE}/regina-core" "${STAGE}/regina-app"
+cp "${ROOT}/packaging/arch/regina-core/PKGBUILD" "${STAGE}/regina-core/PKGBUILD"
+cp "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" "${STAGE}/regina-core/"
+sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-core/PKGBUILD"
+sed -i "s/^sha256sums=.*/sha256sums=('${core_sha}')/" "${STAGE}/regina-core/PKGBUILD"
+
+cp "${ROOT}/packaging/arch/regina-app/PKGBUILD" "${ROOT}/packaging/arch/regina-app/herdr-app.desktop" "${STAGE}/regina-app/"
+cp "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" "${STAGE}/regina-app/"
+sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-app/PKGBUILD"
+python3 - "${STAGE}/regina-app/PKGBUILD" "$app_sha" "$desktop_sha" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+new = f"sha256sums=(\n  '{sys.argv[2]}'\n  '{sys.argv[3]}'\n)"
+updated, n = re.subn(r"sha256sums=\([^)]*\)", new, text, count=1, flags=re.S)
+assert n == 1, "failed to replace sha256sums in regina-app PKGBUILD"
+p.write_text(updated)
+PY
+
+if command -v makepkg >/dev/null 2>&1; then
+  for pkg in regina-core regina-app; do
+    (cd "${STAGE}/${pkg}" && makepkg -f --noconfirm --nodeps)
+    cp "${STAGE}/${pkg}"/*.pkg.tar.zst "${OUT_DIR}/"
+  done
+else
+  docker run --rm \
+    -v "${STAGE}:/work/stage" \
+    -v "${OUT_DIR}:/work/out" \
+    archlinux:latest \
+    bash -euo pipefail -c '
+      pacman -Syu --noconfirm base-devel zstd
+      useradd -m builder
+      chown -R builder:builder /work/stage /work/out
+      for pkg in regina-core regina-app; do
+        su - builder -c "cd /work/stage/${pkg} && makepkg -f --noconfirm --nodeps"
+        cp /work/stage/${pkg}/*.pkg.tar.zst /work/out/
+      done
+    '
+fi
+
+echo "==> Built assets in ${OUT_DIR}:"
+ls -lh "${OUT_DIR}"
+
+if [ "$UPLOAD" = 1 ]; then
+  echo "==> Uploading assets to GitHub Release ${TAG}"
+  assets=(
+    "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
+    "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz"
+    "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
+    "${OUT_DIR}/regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
+  )
+  if gh release view "$TAG" >/dev/null 2>&1; then
+    gh release upload "$TAG" "${assets[@]}" --clobber
+  else
+    gh release create "$TAG" "${assets[@]}" --draft --title "Regina ${TAG}" --notes "Built on vm-ft; pending release.yml publish."
+  fi
+fi
+
+if [ "$PUBLISH" = 1 ]; then
+  echo "==> Triggering publishing-only release.yml for ${TAG}"
+  gh workflow run release.yml -f tag="$TAG" -f publish_aur=true
+fi
