@@ -251,3 +251,18 @@ test("vertical tabs list the tabs down the side, previews beside them", () => {
   (root.findById("tab-t3")!.calls.on_mouse_move[0] as Handler)({ bounds: { x: 300, y: 80, width: 220, height: 29 } });
   expect(sent).toEqual([["tab.preview", { id: "t3", at: { x: 524, y: 76 } }]]);
 });
+
+test("a name the person gave stays even when it is the program's name", () => {
+  const zsh = { terminal: "t1", cwd: "/home/me/src", title: "~/src", program: { name: "zsh", key: "zsh", shell: true } };
+  expect(label({ name: "zsh", named: true }, zsh, "/home/me")).toBe("zsh");
+  // A tab Herdr named after the agent it opened still follows the agent.
+  expect(label({ name: "Claude Code", named: true }, { ...claude, cwd: "/home/me/w" }, "/home/me")).toBe("~/w: my-task - Claude Code");
+});
+
+test("a new session's tab keeps its session name until something runs there", () => {
+  const tab = { name: "New session - Nov 29 14:05", named: false, session: true };
+  const shell = { terminal: "t1", cwd: "/home/me", title: "~", program: { name: "zsh", key: "zsh", shell: true } };
+  expect(label(tab, shell, "/home/me")).toBe("New session - Nov 29 14:05");
+  expect(label(tab, { ...shell, title: "btop" }, "/home/me")).toBe("~: btop - zsh");
+  expect(label(tab, undefined, "/home/me")).toBe("New session - Nov 29 14:05");
+});

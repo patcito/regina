@@ -23,11 +23,12 @@ const source = await readFile(new URL("../defaults/mods/picker/main.js", import.
 const element = () => new Element();
 const commands: unknown[][] = [];
 let testSpaces: any[] = [];
+let testPanes: any[] = [];
 let closed = 0;
 const values: Record<string, any> = {
   View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
   Input: { new: element }, InputState: { new: () => ({ handlers: {} as Record<string, any>, on(name: string, handler: any) { this.handlers[name] = handler; }, focus() {} }) },
-  agents: () => [], spaces: () => testSpaces, terminals: () => [], theme: () => ({ hover: "hover" }),
+  agents: () => [], spaces: () => testSpaces, panes: () => testPanes, home: () => "/home/me", terminals: () => [], theme: () => ({ hover: "hover" }),
   settings: () => ({ zoom: 1.2 }), props: () => ({}), shared: () => ({}),
   setShared() {}, closeOverlay() { closed++; }, openOverlay() {}, run(...args: unknown[]) { commands.push(args); }, hc() {},
 };
@@ -215,4 +216,19 @@ test("picker heads use the complete emoji in the colored avatar and keep the spa
   const plain = head("plain")!;
   expect(plain.nodes[0].nodes).toEqual(["P"]);
   expect(plain.nodes[0].calls.bg).toBeDefined();
+});
+
+test("search finds a tab by what the tab bar shows: its folder, title and program", () => {
+  const view = picker(0);
+  testSpaces = [{ id: "s1", name: "work", active: true, status: "working", tabs: [{ id: "t1", name: "1", named: false }, { id: "t2", name: "2", named: false }] }];
+  testPanes = [
+    { pane: "p1", tab: "t1", terminal: "a1", cwd: "/home/me", title: "~", program: { name: "zsh", shell: true } },
+    { pane: "p2", tab: "t2", terminal: "a2", cwd: "/home/me/src/quokka-api", title: "~/src/quokka-api", program: { name: "zsh", shell: true } },
+  ];
+  const tabs = (filter: string) => { view.filter = filter; return view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id); };
+  expect(tabs("quokka")).toEqual(["t2"]);
+  expect(tabs("~/src/quokka-api")).toEqual(["t2"]);
+  expect(tabs("zsh")).toEqual(["t1", "t2"]);
+  expect(tabs("nothing-like-it")).toEqual([]);
+  testPanes = [];
 });

@@ -27,25 +27,34 @@ function folder(cwd, h) {
 // titles it: "~/src/web: pnpm dev - pnpm"; a shell at its prompt "~/src/web - fish".
 // The program's title counts when it says something (an agent's session, a
 // command), not when it repeats the program, the terminal, a path or user@host.
+function telling(p) {
+  const prog = p?.program?.name || "Terminal";
+  const live = clean(p?.title);
+  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
+  const path = /^[~/]|^[A-Za-z]:\\/.test((p?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  return Boolean(live) && live !== p.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== (p.program?.key ?? "") ? live : null;
+}
+
 function paneLabel(p, h) {
   if (!p) return "Terminal";
   if (p.mod) return p.name ?? p.title;
   const prog = p.program?.name || "Terminal";
-  const live = clean(p.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((p.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = Boolean(live) && live !== p.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== (p.program?.key ?? "");
+  const live = telling(p);
   const where = folder(p.cwd, h);
-  const body = telling ? `${live} - ${prog}` : prog;
+  const body = live ? `${live} - ${prog}` : prog;
   if (!where) return body;
-  return p.program?.shell && !telling ? `${where} - ${body}` : `${where}: ${body}`;
+  return p.program?.shell && !live ? `${where} - ${body}` : `${where}: ${body}`;
 }
 
-// A name the person gave a tab stays; a tab Herdr named (unnamed, or after its
-// program) is called after its lead pane, following it live.
+// A name the person gave a tab stays, even one that is a program's name (a
+// shell tab renamed "zsh"). A tab Herdr named (unnamed, or after the agent it
+// opened from the + menu) is called after its lead pane, following it live.
 function label(tab, lead, h) {
   const prog = lead?.program?.name;
-  if (tab.named && tab.name !== prog) return tab.name;
+  if (tab.named && !(lead?.program?.agent && tab.name === prog)) return tab.name;
+  // A new session (spaces and tabs made at home, #20) keeps "New session - <when>"
+  // until something runs there that says what it is.
+  if (tab.session && !(lead && !lead.mod && telling(lead))) return tab.name;
   return lead ? paneLabel(lead, h) : tab.named ? tab.name : "Terminal";
 }
 

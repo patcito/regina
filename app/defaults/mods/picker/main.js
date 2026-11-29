@@ -6,7 +6,16 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { agents, spaces, panes, terminals, run, hc, home, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+
+// A folder as the tab bar shows it: `~` for home, `~/...` under it.
+function folder(cwd, h) {
+  const dir = (cwd ?? "").replace(/[/\\]+$/, "");
+  const top = (h ?? "").replace(/[/\\]+$/, "");
+  if (!dir) return "";
+  if (top && dir === top) return "~";
+  return top && (dir.startsWith(top + "/") || dir.startsWith(top + "\\")) ? "~" + dir.slice(top.length) : dir;
+}
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
@@ -82,13 +91,16 @@ export default class Picker extends View {
       addrs.forEach(walk);
       return n;
     };
+    // What the tab bar shows for each tab: its panes' folders, titles and programs.
+    const h = home(), paneList = panes();
+    const shown = (id) => paneList.filter((p) => p.tab === id).flatMap((p) => [folder(p.cwd, h), p.title ?? "", p.program?.name ?? "", p.name ?? ""]);
     const groups = spaces().map((w) => {
       const ctxs = w.tabs
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
           return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
         })
-        .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f));
+        .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? ""), ...shown(c.ctx.id)].join(" ").toLowerCase().includes(f));
       return { w, ctxs };
     });
     const busy = groups.filter((p) => p.w.status && p.ctxs.length);
