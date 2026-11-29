@@ -69,7 +69,14 @@ if [ -z "$MUSL_CC" ]; then
     MUSL_CC="${STAGE}/zig-musl-cc"
     cat > "$MUSL_CC" <<EOF
 #!/usr/bin/env bash
-exec "${ZIG}" cc -target x86_64-linux-musl "\$@"
+args=()
+for a in "\$@"; do
+  case "\$a" in
+    --target=*) ;;
+    *) args+=("\$a") ;;
+  esac
+done
+exec "${ZIG}" cc -target x86_64-linux-musl "\${args[@]}"
 EOF
     chmod +x "$MUSL_CC"
   fi
