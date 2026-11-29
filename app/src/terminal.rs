@@ -697,7 +697,7 @@ impl TerminalView {
                         if g.predictor.is_enabled() {
                             let ctx = g.predict_context();
                             let Grid { predictor, vt, .. } = &mut *g;
-                            prediction_changed |= predictor.on_output(&bytes, &ctx, |col, row| vt.prediction_char(col, row));
+                            prediction_changed |= predictor.on_output(&bytes, &ctx, cx.background_executor().now(), |col, row| vt.prediction_char(col, row));
                         }
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
