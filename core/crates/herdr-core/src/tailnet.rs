@@ -2,7 +2,8 @@
 //! (`tailscale whois`). Nothing when Tailscale isn't here or the peer isn't on it.
 
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 /// The host part of an ssh target (`can@rohan:22`, `ssh://can@rohan:2222`) or
 /// an address (`100.64.0.7:7777`, `[fd7a::1]:22`).
@@ -17,34 +18,38 @@ pub fn host(target: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// `{node, user, addr}` for `host` (resolved here) when tailscaled knows it.
-/// Blocking, at most about two seconds.
-pub fn whois(host: &str) -> Option<Value> {
-    use std::net::ToSocketAddrs;
-    let ip = (host, 0).to_socket_addrs().ok()?.next()?.ip();
-    let mut child = std::process::Command::new("tailscale")
-        .args(["whois", "--json", &ip.to_string()])
+/// `{node, user, addr}` for `host` when a resolved address is known to tailscaled.
+pub async fn whois(host: &str) -> Option<Value> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for addr in tokio::net::lookup_host((host, 0)).await.ok()? {
+            if let Some(found) = query(addr.ip()).await {
+                return Some(found);
+            }
+        }
+        None
+    })
+    .await
+    .ok()?
+}
+
+async fn query(ip: std::net::IpAddr) -> Option<Value> {
+    const LIMIT: u64 = 1024 * 1024;
+    let ip = ip.to_string();
+    let mut child = tokio::process::Command::new("tailscale")
+        .args(["whois", "--json", &ip])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
+    // Read while the process is running so a full pipe cannot prevent exit.
     let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut child.stdout.take()?, &mut out).ok()?;
-    status.success().then_some(())?;
-    parse(&out, &ip.to_string())
+    child.stdout.take()?.take(LIMIT + 1).read_to_end(&mut out).await.ok()?;
+    if out.len() as u64 > LIMIT || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    parse(&out, &ip)
 }
 
 /// The parts of `tailscale whois --json` that say who it is.

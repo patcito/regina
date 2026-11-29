@@ -77,7 +77,9 @@ pub(super) fn whoami(mut r: Value) -> Out {
     if let Some(mut found) = ssh.as_deref().and_then(ssh_connection) {
         // Who you came from, when that is a tailnet device.
         let from = ssh.as_deref().and_then(|s| s.split_whitespace().next()).unwrap_or_default();
-        if let Some(t) = crate::tailnet::whois(from) {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            && let Some(t) = runtime.block_on(crate::tailnet::whois(from))
+        {
             found["tailnet"] = t;
         }
         client["ssh"] = found;

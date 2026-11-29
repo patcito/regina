@@ -564,6 +564,10 @@ fn whoami_names_the_tailnet_identity_of_each_end_when_tailscale_knows_it() {
     std::fs::create_dir_all(&bin).unwrap();
     let whois = r#"{"Node":{"Name":"rohan.tail1234.ts.net."},"UserProfile":{"LoginName":"can@example.com"}}"#;
     let script = format!("#!/bin/sh\n[ \"$*\" = 'whois --json 127.0.0.1' ] || exit 1\necho '{whois}'\n");
+    // More stdout than a pipe can buffer, with the valid response at the end.
+    let mut script = script;
+    let prefix = script.find("echo ").unwrap();
+    script.insert_str(prefix, &format!("printf '%s' '{}'\n", " ".repeat(128 * 1024)));
     std::fs::write(bin.join("tailscale"), script).unwrap();
     std::fs::set_permissions(bin.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
     s.env.push(("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())));

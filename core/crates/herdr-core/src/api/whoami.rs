@@ -54,9 +54,8 @@ pub(super) async fn server_whoami(core: Ctx<'_>, p: WhoamiParams) -> Result<Whoa
 
 /// Who the end at `address` (an ssh target or `host:port`) is on the tailnet.
 async fn tailnet(address: Option<&str>) -> Option<Tailnet> {
-    let host = crate::tailnet::host(address?)?.to_string();
-    let found = tokio::task::spawn_blocking(move || crate::tailnet::whois(&host)).await.ok()??;
-    serde_json::from_value(found).ok()
+    let host = crate::tailnet::host(address?)?;
+    serde_json::from_value(crate::tailnet::whois(host).await?).ok()
 }
 
 /// [`here`], with the tailnet identity of a direct network client.
