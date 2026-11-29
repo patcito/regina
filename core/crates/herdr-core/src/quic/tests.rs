@@ -432,3 +432,16 @@ async fn quic_server_rejects_unauthenticated_clients_and_pre_auth_datagrams_and_
     srv_task.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_direct_connection_logs_in_from_its_peer_ip() {
+    let (root, core) = test_core("login-host");
+    let local = Arc::new(wire::Conn::default());
+    assert_eq!(crate::remote::login_host(&core, Some(&local)), None, "this machine");
+    assert_eq!(crate::remote::login_host(&core, None), None);
+    let direct = Arc::new(wire::Conn::default());
+    let mapped = Ipv4Addr::new(100, 64, 0, 7).to_ipv6_mapped();
+    direct.peer_addr.set(SocketAddr::new(IpAddr::V6(mapped), 4433)).unwrap();
+    assert_eq!(crate::remote::login_host(&core, Some(&direct)).as_deref(), Some("100.64.0.7"));
+    let _ = std::fs::remove_dir_all(root);
+}

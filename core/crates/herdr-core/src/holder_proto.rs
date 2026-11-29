@@ -48,6 +48,9 @@ pub struct Spawn {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
+    /// Write a system login record from this host (an older holder ignores it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,6 +126,9 @@ pub struct Foreground {
 #[derive(Serialize, Deserialize)]
 pub struct Spawned {
     pub pid: u32,
+    /// The login record asked for, as written or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<crate::terminals::Login>,
 }
 
 #[derive(Serialize, Deserialize)]

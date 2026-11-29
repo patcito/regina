@@ -18,6 +18,9 @@ tokio::task_local! {
     pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
     /// A plain-mode call from a direct network client: how it came and from where.
     pub(crate) static ARRIVED: (String, String);
+    /// A direct connection's plain-mode call: where it comes from, since the
+    /// call itself runs without the connection.
+    pub(crate) static PLAIN_PEER: std::net::SocketAddr;
 }
 
 pub(crate) fn check_cancelled() -> Result<(), RpcError> {
@@ -451,9 +454,13 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let mut handled = match conn.arrived.get().cloned() {
-            Some(arrived) => ARRIVED.scope(arrived, handle(&core, None, None, line.as_bytes())).await,
-            None => handle(&core, None, None, line.as_bytes()).await,
+        let mut handled = match (conn.arrived.get().cloned(), conn.peer_addr.get().copied()) {
+            (Some(arrived), Some(peer)) => {
+                ARRIVED.scope(arrived, PLAIN_PEER.scope(peer, handle(&core, None, None, line.as_bytes()))).await
+            }
+            (Some(arrived), None) => ARRIVED.scope(arrived, handle(&core, None, None, line.as_bytes())).await,
+            (None, Some(peer)) => PLAIN_PEER.scope(peer, handle(&core, None, None, line.as_bytes())).await,
+            (None, None) => handle(&core, None, None, line.as_bytes()).await,
         };
         if let Some(reply) = handled.reply.as_mut() {
             if quic && handled.framed {

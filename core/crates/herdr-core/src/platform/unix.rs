@@ -677,6 +677,8 @@ pub fn boot_id() -> io::Result<Option<String>> {
 /// A program on its own terminal.
 pub struct Pty {
     master: File,
+    /// Its device, like `pts/3`: the line a login record names.
+    line: Option<String>,
     stop: Stream,
     _stop_sender: Stream,
     signaled_foreground: AtomicI32,
@@ -1258,6 +1260,7 @@ pub fn spawn_pty(
     if flags < 0 || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    let line = device_line(&slave);
     let (stop, stop_sender) = Stream::pair()?;
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..])
@@ -1276,7 +1279,16 @@ pub fn spawn_pty(
         });
     }
     let child = cmd.spawn()?;
-    Ok((Pty { master, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
+    Ok((Pty { master, line, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
+}
+
+fn device_line(slave: &File) -> Option<String> {
+    let mut name = [0u8; 128];
+    if unsafe { libc::ttyname_r(slave.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?.to_str().ok()?;
+    Some(name.strip_prefix("/dev/").unwrap_or(name).to_string())
 }
 
 fn same_session(pgid: i32, sid: i32) -> bool {
@@ -1284,6 +1296,15 @@ fn same_session(pgid: i32, sid: i32) -> bool {
 }
 
 impl Pty {
+    /// Its device without `/dev/`, like `pts/3`.
+    pub fn line(&self) -> Option<&str> {
+        self.line.as_deref()
+    }
+
+    pub(crate) fn master(&self) -> &File {
+        &self.master
+    }
+
     /// Its output, read until the slave closes or this PTY is released.
     pub fn reader(&self) -> io::Result<PtyIo> {
         Ok(PtyIo { master: self.master.try_clone()?, stop: self.stop.try_clone()? })

@@ -8,6 +8,9 @@ pub use session::{LoginSession, holder_current};
 mod ports;
 pub use ports::listening;
 
+mod login;
+pub use login::{LoginEntry, login_end, login_start};
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

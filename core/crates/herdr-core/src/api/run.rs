@@ -27,7 +27,8 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    let started = start(core, p, template).await?;
+    let from = crate::remote::login_host(core, core.conn);
+    let started = start(core, p, template, from).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
@@ -93,6 +94,7 @@ pub(super) async fn start(
     core: &Arc<Core>,
     p: RunParams,
     template: Option<crate::templates::Template>,
+    login_from: Option<String>,
 ) -> Result<Terminal, RpcError> {
     not_stopping(&core.lock())?;
     core.ensure_holder().await.map_err(|e| {
@@ -103,6 +105,7 @@ pub(super) async fn start(
         )
     })?;
     let settings = crate::config::load(&core.paths.config)?;
+    let login = settings.login(login_from)?;
     let (cols, rows) = match p.size {
         Some(size) if size.cols > 0 && size.rows > 0 => (size.cols, size.rows),
         Some(_) => return Err(RpcError::invalid_params("size.cols and size.rows must be at least 1")),
@@ -169,9 +172,11 @@ pub(super) async fn start(
         terminal.resume = resume;
         terminal.restart_env = p.env;
         terminal.holder = Some(instance);
+        let login_host = login.as_ref().filter(|l| l.reason.is_none()).map(|l| l.host.clone());
+        terminal.login = login;
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
-        let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows };
+        let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows, login: login_host };
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));

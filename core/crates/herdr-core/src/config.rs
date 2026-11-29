@@ -43,6 +43,10 @@ pub struct Config {
     /// Shared secret bearer token required (non-empty) to bind `quic_listen` or `tcp_listen`.
     #[serde(default)]
     pub quic_auth_token: Option<String>,
+    /// System login records (`who`, `last`): `remote` (default) for terminals a
+    /// core or client on another machine starts, `all` for every terminal, or `off`.
+    #[serde(default)]
+    pub login_records: Option<String>,
     /// Explicit opt-in directory roots authorized for Kitty graphics `t=f`/`t=t` file rewriting.
     /// Empty by default (rewriting disabled).
     #[serde(default)]
@@ -107,6 +111,12 @@ impl Config {
         (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
     }
 
+    /// The login record a new terminal wants. `from`: where its starter is, as
+    /// `remote::login_host` puts it (None: this machine).
+    pub fn login(&self, from: Option<String>) -> Result<Option<crate::terminals::Login>, RpcError> {
+        login(self.login_records.as_deref(), from)
+    }
+
     pub fn kitty_file_rewrite_roots(&self) -> Vec<std::path::PathBuf> {
         self.kitty_file_rewrite_roots
             .iter()
@@ -114,6 +124,25 @@ impl Config {
             .map(std::path::PathBuf::from)
             .collect()
     }
+}
+
+/// `login_records` (`mode`) applied to a terminal started from `from`.
+pub fn login(mode: Option<&str>, from: Option<String>) -> Result<Option<crate::terminals::Login>, RpcError> {
+    use crate::terminals::Login;
+    let all = match mode {
+        None | Some("remote") => false,
+        Some("all") => true,
+        Some("off") => {
+            let reason = Some("login_records = \"off\" in config.toml".into());
+            return Ok(from.map(|host| Login { host, reason, ..Default::default() }));
+        }
+        Some(other) => return Err(invalid(format!("login_records {other:?}: use \"remote\", \"all\" or \"off\""))),
+    };
+    Ok(match from {
+        Some(host) => Some(Login::wanted(host)),
+        None if all => Some(Login::wanted(String::new())),
+        None => None,
+    })
 }
 
 fn invalid(message: String) -> RpcError {
@@ -248,6 +277,22 @@ allow = false
                 command: None,
             }
         );
+    }
+
+    #[test]
+    fn login_records_default_to_remote_terminals_only() {
+        let mode = |m: &str| -> Config { toml::from_str(&format!("login_records = \"{m}\"")).unwrap() };
+        let wanted = |host: &str| Some(crate::terminals::Login::wanted(host.into()));
+        for cfg in [Config::default(), mode("remote")] {
+            assert_eq!(cfg.login(None).unwrap(), None, "a local terminal is no login");
+            assert_eq!(cfg.login(Some("100.64.0.7".into())).unwrap(), wanted("100.64.0.7"));
+        }
+        assert_eq!(mode("all").login(None).unwrap(), wanted(""));
+        let off = mode("off").login(Some("box".into())).unwrap().unwrap();
+        assert_eq!((off.host.as_str(), off.written), ("box", false));
+        assert!(off.reason.unwrap().contains("off"), "off still says why there is no record");
+        assert_eq!(mode("off").login(None).unwrap(), None);
+        assert_eq!(mode("always").login(None).unwrap_err().kind, "config");
     }
 
     #[test]
