@@ -513,6 +513,10 @@ impl Core {
         if let Some((cols, rows)) = size {
             params["size"] = json!({"cols": cols, "rows": rows});
         }
+        // A blank local shell at home takes its timestamp from the app.
+        if on.is_none() && argv.is_empty() && cwd.as_deref().is_none_or(is_local_home) {
+            params["auto_name"] = false.into();
+        }
         let r = self.call("terminal.run", params)?;
         r.get("address")
             .and_then(Value::as_str)
@@ -619,6 +623,11 @@ impl Drop for Core {
             let _ = child.wait();
         }
     }
+}
+
+pub fn is_local_home(folder: &str) -> bool {
+    folder.trim_end_matches(['/', '\\'])
+        == crate::mods::home().to_string_lossy().trim_end_matches(['/', '\\'])
 }
 
 /// A core that is never there, for tests that open the window: every call
@@ -821,7 +830,7 @@ mod tests {
             routes.lock().unwrap().replies.remove(&request["id"].as_u64().unwrap()).unwrap()
                 .send(Ok(json!({"address": "t1"}))).unwrap();
         });
-        assert_eq!(core.run(vec![], None, json!({}), None, Some((80, 24)), display).unwrap(), "t1");
+        assert_eq!(core.run(vec!["sh".into()], None, json!({}), None, Some((80, 24)), display).unwrap(), "t1");
         peer.join().unwrap();
     }
 

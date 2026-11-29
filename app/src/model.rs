@@ -299,8 +299,8 @@ impl Model {
     /// `rest`, its first terminal `first`): the core's name for that terminal,
     /// else "New session - <when>" while the terminal is still in the folder
     /// it started in, for one started at home (`CREATED`, `STARTED_IN`).
-    /// Home is the machine's own: a remote one is learned from the first
-    /// folder its terminal reports (`learn_start_folders`), never this computer's.
+    /// For a remote login, the initial directory comes from the terminal's
+    /// launch record (`learn_start_folders`).
     fn session_name(&self, rest: &serde_json::Map<String, Value>, first: Option<&Node>) -> Option<String> {
         if let Some(core) = first.and_then(|n| n.terminal()).and_then(|a| self.terminal_names.get(a)).filter(|n| !n.trim().is_empty()) {
             return Some(core.clone());
@@ -308,8 +308,8 @@ impl Model {
         let created = rest.get(CREATED).and_then(Value::as_u64)?;
         let started = rest.get(STARTED_IN).and_then(Value::as_str)?;
         let now = first.and_then(|n| self.pane_folders.get(&n.id));
-        let trim = |s: &str| s.trim_end_matches(['/', '\\']).to_owned();
-        (started.is_empty() || now.is_none_or(|now| trim(now) == trim(started))).then(|| new_session_name(created))
+        (started.is_empty() || now.is_none_or(|now| now.trim_end_matches(['/', '\\']) == started.trim_end_matches(['/', '\\'])))
+            .then(|| new_session_name(created))
     }
 
     /// A tab as the lists show it: its name; else the same automatic name as
@@ -324,26 +324,25 @@ impl Model {
         (Model::tab_name(p, c), false)
     }
 
-    /// Spaces and tabs started at a remote machine's home don't know that
-    /// folder until their first terminal reports where it is: that is it.
-    pub fn learn_start_folders(&mut self) {
-        let folders = &self.pane_folders;
+    /// Record the remote core's resolved launch directory when its terminal
+    /// record arrives. The foreground process may already have changed cwd.
+    pub fn learn_start_folders<'a>(&mut self, launch_folder: impl Fn(&str) -> Option<&'a str>) {
         let learn = |rest: &mut serde_json::Map<String, Value>, first: Option<&Node>| {
             if rest.get(STARTED_IN).and_then(Value::as_str) == Some("")
-                && let Some(cwd) = first.and_then(|n| folders.get(&n.id)).filter(|c| !c.is_empty())
+                && let Some(cwd) = first.and_then(Node::terminal).and_then(&launch_folder).filter(|c| !c.is_empty())
             {
-                rest.insert(STARTED_IN.into(), Value::String(cwd.clone()));
+                rest.insert(STARTED_IN.into(), Value::String(cwd.to_owned()));
                 return true;
             }
             false
         };
         for s in &mut self.spaces {
             for t in &mut s.tabs {
-                let first = t.root.terminals().first().map(|n| (*n).clone());
-                learn(&mut t.rest, first.as_ref());
+                let first = t.root.terminals().first().copied();
+                learn(&mut t.rest, first);
             }
-            let first = s.tabs.iter().flat_map(|c| c.root.terminals()).next().cloned();
-            if learn(&mut s.rest, first.as_ref()) && s.folder.is_empty() {
+            let first = s.tabs.iter().flat_map(|c| c.root.terminals()).next();
+            if learn(&mut s.rest, first) && s.folder.is_empty() {
                 s.folder = s.rest[STARTED_IN].as_str().unwrap_or_default().to_owned();
             }
         }
@@ -759,12 +758,13 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            let (name, session) = m.tab_title(p, c);
             json!({
                 "id": c.id,
                 "index": i + 1,
-                "name": m.tab_title(p, c).0,
+                "name": name,
                 "named": !c.name.is_empty(),
-                "session": m.tab_title(p, c).1,
+                "session": session,
                 "active": Some(&c.id) == active.as_ref(),
                 "status": m.rollup(&addresses(&c.root)),
                 "panes": c.root.panes().len(),
@@ -884,7 +884,7 @@ mod tests {
         // Its first folder arrives: the remote home (not this computer's).
         m.pane_folders.insert("vps/x1".into(), "/home/remote-user".into());
         assert_eq!(name(&m), session, "not called remote-user");
-        m.learn_start_folders();
+        m.learn_start_folders(|_| Some("/home/remote-user"));
         let p = m.space("vps/p1").unwrap();
         assert_eq!((p.rest[STARTED_IN].as_str(), p.folder.as_str()), (Some("/home/remote-user"), "/home/remote-user"));
         assert_eq!(p.tabs[0].rest[STARTED_IN], "/home/remote-user");
@@ -893,9 +893,23 @@ mod tests {
         m.pane_folders.insert("vps/x1".into(), "/srv/app".into());
         assert_eq!(name(&m), "app");
         // Learning happens once: going back home is still home.
-        m.learn_start_folders();
+        m.learn_start_folders(|_| Some("/srv/app"));
         m.pane_folders.insert("vps/x1".into(), "/home/remote-user".into());
         assert_eq!(name(&m), session);
+    }
+
+    #[test]
+    fn remote_start_folder_comes_from_the_launch_even_if_the_shell_already_moved() {
+        let mut m = Model::default();
+        let mut tab = Tab::new("vps/c1", "", "vps/x1", "vps/t1");
+        tab.rest.insert(CREATED.into(), json!(1_764_400_000_000u64));
+        tab.rest.insert(STARTED_IN.into(), json!(""));
+        m.add_space("vps/p1", "", "", tab);
+        m.pane_folders.insert("vps/x1".into(), "/srv/app".into());
+        m.learn_start_folders(|a| (a == "vps/t1").then_some("/home/remote-user"));
+        let p = m.space("vps/p1").unwrap();
+        assert_eq!(p.tabs[0].rest[STARTED_IN], "/home/remote-user");
+        assert_eq!(m.tab_title(p, &p.tabs[0]), ("1".into(), false));
     }
 
     /// The new session's tab carries the session name too, published with

@@ -115,7 +115,9 @@ the highlighted line shows where it will land.
   a space nobody named is called by the name the core gave its first
   terminal (`hc run --auto-name`, `hc rename` on cores that have them; shown
   as soon as the core says so); else, if it was made at its machine's home,
-  "New session - Nov 29 14:05" while its first terminal is still there; else
+  "New session - Nov 29 14:05" while its first terminal is still there. A
+  blank local shell started at home uses the timestamp, and a remote shell
+  can receive a unique name from its core. Other spaces are called
   after where that terminal is now (its repo, else its folder, `~` at home
   for older spaces) and follows it. A tab made at home is called the same
   way (`tabs[i].session` says its name is that automatic one); once named

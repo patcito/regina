@@ -1185,7 +1185,7 @@ impl AppWindow {
                 self.model.pane_folders.insert(pane, cwd.clone());
             }
         }
-        self.model.learn_start_folders();
+        self.model.learn_start_folders(|address| self.live.get(address)?.get("cwd")?.as_str());
     }
 
     /// Writes the clicks to the layout's state file and, only when something
@@ -2775,7 +2775,7 @@ impl AppWindow {
         if let Some(name) = ctx_name {
             tab.set_manual_name(name);
         }
-        let session = session_marks(&folder);
+        let session = session_marks(&folder, on);
         tab.rest.extend(session.clone());
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
@@ -2799,7 +2799,7 @@ impl AppWindow {
         let (addr, started) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, window)?;
         let mut tab = Tab::new(&ctx, "", &pane, &addr);
         tab.set_manual_name(name);
-        tab.rest.extend(session_marks(&started));
+        tab.rest.extend(session_marks(&started, on.as_deref()));
         self.add_new_tab(&space, tab, focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
@@ -5520,10 +5520,9 @@ fn run_following_folder(mut folder: String, follow: bool, on: Option<&str>, mut 
 /// What a new space or tab started in `folder` keeps about its start: when
 /// and where, if that is a machine's home (this computer's, or "" for another
 /// machine's), so it is called "New session - <when>" while it stays there.
-fn session_marks(folder: &str) -> serde_json::Map<String, Value> {
-    let trim = |s: &str| s.trim_end_matches(['/', '\\']).to_owned();
+fn session_marks(folder: &str, on: Option<&str>) -> serde_json::Map<String, Value> {
     let mut marks = serde_json::Map::new();
-    if folder.is_empty() || trim(folder) == trim(&home()) {
+    if folder.is_empty() || (on.is_none() && crate::hc::is_local_home(folder)) {
         marks.insert(model::CREATED.into(), json!(model::now_ms()));
         marks.insert(model::STARTED_IN.into(), json!(folder));
     }
@@ -9037,11 +9036,67 @@ export default class Probe extends View { render() { return div().child("probe")
     fn new_sessions_are_marked_only_at_home() {
         let home = super::home();
         for at in [home.as_str(), &format!("{home}/"), ""] {
-            let marks = super::session_marks(at);
+            let marks = super::session_marks(at, None);
             assert!(marks[crate::model::CREATED].as_u64().is_some(), "{at:?}");
             assert_eq!(marks[crate::model::STARTED_IN], at, "{at:?}");
         }
-        assert!(super::session_marks(&format!("{home}/src/api")).is_empty());
-        assert!(super::session_marks("/srv/app").is_empty());
+        assert!(super::session_marks(&format!("{home}/src/api"), None).is_empty());
+        assert!(super::session_marks("/srv/app", None).is_empty());
+        assert!(super::session_marks(&home, Some("vps")).is_empty(), "the local home does not identify the remote home");
+        assert!(super::session_marks("", Some("vps"))[crate::model::CREATED].is_u64());
+    }
+
+    #[test]
+    fn new_local_tabs_keep_the_timestamp_with_a_naming_capable_core() {
+        in_own_process("session_titles_from_commands");
+    }
+
+    #[gpui::test]
+    fn session_titles_from_commands(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !running_alone("session_titles_from_commands") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        let (sent, requests) = std::sync::mpsc::channel();
+        let count = AtomicUsize::new(1);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            for machine in ["", "vps"] {
+                this.documents.entry(machine.into()).or_default().available = true;
+            }
+            this.core = crate::hc::test_rpc(move |request| {
+                if request["method"] != "terminal.run" {
+                    return json!({});
+                }
+                let params = &request["params"];
+                let prefix = if params["on"] == "vps" { "vps/" } else { "" };
+                let address = format!("{prefix}t{}", count.fetch_add(1, Ordering::Relaxed));
+                sent.send(params.clone()).unwrap();
+                json!({"address": address})
+            });
+            let home = super::home();
+            let first = this.run_as("space.new", json!({"folder":home}), false, window, cx);
+            let space = first["space"].as_str().unwrap_or_else(|| panic!("{first}"));
+            let next = this.run_as("tab.new", json!({"space":space,"folder":home}), false, window, cx);
+            assert_eq!(next["space"], space, "{next}");
+            let model = &this.model;
+            let info = crate::model::space_json(model, model.space(space).unwrap(), 0, None, &home);
+            assert_eq!(info["tabs"].as_array().unwrap().len(), 2);
+            for tab in info["tabs"].as_array().unwrap() {
+                assert!(tab["name"].as_str().unwrap().starts_with("New session - "), "{tab}");
+                assert_eq!(tab["session"], true);
+            }
+            let remote = this.run_as("space.new", json!({"machine":"vps"}), false, window, cx);
+            assert_eq!(remote["terminal"], "vps/t3", "{remote}");
+        }));
+        for _ in 0..2 {
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request["auto_name"], false, "{request}");
+            assert!(request["on"].is_null());
+        }
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request["on"], "vps");
+        assert_eq!(request["auto_name"], true);
     }
 }
