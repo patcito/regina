@@ -252,8 +252,12 @@ pub struct RunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<crate::viewers::Display>,
     /// Name, unique among live terminals: 1-32 of a-z 0-9 - _ .
-    #[arg(long)]
+    #[arg(long, conflicts_with = "auto_name")]
     pub name: Option<String>,
+    /// Without `name`: make one up (`drifting-cedar`) that no terminal here has.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_name: bool,
     /// Working directory (default: where hc runs; through the API, the core's;
     /// with --on, that machine's home).
     #[arg(long)]
@@ -362,6 +366,14 @@ pub struct LabelParams {
     #[serde(with = "label_map")]
     #[schemars(with = "BTreeMap<String, String>")]
     pub labels: Vec<Label>,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct RenameParams {
+    /// The terminal: `t7`, a name, or `machine/t7`.
+    pub terminal: String,
+    /// Its new name, unique among live terminals: 1-32 of a-z 0-9 - _ .
+    pub name: String,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]

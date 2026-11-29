@@ -30,7 +30,11 @@ hc run --bg --name review --cwd /path/to/repo reviewer "Review only src/x.rs. Re
 ```
 
 - Always use `--bg` for agents: without it, their whole screen streams into
-  your output. Give each agent a name and an exact scope.
+  your output. Give each agent a name and an exact scope. `--auto-name`
+  makes one up (`drifting-cedar`) that no terminal here has (new sessions
+  from the `hc` picker and the desktop app always get one);
+  `hc rename <t> <name>` renames a live terminal (names stay unique among
+  live terminals; the id never changes).
 - Run agents interactively, never `pi -p` or another one-shot print mode.
   They must remain watchable, steerable, and available for another turn.
 - Do not let children start more agents unless you explicitly assign that.

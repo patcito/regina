@@ -55,6 +55,8 @@ enum Cmd {
     Rm(TerminalParams),
     /// Set labels (key=value; key= removes).
     Label(LabelParams),
+    /// Give a live terminal a new name.
+    Rename(crate::api::RenameParams),
     /// Keep a live terminal after loss (--off disables).
     Keep(crate::api::KeepParams),
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
@@ -322,11 +324,11 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
     let address = if chosen.is_empty() {
         // Our shell if we have one, else the machine's own (Windows has no $SHELL).
         let argv: Vec<String> = std::env::var("SHELL").into_iter().filter(|s| !s.is_empty()).collect();
-        let r = call(paths, "terminal.run", json!({"argv": argv, "cwd": here()}))?;
+        let r = call(paths, "terminal.run", json!({"argv": argv, "cwd": here(), "auto_name": true}))?;
         r["address"].as_str().unwrap_or_default().to_string()
     } else if let Some(machine) = chosen.strip_prefix('+') {
         // No program: its own shell, whatever that is there.
-        let r = call(paths, "terminal.run", json!({"on": machine}))?;
+        let r = call(paths, "terminal.run", json!({"on": machine, "auto_name": true}))?;
         r["address"].as_str().unwrap_or_default().to_string()
     } else {
         chosen
@@ -470,6 +472,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Keep(p) => {
             let r = call("terminal.keep", to(&p))?;
+            let human = describe(&r);
+            Out { json: r, human }
+        }
+        Cmd::Rename(p) => {
+            let r = call("terminal.rename", to(&p))?;
             let human = describe(&r);
             Out { json: r, human }
         }
@@ -865,6 +872,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("kill", "terminal.kill"),
     ("rm", "terminal.rm"),
     ("label", "terminal.label"),
+    ("rename", "terminal.rename"),
     ("keep", "terminal.keep"),
     ("send", "terminal.send"),
     ("wait", "terminal.wait"),
