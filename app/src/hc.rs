@@ -630,6 +630,11 @@ impl Core {
         supports_regina_echo(&self.hello)
     }
 
+    /// The core answers `terminal.complete` (the desktop app's Tab prefetch).
+    pub fn supports_terminal_complete(&self) -> bool {
+        has_feature(&self.hello, "terminal_complete")
+    }
+
     pub fn input_seq(&self, channel: u32, seq: u64, bytes: &[u8]) {
         if !bytes.is_empty() {
             let mut payload = Vec::with_capacity(8 + bytes.len());
