@@ -61,12 +61,39 @@ fn same_host(core: &Core, m: &Machine, line: &Line) -> bool {
     }
 }
 
-/// Carries `sock` to 127.0.0.1:`port` on `m` until either end closes.
-pub async fn carry(core: &Core, m: &Machine, port: u16, sock: tokio::net::TcpStream) -> Result<(), RpcError> {
+/// Establishes a line before promising an exact destination.
+pub(crate) async fn require_loopback_host(core: &Core, m: &Machine) -> Result<(), RpcError> {
     let line = line(core, m).await?;
+    check_loopback_host(&m.name, &line)
+}
+
+fn check_loopback_host(machine: &str, line: &Line) -> Result<(), RpcError> {
+    if line.features.iter().any(|f| f == crate::forward::LOOPBACK_HOST) {
+        Ok(())
+    } else {
+        Err(RpcError::new(
+            "needs_update",
+            format!("{machine}'s hc cannot select a forward loopback address"),
+            format!("hc machine update {machine}"),
+        ))
+    }
+}
+
+/// Carries `sock` to the selected loopback on `m`.
+pub async fn carry(
+    core: &Core,
+    m: &Machine,
+    port: u16,
+    host: Option<&str>,
+    sock: tokio::net::TcpStream,
+) -> Result<(), RpcError> {
+    let line = line(core, m).await?;
+    if matches!(host, Some("127.0.0.1" | "::1")) {
+        check_loopback_host(&m.name, &line)?;
+    }
     let deadline =
         crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout() + Duration::from_secs(5);
-    if same_host(core, m, &line) && crate::forward::listens_on(core, port) {
+    if same_host(core, m, &line) && crate::forward::listens_on(core, port, host) {
         return Err(RpcError::new(
             "refused",
             format!("port {port} on {} is this forward itself: nothing else listens there", m.name),
@@ -77,8 +104,11 @@ pub async fn carry(core: &Core, m: &Machine, port: u16, sock: tokio::net::TcpStr
     let (tunnel, inbox) = Tunnel::new();
     lock(&line.tunnels).insert(channel, tunnel);
     let mut mapped = Mapped { line: &line, channel, finished: false };
-    let opened = line.call(&m.name, "tunnel.open", json!({"port": port, "channel": channel}), deadline).await;
-    match opened {
+    let mut open = json!({"port": port, "channel": channel});
+    if let Some(host @ ("127.0.0.1" | "::1")) = host {
+        open["host"] = host.into();
+    }
+    match line.call(&m.name, "tunnel.open", open, deadline).await {
         Err(e) if e.kind == "unknown_method" => {
             return Err(RpcError::new(
                 "needs_update",
@@ -130,6 +160,21 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_peers_cannot_silently_downgrade_an_exact_loopback() {
+        for supported in [false, true] {
+            let (frames, _) = tokio::sync::mpsc::unbounded_channel();
+            let features = if supported { vec![crate::forward::LOOPBACK_HOST] } else { vec![] };
+            let line = Line::new(frames, &json!({"features": features}));
+            let result = check_loopback_host("rohan", &line);
+            if supported {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind, "needs_update");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_blocked_socket_write_does_not_stop_tunnel_reads() {

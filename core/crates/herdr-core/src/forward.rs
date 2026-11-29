@@ -22,6 +22,8 @@ pub const TUNNEL: u32 = 1 << 31;
 /// Bytes read at once from a forwarded socket.
 pub const CHUNK: usize = 16 * 1024;
 
+pub(crate) const LOOPBACK_HOST: &str = "forward_loopback_host";
+
 /// CLOSE with this reason: the sender wrote its last, the other way still
 /// flows (a half-close). Any other CLOSE ends the tunnel.
 pub const EOF: &[u8] = b"eof";
@@ -139,6 +141,11 @@ pub struct ForwardAddParams {
     pub on: String,
     /// The port there, on its 127.0.0.1 (or ::1).
     pub port: u16,
+    /// Keep this loopback address here and there: `localhost`, `127.0.0.1`
+    /// or `::1`. The default listens on IPv4 here and accepts either there.
+    #[arg(long, value_name = "LOOPBACK")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The port here (default: the same number when free and the machine is
     /// not this host, else any free one).
     #[arg(long)]
@@ -154,14 +161,17 @@ pub struct ForwardRmParams {
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct ForwardView {
-    /// The port here, on 127.0.0.1.
+    /// The local loopback port.
     pub local: u16,
-    /// What to open here: `http://127.0.0.1:<local>`.
+    /// The URL of the local listener.
     pub url: String,
     /// The machine, by its name here.
     pub machine: String,
     /// The port there.
     pub port: u16,
+    /// The chosen loopback address, when one was specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Connections being carried now.
     pub connections: usize,
 }
@@ -184,6 +194,9 @@ pub struct ForwardListResult {
 pub struct TunnelOpenParams {
     /// The port to reach on this machine's loopback.
     pub port: u16,
+    /// Only this loopback (`127.0.0.1` or `::1`); default: 127.0.0.1, else ::1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The channel the caller carries it on, with the TUNNEL bit (1 << 31).
     pub channel: u32,
 }
@@ -200,8 +213,9 @@ struct Forward {
     /// The machine's id: a rename keeps the forward.
     machine: String,
     port: u16,
+    host: Option<String>,
     connections: Arc<AtomicUsize>,
-    task: tokio::task::AbortHandle,
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 #[derive(Default)]
@@ -209,7 +223,9 @@ pub struct Forwards(Mutex<Vec<Forward>>);
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.task.abort(); // its listener and every connection it carries
+        for task in &self.tasks {
+            task.abort(); // its listener and every connection it carries
+        }
     }
 }
 
@@ -218,9 +234,18 @@ fn view(core: &Core, f: &Forward) -> ForwardView {
     let machine = st.machines.iter().find(|m| m.id == f.machine).map_or_else(|| f.machine.clone(), |m| m.name.clone());
     ForwardView {
         local: f.local,
-        url: format!("http://127.0.0.1:{}", f.local),
+        url: format!(
+            "http://{}:{}",
+            match f.host.as_deref() {
+                Some("::1") => "[::1]",
+                Some("localhost") => "localhost",
+                _ => "127.0.0.1",
+            },
+            f.local
+        ),
         machine,
         port: f.port,
+        host: f.host.clone(),
         connections: f.connections.load(Ordering::SeqCst),
     }
 }
@@ -245,11 +270,15 @@ pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<
     if p.port == 0 {
         return Err(RpcError::invalid_params("port 0 is not a port"));
     }
+    let host = loopback_host(p.host.as_deref())?;
     let m = {
         let st = core.lock();
         let found = st.machines.iter().find(|m| m.name == p.on).cloned();
         found.ok_or_else(|| crate::machines::unknown(&st.machines, &p.on))?
     };
+    if matches!(host.as_deref(), Some("127.0.0.1" | "::1")) {
+        crate::remote::require_loopback_host(core, &m).await?;
+    }
     let existing_reply = |v: ForwardView| -> Result<ForwardAddResult, RpcError> {
         if p.local.is_some_and(|l| l != v.local) {
             return Err(RpcError::new(
@@ -260,24 +289,42 @@ pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<
         }
         Ok(ForwardAddResult { forward: v, created: false })
     };
-    if let Some(v) =
-        lock(&core.forwards.0).iter().find(|f| f.machine == m.id && f.port == p.port).map(|f| view(core, f))
+    if let Some(v) = lock(&core.forwards.0)
+        .iter()
+        .find(|f| f.machine == m.id && f.port == p.port && f.host == host)
+        .map(|f| view(core, f))
     {
         return existing_reply(v);
     }
     // The same number reads best, unless the machine is this host: there that
     // port is its own, and a forward to it with nothing there would reach itself.
     let same = (m.host != core.info.name).then_some(p.port);
-    let listener = bind(p.local, same).await?;
-    let local = listener.local_addr().map_err(|e| RpcError::internal(e.to_string()))?.port();
+    let (local, listeners) = bind(core, p.local, same, host.as_deref())?;
     let v = {
         let mut forwards = lock(&core.forwards.0);
-        if let Some(v) = forwards.iter().find(|f| f.machine == m.id && f.port == p.port).map(|f| view(core, f)) {
+        if let Some(v) = forwards
+            .iter()
+            .find(|f| f.machine == m.id && f.port == p.port && f.host == host)
+            .map(|f| view(core, f))
+        {
             return existing_reply(v);
         }
         let connections = Arc::new(AtomicUsize::new(0));
-        let task = tokio::spawn(accept(core.core.clone(), m.id.clone(), local, p.port, listener, connections.clone()));
-        let f = Forward { local, machine: m.id, port: p.port, connections, task: task.abort_handle() };
+        let tasks = listeners
+            .into_iter()
+            .map(|listener| {
+                tokio::spawn(accept(
+                    core.core.clone(),
+                    m.id.clone(),
+                    local,
+                    (p.port, host.clone()),
+                    listener,
+                    connections.clone(),
+                ))
+                .abort_handle()
+            })
+            .collect();
+        let f = Forward { local, machine: m.id, port: p.port, host, connections, tasks };
         let v = view(core, &f);
         forwards.push(f);
         v
@@ -286,21 +333,64 @@ pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<
     Ok(ForwardAddResult { forward: v, created: true })
 }
 
-async fn bind(local: Option<u16>, same: Option<u16>) -> Result<tokio::net::TcpListener, RpcError> {
-    let at = |p: u16| tokio::net::TcpListener::bind(("127.0.0.1", p));
-    match local {
-        Some(l) => at(l).await.map_err(|e| {
-            RpcError::new(
-                "taken",
-                format!("can't listen on local port {l}: {e}"),
-                "pick another --local, or leave it out",
-            )
-        }),
-        None => match at(same.unwrap_or(0)).await {
-            Ok(listener) => Ok(listener),
-            Err(_) => at(0).await.map_err(|e| RpcError::internal(format!("can't listen here: {e}"))),
-        },
+fn bind(
+    core: &Core,
+    local: Option<u16>,
+    same: Option<u16>,
+    host: Option<&str>,
+) -> Result<(u16, Vec<tokio::net::TcpListener>), RpcError> {
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+    let at = |port: u16| -> io::Result<(u16, Vec<tokio::net::TcpListener>)> {
+        let addr = if host == Some("::1") {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port))
+        } else {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+        };
+        let primary = TcpListener::bind(addr)?;
+        let port = primary.local_addr()?.port();
+        // Forward stop identifies a forward by its port, across both families.
+        if listens_on(core, port, None) {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        let mut listeners = vec![primary];
+        if host == Some("localhost") {
+            match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                Ok(listener) => listeners.push(listener),
+                Err(e) if matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
+                    return Err(e);
+                }
+                // Some systems have no IPv6 loopback (or no IPv6 stack).
+                Err(_) => {}
+            }
+        }
+        let listeners = listeners
+            .into_iter()
+            .map(|listener| {
+                listener.set_nonblocking(true)?;
+                tokio::net::TcpListener::from_std(listener)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((port, listeners))
+    };
+    if let Some(port) = local {
+        return at(port).map_err(|e| {
+            RpcError::new("taken", format!("can't listen on local port {port}: {e}"), "pick another --local")
+        });
     }
+    if let Some(port) = same
+        && let Ok(listeners) = at(port)
+    {
+        return Ok(listeners);
+    }
+    for _ in 0..8 {
+        match at(0) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            result => return result.map_err(|e| RpcError::internal(format!("can't listen here: {e}"))),
+        }
+    }
+    Err(RpcError::internal("could not find an available local port"))
 }
 
 pub(crate) async fn forward_list(core: &Call<'_>, _: crate::api::Empty) -> Result<ForwardListResult, RpcError> {
@@ -371,15 +461,21 @@ fn connections_changed(core: &Core, local: u16, count: &Arc<AtomicUsize>) {
     }
 }
 
-pub(crate) fn listens_on(core: &Core, port: u16) -> bool {
-    lock(&core.forwards.0).iter().any(|f| f.local == port)
+pub(crate) fn listens_on(core: &Core, port: u16, host: Option<&str>) -> bool {
+    lock(&core.forwards.0).iter().any(|f| {
+        f.local == port
+            && match (host, f.host.as_deref()) {
+                (Some("::1"), None | Some("127.0.0.1")) | (Some("127.0.0.1"), Some("::1")) => false,
+                _ => true,
+            }
+    })
 }
 
 async fn accept(
     core: Arc<Core>,
     machine: String,
     local: u16,
-    port: u16,
+    (port, host): (u16, Option<String>),
     listener: tokio::net::TcpListener,
     n: Arc<AtomicUsize>,
 ) {
@@ -392,12 +488,12 @@ async fn accept(
                     continue;
                 };
                 let _ = sock.set_nodelay(true);
-                let (core, machine, n) = (core.clone(), machine.clone(), n.clone());
+                let (core, machine, n, host) = (core.clone(), machine.clone(), n.clone(), host.clone());
                 carried.spawn(async move {
                     let _counted = Counted::new(core.clone(), local, n);
                     let m = core.lock().machines.iter().find(|m| m.id == machine).cloned();
                     let Some(m) = m else { return };
-                    if let Err(e) = crate::remote::carry(&core, &m, port, sock).await {
+                    if let Err(e) = crate::remote::carry(&core, &m, port, host.as_deref(), sock).await {
                         eprintln!("core: forward {local} -> {}:{port}: {}", m.name, e.message);
                     }
                 });
@@ -446,7 +542,7 @@ pub(crate) async fn tunnel_open(core: &Call<'_>, p: TunnelOpenParams) -> Result<
     if channel & TUNNEL == 0 || lock(&conn.tunnels).contains_key(&channel) {
         return Err(RpcError::invalid_params(format!("channel {channel} is not a free tunnel channel")));
     }
-    let sock = loopback(p.port).await?;
+    let sock = loopback(p.port, loopback_host(p.host.as_deref())?.as_deref()).await?;
     let from = sock.local_addr().map_or(0, |a| a.port());
     let _ = sock.set_nodelay(true);
     let (tunnel, inbox) = Tunnel::new();
@@ -462,12 +558,26 @@ pub(crate) async fn tunnel_open(core: &Call<'_>, p: TunnelOpenParams) -> Result<
     Ok(TunnelOpenResult { channel, from })
 }
 
-/// 127.0.0.1, else ::1 (`localhost` servers may listen on either).
-async fn loopback(port: u16) -> Result<tokio::net::TcpStream, RpcError> {
+/// A chosen loopback (`127.0.0.1` or `::1`; `[::1]` as URLs write it), or none.
+pub(crate) fn loopback_host(host: Option<&str>) -> Result<Option<String>, RpcError> {
+    match host.map(|h| if h == "[::1]" { "::1" } else { h }) {
+        None => Ok(None),
+        Some(h @ ("127.0.0.1" | "::1" | "localhost")) => Ok(Some(h.to_owned())),
+        Some(h) => Err(RpcError::invalid_params(format!("host is localhost, 127.0.0.1 or ::1, not {h:?}"))),
+    }
+}
+
+/// `host`, or 127.0.0.1, else ::1 (`localhost` servers may listen on either).
+async fn loopback(port: u16, host: Option<&str>) -> Result<tokio::net::TcpStream, RpcError> {
     let dial =
         |host: &'static str| tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((host, port)));
     let mut why = String::new();
-    for host in ["127.0.0.1", "::1"] {
+    let hosts: &[&'static str] = match host {
+        Some("::1") => &["::1"],
+        Some("127.0.0.1") => &["127.0.0.1"],
+        _ => &["127.0.0.1", "::1"],
+    };
+    for &host in hosts {
         match dial(host).await {
             Ok(Ok(sock)) => return Ok(sock),
             Ok(Err(e)) => why = e.to_string(),

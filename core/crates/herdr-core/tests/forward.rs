@@ -226,3 +226,97 @@ fn a_forward_that_reaches_itself_is_refused_even_when_the_names_differ() {
     drop(sock); // ours too: a half-closed connection lives until both ends are done
     wait_until("no connections left", || connections(&s, port as u64) == 0);
 }
+
+/// One port with a different program on each loopback: `--host ::1` (what an
+/// `http://[::1]:<port>` link names) reaches the IPv6 one; without it, the
+/// IPv4 one, as before. Forwards are told apart by their loopback.
+#[test]
+fn a_forward_to_the_ipv6_loopback_reaches_the_program_listening_there() {
+    let Ok(v6) = TcpListener::bind("[::1]:0") else {
+        eprintln!("no IPv6 loopback here: skipped");
+        return;
+    };
+    let port = v6.local_addr().unwrap().port();
+    let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) else {
+        eprintln!("port {port} is taken on 127.0.0.1: skipped");
+        return;
+    };
+    for (listener, name) in [(v6, b"six"), (v4, b"for")] {
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let _ = sock.write_all(name);
+            }
+        });
+    }
+    let (_rohan, s) = with_rohan();
+    let read = |host, local: u64| {
+        let mut sock = TcpStream::connect((host, local as u16)).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut got = [0; 3];
+        sock.read_exact(&mut got).unwrap();
+        got
+    };
+    let six = s.json(&["forward", "add", "--on", "rohan", &port.to_string(), "--host", "::1"]);
+    assert_eq!(six["host"], "::1");
+    let plain = s.json(&["forward", "add", "--on", "rohan", &port.to_string()]);
+    assert_ne!(six["local"], plain["local"], "two forwards: one per loopback");
+    assert!(plain.get("host").is_none());
+    assert_eq!(six["url"], format!("http://[::1]:{}", six["local"]));
+    assert_eq!(&read("::1", six["local"].as_u64().unwrap()), b"six");
+    assert_eq!(&read("127.0.0.1", plain["local"].as_u64().unwrap()), b"for");
+    let localhost = s.json(&["forward", "add", "--on", "rohan", &port.to_string(), "--host", "localhost"]);
+    let local = localhost["local"].as_u64().unwrap();
+    assert_eq!(localhost["url"], format!("http://localhost:{local}"));
+    assert_eq!(&read("127.0.0.1", local), b"for");
+    assert_eq!(&read("::1", local), b"for");
+    let again = s.json(&["forward", "add", "--on", "rohan", &port.to_string(), "--host", "[::1]"]);
+    assert_eq!((again["created"].as_bool(), &again["local"]), (Some(false), &six["local"]), "idempotent per loopback");
+    let (code, bad) = s.err(&["forward", "add", "--on", "rohan", &port.to_string(), "--host", "10.0.0.1"]);
+    assert_ne!(code, 0, "{bad}");
+}
+
+#[test]
+fn a_localhost_forward_carries_tls_for_the_original_hostname() {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let rcgen::CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let server = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into())
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(Arc::new(server)).unwrap(), sock);
+        let mut request = [0; 2];
+        tls.read_exact(&mut request).unwrap();
+        assert_eq!(tls.conn.server_name(), Some("localhost"));
+        assert_eq!(&request, b"go");
+        tls.write_all(b"ok").unwrap();
+        tls.flush().unwrap();
+    });
+
+    let (_rohan, s) = with_rohan();
+    let forward = s.json(&["forward", "add", "--on", "rohan", &port.to_string(), "--host", "localhost"]);
+    let local = forward["local"].as_u64().unwrap() as u16;
+    let authority = forward["url"].as_str().unwrap().strip_prefix("http://").unwrap();
+    let (host, _) = authority.split_once(':').unwrap();
+    let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let conn = ClientConnection::new(Arc::new(config), host.to_owned().try_into().unwrap()).unwrap();
+    let sock = TcpStream::connect((host, local)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = StreamOwned::new(conn, sock);
+    tls.write_all(b"go").unwrap();
+    tls.flush().unwrap();
+    let mut response = [0; 2];
+    tls.read_exact(&mut response).unwrap();
+    assert_eq!(&response, b"ok");
+    service.join().unwrap();
+}
