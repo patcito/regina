@@ -618,3 +618,42 @@ async fn transport_names_the_line_that_is_up_now() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn deferred_history_goes_only_to_a_core_that_knows_it() {
+    for (features, asked, sent) in [
+        (json!(["deferred_history"]), true, true),
+        (json!([]), true, false),
+        (json!(["deferred_history"]), false, false),
+    ] {
+        let (frames, _rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({ "features": features }));
+        let mut params = json!({"terminal": "t1", "deferred_history": asked});
+        assert_eq!(negotiate_deferred(&line, &mut params), sent);
+        assert_eq!(params["deferred_history"], sent, "{features} {asked}");
+    }
+}
+
+#[test]
+fn a_lost_line_closes_the_deferred_history_it_cut_short() {
+    let conn = Conn::default();
+    conn.relay_meta().entry(7).or_default().history =
+        wire::RelayHistory { deferred: true, size: (80, 24), ..Default::default() };
+    // Lost before READY came: the viewer gets READY with nothing to follow, and the end.
+    let cut = conn.relay_history_cut(7);
+    let kinds: Vec<(u8, Vec<u8>)> = cut.iter().map(|f| (f[4], f[wire::HEADER..].to_vec())).collect();
+    assert_eq!(kinds, [(wire::READY, wire::encode_ready(80, 24, 0).to_vec()), (wire::HISTORY_END, vec![0; 4])]);
+    assert!(conn.relay_history_cut(7).is_empty(), "only once");
+    // Lost part way: the end with the lines that came.
+    conn.relay_meta().entry(8).or_default().history.deferred = true;
+    conn.relay_history_frame(8, wire::READY, &wire::encode_ready(80, 24, 100));
+    conn.relay_history_frame(8, wire::HISTORY, &wire::encode_history(40, 80, b"x"));
+    let cut = conn.relay_history_cut(8);
+    assert_eq!(cut, [wire::encode(8, wire::HISTORY_END, &40u32.to_le_bytes())]);
+    // Complete, or never deferred: nothing.
+    conn.relay_history_frame(9, wire::READY, &wire::encode_ready(80, 24, 0));
+    conn.relay_history_frame(9, wire::HISTORY_END, &0u32.to_le_bytes());
+    assert!(conn.relay_history_cut(9).is_empty());
+    conn.relay_meta().entry(10).or_default();
+    assert!(conn.relay_history_cut(10).is_empty());
+}

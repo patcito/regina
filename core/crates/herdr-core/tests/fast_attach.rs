@@ -48,6 +48,7 @@ struct Stream {
     /// History lines oldest first, as a client prepends them.
     history: Vec<String>,
     end: Option<u32>,
+    closed: bool,
     /// Hand back credit for what arrives.
     credit: bool,
     owed: usize,
@@ -70,6 +71,7 @@ impl Stream {
             ready: None,
             history: Vec::new(),
             end: None,
+            closed: false,
             credit: true,
             owed: 0,
         };
@@ -105,6 +107,7 @@ impl Stream {
                 self.owed += payload.len();
             }
             wire::HISTORY_END => self.end = Some(u32::from_le_bytes(payload[..4].try_into().unwrap())),
+            wire::CLOSE => self.closed = true,
             _ => {}
         }
         if self.credit && self.owed > 0 {
@@ -127,6 +130,10 @@ impl Stream {
         while let Some(frame) = self.conn.read(quiet) {
             self.take(frame);
         }
+    }
+
+    fn closed_ok(&self) -> bool {
+        !self.closed
     }
 
     fn screen(&self) -> Vec<String> {
@@ -257,19 +264,89 @@ fn a_viewer_too_far_behind_is_repainted_and_still_gets_its_history() {
     assert_eq!(v.history, want, "the history is still what was above the screen at attach");
 }
 
-#[test]
-fn a_terminal_on_another_machine_keeps_the_history_in_the_first_paint() {
-    let rohan = session();
+/// `hc connect` to `remote` as the ssh transport, writing its PID so a test can cut the line.
+fn cuttable_ssh(local: &Session, remote: &Session) -> std::path::PathBuf {
+    let ssh = local.root.join("cut-ssh");
+    let pid = local.root.join("line-pid");
+    let r = remote.root.display();
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\n[ -e {down} ] && exit 255\necho $$ > {pid}\nexec env -i HOME={r} PATH=/usr/bin:/bin HC_SESSION=test \\
+             XDG_RUNTIME_DIR={r}/run XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config {bin} connect\n",
+            down = local.root.join("down").display(),
+            pid = pid.display(),
+            bin = remote.bin.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _ = remote.json(&["server", "start"]);
+    pid
+}
+
+fn with_far(far: &Session) -> (Session, std::path::PathBuf) {
     let mut s = Session::new();
-    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
-    s.json(&["machine", "add", "rohan"]);
-    let t = program(&rohan, 300);
-    let mut v = Stream::attach(&s, &format!("rohan/{t}"), json!({"history": 200, "deferred_history": true}));
-    assert_eq!(v.reply["deferred_history"], false, "relays forward only the kinds they know");
-    v.until("the screen", |v| String::from_utf8_lossy(&v.paint).contains("PROMPT"));
-    v.drain(Duration::from_millis(300));
-    assert!(v.kinds.iter().all(|k| [wire::DATA, wire::PTY_STATE].contains(k)), "{:?}", v.kinds);
-    assert!(String::from_utf8_lossy(&v.paint).contains(&line(100)));
+    let pid = cuttable_ssh(&s, far);
+    s.env.push(("HC_SSH".into(), s.root.join("cut-ssh").display().to_string()));
+    s.json(&["machine", "add", "far"]);
+    (s, pid)
+}
+
+#[test]
+fn through_a_relay_the_screen_ready_and_history_arrive_as_from_the_core_itself() {
+    let far = session();
+    let t = program(&far, 3000);
+    let (s, _) = with_far(&far);
+    let mut v = Stream::attach(&s, &format!("far/{t}"), json!({"history": 2500, "deferred_history": true}));
+    assert_eq!(v.reply["deferred_history"], true, "the far core knows it: the opt-in goes through");
+    v.until("the end of the history", |v| v.end.is_some());
+    let ready = v.kinds.iter().position(|k| *k == wire::READY).expect("READY");
+    assert!(v.kinds[..ready].contains(&wire::DATA) && !v.kinds[..ready].contains(&wire::HISTORY));
+    assert_eq!(v.kinds.last(), Some(&wire::HISTORY_END));
+    assert_eq!(v.ready, Some((WIDTH, HEIGHT, 2500)));
+    let paint = String::from_utf8_lossy(&v.paint);
+    assert!(paint.contains("PROMPT") && !paint.contains(&line(2970)), "screen only before READY");
+    let top: usize = v.screen()[0][5..10].parse().unwrap();
+    assert_eq!(v.history, (top - 2500..top).map(line).collect::<Vec<_>>(), "newest first, nothing lost");
+    assert_eq!(v.end, Some(2500));
+
+    // Flow control holds through the relay: no credit, the history stops at the window.
+    let t = program(&far, 6000);
+    let mut v = Stream::attach(&s, &format!("far/{t}"), json!({"history": 100_000, "deferred_history": true}));
+    v.credit = false;
+    v.until("READY", |v| v.ready.is_some());
+    v.drain(Duration::from_millis(400));
+    assert!(v.end.is_none(), "the far core waits for the viewer's credit");
+    touch(&far, "live");
+    v.credit = true;
+    v.conn.send(v.channel, wire::CREDIT, &(v.owed as u32).to_le_bytes());
+    v.owed = 0;
+    v.until("the end", |v| v.end.is_some());
+    v.until("the live output", |v| v.screen().iter().any(|r| r.contains("DONE")));
+    let lines = v.ready.unwrap().2 as usize;
+    assert_eq!(v.history.len(), lines);
+    let read = far.json(&["read", &t])["text"].as_str().unwrap().to_string();
+    assert_eq!(v.screen().join("\n").trim_end(), read.trim_end());
+}
+
+#[test]
+fn a_relayed_history_cut_short_by_a_lost_line_still_ends() {
+    let far = session();
+    let t = program(&far, 6000);
+    let (s, pid) = with_far(&far);
+    let mut v = Stream::attach(&s, &format!("far/{t}"), json!({"history": 100_000, "deferred_history": true}));
+    v.credit = false;
+    v.until("READY", |v| v.ready.is_some());
+    v.drain(Duration::from_millis(400));
+    let got = v.history.len() as u32;
+    assert!(v.end.is_none() && got > 0);
+    std::fs::write(s.root.join("down"), "").unwrap();
+    let pid: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    v.until("the end", |v| v.end.is_some());
+    assert_eq!(v.end, Some(got), "the end says how much came");
+    assert!(v.closed_ok(), "the stream stays open for the reattach");
 }
 
 #[test]
@@ -287,6 +364,23 @@ fn behind_a_full_screen_app_the_main_screens_history_follows_ready() {
     let want: Vec<String> = (2478..=2977).map(|i| format!("line {i:05} {}", "0".repeat(59))).collect();
     assert_eq!(v.history, want);
     assert_eq!(v.end, Some(500));
+}
+
+#[test]
+#[ignore = "set HC_OLD_CORE to a herdr-core binary without deferred_history (e.g. main before #17)"]
+fn an_older_far_core_gets_no_opt_in_and_the_history_comes_in_the_paint() {
+    let mut far = session();
+    far.bin = std::env::var("HC_OLD_CORE").expect("HC_OLD_CORE").into();
+    let t = program(&far, 300);
+    let hello = far.connect().call(1, "hello", json!({}));
+    assert!(!hello["result"]["features"].as_array().unwrap().contains(&json!("deferred_history")));
+    let (s, _) = with_far(&far);
+    let mut v = Stream::attach(&s, &format!("far/{t}"), json!({"history": 200, "deferred_history": true}));
+    assert_eq!(v.reply["deferred_history"], false);
+    v.until("the screen", |v| String::from_utf8_lossy(&v.paint).contains("PROMPT"));
+    v.drain(Duration::from_millis(300));
+    assert!(v.kinds.iter().all(|k| [wire::DATA, wire::PTY_STATE].contains(k)), "{:?}", v.kinds);
+    assert!(String::from_utf8_lossy(&v.paint).contains(&line(100)), "the history is in the paint");
 }
 
 /// Time until a viewer can show the terminal: today's first paint with the history in it,

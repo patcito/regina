@@ -124,9 +124,21 @@ A viewer that can show a terminal before its scrollback arrives sends
 `deferred_history: true` on `terminal.attach` (cores that support it list
 `deferred_history` in `hello.features`). The reply confirms
 `deferred_history: true`; false or absent (an older core, or a terminal on
-another machine reached through this one) means the old stream: the history
-is in the first paint and none of kinds 10-12 come. Without the opt-in
-nothing changes.
+another machine whose core lacks the feature) means the old stream: the
+history is in the first paint and none of kinds 10-12 come. Without the
+opt-in nothing changes.
+
+Through a relay (`machine/t7`) the opt-in goes on to the next core only when
+that core lists `deferred_history` in its hello; otherwise the relay asks
+for the old stream and replies false. Confirmed, the relay passes READY,
+HISTORY and HISTORY_END through unchanged and in their place among the
+bytes. Credit stays end to end: the viewer's CREDIT for HISTORY bytes goes
+to the core that sends them, so a viewer that stops reading stops the
+history there. Repaints from the far core pass through as DATA. If the
+line drops before HISTORY_END, the relay sends what the viewer still waits
+for: READY (with 0 lines) if it had not come, then HISTORY_END with the
+lines that did come. The stream stays open; the reattach after the line
+returns brings a plain repaint and no more history.
 
 Confirmed, the stream is:
 

@@ -230,6 +230,20 @@ pub struct RelayViewerMeta {
     pub highest_client_seq: u64,
     /// An earlier client sequence can no longer be confirmed on this downstream attachment.
     pub ack_blocked: bool,
+    /// Deferred history passed through from there.
+    pub history: RelayHistory,
+}
+
+/// Where a relayed `deferred_history` stream is, so a lost line can still close it.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayHistory {
+    /// The reply here confirmed it: the viewer waits for READY and HISTORY_END.
+    pub deferred: bool,
+    /// The viewer's grid, for a READY the relay has to make up.
+    pub size: (u16, u16),
+    pub ready: bool,
+    pub ended: bool,
+    pub lines: u32,
 }
 
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
@@ -381,6 +395,36 @@ impl Conn {
         m.confirmed_upstream_seq = 0;
         m.upstream_to_client.clear();
         ambiguous
+    }
+
+    /// Notes a deferred-history frame passed through on `channel`.
+    pub fn relay_history_frame(&self, channel: u32, kind: u8, payload: &[u8]) {
+        let mut meta = self.relay_meta();
+        let h = &mut meta.entry(channel).or_default().history;
+        match kind {
+            READY => h.ready = true,
+            HISTORY => h.lines = h.lines.saturating_add(decode_history(payload).map_or(0, |(n, _, _)| n)),
+            HISTORY_END => h.ended = true,
+            _ => {}
+        }
+    }
+
+    /// The line there was lost: a reattach sends a plain paint, so whatever of
+    /// READY and HISTORY_END the viewer still waits for, the relay sends now.
+    pub fn relay_history_cut(&self, channel: u32) -> Vec<Vec<u8>> {
+        let mut meta = self.relay_meta();
+        let Some(m) = meta.get_mut(&channel) else { return Vec::new() };
+        let h = &mut m.history;
+        let mut frames = Vec::new();
+        if h.deferred && !h.ready {
+            frames.push(encode(channel, READY, &encode_ready(h.size.0, h.size.1, 0)));
+            h.ready = true;
+        }
+        if h.ready && !h.ended {
+            frames.push(encode(channel, HISTORY_END, &h.lines.to_le_bytes()));
+            h.ended = true;
+        }
+        frames
     }
 
     pub fn remove_relay_meta(&self, channel: u32) {
