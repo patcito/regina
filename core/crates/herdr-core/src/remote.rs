@@ -39,9 +39,17 @@ impl Drop for RoutedReply {
     }
 }
 
+mod mirror;
 mod put;
+mod route;
 mod run;
 mod viewers;
+#[cfg(test)]
+use mirror::mirror_event;
+pub use mirror::rename_mirror;
+use mirror::{mirror_events, mirror_replace};
+pub(crate) use route::ON_A_TERMINAL;
+pub use route::{To, route};
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
@@ -653,127 +661,6 @@ fn lost_notice(machine: &str) -> String {
     format!("\x18\r\n[line to {machine} lost; reconnecting...]\r\n")
 }
 
-/// A machine's terminals now (after a connect, or after it says we missed
-/// some): subscribers here hear what appeared, changed or went.
-fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
-    let mut st = core.lock();
-    let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
-    let fresh: std::collections::BTreeMap<String, Value> = terminals
-        .into_iter()
-        .map(|t| localize_in(core, &st, &name, &[], t))
-        .map(|t| (t["address"].as_str().unwrap_or_default().to_string(), t))
-        .collect();
-    let old = st.mirrors.remove(&m.id).unwrap_or_default();
-    for (address, record) in old.iter().filter(|(a, _)| !fresh.contains_key(*a)) {
-        core.deliver(&mut st, "removed", address, json!({}), record, Some(record));
-    }
-    for (address, record) in fresh.iter().filter(|(a, r)| old.get(*a) != Some(*r)) {
-        core.deliver(&mut st, "created", address, record.clone(), record, None);
-    }
-    st.mirrors.insert(m.id.clone(), fresh);
-}
-
-pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
-    let Some(records) = st.mirrors.remove(id) else { return };
-    let mut renamed = std::collections::BTreeMap::new();
-    for record in records.values() {
-        let mut record = record.clone();
-        map_addresses(&mut record, &|s| match s.split_once('/') {
-            Some((prefix, rest)) if prefix == old => format!("{new}/{rest}"),
-            _ => s.to_owned(),
-        });
-        let address = record["address"].as_str().unwrap_or_default().to_owned();
-        renamed.insert(address, record);
-    }
-    st.mirrors.insert(id.to_owned(), renamed.clone());
-    for (address, record) in records {
-        core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
-    }
-    for (address, record) in renamed {
-        core.deliver(st, "created", &address, record.clone(), &record, None);
-    }
-}
-
-/// Event lines from a machine: applied to its mirror, passed on as seen from here.
-fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
-    let lines: Vec<Vec<u8>> = {
-        let mut mirror = lock(&line.mirror);
-        mirror.2.extend_from_slice(payload);
-        let whole = mirror.2.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
-        let done: Vec<u8> = mirror.2.drain(..whole).collect();
-        done.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect()
-    };
-    for l in lines {
-        let Ok(msg) = serde_json::from_slice::<Value>(&l) else { continue };
-        match msg["method"].as_str() {
-            Some("event") => mirror_event(core, m, msg["params"].clone()),
-            Some("missed") => {
-                mirror_replace(core, m, msg["params"]["terminals"].as_array().cloned().unwrap_or_default());
-                core.documents_missed(&mut core.lock());
-            }
-            _ => {}
-        }
-    }
-}
-
-fn mirror_event(core: &Core, m: &Machine, p: Value) {
-    let mut st = core.lock();
-    let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
-    let p = localize_in(core, &st, &name, &[], p);
-    let (kind, address, data) =
-        (p["type"].as_str().unwrap_or_default(), p["terminal"].as_str().unwrap_or_default(), p["data"].clone());
-    if kind == "doc" {
-        // Only this machine, not docs it in turn watches on a third core.
-        if p.get("machine").is_none() {
-            let doc = data["name"].as_str().unwrap_or_default().to_string();
-            core.doc_event(&mut st, &doc, data, Some(&name));
-        }
-        return;
-    }
-    let mirror = st.mirrors.entry(m.id.clone()).or_default();
-    let (record, was) = match kind {
-        "created" | "restarted" => {
-            mirror.insert(address.into(), data.clone());
-            (data.clone(), None)
-        }
-        "removed" => match mirror.remove(address) {
-            Some(record) => (record.clone(), Some(record)),
-            None => return,
-        },
-        _ => {
-            let Some(record) = mirror.get_mut(address) else { return };
-            let was = record.clone();
-            apply(record, kind, &data);
-            (record.clone(), Some(was))
-        }
-    };
-    core.deliver(&mut st, kind, address, data, &record, was.as_ref());
-}
-
-/// An event's change, applied to a terminal record (see schema/README.md).
-fn apply(record: &mut Value, kind: &str, data: &Value) {
-    let set = |record: &mut Value, keys: &[&str]| keys.iter().for_each(|k| record[*k] = data[*k].clone());
-    match kind {
-        "finished" | "lost" => {
-            record["state"] = if kind == "lost" { "live" } else { "finished" }.into();
-            if kind == "lost" {
-                record["pid"] = Value::Null;
-            }
-            set(record, &["reason", "exit_code", "signal", "finished_ms"]);
-            record.as_object_mut().map(|r| r.remove("foreground"));
-        }
-        "status" => set(record, &["status", "records", "reported"]),
-        "turn" => set(record, &["turn"]),
-        "title" => set(record, &["title"]),
-        "labels" => set(record, &["labels"]),
-        "name" => set(record, &["name"]),
-        "keep" => set(record, &["keep"]),
-        "size" => set(record, &["cols", "rows"]),
-        "foreground" => record["foreground"] = data.clone(),
-        _ => {}
-    }
-}
-
 /// What a machine may ask of terminals here that are parents of its own.
 const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", "terminal.wait"];
 
@@ -1007,98 +894,6 @@ pub fn called_there(st: &State, parent: &str) -> Option<String> {
 
 pub fn conn_key(conn: &Arc<Conn>) -> usize {
     Arc::as_ptr(conn) as usize
-}
-
-/// Methods whose `terminal` names the terminal they act on.
-pub(crate) const ON_A_TERMINAL: &[&str] = &[
-    "terminal.attach",
-    "terminal.get",
-    "terminal.describe",
-    "terminal.process",
-    "terminal.kill",
-    "terminal.rm",
-    "terminal.label",
-    "terminal.rename",
-    "terminal.keep",
-    "terminal.read",
-    "terminal.send",
-    "terminal.keys",
-    "terminal.mouse",
-    "terminal.interrupt",
-    "terminal.wait",
-    "terminal.put",
-    "terminal.ports",
-];
-
-/// Where a call goes when it isn't here.
-pub enum To {
-    /// A machine this core added.
-    Machine(Machine),
-    /// A core that dialed in: only to the parents of its terminals here.
-    Peer { id: String, name: String },
-}
-
-/// What an address prefix names: this core (`None`), a machine, or a peer.
-fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> {
-    if prefix == core.info.id || prefix == core.info.name {
-        return Ok(None);
-    }
-    if let Some(m) = st.machines.iter().find(|m| m.name == prefix || m.id == prefix) {
-        return Ok(Some(To::Machine(m.clone())));
-    }
-    match st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix) {
-        Some((id, p)) => Ok(Some(To::Peer { id: id.clone(), name: p.name.clone() })),
-        None => Err(crate::machines::unknown(&st.machines, prefix)),
-    }
-}
-
-/// Where a call goes: here (`None`), or elsewhere with the params to send,
-/// addresses as they are seen there.
-pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Value)>, RpcError> {
-    let st = core.lock();
-    let mut params = params.clone();
-    let to = if matches!(
-        method,
-        "terminal.run"
-            | "machine.exec"
-            | "file.read"
-            | "file.write"
-            | "file.edit"
-            | "file.read_bytes"
-            | "file.write_bytes"
-            | "doc.get"
-            | "doc.set"
-    ) {
-        let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
-        params.as_object_mut().map(|p| p.remove("on"));
-        match named(core, &st, &on)? {
-            Some(To::Peer { name, .. }) => return Err(crate::machines::unknown(&st.machines, &name)),
-            to => to,
-        }
-    } else if ON_A_TERMINAL.contains(&method) && params["children"].is_null() {
-        let Some((prefix, local)) =
-            params["terminal"].as_str().and_then(|t| t.split_once('/')).map(|(a, b)| (a.to_string(), b.to_string()))
-        else {
-            return Ok(None);
-        };
-        let to = named(core, &st, &prefix)?;
-        if let Some(To::Peer { name, .. }) = &to
-            && !CALLS_BACK.contains(&method)
-        {
-            return Err(RpcError::new("denied", format!("{name} only takes send, read, get and wait from here"), ""));
-        }
-        params["terminal"] = local.into();
-        to
-    } else {
-        None
-    };
-    let Some(to) = to else { return Ok(None) };
-    // Our callers travel by our id (the machine names them; see `from_peer`);
-    // a peer names callers from here itself.
-    if let (To::Machine(_), Some(caller)) = (&to, params["caller"].as_str()) {
-        params["caller"] = format!("{}/{caller}", core.info.id).into();
-    }
-    Ok(Some((to, params)))
 }
 
 /// Returns once the machine's line is past dialing (or `machine_timeout` passed).
