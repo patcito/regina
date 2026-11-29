@@ -735,7 +735,9 @@ The main ones:
   With a herdr-core that offers `deferred_history`, an attaching terminal shows its screen at
   once and its last 2000 history lines arrive after it, newest first, each chunk above the
   rows already there; scrolled to the top meanwhile, a "Loading history… n of N lines" line
-  says more is coming (under a full-screen program they wait until it ends). Older cores
+  says more is coming (under a full-screen program, mid-sequence output or a placed Kitty
+  image they wait until it ends; a selection stays on its cells). Terminals on another
+  machine reached through this core, and older cores,
   send the history with the first screen, as before.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,

@@ -2016,6 +2016,7 @@ impl Drop for Vt {
 }
 
 mod history;
+pub use history::Boundary;
 
 #[cfg(test)]
 mod tests {

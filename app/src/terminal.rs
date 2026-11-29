@@ -224,6 +224,9 @@ pub struct TerminalView {
     sending: Vec<(u64, &'static str)>,
     /// Deferred history still arriving (core `deferred_history`): the loading line.
     history: Option<HistoryLoad>,
+    /// Where the output stream stands between writes: the terminal is rebuilt
+    /// for history only at ground, never inside a character or sequence.
+    output_at: vt::Boundary,
     /// Uncommitted text queried by the platform IME. Keep it out of the painted grid.
     marked: Option<String>,
     grid: Rc<RefCell<Grid>>,
@@ -386,6 +389,7 @@ impl TerminalView {
             right_click_to_program: false,
             sending: Vec::new(),
             history: None,
+            output_at: vt::Boundary::default(),
             marked: None,
             grid: Rc::new(RefCell::new(Grid {
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
@@ -450,6 +454,7 @@ impl TerminalView {
     fn connect(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         self._render_hold = None;
         self.history = None;
+        self.output_at = vt::Boundary::default();
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
             let (cols, rows) = (g.vt.cols, g.vt.rows);
@@ -648,6 +653,7 @@ impl TerminalView {
                     Stream::Data(bytes) => {
                         g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
                         g.vt.write(&bytes);
+                        self.output_at.feed(&bytes);
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -670,8 +676,9 @@ impl TerminalView {
                         if let Some(ch) = g.channel {
                             g.core.credit(ch, credit);
                         }
-                        // Rows wider than the screen now wrap onto two, as after a resize.
-                        self.history.get_or_insert_with(HistoryLoad::default).add(lines, vt);
+                        // Rows made at the chunk's width: the blanks padding them to it go.
+                        let rows = Vt::history_chunk_rows(&vt);
+                        self.history.get_or_insert_with(HistoryLoad::default).add(lines, rows);
                     }
                     Stream::HistoryEnd { .. } => self.history.get_or_insert_with(HistoryLoad::default).done = true,
                     Stream::Closed(why) => {
@@ -688,7 +695,10 @@ impl TerminalView {
                 }
             }
             if let Some(load) = self.history.as_mut() {
-                if let Some(older) = load.take_older() {
+                // Not inside a sequence (a new parser would lose its first half), and
+                // not while Kitty images are placed (they can't be carried over).
+                let can = self.output_at.at_ground() && !g.vt.has_images();
+                if can && let Some(older) = load.take_older() {
                     match g.vt.with_history_above(&older) {
                         Some(vt) => {
                             g.vt = vt;
@@ -5503,6 +5513,70 @@ mod tests {
             terminal.grid.borrow_mut().vt.scroll_to_top();
             assert_eq!(terminal.history_banner(), None);
             assert_eq!(all_rows(terminal), ["h1", "h2", "s1", "s2", "$"]);
+        });
+    }
+
+    /// History is put in only between whole characters and sequences: a
+    /// rebuilt terminal would not know the half its parser held.
+    #[gpui::test]
+    fn deferred_history_never_cuts_a_character_or_sequence_in_two(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.ingest([Stream::Data(b"s1\r\n".to_vec()), Stream::Ready { lines: 2 }], cx));
+            // The first half of "é", then a chunk, then the rest: the chunk waits.
+            let chunk = Stream::History { lines: 1, cols: 20, vt: b"h1".to_vec(), credit: 2 };
+            assert!(terminal.ingest([Stream::Data(b"caf\xc3".to_vec()), chunk], cx));
+            assert!(terminal.history.as_ref().is_some_and(|h| !h.pending.is_empty()), "held inside the character");
+            assert!(terminal.ingest([Stream::Data(b"\xa9 ".to_vec())], cx));
+            assert_eq!(all_rows(terminal), ["h1", "s1", "café"], "applied at the character's end");
+            // Inside a CSI: the next chunk waits for its final byte, then the bold lands.
+            let chunk = Stream::History { lines: 1, cols: 20, vt: b"h0".to_vec(), credit: 2 };
+            assert!(terminal.ingest([Stream::Data(b"\x1b[1".to_vec()), chunk, Stream::HistoryEnd { lines: 2 }], cx));
+            assert!(terminal.history.is_some(), "held inside the CSI");
+            assert!(terminal.ingest([Stream::Data(b"mB".to_vec())], cx));
+            assert_eq!(terminal.history, None);
+            assert_eq!(all_rows(terminal), ["h0", "h1", "s1", "café B"]);
+        });
+    }
+
+    /// Behind a full-screen app the core may end the history at once with
+    /// nothing sent (#17): no loading line is left behind.
+    #[gpui::test]
+    fn an_empty_deferred_history_ends_at_once(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.ingest([Stream::Data(b"\x1b[?1049hvim".to_vec()), Stream::Ready { lines: 0 }, Stream::HistoryEnd { lines: 0 }], cx));
+            assert_eq!(terminal.history, None);
+        });
+    }
+
+    /// A Kitty image can't be carried into a rebuilt terminal: history waits
+    /// while one is placed and goes in once it is gone.
+    #[gpui::test]
+    fn deferred_history_waits_while_an_image_is_placed(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use base64::Engine as _;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        let pixels = base64::engine::general_purpose::STANDARD.encode([255u8, 0, 0].repeat(4));
+        terminal.update(cx, |terminal, cx| {
+            let image = format!("\x1b_Ga=T,f=24,i=7,s=2,v=2,c=1,r=1,q=2;{pixels}\x1b\\");
+            assert!(terminal.ingest([Stream::Data(format!("s1 {image}").into_bytes()), Stream::Ready { lines: 1 }], cx));
+            assert!(terminal.grid.borrow().vt.has_images());
+            let chunk = Stream::History { lines: 1, cols: 20, vt: b"h1".to_vec(), credit: 2 };
+            assert!(terminal.ingest([chunk, Stream::HistoryEnd { lines: 1 }], cx));
+            assert!(terminal.history.is_some(), "the image stays; the history waits");
+            assert!(terminal.grid.borrow().vt.has_images());
+            assert!(terminal.ingest([Stream::Data(b"\x1b_Ga=d,d=A,q=2\x1b\\".to_vec())], cx));
+            assert_eq!(terminal.history, None);
+            assert_eq!(all_rows(terminal)[..2], ["h1", "s1"]);
         });
     }
 
