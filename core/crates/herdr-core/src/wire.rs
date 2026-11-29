@@ -216,6 +216,8 @@ pub struct Conn {
     relay_meta: std::sync::Mutex<std::collections::HashMap<u32, RelayViewerMeta>>,
     /// The other end of a direct (QUIC/TCP) connection.
     pub(crate) peer_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    /// The client a direct (QUIC/TCP) connection authenticated as with its own key.
+    pub(crate) client: std::sync::OnceLock<crate::api::DirectClient>,
 }
 
 impl Conn {

@@ -136,6 +136,19 @@ pub struct HelloResult {
     /// Optional pinned SHA-256 fingerprint of this core's QUIC Ed25519 certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic_cert_sha256: Option<String>,
+    /// Who this direct (QUIC/TCP) connection authenticated as, with its own key
+    /// from `quic_clients`. Absent for local connections, SSH and the shared token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<DirectClient>,
+}
+
+/// A direct client: the name its key maps to and what it may do. Every client
+/// acts as this core's own account; `read_only` ones only watch.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct DirectClient {
+    pub name: String,
+    /// Reads, lists, waits and observes; never starts, types, writes or stops anything.
+    pub read_only: bool,
 }
 
 #[derive(Serialize, JsonSchema, Clone)]

@@ -246,6 +246,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         logout_linger_user,
         quic_addr,
         quic_cert_sha256,
+        client: core.conn.and_then(|c| c.client.get().cloned()),
     })
 }
 

@@ -42,3 +42,66 @@ pub(crate) fn mixed_input_hello(params: &serde_json::Value) -> bool {
         && has_feature(params, ORDERED_KEY_DATAGRAMS)
         && !has_feature(params, "stream_input_only")
 }
+
+/// Methods a read-only client may call: they watch, never change anything.
+/// `terminal.attach` is forced to observe.
+pub const READ_ONLY_METHODS: &[&str] = &[
+    "hello",
+    "server.status",
+    "templates.list",
+    "terminal.list",
+    "terminal.get",
+    "terminal.read",
+    "terminal.attach",
+    "terminal.wait",
+    "file.read",
+    "doc.get",
+    "events.subscribe",
+    "machine.list",
+    "rpc.discover",
+    "$/cancelRequest",
+];
+
+/// Whether `conn` authenticated with a read-only key.
+pub(crate) fn read_only(conn: &crate::wire::Conn) -> bool {
+    conn.client.get().is_some_and(|c| c.read_only)
+}
+
+/// A call from a read-only client, made safe, or refused. A call that is not
+/// a request (or not JSON) is left to the usual handling.
+pub(crate) fn read_only_call(request: &mut serde_json::Value) -> Result<(), crate::rpc::RpcError> {
+    let Some(method) = request["method"].as_str() else { return Ok(()) };
+    if !READ_ONLY_METHODS.contains(&method) {
+        return Err(crate::rpc::RpcError::new(
+            "forbidden",
+            format!("{method}: this client's key is read-only"),
+            "use a key without read_only in that core's quic_clients",
+        ));
+    }
+    if method == "terminal.attach" {
+        match &mut request["params"] {
+            serde_json::Value::Object(params) => {
+                params.insert("observe".into(), true.into());
+            }
+            params @ serde_json::Value::Null => *params = serde_json::json!({"observe": true}),
+            _ => return Err(crate::rpc::RpcError::invalid_params("params must be an object")),
+        }
+    }
+    Ok(())
+}
+
+/// A read-only connection's call as it may be made (None: unchanged), or the
+/// reply refusing it (`Err(None)`: a refused notification, no reply).
+pub(crate) fn guard_call(
+    conn: &crate::wire::Conn,
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>, Option<serde_json::Value>> {
+    if !read_only(conn) {
+        return Ok(None);
+    }
+    let Ok(mut request) = serde_json::from_slice::<serde_json::Value>(payload) else { return Ok(None) };
+    match read_only_call(&mut request) {
+        Ok(()) => Ok(Some(request.to_string().into_bytes())),
+        Err(e) => Err(request.get("id").map(|id| crate::rpc::response(id.clone(), Err(e)))),
+    }
+}

@@ -110,7 +110,9 @@ async fn datagram_client_dial_keeps_stream_when_only_one_peer_offers() {
         for client_offers in [false, true] {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-            cert::read_and_verify_auth_preamble(&mut recv, TEST_AUTH_TOKEN).await.unwrap();
+            cert::read_and_verify_auth_preamble(&mut recv, &cert::Auth::shared(TEST_AUTH_TOKEN).unwrap())
+                .await
+                .unwrap();
             let mut line = String::new();
             BufReader::new(recv).read_line(&mut line).await.unwrap();
             let req: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -444,4 +446,107 @@ fn a_direct_connection_logs_in_from_its_peer_ip() {
     direct.peer_addr.set(SocketAddr::new(IpAddr::V6(mapped), 4433)).unwrap();
     assert_eq!(crate::remote::login_host(&core, Some(&direct)).as_deref(), Some("100.64.0.7"));
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn client(name: &str, token: &str, read_only: bool) -> crate::config::QuicClient {
+    let token_sha256 = cert::cert_sha256_hex(token.as_bytes());
+    crate::config::QuicClient { name: name.into(), token_sha256, read_only }
+}
+
+#[test]
+fn client_keys_map_tokens_to_names_and_bad_entries_are_left_out() {
+    const LAPTOP: &str = "laptop-secret-token-0001";
+    let short = "0".repeat(10);
+    let clients = [
+        client("laptop", LAPTOP, false),
+        client("phone", "phone-secret-token-00002", true),
+        client("", "nameless-secret-token-003", false),
+        client("laptop", "twin-secret-token-000004", false),
+        crate::config::QuicClient { name: "typo".into(), token_sha256: short.clone(), read_only: false },
+    ];
+    let (auth, warnings) = cert::Auth::new(None, &clients).unwrap();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(warnings.iter().all(|w| !w.contains(LAPTOP)), "no secret in a warning");
+    let laptop = auth.verify(LAPTOP.as_bytes()).unwrap().unwrap();
+    assert_eq!((laptop.name.as_str(), laptop.read_only), ("laptop", false));
+    assert!(auth.verify(b"phone-secret-token-00002").unwrap().unwrap().read_only);
+    assert!(auth.verify(b"twin-secret-token-000004").is_none(), "a left-out entry admits nobody");
+    assert!(auth.verify(TEST_AUTH_TOKEN.as_bytes()).is_none(), "no shared token configured");
+
+    let (both, _) = cert::Auth::new(Some(TEST_AUTH_TOKEN), &clients[..1]).unwrap();
+    assert_eq!(both.verify(TEST_AUTH_TOKEN.as_bytes()), Some(None), "the shared token names nobody");
+    assert!(both.verify(LAPTOP.as_bytes()).unwrap().is_some());
+
+    let none = cert::Auth::new(Some(&short), &clients[2..3]).err().unwrap().to_string();
+    assert!(none.contains("quic_clients must be configured") && !none.contains(&short), "{none}");
+}
+
+#[test]
+fn a_read_only_call_may_only_watch() {
+    let call = |method: &str, params: serde_json::Value| {
+        let mut request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        super::read_only_call(&mut request).map(|()| request["params"].clone()).map_err(|e| e.kind)
+    };
+    for method in ["terminal.run", "terminal.send", "terminal.keys", "terminal.kill", "file.write", "doc.set"] {
+        assert_eq!(call(method, json!({})), Err("forbidden".into()), "{method}");
+    }
+    assert_eq!(call("machine.exec", json!({"argv": ["id"]})), Err("forbidden".into()));
+    assert_eq!(call("terminal.read", json!({"terminal": "t1"})), Ok(json!({"terminal": "t1"})));
+    assert_eq!(call("terminal.attach", json!({"terminal": "t1"})).unwrap()["observe"], true, "attach only observes");
+    assert_eq!(call("terminal.attach", serde_json::Value::Null).unwrap()["observe"], true);
+    assert_eq!(call("terminal.attach", json!([])), Err("invalid_params".into()));
+}
+
+async fn framed_call(
+    dialed: &mut client::QuicDialed,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    dialed.send.write_all(&wire::encode(0, wire::DATA, request.to_string().as_bytes())).await.unwrap();
+    loop {
+        let (channel, kind, payload) = wire::read_frame(&mut dialed.recv).await.unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+        if channel == 0 && kind == wire::DATA && reply["id"] == id {
+            return reply;
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_clients_are_named_in_hello_and_read_only_ones_cannot_change_anything() {
+    const LAPTOP: &str = "laptop-secret-token-0001";
+    const WATCHER: &str = "watcher-secret-token-002";
+    let (root, core) = test_core("clients");
+    let (auth, _) =
+        cert::Auth::new(None, &[client("laptop", LAPTOP, false), client("watcher", WATCHER, true)]).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = QuicServer::bind_with_auth(addr, cert::generate().unwrap(), Arc::new(auth)).unwrap();
+    let (addr, pin) = (server.local_addr().to_string(), server.cert_sha256().to_owned());
+    let endpoint = server.endpoint().clone();
+    let serving = tokio::spawn(server.run(core));
+
+    assert!(client::dial(&addr, &pin, TEST_AUTH_TOKEN, json!({"framed": true})).await.is_err(), "unknown key");
+    let mut watcher = client::dial(&addr, &pin, WATCHER, json!({"framed": true})).await.unwrap();
+    assert_eq!(watcher.hello["client"], json!({"name": "watcher", "read_only": true}));
+    let mut laptop = client::dial(&addr, &pin, LAPTOP, json!({"framed": true})).await.unwrap();
+    assert_eq!(laptop.hello["client"], json!({"name": "laptop", "read_only": false}));
+
+    let doc = json!({"name": "notes", "value": {"a": 1}, "version": 0});
+    let refused = framed_call(&mut watcher, 2, "doc.set", doc.clone()).await;
+    assert_eq!(refused["error"]["data"]["kind"], "forbidden", "{refused}");
+    assert_eq!(
+        framed_call(&mut watcher, 3, "terminal.run", json!({"argv": ["sh"]})).await["error"]["data"]["kind"],
+        "forbidden"
+    );
+    assert!(framed_call(&mut laptop, 4, "doc.set", doc).await["result"].is_object(), "a full key may write");
+    let read = framed_call(&mut watcher, 5, "doc.get", json!({"name": "notes"})).await;
+    assert_eq!(read["result"]["value"], json!({"a": 1}), "{read}");
+    assert!(framed_call(&mut watcher, 6, "terminal.list", json!({})).await["result"].is_object());
+
+    drop((watcher, laptop));
+    endpoint.close(0u32.into(), b"done");
+    serving.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

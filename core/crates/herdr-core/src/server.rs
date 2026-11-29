@@ -120,8 +120,21 @@ pub fn serve() -> io::Result<()> {
 
 async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Config) {
     let auth_token = if settings.quic_listen.is_some() || settings.tcp_listen.is_some() {
-        match crate::quic::cert::validate_auth_token(settings.quic_auth_token.as_deref()) {
-            Ok(token) => Some(token.to_string()),
+        // Whoever may change config.toml could give itself a key.
+        let clients = match crate::platform::writable_by_others(&core.paths.config) {
+            Some(why) if !settings.quic_clients.is_empty() => {
+                let _ = writeln!(io::stderr(), "core: ignoring quic_clients: config.toml {why}");
+                &[][..]
+            }
+            _ => &settings.quic_clients[..],
+        };
+        match crate::quic::cert::Auth::new(settings.quic_auth_token.as_deref(), clients) {
+            Ok((auth, warnings)) => {
+                for warning in warnings {
+                    let _ = writeln!(io::stderr(), "core: {warning}");
+                }
+                Some(Arc::new(auth))
+            }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "core: refusing to bind remote listeners: {e}");
                 None
@@ -134,7 +147,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
     if let Some(listen) = &settings.quic_listen {
         if let Some(token) = &auth_token {
             match listen.parse::<std::net::SocketAddr>() {
-                Ok(addr) => match crate::quic::server::QuicServer::bind(addr, &core.paths.state, token) {
+                Ok(addr) => match crate::quic::server::QuicServer::bind(addr, &core.paths.state, token.clone()) {
                     Ok(server) => {
                         let advertised = server.local_addr().to_string();
                         let sha = server.cert_sha256().to_string();
@@ -152,7 +165,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
         } else {
             let _ = writeln!(
                 io::stderr(),
-                "core: refusing to bind quic_listen {listen:?}: quic_auth_token must be configured (at least 16 chars)"
+                "core: refusing to bind quic_listen {listen:?}: quic_auth_token (at least 16 chars) or quic_clients must be configured"
             );
         }
     }
@@ -160,7 +173,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
     if let Some(listen) = &settings.tcp_listen {
         if let Some(token) = &auth_token {
             match listen.parse::<std::net::SocketAddr>() {
-                Ok(addr) => match crate::quic::tcp::TcpTlsServer::bind(addr, &core.paths.state, token).await {
+                Ok(addr) => match crate::quic::tcp::TcpTlsServer::bind(addr, &core.paths.state, token.clone()).await {
                     Ok(server) => {
                         tokio::spawn(server.run(core.clone()));
                     }
@@ -175,7 +188,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
         } else {
             let _ = writeln!(
                 io::stderr(),
-                "core: refusing to bind tcp_listen {listen:?}: quic_auth_token must be configured (at least 16 chars)"
+                "core: refusing to bind tcp_listen {listen:?}: quic_auth_token (at least 16 chars) or quic_clients must be configured"
             );
         }
     }
@@ -454,6 +467,16 @@ where
         if line.trim().is_empty() {
             continue;
         }
+        match crate::quic::guard_call(&conn, line.as_bytes()) {
+            Ok(None) => {}
+            Ok(Some(call)) => line = String::from_utf8(call).unwrap_or_default() + "\n",
+            Err(refusal) => {
+                if let Some(reply) = refusal {
+                    write.write_all(format!("{reply}\n").as_bytes()).await?;
+                }
+                continue;
+            }
+        }
         let mut handled = match (conn.arrived.get().cloned(), conn.peer_addr.get().copied()) {
             (Some(arrived), Some(peer)) => {
                 ARRIVED.scope(arrived, PLAIN_PEER.scope(peer, handle(&core, None, None, line.as_bytes()))).await
@@ -474,6 +497,13 @@ where
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "framed hello lacks features"))?;
                     features.push(crate::quic::ORDERED_KEY_DATAGRAMS.into());
                 }
+            }
+            // The handler saw no connection yet: who this one is goes in here.
+            if let Some(client) = conn.client.get()
+                && serde_json::from_str::<Value>(&line).is_ok_and(|r| r["method"] == "hello")
+                && let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut)
+            {
+                result.insert("client".into(), serde_json::to_value(client).unwrap_or_default());
             }
             write.write_all(format!("{reply}\n").as_bytes()).await?;
         }
@@ -558,6 +588,10 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
     let mut execs = Execs::default();
     let mut sends = Sends::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
+        // A read-only client never types, resizes or focuses: it only takes output.
+        if channel != 0 && crate::quic::read_only(conn) && !matches!(kind, wire::CREDIT | wire::CLOSE) {
+            continue;
+        }
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {
             continue;
         }
@@ -578,6 +612,16 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
                     sends.cancel(Some(&id));
                     continue;
                 }
+                let payload = match crate::quic::guard_call(conn, &payload) {
+                    Ok(None) => payload,
+                    Ok(Some(call)) => call,
+                    Err(refusal) => {
+                        if let Some(reply) = refusal {
+                            conn.with(|out| out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes())));
+                        }
+                        continue;
+                    }
+                };
                 let cancelled = sends.track(&request);
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());

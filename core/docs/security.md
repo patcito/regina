@@ -30,6 +30,39 @@ State files use the filesystem's directory permissions; core does not install a 
 
 Do not expose the socket or forward the raw API to people you would not trust with a shell on that machine.
 
+## Direct connections
+
+`quic_listen` and `tcp_listen` accept connections without SSH, over pinned TLS
+(the core's own certificate). Each connection proves itself with a token before
+any call. Two kinds exist in config.toml:
+
+```toml
+quic_auth_token = "a shared secret, at least 16 characters"
+
+[[quic_clients]]
+name = "laptop"
+token_sha256 = "..." # the 64 hex characters of: printf %s "$TOKEN" | sha256sum
+
+[[quic_clients]]
+name = "dashboard"
+token_sha256 = "..."
+read_only = true
+```
+
+The shared token gives full access and names nobody. A `quic_clients` key maps
+its token to a client name (shown in `hello` as `client`, and in core.log when it
+connects) and to what it may do: full, or `read_only` (list, read, wait,
+subscribe and watch attached terminals; never start, type, resize, write, exec
+or stop anything). Every client acts as the core's own account: a core cannot
+act as another user. config.toml holds only each token's SHA-256, never the
+token. Tokens are compared in constant time and never logged. The core ignores
+`quic_clients` when config.toml is owned by another account or writable by
+group or others, since whoever can edit it could add a key. A bad entry is
+left out with a warning in core.log. Either kind of token is enough to bind the
+listeners. A core dialing another presents its own `quic_auth_token`; put that
+token's SHA-256 in the other core's `quic_clients` to name it there and give it
+only the access it needs. SSH machines keep using SSH keys and logins unchanged.
+
 ## Sessions
 
 The default session is named default.

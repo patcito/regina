@@ -134,3 +134,17 @@ async fn xpc_flags_belong_to_neither_a_replacement_core_nor_its_programs() {
     assert_eq!(env.get(OsStr::new("XPC_SERVICE_NAME")).unwrap(), "0");
     assert!(!super::program_env().await.contains_key("XPC_FLAGS"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_config_others_may_write_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("hc-writable-{}", super::random_hex()));
+    assert_eq!(super::writable_by_others(&path), None, "missing");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(super::writable_by_others(&path), None);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    assert!(super::writable_by_others(&path).unwrap().contains("664"));
+    std::fs::remove_file(path).unwrap();
+}
