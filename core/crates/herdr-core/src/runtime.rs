@@ -49,6 +49,8 @@ pub struct Core {
 
 #[derive(Default)]
 pub struct State {
+    /// Last announced listeners, kept until the program or its record ends.
+    pub(crate) port_listeners: HashMap<u32, Vec<crate::ports::Listener>>,
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
     pub screens: HashMap<u32, Screen>,
@@ -824,6 +826,7 @@ impl Core {
             let change = crate::status::reset(t);
             self.status_changed(st, id, change);
         }
+        self.ports_ended(st, id);
         st.reg.finish(id, exit.code, exit.signal, reason, now_ms());
         let finished_ms = st.reg.terminals.get(&id).and_then(|t| t.finished_ms);
         let end = serde_json::json!({"reason": reason, "exit_code": exit.code, "signal": exit.signal, "finished_ms": finished_ms});
@@ -881,6 +884,7 @@ impl Core {
     }
 
     pub fn remove(&self, st: &mut State, id: u32) {
+        self.ports_ended(st, id);
         // Gone before it is announced: a fresh snapshot for a subscriber that
         // fell behind must not bring it back.
         let Some(was) = st.reg.terminals.remove(&id) else { return };

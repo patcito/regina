@@ -23,7 +23,9 @@ fn listen_helper() {
     std::fs::rename(dir.join("port.tmp"), dir.join("port")).unwrap();
     wait_until_for("close", std::time::Duration::from_secs(60), || dir.join("close").exists());
     drop(socket);
-    std::thread::sleep(std::time::Duration::from_secs(60));
+    if !dir.join("exit").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
 }
 
 fn port_in(dir: &std::path::Path) -> u64 {
@@ -108,4 +110,28 @@ fn a_terminal_that_ends_reports_its_ports_as_removed() {
     s.json(&["kill", &t]); // well inside one look: the terminal is gone by the next
     let gone = next_event(&mut conn, |m| m["params"]["type"] == "ports" && has(&m["params"]["data"]["removed"], port));
     assert_eq!(gone["params"]["terminal"], t.as_str());
+}
+
+#[test]
+fn a_terminal_removed_on_exit_reports_its_last_listeners() {
+    let mut s = Session::new();
+    s.env.push(("HC_PORTS_MS".into(), "1000".into()));
+    s.json(&["server", "status"]);
+    let mut conn = s.connect();
+    conn.call(1, "events.subscribe", json!({}));
+    let argv = listener(&s.root);
+    let args: Vec<_> = std::iter::once("--rm").chain(argv.iter().map(String::as_str)).collect();
+    let terminal = run(&s, &args);
+    let port = port_in(&s.root);
+    next_event(&mut conn, |m| m["params"]["type"] == "ports" && has(&m["params"]["data"]["added"], port));
+
+    touch(&s, "exit");
+    touch(&s, "close");
+    let before_removal = next_event(&mut conn, |m| {
+        let p = &m["params"];
+        p["terminal"] == terminal.as_str()
+            && (p["type"] == "removed" || (p["type"] == "ports" && has(&p["data"]["removed"], port)))
+    });
+    assert_eq!(before_removal["params"]["type"], "ports", "{before_removal}");
+    next_event(&mut conn, |m| m["params"]["type"] == "removed" && m["params"]["terminal"] == terminal.as_str());
 }
