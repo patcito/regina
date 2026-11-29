@@ -282,7 +282,10 @@ paths start at your current folder. Prefer explicit paths for remote work.
 `--bytes` and `cp` carry any file in 1 MB pieces, `cp` up to 4 GB. The copy lands
 whole or not at all, keeps an existing file's mode, and fails with `changed`
 if the source changes while it is copied. A `cp` side is `machine:path` (as with
-scp) or a path here; write `./a:b` for a local name with a colon.
+scp, one-letter names too) or a path here; write `./a:b` for a local name with a
+colon. On Windows `C:\x` is a drive unless a machine is called `C`. Pieces of a
+copy that failed where its cleanup could not reach are removed by the next
+copy to that file once idle for a minute.
 
 ### Ports a terminal listens on
 

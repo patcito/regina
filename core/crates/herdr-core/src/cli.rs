@@ -735,7 +735,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Whoami(p) => whoami(call("server.whoami", to(&p))?),
         Cmd::Machine { action } => machine(&paths, action, call)?,
         Cmd::Cp { from, to } => {
-            let r = call("file.copy", json!({"from": side(&from), "to": side(&to)}))?;
+            let drives = crate::platform::drive_letters();
+            // Only a one-letter prefix where drives exist needs the machines' names.
+            let ask = drives && [&from, &to].iter().any(|s| machine_prefix(s).is_some_and(|m| m.len() == 1));
+            let machines = if ask { call("machine.list", json!({}))? } else { json!({}) };
+            let known = |m: &str| machines["machines"].as_array().into_iter().flatten().any(|x| x["name"] == m);
+            let (from, to) = (side(&from, drives, &known), side(&to, drives, &known));
+            let r = call("file.copy", json!({"from": from, "to": to}))?;
             let human = format!("copied {} bytes to {}", r["bytes"], r["path"].as_str().unwrap_or_default());
             Out { json: r, human }
         }

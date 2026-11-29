@@ -50,12 +50,19 @@ fn download(at: &FileAt, call: &impl Fn(&str, Value) -> Result<Value, RpcError>)
     }
 }
 
-/// `hc cp` names a side `machine:path` (as scp), else a path here. A
-/// one-letter prefix is a Windows drive, not a machine.
-pub(super) fn side(text: &str) -> FileAt {
-    let mut at = match text.split_once(':') {
-        Some((m, path)) if m.len() > 1 && !m.contains(['/', '\\']) => {
-            FileAt { path: path.into(), on: Some(m.into()), cwd: None }
+/// The prefix `hc cp` would read as a machine in `text` (`machine:path`).
+pub(super) fn machine_prefix(text: &str) -> Option<&str> {
+    text.split_once(':').map(|(m, _)| m).filter(|m| !m.is_empty() && !m.contains(['/', '\\']))
+}
+
+/// `hc cp` names a side `machine:path` (as scp), else a path here. Where
+/// `X:` can be a drive (`drives`, Windows), a one-letter prefix is one unless
+/// it names a machine (`known`); elsewhere any prefix is a machine, one-letter
+/// aliases too.
+pub(super) fn side(text: &str, drives: bool, known: &dyn Fn(&str) -> bool) -> FileAt {
+    let mut at = match machine_prefix(text) {
+        Some(m) if !(drives && m.len() == 1 && !known(m)) => {
+            FileAt { path: text[m.len() + 1..].into(), on: Some(m.into()), cwd: None }
         }
         _ => FileAt { path: text.into(), on: None, cwd: None },
     };

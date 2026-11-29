@@ -77,3 +77,17 @@ fn cp_copies_between_here_and_a_machine_whole_and_into_folders() {
     let (_, err) = s.err(&["--json", "cp", &format!("gondor:{}", src.display()), "x"]);
     assert_eq!(err["error"]["kind"], "machine_unknown", "{err}");
 }
+
+#[test]
+fn cp_reaches_a_machine_with_a_one_letter_name() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan", "--name", "r"]);
+    std::fs::write(rohan.root.join("report.bin"), binary()).unwrap();
+    let down = s.root.join("down");
+    std::fs::create_dir(&down).unwrap();
+    s.json(&["cp", &format!("r:{}", rohan.root.join("report.bin").display()), &format!("{}/", down.display())]);
+    assert!(std::fs::read(down.join("report.bin")).unwrap() == binary(), "copied from r, not a local r: path");
+    assert!(!s.root.join("r:").exists() && !down.join("r:").exists());
+}

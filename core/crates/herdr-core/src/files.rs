@@ -265,6 +265,24 @@ fn modified_ms(meta: &std::fs::Metadata) -> u64 {
     since.map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Pieces of a write to this file nobody added to for this long were given up:
+/// their copy failed where its abort could not reach (a line gone, a core gone).
+const STALE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Removes given-up pieces beside `name` (`.<name>.<hex>.hc`), so failed
+/// copies cannot pile up: a live copy adds a piece far more often than STALE.
+fn forget_stale(dir: &Path, name: &str, keep: &Path) {
+    let (start, end) = (format!(".{name}."), ".hc");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let hex = file.strip_prefix(&start).and_then(|f| f.strip_suffix(end)).unwrap_or_default();
+        let idle = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+        if entry.path() != keep && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) && idle > Some(STALE) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn write_bytes(p: FileWriteBytesParams, from_afar: bool) -> Result<FileResult, RpcError> {
     use std::io::Write;
     if !crate::put::valid_handle(&p.transfer) {
@@ -283,6 +301,9 @@ pub fn write_bytes(p: FileWriteBytesParams, from_afar: bool) -> Result<FileResul
         return Err(RpcError::invalid_params(format!("at most {} MB per piece", MAX_PIECE >> 20)));
     }
     std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    if p.offset == 0 {
+        forget_stale(dir, &name, &part);
+    }
     let had = std::fs::metadata(&part).map_or(0, |m| m.len());
     if p.offset != 0 && p.offset != had {
         return Err(RpcError::invalid_params(format!("offset {}: {had} bytes came so far", p.offset)));
@@ -378,6 +399,35 @@ mod tests {
             read_bytes(FileReadBytesParams { at: piece(0, b"", false, false).at, offset: 1, limit: Some(2) }, false);
         let r = r.unwrap();
         assert_eq!((crate::put::decode(&r.data).unwrap(), r.size, r.eof), (b"bc".to_vec(), 4, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_write_forgets_pieces_of_writes_given_up_beside_it() {
+        let dir = crate::test_tmp().join(format!("hc-stale-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let given_up = dir.join(".out.bin.aaaaaaaaaaaaaaaa.hc");
+        let live = dir.join(".out.bin.bbbbbbbbbbbbbbbb.hc");
+        let other = dir.join(".other.bin.cccccccccccccccc.hc");
+        for f in [&given_up, &live, &other] {
+            std::fs::write(f, b"piece").unwrap();
+        }
+        for f in [&given_up, &other] {
+            std::fs::File::options().write(true).open(f).unwrap().set_modified(old).unwrap();
+        }
+        let p = FileWriteBytesParams {
+            at: FileAt { path: dir.join("out.bin").display().to_string(), on: None, cwd: None },
+            transfer: "0123456789abcdef".into(),
+            offset: 0,
+            data: crate::put::encode(b"new"),
+            last: false,
+            abort: false,
+        };
+        write_bytes(p, false).unwrap();
+        assert!(!given_up.exists(), "a write given up a while ago is forgotten");
+        assert!(live.exists(), "one still being written is not");
+        assert!(other.exists(), "nor another file's");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
