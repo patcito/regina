@@ -1,6 +1,8 @@
 //! Downloads: a file on another machine copied into this computer's
 //! Downloads folder through herdr-core (`file.copy`, as `hc cp vps:/path ~/Downloads/`).
 
+mod publish;
+
 use crate::hc::Core;
 use serde_json::{Value, json};
 use std::io;
@@ -180,7 +182,7 @@ fn publish(stage: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
             &stem[..stem.floor_char_boundary(255usize.saturating_sub(ext.len() + suffix.len()))];
         let ext = &ext[..ext.floor_char_boundary(255 - stem.len() - suffix.len())];
         let candidate = dir.join(format!("{stem}{suffix}{ext}"));
-        match std::fs::hard_link(stage, &candidate) {
+        match publish::file(stage, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -315,7 +317,7 @@ mod tests {
         assert_eq!(name("/srv/app/a.log"), "a.log");
     }
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let dir = crate::test_tmp().join(format!("herdr-download-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
