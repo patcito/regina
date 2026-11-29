@@ -1,7 +1,9 @@
 # Regina mobile (iOS and Android)
 
-Status: **phase 0**, a foundation. The apps build, link the real terminal
-engine and show a proof-of-life grid; they do not connect to a server yet.
+Status: **phase 0**, a foundation. The apps build and link the real terminal
+engine, and are wired to draw a proof-of-life grid with it; they do not
+connect to a server yet. **Neither app has been launched on a phone, an
+emulator or a simulator**: what they show on a device is unverified.
 
 ```
 mobile/
@@ -35,7 +37,14 @@ hardware-accelerated Material canvas on Android, from one source:
 - `regina/data/` is a **Rust data crate** (`app.json` `rust.data`): it answers
   the view's sources (`proofOfLife`, `sampleHost`). Exact compiles it into
   every host binary (the iOS app and the Android app's native library) and
-  also runs it on the build machine to bake first-frame answers.
+  also boots it on the build machine to bake first-frame answers into the
+  plan; a baked answer is not asked again on the device. Only `sampleHost`
+  is baked. A baked `proofOfLife` would be the build machine's grid
+  (`libs/host`), drawn by a phone that never calls its own libghostty-vt, so
+  off Android and iOS the source answers `DeferredAtBake` and the bake
+  compiles nothing for it; on the phone it runs the library linked into that
+  binary at boot. If that library fails there, the app refuses to boot,
+  which is the point of a proof of life.
 - There is no `app.ts`, so no JavaScript engine ships in the app.
 
 ### How the terminal engine gets into the app
@@ -123,7 +132,9 @@ hatch), all statically linked into the host library Exact builds.
 ### Talking to herdr-core (phase 1)
 
 herdr-core serves remote clients over QUIC (`core/crates/herdr-core/src/quic`,
-`remote.rs`), with a pinned Ed25519 certificate and `quic_auth_token`.
+`remote.rs`), with a pinned Ed25519 certificate and `quic_auth_token`, and
+already has a pinned TLS-over-TCP fallback with the same ALPN (`regina/1`,
+`quic/tcp.rs`) that it migrates to when QUIC degrades.
 
 - A shared client crate (working name `regina-client`) is extracted from
   herdr-core's client side: wire format, handshake, certificate pinning,
@@ -140,19 +151,49 @@ herdr-core serves remote clients over QUIC (`core/crates/herdr-core/src/quic`,
   2. herdr-core also listens on a WebSocket (TLS, same pinning and token) that
      Exact's socket request can use as is;
   3. ask upstream Exact for a datagram/QUIC request kind.
-  Option 1 keeps the server untouched; option 2 is the most "Exact-native".
+  Option 1 keeps the server untouched (and can reuse the TCP-TLS fallback,
+  which a phone network that drops UDP will need); option 2 is the most
+  "Exact-native" but is a new server surface to secure.
 - Pairing: the connect sheet's QR code carries the address, the certificate
   fingerprint and the token; the token goes to the keychain/keystore through
-  a small native module.
+  a small native module. Nothing in herdr-core prints such a code yet: phase 1
+  needs a core command for it (`rc`, with the `hc` alias the CLI rename kept),
+  and should prefer a short-lived pairing secret over the long-lived
+  `quic_auth_token` in a code that can be photographed.
+- Compatibility: the phone will meet cores of several ages. Version lines are
+  `rc X` or `hc X` since the CLI rename (both must parse); upstream herdr and
+  older cores lack the `regina_echo` feature and never send `PTY_STATE`, so
+  the client must work, without prediction, on plain DATA.
+- Attach and input need more of libghostty-vt than `regina-vt` wraps today:
+  the core sends terminal snapshots (ghostty's snapshot format) and expects
+  keys encoded the way the terminal's modes ask (Kitty keyboard, application
+  cursor keys), which is what the accessory bar's Ctrl/Esc/arrows must go
+  through. `core/crates/ghostty-vt` already binds the snapshot decoder and
+  the key and mouse encoders; phase 1 should share one binding (that crate
+  with a prebuilt-library option, or `regina-vt` grown) rather than add a
+  third copy of the FFI next to it and `app/crates/ghostty-sys`.
 
 ### Echo prediction
 
-`app/src/echo_predict.rs` is a pure state machine with no GPUI dependency (its
-own header says so). Phase 1 moves it, unchanged and with its tests, into a
-crate both the desktop app and the mobile data crate depend on, so typing on a
-phone over a slow link predicts exactly as the desktop does. Its inputs are the
-key events and the remote bytes; its output is the predicted overlay on the
-input line, which the terminal renderer draws.
+`app/src/echo_predict.rs` (about 3,500 lines) is a pure state machine with no
+GPUI dependency (its own header says so). Phase 1 moves it into a crate both
+the desktop app and the mobile data crate depend on, so typing on a phone over
+a slow link predicts exactly as the desktop does. Its output is the predicted
+overlay on the input line, which the terminal renderer draws. Its inputs are
+more than keys and remote bytes, and the mobile client has to supply all of
+them:
+
+- the wire's echo side channel: the `regina_echo` feature, `PTY_STATE`
+  termios samples (`ICANON`/`ECHO`) and the input sequence ACK watermark
+  (no ACK, no prediction);
+- the directory listing the core sends ahead for Tab prediction;
+- the terminal's modes (alternate screen, mouse tracking, Kitty keyboard,
+  cursor visibility, scrollback view), which on mobile come from
+  libghostty-vt through `regina-vt`.
+
+Its tests build a real terminal with the desktop's `crate::vt::Vt`, so they do
+not move "unchanged": the shared crate needs a VT dependency of its own (the
+shared binding above).
 
 ### Open risks
 
@@ -166,6 +207,8 @@ input line, which the terminal renderer draws.
   submodule update can conflict with it (the script then fails loudly when
   applying it).
 - **No device or simulator here**: nothing has been launched on a phone yet.
+  The iOS link and the APK are proven by their contents (symbols, the native
+  library), not by running them.
 
 ## Phase plan
 
@@ -210,11 +253,16 @@ scripts/build-mobile-libs.sh --target android-arm64,android-x86_64,ios-arm64,ios
 mobile/tests/run.sh
 ```
 
-On vm-ft run the builds through `safewrap` from the repository (it only sees
-the working directory and clears the environment): `safewrap env
-ZIG="$(mise where zig@0.16.0)/zig" scripts/build-mobile-libs.sh ...`. The
-`scripts/mobile/*` scripts do this themselves when `safewrap` is on PATH
-(`REGINA_NO_SAFEWRAP=1` turns it off).
+Where builds run inside the `safewrap` sandbox (it only sees the working
+directory and clears the environment), run them from the repository:
+`safewrap env ZIG="$(mise where zig@0.16.0)/zig" scripts/build-mobile-libs.sh ...`.
+The `scripts/mobile/*` scripts do this themselves when `safewrap` is on PATH
+(`REGINA_NO_SAFEWRAP=1` turns it off). They pass the variables a build needs
+through a private file the sandbox reads and deletes, never on a command line.
+Anything the build must read has to be under `mobile/` then: an Android SDK
+of your own (`REGINA_ANDROID_HOME`, e.g. `mobile/.build/android-sdk`) and the
+upload keystore (`EXACT_KEYSTORE`); the scripts refuse a path outside it. The
+Apple SDK and rcodesign are linked or copied into `mobile/.build` for you.
 
 ## Releasing the mobile apps
 
@@ -247,4 +295,10 @@ carries that application id, and the profile has not expired
 
 Not run yet (they need credentials that do not exist yet): `sign-ios` on a
 real certificate and profile, `upload`, `build-native android --bundle`. Those
-are first run by a person who holds the keys.
+are first run by a person who holds the keys. Two things to check on that
+first run: by default `sign-ios` signs with every entitlement the profile
+grants (wildcards such as `keychain-access-groups` included), where the
+narrower set Exact asked for is in the build's `.receipt.json`
+(`REGINA_IOS_ENTITLEMENTS` takes a plist of exactly those); and a
+non-interactive `upload ios --submit` also needs App Store Connect API key
+credentials, which EAS reads from its own environment or prompts for.
