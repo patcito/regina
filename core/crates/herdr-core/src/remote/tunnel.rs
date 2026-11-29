@@ -1,17 +1,23 @@
 //! A local TCP connection carried over a machine's line to a port there
 //! (`hc forward`). Bytes go both ways as DATA on a channel this side picks
 //! (`forward::TUNNEL` set, so it never meets the channels the core there
-//! hands out); each side sends only what the other granted with CREDIT. An
-//! empty DATA is the end of what that side writes; CLOSE ends it all.
+//! hands out); each side sends only what the other granted with CREDIT. The
+//! end of what this side writes is an empty DATA, of what the far side
+//! writes a CLOSE `eof` (`forward::EOF`); the other way keeps flowing. Any
+//! other CLOSE ends it all.
 
 use super::*;
-use crate::forward::{CHUNK, TUNNEL};
+use crate::forward::{CHUNK, EOF, Inbox, TUNNEL, Tunnel};
 use tokio::io::AsyncReadExt;
 
 /// A frame from there on a tunnel channel: to the connection it carries.
 pub(super) fn frame(line: &Line, channel: u32, kind: u8, payload: Vec<u8>) {
-    if let Some(tx) = lock(&line.tunnels).get(&channel) {
-        let _ = tx.send((kind, payload));
+    let mut tunnels = lock(&line.tunnels);
+    if let Some(t) = tunnels.get(&channel)
+        && !t.give(kind, payload)
+    {
+        tunnels.remove(&channel); // past its credit: its task sees the end
+        let _ = line.frames.send(wire::encode(channel, wire::CLOSE, b""));
     }
 }
 
@@ -38,12 +44,16 @@ impl<T: PartialEq> Drop for Listed<'_, T> {
     }
 }
 
-/// Forgets the tunnel on the line however the connection ends.
+/// Forgets the tunnel on the line however the connection ends, and tells
+/// the far end: a forward removed (its task aborted) must not leave the
+/// service there holding a socket nobody reads. After a clean end the far
+/// end has already let go, and ignores it.
 struct Mapped<'a>(&'a Line, u32);
 
 impl Drop for Mapped<'_> {
     fn drop(&mut self) {
         lock(&self.0.tunnels).remove(&self.1);
+        let _ = self.0.frames.send(wire::encode(self.1, wire::CLOSE, b""));
     }
 }
 
@@ -69,6 +79,12 @@ async fn reaches_itself(line: &Line, peer: std::net::SocketAddr, deadline: Durat
     }
 }
 
+/// Whether `m` may be this host: its core has our name, or the same machine
+/// id (names differ when one core was made before a hostname change).
+fn same_host(core: &Core, m: &Machine, line: &Line) -> bool {
+    m.host == core.info.name || line.host_id.is_some() && line.host_id == crate::forward::host_id()
+}
+
 /// Carries `sock` to 127.0.0.1:`port` on `m` until either end closes.
 pub async fn carry(
     core: &Core,
@@ -80,7 +96,7 @@ pub async fn carry(
     let line = line(core, m).await?;
     let deadline =
         crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout() + Duration::from_secs(5);
-    if m.host == core.info.name && reaches_itself(&line, peer, deadline).await {
+    if same_host(core, m, &line) && reaches_itself(&line, peer, deadline).await {
         return Err(RpcError::new(
             "refused",
             format!("port {port} on {} is this forward itself: nothing else listens there", m.name),
@@ -88,8 +104,8 @@ pub async fn carry(
         ));
     }
     let channel = TUNNEL | (line.next_tunnel.fetch_add(1, Ordering::Relaxed) & !TUNNEL);
-    let (tx, rx) = mpsc::unbounded_channel();
-    lock(&line.tunnels).insert(channel, tx);
+    let (tunnel, inbox) = Tunnel::new();
+    lock(&line.tunnels).insert(channel, tunnel);
     let _mapped = Mapped(&line, channel);
     lock(&line.opening).push(channel);
     let opening = Listed(&line.opening, channel);
@@ -107,16 +123,16 @@ pub async fn carry(
         Ok(r) => r,
     };
     let _from = opened["from"].as_u64().map(|f| Listed(&line.froms, f as u16));
-    pump(&line, channel, sock, rx).await;
+    pump(&line, channel, sock, inbox).await;
     Ok(())
 }
 
-async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
+async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut inbox: Inbox) {
     let send = |kind, bytes: &[u8]| line.frames.send(wire::encode(channel, kind, bytes)).is_ok();
     let (mut r, mut w) = sock.into_split();
-    let (mut credit, mut reading) = (wire::WINDOW, true);
+    let (mut credit, mut reading, mut writing) = (wire::WINDOW, true, true);
     let mut buf = vec![0; CHUNK];
-    loop {
+    while reading || writing {
         let room = credit.min(CHUNK);
         tokio::select! {
             n = r.read(&mut buf[..room]), if reading && room > 0 => match n {
@@ -130,16 +146,14 @@ async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut rx: mp
                         return;
                     }
                 }
-                Err(_) => {
-                    send(wire::CLOSE, b"");
-                    return;
-                }
+                Err(_) => return,
             },
-            msg = rx.recv() => match msg {
-                None => return, // the line is gone
+            msg = inbox.rx.recv() => match msg {
+                None => return, // the line is gone, or the far end went past its credit
                 Some((wire::DATA, bytes)) => {
-                    if w.write_all(&bytes).await.is_err() {
-                        send(wire::CLOSE, b"");
+                    let wrote = w.write_all(&bytes).await;
+                    inbox.written(bytes.len());
+                    if wrote.is_err() {
                         return;
                     }
                     send(wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
@@ -147,9 +161,12 @@ async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut rx: mp
                 Some((wire::CREDIT, n)) if n.len() == 4 => {
                     credit += u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize;
                 }
-                Some((wire::CLOSE, _)) => {
+                Some((wire::CLOSE, reason)) => {
                     let _ = w.shutdown().await;
-                    return;
+                    if reason != EOF {
+                        return;
+                    }
+                    writing = false; // the service there wrote its last; ours may still go
                 }
                 Some(_) => {}
             },

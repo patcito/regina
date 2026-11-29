@@ -221,7 +221,7 @@ methods! { Ctx<'_>;
         "Stop a forward by its local port: it stops listening and its connections close.",
         errors ["not_found", "denied"];
     "tunnel.open" => crate::forward::tunnel_open, crate::forward::TunnelOpenParams => crate::forward::TunnelOpenResult,
-        "Between cores: connect to `port` on this machine's loopback and carry it on `channel` of this framed connection (DATA both ways, CREDIT grants, empty DATA ends one direction, CLOSE ends it).",
+        "Between cores: connect to `port` on this machine's loopback and carry it on `channel` of this framed connection (DATA both ways, CREDIT grants; the end of one direction is an empty DATA from the caller or CLOSE `eof` from here; any other CLOSE ends it; a sender past its credit is closed).",
         errors ["invalid_params", "refused", "needs_framed"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
@@ -269,6 +269,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         quic_addr,
         quic_cert_sha256,
         client: core.conn.and_then(|c| c.client.get().cloned()),
+        host_id: crate::forward::host_id(),
     })
 }
 

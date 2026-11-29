@@ -276,7 +276,7 @@ pub struct Conn {
     /// The client a direct (QUIC/TCP) connection authenticated as with its own key.
     pub(crate) client: std::sync::OnceLock<crate::api::DirectClient>,
     /// Forwarded TCP connections on it, by channel (`forward.rs`).
-    pub tunnels: std::sync::Mutex<std::collections::HashMap<u32, crate::forward::TunnelTx>>,
+    pub tunnels: std::sync::Mutex<std::collections::HashMap<u32, crate::forward::Tunnel>>,
 }
 
 impl Conn {

@@ -88,10 +88,12 @@ pub struct Line {
     /// Given up though it still hears from there (`remote/put.rs`): dialed again.
     pub(super) retired: tokio::sync::Notify,
     /// Forwarded TCP connections on it, by channel (`remote/tunnel.rs`).
-    tunnels: Mutex<HashMap<u32, crate::forward::TunnelTx>>,
+    tunnels: Mutex<HashMap<u32, crate::forward::Tunnel>>,
     next_tunnel: std::sync::atomic::AtomicU32,
     /// Where our open tunnels come from on the loopback there (`remote/tunnel.rs`).
     froms: Mutex<Vec<u16>>,
+    /// Its core's `hello` host id (`forward::host_id`): tells this host apart.
+    host_id: Option<String>,
     /// Tunnels whose `tunnel.open` is on its way, by channel.
     opening: Mutex<Vec<u32>>,
 }
@@ -113,6 +115,7 @@ impl Line {
             tunnels: Mutex::default(),
             next_tunnel: Default::default(),
             froms: Mutex::default(),
+            host_id: hello["host_id"].as_str().map(String::from),
             opening: Mutex::default(),
         })
     }

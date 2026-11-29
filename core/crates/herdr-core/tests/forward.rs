@@ -127,7 +127,8 @@ fn a_forward_that_reaches_itself_is_refused_instead_of_looping() {
     s.json(&["forward", "add", "--on", "rohan", &port, "--local", &port]);
     let mut sock = TcpStream::connect(("127.0.0.1", port.parse().unwrap())).unwrap();
     sock.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-    assert_eq!(sock.read(&mut [0; 8]).unwrap(), 0, "closed");
+    assert_eq!(sock.read(&mut [0; 8]).unwrap(), 0, "its end: nothing there but itself");
+    drop(sock); // ours too: a half-closed connection lives until both ends are done
     wait_until("no connections left", || connections(&s, port.parse().unwrap()) == 0);
 }
 
@@ -145,4 +146,81 @@ fn a_forward_keeps_the_port_number_when_free_on_another_host() {
     drop(free);
     let added = s.json(&["forward", "add", "--on", "rohan", &port.to_string()]);
     assert_eq!(added["local"], port, "{added}");
+}
+
+/// rohan, on this host, with a core named otherwise (made before a rename).
+fn with_renamed_rohan() -> (Session, Session) {
+    let rohan = Session::new();
+    let state = rohan.root.join("state/herdr-core/test");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("core.json"), r#"{"id":"0123456789abcdef","name":"elsewhere"}"#).unwrap();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    (rohan, s)
+}
+
+/// A service that tells, over the returned channel, what it read before its end.
+fn service(serve: impl Fn(TcpStream) + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for sock in listener.incoming().flatten() {
+            serve(sock);
+        }
+    });
+    port
+}
+
+#[test]
+fn removing_a_forward_closes_the_connection_at_the_service_too() {
+    let (_rohan, s) = with_rohan();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let port = service(move |mut sock| {
+        let mut got = Vec::new();
+        let _ = sock.read_to_end(&mut got); // until the forward lets go
+        let _ = tx.send(got);
+    });
+    let local = s.json(&["forward", "add", "--on", "rohan", &port.to_string()])["local"].as_u64().unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", local as u16)).unwrap();
+    sock.write_all(b"x").unwrap();
+    wait_until("carried", || connections(&s, local) == 1);
+    s.json(&["forward", "rm", &local.to_string()]);
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the service saw its end");
+    assert_eq!(got, b"x");
+    drop(sock);
+}
+
+#[test]
+fn a_service_that_finishes_writing_still_hears_the_client() {
+    let (_rohan, s) = with_rohan();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let port = service(move |mut sock| {
+        sock.write_all(b"a").unwrap();
+        sock.shutdown(Shutdown::Write).unwrap(); // its last word; it still listens
+        let mut b = [0; 1];
+        let _ = tx.send(sock.read_exact(&mut b).map(|()| b[0]));
+    });
+    let local = s.json(&["forward", "add", "--on", "rohan", &port.to_string()])["local"].as_u64().unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", local as u16)).unwrap();
+    let mut got = Vec::new();
+    sock.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"a");
+    sock.write_all(b"b").unwrap();
+    let heard = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(heard.unwrap(), b'b', "the client's byte after the service's end");
+}
+
+#[test]
+fn a_forward_that_reaches_itself_is_refused_even_when_the_names_differ() {
+    let (_rohan, s) = with_renamed_rohan();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    s.json(&["forward", "add", "--on", "rohan", &port.to_string(), "--local", &port.to_string()]);
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    assert_eq!(sock.read(&mut [0; 8]).unwrap(), 0, "its end: nothing there but itself");
+    drop(sock); // ours too: a half-closed connection lives until both ends are done
+    wait_until("no connections left", || connections(&s, port as u64) == 0);
 }

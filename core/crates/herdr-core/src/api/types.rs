@@ -140,6 +140,9 @@ pub struct HelloResult {
     /// from `quic_clients`. Absent for local connections, SSH and the shared token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<DirectClient>,
+    /// A hash of this host's identity (boot id on Linux, else machine id): two cores with the same one share a host and its loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// A direct client: the name its key maps to and what it may do. Every client

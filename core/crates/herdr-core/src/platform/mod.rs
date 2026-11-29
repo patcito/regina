@@ -561,3 +561,15 @@ pub mod signal {
 #[cfg(test)]
 #[path = "environment_tests.rs"]
 mod environment_tests;
+
+/// What tells this host from others: on Linux the boot id (one kernel, one
+/// loopback; also when /etc/machine-id is missing), else the OS machine id.
+pub fn host_identity() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        && !id.trim().is_empty()
+    {
+        return Some(id.trim().to_string());
+    }
+    machine_id()
+}
