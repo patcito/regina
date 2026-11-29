@@ -88,18 +88,24 @@ pub async fn carry(core: &Core, m: &Machine, port: u16, sock: tokio::net::TcpStr
         Err(e) => return Err(e),
         Ok(_) => {}
     }
-    mapped.finished = pump(&line, channel, sock, inbox).await;
+    let (read, write) = sock.into_split();
+    mapped.finished = pump(&line, channel, read, write, inbox).await;
     Ok(())
 }
 
-async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, inbox: Inbox) -> bool {
+async fn pump(
+    line: &Line,
+    channel: u32,
+    mut r: impl tokio::io::AsyncRead + Unpin,
+    w: impl tokio::io::AsyncWrite + Unpin,
+    inbox: Inbox,
+) -> bool {
     let Inbox { rx, flow, mut cancelled } = inbox;
     let send_frame = |kind, bytes: &[u8]| {
         line.frames
             .send(wire::encode(channel, kind, bytes))
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
     };
-    let (mut r, w) = sock.into_split();
     let send = async {
         let mut buf = vec![0; CHUNK];
         loop {
@@ -117,5 +123,42 @@ async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, inbox: Inb
         biased;
         _ = &mut cancelled => false,
         result = async { tokio::try_join!(send, recv) } => result.is_ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_blocked_socket_write_does_not_stop_tunnel_reads() {
+        let channel = TUNNEL | 2;
+        let (frames, mut sent) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({}));
+        let (tunnel, inbox) = Tunnel::new();
+        lock(&line.tunnels).insert(channel, tunnel);
+        let (mut app, socket) = tokio::io::duplex(8);
+        let (read, write) = tokio::io::split(socket);
+        frame(&line, channel, wire::DATA, vec![1; 128]);
+
+        let pump_line = line.clone();
+        let task = tokio::spawn(async move { pump(&pump_line, channel, read, write, inbox).await });
+        // Observing one byte guarantees the write started. Its remaining bytes
+        // cannot fit in this socket before the app reads them.
+        assert_eq!(app.read_u8().await.unwrap(), 1);
+        app.write_all(b"go").await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await.unwrap().unwrap();
+        assert_eq!(response, wire::encode(channel, wire::DATA, b"go"));
+        frame(&line, channel, wire::CLOSE, Vec::new());
+        assert!(!task.await.unwrap());
+    }
+
+    #[test]
+    fn a_late_open_reply_releases_the_remote_socket_after_cancellation() {
+        let channel = TUNNEL | 3;
+        let (frames, mut sent) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({}));
+        line.take_reply(json!({"id": 4, "result": {"channel": channel, "from": 50000}}));
+        assert_eq!(sent.try_recv().unwrap(), wire::encode(channel, wire::CLOSE, b""));
     }
 }
