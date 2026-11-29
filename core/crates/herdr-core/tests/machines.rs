@@ -552,3 +552,26 @@ fn whoami_says_who_you_are_the_core_you_reach_and_the_way_there() {
     let (_, err) = s.err(&["--json", "whoami", "--on", "nowhere"]);
     assert_eq!(err["error"]["kind"], "machine_unknown");
 }
+
+#[test]
+fn whoami_names_the_tailnet_identity_of_each_end_when_tailscale_knows_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    // A tailscale that knows 127.0.0.1 as a tailnet device.
+    let bin = s.root.join("tsbin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let whois = r#"{"Node":{"Name":"rohan.tail1234.ts.net."},"UserProfile":{"LoginName":"can@example.com"}}"#;
+    let script = format!("#!/bin/sh\n[ \"$*\" = 'whois --json 127.0.0.1' ] || exit 1\necho '{whois}'\n");
+    std::fs::write(bin.join("tailscale"), script).unwrap();
+    std::fs::set_permissions(bin.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    s.env.push(("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())));
+    s.env.push(("SSH_CONNECTION".into(), "127.0.0.1 5555 127.0.0.1 22".into()));
+    s.json(&["machine", "add", "rohan@127.0.0.1", "--name", "rohan"]);
+    let there = s.json(&["whoami", "--on", "rohan"]);
+    let tailnet = json!({"node": "rohan.tail1234.ts.net", "user": "can@example.com", "addr": "127.0.0.1"});
+    assert_eq!(there["route"][1]["tailnet"], tailnet, "{there}");
+    assert_eq!(there["client"]["ssh"]["tailnet"], tailnet, "you came from a tailnet device: {there}");
+    assert!(there["route"][0].get("tailnet").is_none(), "the local socket has no tailnet end");
+}

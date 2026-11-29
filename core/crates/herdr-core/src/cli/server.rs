@@ -73,8 +73,14 @@ pub(super) fn whoami(mut r: Value) -> Out {
     if let Some(t) = client::terminal_id() {
         client["terminal"] = t.into();
     }
-    if let Some(ssh) = std::env::var("SSH_CONNECTION").ok().as_deref().and_then(ssh_connection) {
-        client["ssh"] = ssh;
+    let ssh = std::env::var("SSH_CONNECTION").ok();
+    if let Some(mut found) = ssh.as_deref().and_then(ssh_connection) {
+        // Who you came from, when that is a tailnet device.
+        let from = ssh.as_deref().and_then(|s| s.split_whitespace().next()).unwrap_or_default();
+        if let Some(t) = crate::tailnet::whois(from) {
+            found["tailnet"] = t;
+        }
+        client["ssh"] = found;
     }
     r["client"] = client;
     let account = |a: &Value| match (a["name"].as_str(), a["uid"].as_u64()) {
@@ -94,6 +100,7 @@ pub(super) fn whoami(mut r: Value) -> Out {
             ssh["from"].as_str().unwrap_or("?"),
             ssh["to"].as_str().unwrap_or("?")
         ));
+        you.push_str(&tailnet(&ssh["tailnet"]));
     }
     let id = r["core"]["id"].as_str().unwrap_or("?");
     let mut core = format!(
@@ -121,8 +128,11 @@ pub(super) fn whoami(mut r: Value) -> Out {
 pub(super) fn hop(h: &Value) -> String {
     let text = |k: &str| h[k].as_str().unwrap_or("?");
     let session = h["session"].as_str().map(|s| format!(", session {s}")).unwrap_or_default();
-    match h["kind"].as_str().unwrap_or("?") {
+    let direct = h["machine"].is_null();
+    let step = match h["kind"].as_str().unwrap_or("?") {
         "local" => format!("this machine's socket {}", text("addr")),
+        "quic" if direct => format!("QUIC from {}", text("addr")),
+        "tls" => format!("TLS over TCP from {}", text("addr")),
         "ssh" => format!("ssh to {} ({}){session}", text("target"), text("machine")),
         "via" => format!("`{}` ({}){session}", text("target"), text("machine")),
         "quic" => format!(
@@ -134,6 +144,16 @@ pub(super) fn hop(h: &Value) -> String {
         "peer" => format!("asked by the core {}", text("machine")),
         "" => format!("{}: not connected", text("machine")),
         kind => kind.to_string(),
+    };
+    step + &tailnet(&h["tailnet"])
+}
+
+/// `, tailnet can@example.com on vps.ts.net`, or nothing.
+fn tailnet(t: &Value) -> String {
+    match (t["user"].as_str(), t["node"].as_str()) {
+        (Some(user), Some(node)) => format!(", tailnet {user} on {node}"),
+        (Some(one), None) | (None, Some(one)) => format!(", tailnet {one}"),
+        (None, None) => String::new(),
     }
 }
 

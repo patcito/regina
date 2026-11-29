@@ -437,7 +437,7 @@
         "description": "One step on the way to the core that answered, nearest first.",
         "properties": {
           "addr": {
-            "description": "`local`: the socket. `quic`: the UDP address dialed.",
+            "description": "`local`: the socket. `quic` to a machine: the UDP address dialed. A\ndirect client: its address.",
             "type": [
               "string",
               "null"
@@ -451,7 +451,7 @@
             ]
           },
           "kind": {
-            "description": "`local`: this core's socket. `ssh`, `via` or `quic`: the line to a\nmachine. `peer`: the answering core was asked by a core that dialed in.",
+            "description": "`local`: this core's socket. `ssh`, `via` or `quic`: the line to a\nmachine. `peer`: the answering core was asked by a core that dialed in.\n`quic` or `tls` first: a client that connected to this core directly\nover the network (`addr`: where from).",
             "type": "string"
           },
           "machine": {
@@ -467,6 +467,17 @@
               "string",
               "null"
             ]
+          },
+          "tailnet": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tailnet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who the other end is on the tailnet, as this machine's tailscaled says.\nAbsent: no Tailscale here, or that end is not on the tailnet."
           },
           "target": {
             "description": "The ssh target or the `via` command.",
@@ -1403,6 +1414,33 @@
         "required": [
           "seq",
           "terminals"
+        ],
+        "type": "object"
+      },
+      "Tailnet": {
+        "description": "A tailnet peer, from `tailscale whois`.",
+        "properties": {
+          "addr": {
+            "description": "The address asked about.",
+            "type": "string"
+          },
+          "node": {
+            "description": "Its node name (`vps.tail1234.ts.net`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "description": "The tailnet user who owns it (`can@example.com`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "addr"
         ],
         "type": "object"
       },

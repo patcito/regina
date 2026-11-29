@@ -939,6 +939,8 @@ pub struct Account {
 pub struct Hop {
     /// `local`: this core's socket. `ssh`, `via` or `quic`: the line to a
     /// machine. `peer`: the answering core was asked by a core that dialed in.
+    /// `quic` or `tls` first: a client that connected to this core directly
+    /// over the network (`addr`: where from).
     pub kind: String,
     /// The machine's name here (`ssh`, `via`, `quic`), or the dialing core's (`peer`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,7 +948,8 @@ pub struct Hop {
     /// The ssh target or the `via` command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// `local`: the socket. `quic`: the UDP address dialed.
+    /// `local`: the socket. `quic` to a machine: the UDP address dialed. A
+    /// direct client: its address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
     /// `quic`: the pinned SHA-256 of the certificate the core there proved it holds.
@@ -955,6 +958,21 @@ pub struct Hop {
     /// The hc session asked for there (null: its default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Who the other end is on the tailnet, as this machine's tailscaled says.
+    /// Absent: no Tailscale here, or that end is not on the tailnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<Tailnet>,
+}
+
+/// A tailnet peer, from `tailscale whois`.
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Tailnet {
+    /// Its node name (`vps.tail1234.ts.net`).
+    pub node: Option<String>,
+    /// The tailnet user who owns it (`can@example.com`).
+    pub user: Option<String>,
+    /// The address asked about.
+    pub addr: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

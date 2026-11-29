@@ -325,7 +325,7 @@ impl TcpTlsServer {
     pub async fn run(self, core: Arc<Core>) {
         loop {
             match self.listener.accept().await {
-                Ok((tcp, _peer)) => {
+                Ok((tcp, peer)) => {
                     let core = core.clone();
                     let cfg = self.server_config.clone();
                     let auth_token = self.auth_token.clone();
@@ -343,6 +343,7 @@ impl TcpTlsServer {
                             Ok(Ok(stream)) => {
                                 let (read, write) = tokio::io::split(stream);
                                 let wire_conn = Arc::new(Conn::default());
+                                let _ = wire_conn.arrived.set(("tls".into(), peer.to_string()));
                                 if let Err(e) =
                                     crate::server::serve_framed_io(core, wire_conn, read, write, false).await
                                 {
