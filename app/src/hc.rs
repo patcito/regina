@@ -19,6 +19,8 @@ pub const RESIZE: u8 = 3;
 pub const FOCUS: u8 = 4;
 pub const FACTS: u8 = 5;
 pub const AUTOMATIC_INPUT: u8 = 6;
+/// Core -> viewer: `[flags u8][ack_seq u64 LE]`, the remote PTY's termios (bit 0 ECHO, bit 1 ICANON) and the cumulative input ACK.
+pub const PTY_STATE: u8 = 7;
 pub const INPUT_SEQ: u8 = 8;
 /// Deferred history (schema/README.md): the screen is shown, `lines` of history follow.
 pub const READY: u8 = 10;
@@ -29,6 +31,8 @@ pub const HISTORY_END: u8 = 12;
 
 pub enum Stream {
     Data(Vec<u8>),
+    /// Remote PTY termios flags and the last acknowledged `INPUT_SEQ` (echo_predict.rs).
+    PtyState { flags: u8, ack_seq: u64 },
     /// Deferred history: the first paint (no history) is in; this many
     /// history lines follow, newest chunk first.
     Ready { lines: u32 },
@@ -350,6 +354,12 @@ fn attach_params(hello: &Value, terminal: &str, cols: u16, rows: u16, display: V
 
 /// READY, HISTORY and HISTORY_END payloads (all little-endian); None for
 /// another kind or a short payload.
+/// `PTY_STATE` payload: exactly 9 bytes, or it is skipped.
+fn pty_state(payload: &[u8]) -> Option<(u8, u64)> {
+    let payload: &[u8; 9] = payload.try_into().ok()?;
+    Some((payload[0], u64::from_le_bytes(payload[1..].try_into().unwrap())))
+}
+
 fn history_frame(kind: u8, payload: Vec<u8>) -> Option<Stream> {
     let u32_at = |at: usize| payload.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let u16_at = |at: usize| payload.get(at..at + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
@@ -485,6 +495,10 @@ impl Core {
                 }
                 let item = match kind {
                     DATA => Stream::Data(payload),
+                    PTY_STATE => match pty_state(&payload) {
+                        Some((flags, ack_seq)) => Stream::PtyState { flags, ack_seq },
+                        None => continue,
+                    },
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => match history_frame(kind, payload) {
                         Some(item) => item,
@@ -734,6 +748,15 @@ mod tests {
         assert_eq!(attach_params(&old, "t1", 80, 24, Value::Null)["history"], 2000);
         // A remote terminal asks the same; the relay forwards it only when the far core can.
         assert_eq!(attach_params(&new, "vps/t7", 80, 24, Value::Null)["deferred_history"], true);
+    }
+
+    #[test]
+    fn pty_state_frames_are_nine_bytes_little_endian() {
+        let mut payload = vec![3u8];
+        payload.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(pty_state(&payload), Some((3, 0x0102_0304_0506_0708)));
+        assert_eq!(pty_state(&payload[..8]), None, "short: skipped");
+        assert_eq!(pty_state(&[payload.as_slice(), &[0]].concat()), None, "long: skipped");
     }
 
     #[test]

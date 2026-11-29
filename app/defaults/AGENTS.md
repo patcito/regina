@@ -932,6 +932,13 @@ What's about the user, never a look:
   pastes clipboard text. Middle-click pastes the clipboard on Windows and does
   nothing on macOS. Programs that capture the mouse still receive middle-clicks.
   Hold Shift while dragging in programs that capture the mouse.
+- `echo_prediction`: draw keys typed into terminals on other machines at once,
+  underlined, until the remote echo replaces them (default `true`; local
+  terminals never predict). Nothing is drawn early while the remote PTY has echo
+  off (password prompts), on cores without `regina_echo`, on the alternate
+  screen, with mouse tracking, Kitty keyboard mode or a hidden cursor, or until
+  the remote has echoed a key of the current line. Set `false` to always wait
+  for the remote echo. Takes effect when a terminal attaches.
 - `pane_scrollbars`: `false` hides the scroll position thumb at a terminal
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and

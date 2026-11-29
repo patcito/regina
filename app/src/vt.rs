@@ -678,6 +678,7 @@ const SYNC_OUTPUT: GhosttyMode = 2026;
 /// On from the start, as in Ghostty: VS16 makes ✍️ two cells wide and in color.
 const GRAPHEME_CLUSTER: GhosttyMode = 2027;
 const BRACKETED_PASTE: GhosttyMode = 2004;
+const CURSOR_VISIBLE: GhosttyMode = 25;
 const MAX_HOLD: Duration = Duration::from_millis(1000);
 const SCROLLBACK_MAX_LINES: usize = 10_000;
 // Bound memory per terminal; wide or heavily styled rows may hit this first.
@@ -1448,6 +1449,21 @@ impl Vt {
         let mut cfg = GhosttyTerminalModeConfig { mode, value: false };
         unsafe { ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_MODE, &mut cfg as *mut _ as *mut c_void) };
         cfg.value
+    }
+
+    /// The cursor's cell in the active screen: `(col, row)`.
+    pub fn cursor_xy(&self) -> (u16, u16) {
+        let (mut col, mut row) = (0u16, 0u16);
+        unsafe {
+            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut col as *mut _ as *mut c_void);
+            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut row as *mut _ as *mut c_void);
+        }
+        (col, row)
+    }
+
+    /// DECTCEM: the program shows the terminal cursor (TUIs that draw their own hide it).
+    pub fn cursor_visible(&self) -> bool {
+        self.mode(CURSOR_VISIBLE)
     }
 
     pub fn mouse_tracking(&self) -> bool {
@@ -3027,5 +3043,17 @@ mod tests {
         vt.scroll_to_bottom();
         let bottom = visible(&mut vt);
         assert!(bottom.iter().any(|row| row.starts_with("0050")), "{bottom:?}");
+    }
+
+    #[test]
+    fn cursor_position_and_visibility_follow_the_program() {
+        let mut vt = Vt::new(20, 4);
+        assert!(vt.cursor_visible());
+        vt.write(b"ab\r\ncd");
+        assert_eq!(vt.cursor_xy(), (2, 1));
+        vt.write(b"\x1b[?25l");
+        assert!(!vt.cursor_visible());
+        vt.write(b"\x1b[?25h");
+        assert!(vt.cursor_visible());
     }
 }

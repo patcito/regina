@@ -6,6 +6,7 @@ mod bench;
 mod commands;
 mod control;
 mod core_bin;
+mod echo_predict;
 mod download;
 mod files;
 mod floating;
