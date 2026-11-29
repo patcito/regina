@@ -426,6 +426,8 @@ fn bare_hc_in_a_terminal_can_start_a_new_shell() {
     wait_until("new shell", || s.json(&["ls"])["terminals"].as_array().unwrap().len() == 2);
     v.typed(b"echo hi-from-$HC_TERMINAL_ID\r");
     v.shows("hi-from-t2");
+    let name = s.json(&["get", "t2"])["name"].as_str().map(String::from);
+    assert!(name.is_some_and(|n| n.split('-').count() == 2), "a new session gets a made-up name");
 }
 
 #[test]
