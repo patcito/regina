@@ -113,3 +113,21 @@ fn the_destination_cleans_up_an_interrupted_copy_on_restart() {
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"mine");
     assert_eq!(std::fs::read(&target).unwrap(), b"old");
 }
+
+#[test]
+fn cp_copies_between_two_independent_remote_cores() {
+    let rohan = Session::new();
+    let gondor = Session::new();
+    let mut desktop = Session::new();
+    desktop.env.push(fake_ssh(&desktop, &[("rohan", &rohan), ("gondor", &gondor)]));
+    desktop.json(&["machine", "add", "rohan"]);
+    desktop.json(&["machine", "add", "gondor", "--name", "g"]);
+    let data = binary();
+    std::fs::write(rohan.root.join("origin.bin"), &data).unwrap();
+    let to = gondor.root.join("received.bin");
+    let result = desktop.json(&["cp", "rohan:origin.bin", &format!("g:{}", to.display())]);
+    assert_eq!(result["bytes"], data.len() as u64);
+    assert!(std::fs::read(&to).unwrap() == data);
+    assert!(!desktop.root.join("g:").exists());
+    assert!(leftovers(&gondor.root).is_empty());
+}
