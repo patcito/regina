@@ -55,6 +55,8 @@ More
   templates                   list templates
   events                      follow changes live
   clients                     who is connected: app, attach, other cores, events
+  script <file.lua> [args]    Lua over the API: hc.run, hc.events, hc.wait_event
+                              (-e '<code>'; --on m: calls that take a machine go there)
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build
@@ -705,6 +707,23 @@ Usage: hc schema [OPTIONS]
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc script
+
+```text
+Run a Lua 5.4 script over the API: hc.call, hc.run, hc.events, hc.wait_event (see hc --skill)
+
+Usage: hc script [OPTIONS] [FILE [ARGS]]...
+
+Arguments:
+  [FILE [ARGS]]...  The script (`-` reads stdin), then its arguments (`arg[1]`, `...`)
+
+Options:
+  -e <CODE>           Run this code instead of a file; every positional is then an argument
+      --json          JSON output even in a terminal
+      --on <MACHINE>  Calls that take a machine go there unless the script names one
+  -h, --help          Print help
 ```
 
 ## hc send

@@ -51,6 +51,8 @@ mod viewers;
 use mirror::mirror_event;
 pub use mirror::rename_mirror;
 use mirror::{mirror_events, mirror_replace};
+#[cfg(test)]
+pub(crate) use route::ON_A_TERMINAL;
 pub use route::{To, route};
 use run::forward_once;
 #[cfg(test)]
