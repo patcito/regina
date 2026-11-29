@@ -1,4 +1,4 @@
-//! Outgoing terminal input. Only the VT output stream supplies terminal glyphs and cursor position.
+//! Outgoing terminal input and reconnect buffering. Prediction uses a separate display overlay.
 
 const MAX_DISCONNECTED_BYTES: usize = 4096;
 

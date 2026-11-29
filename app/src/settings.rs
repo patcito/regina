@@ -401,6 +401,9 @@ pub struct Person {
     /// Allow terminal programs (including remote ones) to copy text locally.
     #[serde(skip_serializing_if = "is_true")]
     pub clipboard_write: bool,
+    /// Draw keys typed into remote terminals before their echo arrives (echo_predict.rs). On unless set to false.
+    #[serde(skip_serializing_if = "is_true")]
+    pub echo_prediction: bool,
     /// Copy a mouse selection to the clipboard when the button is released.
     #[serde(skip_serializing_if = "is_true")]
     pub copy_on_select: bool,
@@ -473,6 +476,7 @@ impl Default for Person {
             terminal_scroll_speed: 1.0,
             ui_font: None,
             telemetry: true,
+            echo_prediction: true,
             clipboard_write: true,
             copy_on_select: true,
             pane_scrollbars: true,
@@ -522,6 +526,7 @@ pub struct Settings {
     pub terminal_padding: [f32; 2],
     /// 0..1: below 1, what's behind a terminal shows through.
     pub terminal_opacity: f32,
+    pub echo_prediction: bool,
     pub clipboard_write: bool,
     pub copy_on_select: bool,
     pub minimum_contrast: f32,
@@ -570,6 +575,7 @@ impl Default for Settings {
             pane_scrollbars: true,
             terminal_padding: [10.0, 6.0],
             terminal_opacity: 1.0,
+            echo_prediction: true,
             clipboard_write: true,
             copy_on_select: true,
             minimum_contrast: 1.0,
@@ -615,6 +621,7 @@ impl Settings {
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
+            echo_prediction: person.echo_prediction,
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
             minimum_contrast: person.minimum_contrast,
@@ -1073,6 +1080,18 @@ mod tests {
     }
 
     #[test]
+    fn echo_prediction_defaults_on_and_can_be_disabled() {
+        let default: Person = serde_json::from_str("{}").unwrap();
+        assert!(default.echo_prediction);
+        assert!(Settings::default().echo_prediction);
+        assert!(Settings::compose(&default, &crate::layout::Look::default(), true).echo_prediction);
+        let off: Person = serde_json::from_str(r#"{"echo_prediction":false}"#).unwrap();
+        assert!(!Settings::compose(&off, &crate::layout::Look::default(), true).echo_prediction);
+        assert_eq!(serde_json::to_value(off).unwrap()["echo_prediction"], false);
+        assert!(serde_json::to_value(Person::default()).unwrap().get("echo_prediction").is_none());
+    }
+
+    #[test]
     fn copy_on_select_defaults_on_and_can_be_disabled() {
         let default: Person = serde_json::from_str("{}").unwrap();
         assert!(default.copy_on_select);
@@ -1107,7 +1126,7 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), ..Person::default() };
+        let all = Person { core: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, echo_prediction: false, copy_on_select: false, appearance: Appearance::Light, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();

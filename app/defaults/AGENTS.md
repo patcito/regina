@@ -932,6 +932,12 @@ What's about the user, never a look:
   pastes clipboard text. Middle-click pastes the clipboard on Windows and does
   nothing on macOS. Programs that capture the mouse still receive middle-clicks.
   Hold Shift while dragging in programs that capture the mouse.
+- `echo_prediction` draws underlined predictions in remote terminals after a
+  matching key and its ACK (default `true`). Known canonical no-echo mode,
+  unsupported cores, alternate screens, and terminal redraws use remote echo.
+  A program can stop echoing before Regina can detect the change, so set
+  `false` to always wait for remote echo when handling secrets. Takes effect
+  when a terminal attaches.
 - `pane_scrollbars`: `false` hides the scroll position thumb at a terminal
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and
