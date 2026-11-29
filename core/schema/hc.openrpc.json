@@ -1,6 +1,26 @@
 {
   "components": {
     "schemas": {
+      "Account": {
+        "description": "An account: its name and, on Unix, its uid. Null when unknown.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "AttachResult": {
         "properties": {
           "automatic_input": {
@@ -410,6 +430,54 @@
           "instance",
           "current",
           "terminals"
+        ],
+        "type": "object"
+      },
+      "Hop": {
+        "description": "One step on the way to the core that answered, nearest first.",
+        "properties": {
+          "addr": {
+            "description": "`local`: the socket. `quic`: the UDP address dialed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cert_sha256": {
+            "description": "`quic`: the pinned SHA-256 of the certificate the core there proved it holds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`local`: this core's socket. `ssh`, `via` or `quic`: the line to a\nmachine. `peer`: the answering core was asked by a core that dialed in.",
+            "type": "string"
+          },
+          "machine": {
+            "description": "The machine's name here (`ssh`, `via`, `quic`), or the dialing core's (`peer`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "description": "The hc session asked for there (null: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "The ssh target or the `via` command.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
         ],
         "type": "object"
       },
@@ -1671,6 +1739,56 @@
           "children"
         ],
         "type": "object"
+      },
+      "WhoamiResult": {
+        "properties": {
+          "core": {
+            "$ref": "#/components/schemas/CoreInfo"
+          },
+          "host": {
+            "description": "Its machine's hostname, as the OS reports it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "route": {
+            "description": "How the call got there, nearest step first.",
+            "items": {
+              "$ref": "#/components/schemas/Hop"
+            },
+            "type": "array"
+          },
+          "session": {
+            "description": "Its hc session (`HC_SESSION`, else `default`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "$ref": "#/components/schemas/Account",
+            "description": "The account the answering core runs as."
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "core",
+          "user",
+          "version",
+          "route"
+        ],
+        "type": "object"
       }
     }
   },
@@ -1780,6 +1898,47 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StatusResult"
+        }
+      }
+    },
+    {
+      "description": "Who the answering core runs as (user, host, pid, session) and how the call got there: this core's socket, then with `on` the line to that machine (ssh target, via command, or QUIC address and pinned certificate). An older core there answers with what it said when dialed.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "server.whoami",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Ask a machine's core instead (see `hc machine ls`): who it runs as, and\nthe line this core reached it on.",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "Ask a machine's core instead (see `hc machine ls`): who it runs as, and\nthe line this core reached it on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WhoamiResult"
         }
       }
     },

@@ -52,6 +52,7 @@ More
   update [--version X|--from <file>]   latest release, at least X, or a build
   machine add|ls|login|update|rename|rm   other machines, over ssh or a command
                               (--via 'fly ssh console -a x --pty=false -C')
+  whoami [--on m]             who you are, the core you reach, and how
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -707,4 +708,17 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## hc whoami
+
+```text
+Who you are, the core you reach, and how (--on: a machine's)
+
+Usage: hc whoami [OPTIONS]
+
+Options:
+      --json          JSON output even in a terminal
+      --on <MACHINE>  Ask a machine's core instead (see `hc machine ls`): who it runs as, and the line this core reached it on
+  -h, --help          Print help
 ```

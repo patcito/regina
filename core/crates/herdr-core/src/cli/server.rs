@@ -1,4 +1,4 @@
-//! `hc server …`: starting, stopping and restarting the core.
+//! `hc server …`: starting, stopping and restarting the core; `hc whoami`.
 
 use super::*;
 
@@ -64,4 +64,84 @@ pub(super) fn stop(paths: &Paths) -> Result<Out, RpcError> {
 pub(super) fn wait_closed(stream: &crate::platform::Stream) {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let _ = (&*stream).read_to_end(&mut Vec::new());
+}
+
+/// `hc whoami`: the core's answer, with who runs this hc and from where.
+pub(super) fn whoami(mut r: Value) -> Out {
+    let (name, uid) = crate::platform::user();
+    let mut client = json!({"user": {"name": name, "uid": uid}, "host": crate::platform::hostname()});
+    if let Some(t) = client::terminal_id() {
+        client["terminal"] = t.into();
+    }
+    if let Some(ssh) = std::env::var("SSH_CONNECTION").ok().as_deref().and_then(ssh_connection) {
+        client["ssh"] = ssh;
+    }
+    r["client"] = client;
+    let account = |a: &Value| match (a["name"].as_str(), a["uid"].as_u64()) {
+        (Some(n), Some(u)) => format!("{n} (uid {u})"),
+        (Some(n), None) => n.to_string(),
+        (None, Some(u)) => format!("uid {u}"),
+        (None, None) => "unknown".into(),
+    };
+    let c = &r["client"];
+    let mut you = format!("{} on {}", account(&c["user"]), c["host"].as_str().unwrap_or("?"));
+    if let Some(t) = c["terminal"].as_str() {
+        you.push_str(&format!(", in {t}"));
+    }
+    if let Some(ssh) = c.get("ssh") {
+        you.push_str(&format!(
+            ", over ssh from {} to {}",
+            ssh["from"].as_str().unwrap_or("?"),
+            ssh["to"].as_str().unwrap_or("?")
+        ));
+    }
+    let id = r["core"]["id"].as_str().unwrap_or("?");
+    let mut core = format!(
+        "{} ({}) as {}",
+        r["core"]["name"].as_str().unwrap_or("?"),
+        id.get(..8).unwrap_or(id),
+        account(&r["user"])
+    );
+    if let Some(host) = r["host"].as_str() {
+        core.push_str(&format!(" on {host}"));
+    }
+    if let Some(pid) = r["pid"].as_u64() {
+        core.push_str(&format!(", pid {pid}"));
+    }
+    core.push_str(&format!(", hc {}", r["version"].as_str().unwrap_or("?")));
+    if let Some(session) = r["session"].as_str() {
+        core.push_str(&format!(", session {session}"));
+    }
+    let hops: Vec<String> = r["route"].as_array().into_iter().flatten().map(hop).collect();
+    let human = format!("you    {you}\ncore   {core}\nroute  {}", hops.join("\n       then "));
+    Out { json: r, human }
+}
+
+/// One step as a person reads it.
+pub(super) fn hop(h: &Value) -> String {
+    let text = |k: &str| h[k].as_str().unwrap_or("?");
+    let session = h["session"].as_str().map(|s| format!(", session {s}")).unwrap_or_default();
+    match h["kind"].as_str().unwrap_or("?") {
+        "local" => format!("this machine's socket {}", text("addr")),
+        "ssh" => format!("ssh to {} ({}){session}", text("target"), text("machine")),
+        "via" => format!("`{}` ({}){session}", text("target"), text("machine")),
+        "quic" => format!(
+            "QUIC to {} ({}), certificate sha256 {}{session}",
+            text("addr"),
+            text("machine"),
+            text("cert_sha256")
+        ),
+        "peer" => format!("asked by the core {}", text("machine")),
+        "" => format!("{}: not connected", text("machine")),
+        kind => kind.to_string(),
+    }
+}
+
+/// `SSH_CONNECTION` (`client_ip client_port server_ip server_port`) as from/to addresses.
+pub(super) fn ssh_connection(v: &str) -> Option<Value> {
+    let addr = |ip: &str, port: &str| if ip.contains(':') { format!("[{ip}]:{port}") } else { format!("{ip}:{port}") };
+    match v.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [ip, port, server, server_port] => Some(json!({"from": addr(ip, port), "to": addr(server, server_port)})),
+        _ => None,
+    }
 }

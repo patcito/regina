@@ -82,6 +82,8 @@ enum Cmd {
         #[command(subcommand)]
         action: FileCmd,
     },
+    /// Who you are, the core you reach, and how (--on: a machine's).
+    Whoami(crate::api::WhoamiParams),
     /// Start, stop or inspect the core.
     Server {
         #[command(subcommand)]
@@ -667,6 +669,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
+        Cmd::Whoami(p) => whoami(call("server.whoami", to(&p))?),
         Cmd::Machine { action } => machine(&paths, action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
@@ -889,6 +892,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("events", "events.subscribe"),
     ("templates", "templates.list"),
     ("schema", "rpc.discover"),
+    ("whoami", "server.whoami"),
     ("server start", "server.status"),
     ("server status", "server.status"),
     ("server stop", "server.stop"),

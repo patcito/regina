@@ -527,3 +527,28 @@ fn terminals_on_a_machine_find_hc_there_too() {
     let shim = rohan.root.join("state/herdr-core/test/bin/hc");
     assert_eq!(r["output"].as_str().map(str::trim), Some(shim.to_str().unwrap()), "{r}");
 }
+
+#[test]
+fn whoami_says_who_you_are_the_core_you_reach_and_the_way_there() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.env.push(("SSH_CONNECTION".into(), "10.0.0.9 5555 10.0.0.1 22".into()));
+    let here = s.json(&["whoami"]);
+    let status = s.json(&["server", "status"]);
+    assert_eq!((&here["core"], &here["pid"], &here["session"]), (&status["core"], &status["pid"], &json!("test")));
+    assert_eq!(here["user"]["uid"], json!(unsafe { libc::getuid() }));
+    assert_eq!(here["client"]["user"], here["user"], "{here}");
+    assert_eq!(here["client"]["ssh"], json!({"from": "10.0.0.9:5555", "to": "10.0.0.1:22"}));
+    assert_eq!(here["route"], json!([{"kind": "local", "addr": s.socket().display().to_string()}]));
+
+    s.json(&["machine", "add", "can@rohan"]);
+    let there = s.json(&["whoami", "--on", "rohan"]);
+    let theirs = rohan.json(&["server", "status"]);
+    assert_eq!((&there["core"], &there["pid"]), (&theirs["core"], &theirs["pid"]), "the core there answers: {there}");
+    assert_eq!(there["route"][0], here["route"][0]);
+    assert_eq!(there["route"][1], json!({"kind": "ssh", "machine": "rohan", "target": "can@rohan"}));
+    assert_eq!(there["route"].as_array().unwrap().len(), 2);
+    let (_, err) = s.err(&["--json", "whoami", "--on", "nowhere"]);
+    assert_eq!(err["error"]["kind"], "machine_unknown");
+}
