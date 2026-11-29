@@ -1257,6 +1257,77 @@ mod tests {
     }
 
     #[test]
+    fn a_key_drawn_at_a_prompt_that_turns_out_silent_or_masked_is_removed_at_once() {
+        // False negative: at a remembered prompt the first keys are drawn before the
+        // client can know the program reads a secret. As soon as it knows, nothing
+        // predicted stays on screen.
+        // A canonical no-echo sample (getpass, ssh, `read -s`) arrives.
+        let (mut rig, screen) = trusted_prompt();
+        rig.key("h", &screen);
+        rig.key("u", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_some());
+        rig.ack(SECRET);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "removed when the sample arrives");
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.trusted.is_empty());
+        rig.key("n", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "and nothing after it is drawn");
+        // The program masks the key.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("h", &screen);
+        rig.key("u", &screen);
+        screen.draw(b"*", "$ *", 3);
+        assert!(screen.reconcile(&mut rig.p), "the drawn keys change: removed");
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        assert!(rig.p.trusted.is_empty());
+        rig.key("n", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        // Nothing comes back at all: removed at the echo deadline.
+        let (mut rig, screen) = trusted_prompt();
+        rig.key("h", &screen);
+        let due = rig.p.next_deadline().expect("a deadline");
+        assert!(rig.p.expire(due));
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        assert!(rig.p.trusted.is_empty());
+    }
+
+    #[test]
+    fn keys_hidden_wrongly_show_as_soon_as_the_remote_echoes_them() {
+        // False positive: the client holds keys back (a stale no-echo sample) but the line
+        // editor echoes them. The authoritative screen shows them; no overlay hides or
+        // blanks any of it.
+        use crate::vt::Vt;
+        let mut vt = Vt::new(80, 24);
+        let now = Instant::now();
+        let live = |vt: &Vt| PredictContext { cursor: vt.cursor_xy(), at_ground: vt.at_ground(), ..ctx(0, 0) };
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"$ ");
+        p.on_pty_state(SECRET, 0, now);
+        for (i, k) in "ls".bytes().enumerate() {
+            p.on_input(i as u64 + 1, &[k], &live(&vt), now, |c, r| vt.prediction_char(c, r));
+            assert!(p.overlay(&live(&vt)).is_none());
+        }
+        vt.write(b"ls");
+        p.on_output(b"ls", &live(&vt), now, |c, r| vt.prediction_char(c, r));
+        p.on_pty_state(RAW, 2, now);
+        assert!(p.overlay(&live(&vt)).is_none());
+        assert_eq!((vt.prediction_char(2, 0), vt.prediction_char(3, 0)), (Some('l'), Some('s')));
+        assert_eq!(vt.cursor_xy(), (4, 0));
+        // A predicted erase the remote does not do: the real character is what shows.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("a", &screen);
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x7f", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cells, vec![PredictedCell { col: 2, row: 1, ch: ' ' }]);
+        screen.draw(b"*", "$ a*", 4);
+        screen.reconcile(&mut rig.p);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "no stale blank over 'a'");
+    }
+
+    #[test]
     fn no_echo_termios_wins_over_any_echo_proof() {
         // Even if the screen shows the keys where they would be predicted, ICANON without
         // ECHO is secret input: nothing is tracked or drawn.
