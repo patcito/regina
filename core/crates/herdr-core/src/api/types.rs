@@ -824,6 +824,11 @@ pub struct FileReadParams {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Print it as bytes, any kind and size, in pieces (file.read_bytes): `> out` to download.
+    #[arg(long, conflicts_with_all = ["offset", "limit"])]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub bytes: bool,
 }
 
 #[derive(Serialize, JsonSchema)]

@@ -27,6 +27,42 @@ pub(super) fn piped(max: usize) -> Result<Vec<u8>, RpcError> {
     Ok(bytes)
 }
 
+/// `file read --bytes`: the file's bytes to stdout, a piece per call; it
+/// must not change meanwhile.
+fn download(at: &FileAt, call: &impl Fn(&str, Value) -> Result<Value, RpcError>) -> Result<(), RpcError> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let (mut offset, mut first): (u64, Option<(Value, Value)>) = (0, None);
+    loop {
+        let mut ask = to(at);
+        ask["offset"] = offset.into();
+        let r = call("file.read_bytes", ask)?;
+        let now = (r["size"].clone(), r["modified_ms"].clone());
+        if first.get_or_insert_with(|| now.clone()) != &now {
+            return Err(RpcError::new("changed", format!("{} changed while it was read", at.path), "read it again"));
+        }
+        let bytes = crate::put::decode(r["data"].as_str().unwrap_or_default()).unwrap_or_default();
+        out.write_all(&bytes).map_err(|e| RpcError::internal(e.to_string()))?;
+        offset += bytes.len() as u64;
+        if r["eof"] == true {
+            return out.flush().map_err(|e| RpcError::internal(e.to_string()));
+        }
+    }
+}
+
+/// `hc cp` names a side `machine:path` (as scp), else a path here. A
+/// one-letter prefix is a Windows drive, not a machine.
+pub(super) fn side(text: &str) -> FileAt {
+    let mut at = match text.split_once(':') {
+        Some((m, path)) if m.len() > 1 && !m.contains(['/', '\\']) => {
+            FileAt { path: path.into(), on: Some(m.into()), cwd: None }
+        }
+        _ => FileAt { path: text.into(), on: None, cwd: None },
+    };
+    here_unless_on(&mut at);
+    at
+}
+
 /// The caller's folder for a path here (the core's may be elsewhere).
 fn here_unless_on(at: &mut FileAt) {
     if at.on.is_none() {
@@ -42,6 +78,10 @@ pub(super) fn file(
     Ok(Some(match action {
         FileCmd::Read(mut p) => {
             here_unless_on(&mut p.at);
+            if p.bytes {
+                download(&p.at, &call)?;
+                return Ok(None);
+            }
             let r = call("file.read", to(&p))?;
             if asked {
                 return Ok(Some(Out { json: r, human: String::new() }));

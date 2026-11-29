@@ -46,6 +46,8 @@ No terminal
   file read|write|edit [--on m] <path>
                               a file here or there: print it, write what is piped
                               in, or replace exact text (--old X --new Y)
+                              (read --bytes: any file, any size: > out)
+  cp <from> <to>              copy a file between here and machines (vps:/path)
 
 More
   templates                   list templates
@@ -139,6 +141,22 @@ Options:
   -h, --help               Print help
 ```
 
+## hc cp
+
+```text
+Copy a file of any kind between here and machines: hc cp vps:/srv/app.log ./ (a side is machine:path or a path here)
+
+Usage: hc cp [OPTIONS] <FROM> <TO>
+
+Arguments:
+  <FROM>  The file: `machine:path`, or a path here
+  <TO>    Where it goes; ending in `/`, a folder that keeps its name
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
 ## hc events
 
 ```text
@@ -228,6 +246,7 @@ Options:
       --cwd <CWD>        Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
       --offset <OFFSET>  The first line to give, from 1
       --limit <LIMIT>    At most this many lines (default: all, up to 8 MB)
+      --bytes            Print it as bytes, any kind and size, in pieces (file.read_bytes): `> out` to download
   -h, --help             Print help
 ```
 

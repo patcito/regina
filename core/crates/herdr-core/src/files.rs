@@ -3,6 +3,8 @@
 
 use crate::api::{Edit, FileAt, FileEditParams, FileReadParams, FileReadResult, FileResult, FileWriteParams};
 use crate::rpc::RpcError;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Raw bytes one read gives or one write takes (inline in one message).
@@ -179,6 +181,139 @@ fn swap_in(path: &Path, bytes: &[u8]) -> Result<FileResult, RpcError> {
     Ok(FileResult { path: path.display().to_string(), bytes: bytes.len() })
 }
 
+// Bytes in pieces: `file.read_bytes` gives any file a piece at a time, and
+// `file.write_bytes` builds one beside its place and swaps it in at the last
+// piece. `file.copy` (copy.rs) runs them between machines.
+
+/// Raw bytes one `file.read_bytes` gives or one `file.write_bytes` takes.
+pub const MAX_PIECE: usize = 1 << 20;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct FileReadBytesParams {
+    #[serde(flatten)]
+    pub at: FileAt,
+    /// The first byte to give, from 0.
+    #[serde(default)]
+    pub offset: u64,
+    /// At most this many bytes (default and most: 1 MB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct FileBytesResult {
+    /// The bytes, base64.
+    pub data: String,
+    pub offset: u64,
+    /// How many bytes `data` holds.
+    pub bytes: usize,
+    /// The file's size now.
+    pub size: u64,
+    /// When it last changed (ms since the epoch; 0 when unknown): a reader in
+    /// pieces checks it stays the same.
+    pub modified_ms: u64,
+    /// Nothing after these bytes.
+    pub eof: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct FileWriteBytesParams {
+    #[serde(flatten)]
+    pub at: FileAt,
+    /// The caller's name for this write, 16 to 64 hex characters: its pieces
+    /// gather beside the file under it.
+    pub transfer: String,
+    /// Where these bytes go: exactly the bytes received so far (0 starts over).
+    #[serde(default)]
+    pub offset: u64,
+    /// The bytes, base64; at most 1 MB raw.
+    #[serde(default)]
+    pub data: String,
+    /// The last piece: the file is swapped in whole.
+    #[serde(default)]
+    pub last: bool,
+    /// Give it up: what came is removed.
+    #[serde(default)]
+    pub abort: bool,
+}
+
+pub fn read_bytes(p: FileReadBytesParams, from_afar: bool) -> Result<FileBytesResult, RpcError> {
+    use std::io::{Read, Seek};
+    let path = resolve(&p.at, from_afar);
+    let meta = std::fs::metadata(&path).map_err(|e| io(&path, e))?;
+    if !meta.is_file() {
+        return Err(RpcError::invalid_params(format!("{} is not a regular file", path.display())));
+    }
+    let limit = p.limit.unwrap_or(MAX_PIECE).min(MAX_PIECE);
+    let mut f = std::fs::File::open(&path).map_err(|e| io(&path, e))?;
+    f.seek(std::io::SeekFrom::Start(p.offset)).map_err(|e| io(&path, e))?;
+    let mut bytes = Vec::new();
+    f.take(limit as u64).read_to_end(&mut bytes).map_err(|e| io(&path, e))?;
+    let size = meta.len();
+    Ok(FileBytesResult {
+        data: crate::put::encode(&bytes),
+        offset: p.offset,
+        bytes: bytes.len(),
+        size,
+        modified_ms: modified_ms(&meta),
+        eof: p.offset + bytes.len() as u64 >= size,
+    })
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> u64 {
+    let since = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    since.map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn write_bytes(p: FileWriteBytesParams, from_afar: bool) -> Result<FileResult, RpcError> {
+    use std::io::Write;
+    if !crate::put::valid_handle(&p.transfer) {
+        return Err(RpcError::invalid_params("transfer: 16 to 64 hex characters"));
+    }
+    let path = through_links(&resolve(&p.at, from_afar));
+    let dir = path.parent().ok_or_else(|| RpcError::invalid_params("a file, not a folder"))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let part = dir.join(format!(".{name}.{}.hc", p.transfer));
+    if p.abort {
+        let _ = std::fs::remove_file(&part);
+        return Ok(FileResult { path: path.display().to_string(), bytes: 0 });
+    }
+    let bytes = crate::put::decode(&p.data).ok_or_else(|| RpcError::invalid_params("data is not base64"))?;
+    if bytes.len() > MAX_PIECE {
+        return Err(RpcError::invalid_params(format!("at most {} MB per piece", MAX_PIECE >> 20)));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let had = std::fs::metadata(&part).map_or(0, |m| m.len());
+    if p.offset != 0 && p.offset != had {
+        return Err(RpcError::invalid_params(format!("offset {}: {had} bytes came so far", p.offset)));
+    }
+    let mode = std::fs::metadata(&path).ok().map(|m| m.permissions());
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true);
+    if p.offset == 0 {
+        open.truncate(true);
+    } else {
+        open.append(true);
+    }
+    // Others never see the new content before it has the old file's mode.
+    #[cfg(unix)]
+    if mode.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    }
+    let written = open.open(&part).and_then(|mut f| f.write_all(&bytes));
+    let done = written.and_then(|()| match p.last {
+        true => {
+            mode.map_or(Ok(()), |m| std::fs::set_permissions(&part, m)).and_then(|()| std::fs::rename(&part, &path))
+        }
+        false => Ok(()),
+    });
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&part);
+        return Err(io(&path, e));
+    }
+    Ok(FileResult { path: path.display().to_string(), bytes: (p.offset as usize) + bytes.len() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +350,34 @@ mod tests {
         let r = lines("", 1, usize::MAX, 100).unwrap();
         assert_eq!((r.text.as_str(), r.first, r.last, r.lines), ("", 1, 0, 0));
         assert_eq!(lines("1\n", 3, 1, 100).err().map(|e| e.kind), Some("invalid_params".into()));
+    }
+
+    #[test]
+    fn writes_in_pieces_land_whole_at_the_last_and_take_only_the_next_offset() {
+        let dir = crate::test_tmp().join(format!("hc-bytes-{}", crate::platform::random_hex()));
+        let file = dir.join("out.bin");
+        let piece = |offset: u64, data: &[u8], last: bool, abort: bool| FileWriteBytesParams {
+            at: FileAt { path: file.display().to_string(), on: None, cwd: None },
+            transfer: "0123456789abcdef".into(),
+            offset,
+            data: crate::put::encode(data),
+            last,
+            abort,
+        };
+        assert_eq!(write_bytes(piece(0, b"ab", false, false), false).unwrap().bytes, 2);
+        assert!(!file.exists(), "nothing lands before the last piece");
+        let e = write_bytes(piece(5, b"x", false, false), false).err().unwrap();
+        assert_eq!(e.message, "offset 5: 2 bytes came so far");
+        write_bytes(piece(2, b"cd", true, false), false).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"abcd");
+        write_bytes(piece(0, b"zz", false, false), false).unwrap();
+        write_bytes(piece(0, b"", false, true), false).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "abort removed the pieces");
+        assert_eq!(std::fs::read(&file).unwrap(), b"abcd", "and left the file as it was");
+        let r =
+            read_bytes(FileReadBytesParams { at: piece(0, b"", false, false).at, offset: 1, limit: Some(2) }, false);
+        let r = r.unwrap();
+        assert_eq!((crate::put::decode(&r.data).unwrap(), r.size, r.eof), (b"bc".to_vec(), 4, false));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
