@@ -2328,12 +2328,20 @@ impl AppWindow {
             }
         }
         self.live = live;
+        // The core's names for terminals (`hc run --auto-name`, a rename) can name a space.
+        let names: HashMap<String, String> = self.live.iter()
+            .filter_map(|(a, r)| Some((a.clone(), r.get("name")?.as_str()?.to_owned()))).collect();
+        let renamed = names != self.model.terminal_names;
+        self.model.terminal_names = names;
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
         // A new sub-agent changes only this list; mods that show teams need to redraw.
         let terminals_changed = mods::publish_terminals(list);
         self.tend_terminals(true, window, cx);
         if terminals_changed {
             self.refresh_snapshot_mods(cx);
+        }
+        if renamed {
+            self.publish(cx);
         }
     }
 
@@ -2768,6 +2776,8 @@ impl AppWindow {
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
             p.machine = machine;
+            // Named "New session - <when>" until a folder or a name of its own names it.
+            p.rest.insert(model::CREATED.into(), json!(model::now_ms()));
         }
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }

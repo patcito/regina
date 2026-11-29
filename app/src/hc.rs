@@ -184,6 +184,8 @@ impl EventLines {
             "status" => set(&["status", "records", "reported"]),
             "turn" => set(&["turn"]),
             "title" => set(&["title"]),
+            // A rename, or a name the core made up (`hc run --auto-name`).
+            "name" => set(&["name"]),
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
@@ -698,9 +700,12 @@ mod tests {
         lines.push(event(9, "foreground", "t2", json!({"pid": 7, "name": "vim", "argv": ["vim"], "cwd": "/src"})).as_bytes());
         assert_eq!(lines.live()["terminals"][1]["status"]["state"], "working");
         assert_eq!(lines.live()["terminals"][1]["foreground"]["cwd"], "/src");
-        lines.push(event(10, "finished", "t1", json!({"reason": "exited", "exit_code": 0, "signal": null, "finished_ms": 1})).as_bytes());
+        // A rename shows at once, not on the next listing.
+        assert!(lines.push(event(10, "name", "t2", json!({"name": "drifting-cedar"})).as_bytes()).terminals);
+        assert_eq!(lines.live()["terminals"][1]["name"], "drifting-cedar");
+        lines.push(event(11, "finished", "t1", json!({"reason": "exited", "exit_code": 0, "signal": null, "finished_ms": 1})).as_bytes());
         assert_eq!(addresses(&lines), ["t2"], "finished: no longer live");
-        lines.push(event(11, "removed", "t2", json!({})).as_bytes());
+        lines.push(event(12, "removed", "t2", json!({})).as_bytes());
         assert!(addresses(&lines).is_empty());
         let missed = format!("{}\n", json!({"method": "missed", "params": {"seq": 20, "terminals": [rec("t9")]}}));
         let got = lines.push(missed.as_bytes());

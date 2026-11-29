@@ -92,6 +92,8 @@ pub struct Model {
     seq: u64,
     /// Where each terminal works now: its repo (worktrees included) and branch.
     pub folder_info: HashMap<String, FolderInfo>,
+    /// The names the core gives terminals (`hc run --auto-name`, `terminal.rename`), by address.
+    pub terminal_names: HashMap<String, String>,
 }
 
 /// Herdr's attention priority: blocked > done > working > idle > nothing.
@@ -274,9 +276,10 @@ impl Model {
         self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.root.find(node).is_some())
     }
 
-    /// Adds a space at the end and selects it.
     /// What a space is called: its name, else its first terminal's checkout
     /// (a worktree's own folder; outside git its folder), as Herdr names workspaces.
+    /// Where no folder names it (home), the name the core gave its first
+    /// terminal, else "New session - <when it was made>" for one made here.
     pub fn space_name(&self, p: &Space, home: &str) -> String {
         if !p.name.is_empty() {
             return p.name.clone();
@@ -285,7 +288,17 @@ impl Model {
         let folder = first
             .and_then(|n| n.terminal().and_then(|a| self.folder_info.get(a)).map(|f| f.top.clone()).or_else(|| self.pane_folders.get(&n.id).cloned()))
             .unwrap_or_else(|| p.folder.clone());
-        folder_name(&folder, home)
+        let name = folder_name(&folder, home);
+        if name != "~" {
+            return name;
+        }
+        if let Some(core) = first.and_then(|n| n.terminal()).and_then(|a| self.terminal_names.get(a)).filter(|n| !n.trim().is_empty()) {
+            return core.clone();
+        }
+        match p.rest.get(CREATED).and_then(Value::as_u64) {
+            Some(ms) => new_session_name(ms),
+            None => name,
+        }
     }
 
     /// What a tab is called: its name, else its place in its space (1, 2, ...).
@@ -656,11 +669,24 @@ pub fn folder_name(path: &str, home: &str) -> String {
     path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(path).to_owned()
 }
 
-/// Terminal addresses in a subtree, in tree order.
+/// Where a space keeps when it was made here (ms since the epoch), in its document entry.
+pub const CREATED: &str = "created";
+
+/// A new space's name until it has a folder of its own: "New session - Nov 29 14:05", local time.
+pub fn new_session_name(ms: u64) -> String {
+    use chrono::TimeZone as _;
+    match chrono::Local.timestamp_millis_opt(ms as i64).single() {
+        Some(t) => format!("New session - {}", t.format("%b %-d %H:%M")),
+        None => "New session".into(),
+    }
+}
+
+/// The time now, ms since the epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Terminal addresses in a subtree, in tree order.
 pub fn addresses(node: &Node) -> Vec<String> {
     node.terminals().iter().filter_map(|n| n.terminal().map(str::to_owned)).collect()
 }
@@ -745,6 +771,33 @@ mod tests {
         assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), ["1", "review", "3"]);
         m.space_mut("p1").unwrap().name = "api".into();
         assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "api");
+    }
+
+    #[test]
+    fn new_sessions_at_home_are_named_after_when_they_were_made_or_the_cores_name() {
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        let name = |m: &Model| m.space_name(m.space("p1").unwrap(), "/home/me");
+        // Made before this build, or adopted from the core: Herdr's "~" as before.
+        assert_eq!(name(&m), "~");
+        let made = 1_764_400_000_000;
+        m.space_mut("p1").unwrap().rest.insert(CREATED.into(), json!(made));
+        assert_eq!(name(&m), new_session_name(made));
+        assert!(name(&m).starts_with("New session - "), "{}", name(&m));
+        // The core named its first terminal: that, until a folder names it.
+        m.terminal_names.insert("t1".into(), "drifting-cedar".into());
+        assert_eq!(name(&m), "drifting-cedar");
+        m.pane_folders.insert("x1".into(), "/home/me/src/api".into());
+        assert_eq!(name(&m), "api");
+        m.space_mut("p1").unwrap().name = "demo".into();
+        assert_eq!(name(&m), "demo");
+    }
+
+    #[test]
+    fn new_session_names_say_the_local_date_and_time() {
+        use chrono::TimeZone as _;
+        let ms = chrono::Local.with_ymd_and_hms(2026, 11, 29, 14, 5, 0).single().unwrap().timestamp_millis() as u64;
+        assert_eq!(new_session_name(ms), "New session - Nov 29 14:05");
     }
 
     #[test]
