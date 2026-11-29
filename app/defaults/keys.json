@@ -51,6 +51,7 @@
     "ctrl-shift-k": "mod.open:picker",
     "ctrl-shift-a": "tab.overview",
     "ctrl-shift-p": "app.palette",
+    "ctrl-shift-g": "terminal.go_to_folder",
     "ctrl-,": "app.settings",
     "ctrl-shift-o": "pane.split:right",
     "ctrl-shift-e": "pane.split:down",

@@ -638,6 +638,34 @@ pub fn offline() -> Arc<Core> {
     })
 }
 
+/// Test peer that replies to the production RPC call path without a daemon.
+#[cfg(test)]
+pub fn test_rpc(reply: impl Fn(Value) -> Value + Send + 'static) -> Arc<Core> {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let (lost_tx, lost) = async_channel::bounded(1);
+    let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let routes = Arc::new(Mutex::new(Routes::default()));
+    let peer_routes = routes.clone();
+    std::thread::spawn(move || {
+        let _keep_alive = lost_tx;
+        while let Ok(frame) = frames.recv() {
+            if frame[0..4] != 0_u32.to_le_bytes() || frame[4] != DATA {
+                continue;
+            }
+            let request: Value = serde_json::from_slice(&frame[HEADER..]).unwrap();
+            let id = request["id"].as_u64().unwrap();
+            let response = reply(request);
+            if let Some(waiter) = peer_routes.lock().unwrap().replies.remove(&id) {
+                let _ = waiter.send(Ok(response));
+            }
+        }
+    });
+    Arc::new(Core {
+        hello: Value::Null, writer, routes, next_id: AtomicU64::new(1),
+        child: Mutex::new(child), lost,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

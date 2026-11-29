@@ -249,6 +249,19 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
+                // Go to folder lists a folder with sh: its resolved path, then
+                // its folders, NUL-separated. `from-<machine>` shows where it ran.
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("goto")) => {
+                    let path = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
+                    let on = a.get(2).map(from_host).and_then(|o| o.get("on").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| "local".into());
+                    if path.contains("missing") {
+                        Some(json!({"code":1,"stdout":"","stderr":format!("No folder {path}\n")}))
+                    } else {
+                        let resolved = path.replacen('~', "/fixture", 1);
+                        let resolved = if resolved.len() > 1 { resolved.trim_end_matches('/').to_owned() } else { resolved };
+                        Some(json!({"code":0,"stdout":format!("{resolved}\u{0}src\u{0}docs\u{0}.cache\u{0}Downloads\u{0}from-{on}\u{0}"),"stderr":""}))
+                    }
+                }
                 "exec"
                     if first == "git"
                         && [
@@ -1715,4 +1728,66 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", two, None).unwrap();
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
+}
+
+/// Loads a mod with these props and setup, lets its async work land, and
+/// returns its description with the effects it caused.
+fn settled(cx: &mut TestAppContext, staged: &Staged, entry: &str, props: Value, setup: &str) -> (String, Vec<(String, Vec<Value>)>) {
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new().with_host_module(module(fixture(false, props, updates("current", "current")), calls.clone())).unwrap();
+    let root = staged.wrapper(entry, setup);
+    let window = cx.add_window(|_, _| Empty);
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+    }).unwrap();
+    cx.run_until_parked();
+    let tree = window.update(cx, |_, window, cx| {
+        let tree = session.describe(window, cx).unwrap();
+        window.remove_window();
+        tree
+    }).unwrap();
+    let calls = calls.borrow();
+    assert!(calls.unexpected.is_empty(), "{:?}", calls.unexpected);
+    (tree, calls.effects.clone())
+}
+
+#[gpui::test]
+fn go_to_folder_lists_the_machines_folders_as_you_type(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let remote = json!({"overlay":"o1","machine":"vps","folder":"/srv/app","space":"s2"});
+    // Starts at the focused terminal's folder, listed on that machine; hidden folders wait for a dot.
+    let (tree, _) = settled(cx, &staged, "mods/goto", remote.clone(), "");
+    assert!(tree.contains("on vps") && tree.contains("from-vps"), "{tree}");
+    assert!(tree.contains("Downloads") && tree.contains("docs") && tree.contains("src"), "{tree}");
+    assert!(!tree.contains(".cache"), "{tree}");
+    assert!(tree.contains("Opens /srv/app"), "{tree}");
+    // Typing narrows; Enter opens the highlighted folder as a terminal there.
+    let (tree, effects) = settled(cx, &staged, "mods/goto", remote.clone(), "this.input.set_value('/srv/app/do'); this.typed('/srv/app/do', cx);");
+    assert!(tree.contains("docs") && tree.contains("Downloads") && tree.contains("goto-row-1") && !tree.contains("goto-row-2"), "{tree}");
+    assert!(tree.contains("Opens /srv/app/docs"), "{tree}");
+    assert!(effects.is_empty(), "{effects:?}");
+    let (_, effects) = settled(cx, &staged, "mods/goto", remote.clone(), "this.typed('/srv/app/dow', cx); cx.spawn(async (cx) => { this.lists.set('/srv/app/', await this.list('/srv/app/')); this.open(); });");
+    // The space it listed for goes with it: another space shown meanwhile does not change the machine.
+    assert!(effects.contains(&("run".into(), vec![json!("terminal.go_to_folder"), json!({"folder":"/srv/app/Downloads","space":"s2"})])), "{effects:?}");
+    assert!(effects.iter().any(|(name, _)| name == "closeOverlay"), "{effects:?}");
+    // Tab completes into the folder and lists it; ~ is that machine's home.
+    let (tree, _) = settled(cx, &staged, "mods/goto", remote.clone(), "this.typed('/srv/app/sr', cx); cx.spawn(async (cx) => { this.lists.set('/srv/app/', await this.list('/srv/app/')); this.complete(cx); });");
+    assert!(tree.contains("Opens /srv/app/src"), "{tree}");
+    let (tree, _) = settled(cx, &staged, "mods/goto", remote.clone(), "this.typed('~/', cx);");
+    assert!(tree.contains("Opens /fixture"), "{tree}");
+    // Hidden folders once a dot is typed; a missing folder says so.
+    let (tree, _) = settled(cx, &staged, "mods/goto", remote, "this.typed('/srv/app/.c', cx);");
+    assert!(tree.contains(".cache"), "{tree}");
+    let (tree, _) = settled(cx, &staged, "mods/goto", json!({"overlay":"o1","machine":null,"folder":null}), "this.typed('/missing/', cx);");
+    assert!(tree.contains("on this computer") && tree.contains("No folder /missing/"), "{tree}");
+}
+
+#[gpui::test]
+fn palette_offers_go_to_folder_with_its_key(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let tree = describe(cx, &staged, "frame/palette", true, props(), updates("current", "current"), Some("this.query = 'go to folder';")).unwrap();
+    assert!(tree.contains("text \"folder\"") && tree.contains("text \"Terminal\""), "{tree}");
+    assert!(tree.contains("text \"ctrl\"") && tree.contains("text \"shift\"") && tree.contains("text \"g\""), "shows its Ctrl+Shift+G key: {tree}");
 }

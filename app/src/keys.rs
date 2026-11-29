@@ -430,4 +430,17 @@ mod tests {
             assert_eq!(super::parse(keys).err(), None);
         }
     }
+
+    #[test]
+    fn go_to_folder_has_shift_g_on_every_system() {
+        for (keys, key) in [(include_str!("../defaults/keys.json"), "ctrl-shift-g"), (include_str!("../defaults/keys.macos.json"), "cmd-shift-g")] {
+            let global: serde_json::Value = serde_json::from_str(keys).unwrap();
+            assert_eq!(global["global"][key], "terminal.go_to_folder", "{key}");
+        }
+        // An untouched v0.1.18 file upgrades to the new key.
+        for shipped in [include_str!("keys/shipped/v0.1.18-keys.json"), include_str!("keys/shipped/v0.1.18-keys.macos.json")] {
+            assert!(super::SHIPPED_KEYS.contains(&shipped) || super::SHIPPED_MACOS_KEYS.contains(&shipped));
+            assert!(!shipped.contains("terminal.go_to_folder"));
+        }
+    }
 }
