@@ -17,7 +17,7 @@ Terminals
   run <cmd|template> [task]   run it and wait like a shell (--bg: don't wait)
   ls                          list live terminals (--all: finished too)
                               --table prints a table even when piped
-  get <t>                     show one terminal
+  get <t>                     show one terminal and who views it
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
                               (--format ansi|html: with its colors)
@@ -47,6 +47,7 @@ No terminal
 More
   templates                   list templates
   events                      follow changes live
+  clients                     who is connected: app, attach, other cores, events
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build
@@ -91,6 +92,18 @@ Options:
       --observe            Watch only: never type or resize
       --history <HISTORY>  Scrollback lines to show first (main screen only) [default: 0]
   -h, --help               Print help
+```
+
+## hc clients
+
+```text
+Who is connected to the core: the app, `hc attach`, other cores, event followers
+
+Usage: hc clients [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## hc connect

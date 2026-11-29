@@ -252,16 +252,65 @@ pub(super) fn table(r: &Value) -> String {
     out
 }
 
-/// How a machine's line is: "connected", "unreachable since 14:02 (why)", ...
-pub(super) fn line_state(m: &Value) -> String {
-    let since = m["since_ms"].as_u64().map(|ms| {
+/// " for 12s", " for 3m", " for 2h": how long since `since_ms`.
+fn for_how_long(v: &Value) -> Option<String> {
+    v["since_ms"].as_u64().map(|ms| {
         let ago = crate::runtime::now_ms().saturating_sub(ms) / 1000;
         match ago {
             0..60 => format!(" for {ago}s"),
             60..3600 => format!(" for {}m", ago / 60),
             _ => format!(" for {}h", ago / 3600),
         }
-    });
+    })
+}
+
+/// One viewer on one line: `client 3 (app) attach 120x40, owns size, focused, for 5s`.
+pub(super) fn viewer_line(v: &Value) -> String {
+    let kind = v["kind"].as_str().map(|k| format!(" ({k})")).unwrap_or_default();
+    let mut facts = vec![format!("{}x{}", v["size"][0], v["size"][1])];
+    if v["owns_size"] == true {
+        facts.push("owns size".into());
+    }
+    if v["focused"] == true {
+        facts.push("focused".into());
+    }
+    if let Some(relay) = v["relay"].as_str() {
+        facts.push(format!("via {relay}"));
+    }
+    let mode = v["mode"].as_str().unwrap_or("?");
+    format!("client {}{kind} {mode} {}{}", v["client"], facts.join(", "), for_how_long(v).unwrap_or_default())
+}
+
+/// `hc clients`: one line per client, then its viewers.
+pub(super) fn clients_table(r: &Value) -> String {
+    let clients = r["clients"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if clients.is_empty() {
+        return "no clients connected".into();
+    }
+    let mut out = Vec::new();
+    for c in clients {
+        let machine = c["machine"].as_str().map(|m| format!(" from {m}")).unwrap_or_default();
+        let events = match c["subscriptions"].as_u64() {
+            Some(0) | None => String::new(),
+            Some(n) => format!(", {n} event subscription{}", if n == 1 { "" } else { "s" }),
+        };
+        out.push(format!(
+            "client {} {} over {}{machine}{}{events}",
+            c["id"],
+            c["kind"].as_str().unwrap_or("(unnamed)"),
+            c["transport"].as_str().unwrap_or("?"),
+            for_how_long(c).unwrap_or_default(),
+        ));
+        for v in c["viewers"].as_array().into_iter().flatten() {
+            out.push(format!("  {} {}", v["terminal"].as_str().unwrap_or("?"), viewer_line(v)));
+        }
+    }
+    out.join("\n")
+}
+
+/// How a machine's line is: "connected", "unreachable since 14:02 (why)", ...
+pub(super) fn line_state(m: &Value) -> String {
+    let since = for_how_long(m);
     let why = m["why"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
     match m["state"].as_str() {
         Some("needs_login") => {
@@ -298,6 +347,10 @@ pub(super) fn describe(t: &Value) -> String {
     );
     if let Some(first) = t.get("first_message").filter(|f| f["sent"] == false) {
         description.push_str(&format!("\n  first message NOT sent: {}", first["reason"].as_str().unwrap_or("?")));
+    }
+    if let Some(viewers) = t["viewers"].as_array() {
+        let lines: String = viewers.iter().map(|v| format!("\n    {}", viewer_line(v))).collect();
+        description.push_str(&format!("\n  viewers:{}", if lines.is_empty() { " -" } else { &lines }));
     }
     description
 }

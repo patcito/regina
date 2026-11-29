@@ -197,7 +197,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
     let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
     (&stream)
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"client\":\"cli\"}}\n",
+        )
         .map_err(lost)?;
     reader.read_line(&mut String::new()).map_err(lost)?;
     let writer = Arc::new(Mutex::new(stream));

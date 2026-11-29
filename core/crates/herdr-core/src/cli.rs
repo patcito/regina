@@ -96,6 +96,8 @@ enum Cmd {
     },
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
+    /// Who is connected to the core: the app, `hc attach`, other cores, event followers.
+    Clients,
     /// Templates you can run by name (~/.config/herdr-core/templates).
     Templates,
     /// Swap this hc for another build and restart (terminals keep running).
@@ -570,6 +572,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             follow_events(&paths, to(&p), json)?;
             return Ok(None);
         }
+        Cmd::Clients => {
+            let r = call("server.clients", json!({}))?;
+            let human = clients_table(&r);
+            Out { json: r, human }
+        }
         Cmd::Templates => {
             let r = call("templates.list", json!({}))?;
             let rows: Vec<String> = r["templates"]
@@ -733,6 +740,7 @@ fn caller() -> String {
 fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = client::connect_or_start(paths)?;
+    client::call(&stream, "hello", json!({"client": "cli"}))?; // names it in `hc clients`
     let snapshot = client::call(&stream, "events.subscribe", params)?;
     if json {
         println!("{snapshot}");
@@ -890,6 +898,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("file write", "file.write"),
     ("file edit", "file.edit"),
     ("events", "events.subscribe"),
+    ("clients", "server.clients"),
     ("templates", "templates.list"),
     ("schema", "rpc.discover"),
     ("whoami", "server.whoami"),

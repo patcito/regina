@@ -113,6 +113,9 @@ pub struct State {
     pub puts: HashMap<String, crate::put::Transfer>,
     /// Last reported PTY termios flags (bit 0 = ECHO, bit 1 = ICANON) per live terminal.
     pub termios_flags: HashMap<u32, u8>,
+    /// Connected clients by connection (`remote::conn_key`), and the last number given.
+    pub clients: HashMap<usize, crate::viewers::Client>,
+    pub next_client: u64,
 }
 
 pub struct Link {

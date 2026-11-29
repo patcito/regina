@@ -140,6 +140,12 @@ impl Core {
         });
     }
 
+    /// Event subscriptions held on the connection with this `remote::conn_key`.
+    pub fn subscriptions_of(&self, st: &State, key: usize) -> usize {
+        let on = |s: &&Sub| matches!(&s.sink, Sink::Framed { conn, .. } if crate::remote::conn_key(conn) == key);
+        st.events.subs.iter().filter(on).count()
+    }
+
     /// A wait that is over, however it ended: nothing else would clear it from
     /// a terminal that is done or quiet.
     pub fn unsubscribe_waiter(&self, st: &mut State, tx: &mpsc::UnboundedSender<Value>) {

@@ -79,6 +79,27 @@ fn get_keeps_an_unsent_first_message_visible_to_people() {
 }
 
 #[test]
+fn get_and_clients_name_each_viewer_for_people() {
+    let viewer = json!({"terminal": "t1", "client": 2, "channel": 1, "kind": "app", "mode": "attach", "relay": "rohan",
+        "size": [100, 30], "owns_size": true, "input": true, "focused": true, "since_ms": crate::runtime::now_ms()});
+    let mut t = json!({"address": "t1", "argv": ["sh"], "state": "live", "viewers": []});
+    assert!(describe(&t).ends_with("\n  viewers: -"), "{}", describe(&t));
+    t["viewers"] = json!([viewer]);
+    let line = "\n    client 2 (app) attach 100x30, owns size, focused, via rohan for 0s";
+    assert!(describe(&t).ends_with(line), "{}", describe(&t));
+    assert!(!describe(&json!({"address": "t1"})).contains("viewers"), "an older core says nothing about them");
+    let clients = json!({"clients": [{"id": 2, "kind": "app", "transport": "local", "machine": null,
+        "subscriptions": 1, "viewers": [viewer]}, {"id": 3, "kind": null, "transport": "quic", "machine": "rohan",
+        "subscriptions": 0, "viewers": []}]});
+    let table = clients_table(&clients);
+    assert_eq!(
+        table,
+        "client 2 app over local, 1 event subscription\n  t1 client 2 (app) attach 100x30, owns size, focused, via rohan for 0s\nclient 3 (unnamed) over quic from rohan"
+    );
+    assert_eq!(clients_table(&json!({"clients": []})), "no clients connected");
+}
+
+#[test]
 fn every_api_method_has_a_command_or_is_api_only() {
     Cli::command().debug_assert();
     for method in crate::api::METHOD_NAMES {
