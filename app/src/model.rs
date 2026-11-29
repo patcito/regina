@@ -686,7 +686,6 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
                 "index": i + 1,
                 "name": Model::tab_name(p, c),
                 "named": !c.name.is_empty(),
-                "manual_name": c.rest.get("manual_name").and_then(Value::as_bool).unwrap_or(false),
                 "active": Some(&c.id) == active.as_ref(),
                 "status": m.rollup(&addresses(&c.root)),
                 "panes": c.root.panes().len(),
@@ -695,6 +694,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
                 "settled_at": c.settled,
                 "changed_at": m.changed_at(c),
                 "working_since": m.working_since(c),
+                "manual_name": c.rest.get("manual_name").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect();

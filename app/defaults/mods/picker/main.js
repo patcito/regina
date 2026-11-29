@@ -101,7 +101,8 @@ export default class Picker extends View {
       for (const p of panes()) {
         if (!paneTitles.has(p.tab)) paneTitles.set(p.tab, []);
         const dir = folder(p.cwd, h), title = p.title ?? "", program = p.program?.name ?? "";
-        paneTitles.get(p.tab).push(p.name ?? "", title, [dir, program].join(" "), [dir, title, program].join(" "));
+        const clean = title.replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+        paneTitles.get(p.tab).push(p.name ?? "", title, [dir, program].join(" "), [dir, clean, program].join(" "));
       }
     }
     const query = searchTitle(f);
