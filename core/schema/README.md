@@ -71,6 +71,9 @@ most 16 MiB.
 | 7 | PTY_STATE | sampled termios flags (u8), cumulative input ACK (u64 LE) |
 | 8 | INPUT_SEQ | human input sequence (u64 LE), then the frame's input bytes |
 | 9 | SCHED_FOCUS | restored scheduling priority (0 or 1) without changing the size owner or sending a program focus event |
+| 10 | READY | core → viewer, `deferred_history` only: u16 LE cols, u16 LE rows, u32 LE history lines to follow |
+| 11 | HISTORY | core → viewer, `deferred_history` only: u32 LE lines, u16 LE cols, then VT bytes for those lines |
+| 12 | HISTORY_END | core → viewer, `deferred_history` only: u32 LE history lines sent in all |
 
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
@@ -114,6 +117,72 @@ serialized only when the observer has credit. The attach reply precedes stream
 frames, including on core-to-core relays and reconnects.
 Without this opt-in, existing event-driven observers keep their previous output
 behavior: no additional resize paints or RESIZE frames.
+
+### Deferred history
+
+A viewer that can show a terminal before its scrollback arrives sends
+`deferred_history: true` on `terminal.attach` (cores that support it list
+`deferred_history` in `hello.features`). The reply confirms
+`deferred_history: true`; false or absent (an older core, or a terminal on
+another machine whose core lacks the feature) means the old stream: the
+history is in the first paint and none of kinds 10-12 come. Without the
+opt-in nothing changes.
+
+Through a relay (`machine/t7`) the opt-in goes on to the next core only when
+that core lists `deferred_history` in its hello; otherwise the relay asks
+for the old stream and replies false. Confirmed, the relay passes READY,
+HISTORY and HISTORY_END through unchanged and in their place among the
+bytes. Credit stays end to end: the viewer's CREDIT for HISTORY bytes goes
+to the core that sends them, so a viewer that stops reading stops the
+history there. Repaints from the far core pass through as DATA. If the
+line drops before HISTORY_END, the relay sends what the viewer still waits
+for: READY (with 0 lines) if it had not come, then HISTORY_END with the
+lines that did come. The stream stays open; the reattach after the line
+returns brings a plain repaint and no more history.
+
+Confirmed, the stream is:
+
+1. The first paint without any history: the screen with its cursor, modes
+   (mouse, keyboard, bracketed paste, ...) and title, the status reports and
+   the `CSI ?9001` mode, as above. A confirmed observer gets RESIZE first.
+2. READY: `[cols u16][rows u16][lines u32]`, all LE. The grid the paint was
+   made for, and how many history lines will follow (`min(history, what
+   there is)`, the hidden main screen's while a full-screen app runs). The
+   terminal can be shown now: typing, selection and scrolling work. The
+   paint, any PTY_STATE and READY are taken while output is held, so no
+   output byte lands between the screen and the history's starting point.
+   If the paint is replaced before it went out (a confirmed observer's
+   resize, or a viewer too far behind), READY waits for the replacement
+   paint and carries its grid. Nothing on the way to READY grows with the
+   history, also behind a full-screen app: its main screen is copied for
+   the history only after READY.
+3. The live stream, raw as before, and in between its DATA frames the
+   history, newest first: each HISTORY frame holds the lines just above
+   those sent before it. Payload: `[lines u32][cols u16][VT]`: `lines`
+   rows, oldest first, CRLF between rows and none after the last, SGR reset
+   at both ends, colors and styles kept, no cursor or mode changes. A
+   wrapped line is one row per screen row. Render a chunk by feeding it to
+   a scratch emulator `cols` wide and `lines` high and taking its rows, then
+   prepend them to the viewer's scrollback. `cols` is the width when the
+   chunk was made; it changes after a resize.
+4. HISTORY_END: `[lines u32]`, the number of history lines sent in all.
+   Until it comes, show a loading state above the loaded history.
+
+Ordering: READY follows the first paint and its PTY_STATE; HISTORY frames
+only follow READY, one chunk of roughly 32 KiB of cells at a time. Live
+output goes first, then the two take turns, so typing never waits behind
+history. HISTORY payload bytes use credit like DATA (send CREDIT for them);
+READY and HISTORY_END do not. Rows that scroll into the history after the
+attach reach the viewer as live output, not as HISTORY, so no row comes
+twice. HISTORY_END can come with fewer lines than READY announced when the
+rows went meanwhile (the scrollback limit dropped them, a reset cleared
+them, a resize pulled them back onto the screen, a full-screen app left
+before its main screen was copied, or the terminal ended).
+CLOSE can come before HISTORY_END; the history is then incomplete. A
+repaint (a viewer too far behind, or a confirmed observer's resize)
+replaces the live screen only; the history keeps coming. `hc attach` does
+not opt in: a plain terminal cannot put lines above its scrollback, so it
+keeps the history in the first paint.
 
 Flow control: a stream starts with 256 KiB of credit. The viewer sends
 CREDIT for the bytes it has written out. A viewer that falls more than

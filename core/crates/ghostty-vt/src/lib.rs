@@ -11,6 +11,16 @@ mod ffi {
 
     pub type Terminal = *mut c_void;
     pub type Formatter = *mut c_void;
+    pub type TrackedGridRef = *mut c_void;
+
+    #[repr(C)]
+    pub struct Writer {
+        pub write: extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+        pub userdata: *mut c_void,
+    }
+
+    pub const SNAPSHOT_RECORD_READY: u16 = 5;
+    pub const SNAPSHOT_HISTORY_ROWS_PRIMARY: i32 = 3;
     pub type Decoder = *mut c_void;
     pub type KeyEncoder = *mut c_void;
     pub type KeyEvent = *mut c_void;
@@ -210,6 +220,10 @@ mod ffi {
         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+        pub fn ghostty_terminal_grid_ref_track(t: Terminal, point: Point, out: *mut TrackedGridRef) -> i32;
+        pub fn ghostty_tracked_grid_ref_point(r: TrackedGridRef, tag: i32, out: *mut Coord) -> i32;
+        pub fn ghostty_tracked_grid_ref_set(r: TrackedGridRef, t: Terminal, point: Point) -> i32;
+        pub fn ghostty_tracked_grid_ref_free(r: TrackedGridRef);
         pub fn ghostty_formatter_terminal_new(
             alloc: *const c_void,
             out: *mut Formatter,
@@ -237,6 +251,9 @@ mod ffi {
             len: usize,
         ) -> i32;
         pub fn ghostty_snapshot_decoder_decode(d: Decoder, out: *mut Terminal) -> i32;
+        pub fn ghostty_snapshot_encode(t: Terminal, w: Writer) -> i32;
+        pub fn ghostty_snapshot_decoder_ready(d: Decoder, out: *mut Terminal) -> i32;
+        pub fn ghostty_snapshot_decoder_get(d: Decoder, data: i32, out: *mut c_void) -> i32;
         pub fn ghostty_snapshot_decoder_free(d: Decoder);
         pub fn ghostty_key_encoder_new(alloc: *const c_void, out: *mut KeyEncoder) -> i32;
         pub fn ghostty_key_encoder_free(e: KeyEncoder);
@@ -348,6 +365,37 @@ pub struct Terminal {
 
 // The handle is only touched through `&mut self` / `&self`; libghostty keeps no thread state.
 unsafe impl Send for Terminal {}
+
+/// A scrollback row that keeps its place while output scrolls the terminal:
+/// libghostty moves it along, and forgets it once that row is dropped (the
+/// scrollback limit, a reset). Use it only with the terminal that made it, and
+/// on the same thread or under the same lock as that terminal.
+pub struct Anchor(ffi::TrackedGridRef);
+
+// Same rule as the terminal it belongs to.
+unsafe impl Send for Anchor {}
+
+impl Anchor {
+    /// The row's scrollback index now (0 is the oldest), or None once it is
+    /// gone or back on the screen.
+    pub fn history_row(&self) -> Option<u32> {
+        let mut at = ffi::Coord { x: 0, y: 0 };
+        (unsafe { ffi::ghostty_tracked_grid_ref_point(self.0, ffi::POINT_HISTORY, &mut at) } == ffi::SUCCESS)
+            .then_some(at.y)
+    }
+
+    /// Moves it to scrollback row `y` of `t`, the terminal that made it.
+    pub fn set(&mut self, t: &Terminal, y: u32) -> bool {
+        let point = ffi::Point { tag: ffi::POINT_HISTORY, value: ffi::PointValue { coord: ffi::Coord { x: 0, y } } };
+        unsafe { ffi::ghostty_tracked_grid_ref_set(self.0, t.raw, point) == ffi::SUCCESS }
+    }
+}
+
+impl Drop for Anchor {
+    fn drop(&mut self) {
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
 
 extern "C" fn on_write_pty(_: ffi::Terminal, ud: *mut c_void, data: *const u8, len: usize) {
     let hooks = unsafe { &mut *ud.cast::<Hooks>() };
@@ -825,10 +873,15 @@ impl Terminal {
         // The formatter only exposes the active screen. Leave alternate mode
         // on a snapshot so the viewer also gets its hidden primary screen,
         // without changing the live terminal or consuming its partial VT input.
-        if self.alt_screen()
-            && let Some(snapshot) = self.snapshot()
-            && let Some(mut primary) = Self::restore(&snapshot, usize::MAX)
-        {
+        // Without history, the copy needs the screens only, not the scrollback.
+        let primary = if !self.alt_screen() {
+            None
+        } else if history == 0 {
+            self.screens().map(|(t, _)| t)
+        } else {
+            self.snapshot().and_then(|s| Self::restore(&s, usize::MAX))
+        };
+        if let Some(mut primary) = primary {
             primary.write(b"\x18\x1b[?1049l");
             out = primary.paint(history);
         }
@@ -857,6 +910,84 @@ impl Terminal {
         if !title.is_empty() {
             out.extend(format!("\x1b]2;{title}\x1b\\").as_bytes());
         }
+        out
+    }
+
+    /// Scrollback rows above the main screen: of the hidden primary screen while
+    /// a full-screen app runs, as `paint` shows them.
+    pub fn history_lines(&self) -> u32 {
+        if !self.alt_screen() {
+            return self.history_rows();
+        }
+        // Behind a full-screen app: counted from the screens-only copy, not the whole history.
+        self.screens().map_or(0, |(_, rows)| u32::try_from(rows).unwrap_or(u32::MAX))
+    }
+
+    /// Tracks scrollback row `y` (0 is the oldest) of the active screen.
+    pub fn anchor(&self, y: u32) -> Option<Anchor> {
+        let point = ffi::Point { tag: ffi::POINT_HISTORY, value: ffi::PointValue { coord: ffi::Coord { x: 0, y } } };
+        let mut out = ptr::null_mut();
+        let rc = unsafe { ffi::ghostty_terminal_grid_ref_track(self.raw, point, &mut out) };
+        (rc == ffi::SUCCESS && !out.is_null()).then_some(Anchor(out))
+    }
+
+    /// A copy of the screens without any scrollback, and how many history rows
+    /// the main screen has: the snapshot up to its READY record, so it costs
+    /// the screens, not the history.
+    pub fn screens(&self) -> Option<(Terminal, u64)> {
+        let mut prefix = Prefix { bytes: Vec::new(), parsed: 0, ready: false };
+        let writer = ffi::Writer { write: prefix_write, userdata: (&raw mut prefix).cast() };
+        unsafe { ffi::ghostty_snapshot_encode(self.raw, writer) };
+        if !prefix.ready {
+            return None;
+        }
+        let bytes = prefix.bytes;
+        let mut d = ptr::null_mut();
+        if unsafe { ffi::ghostty_snapshot_decoder_new_buf(ptr::null(), &mut d, bytes.as_ptr(), bytes.len()) }
+            != ffi::SUCCESS
+        {
+            return None;
+        }
+        let mut raw = ptr::null_mut();
+        let mut rows = 0u64;
+        let ok = unsafe { ffi::ghostty_snapshot_decoder_ready(d, &mut raw) } == ffi::SUCCESS && !raw.is_null();
+        if ok {
+            let out = (&raw mut rows).cast();
+            unsafe { ffi::ghostty_snapshot_decoder_get(d, ffi::SNAPSHOT_HISTORY_ROWS_PRIMARY, out) };
+        }
+        unsafe { ffi::ghostty_snapshot_decoder_free(d) };
+        ok.then(|| (Terminal::wrap(raw, usize::MAX), rows))
+    }
+
+    /// The main screen on its own: a copy with the alternate screen left, or None
+    /// when this one is already on it (or the copy fails).
+    pub fn primary(&self) -> Option<Terminal> {
+        if !self.alt_screen() {
+            return None;
+        }
+        let mut primary = Self::restore(&self.snapshot()?, usize::MAX)?;
+        primary.write(b"\x18\x1b[?1049l");
+        Some(primary)
+    }
+
+    /// Scrollback rows `from..to` (0 is the oldest) with their colors, oldest
+    /// first, one row per line: CRLF between rows, none after the last, and
+    /// the pen reset at both ends. Feed it to an emulator of this width.
+    pub fn history_vt(&self, from: u32, to: u32) -> Vec<u8> {
+        let (cols, _) = self.size();
+        let to = to.min(self.history_rows());
+        if from >= to {
+            return Vec::new();
+        }
+        let Some(sel) = self.select(ffi::POINT_HISTORY, (0, from), (cols.saturating_sub(1), to - 1)) else {
+            return Vec::new();
+        };
+        let mut out = b"\x1b[0m".to_vec();
+        out.extend(self.format_with(ffi::FORMAT_VT, Some(&sel), false, false));
+        while out.ends_with(b"\r\n") {
+            out.truncate(out.len() - 2);
+        }
+        out.extend(b"\x1b[0m");
         out
     }
 
@@ -906,6 +1037,36 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe { ffi::ghostty_terminal_free(self.raw) }
     }
+}
+
+/// The start of a snapshot, through its READY record.
+struct Prefix {
+    bytes: Vec<u8>,
+    parsed: usize,
+    ready: bool,
+}
+
+/// Snapshot record framing: `[tag u16][len u32][crc u32][payload]` after a 10-byte envelope.
+extern "C" fn prefix_write(ud: *mut c_void, data: *const u8, len: usize) -> bool {
+    let p = unsafe { &mut *ud.cast::<Prefix>() };
+    p.bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    p.parsed = p.parsed.max(10);
+    while p.bytes.len() >= p.parsed + 10 {
+        let at = p.parsed;
+        let tag = u16::from_le_bytes([p.bytes[at], p.bytes[at + 1]]);
+        let size = u32::from_le_bytes(p.bytes[at + 2..at + 6].try_into().unwrap()) as usize;
+        let end = at + 10 + size;
+        if p.bytes.len() < end {
+            break;
+        }
+        p.parsed = end;
+        if tag == ffi::SNAPSHOT_RECORD_READY {
+            p.bytes.truncate(end);
+            p.ready = true;
+            return false; // the history is not wanted: stop the encoder here
+        }
+    }
+    true
 }
 
 fn strip(haystack: &[u8], needles: &[&[u8]]) -> Vec<u8> {

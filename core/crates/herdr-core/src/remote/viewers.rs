@@ -67,6 +67,7 @@ async fn reattach_viewer(
         let mut params = r.params.clone();
         params["history"] = 0.into();
         params["resumed"] = true.into();
+        params["deferred_history"] = false.into();
         let sent_focused = r.conn.outbox().is_focused(here);
         params["focused"] = sent_focused.into();
         negotiate_resize(line, &mut params);
@@ -260,6 +261,14 @@ pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
     }
 }
 
+/// Only a core that knows READY and HISTORY gets the opt-in; an older one sends
+/// the history in the first paint, as it always did.
+pub(super) fn negotiate_deferred(line: &Line, params: &mut Value) -> bool {
+    let deferred = params["deferred_history"] == true && line.features.iter().any(|f| f == "deferred_history");
+    params["deferred_history"] = deferred.into();
+    deferred
+}
+
 /// Attach is cancellable even when the next hop is still allocating a stream.
 struct PausedChannel<'a>(&'a Conn, Option<u32>);
 
@@ -283,6 +292,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
     }
     let line = line(core, m).await?;
     negotiate_resize(&line, &mut params);
+    let deferred = negotiate_deferred(&line, &mut params);
     let here = conn.new_channel();
     conn.with(|out| out.open_paused(here));
     let mut paused = PausedChannel(conn, Some(here));
@@ -308,6 +318,15 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             params["resize_notifications"] = enabled.into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
+            let deferred = deferred && r["deferred_history"] == true;
+            r["deferred_history"] = deferred.into();
+            if deferred {
+                let size = |k: &str| params[k].as_u64().unwrap_or_default() as u16;
+                let mut meta = conn.relay_meta();
+                let history = &mut meta.entry(here).or_default().history;
+                history.deferred = true;
+                history.size = (size("cols"), size("rows"));
+            }
             let initial_focused = params["focused"] == true;
             let viewer = Relayed {
                 automatic_input,

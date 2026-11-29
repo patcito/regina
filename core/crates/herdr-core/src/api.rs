@@ -26,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "put_chunks",
     "regina_echo",
     "regina_seq_v2",
+    "deferred_history",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -490,6 +491,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         display: p.display,
         resumed: p.resumed,
         focused: p.focused,
+        deferred_history: p.deferred_history,
     };
     let channel = core.attach(conn, id, req)?;
     Ok(AttachResult {
@@ -497,6 +499,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         terminal: Public(record(core, id)?),
         resize_notifications: p.observe && p.resize_notifications,
         automatic_input: true,
+        deferred_history: p.deferred_history,
     })
 }
 

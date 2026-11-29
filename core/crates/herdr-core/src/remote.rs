@@ -45,6 +45,8 @@ mod viewers;
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
+#[cfg(test)]
+use viewers::negotiate_deferred;
 use viewers::{RESIZE_LOST, negotiate_resize, reattach};
 pub use viewers::{Relayed, attach, conn_gone, relay_in};
 
@@ -579,6 +581,14 @@ async fn hold_io<R, W>(
                     });
                 }
             }
+            // Deferred history: whole frames, in their place among the bytes. Their credit
+            // is the viewer's, counted there; the viewer's CREDIT goes there as for DATA.
+            (there, wire::READY | wire::HISTORY | wire::HISTORY_END) => {
+                if let Some((conn, here)) = lock(&line.streams).get(&there) {
+                    conn.relay_history_frame(*here, kind, &payload);
+                    conn.with(|out| out.mark(*here, wire::encode(*here, kind, &payload)));
+                }
+            }
             (there, wire::RESIZE) if payload.len() == 4 => {
                 if let Some((conn, here)) = lock(&line.streams).get(&there) {
                     conn.with(|out| out.ordered_resize(*here, &payload));
@@ -620,7 +630,11 @@ async fn hold_io<R, W>(
     let notice = lost_notice(&m.name);
     for (_, (conn, here)) in lock(&line.streams).drain() {
         let ambiguous = conn.on_relayed_line_lost(here);
+        let history = conn.relay_history_cut(here);
         conn.with(|out| {
+            for frame in history {
+                out.mark(here, frame);
+            }
             // Invalidate the previous upstream attachment’s termios sample.
             out.pty_state(here, 0, 0);
             out.data(here, notice.as_bytes());

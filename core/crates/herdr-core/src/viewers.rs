@@ -14,6 +14,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 mod clients;
+pub(crate) mod history;
 #[cfg(test)]
 mod tests;
 pub use clients::*;
@@ -51,12 +52,14 @@ pub struct Viewer {
     last_sent_pty_state: Option<(u8, u64)>,
     /// When it attached, ms since the epoch.
     since_ms: u64,
+    /// History still owed after READY (`deferred_history`).
+    history: Option<history::Feed>,
 }
 
 impl Viewer {
-    /// Has its first paint and no repaint owed: nothing it needs is waiting on the screen.
+    /// Has its first paint and no repaint or deferred history owed: nothing it needs is waiting on the screen.
     pub(crate) fn settled(&self) -> bool {
-        !self.repaint_pending && !self.recovering
+        !self.repaint_pending && !self.recovering && self.history.is_none()
     }
 }
 
@@ -81,6 +84,8 @@ pub struct AttachRequest {
     pub display: Display,
     pub resumed: bool,
     pub focused: bool,
+    /// Screen first, then READY, then `history` as HISTORY frames.
+    pub deferred_history: bool,
 }
 
 impl Core {
@@ -117,14 +122,27 @@ impl Core {
             input_ledger: Default::default(),
             last_sent_pty_state: None,
             since_ms: crate::runtime::now_ms(),
+            history: None,
         });
         if !req.observe {
             self.apply_size(&mut st, id);
         }
-        let paint = first_paint(&st, id, req.history);
+        // All under the state lock: no output lands between the paint and the history's anchor.
+        let paint = first_paint(&st, id, if req.deferred_history { 0 } else { req.history });
+        let ready = req.deferred_history.then(|| {
+            let screen = st.screens.get(&id).expect("screen");
+            let (feed, lines) = history::Feed::start(&screen, req.history);
+            let (cols, rows) = screen.size();
+            (feed, crate::wire::encode(channel, crate::wire::READY, &crate::wire::encode_ready(cols, rows, lines)))
+        });
         let initial_flags = st.termios_flags.get(&id).copied();
         let v = st.viewers.get_mut(&id).unwrap().last_mut().unwrap();
         v.repaint_pending = false;
+        let ready = ready.map(|(feed, frame)| {
+            v.history = Some(feed);
+            conn.history.store(true, Ordering::SeqCst);
+            frame
+        });
         if let Some(flags) = initial_flags {
             v.last_sent_pty_state = Some((flags, 0));
         }
@@ -141,6 +159,9 @@ impl Core {
             out.data(channel, &paint);
             if let Some(flags) = initial_flags {
                 out.pty_state(channel, flags, 0);
+            }
+            if let Some(frame) = ready {
+                out.mark(channel, frame);
             }
         });
         let viewer = self.viewers_of(&st, id).pop().expect("just attached");
@@ -808,6 +829,7 @@ mod regina_tests {
         let req = |cols| AttachRequest {
             observe: false,
             resize_notifications: false,
+            deferred_history: false,
             history: 0,
             size: (cols, 24),
             display: Display::default(),
@@ -866,6 +888,7 @@ mod regina_tests {
                 AttachRequest {
                     observe: false,
                     resize_notifications: false,
+                    deferred_history: false,
                     history: 0,
                     size: (60, 24),
                     display: Display::default(),

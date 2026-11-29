@@ -33,6 +33,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "deferred_history": {
+            "description": "The stream sends READY after the screen, then the history as HISTORY frames.\nFalse or absent: the history is in the first paint and no READY comes.",
+            "type": "boolean"
+          },
           "resize_notifications": {
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
@@ -45,7 +49,8 @@
           "channel",
           "terminal",
           "resize_notifications",
-          "automatic_input"
+          "automatic_input",
+          "deferred_history"
         ],
         "type": "object"
       },
@@ -3770,6 +3775,16 @@
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Viewer understands READY (kind 10), HISTORY (11) and HISTORY_END (12): the first\npaint is the screen alone, READY follows it, then `history` lines arrive newest first.",
+          "name": "deferred_history",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Viewer understands READY (kind 10), HISTORY (11) and HISTORY_END (12): the first\npaint is the screen alone, READY follows it, then `history` lines arrive newest first.",
+            "type": "boolean"
           }
         },
         {
