@@ -9,7 +9,8 @@ terminal multiplexer.
 It does not arrange windows; use `herdr-app --skill` for that.
 `$HC_TERMINAL_ID` is your address. Terminals you start are your children.
 `hc` is on PATH in every terminal hc starts, here or on a machine: when
-PATH has none, the core puts its own build first (a profile that resets PATH
+PATH has none it can run, the core puts its own build first (Windows: an
+`hc.cmd` that runs it; a profile that resets PATH
 can drop it again).
 They end when you end, unless started with `--outlive-parent`.
 `<t>` below means an ID (`t7`), a name (`review`), or `machine/t7`.

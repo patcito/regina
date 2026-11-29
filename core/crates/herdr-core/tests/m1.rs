@@ -838,3 +838,16 @@ fn every_terminal_finds_hc_on_its_path_and_a_path_that_has_one_is_left_alone() {
     let out = text(&s, &t);
     assert!(out.lines().any(|l| l == format!("PATH={path}")), "{out}");
 }
+
+#[test]
+fn an_hc_on_path_that_cannot_run_does_not_count() {
+    let mut s = Session::new();
+    let junk = s.root.join("junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(junk.join("hc"), "not a program").unwrap(); // mode 0644
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", junk.display())));
+    let t = run(&s, &["sh", "-c", "hc --version; echo done; sleep 100"]);
+    wait_text(&s, &t, "done");
+    let out = text(&s, &t);
+    assert!(out.contains(&format!("hc {}", env!("CARGO_PKG_VERSION"))), "this build's hc goes first: {out}");
+}

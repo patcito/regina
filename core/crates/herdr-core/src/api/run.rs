@@ -230,8 +230,7 @@ pub(crate) fn terminal_env(
     if let Some(dir) = dir {
         let key = env.keys().find(|k| crate::platform::environment_key_eq(k.as_ref(), "PATH")).cloned();
         let key = key.unwrap_or_else(|| "PATH".into());
-        let has_hc = |d: &std::path::Path| d.join(crate::platform::HC).is_file();
-        if let Some(path) = path_with_hc(env.get(&key).map(String::as_str), dir, has_hc) {
+        if let Some(path) = path_with_hc(env.get(&key).map(String::as_str), dir, crate::platform::has_hc) {
             env.insert(key, path);
         }
     }
