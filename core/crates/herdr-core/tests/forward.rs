@@ -177,18 +177,20 @@ fn removing_a_forward_closes_the_connection_at_the_service_too() {
     let (_rohan, s) = with_rohan();
     let (tx, rx) = std::sync::mpsc::channel();
     let port = service(move |mut sock| {
-        let mut got = Vec::new();
-        let _ = sock.read_to_end(&mut got); // until the forward lets go
-        let _ = tx.send(got);
+        let mut byte = [0; 1];
+        sock.read_exact(&mut byte).unwrap();
+        sock.write_all(&byte).unwrap(); // confirm the remote socket is established before removal
+        let _ = tx.send(sock.read(&mut byte));
     });
     let local = s.json(&["forward", "add", "--on", "rohan", &port.to_string()])["local"].as_u64().unwrap();
     let mut sock = TcpStream::connect(("127.0.0.1", local as u16)).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     sock.write_all(b"x").unwrap();
-    wait_until("carried", || connections(&s, local) == 1);
+    let mut reply = [0; 1];
+    sock.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, *b"x");
     s.json(&["forward", "rm", &local.to_string()]);
-    let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the service saw its end");
-    assert_eq!(got, b"x");
-    drop(sock);
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the service saw its end").unwrap(), 0);
 }
 
 #[test]
