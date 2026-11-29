@@ -604,9 +604,41 @@ pub struct KeysParams {
     pub terminal: String,
     #[arg(skip)]
     pub caller: Option<String>,
-    /// Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...
+    /// Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...; `:up` after one
+    /// releases it (`a:up`, `ctrl+c:up`), `:repeat` repeats it: only for a program
+    /// that asked for key events (kitty keyboard flag 2), refused otherwise.
     #[arg(required = true)]
     pub keys: Vec<String>,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct MouseParams {
+    /// The terminal: `t7`, a name, or `machine/t7`.
+    pub terminal: String,
+    #[arg(skip)]
+    pub caller: Option<String>,
+    /// move, down, up, drag (move with the button held) or scroll.
+    pub action: String,
+    /// Where: `row,col`, counting from 1 (`1,1` is the top left cell).
+    #[arg(long, value_name = "ROW,COL")]
+    pub at: String,
+    /// left (default), right or middle; for scroll: up, down (default), left or right.
+    #[arg(long)]
+    pub button: Option<String>,
+    /// Held modifiers: shift, ctrl, alt (comma separated).
+    #[arg(long, value_delimiter = ',')]
+    #[serde(default)]
+    pub mods: Vec<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct MouseResult {
+    pub status: Option<String>,
+    pub turn: u64,
+    /// The program's mouse mode it was encoded for: x10, normal, button or any.
+    pub mode: String,
+    /// Its report format: x10, utf8, sgr, urxvt or sgr_pixels.
+    pub format: String,
 }
 
 #[derive(Serialize, JsonSchema)]

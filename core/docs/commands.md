@@ -32,7 +32,8 @@ Terminals
 
 Talk to programs
   send <t> <text>             paste text and press enter
-  keys <t> <keys...>          press keys: enter, esc, up, ctrl+c
+  keys <t> <keys...>          press keys: enter, esc, up, ctrl+c (a:up releases, kitty only)
+  mouse <t> <action> --at r,c move|down|up|drag|scroll, if the program enabled mouse
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,
                               --children: your helpers). Use it instead of sleep.
@@ -305,7 +306,7 @@ Usage: hc keys [OPTIONS] <TERMINAL> <KEYS>...
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
-  <KEYS>...   Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...
+  <KEYS>...   Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...; `:up` after one releases it (`a:up`, `ctrl+c:up`), `:repeat` repeats it: only for a program that asked for key events (kitty keyboard flag 2), refused otherwise
 
 Options:
       --json  JSON output even in a terminal
@@ -481,6 +482,25 @@ Arguments:
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc mouse
+
+```text
+Simulate the mouse: move, down, up, drag or scroll at --at row,col (for programs that enabled mouse reporting)
+
+Usage: hc mouse [OPTIONS] --at <ROW,COL> <TERMINAL> <ACTION>
+
+Arguments:
+  <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
+  <ACTION>    move, down, up, drag (move with the button held) or scroll
+
+Options:
+      --at <ROW,COL>     Where: `row,col`, counting from 1 (`1,1` is the top left cell)
+      --json             JSON output even in a terminal
+      --button <BUTTON>  left (default), right or middle; for scroll: up, down (default), left or right
+      --mods <MODS>      Held modifiers: shift, ctrl, alt (comma separated)
+  -h, --help             Print help
 ```
 
 ## hc ports

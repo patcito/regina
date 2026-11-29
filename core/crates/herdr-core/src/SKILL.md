@@ -93,6 +93,14 @@ on it (with its description) and every event type it emits. `hc get <t>
 sends any API method once and prints its result, e.g.
 `hc call terminal.process '{"terminal":"t3"}'` (see `hc schema`).
 
+`hc keys` presses keys in the program's keyboard modes; `key:up` releases one
+(`hc keys t3 space space:up`) and `key:repeat` repeats it, only for a program
+that enabled kitty key events (refused otherwise, kind `refused`). `hc mouse
+<t> move|down|up|drag|scroll --at row,col [--button left|right|middle, or
+up|down for scroll] [--mods shift,ctrl,alt]` simulates the mouse in the
+program's mouse mode and format; refused when it enabled no mouse reporting or
+its mode does not report that event (bare `move` needs any-event mode).
+
 `read --lines 0` reads only the visible screen. History reads may scroll a
 full-screen app, then restore its view. While its status is `working`,
 `blocked` or `error`, history reads return only the screen immediately,

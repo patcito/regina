@@ -1012,6 +1012,35 @@
         ],
         "type": "object"
       },
+      "MouseResult": {
+        "properties": {
+          "format": {
+            "description": "Its report format: x10, utf8, sgr, urxvt or sgr_pixels.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "The program's mouse mode it was encoded for: x10, normal, button or any.",
+            "type": "string"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn",
+          "mode",
+          "format"
+        ],
+        "type": "object"
+      },
       "PortsResult": {
         "properties": {
           "ports": {
@@ -3939,7 +3968,7 @@
       }
     },
     {
-      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft.",
+      "description": "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `key:up` releases a key, refused unless the program asked for key events (kitty keyboard).",
       "errors": [
         {
           "code": -32000,
@@ -3975,6 +4004,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
         }
       ],
       "name": "terminal.keys",
@@ -3991,11 +4027,11 @@
           }
         },
         {
-          "description": "Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...",
+          "description": "Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...; `:up` after one\nreleases it (`a:up`, `ctrl+c:up`), `:repeat` repeats it: only for a program\nthat asked for key events (kitty keyboard flag 2), refused otherwise.",
           "name": "keys",
           "required": true,
           "schema": {
-            "description": "Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...",
+            "description": "Key names: enter, esc, tab, up, ctrl+c, alt+x, f5, a, ...; `:up` after one\nreleases it (`a:up`, `ctrl+c:up`), `:repeat` repeats it: only for a program\nthat asked for key events (kitty keyboard flag 2), refused otherwise.",
             "items": {
               "type": "string"
             },
@@ -4016,6 +4052,125 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/KeysResult"
+        }
+      }
+    },
+    {
+      "description": "Simulate a mouse event (move, down, up, drag, scroll) at a cell, encoded for the program's mouse mode and format, at once. Refused when the program has not enabled mouse reporting, or its mode does not report that event.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "terminal.mouse",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "move, down, up, drag (move with the button held) or scroll.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "description": "move, down, up, drag (move with the button held) or scroll.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Where: `row,col`, counting from 1 (`1,1` is the top left cell).",
+          "name": "at",
+          "required": true,
+          "schema": {
+            "description": "Where: `row,col`, counting from 1 (`1,1` is the top left cell).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "left (default), right or middle; for scroll: up, down (default), left or right.",
+          "name": "button",
+          "required": false,
+          "schema": {
+            "description": "left (default), right or middle; for scroll: up, down (default), left or right.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Held modifiers: shift, ctrl, alt (comma separated).",
+          "name": "mods",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Held modifiers: shift, ctrl, alt (comma separated).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MouseResult"
         }
       }
     },

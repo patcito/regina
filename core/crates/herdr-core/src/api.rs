@@ -139,8 +139,11 @@ methods! { Ctx<'_>;
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
     "terminal.keys" => terminal_keys, KeysParams => KeysResult,
-        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
+        "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft. `key:up` releases a key, refused unless the program asked for key events (kitty keyboard).",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "refused"];
+    "terminal.mouse" => terminal_mouse, MouseParams => MouseResult,
+        "Simulate a mouse event (move, down, up, drag, scroll) at a cell, encoded for the program's mouse mode and format, at once. Refused when the program has not enabled mouse reporting, or its mode does not report that event.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "refused"];
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
@@ -565,6 +568,14 @@ async fn terminal_keys(core: Ctx<'_>, p: KeysParams) -> Result<KeysResult, RpcEr
     core.saw(p.caller.as_deref(), id);
     core.flush_observed().await?;
     Ok(KeysResult { status, turn })
+}
+
+async fn terminal_mouse(core: Ctx<'_>, p: MouseParams) -> Result<MouseResult, RpcError> {
+    let id = resolve(core, &p.terminal)?;
+    let (status, turn, mode, format) = core.mouse(id, &p).await?;
+    core.saw(p.caller.as_deref(), id);
+    core.flush_observed().await?;
+    Ok(MouseResult { status, turn, mode, format })
 }
 
 async fn terminal_interrupt(core: Ctx<'_>, p: InterruptParams) -> Result<InterruptResult, RpcError> {
