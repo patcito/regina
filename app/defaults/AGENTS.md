@@ -112,8 +112,15 @@ the highlighted line shows where it will land.
   from `hc machine ls` (`spaces()[i].machine`). Herdr leaves out machines
   added with `--temp` (an agent's short-lived sandbox): no spaces, not in
   `machines()`, and mods listing machines skip `temporary`. Names work as in Herdr:
-  a space nobody named is called after where its first terminal is now
-  (its repo, else its folder, `~` at home) and follows it; once named
+  a space nobody named is called by the name the core gave its first
+  terminal (`hc run --auto-name`, `hc rename` on cores that have them; shown
+  as soon as the core says so); else, if it was made at its machine's home,
+  "New session - Nov 29 14:05" while its first terminal is still there. A
+  blank local shell started at home uses the timestamp, and a remote shell
+  can receive a unique name from its core. Other spaces are called
+  after where that terminal is now (its repo, else its folder, `~` at home
+  for older spaces) and follows it. A tab made at home is called the same
+  way (`tabs[i].session` says its name is that automatic one); once named
   (`space.rename`), the name stays; renaming to "" goes back.
   `spaces()[i].named` says which. Where a space is now is its terminals'
   live folders (`panes()[i].cwd`), not the folder it was made in: new

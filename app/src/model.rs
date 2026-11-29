@@ -92,6 +92,8 @@ pub struct Model {
     seq: u64,
     /// Where each terminal works now: its repo (worktrees included) and branch.
     pub folder_info: HashMap<String, FolderInfo>,
+    /// The names the core gives terminals (`hc run --auto-name`, `terminal.rename`), by address.
+    pub terminal_names: HashMap<String, String>,
 }
 
 /// Herdr's attention priority: blocked > done > working > idle > nothing.
@@ -274,18 +276,76 @@ impl Model {
         self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.root.find(node).is_some())
     }
 
-    /// Adds a space at the end and selects it.
-    /// What a space is called: its name, else its first terminal's checkout
-    /// (a worktree's own folder; outside git its folder), as Herdr names workspaces.
+    /// What a space is called: its name; else the name the core gave its first
+    /// terminal (`hc run --auto-name`, `hc rename`); else, for a space made at
+    /// a machine's home, "New session - <when it was made>" while its first
+    /// terminal is still there; else its first terminal's checkout (a
+    /// worktree's own folder; outside git its folder), as Herdr names workspaces.
     pub fn space_name(&self, p: &Space, home: &str) -> String {
         if !p.name.is_empty() {
             return p.name.clone();
         }
         let first = p.tabs.iter().flat_map(|c| c.root.terminals()).next();
+        if let Some(name) = self.session_name(&p.rest, first) {
+            return name;
+        }
         let folder = first
             .and_then(|n| n.terminal().and_then(|a| self.folder_info.get(a)).map(|f| f.top.clone()).or_else(|| self.pane_folders.get(&n.id).cloned()))
             .unwrap_or_else(|| p.folder.clone());
         folder_name(&folder, home)
+    }
+
+    /// The automatic name of an unnamed space or tab (its document entry
+    /// `rest`, its first terminal `first`): the core's name for that terminal,
+    /// else "New session - <when>" while the terminal is still in the folder
+    /// it started in, for one started at home (`CREATED`, `STARTED_IN`).
+    /// For a remote login, the initial directory comes from the terminal's
+    /// launch record (`learn_start_folders`).
+    fn session_name(&self, rest: &serde_json::Map<String, Value>, first: Option<&Node>) -> Option<String> {
+        if let Some(core) = first.and_then(|n| n.terminal()).and_then(|a| self.terminal_names.get(a)).filter(|n| !n.trim().is_empty()) {
+            return Some(core.clone());
+        }
+        let created = rest.get(CREATED).and_then(Value::as_u64)?;
+        let started = rest.get(STARTED_IN).and_then(Value::as_str)?;
+        let now = first.and_then(|n| self.pane_folders.get(&n.id));
+        (started.is_empty() || now.is_none_or(|now| now.trim_end_matches(['/', '\\']) == started.trim_end_matches(['/', '\\'])))
+            .then(|| new_session_name(created))
+    }
+
+    /// A tab as the lists show it: its name; else the same automatic name as
+    /// its space (the core's, or "New session - <when>" for one made at home),
+    /// true when it is that; else its place in its space (1, 2, ...).
+    pub fn tab_title(&self, p: &Space, c: &Tab) -> (String, bool) {
+        if c.name.is_empty()
+            && let Some(name) = self.session_name(&c.rest, c.root.terminals().first().copied())
+        {
+            return (name, true);
+        }
+        (Model::tab_name(p, c), false)
+    }
+
+    /// Record the remote core's resolved launch directory when its terminal
+    /// record arrives. The foreground process may already have changed cwd.
+    pub fn learn_start_folders<'a>(&mut self, launch_folder: impl Fn(&str) -> Option<&'a str>) {
+        let learn = |rest: &mut serde_json::Map<String, Value>, first: Option<&Node>| {
+            if rest.get(STARTED_IN).and_then(Value::as_str) == Some("")
+                && let Some(cwd) = first.and_then(Node::terminal).and_then(&launch_folder).filter(|c| !c.is_empty())
+            {
+                rest.insert(STARTED_IN.into(), Value::String(cwd.to_owned()));
+                return true;
+            }
+            false
+        };
+        for s in &mut self.spaces {
+            for t in &mut s.tabs {
+                let first = t.root.terminals().first().copied();
+                learn(&mut t.rest, first);
+            }
+            let first = s.tabs.iter().flat_map(|c| c.root.terminals()).next();
+            if learn(&mut s.rest, first) && s.folder.is_empty() {
+                s.folder = s.rest[STARTED_IN].as_str().unwrap_or_default().to_owned();
+            }
+        }
     }
 
     /// What a tab is called: its name, else its place in its space (1, 2, ...).
@@ -656,11 +716,28 @@ pub fn folder_name(path: &str, home: &str) -> String {
     path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(path).to_owned()
 }
 
-/// Terminal addresses in a subtree, in tree order.
+/// When a space or tab was made here (ms since the epoch), in its document entry.
+pub const CREATED: &str = "created";
+/// The folder a space or tab made at a machine's home started in ("": that
+/// machine's home, not known yet), in its document entry. Only those get
+/// "New session - <when>" names.
+pub const STARTED_IN: &str = "started_in";
+
+/// A new space's name until it has a folder of its own: "New session - Nov 29 14:05", local time.
+pub fn new_session_name(ms: u64) -> String {
+    use chrono::TimeZone as _;
+    match chrono::Local.timestamp_millis_opt(ms as i64).single() {
+        Some(t) => format!("New session - {}", t.format("%b %-d %H:%M")),
+        None => "New session".into(),
+    }
+}
+
+/// The time now, ms since the epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Terminal addresses in a subtree, in tree order.
 pub fn addresses(node: &Node) -> Vec<String> {
     node.terminals().iter().filter_map(|n| n.terminal().map(str::to_owned)).collect()
 }
@@ -681,11 +758,13 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            let (name, session) = m.tab_title(p, c);
             json!({
                 "id": c.id,
                 "index": i + 1,
-                "name": Model::tab_name(p, c),
+                "name": name,
                 "named": !c.name.is_empty(),
+                "session": session,
                 "active": Some(&c.id) == active.as_ref(),
                 "status": m.rollup(&addresses(&c.root)),
                 "panes": c.root.panes().len(),
@@ -745,6 +824,123 @@ mod tests {
         assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), ["1", "review", "3"]);
         m.space_mut("p1").unwrap().name = "api".into();
         assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "api");
+    }
+
+    #[test]
+    fn new_sessions_at_home_are_named_after_when_they_were_made_or_the_cores_name() {
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        let name = |m: &Model| m.space_name(m.space("p1").unwrap(), "/home/me");
+        // Made before this build, or adopted from the core: Herdr's "~" as before.
+        assert_eq!(name(&m), "~");
+        let made = 1_764_400_000_000;
+        let marks = |rest: &mut serde_json::Map<String, Value>| {
+            rest.insert(CREATED.into(), json!(made));
+            rest.insert(STARTED_IN.into(), json!("/home/me"));
+        };
+        marks(&mut m.space_mut("p1").unwrap().rest);
+        assert_eq!(name(&m), new_session_name(made));
+        assert!(name(&m).starts_with("New session - "), "{}", name(&m));
+        m.pane_folders.insert("x1".into(), "/home/me/".into());
+        assert_eq!(name(&m), new_session_name(made), "still where it started");
+        m.pane_folders.insert("x1".into(), "/home/me/src/api".into());
+        assert_eq!(name(&m), "api", "a folder names it once it leaves");
+        m.space_mut("p1").unwrap().name = "demo".into();
+        assert_eq!(name(&m), "demo");
+    }
+
+    /// A name the core gave a terminal (an auto name, a rename) names its
+    /// space and tab over any folder: it was given on purpose.
+    #[test]
+    fn the_cores_terminal_name_wins_over_a_folder() {
+        let mut m = Model::default();
+        m.add_space("p1", "", "/src/regina", Tab::new("c1", "", "x1", "t1"));
+        m.folder_info.insert("t1".into(), FolderInfo { top: "/src/regina".into(), branch: None });
+        assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "regina");
+        m.terminal_names.insert("t1".into(), "demo".into());
+        assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "demo");
+        let p = m.space("p1").unwrap();
+        assert_eq!(m.tab_title(p, &p.tabs[0]), ("demo".to_owned(), true));
+        m.terminal_names.insert("t1".into(), " ".into());
+        assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "regina", "a blank name is none");
+    }
+
+    /// A session made at another machine's home: that home is learned from its
+    /// terminal's first folder, never compared with this computer's.
+    #[test]
+    fn a_remote_session_keeps_its_name_at_that_machines_home() {
+        let mut m = Model::default();
+        let mut tab = Tab::new("vps/c1", "", "vps/x1", "vps/t1");
+        tab.rest.insert(CREATED.into(), json!(1_764_400_000_000u64));
+        tab.rest.insert(STARTED_IN.into(), json!(""));
+        m.add_space("vps/p1", "", "", tab);
+        let p = m.space_mut("vps/p1").unwrap();
+        p.machine = Some("vps".into());
+        p.rest.insert(CREATED.into(), json!(1_764_400_000_000u64));
+        p.rest.insert(STARTED_IN.into(), json!(""));
+        let session = new_session_name(1_764_400_000_000);
+        let name = |m: &Model| m.space_name(m.space("vps/p1").unwrap(), "/home/me");
+        assert_eq!(name(&m), session);
+        // Its first folder arrives: the remote home (not this computer's).
+        m.pane_folders.insert("vps/x1".into(), "/home/remote-user".into());
+        assert_eq!(name(&m), session, "not called remote-user");
+        m.learn_start_folders(|_| Some("/home/remote-user"));
+        let p = m.space("vps/p1").unwrap();
+        assert_eq!((p.rest[STARTED_IN].as_str(), p.folder.as_str()), (Some("/home/remote-user"), "/home/remote-user"));
+        assert_eq!(p.tabs[0].rest[STARTED_IN], "/home/remote-user");
+        assert_eq!(name(&m), session);
+        assert_eq!(m.tab_title(m.space("vps/p1").unwrap(), &m.space("vps/p1").unwrap().tabs[0]), (session.clone(), true));
+        m.pane_folders.insert("vps/x1".into(), "/srv/app".into());
+        assert_eq!(name(&m), "app");
+        // Learning happens once: going back home is still home.
+        m.learn_start_folders(|_| Some("/srv/app"));
+        m.pane_folders.insert("vps/x1".into(), "/home/remote-user".into());
+        assert_eq!(name(&m), session);
+    }
+
+    #[test]
+    fn remote_start_folder_comes_from_the_launch_even_if_the_shell_already_moved() {
+        let mut m = Model::default();
+        let mut tab = Tab::new("vps/c1", "", "vps/x1", "vps/t1");
+        tab.rest.insert(CREATED.into(), json!(1_764_400_000_000u64));
+        tab.rest.insert(STARTED_IN.into(), json!(""));
+        m.add_space("vps/p1", "", "", tab);
+        m.pane_folders.insert("vps/x1".into(), "/srv/app".into());
+        m.learn_start_folders(|a| (a == "vps/t1").then_some("/home/remote-user"));
+        let p = m.space("vps/p1").unwrap();
+        assert_eq!(p.tabs[0].rest[STARTED_IN], "/home/remote-user");
+        assert_eq!(m.tab_title(p, &p.tabs[0]), ("1".into(), false));
+    }
+
+    /// The new session's tab carries the session name too, published with
+    /// `session: true` for the tab bars; a tab made elsewhere keeps its number.
+    #[test]
+    fn new_session_tabs_are_titled_with_the_session_name() {
+        let mut m = Model::default();
+        let mut first = Tab::new("c1", "", "x1", "t1");
+        first.rest.insert(CREATED.into(), json!(1_764_400_000_000u64));
+        first.rest.insert(STARTED_IN.into(), json!("/home/me"));
+        m.add_space("p1", "", "/home/me", first);
+        let mut later = Tab::new("c2", "", "x2", "t2");
+        later.rest.insert(CREATED.into(), json!(1_764_400_060_000u64));
+        later.rest.insert(STARTED_IN.into(), json!("/home/me"));
+        m.add_tab("p1", later);
+        m.add_tab("p1", Tab::new("c3", "", "x3", "t3"));
+        m.add_tab("p1", Tab::new("c4", "named", "x4", "t4"));
+        let p = m.space("p1").unwrap();
+        let json = space_json(&m, p, 0, None, "/home/me");
+        let tabs = json["tabs"].as_array().unwrap();
+        assert_eq!((tabs[0]["name"].as_str(), tabs[0]["session"].as_bool(), tabs[0]["named"].as_bool()), (Some(new_session_name(1_764_400_000_000).as_str()), Some(true), Some(false)));
+        assert_eq!((tabs[1]["name"].as_str(), tabs[1]["session"].as_bool()), (Some(new_session_name(1_764_400_060_000).as_str()), Some(true)));
+        assert_eq!((tabs[2]["name"].as_str(), tabs[2]["session"].as_bool()), (Some("3"), Some(false)));
+        assert_eq!((tabs[3]["name"].as_str(), tabs[3]["session"].as_bool()), (Some("named"), Some(false)));
+    }
+
+    #[test]
+    fn new_session_names_say_the_local_date_and_time() {
+        use chrono::TimeZone as _;
+        let ms = chrono::Local.with_ymd_and_hms(2026, 11, 29, 14, 5, 0).single().unwrap().timestamp_millis() as u64;
+        assert_eq!(new_session_name(ms), "New session - Nov 29 14:05");
     }
 
     #[test]
