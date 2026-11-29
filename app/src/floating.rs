@@ -279,6 +279,13 @@ impl Tab {
         }
     }
 
+    /// Clears zoom when the zoomed pane is gone or alone in its tree.
+    pub(crate) fn settle_zoom(&mut self) {
+        let zoom_tree = self.zoomed.as_deref().and_then(|z| self.tree_of(z)).map_or(0, |t| t.panes().len());
+        if zoom_tree < 2 {
+            self.zoomed = None;
+        }
+    }
 }
 
 impl Model {
@@ -319,9 +326,10 @@ impl Model {
             let step = 0.04 * (n % 5.0);
             [x + step, y + step, w, h]
         }));
-        if tab.zoomed.as_deref() == Some(pane) || tab.root.panes().len() < 2 {
+        if tab.zoomed.as_deref() == Some(pane) {
             tab.zoomed = None;
         }
+        tab.settle_zoom();
         tab.floats.push(Floating { id: id.clone(), root: Node::container(id.clone(), Axis::Row, vec![node]), rect, minimized: false, hidden: false, rest: Map::new() });
         tab.focus(pane);
         Ok(id)
@@ -338,6 +346,7 @@ impl Model {
             .or_else(|| tab.root.panes().last().map(|n| n.id.clone()));
         let machine = self.space_of(id).and_then(|s| s.machine.clone());
         let container = self.fresh_id_on("s", machine.as_deref());
+        let docked_root = self.fresh_id_on("s", machine.as_deref());
         let tab = self.tab_of_mut(id).unwrap();
         let mut node = if whole {
             let root = tab.take(&fid).unwrap();
@@ -345,7 +354,7 @@ impl Model {
                 Ok([only]) => only,
                 Err(_) => {
                     let mut root = root;
-                    root.id = container.clone();
+                    root.id = docked_root;
                     root
                 }
             }
@@ -374,6 +383,7 @@ impl Model {
         if let Some(p) = focus.or(docked) {
             tab.focus(&p);
         }
+        tab.settle_zoom();
         tab.refocus();
         Ok(())
     }
@@ -728,5 +738,52 @@ mod tests {
         m.float_pane("v", None).unwrap();
         assert!(tab(&m).float_of("v").is_some());
         assert_eq!(m.address_of("v"), None);
+    }
+
+    #[test]
+    fn docking_a_split_float_into_a_column_keeps_all_node_ids_unique() {
+        fn collect_ids(node: &Node, out: &mut Vec<String>) {
+            out.push(node.id.clone());
+            for child in node.children() {
+                collect_ids(child, out);
+            }
+        }
+        let mut m = Model::default();
+        m.add_space("s", "work", "/w", Tab::new("t", "", "p1", "a1"));
+        m.split("p1", Axis::Column, "p2", "a2");
+        m.split("p2", Axis::Column, "p3", "a3");
+        let f = m.float_pane("p3", None).unwrap();
+        m.split("p3", Axis::Row, "p4", "a4");
+        m.dock(&f).unwrap();
+        let mut ids = Vec::new();
+        collect_ids(&tab(&m).root, &mut ids);
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(ids.len(), unique.len(), "duplicate node ids after docking split float: {ids:?}");
+    }
+
+    #[test]
+    fn zoom_clears_when_floating_docking_or_moving_leaves_a_single_pane_tree() {
+        // Floating a sibling out of a 2-pane zoomed float clears zoom.
+        let mut m = tab_of_three();
+        m.float_pane("p3", None).unwrap();
+        m.split("p3", Axis::Row, "p4", "a4");
+        assert!(m.toggle_zoom("p3"));
+        m.float_pane("p4", None).unwrap();
+        assert_eq!(tab(&m).zoomed, None, "zoomed float now has 1 pane");
+
+        // Docking a sibling out of a 2-pane zoomed float clears zoom.
+        let mut m = tab_of_three();
+        m.float_pane("p3", None).unwrap();
+        m.split("p3", Axis::Row, "p4", "a4");
+        assert!(m.toggle_zoom("p3"));
+        m.dock("p4").unwrap();
+        assert_eq!(tab(&m).zoomed, None, "docking sibling left 1-pane zoomed float");
+
+        // Moving a sibling out of a 2-pane zoomed tree clears zoom.
+        let mut m = tab_of_three();
+        m.float_pane("p3", None).unwrap();
+        assert!(m.toggle_zoom("p1"));
+        assert!(m.move_pane("p2", "p3", Some(crate::layout::Edge::Right)));
+        assert_eq!(tab(&m).zoomed, None, "moving sibling left 1-pane zoomed tiled tree");
     }
 }

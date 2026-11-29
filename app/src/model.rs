@@ -451,6 +451,7 @@ impl Model {
         }
         let tab = self.tab_of_mut(source).unwrap();
         *tab = copy;
+        tab.settle_zoom();
         tab.focus(source);
         true
     }
