@@ -194,6 +194,8 @@ pub struct RelayViewerMeta {
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
 #[derive(Default)]
 pub struct Conn {
+    /// A direct network client: how it came (`quic`, `tls`) and from where.
+    pub(crate) arrived: std::sync::OnceLock<(String, String)>,
     /// Set once by QUIC hello, before any attach. All other connections are stream-only.
     pub(crate) mixed_input: std::sync::atomic::AtomicBool,
     outbox: std::sync::Mutex<Outbox>,

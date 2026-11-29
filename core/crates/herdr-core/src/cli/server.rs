@@ -1,4 +1,4 @@
-//! `hc server …`: starting, stopping and restarting the core.
+//! `hc server …`: starting, stopping and restarting the core; `hc whoami`.
 
 use super::*;
 
@@ -64,4 +64,106 @@ pub(super) fn stop(paths: &Paths) -> Result<Out, RpcError> {
 pub(super) fn wait_closed(stream: &crate::platform::Stream) {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let _ = (&*stream).read_to_end(&mut Vec::new());
+}
+
+/// `hc whoami`: the core's answer, with who runs this hc and from where.
+pub(super) fn whoami(mut r: Value) -> Out {
+    let (name, uid) = crate::platform::user();
+    let mut client = json!({"user": {"name": name, "uid": uid}, "host": crate::platform::hostname()});
+    if let Some(t) = client::terminal_id() {
+        client["terminal"] = t.into();
+    }
+    let ssh = std::env::var("SSH_CONNECTION").ok();
+    if let Some(mut found) = ssh.as_deref().and_then(ssh_connection) {
+        // Who you came from, when that is a tailnet device.
+        let from = ssh.as_deref().and_then(|s| s.split_whitespace().next()).unwrap_or_default();
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            && let Some(t) = runtime.block_on(crate::tailnet::whois(from))
+        {
+            found["tailnet"] = t;
+        }
+        client["ssh"] = found;
+    }
+    r["client"] = client;
+    let account = |a: &Value| match (a["name"].as_str(), a["uid"].as_u64()) {
+        (Some(n), Some(u)) => format!("{n} (uid {u})"),
+        (Some(n), None) => n.to_string(),
+        (None, Some(u)) => format!("uid {u}"),
+        (None, None) => "unknown".into(),
+    };
+    let c = &r["client"];
+    let mut you = format!("{} on {}", account(&c["user"]), c["host"].as_str().unwrap_or("?"));
+    if let Some(t) = c["terminal"].as_str() {
+        you.push_str(&format!(", in {t}"));
+    }
+    if let Some(ssh) = c.get("ssh") {
+        you.push_str(&format!(
+            ", over ssh from {} to {}",
+            ssh["from"].as_str().unwrap_or("?"),
+            ssh["to"].as_str().unwrap_or("?")
+        ));
+        you.push_str(&tailnet(&ssh["tailnet"]));
+    }
+    let id = r["core"]["id"].as_str().unwrap_or("?");
+    let mut core = format!(
+        "{} ({}) as {}",
+        r["core"]["name"].as_str().unwrap_or("?"),
+        id.get(..8).unwrap_or(id),
+        account(&r["user"])
+    );
+    if let Some(host) = r["host"].as_str() {
+        core.push_str(&format!(" on {host}"));
+    }
+    if let Some(pid) = r["pid"].as_u64() {
+        core.push_str(&format!(", pid {pid}"));
+    }
+    core.push_str(&format!(", hc {}", r["version"].as_str().unwrap_or("?")));
+    if let Some(session) = r["session"].as_str() {
+        core.push_str(&format!(", session {session}"));
+    }
+    let hops: Vec<String> = r["route"].as_array().into_iter().flatten().map(hop).collect();
+    let human = format!("you    {you}\ncore   {core}\nroute  {}", hops.join("\n       then "));
+    Out { json: r, human }
+}
+
+/// One step as a person reads it.
+pub(super) fn hop(h: &Value) -> String {
+    let text = |k: &str| h[k].as_str().unwrap_or("?");
+    let session = h["session"].as_str().map(|s| format!(", session {s}")).unwrap_or_default();
+    let direct = h["machine"].is_null();
+    let step = match h["kind"].as_str().unwrap_or("?") {
+        "local" => format!("this machine's socket {}", text("addr")),
+        "quic" if direct => format!("QUIC from {}", text("addr")),
+        "tls" => format!("TLS over TCP from {}", text("addr")),
+        "ssh" => format!("ssh to {} ({}){session}", text("target"), text("machine")),
+        "via" => format!("`{}` ({}){session}", text("target"), text("machine")),
+        "quic" => format!(
+            "QUIC to {} ({}), certificate sha256 {}{session}",
+            text("addr"),
+            text("machine"),
+            text("cert_sha256")
+        ),
+        "peer" => format!("asked by the core {}", text("machine")),
+        "" => format!("{}: not connected", text("machine")),
+        kind => kind.to_string(),
+    };
+    step + &tailnet(&h["tailnet"])
+}
+
+/// `, tailnet can@example.com on vps.ts.net`, or nothing.
+fn tailnet(t: &Value) -> String {
+    match (t["user"].as_str(), t["node"].as_str()) {
+        (Some(user), Some(node)) => format!(", tailnet {user} on {node}"),
+        (Some(one), None) | (None, Some(one)) => format!(", tailnet {one}"),
+        (None, None) => String::new(),
+    }
+}
+
+/// `SSH_CONNECTION` (`client_ip client_port server_ip server_port`) as from/to addresses.
+pub(super) fn ssh_connection(v: &str) -> Option<Value> {
+    let addr = |ip: &str, port: &str| if ip.contains(':') { format!("[{ip}]:{port}") } else { format!("{ip}:{port}") };
+    match v.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [ip, port, server, server_port] => Some(json!({"from": addr(ip, port), "to": addr(server, server_port)})),
+        _ => None,
+    }
 }

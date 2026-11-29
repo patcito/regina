@@ -36,6 +36,7 @@ mod put;
 mod read;
 mod run;
 mod types;
+mod whoami;
 use doc::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
@@ -45,6 +46,7 @@ use run::*;
 pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_identity};
 pub use types::*;
 use waiting::*;
+use whoami::*;
 
 /// The whole API as an OpenRPC document, generated from the method table.
 pub fn openrpc() -> serde_json::Value {
@@ -77,6 +79,9 @@ methods! { Ctx<'_>;
     "server.status" => server_status, Empty => StatusResult,
         "This core's identity, version, pid, uptime, holder and terminal counts.",
         errors [];
+    "server.whoami" => server_whoami, WhoamiParams => WhoamiResult,
+        "Who the answering core runs as (user, host, pid, session) and how the call got there: this core's socket, then with `on` the line to that machine (ssh target, via command, or QUIC address and pinned certificate). An older core there answers with what it said when dialed.",
+        errors ["machine_unknown", "unavailable"];
     "server.stop" => server_stop, Empty => StopResult,
         "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts.",
         errors [];

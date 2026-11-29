@@ -409,17 +409,7 @@ fn logout_survival(linger: Option<bool>, stop_delay: Option<&str>) -> Option<boo
 }
 
 fn login_user() -> Option<String> {
-    // getpwuid_r keeps simultaneous status requests from sharing libc's buffer.
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buffer = vec![0u8; 16384];
-    let mut result = std::ptr::null_mut();
-    let error = unsafe {
-        libc::getpwuid_r(libc::getuid(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
-    };
-    if error != 0 || result.is_null() {
-        return None;
-    }
-    Some(unsafe { std::ffi::CStr::from_ptr((*result).pw_name) }.to_string_lossy().into_owned())
+    super::user().0
 }
 
 /// Linger keeps the user manager alive independently of logind's stop delay.

@@ -69,6 +69,8 @@ pub struct Line {
     /// What the core there said it can do (its `hello`).
     features: Vec<String>,
     closed: AtomicBool,
+    /// Carried over QUIC rather than ssh or a `via` command.
+    quic: AtomicBool,
     /// Puts in pieces take turns on it.
     bulk: put::Lane,
     /// Given up though it still hears from there (`remote/put.rs`): dialed again.
@@ -82,6 +84,7 @@ impl Line {
             features: features.filter_map(|f| f.as_str().map(String::from)).collect(),
             frames,
             closed: AtomicBool::new(false),
+            quic: AtomicBool::new(false),
             pending: Mutex::default(),
             streams: Mutex::default(),
             next: AtomicU64::new(2),
@@ -460,6 +463,7 @@ async fn hold_io<R, W>(
 {
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, &hello);
+    line.quic.store(quic_conn.is_some(), Ordering::SeqCst);
     {
         let mut st = core.lock();
         st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
@@ -862,6 +866,23 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
 }
 
 /// Whether `conn` is a core that dialed in.
+/// How the line to `m` runs now: quic, ssh or via; None while not connected.
+pub fn transport(st: &State, m: &Machine) -> Option<&'static str> {
+    match st.lines.get(&m.id) {
+        Some(LineState::Connected(line)) if line.quic.load(Ordering::SeqCst) => Some("quic"),
+        Some(LineState::Connected(_)) => Some(if m.via { "via" } else { "ssh" }),
+        _ => None,
+    }
+}
+
+/// The core that dialed in on `conn`, by its name.
+pub fn peer_name(core: &Core, conn: &Arc<Conn>) -> Option<String> {
+    let key = conn_key(conn);
+    let st = core.lock();
+    let id = st.peer_lines.iter().find(|(_, (k, _))| *k == key)?.0;
+    st.peers.get(id).map(|p| p.name.clone())
+}
+
 pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
     let key = conn_key(conn);
     core.lock().peer_lines.values().any(|(k, _)| *k == key)

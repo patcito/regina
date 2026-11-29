@@ -125,6 +125,7 @@ async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection, auth_to
     };
 
     let wire_conn = Arc::new(Conn::default());
+    let _ = wire_conn.arrived.set(("quic".into(), quic_conn.remote_address().to_string()));
 
     // Spawn datagram loop for low-latency KeyDatagram -> EchoSyncDatagram using the shared contiguous ledger.
     let dg_core = core.clone();

@@ -168,6 +168,27 @@ mod hc_tests {
     }
 }
 
+/// The account this process runs as: its name and (Unix) uid. None when unknown.
+pub fn user() -> (Option<String>, Option<u32>) {
+    #[cfg(unix)]
+    {
+        // getpwuid_r: simultaneous requests never share libc's buffer.
+        let uid = unsafe { libc::getuid() };
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buffer = vec![0u8; 16384];
+        let mut result = std::ptr::null_mut();
+        let error =
+            unsafe { libc::getpwuid_r(uid, entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result) };
+        let name = (error == 0 && !result.is_null())
+            .then(|| unsafe { std::ffi::CStr::from_ptr((*result).pw_name) }.to_string_lossy().into_owned());
+        (name, Some(uid))
+    }
+    #[cfg(windows)]
+    {
+        (std::env::var("USERNAME").ok().filter(|u| !u.is_empty()), None)
+    }
+}
+
 /// Refresh logout survival away from request handling.
 pub fn start_logout_linger() {
     #[cfg(target_os = "linux")]

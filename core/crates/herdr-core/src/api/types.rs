@@ -917,3 +917,75 @@ pub struct RunResult {
 pub struct TemplatesResult {
     pub templates: Vec<crate::templates::TemplateInfo>,
 }
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct WhoamiParams {
+    /// Ask a machine's core instead (see `hc machine ls`): who it runs as, and
+    /// the line this core reached it on.
+    #[arg(long, value_name = "MACHINE")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+}
+
+/// An account: its name and, on Unix, its uid. Null when unknown.
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Account {
+    pub name: Option<String>,
+    pub uid: Option<u32>,
+}
+
+/// One step on the way to the core that answered, nearest first.
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Hop {
+    /// `local`: this core's socket. `ssh`, `via` or `quic`: the line to a
+    /// machine. `peer`: the answering core was asked by a core that dialed in.
+    /// `quic` or `tls` first: a client that connected to this core directly
+    /// over the network (`addr`: where from).
+    pub kind: String,
+    /// The machine's name here (`ssh`, `via`, `quic`), or the dialing core's (`peer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The ssh target or the `via` command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// `local`: the socket. `quic` to a machine: the UDP address dialed. A
+    /// direct client: its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    /// `quic`: the pinned SHA-256 of the certificate the core there proved it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+    /// The hc session asked for there (null: its default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Who the other end is on the tailnet, as this machine's tailscaled says.
+    /// Absent: no Tailscale here, or that end is not on the tailnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<Tailnet>,
+}
+
+/// A tailnet peer, from `tailscale whois`.
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Tailnet {
+    /// Its node name (`vps.tail1234.ts.net`).
+    pub node: Option<String>,
+    /// The tailnet user who owns it (`can@example.com`).
+    pub user: Option<String>,
+    /// The address asked about.
+    pub addr: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct WhoamiResult {
+    pub core: CoreInfo,
+    /// The account the answering core runs as.
+    pub user: Account,
+    /// Its machine's hostname, as the OS reports it.
+    pub host: Option<String>,
+    pub pid: Option<u32>,
+    pub version: String,
+    /// Its hc session (`HC_SESSION`, else `default`).
+    pub session: Option<String>,
+    /// How the call got there, nearest step first.
+    pub route: Vec<Hop>,
+}

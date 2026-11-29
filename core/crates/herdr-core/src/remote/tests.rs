@@ -587,3 +587,31 @@ async fn abandoned_attach_allocation_is_closed_on_either_side_of_reply() {
         assert!(lock(&line.pending).is_empty());
     }
 }
+
+#[tokio::test]
+async fn transport_names_the_line_that_is_up_now() {
+    let root = std::path::PathBuf::from(format!("/var/tmp/hc-transport-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let mut m: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away", "version": "test", "session": null
+    }))
+    .unwrap();
+    assert_eq!(transport(&core.lock(), &m), None, "not connected");
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    core.lock().lines.insert(m.id.clone(), LineState::Connected(line.clone()));
+    assert_eq!(transport(&core.lock(), &m), Some("ssh"));
+    m.via = true;
+    assert_eq!(transport(&core.lock(), &m), Some("via"));
+    line.quic.store(true, Ordering::SeqCst);
+    assert_eq!(transport(&core.lock(), &m), Some("quic"));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

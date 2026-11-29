@@ -216,6 +216,16 @@ On Windows, `--via` is a program and its arguments (CommandLineToArgvW split,
 no shell), with the remote line appended as one argument, no console window;
 Unix stays an sh line. For WSL: `hc machine add --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl`.
 
+`hc whoami` says who you are (user, uid, host, your terminal, and your own
+SSH hop from `SSH_CONNECTION` when you came in over ssh), the core you reach
+(id, name, user, host, pid, version, session) and the route: this machine's
+socket, then with `--on <machine>` the line to it (`ssh` target, `via`
+command, or `quic` address with the pinned certificate). A client that
+connected straight over the network shows as `quic` or `tls` from its
+address. The core there answers for itself. When `tailscale` is installed,
+each end with an address (your ssh origin, the machine, a direct client)
+also gets `tailnet` (node, user) from `tailscale whois`.
+
 A machine whose SSH login fails shows `needs_login` and retries slowly (up to
 every 10 minutes); `hc machine login <name>` in a terminal reconnects now.
 

@@ -16,6 +16,8 @@ use wire::LazyBuf;
 
 tokio::task_local! {
     pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
+    /// A plain-mode call from a direct network client: how it came and from where.
+    pub(crate) static ARRIVED: (String, String);
 }
 
 pub(crate) fn check_cancelled() -> Result<(), RpcError> {
@@ -437,7 +439,10 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let mut handled = handle(&core, None, None, line.as_bytes()).await;
+        let mut handled = match conn.arrived.get().cloned() {
+            Some(arrived) => ARRIVED.scope(arrived, handle(&core, None, None, line.as_bytes())).await,
+            None => handle(&core, None, None, line.as_bytes()).await,
+        };
         if let Some(reply) = handled.reply.as_mut() {
             if quic && handled.framed {
                 let request: Value = serde_json::from_str(&line)?;
@@ -793,6 +798,63 @@ mod tests {
             .expect("authenticated TCP-TLS dial succeeds");
         assert_eq!(td.hello["core"]["id"], "srv-test");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn whoami_tells_a_direct_network_client_how_it_came() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let root = crate::test_tmp().join(format!("hc-whoami-direct-{}", platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "who-test".into(), name: "who-test".into() }).unwrap();
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let token = "valid-remote-listener-token-1234";
+        let cfg = crate::config::Config {
+            quic_listen: Some("127.0.0.1:0".into()),
+            tcp_listen: Some(tcp_addr.clone()),
+            quic_auth_token: Some(token.into()),
+            ..Default::default()
+        };
+        bind_remote_listeners(&core, &cfg).await;
+        let (quic_addr, sha) = core.quic_info.lock().unwrap().clone().expect("quic_info set");
+        let whoami = r#"{"jsonrpc":"2.0","id":2,"method":"server.whoami","params":{}}"#;
+        let first_hop = |reply: &str| -> serde_json::Value {
+            let v: serde_json::Value = serde_json::from_str(reply).unwrap();
+            v["result"]["route"][0].clone()
+        };
+
+        // Plain mode over QUIC: before any frame, the call has no connection of its own.
+        let mut qd = crate::quic::client::dial(&quic_addr, &sha, token, serde_json::json!({})).await.unwrap();
+        qd.send.write_all(format!("{whoami}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        qd.recv.read_line(&mut line).await.unwrap();
+        let hop = first_hop(&line);
+        assert_eq!(hop["kind"], "quic", "{line}");
+        assert_eq!(hop["addr"], qd.endpoint.local_addr().unwrap().to_string().replace("0.0.0.0", "127.0.0.1"));
+        qd.connection.close(0u32.into(), b"done");
+
+        // Framed over TLS: the call runs on its own task, the connection says how it came.
+        let mut td = crate::quic::tcp::dial_framed(&tcp_addr, &sha, token, serde_json::json!({"framed": true}))
+            .await
+            .unwrap();
+        td.send.write_all(&wire::encode(0, wire::DATA, whoami.as_bytes())).await.unwrap();
+        let reply = loop {
+            let (channel, kind, payload) = wire::read_frame(&mut td.recv).await.unwrap().unwrap();
+            if (channel, kind) == (0, wire::DATA) {
+                break String::from_utf8(payload).unwrap();
+            }
+        };
+        let hop = first_hop(&reply);
+        assert_eq!(hop["kind"], "tls", "{reply}");
+        assert!(hop["addr"].as_str().unwrap().starts_with("127.0.0.1:"), "{reply}");
         let _ = std::fs::remove_dir_all(root);
     }
 

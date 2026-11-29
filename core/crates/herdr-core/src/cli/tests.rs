@@ -182,3 +182,22 @@ fn an_html_read_from_a_core_without_format_is_escaped_here() {
     let mut new = serde_json::json!({"text": "<pre>ok</pre>", "format": "html"});
     assert!(!from_older_core(&mut new, ReadFormat::Html) && new["text"] == "<pre>ok</pre>");
 }
+
+#[test]
+fn whoami_reads_ssh_connection_and_names_each_hop() {
+    assert_eq!(
+        server::ssh_connection("10.0.0.9 5555 fe80::1 22"),
+        Some(serde_json::json!({"from": "10.0.0.9:5555", "to": "[fe80::1]:22"}))
+    );
+    assert_eq!(server::ssh_connection("garbage"), None);
+    let hop = |v: serde_json::Value| server::hop(&v);
+    assert_eq!(hop(serde_json::json!({"kind": "local", "addr": "/run/x.sock"})), "this machine's socket /run/x.sock");
+    assert_eq!(
+        hop(serde_json::json!({"kind": "ssh", "machine": "vps", "target": "can@vps", "session": "w"})),
+        "ssh to can@vps (vps), session w"
+    );
+    assert_eq!(
+        hop(serde_json::json!({"kind": "quic", "machine": "vps", "addr": "100.64.0.7:7777", "cert_sha256": "ab"})),
+        "QUIC to 100.64.0.7:7777 (vps), certificate sha256 ab"
+    );
+}
