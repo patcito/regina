@@ -910,6 +910,61 @@ pub struct ClientsResult {
     pub clients: Vec<crate::viewers::ClientView>,
 }
 
+/// What a terminal can do and tell: its own API.
+#[derive(Serialize, JsonSchema)]
+pub struct DescribeResult {
+    pub terminal: String,
+    /// What it is: `terminal`.
+    pub kind: String,
+    /// Every method that acts on a terminal (its `terminal` param names it).
+    pub methods: Vec<MethodInfo>,
+    /// Every event type a terminal emits (schema/README.md, Events).
+    pub events: Vec<EventInfo>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct MethodInfo {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct EventInfo {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub description: String,
+}
+
+/// What runs in a terminal: its child (usually the shell), the foreground
+/// program, and the tree beneath the child; or how it ended.
+#[derive(Serialize, JsonSchema)]
+pub struct ProcessResult {
+    /// The process the terminal started (null once ended or while lost).
+    pub child: Option<crate::foreground::Foreground>,
+    /// The foreground process group's leader (`vim` in a shell), as `terminal.get` has it.
+    pub foreground: Option<crate::foreground::Foreground>,
+    /// The child and every process beneath it, parents first (empty on Windows).
+    pub tree: Vec<ProcessNode>,
+    /// Once finished: how it ended.
+    pub exit: Option<ExitInfo>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ProcessNode {
+    pub pid: i32,
+    pub ppid: i32,
+    pub name: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ExitInfo {
+    /// exited, killed, server_stop, ... (as the terminal record's `reason`).
+    pub reason: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub finished_ms: Option<u64>,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct MachineListResult {
     pub machines: Vec<crate::remote::MachineView>,

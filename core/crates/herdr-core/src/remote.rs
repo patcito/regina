@@ -982,9 +982,11 @@ pub fn conn_key(conn: &Arc<Conn>) -> usize {
 }
 
 /// Methods whose `terminal` names the terminal they act on.
-const ON_A_TERMINAL: &[&str] = &[
+pub(crate) const ON_A_TERMINAL: &[&str] = &[
     "terminal.attach",
     "terminal.get",
+    "terminal.describe",
+    "terminal.process",
     "terminal.kill",
     "terminal.rm",
     "terminal.label",

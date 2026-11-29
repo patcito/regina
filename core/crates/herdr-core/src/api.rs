@@ -32,12 +32,15 @@ pub const FINISHED_LINES: usize = 1000;
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
 mod doc;
+mod inspect;
 mod put;
 mod read;
 mod run;
 mod types;
 mod whoami;
 use doc::*;
+pub use inspect::terminal_methods;
+use inspect::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
 use read::*;
@@ -102,6 +105,12 @@ methods! { Ctx<'_>;
         errors [];
     "terminal.get" => terminal_get, TerminalParams => TerminalInfo,
         "One terminal's facts, live or finished, and its viewers (attach streams) now.",
+        errors ["not_found", "machine_unknown"];
+    "terminal.describe" => terminal_describe, TerminalParams => DescribeResult,
+        "A terminal's own API: the methods that act on it and the events it emits.",
+        errors ["not_found", "machine_unknown"];
+    "terminal.process" => terminal_process, TerminalParams => ProcessResult,
+        "What runs in it: the child it started (often a shell), the foreground program, and the process tree beneath the child; how it ended once finished.",
         errors ["not_found", "machine_unknown"];
     "terminal.kill" => terminal_kill, TerminalParams => Public,
         "End the program: hangup, then terminate, then kill. Returns the observed result.",

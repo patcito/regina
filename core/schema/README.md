@@ -170,6 +170,12 @@ client (what its `hello` `client` said it is: `app`, `cli`; `core` for another
 core), its transport, viewers and event subscriptions. Clients that do not
 recognise a type ignore it.
 
+`terminal.describe` lists these types (and every method taking a `terminal`)
+for one terminal, so a client can discover a terminal's API at run time; a
+test keeps that list, this table and the core's emits in step.
+`terminal.process` is the terminal's process view: `child` (what it started),
+`foreground`, the `tree` under the child, or `exit` once finished.
+
 Terminals on machines this core added are in the same stream, addressed as
 seen from here (`rohan/t7`), in the same order and filters (`terminal`,
 `children_of`, labels). When a machine's line comes back, its terminals that

@@ -167,6 +167,27 @@ pub fn trees(groups: &[Group]) -> Vec<Vec<i32>> {
     }
 }
 
+/// `root` and every live process beneath it as (pid, parent pid), parents first.
+#[cfg(unix)]
+pub fn tree(root: i32) -> Vec<(i32, i32)> {
+    let live = processes();
+    let Some(&(_, ppid, _)) = live.iter().find(|(pid, ..)| *pid == root) else { return Vec::new() };
+    let mut tree = vec![(root, ppid)];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i].0;
+        tree.extend(live.iter().filter(|(_, ppid, _)| *ppid == parent).map(|(pid, ppid, _)| (*pid, *ppid)));
+        i += 1;
+    }
+    tree
+}
+
+/// Windows gives the core no process table here (the holder's job object has it).
+#[cfg(windows)]
+pub fn tree(_root: i32) -> Vec<(i32, i32)> {
+    Vec::new()
+}
+
 /// Every live process as (pid, parent pid, start on `now()`'s clock or
 /// later, `u64::MAX` when unknown); zombies left out.
 #[cfg(target_os = "linux")]

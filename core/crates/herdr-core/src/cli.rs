@@ -47,8 +47,17 @@ enum Cmd {
         #[arg(long)]
         table: bool,
     },
-    /// Show one terminal.
-    Get(TerminalParams),
+    /// Show one terminal (--methods: what it can do; --process: what runs in it).
+    Get {
+        #[command(flatten)]
+        params: TerminalParams,
+        /// Its own API instead: the methods that act on it and the events it emits.
+        #[arg(long, conflicts_with = "process")]
+        methods: bool,
+        /// What runs in it instead: child, foreground program, process tree, or how it ended.
+        #[arg(long)]
+        process: bool,
+    },
     /// End a terminal's program (hangup, then escalate).
     Kill(TerminalParams),
     /// Remove a finished terminal.
@@ -116,6 +125,13 @@ enum Cmd {
     },
     /// Every API method with its JSON Schema, for app builders.
     Schema,
+    /// Send one API call and print its result: hc call terminal.process '{"terminal":"t1"}'.
+    Call {
+        /// The method, as `hc schema` names it.
+        method: String,
+        /// Its params as one JSON object (default `{}`).
+        params: Option<String>,
+    },
     /// Speak the protocol over stdin/stdout (`ssh box hc connect`).
     Connect {
         /// The hc session to reach, like HC_SESSION (one command that reads
@@ -456,10 +472,30 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             Out { json, human }
         }
-        Cmd::Get(mut p) => {
+        Cmd::Get { params: mut p, methods, process } => {
             (p.terminal, p.caller) = (pick(p.terminal)?, Some(caller()));
-            let r = call("terminal.get", to(&p))?;
-            let human = describe(&r);
+            let (method, show): (_, fn(&Value) -> String) = match (methods, process) {
+                (true, _) => ("terminal.describe", describe_api),
+                (_, true) => ("terminal.process", describe_process),
+                _ => ("terminal.get", describe),
+            };
+            let r = call(method, to(&p))?;
+            let human = show(&r);
+            Out { json: r, human }
+        }
+        Cmd::Call { method, params } => {
+            let params = match params.as_deref() {
+                None => json!({}),
+                Some(text) => serde_json::from_str(text).map_err(|e| {
+                    RpcError::new(
+                        "usage",
+                        format!("params are not JSON: {e}"),
+                        "e.g. hc call terminal.get '{\"terminal\":\"t1\"}'",
+                    )
+                })?,
+            };
+            let r = call(&method, params)?;
+            let human = serde_json::to_string_pretty(&r).unwrap_or_default();
             Out { json: r, human }
         }
         Cmd::Kill(mut p) => {
@@ -880,6 +916,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("run", "terminal.run"),
     ("ls", "terminal.list"),
     ("get", "terminal.get"),
+    ("get", "terminal.describe"),
+    ("get", "terminal.process"),
     ("kill", "terminal.kill"),
     ("rm", "terminal.rm"),
     ("label", "terminal.label"),

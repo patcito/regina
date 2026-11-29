@@ -85,6 +85,14 @@ core, `size`, `owns_size`, `input`, `focused`, `since_ms`). `hc clients` lists
 everything connected to the core: the app, `hc attach`, other cores, `hc events`
 followers. `hc events` also reports `attached`/`detached` (`data.viewer`).
 
+`hc get <t> --methods` lists the terminal's own API: every method that acts
+on it (with its description) and every event type it emits. `hc get <t>
+--process` shows the child it started (often a shell), the foreground program
+(nvim in that shell) and the process tree under the child; after it ended,
+`exit` with reason, exit code and signal. `hc call <method> '<json params>'`
+sends any API method once and prints its result, e.g.
+`hc call terminal.process '{"terminal":"t3"}'` (see `hc schema`).
+
 `read --lines 0` reads only the visible screen. History reads may scroll a
 full-screen app, then restore its view. While its status is `working`,
 `blocked` or `error`, history reads return only the screen immediately,

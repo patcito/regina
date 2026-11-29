@@ -10,6 +10,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 
+/// Every event type a terminal emits, as `terminal.describe` lists them (a test
+/// checks every `emit` names one of these, and schema/README.md has each).
+pub const TERMINAL_EVENTS: &[(&str, &str)] = &[
+    ("created", "it started: the whole record"),
+    ("restarted", "a kept terminal has its new shell: the whole record"),
+    ("lost", "a kept terminal lost its program and waits for a new shell"),
+    ("finished", "its program ended: reason, exit_code, signal, finished_ms"),
+    ("removed", "its record is gone"),
+    ("keep", "keep was turned on or off"),
+    ("status", "its program reported a status (OSC 7501)"),
+    ("turn", "a turn ended: the turn counter and the word it ended on"),
+    ("title", "its title changed"),
+    ("labels", "its labels changed"),
+    ("name", "its name changed"),
+    ("size", "its size changed: cols, rows"),
+    ("foreground", "what runs in front changed: pid, name, argv, cwd"),
+    ("ports", "listening TCP sockets changed: ports, added, removed"),
+    ("attached", "a viewer attached: viewer"),
+    ("detached", "a viewer detached: viewer"),
+];
+
 /// Events queued for a plain-mode subscriber before it counts as behind.
 pub const PLAIN_QUEUE: usize = 1024;
 
@@ -304,6 +325,68 @@ mod tests {
             terminal: terminal.map(String::from),
             docs: docs.iter().map(|p| (*p).to_string()).collect(),
             ..Filter::default()
+        }
+    }
+
+    /// The string literals in the second argument of every `emit(`, `emit_from(` and
+    /// `deliver(` call in `src`: the event types the core emits.
+    fn emitted(src: &str) -> Vec<String> {
+        let mut kinds = Vec::new();
+        for call in [".emit(", ".emit_from(", ".deliver("] {
+            for (at, _) in src.match_indices(call) {
+                let rest = &src[at + call.len()..];
+                let (mut depth, mut args, mut start) = (0, Vec::new(), 0);
+                for (i, c) in rest.char_indices() {
+                    match c {
+                        '(' | '{' | '[' => depth += 1,
+                        ')' | '}' | ']' if depth == 0 => break,
+                        ')' | '}' | ']' => depth -= 1,
+                        ',' if depth == 0 => {
+                            args.push(&rest[start..i]);
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                    if args.len() == 2 {
+                        break;
+                    }
+                }
+                if let Some(kind) = args.get(1) {
+                    kinds.extend(kind.split('"').skip(1).step_by(2).map(String::from));
+                }
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn every_emitted_event_is_listed_for_describe_and_documented() {
+        let listed: Vec<&str> = super::TERMINAL_EVENTS.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            emitted(r#"self.emit(st, if x { "lost" } else { "finished" }, id, json!({"a": 1}))"#),
+            ["lost", "finished"]
+        );
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.extend(emitted(&std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        for kind in &found {
+            assert!(listed.contains(&kind.as_str()), "event {kind:?} is emitted but not in TERMINAL_EVENTS");
+        }
+        for kind in &listed {
+            assert!(found.iter().any(|f| f == kind), "{kind:?} is listed but nothing emits it");
+        }
+        let readme = include_str!("../../../schema/README.md");
+        for kind in &listed {
+            assert!(readme.contains(&format!("| `{kind}` |")), "{kind:?} is missing from schema/README.md Events");
         }
     }
 

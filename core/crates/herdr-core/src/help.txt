@@ -8,6 +8,8 @@ Terminals
   ls                          list live terminals (--all: finished too)
                               --table prints a table even when piped
   get <t>                     show one terminal and who views it
+                              (--methods: its API and events,
+                              --process: child, foreground, process tree, or its exit)
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
                               (--format ansi|html: with its colors)
@@ -46,6 +48,7 @@ More
   whoami [--on m]             who you are, the core you reach, and how
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
+  call <method> [json]        send any API method, print its result
 
 <t> is an address like t7 or t1b, or a name. In a terminal, attach, read, get,
 kill, rm, wait and interrupt pick one when it's left out.
