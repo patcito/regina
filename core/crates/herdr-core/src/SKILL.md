@@ -277,15 +277,10 @@ On Windows, `--via` is a program and its arguments (CommandLineToArgvW split,
 no shell), with the remote line appended as one argument, no console window;
 Unix stays an sh line. For WSL: `hc machine add --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl`.
 
-`hc whoami` says who you are (user, uid, host, your terminal, and your own
-SSH hop from `SSH_CONNECTION` when you came in over ssh), the core you reach
-(id, name, user, host, pid, version, session) and the route: this machine's
-socket, then with `--on <machine>` the line to it (`ssh` target, `via`
-command, or `quic` address with the pinned certificate). A client that
-connected straight over the network shows as `quic` or `tls` from its
-address. The core there answers for itself. When `tailscale` is installed,
-each end with an address (your ssh origin, the machine, a direct client)
-also gets `tailnet` (node, user) from `tailscale whois`.
+`hc whoami` shows who you are (user, uid, host, terminal, `SSH_CONNECTION`), the
+core reached (`id`, `name`, `user`, `host`, `pid`, `version`, `session`) and the
+route (`local`, `ssh`/`via`/`quic`/`tls` with `--on <machine>`). When `tailscale`
+is installed, remote addresses also include `tailnet` (`node`, `user`).
 
 A machine whose SSH login fails shows `needs_login` and retries slowly (up to
 every 10 minutes); `hc machine login <name>` in a terminal reconnects now.
@@ -328,20 +323,11 @@ or after ten minutes of inactivity (longer if configured for slow links).
 
 ### Ports a terminal listens on
 
-```sh
-hc ports t3          # tcp 127.0.0.1:5173  4242 node
-hc ports vps/t3      # same on another machine
-hc ports t3 --udp    # also bound UDP sockets
-```
-
-It lists TCP sockets in LISTEN held by the terminal's programs (its root
-program, everything it started, their children) with the pid and process name
-holding each. Linux and macOS; Windows answers `unsupported`. While anything
-subscribes to events, a `ports` event follows each change, about every 2 s:
-`data` has `ports` (all now), `added` and `removed`, each entry naming the pid
-and process that opened or closed it. To wait for a dev server instead of
-sleeping: follow `hc events --terminal t3` until a `ports` event adds the port,
-or poll `hc ports t3`.
+`hc ports <t> [--udp]` (or `vps/t3`) lists TCP LISTEN sockets (plus unbound UDP
+with `--udp`) held by the terminal's process tree, with pid and process name
+(Linux/macOS; Windows: `unsupported`). While subscribed to events, a `ports`
+event (`{ports, added, removed}`) fires on changes (~2 s) — follow
+`hc events --terminal <t>` or poll `hc ports <t>` to wait for a dev server.
 
 A terminal started on another machine is a login there, like SSH: `who` and
 `last` show it. `hc get` reports `login: {host, written, line, how}`, or

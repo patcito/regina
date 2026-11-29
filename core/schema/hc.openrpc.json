@@ -590,6 +590,120 @@
         ],
         "type": "object"
       },
+      "ForwardAddResult": {
+        "properties": {
+          "connections": {
+            "description": "Connections being carried now.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created": {
+            "description": "False: it was already forwarded, and this is that forward.",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "The chosen loopback address, when one was specified.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local": {
+            "description": "The local loopback port.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "machine": {
+            "description": "The machine, by its name here.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The port there.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL of the local listener.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "local",
+          "url",
+          "machine",
+          "port",
+          "connections",
+          "created"
+        ],
+        "type": "object"
+      },
+      "ForwardListResult": {
+        "properties": {
+          "forwards": {
+            "description": "By local port.",
+            "items": {
+              "$ref": "#/components/schemas/ForwardView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "forwards"
+        ],
+        "type": "object"
+      },
+      "ForwardView": {
+        "properties": {
+          "connections": {
+            "description": "Connections being carried now.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "description": "The chosen loopback address, when one was specified.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local": {
+            "description": "The local loopback port.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "machine": {
+            "description": "The machine, by its name here.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The port there.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL of the local listener.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "local",
+          "url",
+          "machine",
+          "port",
+          "connections"
+        ],
+        "type": "object"
+      },
       "HelloResult": {
         "properties": {
           "client": {
@@ -619,6 +733,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "host_id": {
+            "description": "A hash of this host's identity (boot id on Linux, else machine id): two cores with the same one share a host and its loopback.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "keeps_running_after_logout": {
             "description": "True: systemd lingering is enabled; false: programs stop at last logout.\nNull: unsupported, not applicable or unknown.",
@@ -2083,7 +2204,7 @@
             "type": "integer"
           },
           "screen": {
-            "description": "\"exact\", or \"inexact\" after a core crash (older history may be missing).",
+            "description": "\"exact\", or \"inexact\" after a core crash or a lost parked screen (older history may be missing).",
             "type": "string"
           },
           "signal": {
@@ -2249,6 +2370,17 @@
             },
             "type": "object"
           },
+          "login": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Login"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its system login record (what `who` and `last` show), when one was\nwanted: terminals a core on another machine started, or every\nterminal with `login_records = \"all\"`."
+          },
           "name": {
             "type": [
               "string",
@@ -2402,6 +2534,27 @@
           "cols",
           "rows",
           "viewers"
+        ],
+        "type": "object"
+      },
+      "TunnelOpenResult": {
+        "properties": {
+          "channel": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "description": "The port our connection to it comes from, on this machine's loopback.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "channel",
+          "from"
         ],
         "type": "object"
       },
@@ -5830,7 +5983,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, name, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, name, size, foreground, ports, doc, and forward for subscribers that select nothing) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,
@@ -6173,6 +6326,229 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/RemoveResult"
+        }
+      }
+    },
+    {
+      "description": "Reach a port on a machine (`on`) from here: listen on 127.0.0.1:`local` (default the same number when free and the machine is not this host, else any free one) and carry each connection over the machine's line to its 127.0.0.1 (or ::1) `port`. Idempotent: an existing forward for that machine and port is returned with `created: false`. Lives as long as this core process. Emits `forward` events.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "taken"
+          },
+          "message": "taken"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "forward.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Keep this loopback address here and there: `localhost`, `127.0.0.1`\nor `::1`. The default listens on IPv4 here and accepts either there.",
+          "name": "host",
+          "required": false,
+          "schema": {
+            "description": "Keep this loopback address here and there: `localhost`, `127.0.0.1`\nor `::1`. The default listens on IPv4 here and accepts either there.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The port here (default: the same number when free and the machine is\nnot this host, else any free one).",
+          "name": "local",
+          "required": false,
+          "schema": {
+            "description": "The port here (default: the same number when free and the machine is\nnot this host, else any free one).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The machine whose port it is (see `hc machine ls`).",
+          "name": "on",
+          "required": true,
+          "schema": {
+            "description": "The machine whose port it is (see `hc machine ls`).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The port there, on its 127.0.0.1 (or ::1).",
+          "name": "port",
+          "required": true,
+          "schema": {
+            "description": "The port there, on its 127.0.0.1 (or ::1).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ForwardAddResult"
+        }
+      }
+    },
+    {
+      "description": "Forwards from here: local port, machine and port there, connections carried now.",
+      "errors": [],
+      "name": "forward.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ForwardListResult"
+        }
+      }
+    },
+    {
+      "description": "Stop a forward by its local port: it stops listening and its connections close.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "forward.rm",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The local port of the forward (see `hc forward ls`).",
+          "name": "local",
+          "required": true,
+          "schema": {
+            "description": "The local port of the forward (see `hc forward ls`).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ForwardView"
+        }
+      }
+    },
+    {
+      "description": "Between cores: connect to `port` on this machine's loopback and carry it on `channel` of this framed connection (DATA both ways, CREDIT grants; the end of one direction is an empty DATA from the caller or CLOSE `eof` from here; any other CLOSE ends it; a sender past its credit is closed).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_framed"
+          },
+          "message": "needs_framed"
+        }
+      ],
+      "name": "tunnel.open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The channel the caller carries it on, with the TUNNEL bit (1 << 31).",
+          "name": "channel",
+          "required": true,
+          "schema": {
+            "description": "The channel the caller carries it on, with the TUNNEL bit (1 << 31).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Only this loopback (`127.0.0.1` or `::1`); default: 127.0.0.1, else ::1.",
+          "name": "host",
+          "required": false,
+          "schema": {
+            "description": "Only this loopback (`127.0.0.1` or `::1`); default: 127.0.0.1, else ::1.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The port to reach on this machine's loopback.",
+          "name": "port",
+          "required": true,
+          "schema": {
+            "description": "The port to reach on this machine's loopback.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TunnelOpenResult"
         }
       }
     },
