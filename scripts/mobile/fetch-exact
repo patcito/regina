@@ -10,7 +10,7 @@
 # The pin lives in mobile/EXACT_SDK_PIN so a bump is a one-line, reviewable
 # change. EXACT_SDK_DIR overrides where the checkout goes.
 #
-# bun is run through safewrap when safewrap is on PATH (vm-ft rule); set
+# bun is run through safewrap when safewrap is on PATH; set
 # REGINA_NO_SAFEWRAP=1 to run it directly (CI, a Mac).
 set -euo pipefail
 

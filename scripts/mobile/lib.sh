@@ -39,22 +39,34 @@ need_file() {
   done
 }
 
+use_safewrap() { [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; }
+
 # Runs a command from mobile/ (so a sandbox that only sees the working
 # directory still sees mobile/libs and mobile/crates), under safewrap when the
 # machine has it unless REGINA_NO_SAFEWRAP=1. safewrap clears the environment,
-# so the variables to keep are passed as NAME=value through `env`.
+# so the variables to keep go through a private (0600) file under mobile/.build
+# that the sandboxed shell sources and deletes: never through the command line,
+# where any local user could read a password in the process list.
 # usage: in_mobile VAR1 VAR2 ... -- cmd args...
 in_mobile() {
-  local keep=() v
+  local keep=() v envfile status
   while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
     v="$1"; shift
-    [ -n "${!v:-}" ] && keep+=("$v=${!v}")
+    if [ -n "${!v:-}" ]; then keep+=("$v"); fi
   done
-  [ "${1:-}" = "--" ] && shift
-  if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
-    (cd "$MOBILE" && safewrap env "${keep[@]}" "$@")
+  if [ "${1:-}" = "--" ]; then shift; fi
+  if use_safewrap; then
+    mkdir -p "$MOBILE/.build"
+    envfile="$(mktemp "$MOBILE/.build/env.XXXXXX")"
+    for v in "${keep[@]}"; do printf 'export %s=%q\n' "$v" "${!v}"; done >"$envfile"
+    status=0
+    (cd "$MOBILE" && safewrap bash -c '. "$1" && rm -f -- "$1" && shift && exec "$@"' bash "$envfile" "$@") || status=$?
+    rm -f -- "$envfile"
+    return "$status"
   else
-    (cd "$MOBILE" && env "${keep[@]}" "$@")
+    # Outside a sandbox the variables are inherited; export them in case one
+    # was set but not exported by the caller.
+    (cd "$MOBILE" && for v in "${keep[@]}"; do export "${v?}"; done && exec "$@")
   fi
 }
 

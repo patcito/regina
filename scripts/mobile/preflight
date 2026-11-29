@@ -86,13 +86,14 @@ for p in "${PLATFORMS[@]}"; do
     ios) lib_targets+=(ios-arm64) ;;
   esac
 done
-if "$ROOT/scripts/build-mobile-libs.sh" --verify-only --target "$(IFS=,; echo "${lib_targets[*]}")" >/tmp/regina-preflight-libs.$$ 2>&1; then
+libs_log="$(mktemp)"
+if "$ROOT/scripts/build-mobile-libs.sh" --verify-only --target "$(IFS=,; echo "${lib_targets[*]}")" >"$libs_log" 2>&1; then
   ok "libghostty-vt: ${lib_targets[*]} built and verified"
 else
   bad "libghostty-vt: not built or not verified for ${lib_targets[*]} (scripts/build-mobile-libs.sh --target $(IFS=,; echo "${lib_targets[*]}")):"
-  sed 's/^/           /' /tmp/regina-preflight-libs.$$ | grep -E 'FAIL|missing' || true
+  sed 's/^/           /' "$libs_log" | grep -E 'FAIL|missing' || true
 fi
-rm -f "/tmp/regina-preflight-libs.$$"
+rm -f -- "$libs_log"
 
 for p in "${PLATFORMS[@]}"; do
   case "$p" in

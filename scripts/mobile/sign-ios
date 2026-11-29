@@ -47,6 +47,11 @@ done
 [ -f "$IPA" ] || die "$IPA does not exist"
 IPA="$(cd "$(dirname "$IPA")" && pwd)/$(basename "$IPA")"
 [ -n "$OUT" ] || OUT="${IPA%.ipa}-signed.ipa"
+# zip runs from inside the scratch directory, so a relative --out would land
+# there and be deleted with it.
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+[ -d "$(dirname "$OUT")" ] || die "$(dirname "$OUT") does not exist"
+[ "$OUT" != "$IPA" ] || die "--out must not overwrite the input"
 
 RCODESIGN="${RCODESIGN:-$(command -v rcodesign || true)}"
 [ -n "$RCODESIGN" ] || [ ! -x "$HOME/.local/bin/rcodesign" ] || RCODESIGN="$HOME/.local/bin/rcodesign"
@@ -124,10 +129,13 @@ verify() { # <signed .ipa> [<profile>]
   fi
 
   if "$RCODESIGN" print-signature-info "$app" >"$WORK/sig.txt" 2>&1; then
-    if grep -q "application-identifier" "$WORK/sig.txt" && grep -q -- "$id" "$WORK/sig.txt"; then
-      echo "ok   signature carries entitlements for $id"
+    # The signed entitlements must name the profile's own <team>.<bundle id>,
+    # not just mention the bundle id somewhere (the code signature's
+    # identifier always does).
+    if grep -q "application-identifier" "$WORK/sig.txt" && [ -n "${appid:-}" ] && grep -qF -- "$appid" "$WORK/sig.txt"; then
+      echo "ok   signature carries the entitlement application-identifier $appid"
     else
-      echo "FAIL signature has no application-identifier entitlement for $id"; fails=1
+      echo "FAIL signature has no application-identifier entitlement ${appid:+$appid }for $id"; fails=1
     fi
   else
     echo "FAIL rcodesign print-signature-info failed:"; sed 's/^/     /' "$WORK/sig.txt"; fails=1

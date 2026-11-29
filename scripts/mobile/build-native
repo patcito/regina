@@ -72,7 +72,23 @@ set_keys=0
 for v in "${key_vars[@]}"; do [ -n "${!v:-}" ] && set_keys=$((set_keys + 1)); done
 if [ "$PLATFORM" = android ]; then
   if [ "$set_keys" -ne 0 ] && [ "$set_keys" -ne 4 ]; then need_env "${key_vars[@]}"; fi
-  if [ "$BUNDLE" = 1 ]; then need_env "${key_vars[@]}"; need_file EXACT_KEYSTORE; fi
+  if [ "$BUNDLE" = 1 ]; then need_env "${key_vars[@]}"; fi
+  if [ "$set_keys" = 4 ]; then
+    need_file EXACT_KEYSTORE
+    EXACT_KEYSTORE="$(cd "$(dirname "$EXACT_KEYSTORE")" && pwd)/$(basename "$EXACT_KEYSTORE")"
+    # safewrap shows the build only mobile/: a keystore elsewhere would be
+    # missing inside it, so say so now rather than deep in Gradle.
+    if use_safewrap && [ "${EXACT_KEYSTORE#"$MOBILE"/}" = "$EXACT_KEYSTORE" ]; then
+      die "EXACT_KEYSTORE must be under $MOBILE (e.g. mobile/.build/, gitignored) when building under safewrap, or set REGINA_NO_SAFEWRAP=1"
+    fi
+  fi
+fi
+# The same holds for an Android SDK of your own.
+if [ "$PLATFORM" = android ] && [ -n "${REGINA_ANDROID_HOME:-}" ] && use_safewrap; then
+  case "$(cd "$REGINA_ANDROID_HOME" 2>/dev/null && pwd)" in
+    "$MOBILE"/*) ;;
+    *) die "REGINA_ANDROID_HOME must be under $MOBILE (e.g. mobile/.build/android-sdk) when building under safewrap" ;;
+  esac
 fi
 
 lib_targets=(host)
