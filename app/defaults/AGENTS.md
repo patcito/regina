@@ -732,6 +732,14 @@ The main ones:
   Shift+click with a selection moves its end to the clicked cell, keeping its start.
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
+  With a herdr-core that offers `deferred_history`, an attaching terminal shows its screen at
+  once and its last 2000 history lines arrive after it, newest first, each chunk above the
+  rows already there; scrolled to the top meanwhile, a "Loading history… n of N lines" line
+  says more is coming. Inserting history waits for the main screen, complete VT
+  sequences, selection drags, synchronized output and stored Kitty images. A
+  completed selection stays on its cells. Terminals on another
+  machine take the same path when every core on the way offers it; older cores
+  send the history with the first screen, as before.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`

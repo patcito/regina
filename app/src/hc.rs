@@ -20,9 +20,24 @@ pub const FOCUS: u8 = 4;
 pub const FACTS: u8 = 5;
 pub const AUTOMATIC_INPUT: u8 = 6;
 pub const INPUT_SEQ: u8 = 8;
+/// Deferred history (schema/README.md): the screen is shown, `lines` of history follow.
+pub const READY: u8 = 10;
+/// Deferred history: rows just above the ones sent before, oldest first.
+pub const HISTORY: u8 = 11;
+/// Deferred history: all of it was sent.
+pub const HISTORY_END: u8 = 12;
 
 pub enum Stream {
     Data(Vec<u8>),
+    /// Deferred history: the first paint (no history) is in; this many
+    /// history lines follow, newest chunk first.
+    Ready { lines: u32 },
+    /// Deferred history: `lines` rows made `cols` wide, oldest first, CRLF
+    /// between them; they go above every row the viewer has. `credit`: the
+    /// payload's size, owed back like DATA's.
+    History { lines: u32, cols: u16, vt: Vec<u8>, credit: usize },
+    /// Deferred history: done, `lines` sent in all.
+    HistoryEnd { lines: u32 },
     /// The core ended the stream; the payload says why (e.g. the program exited).
     Closed(Value),
     /// The connection to the core dropped. The program is most likely still
@@ -322,6 +337,35 @@ pub struct Attached {
     pub terminal: Value,
 }
 
+/// History shown with an attach: 2000 lines, sent after the screen (READY,
+/// HISTORY..., HISTORY_END) when the core offers `deferred_history`, so the
+/// terminal shows at once; an older core paints them first, as before.
+fn attach_params(hello: &Value, terminal: &str, cols: u16, rows: u16, display: Value) -> Value {
+    let mut params = json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display});
+    if has_feature(hello, "deferred_history") {
+        params["deferred_history"] = true.into();
+    }
+    params
+}
+
+/// READY, HISTORY and HISTORY_END payloads (all little-endian); None for
+/// another kind or a short payload.
+fn history_frame(kind: u8, payload: Vec<u8>) -> Option<Stream> {
+    let u32_at = |at: usize| payload.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u16_at = |at: usize| payload.get(at..at + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+    match kind {
+        // [cols u16][rows u16][lines u32]: the grid is the one asked for.
+        READY => Some(Stream::Ready { lines: u32_at(4)? }),
+        HISTORY => {
+            let (lines, cols) = (u32_at(0)?, u16_at(4)?);
+            let credit = payload.len();
+            Some(Stream::History { lines, cols, vt: payload[6..].to_vec(), credit })
+        }
+        HISTORY_END => Some(Stream::HistoryEnd { lines: u32_at(0)? }),
+        _ => None,
+    }
+}
+
 fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(&channel.to_le_bytes());
@@ -442,7 +486,10 @@ impl Core {
                 let item = match kind {
                     DATA => Stream::Data(payload),
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
-                    _ => continue,
+                    _ => match history_frame(kind, payload) {
+                        Some(item) => item,
+                        None => continue,
+                    },
                 };
                 let closing = matches!(item, Stream::Closed(_));
                 match r.streams.get(&channel) {
@@ -539,10 +586,7 @@ impl Core {
     }
 
     pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value) -> Result<Attached> {
-        let result = self.call(
-            "terminal.attach",
-            json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display}),
-        )?;
+        let result = self.call("terminal.attach", attach_params(&self.hello, terminal, cols, rows, display))?;
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("attach returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
@@ -680,6 +724,33 @@ pub fn test_rpc(reply: impl Fn(Value) -> Value + Send + 'static) -> Arc<Core> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_opts_into_deferred_history_only_when_the_core_offers_it() {
+        let new = json!({"features": ["automatic_input", "deferred_history"]});
+        let old = json!({"features": ["automatic_input"]});
+        assert_eq!(attach_params(&new, "t1", 80, 24, Value::Null)["deferred_history"], true);
+        assert!(attach_params(&old, "t1", 80, 24, Value::Null).get("deferred_history").is_none(), "old cores keep today's attach");
+        assert_eq!(attach_params(&old, "t1", 80, 24, Value::Null)["history"], 2000);
+        // A remote terminal asks the same; the relay forwards it only when the far core can.
+        assert_eq!(attach_params(&new, "vps/t7", 80, 24, Value::Null)["deferred_history"], true);
+    }
+
+    #[test]
+    fn history_frames_are_read_little_endian() {
+        let ready = [80u16.to_le_bytes().as_slice(), &24u16.to_le_bytes(), &1500u32.to_le_bytes()].concat();
+        assert!(matches!(history_frame(READY, ready), Some(Stream::Ready { lines: 1500 })));
+        let mut chunk = [3u32.to_le_bytes().as_slice(), &120u16.to_le_bytes()].concat();
+        chunk.extend(b"a\r\nb\r\nc");
+        match history_frame(HISTORY, chunk) {
+            Some(Stream::History { lines: 3, cols: 120, vt, credit: 13 }) => assert_eq!(vt, b"a\r\nb\r\nc"),
+            _ => panic!("history chunk"),
+        }
+        assert!(matches!(history_frame(HISTORY_END, 1500u32.to_le_bytes().to_vec()), Some(Stream::HistoryEnd { lines: 1500 })));
+        assert!(history_frame(READY, vec![0; 3]).is_none(), "short: skipped");
+        assert!(history_frame(HISTORY, vec![0; 5]).is_none());
+        assert!(history_frame(9, vec![0; 8]).is_none(), "other kinds are not history");
+    }
 
     #[test]
     fn startup_errors_keep_the_cores_message_and_recovery_hint() {

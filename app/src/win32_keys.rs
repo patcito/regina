@@ -8,7 +8,7 @@ const ON: &[u8] = b"\x1b[?9001h";
 const OFF: &[u8] = b"\x1b[?9001l";
 
 /// Whether the program asked, read from its output as it streams by.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Win32Input {
     pub on: bool,
     /// The end of the last write, for a request split across two.
