@@ -588,7 +588,7 @@ impl Core {
                 self.status_changed(st, id, crate::status::Change { status, root_report, ..Default::default() });
             }
             if spawning {
-                self.spawn_result(st, instance, id, Ok(h.pid));
+                self.spawn_result(st, instance, id, Ok((h.pid, None)));
             }
             match h.exit {
                 Some(exit) => exited.push((id, exit)),
@@ -723,7 +723,7 @@ impl Core {
                 proto::OUTPUT => self.output(&mut st, id, &payload),
                 proto::SPAWNED | proto::SPAWN_FAILED => {
                     let result = if kind == proto::SPAWNED {
-                        proto::parse::<proto::Spawned>(&payload).map(|s| s.pid).map_err(|e| e.to_string())
+                        proto::parse::<proto::Spawned>(&payload).map(|s| (s.pid, s.login)).map_err(|e| e.to_string())
                     } else {
                         Err(proto::parse::<proto::SpawnFailed>(&payload).map_or_else(|e| e.to_string(), |f| f.error))
                     };
@@ -759,14 +759,21 @@ impl Core {
         Ok(false)
     }
 
-    fn spawn_result(&self, st: &mut State, instance: &str, id: u32, result: Result<u32, String>) {
+    fn spawn_result(
+        &self,
+        st: &mut State,
+        instance: &str,
+        id: u32,
+        result: Result<(u32, Option<crate::terminals::Login>), String>,
+    ) {
         // Recorded here, on the thread that also handles exits, so `created`
         // always comes before `finished`.
         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
         let result = match (result, st.reg.terminals.get_mut(&id)) {
-            (Ok(pid), Some(t)) if t.is_live() => {
+            (Ok((pid, login)), Some(t)) if t.is_live() => {
                 let restarted = t.reason.is_some();
                 t.pid = Some(pid);
+                crate::terminals::Login::reported(&mut t.login, login);
                 if let Some(resume) = &mut t.resume {
                     resume.set_root(pid);
                 }

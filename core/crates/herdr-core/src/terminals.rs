@@ -143,6 +143,51 @@ pub struct Terminal {
     /// Machines (core ids) it started work on: they may call back to it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub afar: std::collections::BTreeSet<String>,
+    /// Its system login record (what `who` and `last` show), when one was
+    /// wanted: terminals a core on another machine started, or every
+    /// terminal with `login_records = "all"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
+}
+
+/// A terminal's system login record (utmp/wtmp), written like an SSH login.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+pub struct Login {
+    /// Where the login came from: the peer's IP for a direct (QUIC/TCP)
+    /// connection, else the name of the core that started it; empty for a
+    /// local terminal.
+    pub host: String,
+    /// Whether a login record was written.
+    pub written: bool,
+    /// The terminal line it names, like `pts/3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// How it was written: `utmp` (directly) or `utempter` (the system's setgid helper).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    /// Why none was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Login {
+    /// A login wanted from `host`, not yet answered by the holder.
+    pub fn wanted(host: String) -> Login {
+        Login { host, ..Default::default() }
+    }
+
+    /// What the holder reported for a wanted login (`slot`); a holder that says
+    /// nothing predates login records.
+    pub fn reported(slot: &mut Option<Login>, from_holder: Option<Login>) {
+        let Some(wanted) = slot else { return };
+        match from_holder {
+            Some(login) => *wanted = login,
+            None if !wanted.written && wanted.reason.is_none() => {
+                wanted.reason = Some("its holder did not report a login record (it predates them)".into());
+            }
+            None => {}
+        }
+    }
 }
 
 impl Terminal {
@@ -319,6 +364,7 @@ impl Registry {
                 paste_gap_ms: new.template.as_ref().and_then(|t| t.paste_gap_ms),
                 foreground: None,
                 afar: Default::default(),
+                login: None,
                 template: new.template.map(|t| t.name),
                 first_message: None,
                 holder: None,

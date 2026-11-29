@@ -214,6 +214,8 @@ pub struct Conn {
     pub repaints: std::sync::atomic::AtomicBool,
     /// Per-channel relayed input buffers & sequence translation offsets.
     relay_meta: std::sync::Mutex<std::collections::HashMap<u32, RelayViewerMeta>>,
+    /// The other end of a direct (QUIC/TCP) connection.
+    pub(crate) peer_addr: std::sync::OnceLock<std::net::SocketAddr>,
 }
 
 impl Conn {

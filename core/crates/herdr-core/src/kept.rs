@@ -205,9 +205,11 @@ impl Core {
             let _ = writeln!(io::stderr(), "core: kept terminals waiting for a holder: {e}");
             return;
         }
-        let (shell, restore_screen, resume_rules) = match crate::config::load(&self.paths.config).and_then(|settings| {
-            settings.shell().map(|shell| (shell, settings.restore_screen.unwrap_or(false), settings.resume_rules))
-        }) {
+        let (shell, restore_screen, resume_rules, login_records) = match crate::config::load(&self.paths.config)
+            .and_then(|settings| {
+                let restore = settings.restore_screen.unwrap_or(false);
+                settings.shell().map(|shell| (shell, restore, settings.resume_rules, settings.login_records))
+            }) {
             Ok(settings) => settings,
             Err(e) => {
                 let _ = writeln!(io::stderr(), "core: kept terminals waiting for a shell: {}", e.message);
@@ -274,7 +276,13 @@ impl Core {
             t.submit = None;
             t.stop = None;
             t.paste_gap_ms = None;
-            let spawn = proto::Spawn { argv: plan.argv, env, cwd: plan.cwd, cols: t.cols, rows: t.rows };
+            // A replacement shell is a new login from the same place.
+            if let Some(old) = t.login.take() {
+                let from = Some(old.host).filter(|h| !h.is_empty());
+                t.login = crate::config::login(login_records.as_deref(), from).unwrap_or_default();
+            }
+            let login = t.login.as_ref().filter(|l| l.reason.is_none()).map(|l| l.host.clone());
+            let spawn = proto::Spawn { argv: plan.argv, env, cwd: plan.cwd, cols: t.cols, rows: t.rows, login };
             let identity = t.identity.clone();
             if !restore_screen {
                 let _ = std::fs::remove_file(self.snapshot_path(id));

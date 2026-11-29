@@ -293,6 +293,11 @@ and process that opened or closed it. To wait for a dev server instead of
 sleeping: follow `hc events --terminal t3` until a `ports` event adds the port,
 or poll `hc ports t3`.
 
+A terminal started on another machine is a login there, like SSH: `who` and
+`last` show it. `hc get` reports `login: {host, written, line, how}`, or
+`written: false` with `reason` (no permission for utmp and no `utempter`
+helper, or `login_records = "off"` in that machine's config.toml).
+
 ## Status, recovery, and cleanup
 
 - State is `live` or `finished`. Status comes from the program's OSC 7501

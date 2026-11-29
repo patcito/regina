@@ -128,6 +128,33 @@ Ctrl+\ leaves an attached terminal without ending its program.
 Remote paths start at the remote user's home unless you set a working directory.
 Local paths start at your current folder. Prefer explicit remote paths.
 
+### Logins there
+
+A terminal another machine starts is a login on that machine, like one over
+SSH: `who` and `last` show it with its terminal line (`pts/3`) and where it
+came from (the peer's IP on a direct QUIC or TCP connection, otherwise the
+name of the core that dialed in). The record is marked logged out when its
+program exits. On Linux the core writes utmp and wtmp itself when it may (root
+or the `utmp` group); otherwise it asks the system's setgid `utempter` helper,
+as xterm and tmux do. macOS writes utmpx only for a core running as root.
+Without either, nothing is written and `hc get` says why in `login.reason`.
+
+Set it in that machine's config.toml:
+
+```toml
+login_records = "remote" # default: terminals another machine starts
+# login_records = "all"  # every terminal, local ones too (host empty)
+# login_records = "off"  # none; `hc get` still says so for remote terminals
+```
+
+Local terminals are not logins by default: an agent starting thirty helpers
+should not fill `who`. The terminal runs the account's login shell and its
+exported login settings (Linux, when the core started from SSH). Resource
+limits are the core's: every terminal inherits them. A core started by the
+systemd user manager or from an SSH login has the account's PAM limits
+(`pam_limits`, limits.conf) from that session; hc does not apply limits.conf
+itself, which needs root and a PAM session of its own.
+
 ## Commands and files without a terminal
 
 Use exec for a short command whose exact output you need:

@@ -344,6 +344,7 @@ impl TcpTlsServer {
                                 let (read, write) = tokio::io::split(stream);
                                 let wire_conn = Arc::new(Conn::default());
                                 let _ = wire_conn.arrived.set(("tls".into(), peer.to_string()));
+                                let _ = wire_conn.peer_addr.set(peer);
                                 if let Err(e) =
                                     crate::server::serve_framed_io(core, wire_conn, read, write, false).await
                                 {

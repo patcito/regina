@@ -865,6 +865,19 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
     params
 }
 
+/// Where a terminal started on `conn` logs in from, as sshd would put it: the
+/// IP of a direct connection, else the dialing core's name. None: this machine.
+pub fn login_host(core: &Core, conn: Option<&Arc<Conn>>) -> Option<String> {
+    let conn = conn?;
+    if let Some(addr) = conn.peer_addr.get() {
+        return Some(addr.ip().to_canonical().to_string());
+    }
+    let key = conn_key(conn);
+    let st = core.lock();
+    let (id, _) = st.peer_lines.iter().find(|(_, (k, _))| *k == key)?;
+    Some(st.peers.get(id).map_or_else(|| id.clone(), |p| p.name.clone()))
+}
+
 /// Whether `conn` is a core that dialed in.
 /// How the line to `m` runs now: quic, ssh or via; None while not connected.
 pub fn transport(st: &State, m: &Machine) -> Option<&'static str> {

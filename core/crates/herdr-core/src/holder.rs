@@ -39,6 +39,9 @@ struct Term {
     drains_since: Option<Instant>,
     /// Last reported PTY termios flags (bit 0 = ECHO, bit 1 = ICANON).
     termios_flags: Option<u8>,
+    /// Its login record as reported, and what closes it when the program exits.
+    login: Option<crate::terminals::Login>,
+    login_entry: Option<platform::LoginEntry>,
 }
 
 /// The connected core. Frames go out through its own writer thread: a core
@@ -384,7 +387,7 @@ impl Holder {
     fn spawn(self: &Arc<Self>, id: u32, spec: proto::Spawn) {
         let mut st = self.lock();
         if let Some(t) = st.terms.get(&id) {
-            let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid });
+            let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid, login: t.login.clone() });
             return self.to_core(&mut st, &frame);
         }
         if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
@@ -405,6 +408,13 @@ impl Holder {
             }
             Ok((reader, mut writer, pty, child)) => {
                 let pid = child.id();
+                let (login, login_entry) = match &spec.login {
+                    Some(host) => {
+                        let (login, entry) = platform::login_start(&pty, pid, host);
+                        (Some(login), entry)
+                    }
+                    None => (None, None),
+                };
                 let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
                     for bytes in queued {
@@ -428,12 +438,14 @@ impl Holder {
                         reader_done: false,
                         drains_since: Some(Instant::now()),
                         termios_flags: None,
+                        login: login.clone(),
+                        login_entry,
                     },
                 );
                 let (holder, waiter) = (self.clone(), self.clone());
                 std::thread::spawn(move || holder.pump(id, reader));
                 std::thread::spawn(move || waiter.reap(id, child));
-                proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
+                proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid, login })
             }
         };
         self.to_core(&mut st, &frame);
@@ -597,6 +609,15 @@ impl Holder {
         let exit = Exit { code, signal };
         let exited = Instant::now();
         let mut st = self.lock();
+        // Logged out as soon as the program is gone, like login(1).
+        if let Some(t) = st.terms.get_mut(&id)
+            && let Some(entry) = t.login_entry.take()
+        {
+            let pty = t.pty.clone();
+            drop(st);
+            platform::login_end(entry, &pty);
+            st = self.lock();
+        }
         while let Some(t) = st.terms.get(&id).filter(|t| !t.reader_done) {
             // Its output goes first: time a slow core holds the reader back doesn't count.
             let Some(since) = t.drains_since else {
@@ -677,6 +698,8 @@ mod tests {
                 reader_done: false,
                 drains_since: Some(Instant::now()),
                 termios_flags: None,
+                login: None,
+                login_entry: None,
             },
         );
         let holder = Arc::new(Holder {

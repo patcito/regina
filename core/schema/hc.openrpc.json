@@ -777,6 +777,45 @@
         ],
         "type": "object"
       },
+      "Login": {
+        "description": "A terminal's system login record (utmp/wtmp), written like an SSH login.",
+        "properties": {
+          "host": {
+            "description": "Where the login came from: the peer's IP for a direct (QUIC/TCP)\nconnection, else the name of the core that started it; empty for a\nlocal terminal.",
+            "type": "string"
+          },
+          "how": {
+            "description": "How it was written: `utmp` (directly) or `utempter` (the system's setgid helper).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "description": "The terminal line it names, like `pts/3`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why none was written.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "written": {
+            "description": "Whether a login record was written.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "host",
+          "written"
+        ],
+        "type": "object"
+      },
       "LoginSession": {
         "description": "The OS login a process inherited, rather than text restored from its environment.",
         "properties": {
@@ -1304,6 +1343,17 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "login": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Login"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its system login record (what `who` and `last` show), when one was\nwanted: terminals a core on another machine started, or every\nterminal with `login_records = \"all\"`."
           },
           "name": {
             "type": [
@@ -1833,6 +1883,17 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "login": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Login"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its system login record (what `who` and `last` show), when one was\nwanted: terminals a core on another machine started, or every\nterminal with `login_records = \"all\"`."
           },
           "name": {
             "type": [
