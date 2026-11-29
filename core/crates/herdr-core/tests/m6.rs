@@ -68,7 +68,7 @@ fn invalid_config_keeps_pending_parent_notes_responsive_and_uses_the_default_hol
         assert!(start.elapsed() >= Duration::from_millis(2400), "default draft hold was skipped");
         let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
         assert_eq!(log.matches("using delivery defaults").count(), 1, "{log}");
-        assert!(log.contains(setting), "{log}");
+        assert!(log.contains("invalid configuration at line 1"), "{log}");
     }
 }
 
