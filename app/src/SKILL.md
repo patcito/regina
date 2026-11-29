@@ -75,7 +75,7 @@ folder on that space's machine (default: the shown space; `--place right|down` s
 Without `--folder` it is the person's Go to folder prompt (Ctrl+Shift+G,
 Cmd+Shift+G on macOS), which lists that machine's folders as they type; from
 `do` it needs `--folder`.
-`hc machine ls` lists machines. Use `hc run --on vps ...`, `hc exec --on vps ...`
+`hc machine ls` lists machines; the person adds one with Add machine (the sidebar, Settings, or "Add a remote host" in the palette: `mod.open machine-add`). Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 
 `do` accepts `--key value` arguments (JSON for arrays/objects) or one JSON

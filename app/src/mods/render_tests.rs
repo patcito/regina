@@ -1791,3 +1791,36 @@ fn palette_offers_go_to_folder_with_its_key(cx: &mut TestAppContext) {
     assert!(tree.contains("text \"folder\"") && tree.contains("text \"Terminal\""), "{tree}");
     assert!(tree.contains("text \"ctrl\"") && tree.contains("text \"shift\"") && tree.contains("text \"g\""), "shows its Ctrl+Shift+G key: {tree}");
 }
+
+#[gpui::test]
+fn palette_offers_add_a_remote_host(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("appHome".into(), json!(staged.0.to_string_lossy()));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let home = staged.0.join("login-home");
+    std::fs::create_dir(&home).unwrap();
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-palette.json"))
+        .with_capabilities(capabilities_at(home, staged.0.clone(), true))
+        .with_host_module(module(values, calls.clone())).unwrap();
+    // Choosing it opens the shipped machine-add dialog.
+    let root = staged.wrapper("frame/palette", "this.query = 'remote host'; cx.spawn(async (cx) => { this.mods = await modPalettes(appHome()); this.go(this.rows()[0]?.e); });");
+    let wrapped = std::fs::read_to_string(root.join("main.js")).unwrap();
+    std::fs::write(root.join("main.js"), format!("import {{ modPalettes }} from './frame/palette/main.js'; import {{ appHome }} from 'herdr'; {wrapped}")).unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+    }).unwrap();
+    cx.run_until_parked();
+    window.update(cx, |_, window, cx| {
+        let tree = session.describe(window, cx).unwrap();
+        assert!(tree.contains("remote") && tree.contains("host"), "{tree}");
+        window.remove_window();
+    }).unwrap();
+    cx.run_until_parked();
+    let calls = calls.borrow();
+    assert!(calls.unexpected.is_empty(), "{:?}", calls.unexpected);
+    assert!(calls.effects.contains(&("run".into(), vec![json!("mod.open"), json!({"name":"machine-add"})])), "{:?}", calls.effects);
+}
