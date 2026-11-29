@@ -9,6 +9,7 @@ use ghostty_vt::{Facts, Terminal as Screen};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Parked {
@@ -42,8 +43,29 @@ pub struct Screens {
     since: HashMap<u32, Instant>,
     /// Unparked from a file that would not open: a blank screen stands in.
     damaged: HashSet<u32>,
-    vault: Vault,
+    /// Counts changes to each live screen, so a park sealed outside the lock
+    /// only lands if nothing touched the screen meanwhile.
+    changes: HashMap<u32, u64>,
+    vault: Arc<Vault>,
     dir: Option<PathBuf>,
+}
+
+/// A park in progress: the encoded snapshot, sealed to disk without the state lock.
+pub struct ParkJob {
+    id: u32,
+    change: u64,
+    raw: Vec<u8>,
+    facts: Facts,
+    size: (u16, u16),
+    path: PathBuf,
+    vault: Arc<Vault>,
+}
+
+impl ParkJob {
+    /// Compresses, encrypts and writes it: the slow part, done off the lock.
+    pub fn seal(&self) -> io::Result<u64> {
+        self.vault.seal(&self.path, |w| w.write_all(&self.raw))
+    }
 }
 
 impl Screens {
@@ -98,7 +120,11 @@ impl Screens {
         if let Some(s) = self.live.get(&id) {
             return Some(ScreenRef::Live(s));
         }
-        self.decode(id, history).ok().map(|s| ScreenRef::Decoded(Box::new(s)))
+        let p = self.parked.get(&id)?;
+        // A file gone or damaged reads as a blank screen of its size, never as no screen:
+        // the terminal is still live. Its next output unparks it and says it is inexact.
+        let screen = self.decode(id, history).unwrap_or_else(|_| Screen::with_facts(p.size.0, p.size.1, &p.facts));
+        Some(ScreenRef::Decoded(Box::new(screen)))
     }
 
     fn decode(&self, id: u32, history: Option<u64>) -> io::Result<Screen> {
@@ -110,17 +136,20 @@ impl Screens {
     /// The screen to change; a parked one is brought back first.
     pub fn get_mut(&mut self, id: &u32) -> Option<&mut Screen> {
         self.unpark(*id);
+        self.changed(*id);
         self.live.get_mut(id)
     }
 
     pub fn insert(&mut self, id: u32, screen: Screen) {
         self.forget(id);
+        self.changed(id);
         self.since.insert(id, Instant::now());
         self.live.insert(id, screen);
     }
 
     pub fn remove(&mut self, id: &u32) -> Option<Screen> {
         self.unpark(*id);
+        self.changes.remove(id);
         self.since.remove(id);
         self.damaged.remove(id);
         self.live.remove(id)
@@ -128,6 +157,9 @@ impl Screens {
 
     /// Live screens (parked ones stay on disk).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut Screen)> {
+        for n in self.changes.values_mut() {
+            *n += 1;
+        }
         self.live.iter_mut()
     }
 
@@ -135,22 +167,51 @@ impl Screens {
         self.since.get(&id).copied()
     }
 
-    /// Moves a live screen to disk and frees it. On any failure it stays live.
+    /// Moves a live screen to disk and frees it, all at once. On any failure it stays live.
     pub fn park(&mut self, id: u32) -> io::Result<u64> {
+        let job = self.begin_park(id)?;
+        let bytes = job.seal()?;
+        self.finish_park(job, bytes);
+        Ok(bytes)
+    }
+
+    /// Encodes a live screen for parking; it stays live until `finish_park`.
+    pub fn begin_park(&self, id: u32) -> io::Result<ParkJob> {
         let dir = self.dir.clone().ok_or_else(|| io::Error::other("no place to park"))?;
         let screen = self.live.get(&id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         crate::platform::private_dir(&dir)?;
-        let path = dir.join(format!("{}.park", crate::terminals::address(id)));
-        let bytes = self.vault.seal(&path, |w| {
-            let mut w = io::BufWriter::with_capacity(64 << 10, w);
-            screen.encode_to(&mut w)?;
-            w.flush()
-        })?;
-        let (facts, size) = (screen.facts(), screen.size());
-        self.live.remove(&id);
-        self.since.remove(&id);
-        self.parked.insert(id, Parked { facts, path, size, bytes });
-        Ok(bytes)
+        let mut raw = Vec::new();
+        screen.encode_to(&mut raw)?;
+        Ok(ParkJob {
+            id,
+            change: self.changes.get(&id).copied().unwrap_or(0),
+            raw,
+            facts: screen.facts(),
+            size: screen.size(),
+            path: dir.join(format!("{}.park", crate::terminals::address(id))),
+            vault: self.vault.clone(),
+        })
+    }
+
+    /// Frees the screen a sealed job holds, unless it changed (or went) since
+    /// `begin_park`: then the file is dropped and the screen stays live.
+    pub fn finish_park(&mut self, job: ParkJob, bytes: u64) -> bool {
+        let unchanged = self.live.contains_key(&job.id)
+            && !self.parked.contains_key(&job.id)
+            && self.changes.get(&job.id).copied().unwrap_or(0) == job.change;
+        if !unchanged {
+            let _ = std::fs::remove_file(&job.path);
+            return false;
+        }
+        self.live.remove(&job.id);
+        self.since.remove(&job.id);
+        let ParkJob { facts, path, size, .. } = job;
+        self.parked.insert(job.id, Parked { facts, path, size, bytes });
+        true
+    }
+
+    fn changed(&mut self, id: u32) {
+        *self.changes.entry(id).or_default() += 1;
     }
 
     /// Brings a parked screen back. `Some(false)`: its file would not open
@@ -168,6 +229,7 @@ impl Screens {
             self.damaged.insert(id);
             Screen::with_facts(p.size.0, p.size.1, &p.facts)
         });
+        self.changed(id);
         self.since.insert(id, Instant::now());
         self.live.insert(id, screen);
         Some(ok)
@@ -247,7 +309,10 @@ mod tests {
         let path = dir.join("t1.park");
         let file = std::fs::read(&path).unwrap();
         std::fs::write(&path, &file[..file.len() / 2]).unwrap(); // cut short, like a crash mid-write
-        assert!(s.get(&1).is_none());
+        let blank = s.view(1, None).expect("a damaged parked screen still reads, blank");
+        assert_eq!(blank.size(), (40, 5));
+        assert!(!blank.plain_text().contains("secret"));
+        drop(blank);
         assert_eq!(s.unpark(1), Some(false));
         assert!(s.take_damaged(1) && !s.take_damaged(1));
         let blank = s.live(&1).unwrap();
@@ -255,9 +320,40 @@ mod tests {
         assert!(!blank.plain_text().contains("secret"));
         // The same with another core's key.
         s.park(1).unwrap();
-        s.vault = Vault::default();
+        s.vault = std::sync::Arc::new(Vault::default());
         assert!(s.get_mut(&1).is_some());
         assert!(s.take_damaged(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_parked_file_that_is_gone_reads_as_a_blank_screen_not_as_no_screen() {
+        let (mut s, dir) = screens();
+        s.insert(1, full(50));
+        s.park(1).unwrap();
+        std::fs::remove_file(dir.join("t1.park")).unwrap();
+        // What key encoding and a first paint ask for: both used to find nothing and panic.
+        assert!(!s.get(&1).unwrap().dec_mode(2004));
+        assert_eq!(s.view(1, Some(100)).unwrap().screen_rows().len(), 5);
+        assert!(s.contains_key(&1));
+        assert_eq!(s.unpark(1), Some(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_park_sealed_off_the_lock_lands_only_if_the_screen_did_not_change() {
+        let (mut s, dir) = screens();
+        s.insert(1, full(50));
+        let job = s.begin_park(1).unwrap();
+        let bytes = job.seal().unwrap();
+        s.get_mut(&1).unwrap().write(b"printed meanwhile");
+        assert!(!s.finish_park(job, bytes), "it printed while sealing: stays live");
+        assert!(s.live(&1).unwrap().plain_text().contains("printed meanwhile"));
+        assert!(!dir.join("t1.park").exists(), "the stale file is dropped");
+        let job = s.begin_park(1).unwrap();
+        let bytes = job.seal().unwrap();
+        assert!(s.finish_park(job, bytes));
+        assert!(s.view(1, None).unwrap().plain_text().contains("printed meanwhile"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -163,3 +163,54 @@ fn a_viewer_with_new_colors_tells_a_parked_program_without_unparking_it() {
     touch(&s, "go");
     wait_until("its query answered with the new color", || input(&s).contains("rgb:ffff/ffff/ffff"));
 }
+
+#[test]
+fn keys_and_attach_on_a_parked_terminal_whose_file_is_gone_do_not_take_the_core_down() {
+    let s = Session::new();
+    config(&s, "park_after = 0.3\nheadless = \"80x24\"\n");
+    let t = run(&s, &["sh", "-c", &program(&s)]);
+    wait_until("ready", || text(&s, &t).contains("ready"));
+    let file = parked_file(&s, &t);
+    wait_until("parked", || file.exists());
+    std::fs::remove_file(&file).unwrap();
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    // Both used to find no screen and panic the core.
+    s.json(&["keys", &t, "x"]);
+    wait_until("the key arrived", || input(&s).ends_with('x'));
+    let mut watcher = Viewer::attach(&s, &t, 80, 24, json!({"observe": true, "history": 100}));
+    watcher.drain(Duration::from_millis(200));
+    assert_eq!(s.json(&["server", "status"])["pid"].as_i64(), Some(core), "the same core");
+    touch(&s, "go");
+    watcher.shows("after-park");
+    assert_eq!(get(&s, &t)["screen"], "inexact");
+}
+
+#[test]
+fn parking_a_batch_of_full_terminals_does_not_hold_up_another_terminals_output() {
+    let s = Session::new();
+    config(&s, "park_after = 0.5\nheadless = \"80x24\"\nhistory_mb = 20\n");
+    // Full scrollbacks that all go quiet at once, so one sweep parks them together.
+    let fill = script(
+        &s,
+        "i=0; while [ $i -lt 160000 ]; do echo \"line $i of a long build log with some text\"; i=$((i+1)); done; \
+         echo filled; w quiet; echo quiet; sleep 100",
+    );
+    let full: Vec<String> = (0..4).map(|_| run(&s, &["sh", "-c", &fill])).collect();
+    let ticker = run(&s, &["sh", "-c", "while :; do printf 'tick\\n'; sleep 0.02; done"]);
+    for t in &full {
+        wait_until_for("filled", Duration::from_secs(60), || text(&s, t).contains("filled"));
+    }
+    let mut v = Viewer::attach(&s, &ticker, 80, 24, json!({"observe": true}));
+    v.shows("tick");
+    touch(&s, "quiet");
+    let (mut last, mut worst) = (std::time::Instant::now(), Duration::ZERO);
+    let start = std::time::Instant::now();
+    while !full.iter().all(|t| parked_file(&s, t).exists()) {
+        assert!(start.elapsed() < Duration::from_secs(30), "the full terminals never parked");
+        if v.conn.read(Duration::from_millis(20)).is_some() {
+            worst = worst.max(last.elapsed());
+            last = std::time::Instant::now();
+        }
+    }
+    assert!(worst < Duration::from_millis(100), "the ticker's output waited {worst:?} while others parked");
+}

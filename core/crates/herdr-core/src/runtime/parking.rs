@@ -38,13 +38,35 @@ impl Core {
                 st.reg.terminals.keys().copied().filter(|&id| parkable(&st, id, after, now)).collect()
             };
             for id in due {
-                let mut st = self.lock();
-                if !parkable(&st, id, after, Instant::now()) {
-                    continue;
+                // Under the lock only to encode (libghostty's part); compressing,
+                // sealing and writing run off it, and the runtime gets a turn between
+                // terminals, so a batch never holds up typing or output elsewhere.
+                let job = {
+                    let st = self.lock();
+                    if !parkable(&st, id, after, Instant::now()) {
+                        continue;
+                    }
+                    st.screens.begin_park(id)
+                };
+                let sealed = match job {
+                    Ok(job) => tokio::task::spawn_blocking(move || {
+                        let sealed = job.seal();
+                        (job, sealed)
+                    })
+                    .await
+                    .map_err(std::io::Error::other),
+                    Err(e) => Err(e),
+                };
+                match sealed {
+                    Ok((job, Ok(bytes))) => {
+                        // Printed, resized or recolored meanwhile: it stays live, the file goes.
+                        self.lock().screens.finish_park(job, bytes);
+                    }
+                    Ok((_, Err(e))) | Err(e) => {
+                        let _ = writeln!(std::io::stderr(), "core: cannot park {}: {e}", crate::terminals::address(id));
+                    }
                 }
-                if let Err(e) = st.screens.park(id) {
-                    let _ = writeln!(std::io::stderr(), "core: cannot park {}: {e}", crate::terminals::address(id));
-                }
+                tokio::task::yield_now().await;
             }
         }
     }
