@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod stages;
+
 /// Raw bytes one read gives or one write takes (inline in one message).
 pub const MAX_BYTES: usize = 8 << 20;
 /// Files read whole for read and edit.
@@ -265,74 +267,78 @@ fn modified_ms(meta: &std::fs::Metadata) -> u64 {
     since.map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Pieces of a write to this file nobody added to for this long were given up:
-/// their copy failed where its abort could not reach (a line gone, a core gone).
-const STALE: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Removes given-up pieces beside `name` (`.<name>.<hex>.hc`), so failed
-/// copies cannot pile up: a live copy adds a piece far more often than STALE.
-fn forget_stale(dir: &Path, name: &str, keep: &Path) {
-    let (start, end) = (format!(".{name}."), ".hc");
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        let hex = file.strip_prefix(&start).and_then(|f| f.strip_suffix(end)).unwrap_or_default();
-        let idle = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
-        if entry.path() != keep && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) && idle > Some(STALE) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-pub fn write_bytes(p: FileWriteBytesParams, from_afar: bool) -> Result<FileResult, RpcError> {
+pub fn write_bytes(state: &Path, p: FileWriteBytesParams, from_afar: bool) -> Result<FileResult, RpcError> {
     use std::io::Write;
     if !crate::put::valid_handle(&p.transfer) {
         return Err(RpcError::invalid_params("transfer: 16 to 64 hex characters"));
     }
     let path = through_links(&resolve(&p.at, from_afar));
     let dir = path.parent().ok_or_else(|| RpcError::invalid_params("a file, not a folder"))?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let part = dir.join(format!(".{name}.{}.hc", p.transfer));
-    if p.abort {
-        let _ = std::fs::remove_file(&part);
-        return Ok(FileResult { path: path.display().to_string(), bytes: 0 });
-    }
+    let record = stages::record(state, &p.transfer);
     let bytes = crate::put::decode(&p.data).ok_or_else(|| RpcError::invalid_params("data is not base64"))?;
     if bytes.len() > MAX_PIECE {
         return Err(RpcError::invalid_params(format!("at most {} MB per piece", MAX_PIECE >> 20)));
     }
-    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
-    if p.offset == 0 {
-        forget_stale(dir, &name, &part);
+
+    let _guard = stages::WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let old = stages::load(&record).map_err(|e| io(&record, e))?;
+    if old.as_ref().is_some_and(|stage| stage.target != path) {
+        return Err(RpcError::invalid_params("transfer belongs to another destination"));
     }
-    let had = std::fs::metadata(&part).map_or(0, |m| m.len());
-    if p.offset != 0 && p.offset != had {
-        return Err(RpcError::invalid_params(format!("offset {}: {had} bytes came so far", p.offset)));
-    }
-    let mode = std::fs::metadata(&path).ok().map(|m| m.permissions());
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true);
-    if p.offset == 0 {
-        open.truncate(true);
-    } else {
-        open.append(true);
-    }
-    // Others never see the new content before it has the old file's mode.
-    #[cfg(unix)]
-    if mode.is_some() {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    }
-    let written = open.open(&part).and_then(|mut f| f.write_all(&bytes));
-    let done = written.and_then(|()| match p.last {
-        true => {
-            mode.map_or(Ok(()), |m| std::fs::set_permissions(&part, m)).and_then(|()| std::fs::rename(&part, &path))
+    if p.abort || p.offset == 0 {
+        if let Some(stage) = old.as_ref() {
+            stages::remove(&record, stage).map_err(|e| io(&path, e))?;
         }
-        false => Ok(()),
+        if p.abort {
+            return Ok(FileResult { path: path.display().to_string(), bytes: 0 });
+        }
+    }
+
+    let (stage, mut file) = if p.offset == 0 {
+        std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+        stages::start(&record, &path).map_err(|e| io(&path, e))?
+    } else {
+        let stage =
+            old.ok_or_else(|| RpcError::invalid_params("copy is no longer in progress; start from offset 0"))?;
+        let file = std::fs::OpenOptions::new().append(true).open(&stage.part).map_err(|e| io(&path, e))?;
+        let had = file.metadata().map_err(|e| io(&path, e))?.len();
+        if p.offset != had {
+            return Err(RpcError::invalid_params(format!("offset {}: {had} bytes came so far", p.offset)));
+        }
+        (stage, file)
+    };
+
+    let written = file.write_all(&bytes);
+    drop(file);
+    let done = written.and_then(|()| {
+        if !p.last {
+            return Ok(());
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            std::fs::set_permissions(&stage.part, meta.permissions())?;
+        }
+        std::fs::rename(&stage.part, &path)?;
+        // The copy is already committed. A stale record is harmless and
+        // the sweeper will remove it even if this removal fails.
+        let _ = std::fs::remove_file(&record);
+        Ok(())
     });
     if let Err(e) = done {
-        let _ = std::fs::remove_file(&part);
+        let _ = stages::remove(&record, &stage);
         return Err(io(&path, e));
     }
     Ok(FileResult { path: path.display().to_string(), bytes: (p.offset as usize) + bytes.len() })
+}
+
+pub(crate) async fn sweep_copies(core: std::sync::Arc<crate::runtime::Core>) {
+    let state = core.paths.state.clone();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let idle = stages::IDLE.max(core.settings().machine_timeout());
+        let cutoff = std::time::SystemTime::now().checked_sub(idle).unwrap_or(std::time::UNIX_EPOCH);
+        let state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || stages::sweep(&state, Some(cutoff))).await;
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +383,7 @@ mod tests {
     fn writes_in_pieces_land_whole_at_the_last_and_take_only_the_next_offset() {
         let dir = crate::test_tmp().join(format!("hc-bytes-{}", crate::platform::random_hex()));
         let file = dir.join("out.bin");
+        let state = dir.join("state");
         let piece = |offset: u64, data: &[u8], last: bool, abort: bool| FileWriteBytesParams {
             at: FileAt { path: file.display().to_string(), on: None, cwd: None },
             transfer: "0123456789abcdef".into(),
@@ -385,15 +392,16 @@ mod tests {
             last,
             abort,
         };
-        assert_eq!(write_bytes(piece(0, b"ab", false, false), false).unwrap().bytes, 2);
+        assert_eq!(write_bytes(&state, piece(0, b"ab", false, false), false).unwrap().bytes, 2);
         assert!(!file.exists(), "nothing lands before the last piece");
-        let e = write_bytes(piece(5, b"x", false, false), false).err().unwrap();
+        let e = write_bytes(&state, piece(5, b"x", false, false), false).err().unwrap();
         assert_eq!(e.message, "offset 5: 2 bytes came so far");
-        write_bytes(piece(2, b"cd", true, false), false).unwrap();
+        write_bytes(&state, piece(2, b"cd", true, false), false).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"abcd");
-        write_bytes(piece(0, b"zz", false, false), false).unwrap();
-        write_bytes(piece(0, b"", false, true), false).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "abort removed the pieces");
+        write_bytes(&state, piece(0, b"zz", false, false), false).unwrap();
+        write_bytes(&state, piece(0, b"", false, true), false).unwrap();
+        assert_eq!(std::fs::read_dir(state.join("file-copies")).unwrap().count(), 0, "abort removed the record");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "abort removed the pieces");
         assert_eq!(std::fs::read(&file).unwrap(), b"abcd", "and left the file as it was");
         let r =
             read_bytes(FileReadBytesParams { at: piece(0, b"", false, false).at, offset: 1, limit: Some(2) }, false);
@@ -403,31 +411,43 @@ mod tests {
     }
 
     #[test]
-    fn a_new_write_forgets_pieces_of_writes_given_up_beside_it() {
+    fn cleanup_recovers_interrupted_copies_without_treating_other_files_as_stages() {
         let dir = crate::test_tmp().join(format!("hc-stale-{}", crate::platform::random_hex()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
-        let given_up = dir.join(".out.bin.aaaaaaaaaaaaaaaa.hc");
-        let live = dir.join(".out.bin.bbbbbbbbbbbbbbbb.hc");
-        let other = dir.join(".other.bin.cccccccccccccccc.hc");
-        for f in [&given_up, &live, &other] {
-            std::fs::write(f, b"piece").unwrap();
-        }
-        for f in [&given_up, &other] {
-            std::fs::File::options().write(true).open(f).unwrap().set_modified(old).unwrap();
-        }
-        let p = FileWriteBytesParams {
-            at: FileAt { path: dir.join("out.bin").display().to_string(), on: None, cwd: None },
-            transfer: "0123456789abcdef".into(),
+        let state = dir.join("state");
+        let dest = dir.join("output");
+        std::fs::create_dir_all(&dest).unwrap();
+        let unrelated = dest.join(".out.bin.aaaaaaaaaaaaaaaa.hc");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let piece = |name: &str, transfer: &str| FileWriteBytesParams {
+            at: FileAt { path: dest.join(name).display().to_string(), on: None, cwd: None },
+            transfer: transfer.into(),
             offset: 0,
-            data: crate::put::encode(b"new"),
+            data: crate::put::encode(b"piece"),
             last: false,
             abort: false,
         };
-        write_bytes(p, false).unwrap();
-        assert!(!given_up.exists(), "a write given up a while ago is forgotten");
-        assert!(live.exists(), "one still being written is not");
-        assert!(other.exists(), "nor another file's");
+        let lost = "0123456789abcdef";
+        let active = "fedcba9876543210";
+        write_bytes(&state, piece("out.bin", lost), false).unwrap();
+        write_bytes(&state, piece("elsewhere.bin", active), false).unwrap();
+        let lost_record = stages::record(&state, lost);
+        let active_record = stages::record(&state, active);
+        let lost_file = stages::load(&lost_record).unwrap().unwrap().part;
+        let active_file = stages::load(&active_record).unwrap().unwrap().part;
+        let now = std::time::SystemTime::now();
+        let old = now - stages::IDLE * 2;
+        for f in [&lost_file, &unrelated] {
+            std::fs::File::options().write(true).open(f).unwrap().set_modified(old).unwrap();
+        }
+        stages::sweep(&state, Some(now - stages::IDLE));
+        assert!(!lost_file.exists() && !lost_record.exists());
+        assert!(active_file.exists() && active_record.exists());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+
+        stages::sweep(&state, None); // a daemon restart
+        assert!(!active_file.exists() && !active_record.exists());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        assert!(!dest.join("out.bin").exists() && !dest.join("elsewhere.bin").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

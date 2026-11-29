@@ -568,7 +568,8 @@ async fn file_read_bytes(
 
 async fn file_write_bytes(core: Ctx<'_>, p: crate::files::FileWriteBytesParams) -> Result<FileResult, RpcError> {
     let afar = from_afar(core);
-    blocking(move || crate::files::write_bytes(p, afar)).await
+    let state = core.paths.state.clone();
+    blocking(move || crate::files::write_bytes(&state, p, afar)).await
 }
 
 async fn file_write(core: Ctx<'_>, p: FileWriteParams) -> Result<FileResult, RpcError> {

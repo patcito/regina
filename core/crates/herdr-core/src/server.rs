@@ -97,6 +97,7 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(core.clone().watch_ports());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
+        tokio::spawn(crate::files::sweep_copies(core.clone()));
         let term = platform::termination();
         tokio::pin!(term);
         loop {

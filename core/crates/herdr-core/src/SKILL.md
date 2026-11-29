@@ -284,8 +284,8 @@ whole or not at all, keeps an existing file's mode, and fails with `changed`
 if the source changes while it is copied. A `cp` side is `machine:path` (as with
 scp, one-letter names too) or a path here; write `./a:b` for a local name with a
 colon. On Windows `C:\x` is a drive unless a machine is called `C`. Pieces of a
-copy that failed where its cleanup could not reach are removed by the next
-copy to that file once idle for a minute.
+copy that failed where its cleanup could not reach are removed on restart
+or after ten minutes of inactivity (longer if configured for slow links).
 
 ### Ports a terminal listens on
 

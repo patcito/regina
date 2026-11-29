@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use serde_json::json;
 
 /// Bytes no text reader would pass: every value, over several 1 MB pieces.
 fn binary() -> Vec<u8> {
@@ -19,7 +20,7 @@ fn with_rohan() -> (Session, Session) {
 
 fn leftovers(dir: &std::path::Path) -> Vec<String> {
     let names = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
-    names.filter(|n| n.ends_with(".hc")).collect()
+    names.filter(|n| n.ends_with(".hc") || n.starts_with(".hc-copy-")).collect()
 }
 
 #[test]
@@ -90,4 +91,25 @@ fn cp_reaches_a_machine_with_a_one_letter_name() {
     s.json(&["cp", &format!("r:{}", rohan.root.join("report.bin").display()), &format!("{}/", down.display())]);
     assert!(std::fs::read(down.join("report.bin")).unwrap() == binary(), "copied from r, not a local r: path");
     assert!(!s.root.join("r:").exists() && !down.join("r:").exists());
+}
+
+#[test]
+fn the_destination_cleans_up_an_interrupted_copy_on_restart() {
+    let s = Session::new();
+    let target = s.root.join("report.bin");
+    let unrelated = s.root.join(".report.bin.aaaaaaaaaaaaaaaa.hc");
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::write(&unrelated, b"mine").unwrap();
+    s.json(&["server", "status"]);
+    let params = json!({"path": target, "transfer": "0123456789abcdef", "data": "bmV3"});
+    let start = s.connect().call(1, "file.write_bytes", params);
+    assert_eq!(start["result"]["bytes"], 3, "{start}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert_eq!(leftovers(&s.root).len(), 2, "three bytes were staged");
+
+    assert!(s.hc(&["server", "stop"]).status.success());
+    s.json(&["server", "status"]);
+    assert_eq!(leftovers(&s.root), vec![".report.bin.aaaaaaaaaaaaaaaa.hc"]);
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
 }

@@ -38,18 +38,18 @@ async fn on(core: &Call<'_>, at: &FileAt, method: &str, mut params: Value) -> Re
     }
     match crate::remote::route(core, method, &params)? {
         Some((to, params)) => crate::remote::forward_to(core, &to, method, params).await,
-        None => here(method, params).await,
+        None => here(core.paths.state.clone(), method, params).await,
     }
 }
 
-async fn here(method: &str, params: Value) -> Result<Value, RpcError> {
+async fn here(state: std::path::PathBuf, method: &str, params: Value) -> Result<Value, RpcError> {
     let method = method.to_string();
     let run = move || {
         match method.as_str() {
             "file.read_bytes" => {
                 serde_json::to_value(crate::files::read_bytes(crate::rpc::parse_params(params)?, false)?)
             }
-            _ => serde_json::to_value(crate::files::write_bytes(crate::rpc::parse_params(params)?, false)?),
+            _ => serde_json::to_value(crate::files::write_bytes(&state, crate::rpc::parse_params(params)?, false)?),
         }
         .map_err(|e| RpcError::internal(e.to_string()))
     };
