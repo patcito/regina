@@ -48,7 +48,7 @@ pub struct Terminal {
     pub reason: Option<String>,
     pub created_ms: u64,
     pub finished_ms: Option<u64>,
-    /// "exact", or "inexact" after a core crash (older history may be missing).
+    /// "exact", or "inexact" after a core crash or a lost parked screen (older history may be missing).
     pub screen: String,
     pub cols: u16,
     pub rows: u16,

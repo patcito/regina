@@ -27,6 +27,9 @@ pub struct Config {
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 5).
     pub history_mb: Option<f64>,
+    /// Seconds a terminal prints nothing before its screen moves to disk (default 60); 0 disables it.
+    #[serde(default, deserialize_with = "seconds")]
+    pub park_after: Option<Duration>,
     /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
     /// Where the core listens (default under $XDG_RUNTIME_DIR). `HC_SOCKET` wins.
@@ -122,6 +125,10 @@ impl Config {
 
     pub fn machine_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64(self.machine_timeout.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(30.0))
+    }
+
+    pub fn park_after(&self) -> Option<Duration> {
+        Some(self.park_after.unwrap_or(Duration::from_secs(60))).filter(|d| !d.is_zero())
     }
 
     pub fn history_bytes(&self) -> usize {
@@ -241,6 +248,15 @@ mod tests {
                 assert!(toml::from_str::<Config>(&format!("{setting} = {value}")).is_err());
             }
         }
+    }
+
+    #[test]
+    fn terminals_park_after_a_minute_unless_set_and_zero_turns_it_off() {
+        let park = |toml: &str| toml::from_str::<Config>(toml).unwrap().park_after();
+        assert_eq!(park(""), Some(Duration::from_secs(60)));
+        assert_eq!(park("park_after = 1.5"), Some(Duration::from_millis(1500)));
+        assert_eq!(park("park_after = 0"), None);
+        assert!(toml::from_str::<Config>("park_after = nan").is_err());
     }
 
     #[test]

@@ -1545,7 +1545,7 @@
             "type": "integer"
           },
           "screen": {
-            "description": "\"exact\", or \"inexact\" after a core crash (older history may be missing).",
+            "description": "\"exact\", or \"inexact\" after a core crash or a lost parked screen (older history may be missing).",
             "type": "string"
           },
           "signal": {
@@ -2310,7 +2310,7 @@
             "type": "integer"
           },
           "screen": {
-            "description": "\"exact\", or \"inexact\" after a core crash (older history may be missing).",
+            "description": "\"exact\", or \"inexact\" after a core crash or a lost parked screen (older history may be missing).",
             "type": "string"
           },
           "signal": {

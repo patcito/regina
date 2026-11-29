@@ -17,8 +17,11 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, oneshot};
 
+mod parking;
 mod persistence;
+mod screens;
 use persistence::RegistryWriter;
+pub use screens::{ScreenRef, Screens};
 
 pub struct Core {
     pub info: CoreInfo,
@@ -53,7 +56,7 @@ pub struct State {
     pub(crate) port_listeners: HashMap<u32, Vec<crate::ports::Listener>>,
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
-    pub screens: HashMap<u32, Screen>,
+    pub screens: Screens,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
     pub image_deadlines: HashMap<u32, (u64, tokio::time::Instant)>,
@@ -198,6 +201,8 @@ impl Core {
             Default::default()
         });
         std::fs::create_dir_all(paths.state.join("screens"))?;
+        let mut screens = Screens::default();
+        screens.set_dir(paths.state.join("parked"));
         let machines = read_state(&paths.state.join("machines.json"))?;
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -209,7 +214,7 @@ impl Core {
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
+            state: Mutex::new(State { reg, docs, machines, peers, screens, ..Default::default() }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),
@@ -887,17 +892,6 @@ impl Core {
         }
     }
 
-    /// The screen text of a live or finished terminal.
-    pub fn screen_text(&self, st: &State, id: u32) -> Option<String> {
-        match st.screens.get(&id) {
-            Some(screen) => Some(screen.plain_text()),
-            None => std::fs::read(self.snapshot_path(id))
-                .ok()
-                .and_then(|bytes| Screen::restore(&bytes, self.history_bytes()))
-                .map(|s| s.plain_text()),
-        }
-    }
-
     pub fn remove(&self, st: &mut State, id: u32) {
         self.ports_ended(st, id);
         // Gone before it is announced: a fresh snapshot for a subscriber that
@@ -1073,6 +1067,10 @@ impl Core {
                 if let Some(snapshot) = screen.snapshot() {
                     let _ = write_atomic(&self.snapshot_path(*id), &snapshot);
                 }
+            }
+            let parked: Vec<u32> = screens.parked().map(|(id, _)| *id).collect();
+            for id in parked {
+                let _ = screens.export(id, &self.snapshot_path(id));
             }
             self.save(&st);
         }

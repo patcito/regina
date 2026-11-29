@@ -935,5 +935,8 @@ fn alloc_call(f: impl FnOnce(*mut *mut u8, *mut usize) -> i32) -> Option<Vec<u8>
     Some(bytes)
 }
 
+mod snapshot;
+pub use snapshot::Facts;
+
 #[cfg(test)]
 mod tests;

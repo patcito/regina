@@ -523,7 +523,7 @@ impl Core {
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 // A template may say how its agent submits (default: Enter after 200 ms).
                 let submit = match &t.submit {
-                    Some(key) => crate::keys::encode(screen, key)?,
+                    Some(key) => crate::keys::encode(&screen, key)?,
                     None => b"\r".to_vec(),
                 };
                 let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
@@ -583,7 +583,7 @@ impl Core {
             let screen = st.screens.get(&id).expect("live terminal has a screen");
             let mut steps = Vec::new();
             for name in names {
-                let bytes = crate::keys::encode(screen, name)?;
+                let bytes = crate::keys::encode(&screen, name)?;
                 let mut key = Gate::default();
                 key.track(&bytes, None);
                 steps.push(if key.draft_ended { Step::EndDraft(bytes) } else { Step::Write(bytes) });
@@ -624,7 +624,7 @@ impl Core {
                 let default = if reported { "esc" } else { "ctrl+c" };
                 let key = t.stop.clone().unwrap_or_else(|| default.into());
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
-                let bytes = crate::keys::encode(screen, &key)?;
+                let bytes = crate::keys::encode(&screen, &key)?;
                 Ok((key, vec![Step::Write(bytes)]))
             })
             .await?;
