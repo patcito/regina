@@ -682,7 +682,8 @@ The main ones:
   `terminal.download {path?, terminal?}` (Download a file… in the palette: copies a file from the
   terminal's machine, default the focused terminal's, into this computer's Downloads folder through
   herdr-core, like `hc cp vps:/path ~/Downloads/`, never replacing a file there (a second
-  `report.pdf` becomes `report (1).pdf`; links are not written through); a relative path starts at that terminal's folder,
+  `report.pdf` becomes `report (1).pdf`). Completed files are published atomically and
+  require a Downloads filesystem that supports hard links. A relative path starts at that terminal's folder,
   `~/` at that machine's home; without `path` it asks the person, offering selected text that
   looks like a path; toasts say when it starts and where it landed; scripts must pass `path`;
   a terminal on this computer fails: its files are already here),
