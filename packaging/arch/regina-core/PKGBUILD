@@ -1,15 +1,15 @@
 # Maintainer: Patrick Aljord <patcito@gmail.com>
 pkgname=regina-core
-pkgver=0.1.26
+pkgver=0.1.27
 pkgrel=1
-pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / rc, hc kept as an alias)"
+pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / rgn, hc kept as an alias)"
 arch=('x86_64')
 url="https://github.com/patcito/regina"
 license=('Apache-2.0')
 provides=('herdr-core')
 conflicts=('herdr-core' 'regina-core-bin')
 # The CLI's name: change it here only.
-_cli=rc
+_cli=rgn
 _legacy_cli=hc
 options=('!strip' '!debug')
 source=("herdr-core-linux-x86_64.tar.gz::https://github.com/patcito/regina/releases/download/v${pkgver}/herdr-core-linux-x86_64.tar.gz")

@@ -174,7 +174,7 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     for _ in 0..50 {
         let h = unsafe {
             // Identification only: whoever serves this name can't act as us
-            // (a fake core can't borrow an elevated rc's rights).
+            // (a fake core can't borrow an elevated rgn's rights).
             let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
             CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut())
         };
@@ -193,7 +193,7 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
 /// Who may open our pipes: this account and SYSTEM (the default also lets
 /// everyone read, and names Administrators as owner when elevated). The
 /// integrity label keeps lower processes out: an unelevated program can't
-/// drive an elevated rc.
+/// drive an elevated rgn.
 fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
     use windows_sys::Win32::Security::Authorization::*;
     use windows_sys::Win32::Security::*;
@@ -272,13 +272,13 @@ pub fn connect_error(error: &io::Error, existing_only: bool) -> Option<crate::rp
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core exists but this process cannot access its pipe: {error}"),
-            "if it was started elevated or over SSH, stop it with 'rc server stop' in an elevated terminal on that Windows machine, then open Herdr or run 'rc server start' in a normal desktop terminal",
+            "if it was started elevated or over SSH, stop it with 'rgn server stop' in an elevated terminal on that Windows machine, then open Herdr or run 'rgn server start' in a normal desktop terminal",
         ))
     } else if existing_only {
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core is not reachable: {error}"),
-            "open Herdr on that Windows machine, or run 'rc server start' there",
+            "open Herdr on that Windows machine, or run 'rgn server start' there",
         ))
     } else {
         None
@@ -438,9 +438,9 @@ const RELEASE: [&str; 3] = ["herdr-core.exe", r"conpty\conpty.dll", r"conpty\x64
 /// is. Windows won't overwrite a running file but will rename one: every
 /// file is staged and checked first, then each old one is moved aside and
 /// the new one moved in; any failure moves everything back. Moved-aside
-/// files go on the next update. `rc.exe` and `hc.exe`, each if it is a link
+/// files go on the next update. `rgn.exe` and `hc.exe`, each if it is a link
 /// to herdr-core.exe, are linked to the new one; an install from before the
-/// rename, with only `hc.exe` linked, gets `rc.exe` too.
+/// rename, with only `hc.exe` linked, gets `rgn.exe` too.
 pub fn swap_in(from: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io::Result<()> {
     let dir = dest.parent().ok_or_else(|| io::Error::other("no folder"))?;
     let src = from.parent().ok_or_else(|| io::Error::other("no folder"))?;
@@ -651,7 +651,7 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
             if std::env::var_os("SSH_CONNECTION").is_some() && job_kills_on_close() {
                 DeleteProcThreadAttributeList(list);
                 return Err(io::Error::other(
-                    "this ssh session ends everything it started when you log out, and won't let rc leave: start rc once outside ssh (rc server start in a local terminal), then ssh in",
+                    "this ssh session ends everything it started when you log out, and won't let rgn leave: start rgn once outside ssh (rgn server start in a local terminal), then ssh in",
                 ));
             }
             started = start(flags);
@@ -764,7 +764,7 @@ struct ConPty {
     close: ClosePc,
 }
 
-/// The ConPTY shipped beside rc (`conpty\conpty.dll`): Windows' own drops
+/// The ConPTY shipped beside rgn (`conpty\conpty.dll`): Windows' own drops
 /// input escape sequences agents answer with. Windows' own if none is there.
 /// A broken or incompatible one fails each start, never the process.
 fn conpty() -> io::Result<&'static ConPty> {
@@ -1012,7 +1012,7 @@ pub fn spawn_pty(
         let console = Arc::new(PseudoConsole(std::sync::Mutex::new(Some(hpc as usize))));
 
         // Everything it starts goes with it: killed when the job's last handle
-        // closes (us, or the holder dying). Breakaway lets rc's own core and
+        // closes (us, or the holder dying). Breakaway lets rgn's own core and
         // holders, started from inside, outlive it.
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {

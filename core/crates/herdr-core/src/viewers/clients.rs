@@ -27,7 +27,7 @@ pub struct ClientView {
     /// What it said it is in its hello (`app`, `cli`), or `core` for another
     /// core dialing in; null when it did not say.
     pub kind: Option<String>,
-    /// `local` (this machine's socket, also `ssh box rc connect`), `quic` or `tcp`.
+    /// `local` (this machine's socket, also `ssh box rgn connect`), `quic` or `tcp`.
     pub transport: String,
     /// The machine it speaks for: another core's name here; null for one on this machine.
     pub machine: Option<String>,
@@ -57,7 +57,7 @@ pub struct ViewerView {
     /// The size it asked for: `[cols, rows]`.
     pub size: [u16; 2],
     /// Its size is the terminal's: the most recently active typing viewer. Null for
-    /// a terminal on another machine: that machine decides (`rc get` there).
+    /// a terminal on another machine: that machine decides (`rgn get` there).
     pub owns_size: Option<bool>,
     /// It can type (attach, not observe).
     pub input: bool,

@@ -17,7 +17,7 @@ command: pi
 You are a focused review agent. Read the code before giving findings.
 Do not edit files or start other agents.
 Report bugs with file paths, lines, and a short reason.
-If a parent assigned the review, report back with rc send.
+If a parent assigned the review, report back with rgn send.
 ```
 
 Use an installed interactive agent command. Put model choices and other agent options in that command.
@@ -25,14 +25,14 @@ On Windows, templates live under `%APPDATA%\herdr-core\templates` by default.
 Setting `XDG_CONFIG_HOME` changes the config home on either platform.
 
 ```sh
-rc templates
-rc run --bg --name review --cwd /path/to/repo reviewer "Review src/x.rs only."
-rc read review --lines 100
-rc send review "Recheck the error path."
+rgn templates
+rgn run --bg --name review --cwd /path/to/repo reviewer "Review src/x.rs only."
+rgn read review --lines 100
+rgn send review "Recheck the error path."
 ```
 
 Use background mode for agents so their screen does not stream into your caller's output.
-You can still attach and take over with `rc attach review`.
+You can still attach and take over with `rgn attach review`.
 
 ## File format
 
@@ -82,7 +82,7 @@ Stay within the assigned files. Ask when blocked.
 
 Quiet output is not proof that an agent is ready. Use this only when you know its startup flow.
 It does not give the program an agent status; core still never guesses status from the screen.
-See `rc keys --help` for key notation and `rc --skill` for the delegation workflow.
+See `rgn keys --help` for key notation and `rgn --skill` for the delegation workflow.
 
 When a terminal is launched on another machine, that machine resolves the template and runs its command.
 Put the template and agent there first.

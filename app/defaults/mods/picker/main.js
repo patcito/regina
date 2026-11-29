@@ -6,7 +6,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, panes, terminals, run, rc, home, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { agents, spaces, panes, terminals, run, rgn, home, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
 
 // A folder as the tab bar shows it: `~` for home, `~/...` under it.
 function folder(cwd, h) {
@@ -72,7 +72,7 @@ export default class Picker extends View {
     this.handle = cx.focus_handle();
     cx.spawn(async (cx) => {
       try {
-        const r = await rc(["machine", "ls", "--json"]);
+        const r = await rgn(["machine", "ls", "--json"]);
         if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => m.state === "connected" && !m.temporary).map((m) => m.name);
       } catch {}
       cx.notify();

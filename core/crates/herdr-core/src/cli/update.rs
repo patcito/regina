@@ -1,9 +1,9 @@
-//! `rc update`: swap this build for another, keep the terminals running.
+//! `rgn update`: swap this build for another, keep the terminals running.
 
 use super::*;
 
 /// What a binary says it is, as `hc 0.2.0` whatever name it answers to
-/// (`rc 0.2.0` run as `rc`), if it is a working core.
+/// (`rgn 0.2.0` run as `rgn`), if it is a working core.
 pub(super) fn version_of(path: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new(path).arg("--version").stdin(std::process::Stdio::null()).output().ok()?;
     let v = String::from_utf8_lossy(&out.stdout);
@@ -22,7 +22,7 @@ pub(super) fn release_version(s: &str) -> Result<String, String> {
     }
 }
 
-/// `hc 0.1.9` is older than `rc 0.2.0`; anything unparsed is not older.
+/// `hc 0.1.9` is older than `rgn 0.2.0`; anything unparsed is not older.
 pub(super) fn older(a: &str, b: &str) -> bool {
     let parts = |v: &str| -> Option<Vec<u64>> {
         crate::release_of(v)?.split(['.', '-']).take(3).map(|p| p.parse().ok()).collect()

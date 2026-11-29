@@ -78,7 +78,7 @@ fn ls_table_overrides_piped_output_without_changing_json_defaults() {
     run(&s, &["--name", "table-probe", "--label", "where=workspace / terminal", "sleep", "100"]);
 
     let table = s.hc(&["ls", "--table", "--label", "where=workspace / terminal"]);
-    assert!(table.status.success(), "rc ls --table: {}", String::from_utf8_lossy(&table.stderr));
+    assert!(table.status.success(), "rgn ls --table: {}", String::from_utf8_lossy(&table.stderr));
     let text = String::from_utf8(table.stdout).unwrap();
     assert!(!text.contains('\x1b'), "{text:?}");
     assert!(text.contains("NAME") && text.contains("table-probe") && text.contains("workspace / terminal"), "{text}");
@@ -464,7 +464,7 @@ fn a_failed_registry_write_does_not_hide_command_results() {
 fn server_stop_typed_inside_a_terminal_still_stops_the_core() {
     let s = Session::new();
     let core = status(&s)["pid"].as_i64().unwrap();
-    // Stopping ends this terminal, and with it the rc waiting for the reply.
+    // Stopping ends this terminal, and with it the rgn waiting for the reply.
     run(&s, &["sh", "-c", &format!("{} server stop; sleep 100", s.bin.display())]);
     wait_until("core exits", || !pid_alive(core));
     let t = run(&s, &["sh", "-c", "echo again"]);
@@ -818,24 +818,24 @@ fn every_terminal_finds_hc_on_its_path_and_a_path_that_has_one_is_left_alone() {
     let mut s = Session::new();
     s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
     let script =
-        "echo \"[$(command -v rc)] [$(command -v hc)]\"; rc --version; hc --version; echo \"PATH=$PATH\"; sleep 100";
+        "echo \"[$(command -v rgn)] [$(command -v hc)]\"; rgn --version; hc --version; echo \"PATH=$PATH\"; sleep 100";
     let t = run(&s, &["sh", "-c", script]);
     wait_text(&s, &t, "PATH=");
     let shim = s.root.join("state/herdr-core/test/bin");
     let out = text(&s, &t);
-    assert!(out.contains(&format!("[{}/rc] [{}/hc]", shim.display(), shim.display())), "{out}");
+    assert!(out.contains(&format!("[{}/rgn] [{}/hc]", shim.display(), shim.display())), "{out}");
     let version = env!("CARGO_PKG_VERSION");
-    assert!(out.lines().any(|l| l == format!("rc {version}")), "it runs this build as rc: {out}");
+    assert!(out.lines().any(|l| l == format!("rgn {version}")), "it runs this build as rgn: {out}");
     assert!(out.lines().any(|l| l == format!("hc {version}")), "and as hc, the old name: {out}");
     assert!(out.contains(&format!("PATH={}:/usr/bin:/bin", shim.display())), "{out}");
-    assert_eq!(std::fs::read_link(shim.join("rc")).unwrap(), std::path::Path::new(BIN));
+    assert_eq!(std::fs::read_link(shim.join("rgn")).unwrap(), std::path::Path::new(BIN));
     assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), std::path::Path::new(BIN));
     s.hc(&["server", "stop"]);
 
     // Both names already on PATH win: nothing is added.
     let mine = s.root.join("mine");
     std::fs::create_dir_all(&mine).unwrap();
-    std::os::unix::fs::symlink(BIN, mine.join("rc")).unwrap();
+    std::os::unix::fs::symlink(BIN, mine.join("rgn")).unwrap();
     std::os::unix::fs::symlink(BIN, mine.join("hc")).unwrap();
     let path = format!("{}:/usr/bin:/bin", mine.display());
     s.env.push(("PATH".into(), path.clone()));
@@ -845,32 +845,32 @@ fn every_terminal_finds_hc_on_its_path_and_a_path_that_has_one_is_left_alone() {
     assert!(out.lines().any(|l| l == format!("PATH={path}")), "{out}");
     s.hc(&["server", "stop"]);
 
-    // An install from before the rename (only `hc` on PATH): `rc` must work
+    // An install from before the rename (only `hc` on PATH): `rgn` must work
     // too, so this build's folder goes first; `hc` keeps working.
     let old = s.root.join("old");
     std::fs::create_dir_all(&old).unwrap();
     std::os::unix::fs::symlink(BIN, old.join("hc")).unwrap();
     s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", old.display())));
-    let t = run(&s, &["sh", "-c", "rc --version; hc --version; echo \"PATH=$PATH\"; sleep 100"]);
+    let t = run(&s, &["sh", "-c", "rgn --version; hc --version; echo \"PATH=$PATH\"; sleep 100"]);
     wait_text(&s, &t, "PATH=");
     let out = text(&s, &t);
-    assert!(out.lines().any(|l| l == format!("rc {version}")), "{out}");
+    assert!(out.lines().any(|l| l == format!("rgn {version}")), "{out}");
     assert!(out.lines().any(|l| l == format!("hc {version}")), "{out}");
     assert!(out.contains(&format!("PATH={}:{}:/usr/bin:/bin", shim.display(), old.display())), "{out}");
     s.hc(&["server", "stop"]);
 
-    // Another program called `rc` (a shell) ahead of the core's: it is not
+    // Another program called `rgn` ahead of the core's: it is not
     // the CLI, so this build's folder still goes first.
     let shell = s.root.join("shell");
     std::fs::create_dir_all(&shell).unwrap();
-    std::fs::write(shell.join("rc"), "#!/bin/sh\necho an rc shell\n").unwrap();
-    std::fs::set_permissions(shell.join("rc"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(shell.join("rgn"), "#!/bin/sh\necho another rgn\n").unwrap();
+    std::fs::set_permissions(shell.join("rgn"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     s.env.push(("PATH".into(), format!("{}:{}:/usr/bin:/bin", shell.display(), mine.display())));
-    let t = run(&s, &["sh", "-c", "rc --version; echo \"PATH=$PATH\"; sleep 100"]);
+    let t = run(&s, &["sh", "-c", "rgn --version; echo \"PATH=$PATH\"; sleep 100"]);
     wait_text(&s, &t, "PATH=");
     let out = text(&s, &t);
-    assert!(out.lines().any(|l| l == format!("rc {version}")), "{out}");
-    assert!(!out.contains("an rc shell"), "{out}");
+    assert!(out.lines().any(|l| l == format!("rgn {version}")), "{out}");
+    assert!(!out.contains("another rgn"), "{out}");
     assert!(
         out.contains(&format!("PATH={}:{}:{}:/usr/bin:/bin", shim.display(), shell.display(), mine.display())),
         "{out}"
@@ -882,14 +882,14 @@ fn an_hc_on_path_that_cannot_run_does_not_count() {
     let mut s = Session::new();
     let junk = s.root.join("junk");
     std::fs::create_dir_all(&junk).unwrap();
-    std::fs::write(junk.join("rc"), "not a program").unwrap(); // mode 0644
+    std::fs::write(junk.join("rgn"), "not a program").unwrap(); // mode 0644
     std::fs::write(junk.join("hc"), "not a program").unwrap();
     s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", junk.display())));
-    let t = run(&s, &["sh", "-c", "rc --version; hc --version; echo done; sleep 100"]);
+    let t = run(&s, &["sh", "-c", "rgn --version; hc --version; echo done; sleep 100"]);
     wait_text(&s, &t, "done");
     let out = text(&s, &t);
     let version = env!("CARGO_PKG_VERSION");
-    assert!(out.contains(&format!("rc {version}")), "this build's rc goes first: {out}");
+    assert!(out.contains(&format!("rgn {version}")), "this build's rgn goes first: {out}");
     assert!(out.contains(&format!("hc {version}")), "and its hc: {out}");
 }
 
@@ -899,7 +899,7 @@ fn an_hc_on_a_relative_path_is_resolved_from_the_terminal_folder() {
     s.json(&["server", "status"]);
     let bin = s.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(BIN, bin.join("rc")).unwrap();
+    std::os::unix::fs::symlink(BIN, bin.join("rgn")).unwrap();
     std::os::unix::fs::symlink(BIN, bin.join("hc")).unwrap();
     let path = "bin:/usr/bin:/bin";
     let started = s.connect().call(
@@ -907,15 +907,15 @@ fn an_hc_on_a_relative_path_is_resolved_from_the_terminal_folder() {
         "terminal.run",
         serde_json::json!({
             "cwd": s.root,
-            "argv": ["sh", "-c", "command -v rc; rc --version; echo PATH=\"$PATH\"; sleep 100"],
+            "argv": ["sh", "-c", "command -v rgn; rgn --version; echo PATH=\"$PATH\"; sleep 100"],
             "env": {"PATH": path},
         }),
     );
     let terminal = started["result"]["address"].as_str().unwrap();
     wait_text(&s, terminal, "PATH=");
     let out = text(&s, terminal);
-    let found = bin.join("rc");
-    assert!(out.lines().any(|line| line == "bin/rc" || found.to_str() == Some(line)), "{out}");
+    let found = bin.join("rgn");
+    assert!(out.lines().any(|line| line == "bin/rgn" || found.to_str() == Some(line)), "{out}");
     assert!(out.lines().any(|line| line == format!("PATH={path}")), "{out}");
 }
 

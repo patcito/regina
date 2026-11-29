@@ -1,6 +1,6 @@
 # Maintainer: Patrick Aljord <patcito@gmail.com>
 pkgname=regina-app
-pkgver=0.1.26
+pkgver=0.1.27
 pkgrel=1
 pkgdesc="Regina desktop terminal and coding-agent workspace (herdr-app)"
 arch=('x86_64')
@@ -18,7 +18,7 @@ depends=(
   'hicolor-icon-theme'
 )
 optdepends=(
-  'regina-core: local persistent terminal daemon (herdr-core / rc)'
+  'regina-core: local persistent terminal daemon (herdr-core / rgn)'
 )
 provides=('herdr-app')
 conflicts=('herdr-app' 'regina-app-bin')

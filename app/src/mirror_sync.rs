@@ -183,10 +183,10 @@ mod tests {
     #[test]
     fn login_and_update_errors_keep_the_real_reason_and_hint() {
         for kind in ["needs_login", "needs_update"] {
-            let error = anyhow::Error::new(hc::RpcError(json!({"message":"cannot use machine", "data":{"kind":kind,"hint":"run rc machine login"}})));
+            let error = anyhow::Error::new(hc::RpcError(json!({"message":"cannot use machine", "data":{"kind":kind,"hint":"run rgn machine login"}})));
             let Outcome::Blocked(reason) = rpc_error(error) else { panic!("must not retry this error on a timer") };
             assert!(reason.contains("cannot use machine"));
-            assert!(reason.contains("run rc machine login"));
+            assert!(reason.contains("run rgn machine login"));
         }
     }
 }

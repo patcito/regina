@@ -339,7 +339,7 @@ pub fn installer_startup() -> bool {
         Err(io::Error::other("expected source executable and destination entry point"))
     };
     if let Err(error) = result {
-        eprintln!("rc: bundle install failed: {error}");
+        eprintln!("rgn: bundle install failed: {error}");
         std::process::exit(1);
     }
     std::process::exit(0)
@@ -365,7 +365,7 @@ fn legacy_notice_once(state: &Path, out: &mut impl std::io::Write) {
     if super::private_dir(state).is_ok()
         && std::fs::OpenOptions::new().write(true).create_new(true).open(state.join("bundle-upgrade-notice")).is_ok()
     {
-        let _ = writeln!(out, "rc: run rc update to finish installing Herdr Core");
+        let _ = writeln!(out, "rgn: run rgn update to finish installing Herdr Core");
     }
 }
 
@@ -383,7 +383,7 @@ mod tests {
         let mut out = Vec::new();
         legacy_notice_once(&state, &mut out);
         legacy_notice_once(&state, &mut out);
-        assert_eq!(out, b"rc: run rc update to finish installing Herdr Core\n");
+        assert_eq!(out, b"rgn: run rgn update to finish installing Herdr Core\n");
         assert!(state.join("bundle-upgrade-notice").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -398,7 +398,7 @@ mod tests {
             "/bin/herdr-core",
             "/x.app/Contents/MacOS/herdr-core",
             "/x/Contents/MacOS/herdr-core",
-            "/Herdr Core.app/Contents/MacOS/rc",
+            "/Herdr Core.app/Contents/MacOS/rgn",
         ] {
             assert!(bundle(Path::new(path)).is_none(), "{path}");
         }

@@ -2,7 +2,7 @@
 pkgname=regina-core
 pkgver=@@VERSION@@
 pkgrel=1
-pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / rc, hc kept as an alias)"
+pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / rgn, hc kept as an alias)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/patcito/regina"
 license=('Apache-2.0')
@@ -11,7 +11,7 @@ makedepends=('cargo' 'git' 'zig')
 provides=('herdr-core')
 conflicts=('herdr-core' 'regina-core-bin')
 # The CLI's name: change it here only.
-_cli=rc
+_cli=rgn
 _legacy_cli=hc
 options=('!lto')
 source=("regina::git+https://github.com/patcito/regina.git#tag=@@TAG@@")

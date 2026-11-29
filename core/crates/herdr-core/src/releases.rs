@@ -1,7 +1,7 @@
 //! Released builds on releases.herdr.dev: the list (`core/latest.json`, or
 //! `core/<version>/manifest.json` for one version) and its checked
 //! downloads. curl, sha256sum/shasum (Windows: its own crypto) and tar do
-//! the work: no HTTP or crypto code in rc for something run this rarely.
+//! the work: no HTTP or crypto code in rgn for something run this rarely.
 
 use crate::rpc::RpcError;
 use serde::Deserialize;
@@ -112,7 +112,7 @@ pub fn fetch(m: &Manifest, target: &str, scratch: &Path) -> Result<PathBuf, RpcE
         RpcError::new(
             "refused",
             format!("{} {} has no build for {target}", crate::CLI, m.version),
-            "install rc there yourself",
+            "install rgn there yourself",
         )
     })?;
     let archive = if target.starts_with("windows") { "zip" } else { "tar.gz" };

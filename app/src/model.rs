@@ -37,7 +37,7 @@ pub struct Space {
     /// terminal is (Herdr's way, `Model::space_name`).
     pub name: String,
     pub folder: String,
-    /// The machine its terminals run on (`rc machine ls`); None: this one.
+    /// The machine its terminals run on (`rgn machine ls`); None: this one.
     pub machine: Option<String>,
     pub tabs: Vec<Tab>,
     /// The selected tab.
@@ -94,7 +94,7 @@ pub struct Model {
     seq: u64,
     /// Where each terminal works now: its repo (worktrees included) and branch.
     pub folder_info: HashMap<String, FolderInfo>,
-    /// The names the core gives terminals (`rc run --auto-name`, `terminal.rename`), by address.
+    /// The names the core gives terminals (`rgn run --auto-name`, `terminal.rename`), by address.
     pub terminal_names: HashMap<String, String>,
 }
 
@@ -282,7 +282,7 @@ impl Model {
     }
 
     /// What a space is called: its name; else the name the core gave its first
-    /// terminal (`rc run --auto-name`, `rc rename`); else, for a space made at
+    /// terminal (`rgn run --auto-name`, `rgn rename`); else, for a space made at
     /// a machine's home, "New session - <when it was made>" while its first
     /// terminal is still there; else its first terminal's checkout (a
     /// worktree's own folder; outside git its folder), as Herdr names workspaces.

@@ -108,7 +108,7 @@ pub fn startup() -> bool {
         return false;
     };
     if let Err(error) = result {
-        eprintln!("rc: launchd detach failed: {error}");
+        eprintln!("rgn: launchd detach failed: {error}");
         std::process::exit(1);
     }
     true
@@ -139,7 +139,7 @@ pub fn prepare_core() {
             if let Ok(paths) = crate::paths::Paths::from_env() {
                 fallback(&paths.state.join("core.log"), &error);
             } else {
-                eprintln!("rc: cannot move core startup to launchd: {error}");
+                eprintln!("rgn: cannot move core startup to launchd: {error}");
             }
         }
     }
@@ -167,7 +167,7 @@ pub fn spawn(cmd: &mut Command, log: &Path) -> bool {
 }
 
 fn fallback(log: &Path, error: &io::Error) {
-    let reason = format!("rc: launchd startup failed; starting directly (may end with the launching app): {error}");
+    let reason = format!("rgn: launchd startup failed; starting directly (may end with the launching app): {error}");
     eprintln!("{reason}");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(file, "{reason}");
@@ -360,7 +360,7 @@ fn job_state(output: &str) -> String {
 impl Drop for Job {
     fn drop(&mut self) {
         if let Err(error) = self.remove() {
-            eprintln!("rc: cannot remove launchd job {}: {error}", self.target);
+            eprintln!("rgn: cannot remove launchd job {}: {error}", self.target);
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -385,7 +385,7 @@ fn remove_stale(domain: &str, now: Duration) {
     for label in stale_labels(&list, now) {
         let target = format!("{domain}/{label}");
         if let Err(error) = launchctl(&[OsStr::new("bootout"), OsStr::new(&target)]) {
-            eprintln!("rc: cannot remove finished launchd job {target}: {error}");
+            eprintln!("rgn: cannot remove finished launchd job {target}: {error}");
         }
     }
 }
@@ -416,7 +416,7 @@ fn remove_stale_dirs(root: &Path, now: Duration) {
             continue;
         }
         if let Err(error) = std::fs::remove_dir_all(&path) {
-            eprintln!("rc: cannot remove abandoned launchd directory {}: {error}", path.display());
+            eprintln!("rgn: cannot remove abandoned launchd directory {}: {error}", path.display());
         }
     }
 }
@@ -556,10 +556,10 @@ mod tests {
 
     #[test]
     fn job_preserves_the_command_and_never_relaunches() {
-        let mut cmd = Command::new("/a<&>/rc");
+        let mut cmd = Command::new("/a<&>/rgn");
         cmd.arg("serve").env("LESS_TERMCAP_md", "\x1b[1m\r").env_remove("HOME");
         let job = plist(&cmd, Path::new("/state/core.log"), "test", Path::new("/private/job"), 0o027).unwrap();
-        assert!(job.contains("<string>/a&lt;&amp;&gt;/rc</string><string>--hc-launchd</string>"));
+        assert!(job.contains("<string>/a&lt;&amp;&gt;/rgn</string><string>--hc-launchd</string>"));
         assert!(!job.contains("<string>serve</string>"));
         assert!(!job.contains("LESS_TERMCAP_md"));
         assert!(!job.contains("<key>HOME</key>"));

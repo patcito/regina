@@ -236,9 +236,9 @@ impl Line {
                     "unavailable",
                     format!("{machine} didn't answer within {} s", deadline.as_secs()),
                     if method == "terminal.send" {
-                        "it may still have been typed; check with rc read before retrying"
+                        "it may still have been typed; check with rgn read before retrying"
                     } else {
-                        "it may be busy or stuck; rc machine ls shows its line"
+                        "it may be busy or stuck; rgn machine ls shows its line"
                     },
                 )
             })?,
@@ -276,7 +276,7 @@ pub enum LineState {
     NeedsLogin {
         since_ms: u64,
     },
-    /// Its rc speaks another protocol generation.
+    /// Its rgn speaks another protocol generation.
     NeedsUpdate {
         since_ms: u64,
     },
@@ -947,20 +947,20 @@ async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError> {
             "unavailable",
             format!("{} needs a login typed by a person", m.name),
             if cfg!(windows) {
-                format!("set up its SSH keys, then: rc machine login {}", m.name)
+                format!("set up its SSH keys, then: rgn machine login {}", m.name)
             } else {
-                format!("in a terminal: rc machine login {}", m.name)
+                format!("in a terminal: rgn machine login {}", m.name)
             },
         )),
         Some(LineState::NeedsUpdate { .. }) => Err(RpcError::new(
             "needs_update",
-            format!("{}'s rc speaks another protocol generation", m.name),
-            format!("rc machine update {}", m.name),
+            format!("{}'s rgn speaks another protocol generation", m.name),
+            format!("rgn machine update {}", m.name),
         )),
         Some(LineState::Unreachable { why, .. }) => Err(RpcError::new(
             "unavailable",
             format!("{} is unreachable: {why}", m.name),
-            "rc machine ls shows when it comes back",
+            "rgn machine ls shows when it comes back",
         )),
         _ => Err(RpcError::new("unavailable", format!("still connecting to {}", m.name), "try again in a moment")),
     }

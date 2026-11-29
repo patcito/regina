@@ -1,18 +1,18 @@
-# Installs herdr-core (rc) on Windows, or updates it:
+# Installs herdr-core (rgn) on Windows, or updates it:
 #
 #   powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"
 #
 # Into %LOCALAPPDATA%\Programs\herdr-core (herdr-core.exe, Microsoft's
-# ConPTY beside it), added to your PATH, with rc.exe and hc.exe (its name
+# ConPTY beside it), added to your PATH, with rgn.exe and hc.exe (its name
 # before 0.1.27) linked to it, each only if no command of that name exists.
-# A core that is already there is swapped the planned way (rc update
+# A core that is already there is swapped the planned way (rgn update
 # --from): running terminals keep running. No admin needed.
 # HC_VERSION=0.2.0 picks a version; HERDR_RELEASES_URL points elsewhere
 # (tests); HC_INSTALL_DIR installs elsewhere.
 #
 # `-File install.ps1 <release zip> [session]` installs from a zip already
 # here, checked by whoever put it here, and removes both files after
-# (`rc machine add` from another machine does that).
+# (`rgn machine add` from another machine does that).
 
 # Its own scope: under `irm | iex` it would otherwise set the caller's variables.
 & {
@@ -23,7 +23,7 @@ $ProgressPreference = "SilentlyContinue"
 
 # throw, not exit: under `irm | iex`, exit would close the person's window.
 # The command line's name, and the one it had before (scripts still call it).
-$cli = "rc"
+$cli = "rgn"
 $legacyCli = "hc"
 function Fail($why) { throw "${cli}: $why" }
 

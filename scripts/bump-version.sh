@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Sets the Regina release version everywhere it is written down, so the core
-# (`rc --version`), the app (`herdr-app --version`) and the packages agree:
+# (`rgn --version`), the app (`herdr-app --version`) and the packages agree:
 #
 #   scripts/bump-version.sh 0.1.27
 #
 # Where versions live (this script edits all of them):
-#   core/crates/herdr-core/Cargo.toml        version (rc --version, API hello)
+#   core/crates/herdr-core/Cargo.toml        version (rgn --version, API hello)
 #   core/Cargo.lock                          the herdr-core entry
 #   core/schema/hc.openrpc.json              info.version
 #   core/schema/released.openrpc.json        info.version

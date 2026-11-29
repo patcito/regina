@@ -82,7 +82,7 @@ fn install(s: &mut Session, bin: &std::path::Path) {
     s.bin = dir.join("herdr-core");
 }
 
-/// `rc run` as the old release starts things: it returned at once (no --bg then).
+/// `rgn run` as the old release starts things: it returned at once (no --bg then).
 fn start(s: &Session, args: &[&str]) -> String {
     let bg = String::from_utf8(s.hc(&["run", "--help"]).stdout).unwrap().contains("--bg");
     let run: &[&str] = if bg { &["run", "--bg"] } else { &["run"] };
@@ -176,7 +176,7 @@ fn an_update_keeps_terminals_and_machines_running() {
         if !String::from_utf8(rohan.hc(&["run", "--help"]).stdout).unwrap().contains("--bg") {
             let out = String::from_utf8(s.hc(&["run", "--on", "rohan", "echo there"]).stdout).unwrap();
             assert!(
-                out.contains("not waited on") && out.contains("rc machine update rohan"),
+                out.contains("not waited on") && out.contains("rgn machine update rohan"),
                 "an older side's run is named: {out}"
             );
         }

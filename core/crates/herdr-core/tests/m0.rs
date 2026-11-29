@@ -123,7 +123,7 @@ fn a_list_without_machines_still_has_them() {
     // The schema says `machines` is required: no machines is an empty list.
     let list = s.connect().call(1, "terminal.list", json!({}));
     assert_eq!(list["result"]["machines"], json!([]), "{list}");
-    // rc ls stays short for agents: no empty key there.
+    // rgn ls stays short for agents: no empty key there.
     let ls = s.json(&["ls"]);
     assert!(ls.get("machines").is_none(), "{ls}");
 }
@@ -208,7 +208,7 @@ fn help_is_for_people_and_points_agents_to_their_own() {
     let s = Session::new();
     let out = |args: &[&str]| String::from_utf8(s.hc(args).stdout).unwrap();
     let help = out(&["--help"]);
-    assert!(help.trim_end().ends_with("Agent? Run: rc --skill"), "{help}");
+    assert!(help.trim_end().ends_with("Agent? Run: rgn --skill"), "{help}");
     assert_eq!(out(&["help"]), help);
     assert_eq!(out(&["-h"]), help);
     let agent = out(&["--skill"]);
@@ -275,9 +275,9 @@ fn read_frame(r: &mut impl Read) -> (u32, u8, Vec<u8>) {
 
 /// Apps, installers and cores up to 0.1.26 accept a core only if `--version`
 /// starts `hc `, and they run it as `herdr-core` or `hc`: those keep `hc`.
-/// Typed as `rc`, it says `rc`.
+/// Typed as `rgn`, it says `rgn`.
 #[test]
-fn version_keeps_the_old_prefix_except_run_as_rc() {
+fn version_keeps_the_old_prefix_except_run_as_rgn() {
     let version = env!("CARGO_PKG_VERSION");
     let dir = test_tmp().join(format!("version-names-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -287,7 +287,7 @@ fn version_keeps_the_old_prefix_except_run_as_rc() {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
     assert_eq!(says(std::path::Path::new(BIN)), format!("hc {version}"), "as herdr-core");
-    for (name, prefix) in [(herdr_core::LEGACY_CLI, "hc"), (herdr_core::CLI, "rc")] {
+    for (name, prefix) in [(herdr_core::LEGACY_CLI, "hc"), (herdr_core::CLI, "rgn")] {
         let link = dir.join(name);
         std::os::unix::fs::symlink(BIN, &link).unwrap();
         assert_eq!(says(&link), format!("{prefix} {version}"), "as {name}");

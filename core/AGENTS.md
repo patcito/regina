@@ -2,7 +2,7 @@
 
 If AGENTS.local.md exists, read it too: the maintainer's local rules.
 
-`herdr-core` (alias `rc`) is a terminal runtime for coding agents: it runs
+`herdr-core` (alias `rgn`) is a terminal runtime for coding agents: it runs
 programs in terminals, keeps them alive, relays raw bytes to any viewer,
 reads status from OSC 7501, and lets agents start, talk to, read, wait on and
 get notified by other agents. It draws nothing.
@@ -14,9 +14,9 @@ why.
 Can (`ogulcancelik`) maintains it. The code is authoritative; ask the
 maintainer about conflicting requirements.
 
-`rc --skill` prints the manual in `crates/herdr-core/src/SKILL.md`. The
+`rgn --skill` prints the manual in `crates/herdr-core/src/SKILL.md`. The
 installable skill is the short stub in `skills/herdr-core/SKILL.md`: it says
-when to use rc and points to `rc --skill`, so it rarely changes.
+when to use rgn and points to `rgn --skill`, so it rarely changes.
 Keep the manual current when changing agent-facing behavior.
 
 ## The rule
@@ -60,7 +60,7 @@ layout or a workspace to return to, it does not belong here.
 - Tests and smokes run in isolated sessions (`HC_SESSION`) with scratch XDG
   paths under `/var/tmp`. Never touch the machine's real core, Herdr, or its
   running agents. Clean up scratch data.
-- `just install` replaces the installed binary and restarts core. Running terminals are kept. It restarts through `scripts/restart-core.sh`, so a core it has to start inherits only the login variables that script lists, not the rest of your shell's. Never run a bare `rc server start` or an autostarting `rc` command from an agent shell when no core is running: that core, and every terminal it opens, takes your env.
+- `just install` replaces the installed binary and restarts core. Running terminals are kept. It restarts through `scripts/restart-core.sh`, so a core it has to start inherits only the login variables that script lists, not the rest of your shell's. Never run a bare `rgn server start` or an autostarting `rgn` command from an agent shell when no core is running: that core, and every terminal it opens, takes your env.
 - Real-agent smokes (Claude Code with haiku, Pi with a cheap model) cost
   money. Ask before running them.
 - A dependency change (crates or Ghostty) needs `just notices`; a test fails

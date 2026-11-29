@@ -57,7 +57,7 @@ fn cp_copies_between_here_and_a_machine_whole_and_into_folders() {
     assert_eq!(r["bytes"], data.len() as u64);
     assert!(std::fs::read(down.join("app.log")).unwrap() == data);
 
-    // Up, from a path relative to where rc runs, over an existing file.
+    // Up, from a path relative to where rgn runs, over an existing file.
     let up = rohan.root.join("up.bin");
     std::fs::write(&up, b"old").unwrap();
     let mut cmd = s.cmd();

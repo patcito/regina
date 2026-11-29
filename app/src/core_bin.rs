@@ -1,12 +1,12 @@
-//! Finding herdr-core (`rc`, `hc` before 0.1.27) on this machine. The app
+//! Finding herdr-core (`rgn`, `hc` before 0.1.27) on this machine. The app
 //! doesn't carry one: it uses the core people installed, or installs the
 //! core's own release.
 //!
 //! Where it looks, in order: `core` in settings.json; this process's PATH;
 //! the person's login shell's PATH (an app opened from the Dock or a
 //! launcher doesn't get it); then the usual install places. A candidate
-//! counts only if `--version` says `hc …` or `rc …` and a release: some
-//! window managers ship an unrelated `hc`, and `rc` is also a shell.
+//! counts only if `--version` says `hc …` or `rgn …` and a release: some
+//! window managers ship an unrelated `hc`, and another program may be called `rgn`.
 
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -22,14 +22,14 @@ static BIN: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The core's command line, as people type it. The one place to change it
 /// (herdr-core has its own, `herdr_core::CLI`).
-pub const CLI: &str = "rc";
+pub const CLI: &str = "rgn";
 
 /// The command line's name up to 0.1.26: cores from then are found by it,
 /// and mods and scripts still call it.
 pub const LEGACY_CLI: &str = "hc";
 
 /// The release in a core's `--version` line, whichever name printed it
-/// (`hc 0.1.26`, `rc 0.1.27`): `0.1.26`. None when it is not a core's.
+/// (`hc 0.1.26`, `rgn 0.1.27`): `0.1.26`. None when it is not a core's.
 pub fn release(version: &str) -> Option<&str> {
     let version = version.trim();
     let rest = [CLI, LEGACY_CLI].iter().find_map(|name| version.strip_prefix(name)?.strip_prefix(' '))?;
@@ -37,7 +37,7 @@ pub fn release(version: &str) -> Option<&str> {
 }
 
 /// A version as the core or a person gave it, without the name in front:
-/// `hc 0.1.26` and `rc 0.1.26` are `0.1.26`; anything else stays as it is.
+/// `hc 0.1.26` and `rgn 0.1.26` are `0.1.26`; anything else stays as it is.
 pub fn bare_version(version: &str) -> &str {
     release(version).unwrap_or(version.trim())
 }
@@ -64,7 +64,7 @@ pub fn path() -> PathBuf {
 }
 
 /// Uses this core from now on, and puts its folder on PATH ahead of any
-/// other `rc` or `hc`, so mods' `rc()` and anything the app runs find the same one.
+/// other `rgn` or `hc`, so mods' `rgn()` and anything the app runs find the same one.
 pub fn use_core(bin: PathBuf) {
     let path = std::env::var_os("PATH").unwrap_or_default();
     if let Some(joined) = path_for_core(&path, &bin, &cli_names()) {
@@ -107,7 +107,7 @@ fn cli_names() -> Vec<String> {
 }
 
 /// Windows shells try each PATHEXT extension, and PowerShell also runs
-/// `.ps1` scripts, so an earlier `rc.cmd` or `rc.ps1` wins over our `rc.exe`.
+/// `.ps1` scripts, so an earlier `rgn.cmd` or `rgn.ps1` wins over our `rgn.exe`.
 fn pathext_names(name: &str, pathext: &str) -> Vec<String> {
     let pathext = if pathext.trim().is_empty() { ".COM;.EXE;.BAT;.CMD" } else { pathext };
     let exts = pathext.split(';').map(str::trim).filter(|ext| !ext.is_empty());
@@ -138,7 +138,7 @@ fn merged_path(login: Option<&std::ffi::OsStr>, usual: &[PathBuf], current: &std
     std::env::join_paths(dirs).ok()
 }
 
-/// `hc X.Y.Z` (`rc X.Y.Z` run as `rc`) if this binary is herdr-core and runs.
+/// `hc X.Y.Z` (`rgn X.Y.Z` run as `rgn`) if this binary is herdr-core and runs.
 pub fn version(bin: &Path) -> Option<String> {
     let out = crate::spawn::command(bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -575,30 +575,31 @@ mod tests {
     }
 
     #[test]
-    fn a_core_answers_to_either_name_and_an_rc_shell_does_not_count() {
+    fn a_core_answers_to_either_name_and_another_program_does_not_count() {
         assert_eq!(release("hc 0.1.26"), Some("0.1.26"));
-        assert_eq!(release("rc 0.1.27-dev\n"), Some("0.1.27-dev"));
-        assert_eq!(release("rc version 1.7.4"), None, "Byron Rakitzis' rc shell");
+        assert_eq!(release("rgn 0.1.27-dev\n"), Some("0.1.27-dev"));
+        assert_eq!(release("rgn version 1.7.4"), None, "another program called rgn");
+        assert_eq!(release("rc version 1.7.4"), None, "the rc shell");
         assert_eq!(release("herbstclient 0.9.5"), None);
-        assert_eq!(bare_version("rc 0.1.27"), "0.1.27");
+        assert_eq!(bare_version("rgn 0.1.27"), "0.1.27");
         assert_eq!(bare_version("hc 0.1.26"), "0.1.26");
         assert_eq!(bare_version("0.1.26"), "0.1.26");
     }
 
     #[test]
-    fn path_moves_the_core_just_ahead_of_another_rc() {
-        let root = bin_dirs("rc-shell", &[("shells", &["rc"]), ("core", &["herdr-core", "rc", "hc"])]);
-        let path = path_for_core(&path_of(&root, &["shells", "core"]), &core_in(&root, "core"), &cli_names());
-        assert_eq!(path, Some(path_of(&root, &["core", "shells"])));
+    fn path_moves_the_core_just_ahead_of_another_rgn() {
+        let root = bin_dirs("foreign-rgn", &[("others", &["rgn"]), ("core", &["herdr-core", "rgn", "hc"])]);
+        let path = path_for_core(&path_of(&root, &["others", "core"]), &core_in(&root, "core"), &cli_names());
+        assert_eq!(path, Some(path_of(&root, &["core", "others"])));
     }
 
     #[test]
     fn windows_counts_both_names() {
         if cfg!(windows) {
             let names = cli_names();
-            assert!(names.iter().any(|n| n == "rc.exe") && names.iter().any(|n| n == "hc.exe"), "{names:?}");
+            assert!(names.iter().any(|n| n == "rgn.exe") && names.iter().any(|n| n == "hc.exe"), "{names:?}");
         } else {
-            assert_eq!(cli_names(), ["rc", "hc"]);
+            assert_eq!(cli_names(), ["rgn", "hc"]);
         }
     }
 

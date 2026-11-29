@@ -1,4 +1,4 @@
-//! One framed connection to herdr-core through `rc connect`: JSON-RPC on
+//! One framed connection to herdr-core through `rgn connect`: JSON-RPC on
 //! channel 0, terminal byte streams on their own channels.
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -429,7 +429,7 @@ impl Core {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("cannot run `rc connect`: is herdr-core installed?")?;
+            .context("cannot run `rgn connect`: is herdr-core installed?")?;
         let mut stderr = child.stderr.take().unwrap();
         let (error_tx, errors) = mpsc::channel();
         std::thread::Builder::new().name("hc-stderr".into()).spawn(move || {
@@ -567,7 +567,7 @@ impl Core {
     }
 
     /// Starts a program in a new core terminal and returns its address (`tN`).
-    /// Starts a terminal, here or on another machine (`on`: its name in `rc machine ls`).
+    /// Starts a terminal, here or on another machine (`on`: its name in `rgn machine ls`).
     pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, size: Option<(u16, u16)>, display: Value) -> Result<String> {
         let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
         // Every new session gets a made-up unique name (`drifting-cedar`); it can be renamed later.
@@ -792,9 +792,9 @@ mod tests {
     fn startup_errors_keep_the_cores_message_and_recovery_hint() {
         let stderr = json!({"error": {
             "kind": "unavailable", "message": "the core pipe cannot be accessed",
-            "hint": "stop it with rc server stop in an elevated terminal"
+            "hint": "stop it with rgn server stop in an elevated terminal"
         }}).to_string();
-        assert_eq!(connect_error(&stderr).unwrap().to_string(), "the core pipe cannot be accessed\n\nstop it with rc server stop in an elevated terminal");
+        assert_eq!(connect_error(&stderr).unwrap().to_string(), "the core pipe cannot be accessed\n\nstop it with rgn server stop in an elevated terminal");
         assert!(connect_error("not JSON").is_none());
     }
 
@@ -966,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated HC_SESSION=test-* and a running rc on PATH"]
+    #[ignore = "requires an isolated HC_SESSION=test-* and a running rgn on PATH"]
     fn two_app_viewers_answer_queries_without_idle_size_theft() {
         assert!(std::env::var("HC_SESSION").unwrap().starts_with("test-"));
         let root = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());

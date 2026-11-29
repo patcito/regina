@@ -5,13 +5,13 @@ Run `just docs` to refresh it and `just docs-check` to check it.
 
 [Start here](../README.md) for a short tour.
 
-## rc
+## rgn
 
 ```text
-rc - run programs and coding agents in terminals that stay alive
+rgn - run programs and coding agents in terminals that stay alive
 
-Usage: rc <command> [options]
-       rc               pick a terminal and attach (new… on top)
+Usage: rgn <command> [options]
+       rgn               pick a terminal and attach (new… on top)
 
 Terminals
   run <cmd|template> [task]   run it and wait like a shell (--bg: don't wait)
@@ -55,7 +55,7 @@ More
   templates                   list templates
   events                      follow changes live
   clients                     who is connected: app, attach, other cores, events
-  script <file.lua> [args]    Lua over the API: rc.run, rc.events, rc.wait_event
+  script <file.lua> [args]    Lua over the API: rgn.run, rgn.events, rgn.wait_event
                               (-e '<code>'; --on m: calls that take a machine go there)
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
@@ -63,36 +63,36 @@ More
   machine add|ls|login|update|rename|rm   other machines, over ssh or a command
                               (--via 'fly ssh console -a x --pty=false -C')
   whoami [--on m]             who you are, the core you reach, and how
-  connect                     the API over stdin/stdout (ssh box rc connect)
+  connect                     the API over stdin/stdout (ssh box rgn connect)
   schema                      the API as JSON Schema, for app builders
   call <method> [json]        send any API method, print its result
 
 <t> is an address like t7 or t1b, or a name. In a terminal, attach, read, get,
 kill, rm, wait and interrupt pick one when it's left out.
 Options: --json (default when piped; run and read print text), -V --version,
---licenses (what rc includes, and their licenses).
-Per command: rc <command> --help
-Settings: ~/.config/herdr-core/config.toml. notes = false: rc types nothing
+--licenses (what rgn includes, and their licenses).
+Per command: rgn <command> --help
+Settings: ~/.config/herdr-core/config.toml. notes = false: rgn types nothing
 on its own (no notes to parent agents, no <hc> tags on messages).
 shell = ["nu"] overrides the shell for new terminals and keep recovery.
 draft_wait = 60: seconds a draft holds sends and notes after your last key;
 0 keeps only the quiet pause. Changes apply to the next delivery.
 
 Examples
-  rc run --on vps "cd app && npm test"     like ssh, in a terminal that stays
-  rc run --bg claude                       Claude Code in a new terminal
-  rc attach t3                             take it over
-  rc run reviewer "review src/x.rs"        a template with a task
+  rgn run --on vps "cd app && npm test"     like ssh, in a terminal that stays
+  rgn run --bg claude                       Claude Code in a new terminal
+  rgn attach t3                             take it over
+  rgn run reviewer "review src/x.rs"        a template with a task
 
-Agent? Run: rc --skill
+Agent? Run: rgn --skill
 ```
 
-## rc attach
+## rgn attach
 
 ```text
 Put this terminal on a core terminal (detach: ctrl+\)
 
-Usage: rc attach [OPTIONS] [TERMINAL]
+Usage: rgn attach [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -104,15 +104,15 @@ Options:
   -h, --help               Print help
 ```
 
-## rc call
+## rgn call
 
 ```text
-Send one API call and print its result: rc call terminal.process '{"terminal":"t1"}'
+Send one API call and print its result: rgn call terminal.process '{"terminal":"t1"}'
 
-Usage: rc call [OPTIONS] <METHOD> [PARAMS]
+Usage: rgn call [OPTIONS] <METHOD> [PARAMS]
 
 Arguments:
-  <METHOD>  The method, as `rc schema` names it
+  <METHOD>  The method, as `rgn schema` names it
   [PARAMS]  Its params as one JSON object (default `{}`)
 
 Options:
@@ -120,37 +120,37 @@ Options:
   -h, --help  Print help
 ```
 
-## rc clients
+## rgn clients
 
 ```text
-Who is connected to the core: the app, `rc attach`, other cores, event followers
+Who is connected to the core: the app, `rgn attach`, other cores, event followers
 
-Usage: rc clients [OPTIONS]
+Usage: rgn clients [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc connect
+## rgn connect
 
 ```text
-Speak the protocol over stdin/stdout (`ssh box rc connect`)
+Speak the protocol over stdin/stdout (`ssh box rgn connect`)
 
-Usage: rc connect [OPTIONS]
+Usage: rgn connect [OPTIONS]
 
 Options:
       --json               JSON output even in a terminal
-      --session <SESSION>  The rc session to reach, like HC_SESSION (one command that reads the same in sh, cmd and PowerShell)
+      --session <SESSION>  The rgn session to reach, like HC_SESSION (one command that reads the same in sh, cmd and PowerShell)
   -h, --help               Print help
 ```
 
-## rc cp
+## rgn cp
 
 ```text
-Copy a file of any kind between here and machines: rc cp vps:/srv/app.log ./ (a side is machine:path or a path here)
+Copy a file of any kind between here and machines: rgn cp vps:/srv/app.log ./ (a side is machine:path or a path here)
 
-Usage: rc cp [OPTIONS] <FROM> <TO>
+Usage: rgn cp [OPTIONS] <FROM> <TO>
 
 Arguments:
   <FROM>  The file: `machine:path`, or a path here
@@ -161,12 +161,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc events
+## rgn events
 
 ```text
 Follow fact changes as they happen (one JSON line each when piped)
 
-Usage: rc events [OPTIONS]
+Usage: rgn events [OPTIONS]
 
 Options:
       --json                       JSON output even in a terminal
@@ -177,32 +177,32 @@ Options:
   -h, --help                       Print help
 ```
 
-## rc exec
+## rgn exec
 
 ```text
 Run one program without a terminal, here or on a machine: exactly what it wrote, and its exit code
 
-Usage: rc exec [OPTIONS] <ARGV>...
+Usage: rgn exec [OPTIONS] <ARGV>...
 
 Arguments:
   <ARGV>...  Program and arguments, run as given (no shell)
 
 Options:
       --json               JSON output even in a terminal
-      --on <MACHINE>       Run it on another machine (see `rc machine ls`)
-      --cwd <CWD>          Working directory (default: where rc runs; through the API, the core's; with --on, that machine's home)
+      --on <MACHINE>       Run it on another machine (see `rgn machine ls`)
+      --cwd <CWD>          Working directory (default: where rgn runs; through the API, the core's; with --on, that machine's home)
       --env <K=V>          Set on top of the core's environment, key=value (repeatable)
       --timeout <TIMEOUT>  Seconds before it and everything it started are ended (default 60, at most 600)
-  -i, --stdin              Feed what is piped into rc to its stdin
+  -i, --stdin              Feed what is piped into rgn to its stdin
   -h, --help               Print help
 ```
 
-## rc file
+## rgn file
 
 ```text
 Read, write or edit a file here or on a machine: an agent's hands there
 
-Usage: rc file [OPTIONS] <COMMAND>
+Usage: rgn file [OPTIONS] <COMMAND>
 
 Commands:
   read   Print a text file, or lines of it (--offset, --limit)
@@ -215,68 +215,68 @@ Options:
   -h, --help  Print help
 ```
 
-## rc file edit
+## rgn file edit
 
 ```text
 Replace exact text found once (--old X --new Y, repeatable); all or none
 
-Usage: rc file edit [OPTIONS] --old <OLD> --new <NEW> <PATH>
+Usage: rgn file edit [OPTIONS] --old <OLD> --new <NEW> <PATH>
 
 Arguments:
   <PATH>  The file: absolute, or from `cwd`
 
 Options:
       --json          JSON output even in a terminal
-      --on <MACHINE>  On another machine (see `rc machine ls`)
-      --cwd <CWD>     Where a relative path starts (default: where rc runs; through the API, the core's; with --on, that machine's home)
+      --on <MACHINE>  On another machine (see `rgn machine ls`)
+      --cwd <CWD>     Where a relative path starts (default: where rgn runs; through the API, the core's; with --on, that machine's home)
       --old <OLD>     Exact text found once in the file (repeatable, paired with --new in order)
       --new <NEW>     What replaces it
   -h, --help          Print help
 ```
 
-## rc file read
+## rgn file read
 
 ```text
 Print a text file, or lines of it (--offset, --limit)
 
-Usage: rc file read [OPTIONS] <PATH>
+Usage: rgn file read [OPTIONS] <PATH>
 
 Arguments:
   <PATH>  The file: absolute, or from `cwd`
 
 Options:
       --json             JSON output even in a terminal
-      --on <MACHINE>     On another machine (see `rc machine ls`)
-      --cwd <CWD>        Where a relative path starts (default: where rc runs; through the API, the core's; with --on, that machine's home)
+      --on <MACHINE>     On another machine (see `rgn machine ls`)
+      --cwd <CWD>        Where a relative path starts (default: where rgn runs; through the API, the core's; with --on, that machine's home)
       --offset <OFFSET>  The first line to give, from 1
       --limit <LIMIT>    At most this many lines (default: all, up to 8 MB)
       --bytes            Print it as bytes, any kind and size, in pieces (file.read_bytes): `> out` to download
   -h, --help             Print help
 ```
 
-## rc file write
+## rgn file write
 
 ```text
 Write what is piped in as the file, making missing folders
 
-Usage: rc file write [OPTIONS] <PATH>
+Usage: rgn file write [OPTIONS] <PATH>
 
 Arguments:
   <PATH>  The file: absolute, or from `cwd`
 
 Options:
       --json          JSON output even in a terminal
-      --on <MACHINE>  On another machine (see `rc machine ls`)
-      --cwd <CWD>     Where a relative path starts (default: where rc runs; through the API, the core's; with --on, that machine's home)
+      --on <MACHINE>  On another machine (see `rgn machine ls`)
+      --cwd <CWD>     Where a relative path starts (default: where rgn runs; through the API, the core's; with --on, that machine's home)
   -h, --help          Print help
 ```
 
-## rc forward
+## rgn forward
 
 ```text
 Reach a port on a machine from here (add, ls, rm)
 
-Usage: rc forward [OPTIONS] <COMMAND>
+Usage: rgn forward [OPTIONS] <COMMAND>
 
 Commands:
   add   Reach --on <machine>'s <port> here on 127.0.0.1 (--local to choose the port); prints the URL
@@ -289,57 +289,57 @@ Options:
   -h, --help  Print help
 ```
 
-## rc forward add
+## rgn forward add
 
 ```text
 Reach --on <machine>'s <port> here on 127.0.0.1 (--local to choose the port); prints the URL
 
-Usage: rc forward add [OPTIONS] --on <MACHINE> <PORT>
+Usage: rgn forward add [OPTIONS] --on <MACHINE> <PORT>
 
 Arguments:
   <PORT>  The port there, on its 127.0.0.1 (or ::1)
 
 Options:
       --json             JSON output even in a terminal
-      --on <MACHINE>     The machine whose port it is (see `rc machine ls`)
+      --on <MACHINE>     The machine whose port it is (see `rgn machine ls`)
       --host <LOOPBACK>  Keep this loopback address here and there: `localhost`, `127.0.0.1` or `::1`. The default listens on IPv4 here and accepts either there
       --local <LOCAL>    The port here (default: the same number when free and the machine is not this host, else any free one)
   -h, --help             Print help
 ```
 
-## rc forward ls
+## rgn forward ls
 
 ```text
 Forwards: local port, machine:port, connections now
 
-Usage: rc forward ls [OPTIONS]
+Usage: rgn forward ls [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc forward rm
+## rgn forward rm
 
 ```text
 Stop the forward on this local port
 
-Usage: rc forward rm [OPTIONS] <LOCAL>
+Usage: rgn forward rm [OPTIONS] <LOCAL>
 
 Arguments:
-  <LOCAL>  The local port of the forward (see `rc forward ls`)
+  <LOCAL>  The local port of the forward (see `rgn forward ls`)
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc get
+## rgn get
 
 ```text
 Show one terminal (--methods: what it can do; --process: what runs in it)
 
-Usage: rc get [OPTIONS] [TERMINAL]
+Usage: rgn get [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -351,12 +351,12 @@ Options:
   -h, --help     Print help
 ```
 
-## rc interrupt
+## rgn interrupt
 
 ```text
 Press the stop key and report what happened
 
-Usage: rc interrupt [OPTIONS] [TERMINAL]
+Usage: rgn interrupt [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -367,12 +367,12 @@ Options:
   -h, --help               Print help
 ```
 
-## rc keep
+## rgn keep
 
 ```text
 Keep a live terminal after loss (--off disables)
 
-Usage: rc keep [OPTIONS] <TERMINAL>
+Usage: rgn keep [OPTIONS] <TERMINAL>
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -383,12 +383,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc keys
+## rgn keys
 
 ```text
 Press named keys (enter, esc, up, ctrl+c, alt+x, f5, a...)
 
-Usage: rc keys [OPTIONS] <TERMINAL> <KEYS>...
+Usage: rgn keys [OPTIONS] <TERMINAL> <KEYS>...
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -399,12 +399,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc kill
+## rgn kill
 
 ```text
 End a terminal's program (hangup, then escalate)
 
-Usage: rc kill [OPTIONS] [TERMINAL]
+Usage: rgn kill [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -414,12 +414,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc label
+## rgn label
 
 ```text
 Set labels (key=value; key= removes)
 
-Usage: rc label [OPTIONS] <TERMINAL> <K=V>...
+Usage: rgn label [OPTIONS] <TERMINAL> <K=V>...
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -430,12 +430,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc ls
+## rgn ls
 
 ```text
 List live terminals
 
-Usage: rc ls [OPTIONS]
+Usage: rgn ls [OPTIONS]
 
 Options:
       --all          Include finished terminals
@@ -445,18 +445,18 @@ Options:
   -h, --help         Print help
 ```
 
-## rc machine
+## rgn machine
 
 ```text
 Other machines, reached over ssh
 
-Usage: rc machine [OPTIONS] <COMMAND>
+Usage: rgn machine [OPTIONS] <COMMAND>
 
 Commands:
-  add     Add a machine you reach with ssh: rc machine add vps
+  add     Add a machine you reach with ssh: rgn machine add vps
   ls      List the machines added here
   login   Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
-  update  Copy this rc there and restart rc there (its terminals keep running)
+  update  Copy this rgn there and restart rgn there (its terminals keep running)
   rename  Give a machine a new name here
   rm      Forget a machine (its terminals keep running there)
   help    Print this message or the help of the given subcommand(s)
@@ -466,12 +466,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc machine add
+## rgn machine add
 
 ```text
-Add a machine you reach with ssh: rc machine add vps
+Add a machine you reach with ssh: rgn machine add vps
 
-Usage: rc machine add [OPTIONS] [TARGET]
+Usage: rgn machine add [OPTIONS] [TARGET]
 
 Arguments:
   [TARGET]  How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config
@@ -482,13 +482,13 @@ Options:
       --via <COMMAND>
           Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name. On Windows, a program and its arguments (CommandLineToArgvW split, no shell), with the remote line appended as one argument, no console window; Unix stays an sh line. WSL: --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl
       --temp
-          Mark it short-lived (a sandbox for a task), so clients can show it apart from machines that stay. rc treats it like any other; remove it with `rc machine rm`
+          Mark it short-lived (a sandbox for a task), so clients can show it apart from machines that stay. rgn treats it like any other; remove it with `rgn machine rm`
       --install
-          Copy this rc there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
+          Copy this rgn there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
       --name <NAME>
           What to call it here (default: the target's host)
       --session <SESSION>
-          The rc session on that machine (default: its default)
+          The rgn session on that machine (default: its default)
       --quic-addr <QUIC_ADDR>
           Optional QUIC UDP address (`host:port`) for low-latency transport
       --quic-cert-sha256 <QUIC_CERT_SHA256>
@@ -497,12 +497,12 @@ Options:
           Print help
 ```
 
-## rc machine login
+## rgn machine login
 
 ```text
 Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
 
-Usage: rc machine login [OPTIONS] <MACHINE>
+Usage: rgn machine login [OPTIONS] <MACHINE>
 
 Arguments:
   <MACHINE>  The machine's name
@@ -512,24 +512,24 @@ Options:
   -h, --help  Print help
 ```
 
-## rc machine ls
+## rgn machine ls
 
 ```text
 List the machines added here
 
-Usage: rc machine ls [OPTIONS]
+Usage: rgn machine ls [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc machine rename
+## rgn machine rename
 
 ```text
 Give a machine a new name here
 
-Usage: rc machine rename [OPTIONS] <MACHINE> <NEW_NAME>
+Usage: rgn machine rename [OPTIONS] <MACHINE> <NEW_NAME>
 
 Arguments:
   <MACHINE>   The machine's name now
@@ -540,12 +540,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc machine rm
+## rgn machine rm
 
 ```text
 Forget a machine (its terminals keep running there)
 
-Usage: rc machine rm [OPTIONS] <MACHINE>
+Usage: rgn machine rm [OPTIONS] <MACHINE>
 
 Arguments:
   <MACHINE>  The machine's name
@@ -555,12 +555,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc machine update
+## rgn machine update
 
 ```text
-Copy this rc there and restart rc there (its terminals keep running)
+Copy this rgn there and restart rgn there (its terminals keep running)
 
-Usage: rc machine update [OPTIONS] <MACHINE>
+Usage: rgn machine update [OPTIONS] <MACHINE>
 
 Arguments:
   <MACHINE>  The machine's name
@@ -570,12 +570,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc mouse
+## rgn mouse
 
 ```text
 Simulate the mouse: move, down, up, drag or scroll at --at row,col (for programs that enabled mouse reporting)
 
-Usage: rc mouse [OPTIONS] --at <ROW,COL> <TERMINAL> <ACTION>
+Usage: rgn mouse [OPTIONS] --at <ROW,COL> <TERMINAL> <ACTION>
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -589,12 +589,12 @@ Options:
   -h, --help             Print help
 ```
 
-## rc ports
+## rgn ports
 
 ```text
 The ports a terminal's programs listen on, with the process holding each
 
-Usage: rc ports [OPTIONS] [TERMINAL]
+Usage: rgn ports [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -605,12 +605,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc put
+## rgn put
 
 ```text
 Send a local file beside a terminal (on its machine); prints where it landed
 
-Usage: rc put [OPTIONS] <TERMINAL> <FILE>
+Usage: rgn put [OPTIONS] <TERMINAL> <FILE>
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -621,12 +621,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc read
+## rgn read
 
 ```text
 Print a terminal's screen and history
 
-Usage: rc read [OPTIONS] [TERMINAL]
+Usage: rgn read [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -638,12 +638,12 @@ Options:
   -h, --help             Print help
 ```
 
-## rc rename
+## rgn rename
 
 ```text
 Give a live terminal a new name
 
-Usage: rc rename [OPTIONS] <TERMINAL> <NAME>
+Usage: rgn rename [OPTIONS] <TERMINAL> <NAME>
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -654,12 +654,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc rm
+## rgn rm
 
 ```text
 Remove a finished terminal
 
-Usage: rc rm [OPTIONS] [TERMINAL]
+Usage: rgn rm [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
@@ -669,12 +669,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc run
+## rgn run
 
 ```text
-Start a program, or a template by name with its task: rc run reviewer "review src/x.rs"
+Start a program, or a template by name with its task: rgn run reviewer "review src/x.rs"
 
-Usage: rc run [OPTIONS] [ARGV]...
+Usage: rgn run [OPTIONS] [ARGV]...
 
 Arguments:
   [ARGV]...  Program and arguments, or a template name and its task. With neither argv nor line: that machine's own shell
@@ -683,8 +683,8 @@ Options:
       --json               JSON output even in a terminal
       --name <NAME>        Name, unique among live terminals: 1-32 of a-z 0-9 - _ 
       --auto-name          Without `name`: make one up (`drifting-cedar`) that no terminal here has
-      --cwd <CWD>          Working directory (default: where rc runs; through the API, the core's; with --on, that machine's home)
-      --on <MACHINE>       Run it on another machine (see `rc machine ls`); its address is `machine/t7`
+      --cwd <CWD>          Working directory (default: where rgn runs; through the API, the core's; with --on, that machine's home)
+      --on <MACHINE>       Run it on another machine (see `rgn machine ls`); its address is `machine/t7`
       --label <K=V>        Labels, key=value (repeatable)
       --parent <PARENT>    Parent terminal (default: the terminal it is started from)
       --no-parent          No parent, even when started from a terminal
@@ -697,24 +697,24 @@ Options:
   -h, --help               Print help
 ```
 
-## rc schema
+## rgn schema
 
 ```text
 Every API method with its JSON Schema, for app builders
 
-Usage: rc schema [OPTIONS]
+Usage: rgn schema [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc script
+## rgn script
 
 ```text
-Run a Lua 5.4 script over the API: rc.call, rc.run, rc.events, rc.wait_event (see rc --skill)
+Run a Lua 5.4 script over the API: rgn.call, rgn.run, rgn.events, rgn.wait_event (see rgn --skill)
 
-Usage: rc script [OPTIONS] [FILE [ARGS]]...
+Usage: rgn script [OPTIONS] [FILE [ARGS]]...
 
 Arguments:
   [FILE [ARGS]]...  The script (`-` reads stdin), then its arguments (`arg[1]`, `...`)
@@ -726,12 +726,12 @@ Options:
   -h, --help          Print help
 ```
 
-## rc send
+## rgn send
 
 ```text
 Paste text into a terminal and press Enter (waits for a person's unfinished draft)
 
-Usage: rc send [OPTIONS] <TERMINAL> <TEXT>
+Usage: rgn send [OPTIONS] <TERMINAL> <TEXT>
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
@@ -746,12 +746,12 @@ Options:
   -h, --help               Print help
 ```
 
-## rc server
+## rgn server
 
 ```text
 Start, stop or inspect the core
 
-Usage: rc server [OPTIONS] <COMMAND>
+Usage: rgn server [OPTIONS] <COMMAND>
 
 Commands:
   start    
@@ -765,12 +765,12 @@ Options:
   -h, --help  Print help
 ```
 
-## rc server restart
+## rgn server restart
 
 ```text
 Restart the core (e.g. after an update); programs keep running
 
-Usage: rc server restart [OPTIONS]
+Usage: rgn server restart [OPTIONS]
 
 Options:
       --fresh  Take this shell's environment for new terminals; run from a terminal outside Herdr
@@ -778,69 +778,69 @@ Options:
   -h, --help   Print help
 ```
 
-## rc server start
+## rgn server start
 
 ```text
-Usage: rc server start [OPTIONS]
+Usage: rgn server start [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc server status
+## rgn server status
 
 ```text
-Usage: rc server status [OPTIONS]
+Usage: rgn server status [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc server stop
+## rgn server stop
 
 ```text
-Usage: rc server stop [OPTIONS]
+Usage: rgn server stop [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc templates
+## rgn templates
 
 ```text
 Templates you can run by name (~/.config/herdr-core/templates)
 
-Usage: rc templates [OPTIONS]
+Usage: rgn templates [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 
-## rc update
+## rgn update
 
 ```text
-Swap this rc for another build and restart (terminals keep running)
+Swap this rgn for another build and restart (terminals keep running)
 
-Usage: rc update [OPTIONS]
+Usage: rgn update [OPTIONS]
 
 Options:
       --from <FILE>      A herdr-core binary to use (default: download the latest release)
       --json             JSON output even in a terminal
-      --version <X.Y.Z>  At least this release (`0.1.4`): nothing changes when this rc is already that or newer
+      --version <X.Y.Z>  At least this release (`0.1.4`): nothing changes when this rgn is already that or newer
       --force            Allow an older version (saved state only moves forward), or a release of another protocol generation
   -h, --help             Print help
 ```
 
-## rc wait
+## rgn wait
 
 ```text
 Wait for your children (--children any) or one terminal; a message to you also ends it
 
-Usage: rc wait [OPTIONS] [TERMINAL]
+Usage: rgn wait [OPTIONS] [TERMINAL]
 
 Arguments:
   [TERMINAL]
@@ -867,15 +867,15 @@ Options:
           Print help (see a summary with '-h')
 ```
 
-## rc whoami
+## rgn whoami
 
 ```text
 Who you are, the core you reach, and how (--on: a machine's)
 
-Usage: rc whoami [OPTIONS]
+Usage: rgn whoami [OPTIONS]
 
 Options:
       --json          JSON output even in a terminal
-      --on <MACHINE>  Ask a machine's core instead (see `rc machine ls`): who it runs as, and the line this core reached it on
+      --on <MACHINE>  Ask a machine's core instead (see `rgn machine ls`): who it runs as, and the line this core reached it on
   -h, --help          Print help
 ```

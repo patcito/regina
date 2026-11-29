@@ -32,7 +32,7 @@ just docs-check
 
 Keep OS-specific code behind `platform/` and its shared interface, without `cfg` branches in shared code. See [AGENTS.md](AGENTS.md) for the project rules.
 
-After changing dependencies, run `just notices` (Unix; needs `jq`) and review the generated licenses. Keep the [non-Cargo notices](distribution/notices/README.md) current too. `rc --licenses` and every release archive carry these texts.
+After changing dependencies, run `just notices` (Unix; needs `jq`) and review the generated licenses. Keep the [non-Cargo notices](distribution/notices/README.md) current too. `rgn --licenses` and every release archive carry these texts.
 
 PRs target `master`. Only the maintainer publishes releases.
 At release time, write what users will notice in CHANGELOG.md under the version being released.

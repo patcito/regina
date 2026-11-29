@@ -1,4 +1,4 @@
-//! `rc`: one API call per command. Tables for people, JSON when piped or `--json`.
+//! `rgn`: one API call per command. Tables for people, JSON when piped or `--json`.
 
 use crate::api::{
     AttachParams, ExecParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams, ReadParams, RunParams,
@@ -38,7 +38,7 @@ mod script {
         _: Option<String>,
         _: Vec<String>,
     ) -> Result<(), crate::rpc::RpcError> {
-        Err(crate::rpc::RpcError::new("unsupported", "this rc was built without scripting", "use a release build"))
+        Err(crate::rpc::RpcError::new("unsupported", "this rgn was built without scripting", "use a release build"))
     }
 }
 
@@ -54,7 +54,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start a program, or a template by name with its task: rc run reviewer "review src/x.rs".
+    /// Start a program, or a template by name with its task: rgn run reviewer "review src/x.rs".
     Run(RunParams),
     /// List live terminals.
     Ls {
@@ -112,7 +112,7 @@ enum Cmd {
     },
     /// Who you are, the core you reach, and how (--on: a machine's).
     Whoami(crate::api::WhoamiParams),
-    /// Copy a file of any kind between here and machines: rc cp vps:/srv/app.log ./ (a side is machine:path or a path here).
+    /// Copy a file of any kind between here and machines: rgn cp vps:/srv/app.log ./ (a side is machine:path or a path here).
     Cp {
         /// The file: `machine:path`, or a path here.
         from: String,
@@ -136,9 +136,9 @@ enum Cmd {
     },
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
-    /// Who is connected to the core: the app, `rc attach`, other cores, event followers.
+    /// Who is connected to the core: the app, `rgn attach`, other cores, event followers.
     Clients,
-    /// Run a Lua 5.4 script over the API: rc.call, rc.run, rc.events, rc.wait_event (see rc --skill).
+    /// Run a Lua 5.4 script over the API: rgn.call, rgn.run, rgn.events, rgn.wait_event (see rgn --skill).
     Script {
         /// Run this code instead of a file; every positional is then an argument.
         #[arg(short = 'e', value_name = "CODE")]
@@ -152,12 +152,12 @@ enum Cmd {
     },
     /// Templates you can run by name (~/.config/herdr-core/templates).
     Templates,
-    /// Swap this rc for another build and restart (terminals keep running).
+    /// Swap this rgn for another build and restart (terminals keep running).
     Update {
         /// A herdr-core binary to use (default: download the latest release).
         #[arg(long, value_name = "FILE", conflicts_with = "version")]
         from: Option<std::path::PathBuf>,
-        /// At least this release (`0.1.4`): nothing changes when this rc is
+        /// At least this release (`0.1.4`): nothing changes when this rgn is
         /// already that or newer.
         #[arg(long, value_name = "X.Y.Z", value_parser = release_version)]
         version: Option<String>,
@@ -168,16 +168,16 @@ enum Cmd {
     },
     /// Every API method with its JSON Schema, for app builders.
     Schema,
-    /// Send one API call and print its result: rc call terminal.process '{"terminal":"t1"}'.
+    /// Send one API call and print its result: rgn call terminal.process '{"terminal":"t1"}'.
     Call {
-        /// The method, as `rc schema` names it.
+        /// The method, as `rgn schema` names it.
         method: String,
         /// Its params as one JSON object (default `{}`).
         params: Option<String>,
     },
-    /// Speak the protocol over stdin/stdout (`ssh box rc connect`).
+    /// Speak the protocol over stdin/stdout (`ssh box rgn connect`).
     Connect {
-        /// The rc session to reach, like HC_SESSION (one command that reads
+        /// The rgn session to reach, like HC_SESSION (one command that reads
         /// the same in sh, cmd and PowerShell).
         #[arg(long)]
         session: Option<String>,
@@ -229,7 +229,7 @@ pub fn main() -> i32 {
     }
     // Before parsing we can only guess (for how to print a parse error).
     let piped = !std::io::stdout().is_terminal();
-    // `--version` keeps the `rc` prefix older apps and installers look for, except run as `rc`.
+    // `--version` keeps the `rgn` prefix older apps and installers look for, except run as `rgn`.
     let argv0 = std::env::args_os().next();
     let command = Cli::command().name(crate::version_prefix(argv0.as_deref()));
     let parsed = command
@@ -238,7 +238,7 @@ pub fn main() -> i32 {
     let cli = match parsed {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() || !(piped || args.iter().any(|a| a == "--json")) => e.exit(),
-        Err(e) => return fail(&RpcError::new("usage", usage_message(&e), "see `rc --help`"), true),
+        Err(e) => return fail(&RpcError::new("usage", usage_message(&e), "see `rgn --help`"), true),
     };
     // A template's trailing flags may include --json: parse them before choosing how to print.
     let (cmd, asked) = match cli.cmd {
@@ -350,12 +350,12 @@ fn cancelled() -> RpcError {
     RpcError::new("cancelled", "", "")
 }
 
-/// Bare `rc`: a picker with "new" on top in a terminal, an overview when piped.
+/// Bare `rgn`: a picker with "new" on top in a terminal, an overview when piped.
 fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
     let list = call(paths, "terminal.list", json!({}))?;
     if !interactive(json) {
         let mut r = list;
-        r["commands"] = json!(["rc run <cmd>", "rc ls", "rc read <t>", "rc attach <t>", "rc --skill"]);
+        r["commands"] = json!(["rgn run <cmd>", "rgn ls", "rgn read <t>", "rgn attach <t>", "rgn --skill"]);
         let human = table(&r);
         return Ok(Some(Out { json: r, human }));
     }
@@ -550,7 +550,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                     RpcError::new(
                         "usage",
                         format!("params are not JSON: {e}"),
-                        "e.g. rc call terminal.get '{\"terminal\":\"t1\"}'",
+                        "e.g. rgn call terminal.get '{\"terminal\":\"t1\"}'",
                     )
                 })?,
             };
@@ -601,7 +601,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 None
             };
             let human = match &note {
-                Some(note) => format!("{text}\n[rc] {note}"),
+                Some(note) => format!("{text}\n[rgn] {note}"),
                 None => text.clone(),
             };
             // Its output is text: plain even when piped, JSON only when asked.
@@ -613,10 +613,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 // ANSI or HTML stays exactly that on stdout; notes go to stderr.
                 println!("{text}");
                 if older {
-                    eprintln!("[rc] that core only reads text, so no colors: update rc there");
+                    eprintln!("[rgn] that core only reads text, so no colors: update rgn there");
                 }
                 if let Some(note) = note {
-                    eprintln!("[rc] {note}");
+                    eprintln!("[rgn] {note}");
                 }
                 return Ok(None);
             }
@@ -738,7 +738,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 let human = format!("{shown} is already {v} or newer");
                 return Ok(Some(up_to_date(&paths, v, human)?));
             }
-            // Only when asked: rc never checks for updates on its own.
+            // Only when asked: rgn never checks for updates on its own.
             let scratch = crate::releases::Scratch::new()?;
             let requested = version.as_deref().map(|v| {
                 if !force && !older(&this, &format!("{} {v}", crate::VERSION_PREFIX)) {
@@ -759,7 +759,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                         crate::api::GENERATION,
                         cli = crate::CLI
                     ),
-                    "update the apps that use rc first, then rc update --force",
+                    "update the apps that use rgn first, then rgn update --force",
                 ));
             }
             if version.is_none()
@@ -840,7 +840,7 @@ fn here() -> Option<String> {
     Some(logical.unwrap_or_else(|| real.display().to_string()))
 }
 
-/// A folder here as the caller means it: relative ones start where rc runs,
+/// A folder here as the caller means it: relative ones start where rgn runs,
 /// not where the core does.
 fn from_here(cwd: Option<String>) -> Option<String> {
     match (cwd, here()) {
@@ -849,7 +849,7 @@ fn from_here(cwd: Option<String>) -> Option<String> {
     }
 }
 
-/// Who is asking: this rc terminal, else the shell or script that ran us.
+/// Who is asking: this rgn terminal, else the shell or script that ran us.
 fn caller() -> String {
     client::terminal_id().unwrap_or_else(|| format!("ppid:{}", crate::platform::parent_pid()))
 }
@@ -858,7 +858,7 @@ fn caller() -> String {
 fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = client::connect_or_start(paths)?;
-    client::call(&stream, "hello", json!({"client": "cli"}))?; // names it in `rc clients`
+    client::call(&stream, "hello", json!({"client": "cli"}))?; // names it in `rgn clients`
     let snapshot = client::call(&stream, "events.subscribe", params)?;
     if json {
         println!("{snapshot}");

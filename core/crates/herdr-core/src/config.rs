@@ -10,12 +10,12 @@ use std::time::Duration;
 pub struct Config {
     /// Executable and arguments for new shells (default: this machine's shell).
     pub shell: Option<Vec<String>>,
-    /// The chord that detaches `rc attach`: `ctrl+<key>`, default `ctrl+\`.
+    /// The chord that detaches `rgn attach`: `ctrl+<key>`, default `ctrl+\`.
     pub detach_key: Option<String>,
     /// Seconds a `wait` runs before it checks in (default 180).
     pub wait_timeout: Option<f64>,
     /// Notes to parent agents and `<hc>` tags on messages between agents, on
-    /// or off (default on). Off: rc types nothing on its own.
+    /// or off (default on). Off: rgn types nothing on its own.
     pub notes: Option<bool>,
     /// Seconds of quiet before a note (default 3); after Enter or a clear it goes in at once.
     #[serde(default, deserialize_with = "seconds")]

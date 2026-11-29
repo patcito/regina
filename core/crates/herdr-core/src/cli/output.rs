@@ -54,7 +54,7 @@ pub(super) fn orders(terminals: &[Value]) -> Vec<(&'static str, Vec<Value>)> {
         match status(t).0.as_str() {
             "blocked" | "error" => 0,
             "working" => 1,
-            // Done stays done after you looked (rc can't tell): no more urgent than idle.
+            // Done stays done after you looked (rgn can't tell): no more urgent than idle.
             "done" | "idle" => 2,
             _ => 3,
         }
@@ -82,7 +82,7 @@ pub(super) fn place(t: &Value) -> Option<String> {
 
 /// One row per terminal, children under their parent: a status dot, the
 /// address, then name, agent, template and where (else folder) lined up, and
-/// the status. With `header`, a dim title row goes first (for `rc ls`; the
+/// the status. With `header`, a dim title row goes first (for `rgn ls`; the
 /// picker's rows speak for themselves).
 pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     const TITLES: [&str; 4] = ["NAME", "AGENT", "TEMPLATE", "WHERE"];
@@ -143,7 +143,7 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     title.into_iter().chain(rows).collect()
 }
 
-/// The facts an agent acts on; `rc get` has the full record.
+/// The facts an agent acts on; `rgn get` has the full record.
 pub(super) fn short(t: &Value) -> Value {
     let keep = ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd"];
     let mut out: serde_json::Map<String, Value> =
@@ -159,7 +159,7 @@ pub(super) fn short(t: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `rc ports`: one line per socket, or a word when there are none.
+/// `rgn ports`: one line per socket, or a word when there are none.
 pub(super) fn ports_table(r: &Value) -> String {
     let rows: Vec<String> = r["ports"]
         .as_array()
@@ -202,9 +202,9 @@ pub(super) fn describe_wait(r: &Value) -> String {
         Some("exit") => format!("{t} exited (exit {}, turn {})", r["exit_code"], r["turn"]),
         Some("timeout") => format!("{t} still running: {word}, turn {} (wait again to keep waiting)", r["turn"]),
         Some("output") => format!("{t} printed it ({word}, turn {})", r["turn"]),
-        Some("not_started") => format!("{t} hasn't started on it ({word}): rc read {t}, then rc wait {t}"),
+        Some("not_started") => format!("{t} hasn't started on it ({word}): rgn read {t}, then rgn wait {t}"),
         Some("running") => format!("{t} still running: {word}, turn {}", r["turn"]),
-        _ => format!("{t} {word}, turn {}. Read: rc read {t}", r["turn"]),
+        _ => format!("{t} {word}, turn {}. Read: rgn read {t}", r["turn"]),
     }
 }
 
@@ -287,7 +287,7 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().map(|s| s.chars().map(|c| if c.is_control() { '?' } else { c }).collect())
 }
 
-/// `rc clients`: one line per client, then its viewers.
+/// `rgn clients`: one line per client, then its viewers.
 pub(super) fn clients_table(r: &Value) -> String {
     let clients = r["clients"].as_array().map(Vec::as_slice).unwrap_or_default();
     if clients.is_empty() {
@@ -322,12 +322,14 @@ pub(super) fn line_state(m: &Value) -> String {
         Some("needs_login") => {
             let keys = if cfg!(windows) { "set up its SSH keys, then " } else { "" };
             format!(
-                "needs login{}: {keys}rc machine login {}",
+                "needs login{}: {keys}rgn machine login {}",
                 since.unwrap_or_default(),
                 m["name"].as_str().unwrap_or("?")
             )
         }
-        Some("needs_update") => format!("needs an rc update: rc machine update {}", m["name"].as_str().unwrap_or("?")),
+        Some("needs_update") => {
+            format!("needs an rgn update: rgn machine update {}", m["name"].as_str().unwrap_or("?"))
+        }
         Some(state) => format!("{state}{}{why}", since.unwrap_or_default()),
         None => "?".into(),
     }
@@ -372,7 +374,7 @@ pub(super) fn describe_api(r: &Value) -> String {
     };
     let (methods, events) = (rows("methods", "name"), rows("events", "type"));
     format!(
-        "{} ({})\nmethods (rc call <method> '{{\"terminal\":\"{}\"}}'):\n{}\nevents (rc events --terminal {}):\n{}",
+        "{} ({})\nmethods (rgn call <method> '{{\"terminal\":\"{}\"}}'):\n{}\nevents (rgn events --terminal {}):\n{}",
         r["terminal"].as_str().unwrap_or("?"),
         r["kind"].as_str().unwrap_or("?"),
         r["terminal"].as_str().unwrap_or("?"),
@@ -417,11 +419,11 @@ pub(super) fn exec_out(r: &Value) -> ! {
     let _ = out.write_all(&bytes("stdout")).and_then(|_| out.flush());
     let _ = err.write_all(&bytes("stderr"));
     if r["truncated"] == true {
-        let _ = writeln!(err, "[rc] output cut: kept the first 8 MB of stdout, 1 MB of stderr");
+        let _ = writeln!(err, "[rgn] output cut: kept the first 8 MB of stdout, 1 MB of stderr");
     }
     let code = match (r["timed_out"].as_bool(), r["code"].as_i64(), r["signal"].as_i64()) {
         (Some(true), _, _) => {
-            let _ = writeln!(err, "[rc] timed out after {} ms: ended", r["ms"]);
+            let _ = writeln!(err, "[rgn] timed out after {} ms: ended", r["ms"]);
             124
         }
         (_, Some(code), _) => code as i32,

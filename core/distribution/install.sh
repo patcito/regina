@@ -1,12 +1,12 @@
 #!/bin/sh
-# Installs herdr-core (rc), or updates it:
+# Installs herdr-core (rgn), or updates it:
 #
 #   curl -fsSL https://releases.herdr.dev/core/install.sh | sh
 #
-# Into ~/.local/bin/herdr-core, with `rc` beside it only if no `rc` exists
+# Into ~/.local/bin/herdr-core, with `rgn` beside it only if no `rgn` exists
 # (other programs ship one), and `hc`, its name before 0.1.27, the same way.
 # A core that is already there is swapped
-# the planned way (rc update --from): running terminals keep running. One
+# the planned way (rgn update --from): running terminals keep running. One
 # from a package manager is left to it. HC_VERSION=0.2.0 picks a version;
 # HERDR_RELEASES_URL points elsewhere (tests).
 set -eu
@@ -14,7 +14,7 @@ set -eu
 releases=${HERDR_RELEASES_URL:-https://releases.herdr.dev}
 bin=${HC_INSTALL_DIR:-$HOME/.local/bin}
 # The command line's name, and the one it had before (scripts still call it).
-cli=rc
+cli=rgn
 legacy_cli=hc
 
 say() { printf '%s\n' "$*"; }

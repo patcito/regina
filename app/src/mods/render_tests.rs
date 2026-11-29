@@ -227,7 +227,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
-    for name in ["exec", "rc", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
+    for name in ["exec", "rgn", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
         let calls = calls.clone();
         module = module.async_function(name, move |a| {
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
@@ -239,18 +239,18 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                     .and_then(|p| p.strip_suffix(".json"))
                     .filter(|n| crate::window::shipped_layouts().contains(n))
                     .map(|_| json!("{}")),
-                "rc" | "hc" if first == json!(["machine", "ls", "--json"]) => {
+                "rgn" | "hc" if first == json!(["machine", "ls", "--json"]) => {
                     Some(json!({"code":0,"stdout":"{\"machines\":[{\"name\":\"remote\",\"state\":\"online\"}]}","stderr":""}))
                 }
-                "rc" | "hc" if first == json!(["forward", "ls", "--json"]) => Some(json!({"code":0,"stdout":json!({"forwards":[
+                "rgn" | "hc" if first == json!(["forward", "ls", "--json"]) => Some(json!({"code":0,"stdout":json!({"forwards":[
                     {"local":8080,"url":"http://127.0.0.1:8080","machine":"db","port":80,"connections":1},
                     {"local":5173,"url":"http://127.0.0.1:5173","machine":"vps","port":5173,"connections":2},
                 ]}).to_string(),"stderr":""})),
-                "rc" | "hc" if first.get(0) == Some(&json!("forward")) && first.get(1) == Some(&json!("rm")) => {
+                "rgn" | "hc" if first.get(0) == Some(&json!("forward")) && first.get(1) == Some(&json!("rm")) => {
                     calls.borrow_mut().effects.push((name.into(), vec![first.clone()]));
                     Some(json!({"code":0,"stdout":"{}","stderr":""}))
                 }
-                "rc" | "hc" if first == json!(["machine", "add", "host", "--json"]) => {
+                "rgn" | "hc" if first == json!(["machine", "add", "host", "--json"]) => {
                     Some(json!({"code":1,"stdout":"{\"error\":{\"kind\":\"host_key\",\"message\":\"unknown host key\"}}","stderr":""}))
                 }
                 // The files panel lists a folder with sh: kind and name pairs.
@@ -1295,7 +1295,7 @@ fn machine_add_needing_input_keeps_the_picker_and_shows_instructions(cx: &mut Te
         let tree = session.describe(window, cx).unwrap();
         assert!(tree.contains("machine-add"), "{tree}");
         assert!(tree.contains("ma-message-host"), "{tree}");
-        assert!(tree.contains("rc machine add host"), "{tree}");
+        assert!(tree.contains("rgn machine add host"), "{tree}");
         window.remove_window();
     }).unwrap();
     let calls = calls.borrow();
@@ -1869,7 +1869,7 @@ fn forwarded_ports_list_each_forward_with_its_connections_and_stop(cx: &mut Test
     let first = tree.find("fw-5173").unwrap();
     assert!(tree.find("fw-8080").unwrap() > first, "by local port: {tree}");
     let (_, effects) = settled(cx, &staged, "mods/forwards", json!({"overlay":"o1"}), "this.stop(5173, cx);");
-    assert!(effects.contains(&("rc".into(), vec![json!(["forward", "rm", "5173", "--json"])])), "{effects:?}");
+    assert!(effects.contains(&("rgn".into(), vec![json!(["forward", "rm", "5173", "--json"])])), "{effects:?}");
 }
 
 #[gpui::test]

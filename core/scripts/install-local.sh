@@ -18,7 +18,7 @@ else
   mv -f "$bin/herdr-core.new" "$bin/herdr-core"
 fi
 # The command line, and its name before 0.1.27 (scripts still call it).
-for name in rc hc; do
+for name in rgn hc; do
   [ -e "$bin/$name" ] || [ -L "$bin/$name" ] || ln -s herdr-core "$bin/$name"
 done
 sh scripts/restart-core.sh "$bin/herdr-core"

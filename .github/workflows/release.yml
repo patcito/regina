@@ -74,7 +74,7 @@ jobs:
           tar -xzf release-assets/herdr-app-linux-x86_64.tar.gz -C inspect herdr-app/herdr-app
 
           # The tarball carries the CLI's links; check they are there and point at the core.
-          CLI=rc
+          CLI=rgn
           LEGACY_CLI=hc
           for name in "$CLI" "$LEGACY_CLI"; do
             tar -tvzf release-assets/herdr-core-linux-x86_64.tar.gz "$name" | grep -q -- "-> herdr-core" \

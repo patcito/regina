@@ -15,7 +15,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  props, closeOverlay, run, shared, setShared, terminals, spaces, agents, updates, rc, layout, openOverlay, home, settings,
+  props, closeOverlay, run, shared, setShared, terminals, spaces, agents, updates, rgn, layout, openOverlay, home, settings,
 } from "herdr";
 import {
   C, ASSETS, FONT, DOS, unit, root, win, bevel, button, field, well, label, plain, icon, programIcon, sfx, perform, etch,
@@ -65,7 +65,7 @@ export default class Dialog {
     if ((this.kind === "prompt" && p.machines) || this.kind === "network")
       cx.spawn(async (cx) => {
         try {
-          const r = await rc(["machine", "ls", "--json"]);
+          const r = await rgn(["machine", "ls", "--json"]);
           this.machines = r.code === 0 ? (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary) : [];
         } catch {}
         cx.notify();

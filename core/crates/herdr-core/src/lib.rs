@@ -49,7 +49,7 @@ pub mod wire;
 /// The command line's name: what people and agents type, and what help and
 /// errors say. It is one binary with the core (`herdr-core`); packages and
 /// installers link this name to it. The one place to change it.
-pub const CLI: &str = "rc";
+pub const CLI: &str = "rgn";
 
 /// The command line's name up to 0.1.26. Still linked beside [`CLI`]
 /// everywhere it is installed, so scripts, agents and other machines that
@@ -69,8 +69,8 @@ pub fn version_prefix(argv0: Option<&std::ffi::OsStr>) -> &'static str {
 }
 
 /// The release in a `--version` line from any build (`hc 0.1.26`,
-/// `rc 0.1.27-dev`): `0.1.26`. None when it is not one of ours, such as an
-/// unrelated `rc` shell's answer.
+/// `rgn 0.1.27-dev`): `0.1.26`. None when it is not one of ours, such as an
+/// unrelated program's answer.
 pub fn release_of(line: &str) -> Option<&str> {
     let line = line.trim();
     let rest = [CLI, LEGACY_CLI].iter().find_map(|name| line.strip_prefix(name)?.strip_prefix(' '))?;

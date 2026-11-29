@@ -76,7 +76,7 @@ pub(crate) fn tail(text: String, id: u32) -> String {
     }
     let from = text[from..].find('\n').map_or(from, |at| from + at + 1);
     format!(
-        "[rc] earlier output cut: rc read {} --lines {FINISHED_LINES}\n{}",
+        "[rgn] earlier output cut: rgn read {} --lines {FINISHED_LINES}\n{}",
         crate::terminals::address(id),
         &text[from..]
     )
@@ -101,7 +101,7 @@ pub(super) async fn start(
         RpcError::new(
             "unavailable",
             format!("no holder: {e}"),
-            "run rc server restart on this machine, then retry; see holder.log and core.log in the state directory",
+            "run rgn server restart on this machine, then retry; see holder.log and core.log in the state directory",
         )
     })?;
     let settings = crate::config::load(&core.paths.config)?;
@@ -137,7 +137,7 @@ pub(super) async fn start(
                 RpcError::new(
                     "unavailable",
                     "no holder: the holder disconnected before the terminal could start",
-                    "retry; if it keeps failing, run rc server restart on this machine and check holder.log",
+                    "retry; if it keeps failing, run rgn server restart on this machine and check holder.log",
                 )
             })?
             .instance
@@ -229,7 +229,7 @@ pub(crate) fn terminal_env(
     if let Some(resume) = resume {
         env.insert(crate::resume::TOKEN.into(), resume.token().into());
     }
-    // `rc` (and the old `hc`) work in every terminal: this build's, unless PATH already runs a core under both.
+    // `rgn` (and the old `hc`) work in every terminal: this build's, unless PATH already runs a core under both.
     static HC_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     static HC_EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let exe = HC_EXE.get_or_init(crate::client::exe);
@@ -252,12 +252,12 @@ pub(crate) fn terminal_env(
     (env, scope)
 }
 
-/// `path` with `dir` first, or None when every CLI name (`rc` and `hc`)
+/// `path` with `dir` first, or None when every CLI name (`rgn` and `hc`)
 /// already runs a core there: the first folder holding each name has a
 /// herdr-core under it (`has`: None for nothing there, else whether it is a
-/// core). A PATH with only an older install's `hc` still gets `dir`, so `rc`
-/// works there too, and so does one where another program called `rc` (a
-/// shell) or `hc` comes first.
+/// core). A PATH with only an older install's `hc` still gets `dir`, so `rgn`
+/// works there too, and so does one where another program called `rgn`
+/// or `hc` comes first.
 pub(crate) fn path_with_cli(
     path: Option<&str>,
     dir: &std::path::Path,
@@ -358,27 +358,27 @@ mod tests {
             (d == Path::new(if name == crate::CLI { "/usr/bin" } else { "/bin" })).then_some(true)
         };
         assert_eq!(super::path_with_cli(Some(&path), dir, split), None, "each name found somewhere");
-        // An install from before the rename: only `hc` on PATH. `rc` must work too.
+        // An install from before the rename: only `hc` on PATH. `rgn` must work too.
         let old = |d: &Path, name: &str| (name == crate::LEGACY_CLI && d == Path::new("/bin")).then_some(true);
         assert_eq!(super::path_with_cli(Some(&path), dir, old), first);
-        // Only `rc` (someone removed the alias): `hc` still works in its terminals.
+        // Only `rgn` (someone removed the alias): `hc` still works in its terminals.
         let new = |d: &Path, name: &str| (name == crate::CLI && d == Path::new("/bin")).then_some(true);
         assert_eq!(super::path_with_cli(Some(&path), dir, new), first);
-        // Another program called `rc` (a shell) before the core's own: it would hide ours.
+        // Another program called `rgn` before the core's own: it would hide ours.
         let shell = |d: &Path, name: &str| match (d.to_str(), name == crate::CLI) {
             (Some("/usr/bin"), true) => Some(false),
             (Some("/bin"), _) => Some(true),
             _ => None,
         };
-        assert_eq!(super::path_with_cli(Some(&path), dir, shell), first, "an rc shell first");
+        assert_eq!(super::path_with_cli(Some(&path), dir, shell), first, "another rgn first");
         // After the core's own, the other program is never reached: PATH untouched.
         let later = |d: &Path, name: &str| match (d.to_str(), name == crate::CLI) {
             (Some("/bin"), true) => Some(false),
             (Some("/usr/bin"), _) => Some(true),
             _ => None,
         };
-        assert_eq!(super::path_with_cli(Some(&path), dir, later), None, "the core's rc comes first");
-        // A window manager's `hc` and an `rc` shell, nothing of ours: both names come from `dir`.
+        assert_eq!(super::path_with_cli(Some(&path), dir, later), None, "the core's rgn comes first");
+        // A window manager's `hc` and an `rgn` shell, nothing of ours: both names come from `dir`.
         let foreign = |d: &Path, _: &str| (d == Path::new("/usr/bin")).then_some(false);
         assert_eq!(super::path_with_cli(Some(&path), dir, foreign), first);
     }
@@ -387,7 +387,7 @@ mod tests {
     fn a_long_output_keeps_whole_lines_from_its_end_even_mid_character() {
         let text = "é".repeat(30_000) + "\nlast line";
         let cut = super::tail(text, 7);
-        assert!(cut.starts_with("[rc] earlier output cut: rc read t7") && cut.ends_with("\nlast line"));
+        assert!(cut.starts_with("[rgn] earlier output cut: rgn read t7") && cut.ends_with("\nlast line"));
         assert_eq!(super::tail("short".into(), 7), "short");
     }
 }

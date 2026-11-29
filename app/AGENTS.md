@@ -75,7 +75,7 @@ talk.
 
 On Linux, test UI changes in the sandbox: `scripts/sandbox up`, then `do
 <command> [json]`, `status`, `shot` (screenshot), `move|click|drag`
-(pointer input, window px), `type`, `key <keysym> [Control_L ...]`, `rc
+(pointer input, window px), `type`, `key <keysym> [Control_L ...]`, `rgn
 ...`, `restart`, `down`. It has its own core, home and a headless display
 (Weston + Xwayland) under `/var/tmp/herdr-app-sandbox`, so nothing pops up
 on your screen. Never fake input on a real display. Run `scripts/sandbox

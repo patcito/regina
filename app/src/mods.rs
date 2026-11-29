@@ -883,8 +883,8 @@ fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
 
 pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
     use std::io::Read;
-    // The core may have no `rc` link beside it (a Windows zip has only herdr-core.exe),
-    // and another program may be called `rc` (a shell): either name means this core.
+    // The core may have no `rgn` link beside it (a Windows zip has only herdr-core.exe),
+    // and another program may be called `rgn`: either name means this core.
     let core = [crate::core_bin::CLI, crate::core_bin::LEGACY_CLI].contains(&command);
     let program = if core { crate::core_bin::path() } else { PathBuf::from(command) };
     let mut child = crate::spawn::detached_command(program)
@@ -939,9 +939,9 @@ fn run_remote_with_limit(machine: &str, command: &str, args: &[String], cwd: Opt
     hc_args.extend(args.iter().cloned());
     // Let the remote timeout end the program and deliver its result before the wrapper expires.
     let (_, out, err) = run_blocking(crate::core_bin::CLI, &hc_args, None, limit + Duration::from_secs(5))?;
-    let v: Value = serde_json::from_str(out.trim()).or_else(|_| serde_json::from_str(err.trim())).map_err(|_| format!("rc exec: {}", err.trim()))?;
+    let v: Value = serde_json::from_str(out.trim()).or_else(|_| serde_json::from_str(err.trim())).map_err(|_| format!("rgn exec: {}", err.trim()))?;
     if let Some(e) = v.get("error") {
-        return Err(e.get("message").and_then(Value::as_str).unwrap_or("rc exec failed").to_owned());
+        return Err(e.get("message").and_then(Value::as_str).unwrap_or("rgn exec failed").to_owned());
     }
     if v.get("timed_out").and_then(Value::as_bool) == Some(true) {
         return Err(format!("{command} took longer than {} s on {machine} and was stopped", limit.as_secs_f64()));
@@ -1155,7 +1155,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(crate::mod_files::write_text(path, a.string(1)?.to_owned(), expected))
         })
         .async_function(crate::core_bin::CLI, |a| {
-            if checking() { tracing::warn!("check: mod called rc; it runs for real"); }
+            if checking() { tracing::warn!("check: mod called rgn; it runs for real"); }
             Ok(exec_future(crate::core_bin::CLI.into(), strings(a.get(0)), None, None, EXEC_LIMIT))
         })
         // Mods written before the rename call it `hc`.
@@ -1784,7 +1784,7 @@ mod tests {
             core
         };
         crate::core_bin::use_core(core);
-        for name in ["rc", "hc"] {
+        for name in ["rgn", "hc"] {
             let (code, stdout, stderr) = run_blocking(name, &["ls".into()], None, Duration::from_secs(5)).unwrap();
             assert_eq!((code, stdout.trim()), (0, "the chosen core: ls"), "{name}: {stderr}");
         }

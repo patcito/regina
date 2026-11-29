@@ -1,4 +1,4 @@
-//! `rc forward …`: a port on a machine, reachable here.
+//! `rgn forward …`: a port on a machine, reachable here.
 
 use super::*;
 use crate::forward::{ForwardAddParams, ForwardRmParams};

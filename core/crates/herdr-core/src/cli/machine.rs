@@ -1,18 +1,18 @@
-//! `rc machine …`: adding, listing, logging in to, updating other machines.
+//! `rgn machine …`: adding, listing, logging in to, updating other machines.
 
 use super::*;
 use crate::api::{MachineAddParams, MachineParams, MachineRenameParams};
 
 #[derive(Subcommand)]
 pub(super) enum MachineCmd {
-    /// Add a machine you reach with ssh: rc machine add vps.
+    /// Add a machine you reach with ssh: rgn machine add vps.
     Add(MachineAddParams),
     /// List the machines added here.
     Ls,
     /// Log in again (a password or code) after the machine says it needs one.
     /// On Windows: reconnect once its SSH keys work.
     Login(MachineParams),
-    /// Copy this rc there and restart rc there (its terminals keep running).
+    /// Copy this rgn there and restart rgn there (its terminals keep running).
     Update(MachineParams),
     /// Give a machine a new name here.
     Rename(MachineRenameParams),
@@ -55,9 +55,9 @@ pub(super) fn machine(
             }
             let m = match call("machine.add", to(&p)) {
                 Err(e) if (p.install || at_terminal()) && matches!(e.kind.as_str(), "hc_missing" | "incompatible") => {
-                    let what = if e.kind == "hc_missing" { "has no rc" } else { "has an rc too old to talk to" };
+                    let what = if e.kind == "hc_missing" { "has no rgn" } else { "has an rgn too old to talk to" };
                     if !p.install {
-                        eprint!("{target} {what}. Copy this rc ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
+                        eprint!("{target} {what}. Copy this rgn ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
                         let mut answer = String::new();
                         std::io::stdin().read_line(&mut answer).map_err(|err| RpcError::internal(err.to_string()))?;
                         if answer.trim().to_lowercase().starts_with('n') {
@@ -100,7 +100,7 @@ pub(super) fn machine(
                 })
                 .collect();
             let human =
-                if rows.is_empty() { "no machines yet: rc machine add <ssh-target>".into() } else { rows.join("\n") };
+                if rows.is_empty() { "no machines yet: rgn machine add <ssh-target>".into() } else { rows.join("\n") };
             Out { json: r, human }
         }
         MachineCmd::Login(p) => {
@@ -117,7 +117,7 @@ pub(super) fn machine(
                 return Err(RpcError::new(
                     "machine_unknown",
                     format!("unknown machine {:?}", p.machine),
-                    "see `rc machine ls`",
+                    "see `rgn machine ls`",
                 ));
             };
             crate::machines::login(paths, reach_of(m))?;
@@ -133,7 +133,7 @@ pub(super) fn machine(
                 return Err(RpcError::new(
                     "machine_unknown",
                     format!("unknown machine {:?}", p.machine),
-                    "see `rc machine ls`",
+                    "see `rgn machine ls`",
                 ));
             };
             let version = crate::machines::install(paths, reach_of(&m), m["session"].as_str())?;

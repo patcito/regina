@@ -129,7 +129,7 @@ echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl, CC=${MU
   file "$bin" | grep -q 'static' || { file "$bin"; echo "herdr-core is not statically linked" >&2; exit 1; }
   sh scripts/package "$bin" "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
   # The CLI's name and its old one ship as links beside herdr-core.
-  for name in rc hc; do
+  for name in rgn hc; do
     tar -tvzf "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" "$name" | grep -q -- "-> herdr-core" \
       || { echo "the core tarball has no $name -> herdr-core link" >&2; exit 1; }
   done

@@ -101,7 +101,7 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
 #[ignore]
 fn park_probe_paint_and_unpark_latency_small_and_large() {
     println!(
-        "\n| scrollback | parked file | park | probe (keys, modes) | attach paint, 1,000 lines | rc read, all | unpark |"
+        "\n| scrollback | parked file | park | probe (keys, modes) | attach paint, 1,000 lines | rgn read, all | unpark |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
     for (lines, history) in [(1_000, 5usize << 20), (100_000, 64 << 20), (1_600_000, 1usize << 30)] {

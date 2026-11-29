@@ -19,7 +19,7 @@ else
 fi
 # The command line, and its name before 0.1.27, as links: unpacked anywhere,
 # both run this herdr-core.
-links="rc hc"
+links="rgn hc"
 for name in $links; do
     ln -s herdr-core "$work/$name"
 done

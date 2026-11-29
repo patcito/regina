@@ -1,16 +1,16 @@
 // Forwarded ports: each port of another machine reachable here (local port
 // -> machine:port) and how many connections it carries now, from
-// `rc forward ls`, refreshed every second while open. Stop ends one
-// (`rc forward rm`). Forwards come from Ctrl/Cmd-clicking a localhost link
-// in a remote terminal, or `rc forward add --on <machine> <port>`.
+// `rgn forward ls`, refreshed every second while open. Stop ends one
+// (`rgn forward rm`). Forwards come from Ctrl/Cmd-clicking a localhost link
+// in a remote terminal, or `rgn forward add --on <machine> <port>`.
 // Opened from the command palette ("Forwarded ports", `mod.open forwards`).
 // The app's own mod: rewritten from the binary on every start.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { rc, theme, props, closeOverlay } from "herdr";
+import { rgn, theme, props, closeOverlay } from "herdr";
 
-/** `rc forward ls --json` output as rows, by local port; throws its error. */
+/** `rgn forward ls --json` output as rows, by local port; throws its error. */
 export function parseForwards(stdout) {
   const parsed = JSON.parse(stdout || "{}");
   if (parsed.error) throw new Error(parsed.error.message ?? String(parsed.error));
@@ -35,8 +35,8 @@ export default class Forwards extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await rc(["forward", "ls", "--json"]);
-        if (r.code !== 0 && !r.stdout.trim()) throw new Error(r.stderr.trim() || "rc forward ls failed");
+        const r = await rgn(["forward", "ls", "--json"]);
+        if (r.code !== 0 && !r.stdout.trim()) throw new Error(r.stderr.trim() || "rgn forward ls failed");
         this.forwards = parseForwards(r.stdout);
         this.error = null;
       } catch (e) {
@@ -52,7 +52,7 @@ export default class Forwards extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await rc(["forward", "rm", String(local), "--json"]);
+        const r = await rgn(["forward", "rm", String(local), "--json"]);
         if (r.code !== 0) this.error = (r.stderr || r.stdout).trim() || `Cannot stop the forward on ${local}`;
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -75,7 +75,7 @@ export default class Forwards extends View {
       .when(Boolean(this.error), (el) => el.child(note("fw-error", this.error, t.blocked)))
       .when(this.forwards === null && !this.error, (el) => el.child(note("fw-loading", "Loading…", t.dim)))
       .when(this.forwards !== null && !rows.length, (el) => el.child(note("fw-empty",
-        "No forwarded ports. Ctrl+click (Cmd+click on macOS) a localhost link in a terminal on another machine, or run rc forward add --on <machine> <port>.", t.dim)))
+        "No forwarded ports. Ctrl+click (Cmd+click on macOS) a localhost link in a terminal on another machine, or run rgn forward add --on <machine> <port>.", t.dim)))
       .children(rows.map((f) => h_flex().id(`fw-${f.local}`).flex_none().h(40).px(12).gap(12).items_center().rounded(8).bg(t.raised)
         .child(div().text_size(12.8).font_semibold().child(`${f.host === "::1" ? "[::1]" : f.host ?? "127.0.0.1"}:${f.local}`))
         .child(div().text_size(12.8).text_color(t.dim).child("→"))

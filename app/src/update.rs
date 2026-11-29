@@ -4,7 +4,7 @@
 //! machine, checks its sha256 and unpacks it next to itself (`<install>.new`).
 //! The frame then shows "Restart"; the swap happens on restart or the next
 //! quit, or before opening the next window after a crash. The first start
-//! after a swap runs `rc update` for the core.
+//! after a swap runs `rgn update` for the core.
 //!
 //! Regina checks only when `HERDR_RELEASES_URL` names a release service.
 //! Regina is a fork: releases.herdr.dev, where upstream Herdr's builds look,
@@ -251,7 +251,7 @@ fn after_update_target<'a>(have: &str, latest: Option<&'a CoreRelease>, generati
     })
 }
 
-/// `rc update` (terminals keep running; the app reconnects when the core restarts).
+/// `rgn update` (terminals keep running; the app reconnects when the core restarts).
 pub fn update_core() {
     {
         let mut c = CORE.lock().unwrap();
@@ -602,7 +602,7 @@ fn marker() -> PathBuf {
 }
 
 /// The first start after an app update brings the core to the latest release
-/// of this app's generation (`rc update --version`, terminals kept). If the
+/// of this app's generation (`rgn update --version`, terminals kept). If the
 /// release check fails or offers another generation, keep the minimum pin.
 /// Cores before 0.1.5 lack `--version`: they keep their same-generation update
 /// path. A core a package manager owns is left alone.

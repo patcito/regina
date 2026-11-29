@@ -12,8 +12,8 @@ export default class Toast extends View {
   render(cx) {
     const t = theme();
     const p = props() ?? {};
-    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run rc machine login \1$/.exec(p.body ?? "");
-    const command = login ? `rc machine login ${login[1]}` : null;
+    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run rgn machine login \1$/.exec(p.body ?? "");
+    const command = login ? `rgn machine login ${login[1]}` : null;
     const text = (value) => p.fitHeight
       ? div().child(value)
       : div().truncate().child(typeof value === "string" ? value.split("\n", 1)[0] : value);

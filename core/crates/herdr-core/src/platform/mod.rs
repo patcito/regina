@@ -109,10 +109,10 @@ pub fn cli_files(name: &str) -> Vec<String> {
 }
 
 /// What `dir` holds under the CLI name `name`: None when nothing the shell
-/// runs, else whether every such file runs a herdr-core. Both names are
-/// taken by other programs (`rc` is a shell, and Windows' resource compiler;
-/// some window managers ship an `hc`), and one of those must not count as
-/// the CLI being there.
+/// runs, else whether every such file runs a herdr-core. Either name can
+/// belong to another program (some window managers ship an `hc`, and any
+/// program may be called `rgn`), and one of those must not count as the CLI
+/// being there.
 pub fn cli_named(dir: &std::path::Path, name: &str) -> Option<bool> {
     let found: Vec<std::path::PathBuf> = cli_files(name)
         .iter()
@@ -141,7 +141,7 @@ pub fn has_cli_named(dir: &std::path::Path, name: &str) -> bool {
 /// Whether the file at `path` runs a herdr-core: a link to a file of that
 /// name (every installer and package links the CLI that way), or on Windows
 /// a hard link to the `herdr-core.exe` beside it or [`cli_dir`]'s shim.
-/// Anything else (a real binary called `rc`) is another program. Checked
+/// Anything else (a real binary of that name) is another program. Checked
 /// without running it: this is asked for every terminal started.
 fn runs_a_core(path: &std::path::Path) -> bool {
     let core = format!("herdr-core{}", std::env::consts::EXE_SUFFIX);
@@ -243,38 +243,38 @@ mod cli_tests {
         executable(&exe);
         let shim = super::cli_dir(&exe, &state).unwrap();
         assert_eq!(shim, state.join("bin"));
-        assert_eq!(std::fs::read_link(shim.join("rc")).unwrap(), exe);
+        assert_eq!(std::fs::read_link(shim.join("rgn")).unwrap(), exe);
         assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), exe, "the old name too");
-        // A plain file called rc that can't run is no rc.
-        std::fs::write(bin.join("rc"), "").unwrap();
-        assert_eq!(super::cli_named(&bin, "rc"), None);
+        // A plain file called rgn that can't run is no rgn.
+        std::fs::write(bin.join("rgn"), "").unwrap();
+        assert_eq!(super::cli_named(&bin, "rgn"), None);
         assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"));
-        // One that runs but is another program (an rc shell, a window manager's hc) is not ours.
-        std::fs::set_permissions(bin.join("rc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // One that runs but is another program (a script called rgn, a window manager's hc) is not ours.
+        std::fs::set_permissions(bin.join("rgn"), std::fs::Permissions::from_mode(0o755)).unwrap();
         executable(&bin.join("hc"));
-        assert_eq!(super::cli_named(&bin, "rc"), Some(false));
-        assert!(!super::has_cli_named(&bin, "rc"));
-        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "other programs' rc and hc");
+        assert_eq!(super::cli_named(&bin, "rgn"), Some(false));
+        assert!(!super::has_cli_named(&bin, "rgn"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "other programs' rgn and hc");
         // Links to the core, as installers and packages make them.
-        std::fs::remove_file(bin.join("rc")).unwrap();
-        std::os::unix::fs::symlink("herdr-core", bin.join("rc")).unwrap();
-        assert!(super::has_cli_named(&bin, "rc"));
-        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "rc alone: hc is another program");
+        std::fs::remove_file(bin.join("rgn")).unwrap();
+        std::os::unix::fs::symlink("herdr-core", bin.join("rgn")).unwrap();
+        assert!(super::has_cli_named(&bin, "rgn"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "rgn alone: hc is another program");
         std::fs::remove_file(bin.join("hc")).unwrap();
         std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
-        assert_eq!(super::cli_dir(&exe, &state).unwrap(), bin, "its own rc and hc win");
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), bin, "its own rgn and hc win");
         // Another build path: the links follow it.
         let other = root.join("other-herdr-core");
         std::fs::write(&other, "").unwrap();
         let shim = super::cli_dir(&other, &state).unwrap();
-        assert_eq!(std::fs::read_link(shim.join("rc")).unwrap(), other);
+        assert_eq!(std::fs::read_link(shim.join("rgn")).unwrap(), other);
         assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), other);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn an_install_from_before_the_rename_gets_both_names_from_state() {
-        // 0.1.26's installer: herdr-core with hc beside it, no rc.
+        // 0.1.26's installer: herdr-core with hc beside it, no rgn.
         let root = root("old-install");
         let (bin, state) = (root.join("bin"), root.join("state"));
         let exe = bin.join("herdr-core");
@@ -282,12 +282,12 @@ mod cli_tests {
         std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
         let dir = super::cli_dir(&exe, &state).unwrap();
         assert_eq!(dir, state.join("bin"));
-        assert!(super::has_cli_named(&dir, "rc") && super::has_cli_named(&dir, "hc"));
+        assert!(super::has_cli_named(&dir, "rgn") && super::has_cli_named(&dir, "hc"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn an_update_links_rc_beside_an_hc_that_is_this_build() {
+    fn an_update_links_rgn_beside_an_hc_that_is_this_build() {
         let root = root("link");
         let bin = root.join("bin");
         let exe = bin.join("herdr-core");
@@ -295,16 +295,16 @@ mod cli_tests {
         let exe = exe.canonicalize().unwrap();
         std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
         super::link_cli_beside(&exe);
-        assert_eq!(std::fs::read_link(bin.join("rc")).unwrap(), std::path::Path::new("herdr-core"));
-        // An rc that is something else (a shell, a person's script) stays.
+        assert_eq!(std::fs::read_link(bin.join("rgn")).unwrap(), std::path::Path::new("herdr-core"));
+        // An rgn that is something else (a person's script) stays.
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
         let theirs = other.join("herdr-core");
         executable(&theirs);
         std::os::unix::fs::symlink("herdr-core", other.join("hc")).unwrap();
-        std::fs::write(other.join("rc"), "#!/bin/sh\n").unwrap();
+        std::fs::write(other.join("rgn"), "#!/bin/sh\n").unwrap();
         super::link_cli_beside(&theirs.canonicalize().unwrap());
-        assert_eq!(std::fs::read_to_string(other.join("rc")).unwrap(), "#!/bin/sh\n");
+        assert_eq!(std::fs::read_to_string(other.join("rgn")).unwrap(), "#!/bin/sh\n");
         // An hc that is not this build (a window manager's): nothing is added.
         let wm = root.join("wm");
         std::fs::create_dir_all(&wm).unwrap();
@@ -312,7 +312,7 @@ mod cli_tests {
         executable(&core);
         executable(&wm.join("hc"));
         super::link_cli_beside(&core.canonicalize().unwrap());
-        assert!(std::fs::symlink_metadata(wm.join("rc")).is_err());
+        assert!(std::fs::symlink_metadata(wm.join("rgn")).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -504,7 +504,7 @@ pub fn update_source(path: &std::path::Path) -> std::path::PathBuf {
 
 pub fn bundle_update_hint() -> Option<&'static str> {
     cfg!(target_os = "macos")
-        .then_some("use rc update, or --from 'Herdr Core.app' (its Contents/MacOS/herdr-core also works)")
+        .then_some("use rgn update, or --from 'Herdr Core.app' (its Contents/MacOS/herdr-core also works)")
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]

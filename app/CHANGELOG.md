@@ -1,9 +1,9 @@
 # Herdr changelog
 
-## [0.1.26] - 2026-11-29
+## [0.1.27] - 2026-11-29
 
 ### Changed
-- **The command line is now rc.** Type rc ls, rc attach t3 and so on, in any terminal. hc, its old name, keeps working everywhere it did, so scripts, agents and other machines need no change.
+- **The command line is now rgn.** Type rgn ls, rgn attach t3 and so on, in any terminal. hc, its old name, keeps working everywhere it did, so scripts, agents and other machines need no change.
 - Herdr now has the same version number as the core and packages it ships with.
 
 ## [0.1.18] - 2026-11-24

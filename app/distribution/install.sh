@@ -6,7 +6,7 @@
 # Linux: the app into ~/.local/share/herdr-app, `herdr-app` in ~/.local/bin,
 # a launcher entry and icon. macOS: Herdr.app into ~/Applications, keeping
 # its release signature intact (ad hoc for unsigned/dev builds). The core, with its
-# own installer, into ~/.local/bin/herdr-core (and `rc`) only if none is
+# own installer, into ~/.local/bin/herdr-core (and `rgn`) only if none is
 # there yet; the app
 # keeps it current after that. Running it again updates the app.
 set -eu
@@ -151,5 +151,5 @@ fi
 say "Herdr is installed. Open it from your apps, or run: herdr-app"
 case ":$PATH:" in
   *":$bin:"*) ;;
-  *) say "Add $bin to your PATH to use herdr-app and rc from a terminal." ;;
+  *) say "Add $bin to your PATH to use herdr-app and rgn from a terminal." ;;
 esac

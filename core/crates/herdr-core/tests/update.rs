@@ -109,10 +109,14 @@ fn update_from_a_file_swaps_hc_and_keeps_everything_running() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     let real = std::fs::canonicalize(dir.join("herdr-core")).unwrap(); // macOS: /var is /private/var
-    assert_eq!(r["path"], real.display().to_string(), "the file rc runs from, not the link: {r}");
+    assert_eq!(r["path"], real.display().to_string(), "the file rgn runs from, not the link: {r}");
     // JSON keeps the `hc X` line apps from before the rename read.
     assert!(r["was"].as_str().unwrap().starts_with("hc ") && r["now"].as_str().unwrap().starts_with("hc "), "{r}");
-    assert_eq!(std::fs::read_link(dir.join("rc")).unwrap(), std::path::Path::new("herdr-core"), "rc linked beside hc");
+    assert_eq!(
+        std::fs::read_link(dir.join("rgn")).unwrap(),
+        std::path::Path::new("herdr-core"),
+        "rgn linked beside hc"
+    );
     assert_eq!(r["restarted"], true);
     assert_ne!(s.json(&["server", "status"])["pid"], pid, "a new core runs");
     assert!(dir.join("hc").is_symlink(), "the link stays a link");

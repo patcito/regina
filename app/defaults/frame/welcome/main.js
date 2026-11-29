@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
-import { spaces, run, theme, props, closeOverlay, setShared, shared, rc, appHome, readTextFile, writeTextFile, settings, layout, keys } from "herdr";
+import { spaces, run, theme, props, closeOverlay, setShared, shared, rgn, appHome, readTextFile, writeTextFile, settings, layout, keys } from "herdr";
 
 const I = (name) => `frame/welcome/${name}.svg`;
 const W = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -65,7 +65,7 @@ export default class Welcome extends View {
   }
 
   async loadMachines() {
-    const r = await rc(["machine", "ls", "--json"]).catch(() => null);
+    const r = await rgn(["machine", "ls", "--json"]).catch(() => null);
     try {
       this.machines = r?.code === 0 ? (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary) : [];
     } catch {
@@ -324,7 +324,7 @@ export default class Welcome extends View {
             .child(this.machineRow(t, "server", m.name, m.state === "connected" ? "connected" : (m.state ?? "offline").replace(/_/g, " "), m.state === "connected"))
             .when(m.state === "needs_login", el => el.child(v_flex().p(12).gap(6)
               .child(div().text_size(12).text_color(t.blocked).child("needs a login: run"))
-              .child(this.copyLine(t, `rc machine login ${m.name}`, `w-login-copy-${m.name}`))))))
+              .child(this.copyLine(t, `rgn machine login ${m.name}`, `w-login-copy-${m.name}`))))))
           .child(
             h_flex()
               .id("w-add-machine")
@@ -447,7 +447,7 @@ export default class Welcome extends View {
           .rounded(10)
           .bg(t.raised)
           .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Your terminals, outside this window too"))
-          .child(this.para(t, "rc is herdr-core's command line. In any terminal, rc ls lists everything running and rc attach t3 jumps into one. Your agents can use it to start and watch other agents for you. Tell them to read rc's help, or make it a skill.")),
+          .child(this.para(t, "rgn is herdr-core's command line. In any terminal, rgn ls lists everything running and rgn attach t3 jumps into one. Your agents can use it to start and watch other agents for you. Tell them to read rgn's help, or make it a skill.")),
       )
       .child(
         v_flex()

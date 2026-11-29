@@ -16,8 +16,8 @@ fn read_help(words: &[&str]) -> String {
     String::from_utf8(output.stdout)
         .unwrap()
         .replace("\r\n", "\n")
-        .replace("Usage: herdr-core.exe", "Usage: rc")
-        .replace("Usage: herdr-core", "Usage: rc")
+        .replace("Usage: herdr-core.exe", "Usage: rgn")
+        .replace("Usage: herdr-core", "Usage: rgn")
 }
 
 fn reference() -> Reference {
@@ -170,30 +170,30 @@ fn help_reference_and_examples_are_current() {
 fn checker_catches_drift_without_treating_program_arguments_as_hc_flags() {
     let reference = reference();
     for good in [
-        "rc machine add --via 'ssh -p 2222 host' --name box",
-        "rc run --bg pi --provider whatever",
-        "rc exec --on box git diff --stat",
-        "rc file read --on box /srv/app/a.rs --limit 10",
-        "rc send review 'check rc nonsense --not-an-hc-flag'",
+        "rgn machine add --via 'ssh -p 2222 host' --name box",
+        "rgn run --bg pi --provider whatever",
+        "rgn exec --on box git diff --stat",
+        "rgn file read --on box /srv/app/a.rs --limit 10",
+        "rgn send review 'check rgn nonsense --not-an-hc-flag'",
         "--via",
         "--old X --new Y",
-        "HC_SESSION=scratch rc ls",
-        "printf hello | rc exec -i cat",
+        "HC_SESSION=scratch rgn ls",
+        "printf hello | rgn exec -i cat",
     ] {
         assert!(check_span(good, &reference).is_ok(), "{good}");
     }
     for bad in [
-        "rc made-up",
-        "rc machine nope",
-        "rc run --bgg pi",
-        "rc ls --via box",
-        "rc --agent-help",
+        "rgn made-up",
+        "rgn machine nope",
+        "rgn run --bgg pi",
+        "rgn ls --via box",
+        "rgn --agent-help",
         "--agent-help",
         "--old X --typo Y",
     ] {
         assert!(check_span(bad, &reference).is_err(), "{bad}");
     }
-    let errors = check_markdown("README.md", "prose rc nonsense\n`rc nope`\n```sh\nrc ls --oops\n```", &reference);
+    let errors = check_markdown("README.md", "prose rgn nonsense\n`rgn nope`\n```sh\nrgn ls --oops\n```", &reference);
     assert_eq!(errors.len(), 2);
     assert!(errors[0].starts_with("README.md:2:"));
     assert!(errors[1].starts_with("README.md:4:"));
