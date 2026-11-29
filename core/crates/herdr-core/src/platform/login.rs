@@ -245,9 +245,10 @@ mod imp {
             };
             let session = unsafe { libc::getsid(pid as i32) };
             let record = encode(layout, kind, pid, line, user, host, session.max(0), super::now());
-            put(&files.utmp, layout, &record)?;
-            // wtmp is the history (`last`); the live record above is what matters.
-            let _ = append(&files.wtmp, layout, &record);
+            if put(&files.utmp, layout, &record)? {
+                // wtmp is the history (`last`); the live record above is what matters.
+                let _ = append(&files.wtmp, layout, &record);
+            }
             Ok(())
         }
 
@@ -316,18 +317,27 @@ mod imp {
             }
         }
 
-        /// glibc's pututxline: replace the slot with the same id (types 5-8), else append.
-        pub(super) fn put(path: &std::path::Path, layout: Layout, record: &[u8]) -> io::Result<()> {
+        /// Reuse the slot for this PTY. A logout may only close the login
+        /// belonging to the same child, since a PTY number can be reused.
+        pub(super) fn put(path: &std::path::Path, layout: Layout, record: &[u8]) -> io::Result<bool> {
             let mut file = OpenOptions::new().read(true).write(true).open(path)?;
             lock(&file)?;
             let mut all = Vec::new();
             file.read_to_end(&mut all)?;
             whole_records(path, all.len(), layout)?;
-            let slot = all
-                .chunks_exact(layout.size)
-                .position(|r| (5..=8).contains(&i16::from_ne_bytes([r[0], r[1]])) && r[ID] == record[ID]);
+            let ending = i16::from_ne_bytes([record[0], record[1]]) == DEAD_PROCESS;
+            let slot = all.chunks_exact(layout.size).position(|r| {
+                let kind = i16::from_ne_bytes([r[0], r[1]]);
+                r[ID] == record[ID]
+                    && r[LINE] == record[LINE]
+                    && if ending { kind == USER_PROCESS && r[4..8] == record[4..8] } else { (5..=8).contains(&kind) }
+            });
+            if ending && slot.is_none() {
+                return Ok(false);
+            }
             let at = slot.map_or(all.len(), |i| i * layout.size);
-            file.write_all_at(record, at as u64)
+            file.write_all_at(record, at as u64)?;
+            Ok(true)
         }
 
         fn append(path: &std::path::Path, layout: Layout, record: &[u8]) -> io::Result<()> {
@@ -479,6 +489,28 @@ mod imp {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn a_login_never_replaces_a_different_line_or_logs_out_a_reused_line() {
+            let dir = scratch("slots");
+            let files = files(&dir);
+            for layout in [os::COMPAT, os::WIDE] {
+                let login = |kind, pid, line| os::encode(layout, kind, pid, line, "me", "", 0, (0, 0));
+                let old = login(os::USER_PROCESS, 10, "pts/11234");
+                let ours = login(os::USER_PROCESS, 11, "pts/1234");
+                std::fs::write(&files.utmp, &old).unwrap();
+                assert!(os::put(&files.utmp, layout, &ours).unwrap());
+                assert_eq!(std::fs::read(&files.utmp).unwrap(), [&old[..], &ours[..]].concat());
+
+                let replaced = login(os::USER_PROCESS, 12, "pts/1234");
+                assert!(os::put(&files.utmp, layout, &replaced).unwrap());
+                let late = login(os::DEAD_PROCESS, 11, "pts/1234");
+                assert!(!os::put(&files.utmp, layout, &late).unwrap());
+                assert_eq!(std::fs::read(&files.utmp).unwrap(), [&old[..], &replaced[..]].concat());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
 
         #[cfg(not(target_os = "macos"))]
