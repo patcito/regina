@@ -35,6 +35,11 @@ sha256sums=(
 package() {
   install -Dm755 "${srcdir}/herdr-app/herdr-app" "${pkgdir}/usr/bin/herdr-app"
   install -Dm644 "${srcdir}/herdr-app/herdr-app.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/herdr-app.svg"
+  for s in 16 32 48 64 128 256 512; do
+    if [ -f "${srcdir}/herdr-app/icons/${s}x${s}/herdr-app.png" ]; then
+      install -Dm644 "${srcdir}/herdr-app/icons/${s}x${s}/herdr-app.png" "${pkgdir}/usr/share/icons/hicolor/${s}x${s}/apps/herdr-app.png"
+    fi
+  done
   install -Dm644 "${srcdir}/herdr-app.desktop" "${pkgdir}/usr/share/applications/herdr-app.desktop"
   install -Dm644 "${srcdir}/herdr-app/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "${srcdir}/herdr-app/THIRD-PARTY-NOTICES" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-NOTICES"
