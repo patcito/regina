@@ -58,6 +58,10 @@
     "ctrl-shift-w": "tab.close",
     "ctrl-shift-x": "pane.close",
     "ctrl-shift-z": "pane.zoom",
+    "ctrl-shift-u": "pane.float",
+    "ctrl-shift-d": "pane.dock",
+    "ctrl-shift-m": "float.minimize",
+    "ctrl-shift-r": "float.restore",
     "ctrl-shift-l": "layout.switch",
     "f2": "tab.rename",
     "shift-f2": "space.rename"

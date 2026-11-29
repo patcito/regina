@@ -425,6 +425,17 @@ mod tests {
     }
 
     #[test]
+    fn floating_windows_have_default_keys_on_every_system() {
+        for keys in [include_str!("../defaults/keys.json"), include_str!("../defaults/keys.macos.json")] {
+            let global: serde_json::Value = serde_json::from_str(keys).unwrap();
+            let bound: Vec<&str> = global["global"].as_object().unwrap().values().filter_map(|v| v.as_str()).collect();
+            for command in ["pane.float", "pane.dock", "float.minimize", "float.restore"] {
+                assert!(bound.contains(&command), "{command}");
+            }
+        }
+    }
+
+    #[test]
     fn shipped_keys_load() {
         for keys in [include_str!("../defaults/keys.json"), include_str!("../defaults/keys.macos.json")] {
             assert_eq!(super::parse(keys).err(), None);

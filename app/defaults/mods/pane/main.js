@@ -2,7 +2,8 @@
 //   { "tab": "active", "pane": { "header": { "content": { "mod": "pane" } } } }
 // Shows the program's icon (the app's program table), the agent's name or
 // the terminal's title, the folder, and the agent's status; buttons split, zoom and close
-// this pane. Props from the app: { pane, terminal }. Click: focus the pane.
+// this pane, float it over the tab (or, floating, minimize it and dock it
+// back). Props from the app: { pane, terminal }. Click: focus the pane.
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
@@ -88,6 +89,10 @@ export default class Pane extends View {
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
         .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
+        .when(!p.float, el => el.child(this.button(t, `ph-f-${pane}`, "float", "pane.float", { pane })))
+        .when(Boolean(p.float), el => el
+          .child(this.button(t, `ph-m-${pane}`, "minimize", "float.minimize", { float: pane }))
+          .child(this.button(t, `ph-k-${pane}`, "dock", "pane.dock", { pane })))
         .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })));
   }
 }
