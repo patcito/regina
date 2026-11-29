@@ -59,11 +59,11 @@ Usage:
   herdr-app status                 what the window shows, and any errors
   herdr-app shot [file.png]        save the current window frame (default: herdr-shot.png)
   herdr-app check <mod folder>     load a mod once and report what's wrong
-  herdr-app --skill                Agent Skill: driving the window, and where hc fits
+  herdr-app --skill                Agent Skill: driving the window, and where rc fits
   herdr-app --version
 
-The terminals run in herdr-core (`hc`), which keeps them alive when the
-window closes. `hc --help`: start, read, wait on and talk to terminals and
+The terminals run in herdr-core (`rc`), which keeps them alive when the
+window closes. `rc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
 Home: ~/.config/herdr-app (HERDR_APP_HOME picks another).

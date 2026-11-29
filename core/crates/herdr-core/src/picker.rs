@@ -1,5 +1,5 @@
 //! A small fuzzy picker for commands run in a terminal without a target, and
-//! the row layout `hc ls` shares with it.
+//! the row layout `rc ls` shares with it.
 
 use std::collections::HashSet;
 
@@ -122,7 +122,7 @@ fn draw(items: &[Item], rows: &[(Row, String)], cols: usize) -> Vec<String> {
     })
 }
 
-/// Every item as a tree, nothing folded: the `hc ls` table.
+/// Every item as a tree, nothing folded: the `rc ls` table.
 pub fn table(items: &[Item], cols: usize) -> Vec<String> {
     let all: Vec<usize> = (0..items.len()).collect();
     draw(items, &layout(items, &all, None), cols)

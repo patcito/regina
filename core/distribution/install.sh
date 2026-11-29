@@ -1,20 +1,24 @@
 #!/bin/sh
-# Installs herdr-core (hc), or updates it:
+# Installs herdr-core (rc), or updates it:
 #
 #   curl -fsSL https://releases.herdr.dev/core/install.sh | sh
 #
-# Into ~/.local/bin/herdr-core, with `hc` beside it only if no `hc` exists
-# (some window managers ship one). An hc that is already there is swapped
-# the planned way (hc update --from): running terminals keep running. One
+# Into ~/.local/bin/herdr-core, with `rc` beside it only if no `rc` exists
+# (other programs ship one), and `hc`, its name before 0.1.27, the same way.
+# A core that is already there is swapped
+# the planned way (rc update --from): running terminals keep running. One
 # from a package manager is left to it. HC_VERSION=0.2.0 picks a version;
 # HERDR_RELEASES_URL points elsewhere (tests).
 set -eu
 
 releases=${HERDR_RELEASES_URL:-https://releases.herdr.dev}
 bin=${HC_INSTALL_DIR:-$HOME/.local/bin}
+# The command line's name, and the one it had before (scripts still call it).
+cli=rc
+legacy_cli=hc
 
 say() { printf '%s\n' "$*"; }
-fail() { say "hc: $*" >&2; exit 1; }
+fail() { say "$cli: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "needs $1"; }
 need curl
 need tar
@@ -22,7 +26,7 @@ need tar
 case "$(uname -s)" in
   Linux) os=linux ;;
   Darwin) os=macos ;;
-  *) fail "hc runs on Linux and macOS for now" ;;
+  *) fail "$cli runs on Linux and macOS for now" ;;
 esac
 case "$(uname -m)" in
   x86_64 | amd64) arch=x86_64 ;;
@@ -70,8 +74,8 @@ if ! "$core" --version >/dev/null 2>&1; then
   # not "cannot run here": stage on the destination filesystem and re-check.
   mkdir -p "$bin"
   core=$bin/herdr-core.staged
-  cp "$tmp/herdr-core" "$core" && chmod 755 "$core" || fail "cannot stage hc in $bin"
-  "$core" --version >/dev/null 2>&1 || fail "the downloaded hc does not run on this machine"
+  cp "$tmp/herdr-core" "$core" && chmod 755 "$core" || fail "cannot stage herdr-core in $bin"
+  "$core" --version >/dev/null 2>&1 || fail "the downloaded herdr-core does not run on this machine"
 fi
 # App completion must converge even before the first bundled release exists.
 if [ "${HC_BUNDLE_ONLY:-0}" = 1 ] && [ ! -x "$tmp/Herdr Core.app/Contents/MacOS/herdr-core" ]; then
@@ -91,10 +95,10 @@ if [ "$bundle" = 1 ] && [ -x "$tmp/Herdr Core.app/Contents/MacOS/herdr-core" ]; 
     installed=$("$bin/herdr-core" --version)
     candidate=$("$bundled" --version)
     awk -v old="$installed" -v new="$candidate" 'BEGIN {
-      sub(/^hc /, "", old); sub(/^hc /, "", new)
+      sub(/^[^ ]+ /, "", old); sub(/^[^ ]+ /, "", new)
       split(old, a, /[.-]/); split(new, b, /[.-]/)
       for (i=1; i<=3; i++) { if (a[i]+0 > b[i]+0) exit 1; if (a[i]+0 < b[i]+0) exit 0 }
-    }' || fail "$candidate is older than $installed; use hc update --from with --force to downgrade"
+    }' || fail "$candidate is older than $installed; use $cli update --from with --force to downgrade"
   fi
   case "$releases" in
     https://releases.herdr.dev | https://releases.herdr.dev/)
@@ -105,23 +109,25 @@ if [ "$bundle" = 1 ] && [ -x "$tmp/Herdr Core.app/Contents/MacOS/herdr-core" ]; 
   if [ "$action" = updated ]; then
     "$bin/herdr-core" server restart >/dev/null || fail "restarting the core failed"
   fi
-  say "hc $version $action as Herdr Core.app. Recreate pre-update terminals if macOS privacy access is broken; running terminals were kept."
+  say "$cli $version $action as Herdr Core.app. Recreate pre-update terminals if macOS privacy access is broken; running terminals were kept."
 elif [ -x "$bin/herdr-core" ]; then
   # Swapped the planned way, so its terminals keep running.
   "$bin/herdr-core" update --from "$core" >/dev/null || fail "updating $bin/herdr-core failed (see above)"
-  say "hc updated to $version."
+  say "$cli updated to $version."
 else
   cp "$core" "$bin/herdr-core.new"
   chmod 755 "$bin/herdr-core.new"
   mv -f "$bin/herdr-core.new" "$bin/herdr-core"
-  say "hc $version installed into $bin/herdr-core."
+  say "$cli $version installed into $bin/herdr-core."
 fi
-if ! command -v hc >/dev/null 2>&1 && [ ! -e "$bin/hc" ]; then
-  ln -s herdr-core "$bin/hc"
-fi
+for name in "$cli" "$legacy_cli"; do
+  if ! command -v "$name" >/dev/null 2>&1 && [ ! -e "$bin/$name" ] && [ ! -L "$bin/$name" ]; then
+    ln -s herdr-core "$bin/$name"
+  fi
+done
 
 case ":$PATH:" in
   *":$bin:"*) ;;
-  *) say "Add $bin to your PATH to use hc." ;;
+  *) say "Add $bin to your PATH to use $cli." ;;
 esac
-say "Agents: hc --skill. People: hc --help."
+say "Agents: $cli --skill. People: $cli --help."

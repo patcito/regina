@@ -1,4 +1,4 @@
-//! `hc file …`: read, write and edit files here or on a machine.
+//! `rc file …`: read, write and edit files here or on a machine.
 
 use super::*;
 use crate::api::{Edit, FileAt, FileEditParams, FileReadParams, FileWriteParams};
@@ -13,11 +13,11 @@ pub(super) enum FileCmd {
     Edit(FileEditParams),
 }
 
-/// What is piped into hc, at most `max` bytes.
+/// What is piped into rc, at most `max` bytes.
 pub(super) fn piped(max: usize) -> Result<Vec<u8>, RpcError> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        return Err(RpcError::new("usage", "nothing piped in", "pipe it in: hc ... < file"));
+        return Err(RpcError::new("usage", "nothing piped in", "pipe it in: rc ... < file"));
     }
     let mut bytes = Vec::new();
     stdin.lock().take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| RpcError::internal(e.to_string()))?;
@@ -50,12 +50,12 @@ fn download(at: &FileAt, call: &impl Fn(&str, Value) -> Result<Value, RpcError>)
     }
 }
 
-/// The prefix `hc cp` would read as a machine in `text` (`machine:path`).
+/// The prefix `rc cp` would read as a machine in `text` (`machine:path`).
 pub(super) fn machine_prefix(text: &str) -> Option<&str> {
     text.split_once(':').map(|(m, _)| m).filter(|m| !m.is_empty() && !m.contains(['/', '\\']))
 }
 
-/// `hc cp` names a side `machine:path` (as scp), else a path here. Where
+/// `rc cp` names a side `machine:path` (as scp), else a path here. Where
 /// `X:` can be a drive (`drives`, Windows), a one-letter prefix is one unless
 /// it names a machine (`known`); elsewhere any prefix is a machine, one-letter
 /// aliases too.
@@ -93,12 +93,12 @@ pub(super) fn file(
             if asked {
                 return Ok(Some(Out { json: r, human: String::new() }));
             }
-            // Text, even when piped, as `hc read` does.
+            // Text, even when piped, as `rc read` does.
             use std::io::Write;
             let _ = std::io::stdout().write_all(r["text"].as_str().unwrap_or_default().as_bytes());
             let (first, last, lines) = (r["first"].as_u64(), r["last"].as_u64(), r["lines"].as_u64());
             if first > Some(1) || last < lines {
-                eprintln!("[hc] lines {}-{} of {}", r["first"], r["last"], r["lines"]);
+                eprintln!("[rc] lines {}-{} of {}", r["first"], r["last"], r["lines"]);
             }
             return Ok(None);
         }

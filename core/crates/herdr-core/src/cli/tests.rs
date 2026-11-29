@@ -117,7 +117,7 @@ fn get_methods_and_process_read_for_people() {
         "events": [{"type": "size", "description": "its size changed"}]});
     assert_eq!(
         describe_api(&api),
-        "t1 (terminal)\nmethods (hc call <method> '{\"terminal\":\"t1\"}'):\n  terminal.process     What runs in it.\nevents (hc events --terminal t1):\n  size                 its size changed"
+        "t1 (terminal)\nmethods (rc call <method> '{\"terminal\":\"t1\"}'):\n  terminal.process     What runs in it.\nevents (rc events --terminal t1):\n  size                 its size changed"
     );
     let live = json!({"child": {"pid": 7, "name": "zsh", "cwd": "/w"}, "foreground": {"pid": 9, "name": "nvim", "cwd": "/w"},
         "tree": [{"pid": 7, "ppid": 1, "name": "zsh"}, {"pid": 9, "ppid": 7, "name": "nvim"}], "exit": null});

@@ -1,17 +1,18 @@
-# Installs herdr-core (hc) on Windows, or updates it:
+# Installs herdr-core (rc) on Windows, or updates it:
 #
 #   powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"
 #
 # Into %LOCALAPPDATA%\Programs\herdr-core (herdr-core.exe, Microsoft's
-# ConPTY beside it), added to your PATH, with hc.exe linked to it only if no
-# `hc` exists. An hc that is already there is swapped the planned way (hc
-# update --from): running terminals keep running. No admin needed.
+# ConPTY beside it), added to your PATH, with rc.exe and hc.exe (its name
+# before 0.1.27) linked to it, each only if no command of that name exists.
+# A core that is already there is swapped the planned way (rc update
+# --from): running terminals keep running. No admin needed.
 # HC_VERSION=0.2.0 picks a version; HERDR_RELEASES_URL points elsewhere
 # (tests); HC_INSTALL_DIR installs elsewhere.
 #
 # `-File install.ps1 <release zip> [session]` installs from a zip already
 # here, checked by whoever put it here, and removes both files after
-# (`hc machine add` from another machine does that).
+# (`rc machine add` from another machine does that).
 
 # Its own scope: under `irm | iex` it would otherwise set the caller's variables.
 & {
@@ -21,7 +22,10 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 # throw, not exit: under `irm | iex`, exit would close the person's window.
-function Fail($why) { throw "hc: $why" }
+# The command line's name, and the one it had before (scripts still call it).
+$cli = "rc"
+$legacyCli = "hc"
+function Fail($why) { throw "${cli}: $why" }
 
 $releases = if ($env:HERDR_RELEASES_URL) { $env:HERDR_RELEASES_URL.TrimEnd("/") } else { "https://releases.herdr.dev" }
 $dir = if ($env:HC_INSTALL_DIR) { $env:HC_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\herdr-core" }
@@ -61,12 +65,13 @@ try {
     try { $got = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString("x2") }) } finally { $stream.Close() }
     if ($got -ne $t.sha256) { Fail "the download is damaged (checksum mismatch); try again" }
   }
-    New-Item -ItemType Directory -Force "$tmp\hc" | Out-Null
-    & $tar -xf "$tmp\hc.zip" -C "$tmp\hc"
-    $new = "$tmp\hc\herdr-core.exe"
-    if ($LASTEXITCODE -or -not (Test-Path "$tmp\hc\conpty\conpty.dll")) { Fail "the download holds no complete hc" }
-    $version = (& $new --version) -replace "^hc ", ""
-    if ($LASTEXITCODE) { Fail "the downloaded hc does not run on this machine" }
+    New-Item -ItemType Directory -Force "$tmp\core" | Out-Null
+    & $tar -xf "$tmp\hc.zip" -C "$tmp\core"
+    $new = "$tmp\core\herdr-core.exe"
+    if ($LASTEXITCODE -or -not (Test-Path "$tmp\core\conpty\conpty.dll")) { Fail "the download holds no complete herdr-core" }
+    # `hc 0.1.26` from any build run as herdr-core.exe.
+    $version = (& $new --version) -replace "^\S+ ", ""
+    if ($LASTEXITCODE) { Fail "the downloaded herdr-core does not run on this machine" }
 
     New-Item -ItemType Directory -Force $dir | Out-Null
     $exe = Join-Path $dir "herdr-core.exe"
@@ -74,14 +79,16 @@ try {
         # Swapped the planned way, so its terminals keep running.
         & $exe update --from $new | Out-Null
         if ($LASTEXITCODE) { Fail "updating $exe failed (see above)" }
-        Write-Host "hc updated to $version."
+        Write-Host "$cli updated to $version."
     } else {
-        Copy-Item -Recurse -Force "$tmp\hc\herdr-core.exe", "$tmp\hc\conpty" $dir
-        Write-Host "hc $version installed into $dir."
+        Copy-Item -Recurse -Force "$tmp\core\herdr-core.exe", "$tmp\core\conpty" $dir
+        Write-Host "$cli $version installed into $dir."
     }
-    Copy-Item -Recurse -Force "$tmp\hc\THIRD-PARTY-NOTICES" $dir -ErrorAction SilentlyContinue
-    if (-not (Get-Command hc -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $dir "hc.exe"))) {
-        New-Item -ItemType HardLink -Path (Join-Path $dir "hc.exe") -Target $exe | Out-Null
+    Copy-Item -Recurse -Force "$tmp\core\THIRD-PARTY-NOTICES" $dir -ErrorAction SilentlyContinue
+    foreach ($name in @($cli, $legacyCli)) {
+        if (-not (Get-Command $name -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $dir "$name.exe"))) {
+            New-Item -ItemType HardLink -Path (Join-Path $dir "$name.exe") -Target $exe | Out-Null
+        }
     }
 
     # The raw user PATH, so %VARIABLES% in it stay unexpanded and keep their type.
@@ -94,11 +101,11 @@ try {
         # Setting any user variable tells running programs the environment changed.
         [Environment]::SetEnvironmentVariable("HC_INSTALLING", "1", "User")
         [Environment]::SetEnvironmentVariable("HC_INSTALLING", $null, "User")
-        Write-Host "Added $dir to your PATH: new terminals have hc."
+        Write-Host "Added $dir to your PATH: new terminals have $cli."
     }
     $key.Close()
     if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
-    Write-Host "Agents: hc --skill. People: hc --help."
+    Write-Host "Agents: $cli --skill. People: $cli --help."
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     if ($zip) { Remove-Item -Force $zip, $PSCommandPath -ErrorAction SilentlyContinue }

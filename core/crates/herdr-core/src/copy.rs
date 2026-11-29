@@ -76,7 +76,7 @@ pub(crate) async fn file_copy(core: &Call<'_>, p: FileCopyParams) -> Result<File
         return Err(RpcError::new(
             "too_big",
             format!("{} is {} MB: a copy carries at most {} MB", p.from.path, size >> 20, MAX_COPY >> 20),
-            "split it, or hc exec there",
+            "split it, or rc exec there",
         ));
     }
     let transfer = format!("{}{}", crate::platform::random_hex(), crate::platform::random_hex());

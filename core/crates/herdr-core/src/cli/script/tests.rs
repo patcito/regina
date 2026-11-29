@@ -47,7 +47,9 @@ fn lua_with(stub: Rc<Stub>) -> Lua {
 fn lua_and_runner(stub: Rc<Stub>) -> (Lua, Function) {
     let lua = Lua::new();
     let (hc, runner) = load(&lua, Some("box".into()), stub).unwrap();
-    lua.globals().set("hc", hc).unwrap();
+    for name in crate::platform::CLI_NAMES {
+        lua.globals().set(name, hc.clone()).unwrap();
+    }
     (lua, runner)
 }
 
@@ -70,8 +72,8 @@ fn lua_tables_become_the_json_a_reader_expects() {
     let lua = lua_with(Rc::default());
     assert_eq!(eval(&lua, "return {1, 2, 3}"), json!([1, 2, 3]));
     assert_eq!(eval(&lua, "return {}"), json!({}), "an unmarked empty table is an object");
-    assert_eq!(eval(&lua, "return hc.array()"), json!([]));
-    assert_eq!(eval(&lua, "return {a = hc.null, b = {hc.null}}"), json!({"a": null, "b": [null]}));
+    assert_eq!(eval(&lua, "return rc.array()"), json!([]));
+    assert_eq!(eval(&lua, "return {a = rc.null, b = {rc.null}}"), json!({"a": null, "b": [null]}));
     assert_eq!(eval(&lua, "return {[1] = 'x', [3] = 'y'}"), json!({"1": "x", "3": "y"}), "a sparse table is a map");
     assert_eq!(eval(&lua, "return {cols = 160 / 2, f = 1.5}"), json!({"cols": 80, "f": 1.5}));
     let fun: LuaValue = lua.load("return {f = print}").eval().unwrap();
@@ -86,12 +88,12 @@ fn every_method_has_a_wrapper_and_every_wrapper_names_a_method() {
     let lua = lua_with(stub.clone());
     for name in crate::api::METHOD_NAMES.iter().filter(|m| **m != "events.subscribe") {
         let path = name.replace('.', "\"][\"");
-        let got = eval(&lua, &format!("return hc[\"{path}\"]({{x = 1}})"));
+        let got = eval(&lua, &format!("return rc[\"{path}\"]({{x = 1}})"));
         assert_eq!(got["method"], *name);
     }
     for (alias, method) in ALIASES {
         assert!(crate::api::METHOD_NAMES.contains(method), "alias {alias} names unknown method {method}");
-        assert_eq!(eval(&lua, &format!("return hc.{alias}()"))["method"], *method);
+        assert_eq!(eval(&lua, &format!("return rc.{alias}()"))["method"], *method);
     }
     let names: Vec<String> = stub.calls.borrow().iter().map(|(m, _)| m.clone()).collect();
     assert_eq!(names.len(), crate::api::METHOD_NAMES.len() - 1 + ALIASES.len());
@@ -100,15 +102,15 @@ fn every_method_has_a_wrapper_and_every_wrapper_names_a_method() {
 #[test]
 fn a_core_error_is_a_lua_error_with_its_kind() {
     let stub = Rc::new(Stub {
-        fail: Some(RpcError::new("not_found", "t9 was removed", "see `hc ls --all`")),
+        fail: Some(RpcError::new("not_found", "t9 was removed", "see `rc ls --all`")),
         ..Default::default()
     });
     let (lua, runner) = lua_and_runner(stub);
     let caught =
-        eval(&lua, "local ok, e = pcall(hc.get, {terminal = 't9'}) return {ok, e.kind, e.message, tostring(e)}");
-    assert_eq!(caught, json!([false, "not_found", "t9 was removed", "not_found: t9 was removed (see `hc ls --all`)"]));
-    // Uncaught, the runner hands the kind back (it becomes hc's exit code).
-    let main = lua.load("hc.kill{terminal = 't9'}").into_function().unwrap();
+        eval(&lua, "local ok, e = pcall(rc.get, {terminal = 't9'}) return {ok, e.kind, e.message, tostring(e)}");
+    assert_eq!(caught, json!([false, "not_found", "t9 was removed", "not_found: t9 was removed (see `rc ls --all`)"]));
+    // Uncaught, the runner hands the kind back (it becomes rc's exit code).
+    let main = lua.load("rc.kill{terminal = 't9'}").into_function().unwrap();
     let out: (Option<String>, Option<String>, Option<String>) = runner.call(main).unwrap();
     assert_eq!(out.0.as_deref(), Some("not_found"));
     let main = lua.load("error('boom')").set_name("=s").into_function().unwrap();
@@ -121,7 +123,7 @@ fn a_core_error_is_a_lua_error_with_its_kind() {
 fn events_match_by_kind_and_by_any_field_of_the_event_or_its_data() {
     let lua = lua_with(Rc::default());
     let e = "{kind = 'labels', type = 'labels', terminal = 't3', data = {labels = {stage = 'done', x = '1'}}}";
-    let check = |filter: &str| eval(&lua, &format!("return hc.match({filter}, {e})"));
+    let check = |filter: &str| eval(&lua, &format!("return rc.match({filter}, {e})"));
     assert_eq!(check("{kind = 'labels', terminal = 't3'}"), json!(true));
     assert_eq!(check("{labels = {stage = 'done'}}"), json!(true), "a table matches a subset");
     assert_eq!(check("{labels = {stage = 'other'}}"), json!(false));
@@ -142,13 +144,13 @@ fn a_stream_skips_what_does_not_match_and_times_out_on_nothing() {
     let lua = lua_with(stub);
     let got = eval(
         &lua,
-        "local s = hc.events{kind = 'finished'}
+        "local s = rc.events{kind = 'finished'}
          local e = s:wait({terminal = 't1'}, 5)
          local none, why = s:next(0.01)
          return {e.data.exit_code, e.kind, none == nil, why, s.snapshot.asked.terminal == nil}",
     );
     assert_eq!(got, json!([7, "finished", true, "timeout", true]));
-    let narrowed = eval(&lua, "return hc.events{terminal = 't4'}.snapshot.asked");
+    let narrowed = eval(&lua, "return rc.events{terminal = 't4'}.snapshot.asked");
     assert_eq!(narrowed, json!({"terminal": "t4"}), "a terminal narrows the subscription in the core");
 }
 
@@ -168,7 +170,7 @@ fn calls_get_the_machine_and_caller_the_cli_would_add() {
 
 #[test]
 fn a_shebang_line_is_a_comment_and_keeps_line_numbers() {
-    assert_eq!(without_shebang("#!/usr/bin/env -S hc script\nprint(1)"), "\nprint(1)");
+    assert_eq!(without_shebang("#!/usr/bin/env -S rc script\nprint(1)"), "\nprint(1)");
     assert_eq!(without_shebang("print(1)"), "print(1)");
 }
 
@@ -186,7 +188,7 @@ fn a_wait_ends_at_its_deadline_while_unmatched_events_keep_coming() {
     .unwrap();
     let got = eval(
         &lua,
-        "local s = hc.events{} local e, why = s:wait({kind = 'finished'}, 0.2) s:close() return {e == nil, why}",
+        "local s = rc.events{} local e, why = s:wait({kind = 'finished'}, 0.2) s:close() return {e == nil, why}",
     );
     assert_eq!(got, json!([true, "timeout"]));
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
@@ -204,7 +206,7 @@ fn falling_behind_reaches_a_stream_whatever_it_selects() {
     lua.globals().set("sub", lua.create_userdata(Sub::new(rx, None)).unwrap()).unwrap();
     let got = eval(
         &lua,
-        "local s = setmetatable({sub = sub, filter = {terminal = 't1'}}, getmetatable(hc.events{}))
+        "local s = setmetatable({sub = sub, filter = {terminal = 't1'}}, getmetatable(rc.events{}))
          local first = s:next(1)
          local none, why, missed = s:wait({kind = 'finished'}, 1)
          return {first.kind, first.data.seq, none == nil, why, missed.data.seq}",
@@ -219,7 +221,7 @@ fn sleep_rejects_non_finite_and_out_of_range_durations() {
         &lua,
         "local out = {}
          for _, v in ipairs({math.huge, 1e30, 0/0}) do
-             local ok, err = pcall(hc.sleep, v)
+             local ok, err = pcall(rc.sleep, v)
              out[#out + 1] = {ok, tostring(err):find('out of range') ~= nil}
          end
          return out",
@@ -233,8 +235,8 @@ fn wait_event_reports_missed_instead_of_returning_it_as_a_match() {
     let lua = lua_with(stub.clone());
     let got = eval(
         &lua,
-        "local orig = hc.events
-         hc.events = function(filter)
+        "local orig = rc.events
+         rc.events = function(filter)
              local s = orig(filter)
              s.sub = sub
              return s
@@ -248,7 +250,7 @@ fn wait_event_reports_missed_instead_of_returning_it_as_a_match() {
     lua.globals().set("sub", lua.create_userdata(Sub::new(rx, None)).unwrap()).unwrap();
     let got = eval(
         &lua,
-        "local ev, why, missed = hc.wait_event({kind = 'finished'}, 1)
+        "local ev, why, missed = rc.wait_event({kind = 'finished'}, 1)
          return {ev == nil, why, missed.data.seq}",
     );
     assert_eq!(got, json!([true, "missed", 42]));

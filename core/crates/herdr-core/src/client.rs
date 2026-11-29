@@ -24,7 +24,7 @@ pub fn remember_exe() {
     build_id();
 }
 
-/// The package manager this hc came from, or "system package manager" as a
+/// The package manager this rc came from, or "system package manager" as a
 /// compatibility marker when its folder isn't writable. None for a replaceable install.
 pub fn installed_by() -> Option<&'static str> {
     let exe = EXE.get().cloned().or_else(|| std::env::current_exe().ok())?;
@@ -288,7 +288,7 @@ pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcEr
     }
 }
 
-/// The hc terminal we run in, if it belongs to the core we talk to: its id
+/// The rc terminal we run in, if it belongs to the core we talk to: its id
 /// means nothing to another session's core.
 pub fn terminal_id() -> Option<String> {
     let own_core = std::env::var_os("HC_TERMINAL_SOCKET")

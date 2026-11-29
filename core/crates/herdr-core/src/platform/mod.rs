@@ -97,18 +97,25 @@ pub fn logout_linger() -> (Option<bool>, Option<String>) {
     }
 }
 
-/// The names `hc` can have in a folder on PATH, the first being the one
-/// [`hc_dir`] writes. Windows: a `.cmd` shim, since a copy of the binary would
-/// not find the ConPTY files beside the real one.
-pub const HC: &[&str] = if cfg!(windows) { &["hc.cmd", "hc.exe"] } else { &["hc"] };
+/// The names the CLI answers to on PATH: [`crate::CLI`], then the name it had
+/// before ([`crate::LEGACY_CLI`]), which scripts and other machines still call.
+pub const CLI_NAMES: [&str; 2] = [crate::CLI, crate::LEGACY_CLI];
 
-/// Whether `dir` has an `hc` the shell can run: a file, executable on Unix.
-pub fn has_hc(dir: &std::path::Path) -> bool {
-    HC.iter().any(|name| {
-        let Ok(meta) = std::fs::metadata(dir.join(name)) else { return false };
+/// The files a folder on PATH can hold for the CLI name `name`, the first
+/// being the one [`cli_dir`] writes. Windows: a `.cmd` shim, since a copy of
+/// the binary would not find the ConPTY files beside the real one.
+pub fn cli_files(name: &str) -> Vec<String> {
+    if cfg!(windows) { vec![format!("{name}.cmd"), format!("{name}.exe")] } else { vec![name.into()] }
+}
+
+/// Whether `dir` has a CLI called `name` the shell can run: a file,
+/// executable on Unix.
+pub fn has_cli_named(dir: &std::path::Path, name: &str) -> bool {
+    cli_files(name).iter().any(|file| {
+        let Ok(meta) = std::fs::metadata(dir.join(file)) else { return false };
         #[cfg(unix)]
         {
-            meta.is_file() && unix::is_executable(&dir.join(name))
+            meta.is_file() && unix::is_executable(&dir.join(file))
         }
         #[cfg(windows)]
         {
@@ -117,56 +124,142 @@ pub fn has_hc(dir: &std::path::Path) -> bool {
     })
 }
 
-/// A folder whose `hc` runs this build: its own folder when that has one,
-/// else `<state>/bin`, holding a link to it (Unix) or a `hc.cmd` that runs it
-/// (Windows).
-pub fn hc_dir(exe: &std::path::Path, state: &std::path::Path) -> Option<std::path::PathBuf> {
+/// A folder where every name in [`CLI_NAMES`] runs this build: its own folder
+/// when that has them all, else `<state>/bin`, holding a link to it per name
+/// (Unix) or a `.cmd` per name that runs it (Windows). An install from before
+/// the rename has only `hc` beside the binary: its terminals get both names
+/// from `<state>/bin`.
+pub fn cli_dir(exe: &std::path::Path, state: &std::path::Path) -> Option<std::path::PathBuf> {
     let dir = exe.parent()?;
-    if exe.file_name().is_some_and(|n| HC.iter().any(|h| n == *h)) || has_hc(dir) {
+    let named = |name: &str| exe.file_name().is_some_and(|n| cli_files(name).iter().any(|f| n == f.as_str()));
+    if CLI_NAMES.iter().all(|name| named(name) || has_cli_named(dir, name)) {
         return Some(dir.into());
     }
     let bin = state.join("bin");
-    let shim = bin.join(HC[0]);
-    #[cfg(unix)]
-    let current = std::fs::read_link(&shim).ok().as_deref() == Some(exe);
-    #[cfg(windows)]
-    let current = std::fs::read_to_string(&shim).ok().as_deref() == Some(windows::HC_SHIM);
-    if !current {
-        std::fs::create_dir_all(&bin).ok()?;
-        let tmp = bin.join(format!(".hc-{}", random_hex()));
+    for name in CLI_NAMES {
+        let shim = bin.join(&cli_files(name)[0]);
         #[cfg(unix)]
-        std::os::unix::fs::symlink(exe, &tmp).ok()?;
+        let current = std::fs::read_link(&shim).ok().as_deref() == Some(exe);
         #[cfg(windows)]
-        std::fs::write(&tmp, windows::HC_SHIM).ok()?;
-        std::fs::rename(&tmp, &shim).inspect_err(|_| drop(std::fs::remove_file(&tmp))).ok()?;
+        let current = std::fs::read_to_string(&shim).ok().as_deref() == Some(windows::HC_SHIM);
+        if !current {
+            std::fs::create_dir_all(&bin).ok()?;
+            let tmp = bin.join(format!(".hc-{}", random_hex()));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(exe, &tmp).ok()?;
+            #[cfg(windows)]
+            std::fs::write(&tmp, windows::HC_SHIM).ok()?;
+            std::fs::rename(&tmp, &shim).inspect_err(|_| drop(std::fs::remove_file(&tmp))).ok()?;
+        }
     }
     Some(bin)
 }
 
+/// After `exe` was swapped in by an update: a folder an older installer set
+/// up with only `hc` linked to it gets [`crate::CLI`] too, the same kind of
+/// link. Never replaces a file that is there; best effort.
+pub fn link_cli_beside(exe: &std::path::Path) {
+    let Some(dir) = exe.parent() else { return };
+    let same = |path: &std::path::Path| path.canonicalize().ok().as_deref() == Some(exe);
+    for (old, new) in cli_files(crate::LEGACY_CLI).iter().zip(cli_files(crate::CLI)) {
+        let (old, new) = (dir.join(old), dir.join(new));
+        if std::fs::symlink_metadata(&new).is_ok() || !same(&old) {
+            continue;
+        }
+        #[cfg(unix)]
+        let _ = match std::fs::read_link(&old) {
+            Ok(target) => std::os::unix::fs::symlink(target, &new),
+            Err(_) => std::fs::hard_link(exe, &new),
+        };
+        #[cfg(windows)]
+        let _ = std::fs::hard_link(exe, &new);
+    }
+}
+
 #[cfg(all(test, unix))]
-mod hc_tests {
+mod cli_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn root(what: &str) -> std::path::PathBuf {
+        let root = crate::test_tmp().join(format!("hc-{what}-{}", super::random_hex()));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        root
+    }
+
+    fn executable(path: &std::path::Path) {
+        std::fs::write(path, "").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
-    fn hc_dir_is_the_builds_folder_when_it_has_hc_else_a_link_under_state() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::path::PathBuf::from(format!("/var/tmp/hc-dir-{}", super::random_hex()));
+    fn cli_dir_is_the_builds_folder_when_it_has_both_names_else_links_under_state() {
+        let root = root("dir");
         let (bin, state) = (root.join("bin"), root.join("state"));
-        std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("herdr-core");
         std::fs::write(&exe, "").unwrap();
-        let shim = super::hc_dir(&exe, &state).unwrap();
+        let shim = super::cli_dir(&exe, &state).unwrap();
         assert_eq!(shim, state.join("bin"));
-        assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), exe);
-        // A plain file called hc that can't run is no hc.
-        std::fs::write(bin.join("hc"), "").unwrap();
-        assert!(!super::has_hc(&bin));
-        assert_eq!(super::hc_dir(&exe, &state).unwrap(), state.join("bin"));
-        std::fs::set_permissions(bin.join("hc"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(super::has_hc(&bin));
-        assert_eq!(super::hc_dir(&exe, &state).unwrap(), bin, "its own hc wins");
-        // Another build path: the link follows it.
+        assert_eq!(std::fs::read_link(shim.join("rc")).unwrap(), exe);
+        assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), exe, "the old name too");
+        // A plain file called rc that can't run is no rc.
+        std::fs::write(bin.join("rc"), "").unwrap();
+        assert!(!super::has_cli_named(&bin, "rc"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"));
+        std::fs::set_permissions(bin.join("rc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::has_cli_named(&bin, "rc"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "rc alone: hc would be missing");
+        executable(&bin.join("hc"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), bin, "its own rc and hc win");
+        // Another build path: the links follow it.
         let other = root.join("other-herdr-core");
         std::fs::write(&other, "").unwrap();
-        assert_eq!(std::fs::read_link(super::hc_dir(&other, &state).unwrap().join("hc")).unwrap(), other);
+        let shim = super::cli_dir(&other, &state).unwrap();
+        assert_eq!(std::fs::read_link(shim.join("rc")).unwrap(), other);
+        assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), other);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_install_from_before_the_rename_gets_both_names_from_state() {
+        // 0.1.26's installer: herdr-core with hc beside it, no rc.
+        let root = root("old-install");
+        let (bin, state) = (root.join("bin"), root.join("state"));
+        let exe = bin.join("herdr-core");
+        executable(&exe);
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
+        let dir = super::cli_dir(&exe, &state).unwrap();
+        assert_eq!(dir, state.join("bin"));
+        assert!(super::has_cli_named(&dir, "rc") && super::has_cli_named(&dir, "hc"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_update_links_rc_beside_an_hc_that_is_this_build() {
+        let root = root("link");
+        let bin = root.join("bin");
+        let exe = bin.join("herdr-core");
+        executable(&exe);
+        let exe = exe.canonicalize().unwrap();
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
+        super::link_cli_beside(&exe);
+        assert_eq!(std::fs::read_link(bin.join("rc")).unwrap(), std::path::Path::new("herdr-core"));
+        // An rc that is something else (a shell, a person's script) stays.
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let theirs = other.join("herdr-core");
+        executable(&theirs);
+        std::os::unix::fs::symlink("herdr-core", other.join("hc")).unwrap();
+        std::fs::write(other.join("rc"), "#!/bin/sh\n").unwrap();
+        super::link_cli_beside(&theirs.canonicalize().unwrap());
+        assert_eq!(std::fs::read_to_string(other.join("rc")).unwrap(), "#!/bin/sh\n");
+        // An hc that is not this build (a window manager's): nothing is added.
+        let wm = root.join("wm");
+        std::fs::create_dir_all(&wm).unwrap();
+        let core = wm.join("herdr-core");
+        executable(&core);
+        executable(&wm.join("hc"));
+        super::link_cli_beside(&core.canonicalize().unwrap());
+        assert!(std::fs::symlink_metadata(wm.join("rc")).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -358,7 +451,7 @@ pub fn update_source(path: &std::path::Path) -> std::path::PathBuf {
 
 pub fn bundle_update_hint() -> Option<&'static str> {
     cfg!(target_os = "macos")
-        .then_some("use hc update, or --from 'Herdr Core.app' (its Contents/MacOS/herdr-core also works)")
+        .then_some("use rc update, or --from 'Herdr Core.app' (its Contents/MacOS/herdr-core also works)")
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]

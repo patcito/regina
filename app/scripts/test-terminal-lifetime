@@ -19,7 +19,7 @@ wait_for() {
     sleep 0.1
   done
   echo "timed out waiting for $description" >&2
-  sandbox hc ls --all >&2
+  sandbox rc ls --all >&2
   "$app" ls >&2
   return 1
 }
@@ -27,7 +27,7 @@ wait_for() {
 child() {
   local parent=$1 name=$2
   shift 2
-  sandbox hc run --json --bg --no-notify --parent "$parent" --name "$name" "$@" sleep infinity | jq -er .address
+  sandbox rc run --json --bg --no-notify --parent "$parent" --name "$name" "$@" sleep infinity | jq -er .address
 }
 
 placed_children() {
@@ -45,12 +45,12 @@ app_saw_dependent() {
 }
 
 finished() {
-  sandbox hc get "$1" | jq -e '.state == "finished"' >/dev/null
+  sandbox rc get "$1" | jq -e '.state == "finished"' >/dev/null
 }
 
 assert_live() {
   local record
-  record=$(sandbox hc get "$1")
+  record=$(sandbox rc get "$1")
   jq -e '.state == "live"' <<<"$record" >/dev/null || {
     echo "expected $1 to stay live: $record" >&2
     return 1
@@ -71,8 +71,8 @@ for scenario in close kill; do
   wait_for 'both placed children' placed_children
 
   # Reproduce a child whose pane stays in the layout after its label is removed.
-  sandbox hc label "$pane" herdr.space= >/dev/null
-  sandbox hc get "$pane" | jq -e --arg parent "$parent" '
+  sandbox rc label "$pane" herdr.space= >/dev/null
+  sandbox rc get "$pane" | jq -e --arg parent "$parent" '
     .parent == $parent and .die_with_parent == false and .labels["herdr.space"] == null
   ' >/dev/null
   # Seeing this later event confirms the app received the label removal too.

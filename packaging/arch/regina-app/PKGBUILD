@@ -18,7 +18,7 @@ depends=(
   'hicolor-icon-theme'
 )
 optdepends=(
-  'regina-core: local persistent terminal daemon (herdr-core / hc)'
+  'regina-core: local persistent terminal daemon (herdr-core / rc)'
 )
 provides=('herdr-app')
 conflicts=('herdr-app' 'regina-app-bin')

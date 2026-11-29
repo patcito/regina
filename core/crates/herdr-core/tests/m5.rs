@@ -22,7 +22,7 @@ fn state(s: &Session, t: &str) -> Value {
     s.json(&["get", t])["status"]["state"].clone()
 }
 
-/// Starts `hc wait <args>` in the background; join to get its JSON reply.
+/// Starts `rc wait <args>` in the background; join to get its JSON reply.
 fn wait_bg(s: &Session, args: &[&str]) -> std::thread::JoinHandle<Value> {
     let mut cmd = s.cmd();
     cmd.arg("wait").args(args).args(["--timeout", "10"]);

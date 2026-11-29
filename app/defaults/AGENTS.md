@@ -21,12 +21,12 @@ from the same parts you have.
 ## Two programs
 
 - **`herdr-app`**, the window: spaces, tabs, layouts, panels.
-- **herdr-core (`hc`)**, which runs every terminal and agent. They keep
-  running when the window closes or updates. You can use `hc` yourself:
+- **herdr-core (`rc`)**, which runs every terminal and agent. They keep
+  running when the window closes or updates. You can use `rc` yourself:
   start a terminal, read its screen, send it text, wait for an agent
-  (`hc --help`). The Herdr app is one client of it.
+  (`rc --help`). The Herdr app is one client of it.
 
-`herdr-app` controls this app; `hc` controls herdr-core.
+`herdr-app` controls this app; `rc` controls herdr-core.
 
 ## What you can and can't do
 
@@ -109,11 +109,11 @@ In the expanded Spaces sidebar, drag a space to reorder it within its machine;
 the highlighted line shows where it will land.
 
 - A **space** is a place to work, on one machine: this one, or another
-  from `hc machine ls` (`spaces()[i].machine`). Herdr leaves out machines
+  from `rc machine ls` (`spaces()[i].machine`). Herdr leaves out machines
   added with `--temp` (an agent's short-lived sandbox): no spaces, not in
   `machines()`, and mods listing machines skip `temporary`. Names work as in Herdr:
   a space nobody named is called by the name the core gave its first
-  terminal (`hc run --auto-name`, `hc rename` on cores that have them; shown
+  terminal (`rc run --auto-name`, `rc rename` on cores that have them; shown
   as soon as the core says so); else, if it was made at its machine's home,
   "New session - Nov 29 14:05" while its first terminal is still there. A
   blank local shell started at home uses the timestamp, and a remote shell
@@ -153,7 +153,7 @@ the highlighted line shows where it will land.
 - Every terminal is a core terminal. Herdr labels the ones it starts with
   `herdr.space=<id>` and `herdr.tab=<id>`. **A terminal with those
   labels shows up there**, even one you start yourself:
-  `hc run --keep --label herdr.space=<id> --label herdr.tab=<id> -- claude`.
+  `rc run --keep --label herdr.space=<id> --label herdr.tab=<id> -- claude`.
   Labels use ids local to that machine; remote ids shown by the app have a
   `<machine>/` prefix (strip it when writing labels on that machine). Adoption
   also enables core keep; `terminal.park` removes the pane and disables keep.
@@ -168,7 +168,7 @@ the highlighted line shows where it will land.
   `working`, `blocked`, `idle`, or `done` = finished while the user wasn't
   looking (it becomes `idle` once they look). A space's and a tab's
   status is the most urgent of its agents: blocked > done > working > idle.
-- **Sub-agents** are terminals an agent started with `hc run`: the core
+- **Sub-agents** are terminals an agent started with `rc run`: the core
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
   mapped; otherwise they stay as the core reported them. They belong to their
@@ -181,13 +181,13 @@ the highlighted line shows where it will land.
   peek at it. Bare addresses refer to the machine of the terminal showing them;
   use `machine/address` for another machine. Names and non-live addresses aren't links.
   Ctrl-clicking an http(s) link to `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0` (a dev
-  server) in a terminal on another machine forwards that port here first (`hc forward add`,
+  server) in a terminal on another machine forwards that port here first (`rc forward add`,
   reused when it exists; a toast shows while it connects) and opens the same path on
   `<local port>` here: `localhost` links stay `localhost` (certificates and name-based servers
   still match). `[::1]` and `127.0.0.1` keep the literal address on both ends.
   `0.0.0.0` opens at `127.0.0.1`. Local terminals open links directly. "Forwarded ports" in the
   palette (the `forwards` mod) lists each forward (local port -> machine:port, connections
-  now, refreshed every second) with Stop (`hc forward rm`).
+  now, refreshed every second) with Stop (`rc forward rm`).
 - **Agent navigation order** belongs to the mods. A mod displaying agents calls
   `setAgentOrder(list.map(a => a.address))` on render so `agent.next`,
   `agent.prev` and `agent.select {index}` (1 = first) use that order. Herdr
@@ -510,7 +510,7 @@ folder on GitHub):
 
 1. Read the recipe and every file before writing anything. Before adding,
    tell the person if a mod reaches the network, runs programs (`exec`,
-   `hc`) or reads files outside its own folder.
+   `rc`) or reads files outside its own folder.
 2. Copy the layout file to `layouts/` and each mod folder to `mods/`. Leave
    the recipe and preview out. Never overwrite: if a name is taken (yours
    or Herdr's), rename the new one: its file or folder, the `mod` names in
@@ -617,7 +617,7 @@ types are rejected before a current-target default applies; null means omitted.
 The main ones:
 
 - Spaces: `space.new {name?, folder?, tab?, argv?, task?, machine?, focus?}`
-  (machine: another machine from `hc machine ls`; omitted: the focused space's
+  (machine: another machine from `rc machine ls`; omitted: the focused space's
   machine for keys and clicks, this computer for scripts; `""`: this computer.
   The space lives there, its tabs and splits stay there, and `spaces()` gives
   each space's `machine`, null here. Without folder, its terminals start in
@@ -717,7 +717,7 @@ The main ones:
   starting at the focused terminal's folder; Tab completes, Enter opens; scripts must pass `folder`),
   `terminal.download {path?, terminal?}` (Download a file… in the palette: copies a file from the
   terminal's machine, default the focused terminal's, into this computer's Downloads folder through
-  herdr-core, like `hc cp vps:/path ~/Downloads/`, never replacing a file there (a second
+  herdr-core, like `rc cp vps:/path ~/Downloads/`, never replacing a file there (a second
   `report.pdf` becomes `report (1).pdf`). Completed files are published atomically. A relative path starts at that terminal's folder,
   `~/` at that machine's home; without `path` it asks the person, offering selected text that
   looks like a path; toasts say when it starts and where it landed; scripts must pass `path`;
@@ -798,7 +798,7 @@ The main ones:
   Settings > Machines and the sidebar opens that card; it clears automatically
   after the administrator enables lingering. Older cores show no warning.
   Login guidance includes Copy. A machine that needs a login shows
-  `hc machine login <name>` with Copy in Settings > Machines, its sidebar group,
+  `rc machine login <name>` with Copy in Settings > Machines, its sidebar group,
   the welcome screen and the failed New space toast. If a remote machine was rebuilt
   or replaced and a different core answers there, its sidebar offers Connect:
   explicitly forget the old identity and pair again with the same name and target.
@@ -1044,7 +1044,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
   `goto` (Go to folder: props `{machine, folder}`, lists folders with `exec(..., { on })`),
-  `forwards` (Forwarded ports: `hc forward ls`/`rm` from a mod),
+  `forwards` (Forwarded ports: `rc forward ls`/`rm` from a mod),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts), and `worktree`
   (git worktrees as spaces: the space menu's and the + menu's New worktree,
@@ -1108,7 +1108,7 @@ nonzero with the exact error. Run it after every change.
 `init()` runs for real during a check. Import `checking` from `"herdr"` and
 use `if (checking()) return;` before starting helpers or writing files.
 `checking()` is true throughout a check and false in a live window.
-`exec`, `hc` and `writeTextFile` still run during checks and warn when called.
+`exec`, `rc` and `writeTextFile` still run during checks and warn when called.
 
 ### A mod
 
@@ -1169,7 +1169,7 @@ Rules:
   call when its pane, tab, layout-owned slot or overlay goes, and on app quit.
   It is not called for a hidden copy or an inactive tab. Start cleanup inside
   `close()`; don't await work started earlier. Await cleanup directly,
-  for example `async close(cx) { await exec("hc", ["kill", this.browser]); }`.
+  for example `async close(cx) { await exec("rc", ["kill", this.browser]); }`.
   Closing stays responsive: cleanup has at most 250 ms (shared across copies
   on quit), then unfinished tasks are cancelled. On quit, use `exec(...)` and
   `run("terminal.kill", { terminal: address })`: those go out before the event
@@ -1330,7 +1330,7 @@ All of it is in `herdr.d.ts`. In short:
   not `process.run`; `on: space.machine` runs there, omitted means local).
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
-  `hc(args)` (`hc read <t>` gives a terminal's text),
+  `rc(args)` (`rc read <t>` gives a terminal's text; `hc(args)`, its name before 0.1.27, still works),
   `home()`, `appHome()`, `playSound("done" | "blocked" | file)`.
   `knownAgents({ on })`: the agents people can start (programs.json's
   `run`), most picked first, each `installed` or not there (asked of the
@@ -1372,17 +1372,17 @@ Mods are trusted code: commands and network access (including `fetch`) are unres
 Other built-ins: `localStorage` (shared by mod and props), `console.log`, `fetch`,
 `import * as fs from "fs/promises"` (read in home, write under `~/.config/herdr-app`).
 
-## herdr-core (`hc`)
+## herdr-core (`rc`)
 
 `herdr-app --skill` prints the manual for driving this window;
-`hc --skill` prints the manual for running and coordinating programs and agents,
+`rc --skill` prints the manual for running and coordinating programs and agents,
 including a small herdr-core skill you can install with the user's permission.
 `herdr-app commands` lists app commands and arguments without needing an open window.
 
-- `hc ls --json`, `hc read t3 --lines 50`, `hc run --json --cwd <dir> --label k=v -- <cmd>`,
-  `hc label t3 k=v`, `hc send t3 "text"`, `hc wait t3`. `hc --help` for all.
-- Other machines: `hc machine ls`; `hc run --on <machine> ...` starts a
-  terminal there (`vps/t7`), `hc exec --on <machine> git status` runs one
+- `rc ls --json`, `rc read t3 --lines 50`, `rc run --json --cwd <dir> --label k=v -- <cmd>`,
+  `rc label t3 k=v`, `rc send t3 "text"`, `rc wait t3`. `rc --help` for all.
+- Other machines: `rc machine ls`; `rc run --on <machine> ...` starts a
+  terminal there (`vps/t7`), `rc exec --on <machine> git status` runs one
   command there and prints exactly its output.
 
 ## Keep in mind

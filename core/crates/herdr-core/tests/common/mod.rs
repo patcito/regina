@@ -86,7 +86,7 @@ impl Session {
         self.try_hc(args).unwrap()
     }
 
-    /// Runs `hc`, retrying while a binary copied by a test is briefly held open by
+    /// Runs `rc`, retrying while a binary copied by a test is briefly held open by
     /// a process another test thread is starting ("text file busy").
     fn try_hc(&self, args: &[&str]) -> std::io::Result<Output> {
         let mut tries = 0;
@@ -101,7 +101,7 @@ impl Session {
         }
     }
 
-    /// Runs `hc` with `input` piped into it.
+    /// Runs `rc` with `input` piped into it.
     pub fn hc_input(&self, args: &[&str], input: &[u8]) -> Output {
         let mut cmd = self.cmd();
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -232,7 +232,7 @@ fn procs_with(needle: &str) -> Vec<i32> {
 /// The env that points `local`'s core at a fake `ssh`: a target containing a host's name
 /// runs the remote command as that session's machine would (its own HOME and
 /// XDG dirs, `herdr-core` on PATH, nothing else from here); `nohc` is a
-/// machine without hc; anything else can't be reached. `otp-` targets need a
+/// machine without rc; anything else can't be reached. `otp-` targets need a
 /// login first (`<target> exit` asks for code 123456; ssh's master then lets
 /// later calls in); `noisy-` targets print a banner before anything. While
 /// `<local root>/down` exists, nothing can be reached. HC_TEST_SSH_DELAY
@@ -268,7 +268,7 @@ pub fn slow_runner() -> bool {
     std::env::var_os("HC_TEST_SLOW_RUNNER").is_some()
 }
 
-/// `hc run --bg <args>`: started, not waited on; returns the address.
+/// `rc run --bg <args>`: started, not waited on; returns the address.
 pub fn run(s: &Session, args: &[&str]) -> String {
     s.json(&[&["run", "--bg"], args].concat())["address"].as_str().unwrap().to_string()
 }
@@ -304,7 +304,7 @@ pub fn touch(s: &Session, name: &str) {
     std::fs::write(s.root.join(name), "").unwrap();
 }
 
-/// Writes hc to `to` as another build, the way an update brings one: on Linux
+/// Writes rc to `to` as another build, the way an update brings one: on Linux
 /// a copy is the same build, so the copy gets another linker build id.
 pub fn write_new_build(to: &std::path::Path) {
     let mut exe = std::fs::read(BIN).unwrap();

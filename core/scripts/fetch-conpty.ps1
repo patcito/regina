@@ -1,6 +1,6 @@
 # Puts Microsoft's ConPTY beside herdr-core.exe: <Dest>\conpty\conpty.dll and
 # <Dest>\conpty\x64\OpenConsole.exe. Windows' own ConPTY swallows the answers
-# hc gives programs (7501, DA), so hc ships this one. Pinned and checked.
+# rc gives programs (7501, DA), so rc ships this one. Pinned and checked.
 param([Parameter(Mandatory)][string]$Dest)
 $ErrorActionPreference = "Stop"
 $version = "1.24.260710001"

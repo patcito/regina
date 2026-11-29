@@ -1,5 +1,5 @@
 //! Downloads: a file on another machine copied into this computer's
-//! Downloads folder through herdr-core (`file.copy`, as `hc cp vps:/path ~/Downloads/`).
+//! Downloads folder through herdr-core (`file.copy`, as `rc cp vps:/path ~/Downloads/`).
 
 mod publish;
 

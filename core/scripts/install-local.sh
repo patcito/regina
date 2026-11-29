@@ -17,5 +17,8 @@ else
   install -m 755 target/release/herdr-core "$bin/herdr-core.new"
   mv -f "$bin/herdr-core.new" "$bin/herdr-core"
 fi
-[ -e "$bin/hc" ] || [ -L "$bin/hc" ] || ln -s herdr-core "$bin/hc"
+# The command line, and its name before 0.1.27 (scripts still call it).
+for name in rc hc; do
+  [ -e "$bin/$name" ] || [ -L "$bin/$name" ] || ln -s herdr-core "$bin/$name"
+done
 sh scripts/restart-core.sh "$bin/herdr-core"

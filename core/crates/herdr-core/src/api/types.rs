@@ -22,7 +22,7 @@ pub struct Empty {}
 
 // Request types below are both the API's params (serde, schema) and the CLI's
 // arguments (clap): one definition, one doc comment for `--help` and schema.
-// `#[arg(skip)]` fields are filled in by hc itself.
+// `#[arg(skip)]` fields are filled in by rc itself.
 
 /// A `key=value` label. The CLI takes it repeated (`--label k=v`); JSON takes
 /// an object.
@@ -176,8 +176,8 @@ pub struct StatusResult {
     pub holders: Vec<HolderInfo>,
     pub live: usize,
     pub finished: usize,
-    /// The package manager this hc came from (homebrew, nix, mise, or
-    /// system package manager): it updates hc, `hc update` won't.
+    /// The package manager this rc came from (homebrew, nix, mise, or
+    /// system package manager): it updates rc, `rc update` won't.
     /// Null for a replaceable plain install.
     pub installed_by: Option<String>,
     /// True: systemd lingering is enabled; false: programs stop at last logout.
@@ -276,11 +276,11 @@ pub struct RunParams {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_name: bool,
-    /// Working directory (default: where hc runs; through the API, the core's;
+    /// Working directory (default: where rc runs; through the API, the core's;
     /// with --on, that machine's home).
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Run it on another machine (see `hc machine ls`); its address is `machine/t7`.
+    /// Run it on another machine (see `rc machine ls`); its address is `machine/t7`.
     #[arg(long, value_name = "MACHINE")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
@@ -759,11 +759,11 @@ pub struct ExecParams {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
-    /// Run it on another machine (see `hc machine ls`).
+    /// Run it on another machine (see `rc machine ls`).
     #[arg(long, value_name = "MACHINE")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
-    /// Working directory (default: where hc runs; through the API, the core's;
+    /// Working directory (default: where rc runs; through the API, the core's;
     /// with --on, that machine's home).
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,7 +781,7 @@ pub struct ExecParams {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
-    /// Feed what is piped into hc to its stdin.
+    /// Feed what is piped into rc to its stdin.
     #[arg(short = 'i', long)]
     #[serde(skip)]
     #[schemars(skip)]
@@ -811,11 +811,11 @@ pub struct ExecResult {
 pub struct FileAt {
     /// The file: absolute, or from `cwd`.
     pub path: String,
-    /// On another machine (see `hc machine ls`).
+    /// On another machine (see `rc machine ls`).
     #[arg(long, value_name = "MACHINE")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
-    /// Where a relative path starts (default: where hc runs; through the API,
+    /// Where a relative path starts (default: where rc runs; through the API,
     /// the core's; with --on, that machine's home).
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -914,12 +914,12 @@ pub struct MachineAddParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     /// Mark it short-lived (a sandbox for a task), so clients can show it apart
-    /// from machines that stay. hc treats it like any other; remove it with
-    /// `hc machine rm`.
+    /// from machines that stay. rc treats it like any other; remove it with
+    /// `rc machine rm`.
     #[arg(long = "temp")]
     #[serde(default)]
     pub temporary: bool,
-    /// Copy this hc there when it has none or one too old, without asking
+    /// Copy this rc there when it has none or one too old, without asking
     /// (for scripts; in a terminal you are asked).
     #[arg(long)]
     #[serde(skip)]
@@ -928,7 +928,7 @@ pub struct MachineAddParams {
     /// What to call it here (default: the target's host).
     #[arg(long)]
     pub name: Option<String>,
-    /// The hc session on that machine (default: its default).
+    /// The rc session on that machine (default: its default).
     #[arg(long)]
     pub session: Option<String>,
     /// Optional QUIC UDP address (`host:port`) for low-latency transport.
@@ -967,7 +967,7 @@ pub struct TerminalInfo {
 #[derive(Serialize, JsonSchema)]
 pub struct ClientsResult {
     /// Every connected client, oldest first: framed connections (the app,
-    /// `hc attach`, other cores) and plain event subscribers (`hc events`).
+    /// `rc attach`, other cores) and plain event subscribers (`rc events`).
     pub clients: Vec<crate::viewers::ClientView>,
 }
 
@@ -1054,7 +1054,7 @@ pub struct TemplatesResult {
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct WhoamiParams {
-    /// Ask a machine's core instead (see `hc machine ls`): who it runs as, and
+    /// Ask a machine's core instead (see `rc machine ls`): who it runs as, and
     /// the line this core reached it on.
     #[arg(long, value_name = "MACHINE")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1089,7 +1089,7 @@ pub struct Hop {
     /// `quic`: the pinned SHA-256 of the certificate the core there proved it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_sha256: Option<String>,
-    /// The hc session asked for there (null: its default).
+    /// The rc session asked for there (null: its default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     /// Who the other end is on the tailnet, as this machine's tailscaled says.
@@ -1118,7 +1118,7 @@ pub struct WhoamiResult {
     pub host: Option<String>,
     pub pid: Option<u32>,
     pub version: String,
-    /// Its hc session (`HC_SESSION`, else `default`).
+    /// Its rc session (`HC_SESSION`, else `default`).
     pub session: Option<String>,
     /// How the call got there, nearest step first.
     pub route: Vec<Hop>,

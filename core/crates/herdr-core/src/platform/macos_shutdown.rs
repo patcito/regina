@@ -157,7 +157,7 @@ pub struct Registration {
 impl Registration {
     fn new(prefix: &str, watcher: Arc<Watcher>) -> io::Result<Self> {
         // A serial queue preserves the order in which libnotify forwards events.
-        let queue = unsafe { dispatch_queue_create(c"hc.host-shutdown".as_ptr(), std::ptr::null()) };
+        let queue = unsafe { dispatch_queue_create(c"rc.host-shutdown".as_ptr(), std::ptr::null()) };
         if queue.is_null() {
             return Err(io::Error::other("dispatch_queue_create failed"));
         }

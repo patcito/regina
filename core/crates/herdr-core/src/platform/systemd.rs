@@ -64,7 +64,7 @@ fn manager() -> Result<PathBuf, bool> {
     }
 }
 
-const NO_MANAGER: &str = "hc: no systemd user manager here: the core ends with whatever started it";
+const NO_MANAGER: &str = "rc: no systemd user manager here: the core ends with whatever started it";
 
 /// Starts `cmd` as a user service with stderr appended to `log`. None: no
 /// user manager here, start it the plain way.
@@ -81,7 +81,7 @@ pub fn spawn(cmd: &Command, log: &Path) -> Option<io::Result<()>> {
     let guarded = match ensure_shutdown_guard(&run, log) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("hc: {e}; starting without shutdown ordering");
+            eprintln!("rc: {e}; starting without shutdown ordering");
             false
         }
     };
@@ -235,7 +235,7 @@ pub(super) fn service_env(mut env: BTreeMap<String, String>) -> BTreeMap<String,
     env
 }
 
-/// systemd-run's arguments for one hc service, without environment values.
+/// systemd-run's arguments for one rc service, without environment values.
 /// OOMPolicy: a program killed for memory must not stop the whole service.
 /// No ManagedOOMPreference: systemd rewrites its cgroup xattr on every property
 /// change, and uresourced < 0.5.5 answers each rewrite with another change,
@@ -437,10 +437,10 @@ fn enable_linger(mut command: Command, user: String) -> io::Result<std::thread::
             .is_ok_and(|s| s.success());
         LINGER_CHANGED.notify_one();
         if enabled {
-            eprintln!("hc: turned on linger for {user}, so the core outlives your logins");
+            eprintln!("rc: turned on linger for {user}, so the core outlives your logins");
         } else {
             eprintln!(
-                "hc: the core may stop when your last login ends; `sudo loginctl enable-linger -- {user}` keeps it"
+                "rc: the core may stop when your last login ends; `sudo loginctl enable-linger -- {user}` keeps it"
             );
         }
     })
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn newer_systemd_keeps_direct_exec_and_append_logging() {
-        let mut core_command = Command::new("/bin/hc");
+        let mut core_command = Command::new("/bin/rc");
         core_command.args(["serve", "--socket", "/run/${USER}.sock"]);
         for systemd_version in [240, 243, 259] {
             let unit_arguments = super::unit_args(
@@ -748,7 +748,7 @@ mod tests {
             assert_eq!(unit_arguments.contains(&"OOMPolicy=continue".into()), systemd_version >= 243);
             assert_eq!(
                 super::service_command_args(&core_command, Path::new("/s/x.log"), systemd_version),
-                ["/bin/hc", "serve", "--socket", "/run/${USER}.sock"].map(std::ffi::OsString::from),
+                ["/bin/rc", "serve", "--socket", "/run/${USER}.sock"].map(std::ffi::OsString::from),
             );
         }
     }
@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn shutdown_stops_every_core_before_its_holders_even_after_a_restart() {
         let order =
-            |command: &str, log: &str| super::shutdown_order(Command::new("/bin/hc").arg(command), Path::new(log));
+            |command: &str, log: &str| super::shutdown_order(Command::new("/bin/rc").arg(command), Path::new(log));
         let first = order("serve", "/state/session/core.log");
         let next = order("serve", "/state/session/core.log");
         let holder = order("hold", "/state/session/holder.log");

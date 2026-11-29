@@ -10,7 +10,7 @@ name = "herdr-core"
 path = "src/main.rs"
 
 [features]
-# `hc script`: Lua 5.4 scripts over the API. A lean build drops it with --no-default-features.
+# `rc script`: Lua 5.4 scripts over the API. A lean build drops it with --no-default-features.
 default = ["script"]
 script = ["dep:mlua"]
 

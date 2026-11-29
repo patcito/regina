@@ -82,7 +82,7 @@ pub fn load(paths: &Paths, name: &str) -> Result<Option<Template>, RpcError> {
     match std::fs::read_to_string(&path) {
         Ok(text) => parse(name, &text)
             .map(Some)
-            .map_err(|e| RpcError::new("invalid_template", format!("{}: {e}", path.display()), "see hc templates")),
+            .map_err(|e| RpcError::new("invalid_template", format!("{}: {e}", path.display()), "see rc templates")),
         Err(_) => Ok(None),
     }
 }
@@ -146,7 +146,7 @@ impl Core {
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return not_sent(format!(
-                        "its output never went quiet; check its screen (hc read {0}), then hc send {0}",
+                        "its output never went quiet; check its screen (rc read {0}), then rc send {0}",
                         crate::terminals::address(id)
                     ));
                 }
@@ -160,7 +160,7 @@ impl Core {
                     return not_sent("it exited before it was ready".into());
                 }
                 return not_sent(format!(
-                    "it never reported its status, so it may be showing a dialog; check its screen (hc read {0}), then hc send {0}",
+                    "it never reported its status, so it may be showing a dialog; check its screen (rc read {0}), then rc send {0}",
                     crate::terminals::address(id)
                 ));
             }

@@ -136,7 +136,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ForwardAddParams {
-    /// The machine whose port it is (see `hc machine ls`).
+    /// The machine whose port it is (see `rc machine ls`).
     #[arg(long, value_name = "MACHINE")]
     pub on: String,
     /// The port there, on its 127.0.0.1 (or ::1).
@@ -155,7 +155,7 @@ pub struct ForwardAddParams {
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ForwardRmParams {
-    /// The local port of the forward (see `hc forward ls`).
+    /// The local port of the forward (see `rc forward ls`).
     pub local: u16,
 }
 
@@ -284,7 +284,7 @@ pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<
             return Err(RpcError::new(
                 "taken",
                 format!("{}:{} is already forwarded to local port {}", m.name, p.port, v.local),
-                format!("use it, or hc forward rm {} first", v.local),
+                format!("use it, or rc forward rm {} first", v.local),
             ));
         }
         Ok(ForwardAddResult { forward: v, created: false })
@@ -404,7 +404,7 @@ pub(crate) async fn forward_rm(core: &Call<'_>, p: ForwardRmParams) -> Result<Fo
     let gone = {
         let mut forwards = lock(&core.forwards.0);
         let i = forwards.iter().position(|f| f.local == p.local).ok_or_else(|| {
-            RpcError::new("not_found", format!("no forward on local port {}", p.local), "see hc forward ls")
+            RpcError::new("not_found", format!("no forward on local port {}", p.local), "see rc forward ls")
         })?;
         forwards.remove(i)
     };

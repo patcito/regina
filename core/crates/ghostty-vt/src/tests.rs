@@ -338,7 +338,7 @@ fn a_streamed_snapshot_restores_screen_history_modes_facts_and_half_a_sequence()
         t.write(format!("\x1b[32mline {i}\x1b[0m\r\n").as_bytes());
     }
     t.write(b"\x1b]2;parked\x07\x1b[?2004h\x1b[?1h\x1b[>1u\x1b[?1000h\x1b[?1006h");
-    t.set_xtversion("hc test");
+    t.set_xtversion("rc test");
     t.set_display(Some([1, 2, 3]), Some([250, 250, 250]), Some([4, 5, 6]), Some((7, 14)));
     t.write(b"\x1b[3"); // half a sequence: the snapshot must carry it
     let mut bytes = Vec::new();

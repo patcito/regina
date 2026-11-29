@@ -174,7 +174,7 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     for _ in 0..50 {
         let h = unsafe {
             // Identification only: whoever serves this name can't act as us
-            // (a fake core can't borrow an elevated hc's rights).
+            // (a fake core can't borrow an elevated rc's rights).
             let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
             CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut())
         };
@@ -193,7 +193,7 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
 /// Who may open our pipes: this account and SYSTEM (the default also lets
 /// everyone read, and names Administrators as owner when elevated). The
 /// integrity label keeps lower processes out: an unelevated program can't
-/// drive an elevated hc.
+/// drive an elevated rc.
 fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
     use windows_sys::Win32::Security::Authorization::*;
     use windows_sys::Win32::Security::*;
@@ -272,13 +272,13 @@ pub fn connect_error(error: &io::Error, existing_only: bool) -> Option<crate::rp
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core exists but this process cannot access its pipe: {error}"),
-            "if it was started elevated or over SSH, stop it with 'hc server stop' in an elevated terminal on that Windows machine, then open Herdr or run 'hc server start' in a normal desktop terminal",
+            "if it was started elevated or over SSH, stop it with 'rc server stop' in an elevated terminal on that Windows machine, then open Herdr or run 'rc server start' in a normal desktop terminal",
         ))
     } else if existing_only {
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core is not reachable: {error}"),
-            "open Herdr on that Windows machine, or run 'hc server start' there",
+            "open Herdr on that Windows machine, or run 'rc server start' there",
         ))
     } else {
         None
@@ -438,8 +438,9 @@ const RELEASE: [&str; 3] = ["herdr-core.exe", r"conpty\conpty.dll", r"conpty\x64
 /// is. Windows won't overwrite a running file but will rename one: every
 /// file is staged and checked first, then each old one is moved aside and
 /// the new one moved in; any failure moves everything back. Moved-aside
-/// files go on the next update. `hc.exe`, if it is a link to herdr-core.exe,
-/// is linked to the new one.
+/// files go on the next update. `rc.exe` and `hc.exe`, each if it is a link
+/// to herdr-core.exe, are linked to the new one; an install from before the
+/// rename, with only `hc.exe` linked, gets `rc.exe` too.
 pub fn swap_in(from: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io::Result<()> {
     let dir = dest.parent().ok_or_else(|| io::Error::other("no folder"))?;
     let src = from.parent().ok_or_else(|| io::Error::other("no folder"))?;
@@ -466,8 +467,10 @@ pub fn swap_in(from: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io::R
                     && hex.bytes().all(|b| b.is_ascii_hexdigit())
             })
         };
-        let ours = ["herdr-core.exe", "conpty.dll", "openconsole.exe", "hc.exe"]
-            .iter()
+        let links = super::CLI_NAMES.map(|name| format!("{name}.exe"));
+        let ours = ["herdr-core.exe", "conpty.dll", "openconsole.exe"]
+            .into_iter()
+            .chain(links.iter().map(String::as_str))
             .flat_map(|f| ["old", "new", "failed"].map(|w| format!("{f}.{w}-")))
             .any(|prefix| name.strip_prefix(&prefix).is_some_and(tagged));
         if ours {
@@ -477,9 +480,14 @@ pub fn swap_in(from: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io::R
     let tag = format!("{}-{}", std::process::id(), crate::platform::random_hex());
     let aside = |p: &Path, what: &str| PathBuf::from(format!("{}.{what}-{tag}", p.display()));
     let exe = dir.join(RELEASE[0]);
-    let hc = dir.join("hc.exe");
     let linked = |a: &Path, b: &Path| matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if file_identity(&a) == file_identity(&b));
-    let hc_ours = linked(&hc, &exe);
+    // The CLI's names linked to herdr-core.exe; any linked one brings the rest.
+    let links: Vec<PathBuf> = super::CLI_NAMES.iter().map(|name| dir.join(format!("{name}.exe"))).collect();
+    let any_ours = links.iter().any(|link| linked(link, &exe));
+    let ours: Vec<PathBuf> = links
+        .into_iter()
+        .filter(|link| linked(link, &exe) || any_ours && std::fs::symlink_metadata(link).is_err())
+        .collect();
 
     // (staged, final) pairs, all staged before anything moves.
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -501,9 +509,9 @@ pub fn swap_in(from: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io::R
         if !staged.first().is_some_and(|(s, _)| works(s)) {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
-        if hc_ours {
-            std::fs::hard_link(&staged[0].0, aside(&hc, "new"))?;
-            staged.push((aside(&hc, "new"), hc.clone()));
+        for link in &ours {
+            std::fs::hard_link(&staged[0].0, aside(link, "new"))?;
+            staged.push((aside(link, "new"), link.clone()));
         }
         Ok(())
     })();
@@ -643,7 +651,7 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
             if std::env::var_os("SSH_CONNECTION").is_some() && job_kills_on_close() {
                 DeleteProcThreadAttributeList(list);
                 return Err(io::Error::other(
-                    "this ssh session ends everything it started when you log out, and won't let hc leave: start hc once outside ssh (hc server start in a local terminal), then ssh in",
+                    "this ssh session ends everything it started when you log out, and won't let rc leave: start rc once outside ssh (rc server start in a local terminal), then ssh in",
                 ));
             }
             started = start(flags);
@@ -756,7 +764,7 @@ struct ConPty {
     close: ClosePc,
 }
 
-/// The ConPTY shipped beside hc (`conpty\conpty.dll`): Windows' own drops
+/// The ConPTY shipped beside rc (`conpty\conpty.dll`): Windows' own drops
 /// input escape sequences agents answer with. Windows' own if none is there.
 /// A broken or incompatible one fails each start, never the process.
 fn conpty() -> io::Result<&'static ConPty> {
@@ -1004,7 +1012,7 @@ pub fn spawn_pty(
         let console = Arc::new(PseudoConsole(std::sync::Mutex::new(Some(hpc as usize))));
 
         // Everything it starts goes with it: killed when the job's last handle
-        // closes (us, or the holder dying). Breakaway lets hc's own core and
+        // closes (us, or the holder dying). Breakaway lets rc's own core and
         // holders, started from inside, outlive it.
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
@@ -1270,16 +1278,23 @@ mod hc_shim_tests {
         let target = root.join("hérdr %HC_UNDEFINED_TEST_VARIABLE%.exe");
         let cmd = std::env::var_os("ComSpec").expect("cmd.exe path");
         std::fs::copy(&cmd, &target).unwrap();
-        let bin = super::super::hc_dir(&target, &state).unwrap();
-        let out = Command::new(cmd)
-            .args(["/d", "/c", "hc", "/d", "/c", "echo", "shim-ready"])
-            .env("PATH", bin)
-            .env("PATHEXT", ".CMD")
-            .env(HC_SHIM_EXE, &target)
-            .output()
-            .unwrap();
+        let bin = super::super::cli_dir(&target, &state).unwrap();
+        let outs: Vec<_> = super::super::CLI_NAMES
+            .iter()
+            .map(|name| {
+                Command::new(&cmd)
+                    .args(["/d", "/c", name, "/d", "/c", "echo", "shim-ready"])
+                    .env("PATH", &bin)
+                    .env("PATHEXT", ".CMD")
+                    .env(HC_SHIM_EXE, &target)
+                    .output()
+                    .unwrap()
+            })
+            .collect();
         std::fs::remove_dir_all(root).unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shim-ready");
+        for out in outs {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shim-ready");
+        }
     }
 }

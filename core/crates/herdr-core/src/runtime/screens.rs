@@ -1,7 +1,7 @@
 //! One parsed screen per live terminal, in memory or parked on disk. A
 //! parked terminal costs a file and the fd the holder already watches: its
 //! emulator is gone until the program prints again. Reading it (a probe for
-//! its modes, a viewer's first paint, `hc read`) decodes what is needed from
+//! its modes, a viewer's first paint, `rc read`) decodes what is needed from
 //! the file and drops it; only `get_mut` brings it back for good.
 
 use crate::park::Vault;

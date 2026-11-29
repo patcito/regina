@@ -22,7 +22,7 @@ fn run(s: &Session, extra: &[&str], body: &str) -> String {
     s.json(&args)["address"].as_str().unwrap().to_string()
 }
 
-/// `hc` as if typed inside terminal `t` (its HC_TERMINAL_ID).
+/// `rc` as if typed inside terminal `t` (its HC_TERMINAL_ID).
 fn hc_in(s: &Session, t: &str, args: &[&str]) -> Value {
     let out = s.cmd().env("HC_TERMINAL_ID", t).args(args).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -170,15 +170,15 @@ fn only_a_blocked_errored_or_exited_child_is_a_note() {
     touch(&s, "b");
     wait_until("blocked note", || {
         text(&s, &p)
-            .contains(&format!("parent-got:<hc>{kid} reviewer is blocked (permission). See: hc read {kid}</hc>"))
+            .contains(&format!("parent-got:<hc>{kid} reviewer is blocked (permission). See: rc read {kid}</hc>"))
     });
     touch(&s, "e");
     wait_until("error note", || {
-        text(&s, &p).contains(&format!("parent-got:<hc>{kid} reviewer hit an error: boom. See: hc read {kid}</hc>"))
+        text(&s, &p).contains(&format!("parent-got:<hc>{kid} reviewer hit an error: boom. See: rc read {kid}</hc>"))
     });
     touch(&s, "c");
     wait_until("exit note", || {
-        text(&s, &p).contains(&format!("parent-got:<hc>{kid} reviewer exited (exit 3). Read: hc read {kid}</hc>"))
+        text(&s, &p).contains(&format!("parent-got:<hc>{kid} reviewer exited (exit 3). Read: rc read {kid}</hc>"))
     });
     assert_eq!(text(&s, &p).matches("is blocked").count(), 1, "each piece of news once");
 }
@@ -193,7 +193,7 @@ fn a_plain_programs_end_is_a_note_with_its_last_lines_unless_the_parent_saw_it()
     touch(&s, "a");
     wait_until("success note", || {
         text(&s, &p).contains(&format!("parent-got:<hc>{ok} build exited (exit 0). Last lines:"))
-            && text(&s, &p).contains(&format!("parent-got:Read: hc read {ok}</hc>"))
+            && text(&s, &p).contains(&format!("parent-got:Read: rc read {ok}</hc>"))
     });
     let got: Vec<String> = text(&s, &p).lines().map(String::from).collect();
     let line = |n: u32| got.contains(&format!("parent-got:line{n}"));
@@ -202,7 +202,7 @@ fn a_plain_programs_end_is_a_note_with_its_last_lines_unless_the_parent_saw_it()
 
     touch(&s, "b");
     wait_until("failure note, nothing to show", || {
-        text(&s, &p).contains(&format!("parent-got:<hc>{silent} exited (exit 4). Read: hc read {silent}</hc>"))
+        text(&s, &p).contains(&format!("parent-got:<hc>{silent} exited (exit 4). Read: rc read {silent}</hc>"))
     });
     // A program it waited for is no note: it has the result already.
     hc_in(&s, &p, &["--json", "run", "sh", "-c", "echo waited-for"]);
@@ -365,7 +365,7 @@ fn messages_between_agents_say_who_sent_them() {
 
 #[test]
 fn notes_off_means_plain_messages_too() {
-    // `notes = false`: nothing hc adds on its own, tags included.
+    // `notes = false`: nothing rc adds on its own, tags included.
     let s = session();
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -396,7 +396,7 @@ fn no_notes_into_programs_that_are_not_agents() {
     assert!(!text(&s, &p).contains("<hc>"));
 }
 
-/// `hc wait --children <mode>` inside `p`, in the background.
+/// `rc wait --children <mode>` inside `p`, in the background.
 fn wait_children(s: &Session, p: &str, mode: &str) -> std::thread::JoinHandle<Value> {
     let mut cmd = s.cmd();
     cmd.env("HC_TERMINAL_ID", p).args(["wait", "--children", mode, "--timeout", "10"]);

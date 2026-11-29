@@ -123,7 +123,7 @@ fn a_list_without_machines_still_has_them() {
     // The schema says `machines` is required: no machines is an empty list.
     let list = s.connect().call(1, "terminal.list", json!({}));
     assert_eq!(list["result"]["machines"], json!([]), "{list}");
-    // hc ls stays short for agents: no empty key there.
+    // rc ls stays short for agents: no empty key there.
     let ls = s.json(&["ls"]);
     assert!(ls.get("machines").is_none(), "{ls}");
 }
@@ -208,7 +208,7 @@ fn help_is_for_people_and_points_agents_to_their_own() {
     let s = Session::new();
     let out = |args: &[&str]| String::from_utf8(s.hc(args).stdout).unwrap();
     let help = out(&["--help"]);
-    assert!(help.trim_end().ends_with("Agent? Run: hc --skill"), "{help}");
+    assert!(help.trim_end().ends_with("Agent? Run: rc --skill"), "{help}");
     assert_eq!(out(&["help"]), help);
     assert_eq!(out(&["-h"]), help);
     let agent = out(&["--skill"]);
