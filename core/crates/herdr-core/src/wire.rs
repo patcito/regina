@@ -736,6 +736,12 @@ impl Outbox {
         }
     }
 
+    pub(crate) fn tunnel_credit(&mut self, channel: u32, bytes: usize) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.credit = s.credit.saturating_add(bytes).min(WINDOW);
+        }
+    }
+
     /// Earliest instant at which a paced background stream becomes eligible to send
     /// when the link is degraded.
     pub fn next_pace_deadline(&self) -> Option<Instant> {

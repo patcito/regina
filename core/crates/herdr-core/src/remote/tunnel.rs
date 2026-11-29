@@ -7,12 +7,19 @@
 //! other CLOSE ends it all.
 
 use super::*;
-use crate::forward::{CHUNK, EOF, Inbox, TUNNEL, Tunnel};
+use crate::forward::{CHUNK, Inbox, TUNNEL, Tunnel};
 use tokio::io::AsyncReadExt;
 
 /// A frame from there on a tunnel channel: to the connection it carries.
 pub(super) fn frame(line: &Line, channel: u32, kind: u8, payload: Vec<u8>) {
     let mut tunnels = lock(&line.tunnels);
+    if crate::forward::abort_frame(kind, &payload) {
+        tunnels.remove(&channel);
+        return;
+    }
+    if !matches!(kind, wire::DATA | wire::CREDIT | wire::CLOSE) {
+        return;
+    }
     if let Some(t) = tunnels.get(&channel)
         && !t.give(kind, payload)
     {
@@ -21,61 +28,22 @@ pub(super) fn frame(line: &Line, channel: u32, kind: u8, payload: Vec<u8>) {
     }
 }
 
-/// A `tunnel.open` reply as it is read: where that tunnel comes from on the
-/// loopback there, known before the caller wakes.
-pub(super) fn opened(line: &Line, reply: &Value) {
-    let r = &reply["result"];
-    if r["channel"].as_u64().is_some_and(|c| c as u32 & TUNNEL != 0)
-        && let Some(from) = r["from"].as_u64()
-    {
-        lock(&line.froms).push(from as u16);
-    }
-}
-
-/// Removes `.1` from the list `.0` once, when dropped.
-struct Listed<'a, T: PartialEq>(&'a Mutex<Vec<T>>, T);
-
-impl<T: PartialEq> Drop for Listed<'_, T> {
-    fn drop(&mut self) {
-        let mut list = lock(self.0);
-        if let Some(i) = list.iter().position(|x| *x == self.1) {
-            list.remove(i);
-        }
-    }
-}
-
 /// Forgets the tunnel on the line however the connection ends, and tells
 /// the far end: a forward removed (its task aborted) must not leave the
 /// service there holding a socket nobody reads. After a clean end the far
 /// end has already let go, and ignores it.
-struct Mapped<'a>(&'a Line, u32);
+struct Mapped<'a> {
+    line: &'a Line,
+    channel: u32,
+    finished: bool,
+}
 
 impl Drop for Mapped<'_> {
     fn drop(&mut self) {
-        lock(&self.0.tunnels).remove(&self.1);
-        let _ = self.0.frames.send(wire::encode(self.1, wire::CLOSE, b""));
-    }
-}
-
-/// On a machine that is this host, whether `peer` is one of our own tunnels
-/// dialing back in: a forward to the same number with nothing listening
-/// there reaches itself, and each connection would open the next without end.
-/// Tunnels still opening when it came may be the one: wait for their replies.
-async fn reaches_itself(line: &Line, peer: std::net::SocketAddr, deadline: Duration) -> bool {
-    if !peer.ip().is_loopback() {
-        return false;
-    }
-    let before = lock(&line.opening).clone();
-    let until = tokio::time::Instant::now() + deadline;
-    loop {
-        if lock(&line.froms).contains(&peer.port()) {
-            return true;
+        lock(&self.line.tunnels).remove(&self.channel);
+        if !self.finished {
+            let _ = self.line.frames.send(wire::encode(self.channel, wire::CLOSE, b""));
         }
-        let opening = lock(&line.opening).clone();
-        if !before.iter().any(|ch| opening.contains(ch)) || tokio::time::Instant::now() >= until {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -86,17 +54,11 @@ fn same_host(core: &Core, m: &Machine, line: &Line) -> bool {
 }
 
 /// Carries `sock` to 127.0.0.1:`port` on `m` until either end closes.
-pub async fn carry(
-    core: &Core,
-    m: &Machine,
-    port: u16,
-    sock: tokio::net::TcpStream,
-    peer: std::net::SocketAddr,
-) -> Result<(), RpcError> {
+pub async fn carry(core: &Core, m: &Machine, port: u16, sock: tokio::net::TcpStream) -> Result<(), RpcError> {
     let line = line(core, m).await?;
     let deadline =
         crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout() + Duration::from_secs(5);
-    if same_host(core, m, &line) && reaches_itself(&line, peer, deadline).await {
+    if same_host(core, m, &line) && crate::forward::listens_on(core, port) {
         return Err(RpcError::new(
             "refused",
             format!("port {port} on {} is this forward itself: nothing else listens there", m.name),
@@ -106,12 +68,9 @@ pub async fn carry(
     let channel = TUNNEL | (line.next_tunnel.fetch_add(1, Ordering::Relaxed) & !TUNNEL);
     let (tunnel, inbox) = Tunnel::new();
     lock(&line.tunnels).insert(channel, tunnel);
-    let _mapped = Mapped(&line, channel);
-    lock(&line.opening).push(channel);
-    let opening = Listed(&line.opening, channel);
+    let mut mapped = Mapped { line: &line, channel, finished: false };
     let opened = line.call(&m.name, "tunnel.open", json!({"port": port, "channel": channel}), deadline).await;
-    drop(opening);
-    let opened = match opened {
+    match opened {
         Err(e) if e.kind == "unknown_method" => {
             return Err(RpcError::new(
                 "needs_update",
@@ -120,14 +79,13 @@ pub async fn carry(
             ));
         }
         Err(e) => return Err(e),
-        Ok(r) => r,
-    };
-    let _from = opened["from"].as_u64().map(|f| Listed(&line.froms, f as u16));
-    pump(&line, channel, sock, inbox).await;
+        Ok(_) => {}
+    }
+    mapped.finished = pump(&line, channel, sock, inbox).await;
     Ok(())
 }
 
-async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut inbox: Inbox) {
+async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut inbox: Inbox) -> bool {
     let send = |kind, bytes: &[u8]| line.frames.send(wire::encode(channel, kind, bytes)).is_ok();
     let (mut r, mut w) = sock.into_split();
     let (mut credit, mut reading, mut writing) = (wire::WINDOW, true, true);
@@ -135,6 +93,7 @@ async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut inbox:
     while reading || writing {
         let room = credit.min(CHUNK);
         tokio::select! {
+            _ = &mut inbox.cancelled => return false,
             n = r.read(&mut buf[..room]), if reading && room > 0 => match n {
                 Ok(0) => {
                     reading = false;
@@ -143,33 +102,36 @@ async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut inbox:
                 Ok(n) => {
                     credit -= n;
                     if !send(wire::DATA, &buf[..n]) {
-                        return;
+                        return false;
                     }
                 }
-                Err(_) => return,
+                Err(_) => return false,
             },
             msg = inbox.rx.recv() => match msg {
-                None => return, // the line is gone, or the far end went past its credit
+                None => return false, // the line is gone, or the far end went past its credit
                 Some((wire::DATA, bytes)) => {
-                    let wrote = w.write_all(&bytes).await;
-                    inbox.written(bytes.len());
+                    let wrote = tokio::select! {
+                        _ = &mut inbox.cancelled => return false,
+                        result = w.write_all(&bytes) => result,
+                    };
+                    inbox.consumed(wire::DATA, bytes.len());
                     if wrote.is_err() {
-                        return;
+                        return false;
                     }
                     send(wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
                 }
                 Some((wire::CREDIT, n)) if n.len() == 4 => {
-                    credit += u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize;
+                    inbox.consumed(wire::CREDIT, n.len());
+                    credit = credit.saturating_add(u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize).min(wire::WINDOW);
                 }
                 Some((wire::CLOSE, reason)) => {
+                    inbox.consumed(wire::CLOSE, reason.len());
                     let _ = w.shutdown().await;
-                    if reason != EOF {
-                        return;
-                    }
                     writing = false; // the service there wrote its last; ours may still go
                 }
-                Some(_) => {}
+                Some((kind, bytes)) => inbox.consumed(kind, bytes.len()),
             },
         }
     }
+    true
 }

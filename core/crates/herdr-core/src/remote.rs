@@ -90,12 +90,8 @@ pub struct Line {
     /// Forwarded TCP connections on it, by channel (`remote/tunnel.rs`).
     tunnels: Mutex<HashMap<u32, crate::forward::Tunnel>>,
     next_tunnel: std::sync::atomic::AtomicU32,
-    /// Where our open tunnels come from on the loopback there (`remote/tunnel.rs`).
-    froms: Mutex<Vec<u16>>,
     /// Its core's `hello` host id (`forward::host_id`): tells this host apart.
     host_id: Option<String>,
-    /// Tunnels whose `tunnel.open` is on its way, by channel.
-    opening: Mutex<Vec<u32>>,
 }
 
 impl Line {
@@ -114,9 +110,7 @@ impl Line {
             retired: Default::default(),
             tunnels: Mutex::default(),
             next_tunnel: Default::default(),
-            froms: Mutex::default(),
             host_id: hello["host_id"].as_str().map(String::from),
-            opening: Mutex::default(),
         })
     }
 
@@ -134,6 +128,14 @@ impl Line {
     fn take_reply(self: &Arc<Self>, mut reply: Value) {
         let Some(id) = reply["id"].as_u64() else { return };
         let channel = reply["result"]["channel"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0);
+        if let Some(ch) = channel
+            && ch & crate::forward::TUNNEL != 0
+            && !lock(&self.tunnels).contains_key(&ch)
+        {
+            // An abort may have crossed a still-running tunnel.open. Now
+            // that the socket exists, close it on the far core.
+            let _ = self.frames.send(wire::encode(ch, wire::CLOSE, b""));
+        }
         let Some((waiter, sink)) = lock(&self.pending).remove(&id) else {
             // Attach IDs have their own namespace. A late allocation can be released
             // even after the timeout discarded the waiter, without retaining tombstones.
@@ -147,7 +149,6 @@ impl Line {
             }
             return;
         };
-        tunnel::opened(self, &reply);
         let mut allocation = None;
         if let Some((sink, require_resize)) = sink {
             if let Some(ch) = channel {

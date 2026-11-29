@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Channels with this bit carry a forwarded connection; the side that dials
 /// picks them, so they never meet the channels a core hands out.
@@ -33,25 +33,40 @@ pub const EOF: &[u8] = b"eof";
 pub struct Tunnel {
     tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     waiting: Arc<AtomicUsize>,
+    data: Arc<AtomicUsize>,
+    _keep_alive: oneshot::Sender<()>,
 }
 
 /// The task's end of a tunnel: frames, and the count to lower as DATA is written.
 pub struct Inbox {
     pub rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
-    pub waiting: Arc<AtomicUsize>,
+    waiting: Arc<AtomicUsize>,
+    data: Arc<AtomicUsize>,
+    pub cancelled: oneshot::Receiver<()>,
 }
 
 impl Tunnel {
     pub fn new() -> (Tunnel, Inbox) {
         let (tx, rx) = mpsc::unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
-        (Tunnel { tx, waiting: waiting.clone() }, Inbox { rx, waiting })
+        let data = Arc::new(AtomicUsize::new(0));
+        let (keep_alive, cancelled) = oneshot::channel();
+        (
+            Tunnel { tx, waiting: waiting.clone(), data: data.clone(), _keep_alive: keep_alive },
+            Inbox { rx, waiting, data, cancelled },
+        )
     }
 
     /// Passes a frame on. False: the sender went past its credit, or the task is gone.
     pub fn give(&self, kind: u8, payload: Vec<u8>) -> bool {
-        if kind == wire::DATA && self.waiting.fetch_add(payload.len(), Ordering::SeqCst) + payload.len() > wire::WINDOW
-        {
+        let len = payload.len();
+        if kind == wire::DATA && self.data.fetch_add(len, Ordering::Relaxed) + len > wire::WINDOW {
+            return false;
+        }
+        // Count one overhead unit even for an empty frame. A window of
+        // one-byte DATA frames plus their EOF must still fit.
+        let charge = len + 1;
+        if self.waiting.fetch_add(charge, Ordering::Relaxed) + charge > 2 * wire::WINDOW + 1024 {
             return false;
         }
         self.tx.send((kind, payload)).is_ok()
@@ -59,10 +74,16 @@ impl Tunnel {
 }
 
 impl Inbox {
-    /// `n` bytes of DATA were written out.
-    pub fn written(&self, n: usize) {
-        self.waiting.fetch_sub(n, Ordering::SeqCst);
+    pub fn consumed(&self, kind: u8, n: usize) {
+        self.waiting.fetch_sub(n + 1, Ordering::Relaxed);
+        if kind == wire::DATA {
+            self.data.fetch_sub(n, Ordering::Relaxed);
+        }
     }
+}
+
+pub fn abort_frame(kind: u8, payload: &[u8]) -> bool {
+    kind == wire::CLOSE && payload != EOF
 }
 
 /// This machine's identity for telling whether a machine is this host, also
@@ -283,32 +304,36 @@ pub fn forget_machine(core: &Core, id: &str) {
 struct Counted {
     core: Arc<Core>,
     local: u16,
+    count: Arc<AtomicUsize>,
 }
 
 impl Counted {
-    fn new(core: Arc<Core>, local: u16, n: &AtomicUsize) -> Counted {
-        n.fetch_add(1, Ordering::SeqCst);
-        connections_changed(&core, local);
-        Counted { core, local }
+    fn new(core: Arc<Core>, local: u16, count: Arc<AtomicUsize>) -> Counted {
+        count.fetch_add(1, Ordering::SeqCst);
+        connections_changed(&core, local, &count);
+        Counted { core, local, count }
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        let forwards = lock(&self.core.forwards.0);
-        if let Some(f) = forwards.iter().find(|f| f.local == self.local) {
-            f.connections.fetch_sub(1, Ordering::SeqCst);
-        }
-        drop(forwards);
-        connections_changed(&self.core, self.local);
+        self.count.fetch_sub(1, Ordering::SeqCst);
+        connections_changed(&self.core, self.local, &self.count);
     }
 }
 
-fn connections_changed(core: &Core, local: u16) {
-    let v = lock(&core.forwards.0).iter().find(|f| f.local == local).map(|f| view(core, f));
+fn connections_changed(core: &Core, local: u16, count: &Arc<AtomicUsize>) {
+    let v = lock(&core.forwards.0)
+        .iter()
+        .find(|f| f.local == local && Arc::ptr_eq(&f.connections, count))
+        .map(|f| view(core, f));
     if let Some(v) = v {
         tell(core, "connections", &v);
     }
+}
+
+pub(crate) fn listens_on(core: &Core, port: u16) -> bool {
+    lock(&core.forwards.0).iter().any(|f| f.local == port)
 }
 
 async fn accept(
@@ -323,17 +348,17 @@ async fn accept(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((sock, peer)) = accepted else {
+                let Ok((sock, _)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await; // out of descriptors: let some close
                     continue;
                 };
                 let _ = sock.set_nodelay(true);
                 let (core, machine, n) = (core.clone(), machine.clone(), n.clone());
                 carried.spawn(async move {
-                    let _counted = Counted::new(core.clone(), local, &n);
+                    let _counted = Counted::new(core.clone(), local, n);
                     let m = core.lock().machines.iter().find(|m| m.id == machine).cloned();
                     let Some(m) = m else { return };
-                    if let Err(e) = crate::remote::carry(&core, &m, port, sock, peer).await {
+                    if let Err(e) = crate::remote::carry(&core, &m, port, sock).await {
                         eprintln!("core: forward {local} -> {}:{port}: {}", m.name, e.message);
                     }
                 });
@@ -353,13 +378,16 @@ pub fn tunnel_in(conn: &Conn, channel: u32, kind: u8, payload: &[u8]) -> bool {
     }
     if kind == wire::CREDIT && payload.len() == 4 {
         let n = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        conn.with(|out| out.credit(channel, n));
-    } else {
+        conn.with(|out| out.tunnel_credit(channel, n));
+    } else if kind == wire::CLOSE {
+        lock(&conn.tunnels).remove(&channel);
+        conn.with(|out| out.discard(channel));
+    } else if kind == wire::DATA {
         let mut tunnels = lock(&conn.tunnels);
         if let Some(t) = tunnels.get(&channel)
             && !t.give(kind, payload.to_vec())
         {
-            tunnels.remove(&channel); // its task sees the end and lets go of the socket
+            tunnels.remove(&channel);
             conn.with(|out| out.close(channel, b""));
         }
     }
@@ -383,7 +411,13 @@ pub(crate) async fn tunnel_open(core: &Call<'_>, p: TunnelOpenParams) -> Result<
     let from = sock.local_addr().map_or(0, |a| a.port());
     let _ = sock.set_nodelay(true);
     let (tunnel, inbox) = Tunnel::new();
-    lock(&conn.tunnels).insert(channel, tunnel);
+    {
+        let mut tunnels = lock(&conn.tunnels);
+        if conn.gone.load(Ordering::SeqCst) || tunnels.contains_key(&channel) {
+            return Err(RpcError::invalid_params(format!("channel {channel} is no longer available")));
+        }
+        tunnels.insert(channel, tunnel);
+    }
     conn.with(|out| out.open(channel));
     tokio::spawn(carry_here(conn.clone(), channel, sock, inbox));
     Ok(TunnelOpenResult { channel, from })
@@ -415,24 +449,33 @@ async fn carry_here(conn: Arc<Conn>, channel: u32, sock: tokio::net::TcpStream, 
         // What we queue goes out as the caller grants it; never more than a window waits.
         let room = conn.outbox().queued(channel) < wire::WINDOW;
         tokio::select! {
+            _ = &mut inbox.cancelled => return,
             n = r.read(&mut buf), if reading && room => match n {
                 Ok(n) if n > 0 => conn.with(|out| {
                     out.data(channel, &buf[..n]);
                 }),
-                _ => {
+                Ok(_) => {
                     reading = false;
                     conn.with(|out| out.finish(channel, EOF)); // once all of it is out
+                }
+                Err(_) => {
+                    conn.with(|out| out.close(channel, b""));
+                    break;
                 }
             },
             () = tokio::time::sleep(Duration::from_millis(5)), if reading && !room => {}
             msg = inbox.rx.recv() => match msg {
                 Some((wire::DATA, bytes)) if bytes.is_empty() => {
+                    inbox.consumed(wire::DATA, 0);
                     let _ = w.shutdown().await;
                     writing = false;
                 }
                 Some((wire::DATA, bytes)) => {
-                    let wrote = w.write_all(&bytes).await;
-                    inbox.written(bytes.len());
+                    let wrote = tokio::select! {
+                        _ = &mut inbox.cancelled => return,
+                        result = w.write_all(&bytes) => result,
+                    };
+                    inbox.consumed(wire::DATA, bytes.len());
                     if wrote.is_err() {
                         conn.with(|out| out.close(channel, b""));
                         break;
@@ -440,11 +483,8 @@ async fn carry_here(conn: Arc<Conn>, channel: u32, sock: tokio::net::TcpStream, 
                     let granted = wire::encode(channel, wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
                     conn.with(|out| out.control(granted));
                 }
-                Some((wire::CLOSE, _)) | None => {
-                    conn.with(|out| out.discard(channel));
-                    break;
-                }
-                Some(_) => {}
+                None => return,
+                Some((kind, bytes)) => inbox.consumed(kind, bytes.len()),
             },
         }
     }
@@ -477,6 +517,20 @@ mod tests {
             ended = true;
         }
         assert_eq!((queued, ended), (wire::WINDOW, true), "nothing past the window was kept");
-        inbox.written(queued);
+        assert!(inbox.cancelled.try_recv().is_err());
+    }
+    #[test]
+    fn an_abort_reaches_a_blocked_tunnel_without_waiting_for_queued_writes() {
+        let conn = Conn::default();
+        let channel = TUNNEL | 1;
+        let (tunnel, mut inbox) = Tunnel::new();
+        lock(&conn.tunnels).insert(channel, tunnel);
+        conn.with(|out| out.open(channel));
+        tunnel_in(&conn, channel, wire::DATA, b"waiting to be written");
+        assert!(matches!(inbox.cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        tunnel_in(&conn, channel, wire::CLOSE, b"");
+        assert!(matches!(inbox.cancelled.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(!lock(&conn.tunnels).contains_key(&channel));
+        assert_eq!(inbox.rx.try_recv().unwrap().1, b"waiting to be written");
     }
 }
