@@ -11,6 +11,8 @@ struct Stub {
     events: RefCell<Vec<Value>>,
     /// Kept open, so an empty stream waits instead of ending.
     senders: RefCell<Vec<mpsc::Sender<Value>>>,
+    /// Sends non-matching events without end, from a thread.
+    spam: bool,
 }
 
 impl Api for Stub {
@@ -26,8 +28,15 @@ impl Api for Stub {
         for e in self.events.borrow_mut().drain(..) {
             tx.send(json!({"jsonrpc": "2.0", "method": "event", "params": e})).unwrap();
         }
+        if self.spam {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let e = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "title", "terminal": "t1", "data": {}}});
+                while tx.send(e.clone()).is_ok() {}
+            });
+        }
         self.senders.borrow_mut().push(tx);
-        Ok((Sub { rx: RefCell::new(Some(rx)) }, json!({"seq": 0, "terminals": [], "asked": params})))
+        Ok((Sub::new(rx, None), json!({"seq": 0, "terminals": [], "asked": params})))
     }
 }
 
@@ -161,4 +170,44 @@ fn calls_get_the_machine_and_caller_the_cli_would_add() {
 fn a_shebang_line_is_a_comment_and_keeps_line_numbers() {
     assert_eq!(without_shebang("#!/usr/bin/env -S hc script\nprint(1)"), "\nprint(1)");
     assert_eq!(without_shebang("print(1)"), "print(1)");
+}
+
+#[test]
+fn a_wait_ends_at_its_deadline_while_unmatched_events_keep_coming() {
+    let lua = lua_with(Rc::new(Stub { spam: true, ..Default::default() }));
+    // A regression loops forever: stop it after a few seconds instead of hanging the suite.
+    let started = Instant::now();
+    lua.set_hook(mlua::HookTriggers::new().every_nth_instruction(1000), move |_, _| {
+        if started.elapsed() > Duration::from_secs(5) {
+            return Err(mlua::Error::runtime("still waiting past its deadline"));
+        }
+        Ok(mlua::VmState::Continue)
+    })
+    .unwrap();
+    let got = eval(
+        &lua,
+        "local s = hc.events{} local e, why = s:wait({kind = 'finished'}, 0.2) s:close() return {e == nil, why}",
+    );
+    assert_eq!(got, json!([true, "timeout"]));
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+#[test]
+fn falling_behind_reaches_a_stream_whatever_it_selects() {
+    let stub = Rc::new(Stub::default());
+    let lua = lua_with(stub.clone());
+    // `missed` is its own notification, about no terminal: it must pass a terminal filter.
+    let (tx, rx) = mpsc::channel();
+    tx.send(json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 9, "terminals": []}})).unwrap();
+    tx.send(json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 10, "terminals": []}})).unwrap();
+    stub.senders.borrow_mut().push(tx);
+    lua.globals().set("sub", lua.create_userdata(Sub::new(rx, None)).unwrap()).unwrap();
+    let got = eval(
+        &lua,
+        "local s = setmetatable({sub = sub, filter = {terminal = 't1'}}, getmetatable(hc.events{}))
+         local first = s:next(1)
+         local none, why, missed = s:wait({kind = 'finished'}, 1)
+         return {first.kind, first.data.seq, none == nil, why, missed.data.seq}",
+    );
+    assert_eq!(got, json!(["missed", 9, true, "missed", 10]));
 }

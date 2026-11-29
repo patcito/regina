@@ -243,8 +243,11 @@ print(e.data.exit_code)
   A filter's fields match the event's, else its `data`'s: `{kind = "labels",
   labels = {stage = "done"}}`. A table matches a subset, a function decides.
   `hc.wait_event(filter, seconds)` is the first match. Both return
-  `nil, "timeout"` or `nil, "closed"`. Subscribe before you cause the event,
-  or it may happen before you listen. A `missed` event means you fell behind.
+  `nil, "timeout"` or `nil, "closed"`. `terminal` may be a name, as in
+  every command. Subscribe before you cause the event, or it may happen
+  before you listen. A stream holds 256 events for a busy script; beyond
+  that the core drops them and sends `missed` (with a fresh snapshot):
+  `next` returns it, a `wait` for something else returns `nil, "missed", e`.
 - `--on <machine>` sends calls that take a machine there unless the script
   names one (`hc.on`); addresses it returns are already `machine/t7`.
 - JSON `null` is `hc.null`; `{}` is sent as an object, `hc.array()` as `[]`.

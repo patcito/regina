@@ -70,9 +70,29 @@ end
 local Stream = {}
 Stream.__index = Stream
 
---- The next event matching this stream's filter and `filter`, or nil and
+--- A filter whose `terminal` is a name (or any form the core accepts) with
+--- it as the address events carry, so it matches what it names.
+local function resolved(filter)
+    if type(filter) ~= "table" or type(filter.terminal) ~= "string" then
+        return filter
+    end
+    local ok, t = pcall(hc.call, "terminal.get", { terminal = filter.terminal })
+    if not ok or type(t) ~= "table" or type(t.address) ~= "string" or t.address == filter.terminal then
+        return filter
+    end
+    local copy = {}
+    for k, v in pairs(filter) do
+        copy[k] = v
+    end
+    copy.terminal = t.address
+    return copy
+end
+
+--- The next event matching this stream's filter and `filter`, or nil and why: "missed"
+--- (it fell behind; the third value is the `missed` event with a fresh snapshot),
 --- "timeout" (after `timeout` seconds) or "closed" (the core went away).
 function Stream:wait(filter, timeout)
+    filter = resolved(filter)
     local deadline = timeout and raw.now() + timeout
     while true do
         local left = deadline and math.max(0, deadline - raw.now())
@@ -81,8 +101,20 @@ function Stream:wait(filter, timeout)
             return nil, why
         end
         event.kind = event.type
+        -- Falling behind concerns the whole stream, whatever it selects: events it
+        -- wanted may be gone. A wait for something else ends with it as the reason.
+        if event.kind == "missed" then
+            if filter == nil or hc.match(filter, event) then
+                return event
+            end
+            return nil, "missed", event
+        end
         if hc.match(self.filter, event) and hc.match(filter, event) then
             return event
+        end
+        -- Events that keep coming must not hold a wait past its deadline.
+        if deadline and raw.now() >= deadline then
+            return nil, "timeout"
         end
     end
 end
@@ -141,7 +173,7 @@ setmetatable(hc.events, {
         if type(filter) == "table" and type(filter.terminal) == "string" then
             params.terminal = filter.terminal
         end
-        return subscribe(params, filter)
+        return subscribe(params, resolved(filter))
     end,
 })
 

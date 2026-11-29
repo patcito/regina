@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const PRELUDE: &str = include_str!("script.lua");
@@ -37,6 +37,9 @@ pub const ALIASES: &[(&str, &str)] = &[
 
 /// Nested deeper than this is a table that contains itself.
 const MAX_DEPTH: usize = 128;
+
+/// Events a subscription holds for a script that is busy elsewhere.
+const QUEUE: usize = 256;
 
 /// `hc script [--on m] (-e CODE | FILE) [ARGS...]`: runs it; a core error the
 /// script does not catch is the command's error, with that error's exit code.
@@ -136,13 +139,20 @@ impl Api for Client {
         (&stream)
             .write_all(format!("{req}\n").as_bytes())
             .map_err(|e| RpcError::new("unavailable", e.to_string(), ""))?;
-        let (tx, rx) = mpsc::channel();
+        // Bounded: a script that stops reading stops this reader, the socket fills, and the
+        // core marks it behind (`missed`) instead of hc holding every event in memory.
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let stream = Arc::new(stream);
+        let reading = stream.clone();
         // One reader keeps its buffer: the reply and the first events can come in one read.
         std::thread::spawn(move || {
-            for line in BufReader::new(&stream).lines() {
+            for line in BufReader::new(&*reading).lines() {
                 let Ok(msg) = line.map_err(drop).and_then(|l| serde_json::from_str::<Value>(&l).map_err(drop)) else {
                     break;
                 };
+                if msg["method"] == "heartbeat" {
+                    continue; // the core saying it is there, not an event
+                }
                 if tx.send(msg).is_err() {
                     break;
                 }
@@ -151,7 +161,7 @@ impl Api for Client {
         let reply = rx.recv().map_err(|_| RpcError::new("unavailable", "lost the core", ""))?;
         match reply.get("error") {
             Some(err) => Err(RpcError::from_json(err)),
-            None => Ok((Sub { rx: RefCell::new(Some(rx)) }, reply["result"].clone())),
+            None => Ok((Sub::new(rx, Some(stream)), reply["result"].clone())),
         }
     }
 }
@@ -198,6 +208,28 @@ fn prepare(
 /// A live subscription: what its reader thread received, in order.
 struct Sub {
     rx: RefCell<Option<mpsc::Receiver<Value>>>,
+    /// Its connection, shut on close so the reader ends now, not at the next event.
+    stream: Option<Arc<Stream>>,
+}
+
+impl Sub {
+    fn new(rx: mpsc::Receiver<Value>, stream: Option<Arc<Stream>>) -> Sub {
+        Sub { rx: RefCell::new(Some(rx)), stream }
+    }
+
+    fn close(&self) {
+        self.rx.borrow_mut().take();
+        if let Some(stream) = &self.stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// A stream the script dropped without closing ends when Lua collects it.
+impl Drop for Sub {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl UserData for Sub {
@@ -219,7 +251,7 @@ impl UserData for Sub {
             }
         });
         methods.add_method("close", |_, sub, ()| {
-            sub.rx.borrow_mut().take(); // the reader ends at its next line
+            sub.close();
             Ok(())
         });
     }
