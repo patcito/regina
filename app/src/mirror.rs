@@ -235,7 +235,7 @@ impl View {
                     t.settled = v.settled;
                 }
                 if t.focused.is_none() {
-                    t.focused = t.root.panes().first().map(|n| n.id.clone());
+                    t.focused = t.panes().into_iter().find(|n| t.visible(&n.id)).map(|n| n.id.clone());
                 }
             }
         }

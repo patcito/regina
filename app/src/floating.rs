@@ -213,6 +213,13 @@ impl Tab {
         self.root.find(id).is_some() || self.float_of(id).is_some_and(Floating::shown)
     }
 
+    /// Whether a node is drawn now: in the tiled layout as shown (zoom), or in a
+    /// shown window as it shows (its zoom).
+    pub fn drawn(&self, id: &str) -> bool {
+        let has = |tree: &Node| tree.visible_blocks().iter().any(|n| n.id == id);
+        has(self.shown()) || self.float_of(id).is_some_and(|f| f.shown() && has(self.float_shown(f)))
+    }
+
     /// Brings the float holding `id` to the top, shown. False: not in a float.
     pub fn raise(&mut self, id: &str) -> bool {
         let Some(i) = self.floats.iter().position(|f| f.root.find(id).is_some()) else { return false };
@@ -272,16 +279,6 @@ impl Tab {
         }
     }
 
-    /// The tiled tree emptied while floats remain: the top one becomes the tiled layout.
-    pub fn fill_tiled(&mut self) {
-        if self.root.panes().is_empty()
-            && let Some(f) = self.floats.pop()
-        {
-            let mut root = f.root;
-            root.id = self.id.clone();
-            self.root = root;
-        }
-    }
 }
 
 impl Model {
@@ -306,12 +303,10 @@ impl Model {
         if !tab.find(pane).is_some_and(Node::is_pane) {
             return Err(format!("no pane {pane:?}"));
         }
-        if let Some(f) = tab.float_of(pane) {
-            if f.root.panes().len() == 1 {
-                return Err(format!("pane {pane:?} is already floating in {:?}", f.id));
-            }
-        } else if tab.root.panes().len() < 2 {
-            return Err("a tab's only tiled pane can't float".into());
+        if let Some(f) = tab.float_of(pane)
+            && f.root.panes().len() == 1
+        {
+            return Err(format!("pane {pane:?} is already floating in {:?}", f.id));
         }
         let machine = self.space_of(pane).and_then(|s| s.machine.clone());
         let id = self.fresh_id_on("f", machine.as_deref());
@@ -453,8 +448,6 @@ mod tests {
         let t = tab(&m);
         assert_eq!(t.floats.iter().map(|f| f.id.clone()).collect::<Vec<_>>(), [f.clone(), g]);
         assert_eq!(t.floats[1].rect, [0.5, 0.9, 0.5, MIN_SIZE], "clamped into the tab");
-        // The last tiled pane stays.
-        assert!(m.float_pane("p1", None).is_err());
         assert!(m.float_pane("p2", None).unwrap_err().contains("already floating"));
         assert!(m.float_pane("nope", None).is_err());
         assert!(m.float_pane("t", None).is_err(), "a tab isn't a pane");
@@ -477,8 +470,6 @@ mod tests {
         assert!(m.move_pane("p2", "p4", Some(crate::layout::Edge::Right)));
         assert_eq!(tiled(&m), ["p1"]);
         assert_eq!(tab(&m).floats[0].root.panes().len(), 3);
-        // The last tiled pane can't leave the tiles.
-        assert!(!m.move_pane("p1", "p4", Some(crate::layout::Edge::Left)));
         // Swap across: p1 into the float, p4 tiled.
         assert!(m.swap_panes("p1", "p4").is_ok());
         assert_eq!(tiled(&m), ["p4"]);
@@ -557,16 +548,66 @@ mod tests {
         m.float_pane("p3", None).unwrap();
         assert_eq!(m.remove_pane("p3"), (false, false));
         assert!(tab(&m).floats.is_empty());
-        // The tiles emptying with a float left: the float becomes the tiles.
+        // The tiles emptying with windows left: the tab stays, its windows over an empty tiled area.
         let mut m = tab_of_three();
         m.float_pane("p2", None).unwrap();
         m.float_pane("p3", None).unwrap();
-        m.remove_pane("p1");
-        assert_eq!(tiled(&m), ["p3"]);
+        m.focus_pane("p1");
+        assert_eq!(m.remove_pane("p1"), (false, false));
+        assert!(tiled(&m).is_empty());
         assert_eq!(tab(&m).root.id, "t");
-        assert_eq!(tab(&m).floats.len(), 1);
+        assert_eq!(tab(&m).floats.len(), 2);
+        assert!(m.focused_pane().is_some_and(|p| p == "p2" || p == "p3"), "focus goes to a window");
         assert_eq!(m.remove_pane("p3"), (false, false));
         assert_eq!(m.remove_pane("p2"), (true, true), "the last pane closes the tab");
+    }
+
+    /// Review #8 P2: a fresh single-pane tab floats its only pane (no split needed),
+    /// and docking it brings it back as the tiled layout.
+    #[test]
+    fn a_lone_pane_floats_and_docks_back() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/w", Tab::new("t", "", "p1", "a1"));
+        let f = m.float_pane("p1", None).unwrap();
+        assert!(tiled(&m).is_empty());
+        assert_eq!(tab(&m).float_of("p1").map(|x| x.id.clone()), Some(f.clone()));
+        assert_eq!(m.focused_pane().as_deref(), Some("p1"));
+        assert_eq!(m.address_of("p1").as_deref(), Some("a1"));
+        // Saved and read back with an empty tiled layout.
+        let doc = Document::capture(&m, None);
+        let mut other = Model::default();
+        doc.replace(&mut other, None);
+        crate::mirror::View::capture(&m).apply(&mut other);
+        assert_eq!(other.focused_pane().as_deref(), Some("p1"));
+        // A split in the window, then one pane moves into the empty tiles' place by docking.
+        m.split("p1", Axis::Row, "p2", "a2");
+        m.dock("p2").unwrap();
+        assert_eq!(tiled(&m), ["p2"]);
+        m.dock(&f).unwrap();
+        assert_eq!(tiled(&m), ["p2", "p1"]);
+        assert!(tab(&m).floats.is_empty());
+        // And the last tiled pane may move into a window too.
+        let g = m.float_pane("p2", None).unwrap();
+        assert!(m.move_pane("p1", "p2", Some(crate::layout::Edge::Bottom)));
+        assert!(tiled(&m).is_empty());
+        assert_eq!(tab(&m).float_of("p1").map(|x| x.id.clone()), Some(g));
+    }
+
+    /// Review #8 P2: a split inside a shown window is drawn, so directional
+    /// commands may act on it; one in a minimized window or zoomed away isn't.
+    #[test]
+    fn panes_in_shown_windows_count_as_drawn() {
+        let mut m = tab_of_three();
+        let f = m.float_pane("p3", None).unwrap();
+        m.split("p3", Axis::Column, "p4", "a4");
+        let t = tab(&m);
+        assert!(t.drawn("p1") && t.drawn("p3") && t.drawn("p4"));
+        m.update_float(&f, |x| x.minimized = true).unwrap();
+        assert!(!tab(&m).drawn("p3"));
+        m.update_float(&f, |x| x.minimized = false).unwrap();
+        assert!(m.toggle_zoom("p4"));
+        assert!(tab(&m).drawn("p4") && !tab(&m).drawn("p3"), "zoomed inside its window");
+        assert!(tab(&m).drawn("p1"), "the tiles are not zoomed");
     }
 
     fn doc_with(floating: Value) -> Value {

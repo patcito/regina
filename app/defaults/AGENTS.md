@@ -696,8 +696,8 @@ The main ones:
   it and ends its terminals. `float` is a window's id or any of its panes;
   default: the focused pane's window. Windows stack like windows: the last
   raised, clicked or focused is on top, and focusing a pane of a minimized or
-  hidden window brings it back. A tab keeps at least one tiled pane; when its
-  last tiled pane closes, its top window becomes the tiled layout. Windows,
+  hidden window brings it back. A tab's only pane can float too; a tab with
+  only windows left keeps them over an empty tiled area. Windows,
   their splits, places, order and minimized/hidden state are kept in the
   machine's layout (the tab's `floating` list), so every screen shows them and
   they come back after a restart. `panes()[i].float` is a pane's window (null:

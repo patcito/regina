@@ -306,7 +306,7 @@ Swap a pane (default: the focused one) with its neighbor in a direction, or with
 
 ## `pane.float`
 
-Float a pane (default: the focused one) out of the tiled layout into a window of its own over the tab, on top and focused. rect: [x, y, width, height], fractions of the tab (default: centered, cascading). A pane sharing a floating window gets a window of its own. A tab keeps at least one tiled pane. Replies {float, pane}.
+Float a pane (default: the focused one) out of the tiled layout into a window of its own over the tab, on top and focused. rect: [x, y, width, height], fractions of the tab (default: centered, cascading). A pane sharing a floating window gets a window of its own; a tab's only pane floats too. Replies {float, pane}.
 
 | Argument | Required |
 |---|---|

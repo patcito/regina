@@ -159,7 +159,7 @@ impl Tab {
 
     /// The focused pane, else the first one.
     pub fn focused_pane(&self) -> Option<String> {
-        self.focused.clone().filter(|p| self.find(p).is_some()).or_else(|| self.root.panes().first().map(|n| n.id.clone()))
+        self.focused.clone().filter(|p| self.find(p).is_some()).or_else(|| self.panes().into_iter().find(|n| self.visible(&n.id)).map(|n| n.id.clone()))
     }
 
     /// What's drawn: only the zoomed pane when one is zoomed.
@@ -440,8 +440,7 @@ impl Model {
             let axis = if matches!(edge, Edge::Left | Edge::Right) { Axis::Row } else { Axis::Column };
             let machine = self.space_of(source).and_then(|s| s.machine.clone());
             let container = self.fresh_id_on("s", machine.as_deref());
-            // The tiled layout keeps at least one pane.
-            if copy.root.panes().is_empty() || !copy.tree_of_mut(target).is_some_and(|t| t.split(target, axis, pane, container)) {
+            if !copy.tree_of_mut(target).is_some_and(|t| t.split(target, axis, pane, container)) {
                 return false;
             }
             if matches!(edge, Edge::Left | Edge::Top) {
@@ -479,7 +478,6 @@ impl Model {
     pub fn remove_pane(&mut self, pane_id: &str) -> (bool, bool) {
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
         c.take(pane_id);
-        c.fill_tiled();
         // One pane left is all there is to show: the zoom ends with the split.
         let zoom_tree = c.zoomed.as_deref().and_then(|z| c.tree_of(z)).map_or(0, |t| t.panes().len());
         if c.zoomed.as_deref() == Some(pane_id) || zoom_tree < 2 {

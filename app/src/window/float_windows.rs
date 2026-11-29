@@ -57,7 +57,7 @@ impl AppWindow {
                     return Err(format!("pane.move target {target:?} isn't a pane of {pane:?}'s tab"));
                 }
                 if !self.model.move_pane(&pane, target, Some(edge)) {
-                    return Err(format!("can't move {pane:?} beside {target:?} (a tab keeps one tiled pane)"));
+                    return Err(format!("can't move {pane:?} beside {target:?}"));
                 }
                 self.focused_pane = None;
             }

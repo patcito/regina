@@ -4074,13 +4074,14 @@ impl AppWindow {
             if !self.shows_tab() || self.model.active_tab().map(|t| &t.id) != Some(&tab.id) {
                 return Err("that pane isn't on screen".into());
             }
-            if !tab.shown().visible_blocks().iter().any(|node| node.id == pane && node.is_pane()) {
+            if !tab.drawn(pane) || !tab.find(pane).is_some_and(Node::is_pane) {
                 return Err("that pane isn't on screen".into());
             }
             if tab.zoomed.is_some() {
                 return Ok(());
             }
-            let root = &tab.root;
+            // Its own tree: the tiled layout or the floating window it is in.
+            let root = tab.tree_of(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
             let path = root.path_to(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
             let mut found = None;
             for i in (0..path.len().saturating_sub(1)).rev() {
@@ -5563,7 +5564,7 @@ fn swap_with_neighbor(model: &mut Model, from: &str, explicit: bool, neighbor: O
     if explicit && model.tab_of(from).and_then(|c| c.find(from)).is_none_or(|n| !n.is_pane()) {
         return Err(format!("no pane {from:?}"));
     }
-    let shown = model.active_tab().is_some_and(|c| c.shown().visible_blocks().iter().any(|n| n.id == from));
+    let shown = model.active_tab().is_some_and(|c| c.drawn(from));
     if explicit && !shown {
         return Err(format!("pane.swap direction needs a pane in the shown tab, not {from:?}"));
     }
@@ -7462,7 +7463,7 @@ mod tests {
             assert!(r.get("error").is_none(), "{r}");
             assert_eq!(this.model.tab("tb1").unwrap().floats[0].rect, [0.0, 0.0, 1.0, 0.5]);
             assert!(this.run_as("float.move", json!({ "rect": "big" }), false, window, cx).get("error").is_some());
-            assert!(this.run_as("pane.float", json!({ "pane": "p1" }), false, window, cx).get("error").is_some(), "the last tiled pane stays");
+            assert!(this.run_as("pane.float", json!({ "pane": "p2" }), false, window, cx)["error"].as_str().unwrap().contains("already floating"));
             assert!(this.run_as("pane.dock", json!({ "float": float }), false, window, cx).get("error").is_none());
             assert!(this.model.tab("tb1").unwrap().floats.is_empty());
             assert_eq!(this.model.tab("tb1").unwrap().root.panes().len(), 2);
@@ -7478,6 +7479,54 @@ mod tests {
             assert_eq!(this.model.tab("tb1").unwrap().root.panes().len(), 1);
         }));
         cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[test]
+    fn splits_inside_a_window_resize_and_swap_by_direction() {
+        in_own_process("float_split_resize_and_swap");
+    }
+
+    /// Review #8 P2: `pane.resize` and directional `pane.swap` act on a split
+    /// inside a floating window, which is drawn, instead of calling it off screen.
+    #[gpui::test]
+    fn float_split_resize_and_swap(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("float_split_resize_and_swap") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+            tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+            this.model.add_space("sp1", "", "/tmp", tab);
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            let r = this.run_as("pane.float", json!({ "pane": "p2", "rect": [0.1, 0.1, 0.6, 0.8] }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            this.model.split("p2", super::Axis::Column, "p3", "t3");
+            this.sync(window, cx);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let sizes = |this: &super::AppWindow| {
+                let f = &this.model.tab("tb1").unwrap().floats[0];
+                serde_json::to_value(&f.root).unwrap().to_string()
+            };
+            let before = sizes(this);
+            let r = this.run_as("pane.resize", json!({ "pane": "p2", "direction": "down", "px": 30 }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_ne!(sizes(this), before, "the split inside the window moved");
+            let order = |this: &super::AppWindow| this.model.tab("tb1").unwrap().floats[0].root.panes().iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+            assert_eq!(order(this), ["p2", "p3"]);
+            let r = this.run_as("pane.swap", json!({ "pane": "p2", "direction": "down" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(order(this), ["p3", "p2"]);
+            // A minimized window's panes aren't on screen.
+            assert!(this.run_as("float.minimize", json!({ "float": "p2" }), false, window, cx).get("error").is_none());
+            assert!(this.run_as("pane.resize", json!({ "pane": "p2", "direction": "down" }), false, window, cx).get("error").is_some());
+        }));
     }
 
     #[test]
