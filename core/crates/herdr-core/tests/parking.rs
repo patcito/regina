@@ -188,8 +188,9 @@ fn keys_and_attach_on_a_parked_terminal_whose_file_is_gone_do_not_take_the_core_
 #[test]
 fn parking_a_batch_of_full_terminals_does_not_hold_up_another_terminals_output() {
     let s = Session::new();
-    config(&s, "park_after = 0.5\nheadless = \"80x24\"\nhistory_mb = 20\n");
-    // Full scrollbacks that all go quiet at once, so one sweep parks them together.
+    config(&s, "park_after = 0\nheadless = \"80x24\"\nhistory_mb = 20\n");
+    // Build the full scrollbacks before enabling parking so they are all
+    // eligible together, even if generating the fixtures takes a while.
     let fill = script(
         &s,
         "i=0; while [ $i -lt 160000 ]; do echo \"line $i of a long build log with some text\"; i=$((i+1)); done; \
@@ -203,6 +204,10 @@ fn parking_a_batch_of_full_terminals_does_not_hold_up_another_terminals_output()
     let mut v = Viewer::attach(&s, &ticker, 80, 24, json!({"observe": true}));
     v.shows("tick");
     touch(&s, "quiet");
+    for t in &full {
+        wait_until("quiet", || text(&s, t).contains("quiet"));
+    }
+    config(&s, "park_after = 0.5\nheadless = \"80x24\"\nhistory_mb = 20\n");
     let (mut last, mut worst) = (std::time::Instant::now(), Duration::ZERO);
     let start = std::time::Instant::now();
     while !full.iter().all(|t| parked_file(&s, t).exists()) {
@@ -212,5 +217,8 @@ fn parking_a_batch_of_full_terminals_does_not_hold_up_another_terminals_output()
             last = std::time::Instant::now();
         }
     }
+    // Include the gap that straddles the final file appearing.
+    v.shows("tick");
+    worst = worst.max(last.elapsed());
     assert!(worst < Duration::from_millis(100), "the ticker's output waited {worst:?} while others parked");
 }

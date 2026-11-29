@@ -46,6 +46,9 @@ pub struct Screens {
     /// Counts changes to each live screen, so a park sealed outside the lock
     /// only lands if nothing touched the screen meanwhile.
     changes: HashMap<u32, u64>,
+    // Kept terminals can replace their screen under the same ID while a job
+    // is sealing. Replacements must never reuse the old screen's version.
+    next_change: u64,
     vault: Arc<Vault>,
     dir: Option<PathBuf>,
 }
@@ -65,6 +68,10 @@ impl ParkJob {
     /// Compresses, encrypts and writes it: the slow part, done off the lock.
     pub fn seal(&self) -> io::Result<u64> {
         self.vault.seal(&self.path, |w| w.write_all(&self.raw))
+    }
+
+    pub fn discard(self) {
+        let _ = std::fs::remove_file(self.path);
     }
 }
 
@@ -136,8 +143,10 @@ impl Screens {
     /// The screen to change; a parked one is brought back first.
     pub fn get_mut(&mut self, id: &u32) -> Option<&mut Screen> {
         self.unpark(*id);
-        self.changed(*id);
-        self.live.get_mut(id)
+        let screen = self.live.get_mut(id)?;
+        self.next_change += 1;
+        self.changes.insert(*id, self.next_change);
+        Some(screen)
     }
 
     pub fn insert(&mut self, id: u32, screen: Screen) {
@@ -157,8 +166,9 @@ impl Screens {
 
     /// Live screens (parked ones stay on disk).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut Screen)> {
-        for n in self.changes.values_mut() {
-            *n += 1;
+        self.next_change += 1;
+        for version in self.changes.values_mut() {
+            *version = self.next_change;
         }
         self.live.iter_mut()
     }
@@ -200,7 +210,7 @@ impl Screens {
             && !self.parked.contains_key(&job.id)
             && self.changes.get(&job.id).copied().unwrap_or(0) == job.change;
         if !unchanged {
-            let _ = std::fs::remove_file(&job.path);
+            job.discard();
             return false;
         }
         self.live.remove(&job.id);
@@ -211,7 +221,8 @@ impl Screens {
     }
 
     fn changed(&mut self, id: u32) {
-        *self.changes.entry(id).or_default() += 1;
+        self.next_change += 1;
+        self.changes.insert(id, self.next_change);
     }
 
     /// Brings a parked screen back. `Some(false)`: its file would not open
@@ -263,7 +274,9 @@ mod tests {
     use super::*;
 
     fn screens() -> (Screens, PathBuf) {
-        let dir = crate::test_tmp().join(format!("hc-screens-{}", crate::platform::random_hex()));
+        let parent = crate::test_tmp();
+        std::fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join(format!("hc-screens-{}", crate::platform::random_hex()));
         let mut s = Screens::default();
         s.set_dir(dir.clone());
         (s, dir)
@@ -354,6 +367,24 @@ mod tests {
         let bytes = job.seal().unwrap();
         assert!(s.finish_park(job, bytes));
         assert!(s.view(1, None).unwrap().plain_text().contains("printed meanwhile"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_park_for_a_replaced_kept_terminal_cannot_take_its_new_screen() {
+        let (mut screens, dir) = screens();
+        screens.insert(1, full(50));
+        let job = screens.begin_park(1).unwrap();
+        let bytes = job.seal().unwrap();
+
+        screens.remove(&1);
+        let mut replacement = Screen::new(40, 5, 1 << 20);
+        replacement.write(b"replacement screen");
+        screens.insert(1, replacement);
+
+        assert!(!screens.finish_park(job, bytes));
+        assert!(screens.live(&1).unwrap().plain_text().contains("replacement screen"));
+        assert!(!dir.join("t1.park").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

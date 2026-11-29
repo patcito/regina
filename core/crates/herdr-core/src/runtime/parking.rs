@@ -49,18 +49,20 @@ impl Core {
                     st.screens.begin_park(id)
                 };
                 let sealed = match job {
-                    Ok(job) => tokio::task::spawn_blocking(move || {
+                    Ok(job) => seal_on_worker(move || {
                         let sealed = job.seal();
                         (job, sealed)
-                    })
-                    .await
-                    .map_err(std::io::Error::other),
+                    }).await,
                     Err(e) => Err(e),
                 };
                 match sealed {
                     Ok((job, Ok(bytes))) => {
-                        // Printed, resized or recolored meanwhile: it stays live, the file goes.
-                        self.lock().screens.finish_park(job, bytes);
+                        let mut st = self.lock();
+                        if parkable(&st, id, after, Instant::now()) {
+                            st.screens.finish_park(job, bytes);
+                        } else {
+                            job.discard();
+                        }
                     }
                     Ok((_, Err(e))) | Err(e) => {
                         let _ = writeln!(std::io::stderr(), "core: cannot park {}: {e}", crate::terminals::address(id));
@@ -106,6 +108,23 @@ impl Core {
         if let Some(link) = st.link(id) {
             link.input(id, &replies);
         }
+    }
+}
+
+/// Compression and filesystem writes must not run on the daemon's executor.
+async fn seal_on_worker<T: Send + 'static>(
+    seal: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(seal).await.map_err(std::io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test(flavor = "current_thread")]
+    async fn sealing_runs_off_the_daemon_executor() {
+        let executor = std::thread::current().id();
+        let worker = super::seal_on_worker(|| std::thread::current().id()).await.unwrap();
+        assert_ne!(worker, executor);
     }
 }
 

@@ -119,6 +119,11 @@ its redraw brings it back too.
 park_after = 60 # seconds of quiet before a terminal parks; 0 turns parking off
 ```
 
+Unparking restores the full snapshot before the program's next output is
+shown. Large retained histories can delay that output and other core requests
+during the restore. Use a smaller `history_mb` or set `park_after = 0` when
+this delay outweighs the benefit of parking.
+
 A terminal showing Kitty images does not park (snapshots do not carry images),
 nor one waiting on a reply or an image answer. `hc server restart` hands parked
 screens to the next core the way it hands live ones. A core that crashes takes
