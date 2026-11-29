@@ -2,11 +2,21 @@
 //!
 //! Pure state machine, no GPUI, so every rule is unit tested without a window.
 //!
-//! What it does: printable keys typed into a remote terminal are drawn at once,
-//! underlined, instead of waiting a round trip for the remote echo. The remote
-//! output stays authoritative: every frame is compared with the predictions and
-//! any disagreement drops them all (rollback), after which the screen shows only
-//! what the remote sent.
+//! What it does: keys typed into a remote terminal's input line are drawn at
+//! once instead of waiting a round trip for the remote echo. The remote output
+//! stays authoritative: every byte of it is run through a one-row model of the
+//! input line and compared with the predictions, and any disagreement drops
+//! them all (rollback), after which the screen shows only what the remote sent.
+//!
+//! What it predicts: printable characters, and the line-editing keys of
+//! readline's emacs mode (bash's default) whose result follows from the input
+//! line alone: Backspace / Ctrl+H, Delete / Ctrl+D (not on an empty line),
+//! Ctrl+W, Ctrl+U, Ctrl+K, Ctrl+T, Left / Right / Ctrl+B / Ctrl+F, Home / End /
+//! Ctrl+A / Ctrl+E, Alt+B / Alt+F, Alt+D, Alt+Backspace. In the kernel's own
+//! line discipline (cooked mode) only characters, Backspace (DEL), Ctrl+W and
+//! Ctrl+U, which the kernel itself edits and echoes. Keys whose result depends
+//! on the remote program (Enter, Tab, Up / Down history, Ctrl+R, Ctrl+C, Ctrl+L,
+//! anything else) are sent as they are and end the prediction.
 //!
 //! When it shows nothing early:
 //! - The terminal is local, the setting is off, or the core lacks `regina_echo`
@@ -18,20 +28,35 @@
 //!   the sample is unknown or was invalidated (`PTY_STATE` 0/0 after a lost line).
 //! - Alternate screen, mouse tracking, Kitty keyboard mode, a hidden cursor
 //!   (TUIs such as Claude Code's input box draw their own), scrollback view,
-//!   IME composition, a resize, or the run would reach the last column.
-//! - A new epoch has not been proven yet. Enter, Tab, Escape, arrows, control
-//!   keys, pastes, a mismatch, a mode change, or remote output arriving while
-//!   nothing was predicted all start a new epoch. Keys of an unproven epoch are
-//!   tracked but hidden until a matching visible echo and its ACK have arrived.
+//!   IME composition, a resize, or the line would reach the last column.
+//! - The epoch is not proven. Enter, Tab, Escape, unmodelled keys, pastes, a
+//!   mismatch, a mode change, or remote output arriving while nothing was
+//!   predicted start a new epoch. Keys of an unproven epoch are tracked but
+//!   hidden until a matching visible echo and its ACK have arrived.
 //! - Keys sent while nothing was tracked (after a rollback, a control key, ...)
 //!   are still in flight: a new run starts only once the input ACK watermark
 //!   covers them, so a run's origin is never computed from a stale cursor.
 //!
+//! Trusted prompts: when a line typed at a prompt was proven (its keys were
+//! echoed where predicted) and submitted with Enter, the prompt's text (the row
+//! before the first key) is remembered with the termios mode. The first key at
+//! a row that starts with a remembered prompt, in the same mode, is shown at
+//! once, still rolled back on mismatch. The memory is dropped when a line had
+//! keys typed that were never echoed (a password, masked or silent), on a
+//! canonical no-echo sample, on an overdue or mismatched first key, on a lost
+//! line and on attach. A password prompt (sudo reads with ECHO and ICANON off)
+//! never echoes the keys typed at it, so it is never remembered, and typing
+//! there drops every remembered prompt (also when given up with Ctrl+C, typed
+//! ahead of a predicted Enter's echo, or after a line running `stty`). Until a
+//! key of such a line has echoed, its keys wait for an echo no longer than twice
+//! the slowest recent echo (the core sends no ACK for input that prints nothing).
+//!
 //! Termios: a line editor (bash readline, zsh, fish) switches `ECHO` and
 //! `ICANON` off while it edits and echoes keys itself. That state is
-//! "application echo": predicted only under the same epoch proof. Only the
-//! cooked no-echo state is distinguishable from application echo. Termios
-//! samples and ACKs do not describe how the program will handle the next key.
+//! "application echo": predicted only under the epoch proof or a trusted
+//! prompt. Only the cooked no-echo state is distinguishable from application
+//! echo. Termios samples and ACKs do not describe how the program will handle
+//! the next key.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -47,6 +72,16 @@ pub const UNMATCHED_AFTER_SEND: Duration = Duration::from_secs(2);
 pub const UNMATCHED_AFTER_ACK: Duration = Duration::from_millis(500);
 /// A run with more edits than this is dropped (a run ends at the line's last column anyway).
 const MAX_OPS: usize = 256;
+/// Remembered prompts.
+const MAX_TRUSTED: usize = 8;
+/// A prompt cell the predictor cannot read (wide, combining, concealed).
+const UNREADABLE: char = '\u{FFFD}';
+/// Echo latencies kept to bound how long keys at a remembered prompt show unechoed.
+const ECHO_SAMPLES: usize = 8;
+/// The shortest time keys at a remembered prompt may wait for their first echo.
+const TRUSTED_MIN_WAIT: Duration = Duration::from_millis(300);
+/// Slack over twice the slowest recent echo before keys at a remembered prompt are dropped.
+const TRUSTED_SLACK: Duration = Duration::from_millis(150);
 
 /// How the remote PTY echoes, from the reported termios flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +125,7 @@ pub struct PredictContext {
     /// The cursor's cell in the active screen.
     pub cursor: (u16, u16),
     pub cols: u16,
+    pub rows: u16,
 }
 
 impl PredictContext {
@@ -103,10 +139,181 @@ impl PredictContext {
     }
 }
 
+/// A key with a known effect on the input line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Char(char),
+    /// Backspace, Ctrl+H: the character before the cursor.
     Backspace,
+    /// Delete, Ctrl+D: the character under the cursor.
+    Delete,
+    /// Ctrl+W: back to whitespace (readline unix-word-rubout, kernel WERASE).
+    WordRubout,
+    /// Ctrl+U: everything before the cursor.
+    KillToStart,
+    /// Ctrl+K: everything from the cursor.
+    KillToEnd,
+    /// Ctrl+T.
+    Transpose,
+    Left,
+    Right,
+    Home,
+    End,
+    /// Alt+B, Alt+F: readline words (letters and digits).
+    WordLeft,
+    WordRight,
+    /// Alt+D, Alt+Backspace.
+    KillWordRight,
+    KillWordLeft,
+    /// Enter at the end of a line: the cursor goes to the start of the next row.
+    Enter,
+}
+
+/// The input line as the line editor holds it: the text after the prompt and the cursor in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Line {
+    text: Vec<char>,
+    point: usize,
+}
+
+/// `op` acts on text before the cursor up to the run's start, where an unknown line may go on.
+fn reaches_left(op: Op, next: Option<&Line>) -> bool {
+    match (op, next) {
+        (Op::Home | Op::KillToStart, _) => true,
+        (Op::WordRubout | Op::WordLeft | Op::KillWordLeft, Some(next)) => next.point == 0,
+        (Op::Backspace | Op::Left | Op::WordRubout | Op::WordLeft | Op::KillWordLeft | Op::Transpose, None) => true,
+        _ => false,
+    }
+}
+
+/// The line runs `stty` (which can turn the terminal's echo off for the next lines).
+fn mentions_stty(text: &[char]) -> bool {
+    let text: String = text.iter().collect();
+    text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`')).any(|w| w == "stty" || w.ends_with("/stty"))
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn word_left(text: &[char], mut p: usize) -> usize {
+    while p > 0 && !is_word(text[p - 1]) {
+        p -= 1;
+    }
+    while p > 0 && is_word(text[p - 1]) {
+        p -= 1;
+    }
+    p
+}
+
+fn word_right(text: &[char], mut p: usize) -> usize {
+    while p < text.len() && !is_word(text[p]) {
+        p += 1;
+    }
+    while p < text.len() && is_word(text[p]) {
+        p += 1;
+    }
+    p
+}
+
+impl Line {
+    /// The line after `op`, as readline (emacs mode) or the kernel's line discipline edits it.
+    /// `None`: the key would do nothing (readline rings the bell) or the effect is not modelled.
+    fn apply(&self, op: Op, mode: EchoMode) -> Option<Line> {
+        let (text, p) = (&self.text, self.point);
+        let mut next = self.clone();
+        match op {
+            Op::Char(c) => {
+                next.text.insert(p, c);
+                next.point += 1;
+            }
+            Op::Backspace if p > 0 => {
+                next.text.remove(p - 1);
+                next.point -= 1;
+            }
+            Op::Delete if p < text.len() => {
+                next.text.remove(p);
+            }
+            Op::WordRubout if p > 0 => {
+                let mut q = p;
+                if mode == EchoMode::Kernel {
+                    // Linux n_tty WERASE: trailing non-word characters, then word characters.
+                    while q > 0 && !(text[q - 1].is_ascii_alphanumeric() || text[q - 1] == '_') {
+                        q -= 1;
+                    }
+                    while q > 0 && (text[q - 1].is_ascii_alphanumeric() || text[q - 1] == '_') {
+                        q -= 1;
+                    }
+                } else {
+                    while q > 0 && matches!(text[q - 1], ' ' | '\t') {
+                        q -= 1;
+                    }
+                    while q > 0 && !matches!(text[q - 1], ' ' | '\t') {
+                        q -= 1;
+                    }
+                }
+                next.text.drain(q..p);
+                next.point = q;
+            }
+            Op::KillToStart if p > 0 => {
+                next.text.drain(..p);
+                next.point = 0;
+            }
+            Op::KillToEnd if p < text.len() => {
+                next.text.truncate(p);
+            }
+            Op::Transpose if p > 0 && text.len() >= 2 => {
+                if p == text.len() {
+                    next.text.swap(p - 2, p - 1);
+                } else {
+                    next.text.swap(p - 1, p);
+                    next.point += 1;
+                }
+            }
+            Op::Left if p > 0 => next.point -= 1,
+            Op::Right if p < text.len() => next.point += 1,
+            Op::Home if p > 0 => next.point = 0,
+            Op::End if p < text.len() => next.point = text.len(),
+            Op::WordLeft if word_left(text, p) < p => next.point = word_left(text, p),
+            Op::WordRight if word_right(text, p) > p => next.point = word_right(text, p),
+            Op::KillWordRight if word_right(text, p) > p => {
+                next.text.drain(p..word_right(text, p));
+            }
+            Op::KillWordLeft if word_left(text, p) < p => {
+                let q = word_left(text, p);
+                next.text.drain(q..p);
+                next.point = q;
+            }
+            _ => return None,
+        }
+        Some(next)
+    }
+}
+
+/// A key the predictor can model in `mode`.
+fn classify(bytes: &[u8], mode: EchoMode) -> Option<Op> {
+    let op = match bytes {
+        [b] if b.is_ascii_graphic() || *b == b' ' => Op::Char(*b as char),
+        [0x7f] => Op::Backspace,
+        [0x17] => Op::WordRubout,
+        [0x15] => Op::KillToStart,
+        [b'\r'] => Op::Enter,
+        _ if mode != EchoMode::Application => return None,
+        [0x08] => Op::Backspace,
+        [0x04] | b"\x1b[3~" => Op::Delete,
+        [0x0b] => Op::KillToEnd,
+        [0x14] => Op::Transpose,
+        [0x02] | b"\x1b[D" | b"\x1bOD" => Op::Left,
+        [0x06] | b"\x1b[C" | b"\x1bOC" => Op::Right,
+        [0x01] | b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => Op::Home,
+        [0x05] | b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" => Op::End,
+        b"\x1bb" => Op::WordLeft,
+        b"\x1bf" => Op::WordRight,
+        b"\x1bd" => Op::KillWordRight,
+        b"\x1b\x7f" | b"\x1b\x08" => Op::KillWordLeft,
+        _ => return None,
+    };
+    Some(op)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,30 +324,160 @@ struct Pending {
     acked_at: Option<Instant>,
 }
 
-/// Predicted edits on one row, from one origin.
+/// The input line on one row, its predicted edits, and a model of the row as
+/// the remote's output has drawn it so far.
 #[derive(Debug)]
 struct Run {
-    origin: (u16, u16),
+    row: u16,
+    /// First column of the input line; the prompt is everything before it.
+    start: u16,
+    prompt: Vec<char>,
     cols: u16,
+    /// The line as the remote's output last showed it, before `ops`.
+    base: Line,
     ops: VecDeque<Pending>,
-    /// The first `matched` ops are already on the authoritative screen.
+    /// `lines[k]`: the line after the first `k` ops.
+    lines: Vec<Line>,
+    /// The first `matched` ops are on the authoritative screen.
     matched: usize,
-    /// A backspace echo can be split across DATA frames.
-    erase: &'static [u8],
+    /// The row as the remote's output drew it: cells from column 0, and the cursor column.
+    drawn: Vec<char>,
+    col: u16,
+    /// An escape sequence split across output frames.
+    esc: Vec<u8>,
+    /// Keys sent that do nothing here: readline answers each with at most a bell.
+    bells: usize,
+    /// The echo of a predicted Enter has begun with its carriage return.
+    cr: bool,
+    /// The run starts where the line starts (a remembered prompt, or the line's first key),
+    /// so a key at its start is at the line's start. Otherwise the line may go on to the
+    /// left of `start`, and keys that reach there are not modelled.
+    whole: bool,
 }
 
 impl Run {
-    fn text(&self, ops: usize) -> Vec<char> {
-        let mut text = Vec::new();
-        for p in self.ops.iter().take(ops) {
-            match p.op {
-                Op::Char(c) => text.push(c),
-                Op::Backspace => {
-                    text.pop();
+    fn new(row: u16, start: u16, prompt: Vec<char>, cols: u16, base: Line) -> Self {
+        let mut drawn = prompt.clone();
+        drawn.extend(&base.text);
+        let col = start + base.point as u16;
+        Run { row, start, prompt, cols, lines: vec![base.clone()], base, ops: VecDeque::new(), matched: 0, drawn, col, esc: Vec::new(), bells: 0, cr: false, whole: false }
+    }
+
+    /// The last predicted key is an Enter.
+    fn entering(&self) -> bool {
+        self.ops.back().is_some_and(|p| p.op == Op::Enter)
+    }
+
+    fn last(&self) -> &Line {
+        self.lines.last().expect("base line")
+    }
+
+    /// The drawn row shows `line` with the cursor at its point.
+    fn shows(&self, line: &Line) -> bool {
+        let start = self.start as usize;
+        self.col as usize == start + line.point
+            && self.drawn.len() >= start + line.text.len()
+            && self.drawn[start..start + line.text.len()] == line.text[..]
+            && self.drawn[start + line.text.len()..].iter().all(|&c| c == ' ')
+    }
+
+    /// Settled: the drawn row is exactly the line after the matched ops.
+    fn settled(&self) -> bool {
+        self.esc.is_empty() && !self.cr && self.shows(&self.lines[self.matched])
+    }
+
+    /// The remote's output drew one more byte. `Err`: not an echo this model can follow.
+    /// `floor`: the ops confirmed before this frame; any later state may be on its way.
+    fn draw(&mut self, byte: u8, floor: usize) -> Result<(), ()> {
+        if !self.esc.is_empty() {
+            self.esc.push(byte);
+            return self.escape();
+        }
+        let start = self.start as usize;
+        match byte {
+            0x1b => self.esc.push(byte),
+            0x07 if self.bells > 0 => self.bells -= 1,
+            0x08 => self.col = self.col.checked_sub(1).ok_or(())?,
+            b'\r' => self.col = 0,
+            b' '..=b'~' => {
+                let ch = byte as char;
+                let at = self.col as usize;
+                if self.col + 1 >= self.cols {
+                    return Err(());
+                }
+                if at < start {
+                    // Readline rewrites the prompt when it returns to column 0.
+                    if self.prompt[at] != ch {
+                        return Err(());
+                    }
+                } else {
+                    let i = at - start;
+                    let same = self.drawn.get(at) == Some(&ch);
+                    let expected = self.lines[floor..].iter().any(|l| l.text.get(i) == Some(&ch));
+                    if !(same || ch == ' ' || expected) {
+                        return Err(());
+                    }
+                    if self.drawn.len() <= at {
+                        self.drawn.resize(at + 1, ' ');
+                    }
+                    self.drawn[at] = ch;
+                }
+                self.col += 1;
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    /// CSI sequences a line editor uses on its own row: K, D, C, P, @ and SGR.
+    fn escape(&mut self) -> Result<(), ()> {
+        let esc = &self.esc;
+        if esc.len() == 2 {
+            return if esc[1] == b'[' { Ok(()) } else { Err(()) };
+        }
+        let last = *esc.last().expect("escape");
+        if !(0x40..=0x7e).contains(&last) {
+            return if last.is_ascii_digit() || last == b';' { Ok(()) } else { Err(()) };
+        }
+        let params = std::str::from_utf8(&esc[2..esc.len() - 1]).map_err(|_| ())?.to_owned();
+        self.esc.clear();
+        if last == b'm' {
+            return Ok(());
+        }
+        let n: usize = if params.is_empty() { 1 } else { params.parse().map_err(|_| ())? };
+        let at = self.col as usize;
+        let start = self.start as usize;
+        match last {
+            b'K' if params.is_empty() || params == "0" => {
+                if at < start {
+                    return Err(());
+                }
+                self.drawn.truncate(at);
+            }
+            b'D' => self.col = self.col.checked_sub(n as u16).ok_or(())?,
+            b'C' => {
+                self.col = self.col.saturating_add(n as u16);
+                if self.col + 1 >= self.cols {
+                    return Err(());
                 }
             }
+            b'P' if at >= start => {
+                let end = (at + n).min(self.drawn.len());
+                if at < end {
+                    self.drawn.drain(at..end);
+                }
+            }
+            b'@' if at >= start => {
+                if at <= self.drawn.len() {
+                    self.drawn.splice(at..at, std::iter::repeat_n(' ', n));
+                }
+                if self.drawn.len() + 1 >= self.cols as usize {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
         }
-        text
+        Ok(())
     }
 }
 
@@ -155,8 +492,12 @@ pub struct PredictedCell {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Overlay {
+    /// In the authoritative screen's coordinates.
     pub cells: Vec<PredictedCell>,
+    /// Where the cursor is drawn, after `scroll`.
     pub cursor: (u16, u16),
+    /// A predicted Enter on the last row: draw the screen scrolled up by one row.
+    pub scroll: bool,
 }
 
 #[derive(Debug)]
@@ -167,11 +508,32 @@ pub struct Predictor {
     sent_seq: u64,
     /// Keys up to this sequence were sent without being tracked; no run starts before they are acknowledged.
     untracked_through: u64,
-    /// The current epoch was proven by an authoritative echo.
+    /// The current epoch was proven by an authoritative echo, or started at a trusted prompt.
     confirmed: bool,
+    /// `confirmed` comes from a remembered prompt only: nothing typed on this line has been
+    /// echoed yet. Its keys are dropped as soon as their echo is later than recent echoes
+    /// were (a program that prints a remembered prompt and reads silently, `read -s -n1`
+    /// or a shell after `stty -echo`, would otherwise show up to 2 s of keys).
+    trust_only: bool,
+    /// The latest echo latencies (key sent to its echo matched), newest last.
+    echo_rtt: VecDeque<Duration>,
     run: Option<Run>,
     /// Earliest matching visible key in this epoch, awaiting its ACK.
     proof_seq: Option<u64>,
+    /// Prompts where a typed line was echoed, with the mode they were proven in.
+    trusted: Vec<(Vec<char>, EchoMode)>,
+    /// Since the last Enter: characters were typed, a typed character was echoed, the line's prompt.
+    line_typed: bool,
+    line_proven: bool,
+    line_prompt: Option<Vec<char>>,
+    /// The mode the line was proven in (remembered with its prompt).
+    proven_mode: EchoMode,
+    /// A predicted Enter awaits its echo; the line ends when it arrives.
+    closing: bool,
+    /// Characters typed after a predicted Enter, for the next line.
+    typed_ahead: bool,
+    /// A line was submitted after a predicted Enter, before its echo: never observed.
+    ahead_submitted: bool,
 }
 
 impl Default for Predictor {
@@ -189,8 +551,18 @@ impl Predictor {
             sent_seq: 0,
             untracked_through: 0,
             confirmed: false,
+            trust_only: false,
+            echo_rtt: VecDeque::new(),
             run: None,
             proof_seq: None,
+            trusted: Vec::new(),
+            line_typed: false,
+            line_proven: false,
+            line_prompt: None,
+            proven_mode: EchoMode::Unknown,
+            closing: false,
+            typed_ahead: false,
+            ahead_submitted: false,
         }
     }
 
@@ -204,6 +576,7 @@ impl Predictor {
     pub fn line_lost(&mut self) {
         self.mode = EchoMode::Unknown;
         self.ack_seq = 0;
+        self.forget_prompts();
         self.invalidate();
     }
 
@@ -213,27 +586,128 @@ impl Predictor {
 
     /// Something is drawn early right now (given a context that allows it).
     pub fn is_showing(&self) -> bool {
-        self.confirmed && self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.erase.is_empty())
+        self.confirmed && self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.settled())
     }
 
     /// Drops every prediction and starts a new, unproven epoch. Everything sent so
     /// far must be acknowledged before a new run starts.
     pub fn invalidate(&mut self) {
+        if self.closing {
+            // The predicted Enter was not confirmed: the line still ended. Its prompt is
+            // remembered only if the line was proven; nothing is forgotten here (a mode
+            // change after Enter is normal), a mismatch has already forgotten.
+            self.closing = false;
+            if self.line_proven {
+                self.end_line();
+            } else {
+                self.line_proven = false;
+                self.line_prompt = None;
+            }
+            self.after_close();
+        }
         self.run = None;
         self.confirmed = false;
+        self.trust_only = false;
         self.proof_seq = None;
         self.untracked_through = self.untracked_through.max(self.sent_seq);
     }
 
-    pub fn on_unpredicted_input(&mut self, seq: u64) {
+    /// The line after a predicted Enter begins. A line submitted in between was never seen,
+    /// echoed or not (a password typed ahead at sudo's prompt): every prompt is forgotten.
+    fn after_close(&mut self) {
+        self.line_typed = std::mem::take(&mut self.typed_ahead);
+        if std::mem::take(&mut self.ahead_submitted) {
+            self.forget_prompts();
+            self.line_typed = true;
+        }
+    }
+
+    /// Input arrived while a predicted Enter awaits its echo: it belongs to the next line(s).
+    fn type_ahead(&mut self, bytes: &[u8]) {
+        if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+            self.ahead_submitted = true;
+        }
+        if bytes.iter().any(|b| b.is_ascii_graphic() || *b == b' ') {
+            self.typed_ahead = true;
+        }
+    }
+
+    /// Ctrl+C: the line editor discards the line, a cooked program is interrupted. A line
+    /// whose keys were never echoed (a password given up) forgets every prompt, as Enter would.
+    fn abandon_line(&mut self) {
+        if self.line_typed && !self.line_proven {
+            self.forget_prompts();
+        }
+        self.line_typed = false;
+        self.line_proven = false;
+        self.line_prompt = None;
+    }
+
+    fn forget_prompts(&mut self) {
+        self.trusted.clear();
+        self.line_prompt = None;
+    }
+
+    /// A rollback. When nothing typed on this line has been echoed yet, the
+    /// prompt cannot be trusted either (a first key shown at a remembered prompt
+    /// that did not echo it).
+    fn mismatch(&mut self) {
+        // A predicted Enter that was not echoed as a newline is as suspect as an unechoed key.
+        if !self.line_proven || self.closing {
+            self.forget_prompts();
+        }
+        self.invalidate();
+    }
+
+    /// Enter: the line is submitted. A proven line's prompt is remembered; a line
+    /// whose typed keys were never echoed (a password) drops every remembered prompt.
+    fn end_line(&mut self) {
+        if self.run.as_ref().is_some_and(|r| mentions_stty(&r.last().text)) {
+            // `stty -echo` stops readline's echo without changing what termios reports.
+            self.forget_prompts();
+        }
+        if self.line_typed {
+            if self.line_proven {
+                if let Some(text) = self.line_prompt.take()
+                    && text.iter().any(|c| c.is_ascii_graphic())
+                    && self.proven_mode.allows()
+                {
+                    let prompt = (text, self.proven_mode);
+                    self.trusted.retain(|t| *t != prompt);
+                    self.trusted.push(prompt);
+                    if self.trusted.len() > MAX_TRUSTED {
+                        self.trusted.remove(0);
+                    }
+                }
+            } else {
+                self.forget_prompts();
+            }
+        }
+        self.line_typed = false;
+        self.line_proven = false;
+        self.line_prompt = None;
+    }
+
+    pub fn on_unpredicted_input(&mut self, seq: u64, bytes: &[u8]) {
         if self.enabled {
             self.sent_seq = self.sent_seq.max(seq);
+            if self.closing {
+                self.type_ahead(bytes);
+                self.invalidate();
+                return;
+            }
+            // A paste or a key binding may carry a password or a submitted line.
+            self.line_typed = true;
+            if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                self.end_line();
+            }
             self.invalidate();
         }
     }
 
-    /// Records human input sent as `INPUT_SEQ` number `seq` (0: sent as legacy DATA).
-    pub fn on_input(&mut self, seq: u64, bytes: &[u8], ctx: &PredictContext, now: Instant) {
+    /// Records human input sent as `INPUT_SEQ` number `seq`. `cell_at(col, row)`
+    /// reads the authoritative screen (`None`: a cell the predictor cannot read).
+    pub fn on_input(&mut self, seq: u64, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: impl Fn(u16, u16) -> Option<char>) {
         if !self.enabled || bytes.is_empty() {
             return;
         }
@@ -243,39 +717,149 @@ impl Predictor {
             return;
         }
         self.sent_seq = seq;
-        let Some(op) = classify(bytes) else {
-            // Enter, Tab, Escape, arrows, control keys, pastes: the remote may change mode now.
+        let Some(op) = classify(bytes, self.mode) else {
+            // Enter, Tab, Escape, history, control keys, pastes: the remote may change mode now.
+            if self.closing {
+                self.type_ahead(bytes);
+                self.invalidate();
+                if bytes == [0x03] {
+                    self.abandon_line();
+                }
+                return;
+            }
+            if bytes == [0x03] {
+                self.invalidate();
+                self.abandon_line();
+                return;
+            }
+            if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                self.end_line();
+            }
             self.invalidate();
             return;
         };
+        if self.run.as_ref().is_some_and(Run::entering) {
+            // A key typed after a predicted Enter belongs to the next line: not predicted.
+            self.type_ahead(bytes);
+            self.untracked_through = seq;
+            return;
+        }
+        if op == Op::Enter {
+            let mode = self.mode;
+            let at_end = |r: &Run| r.last().point == r.last().text.len();
+            if self.confirmed
+                && mode.allows()
+                && ctx.allows()
+                && ctx.at_ground
+                && let Some(run) = self.run.as_mut().filter(|r| r.row == ctx.cursor.1 && r.cols == ctx.cols && at_end(r))
+            {
+                let line = run.last().clone();
+                run.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
+                run.lines.push(line);
+                self.closing = true;
+                return;
+            }
+            self.end_line();
+            self.invalidate();
+            return;
+        }
+        let fresh = !self.line_typed;
+        if matches!(op, Op::Char(_)) && !self.line_typed {
+            // The first key of a line: the row before the cursor is its prompt, if the
+            // screen is current (nothing typed before is still in flight).
+            if self.ack_seq >= self.untracked_through && self.run.is_none() && ctx.at_ground {
+                let (col, row) = ctx.cursor;
+                self.line_prompt = Some((0..col).map(|c| cell_at(c, row).unwrap_or(UNREADABLE)).collect());
+            }
+            self.line_typed = true;
+        }
         if !self.mode.allows() || !ctx.allows() || !ctx.at_ground {
             self.invalidate();
             return;
         }
-        if self.run.as_ref().is_some_and(|r| r.cols != ctx.cols) {
+        if self.run.as_ref().is_some_and(|r| r.cols != ctx.cols || (r.row != ctx.cursor.1)) {
             self.invalidate();
             return;
         }
         if self.run.is_none() {
             // A run needs a positive ACK on this attachment and nothing untracked in flight.
-            if op == Op::Backspace || self.ack_seq == 0 || self.ack_seq < self.untracked_through {
+            if self.ack_seq == 0 || self.ack_seq < self.untracked_through || !self.start_run(ctx, fresh, &cell_at) {
                 self.invalidate();
                 return;
             }
-            self.run = Some(Run { origin: ctx.cursor, cols: ctx.cols, ops: VecDeque::new(), matched: 0, erase: &[] });
         }
+        let mode = self.mode;
         let run = self.run.as_mut().expect("run");
-        let len = run.text(run.ops.len()).len() as u16;
-        let fits = match op {
-            Op::Char(_) => run.origin.0.saturating_add(len).saturating_add(1) < run.cols,
-            Op::Backspace => len > 0,
+        let next = run.last().apply(op, mode);
+        if !run.whole && reaches_left(op, next.as_ref()) {
+            // Text before the run's start may be the line's: readline would edit it.
+            self.invalidate();
+            return;
+        }
+        let Some(next) = next else {
+            // The key does nothing here: readline rings the bell, or prints nothing.
+            run.bells += 1;
+            return;
         };
-        if !fits || run.ops.len() >= MAX_OPS {
-            // Line wrap and erasing into text it did not predict belong to the remote.
+        if run.start as usize + next.text.len() + 1 >= run.cols as usize || run.ops.len() >= MAX_OPS {
+            // Line wrap belongs to the remote.
             self.invalidate();
             return;
         }
         run.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
+        run.lines.push(next);
+    }
+
+    /// Starts the model of the input line at the cursor. At a row that begins with
+    /// a remembered prompt the line's text after the prompt is known and the epoch
+    /// is trusted; anywhere else the line starts at the cursor and must be proven.
+    fn start_run(&mut self, ctx: &PredictContext, fresh: bool, cell_at: &impl Fn(u16, u16) -> Option<char>) -> bool {
+        let (col, row) = ctx.cursor;
+        let before: Vec<char> = (0..col).map(|c| cell_at(c, row).unwrap_or(UNREADABLE)).collect();
+        let trusted = self
+            .trusted
+            .iter()
+            .filter(|(prompt, mode)| *mode == self.mode && before.starts_with(prompt))
+            .map(|(prompt, _)| prompt.len())
+            .max();
+        let readable = |c: &char| *c == ' ' || c.is_ascii_graphic();
+        let (start, line) = match trusted {
+            Some(len) if before[len..].iter().all(readable) => {
+                // The whole line after the prompt, also any text right of the cursor.
+                let mut end = col;
+                let mut tail = Vec::new();
+                while end + 1 < ctx.cols {
+                    match cell_at(end, row) {
+                        Some(c) if readable(&c) => tail.push(c),
+                        _ => return false,
+                    }
+                    end += 1;
+                }
+                while tail.last() == Some(&' ') {
+                    tail.pop();
+                }
+                let mut text = before[len..].to_vec();
+                let point = text.len();
+                text.extend(tail);
+                (len as u16, Line { text, point })
+            }
+            _ => {
+                // Unknown line: model it from the cursor, with nothing to its right (text there
+                // would move with an insert).
+                if (col..ctx.cols).any(|c| cell_at(c, row) != Some(' ')) {
+                    return false;
+                }
+                (col, Line { text: Vec::new(), point: 0 })
+            }
+        };
+        if trusted.is_some() && !self.confirmed {
+            self.confirmed = true;
+            self.trust_only = true;
+        }
+        let mut run = Run::new(row, start, before[..start as usize].to_vec(), ctx.cols, line);
+        run.whole = trusted.is_some() || fresh;
+        self.run = Some(run);
+        true
     }
 
     /// `PTY_STATE`: sampled termios flags and the cumulative input ACK.
@@ -292,6 +876,9 @@ impl Predictor {
             // A stale ACK cannot re-enable prediction or replace a newer mode.
             return;
         }
+        if mode == EchoMode::NoEcho {
+            self.forget_prompts();
+        }
         if mode != self.mode {
             self.mode = mode;
             self.invalidate();
@@ -306,74 +893,136 @@ impl Predictor {
         self.confirm_proof();
     }
 
+    fn prove_line(&mut self) {
+        self.trust_only = false;
+        self.line_proven = true;
+        self.proven_mode = self.mode;
+    }
+
     fn confirm_proof(&mut self) {
         if self.proof_seq.is_some_and(|seq| seq <= self.ack_seq) {
             self.confirmed = true;
+            self.prove_line();
             self.proof_seq = None;
         }
     }
 
-    /// Accepts only ordered, modelled echo bytes and verifies the resulting live
-    /// screen. A redraw that happens to leave the expected cursor and cells is
-    /// still a redraw. This runs on receipt, even if the pane is never painted.
-    pub fn on_output(&mut self, bytes: &[u8], ctx: &PredictContext, mut cell_at: impl FnMut(u16, u16) -> Option<char>) -> bool {
+    /// Runs the remote's output through the model of the input line and checks the
+    /// live screen whenever the model settles. Output the model cannot follow, and
+    /// any output while nothing is predicted, drop the predictions. This runs on
+    /// receipt, even if the pane is never painted.
+    pub fn on_output(&mut self, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: impl Fn(u16, u16) -> Option<char>) -> bool {
         if !self.enabled || bytes.is_empty() {
             return false;
         }
         let showing = self.is_showing();
         let Some(run) = self.run.as_mut().filter(|run| ctx.allows() && self.mode.allows() && run.cols == ctx.cols) else {
-            self.invalidate();
+            if self.run.is_some() {
+                self.mismatch();
+            } else {
+                self.invalidate();
+            }
             return showing;
         };
         let before = run.matched;
-        let old_len = run.text(before).len();
+        let limit = run.ops.len() - usize::from(run.entering());
+        let idle = before == run.ops.len();
+        let mut entered = false;
         for &byte in bytes {
-            let Some(p) = run.ops.get(run.matched) else {
-                self.invalidate();
-                return showing;
-            };
-            match (p.op, run.erase, byte) {
-                (Op::Char(ch), [], b) if ch as u8 == b => run.matched += 1,
-                (Op::Backspace, [], 8) => run.erase = b" ",
-                (Op::Backspace, b" ", b' ') => run.erase = b"\x08",
-                (Op::Backspace, b" ", 0x1b) => run.erase = b"[K",
-                (Op::Backspace, [next, rest @ ..], b) if b == *next => {
-                    run.erase = rest;
-                    if rest.is_empty() {
-                        run.matched += 1;
+            if run.entering() && run.matched == limit && (run.cr || byte == b'\r') {
+                // The predicted Enter's echo: a carriage return, then a line feed.
+                match (run.cr, byte) {
+                    (false, b'\r') => {
+                        run.cr = true;
+                        continue;
+                    }
+                    (true, b'\n') => {
+                        entered = true;
+                        break;
+                    }
+                    _ => {
+                        // The line editor's own carriage return: with several keys in flight a
+                        // state before the Enter can look like the last one for a moment.
+                        run.cr = false;
+                        if run.draw(b'\r', before).is_err() {
+                            self.mismatch();
+                            return showing;
+                        }
                     }
                 }
-                _ => {
-                    self.invalidate();
-                    return showing;
-                }
+            }
+            let bell = byte == 0x07 && run.bells > 0 && run.esc.is_empty();
+            if (idle && !bell) || run.draw(byte, before).is_err() {
+                self.mismatch();
+                return showing;
+            }
+            // The earliest predicted state the row shows. Not final until the frame ends: the
+            // echo of several keys passes through cursor positions of later keys.
+            if run.esc.is_empty()
+                && let Some(k) = (before + 1..=limit).find(|&k| run.shows(&run.lines[k]))
+            {
+                run.matched = k;
             }
         }
-        if !run.erase.is_empty() {
-            return showing;
+        if !entered && !run.cr {
+            run.matched = (before + 1..=limit).find(|&k| run.shows(&run.lines[k])).unwrap_or(before);
         }
-        let (col, row) = run.origin;
-        let text = run.text(run.matched);
-        if !ctx.at_ground || ctx.cursor != (col + text.len() as u16, row)
-            || (0..text.len().max(old_len)).any(|i| cell_at(col + i as u16, row) != Some(text.get(i).copied().unwrap_or(' ')))
-        {
+        let latencies: Vec<Duration> =
+            run.ops.range(before..if entered { limit } else { run.matched }).map(|p| now.saturating_duration_since(p.sent_at)).collect();
+        for latency in latencies {
+            if self.echo_rtt.len() == ECHO_SAMPLES {
+                self.echo_rtt.pop_front();
+            }
+            self.echo_rtt.push_back(latency);
+        }
+        let run = self.run.as_mut().expect("run");
+        if entered {
+            // The line was submitted as predicted. What follows is the program's.
+            let echoed = run.ops.range(before..limit).any(|p| matches!(p.op, Op::Char(c) if c.is_ascii_graphic() && c != '*'));
+            if echoed && self.confirmed {
+                self.prove_line();
+            }
+            self.closing = false;
+            self.end_line();
+            self.after_close();
             self.invalidate();
             return showing;
         }
-        if !self.confirmed && self.proof_seq.is_none() {
-            let mut erased = 0;
-            for p in run.ops.range(before..run.matched).rev() {
-                match p.op {
-                    Op::Backspace => erased += 1,
-                    Op::Char(_) if erased > 0 => erased -= 1,
-                    Op::Char(ch) if ch.is_ascii_graphic() && ch != '*' => self.proof_seq = Some(p.seq),
-                    Op::Char(_) => {}
-                }
-            }
+        if !run.settled() {
+            // An echo split across frames: hidden until it is complete.
+            return showing;
         }
+        let row = run.row;
+        let live_ok = ctx.at_ground
+            && ctx.cursor == (run.col, row)
+            && run.drawn.iter().enumerate().all(|(i, &c)| {
+                let live = cell_at(i as u16, row);
+                live == Some(c) || (c == UNREADABLE && live.is_none())
+            });
+        if !live_ok {
+            self.mismatch();
+            return showing;
+        }
+        let echoed: Vec<u64> = run
+            .ops
+            .range(before..run.matched)
+            .filter(|p| matches!(p.op, Op::Char(c) if c.is_ascii_graphic() && c != '*'))
+            .map(|p| p.seq)
+            .collect();
         let advanced = run.matched > before;
-        if run.matched == run.ops.len() {
-            self.run = None;
+        if run.matched == run.ops.len() && advanced && !run.entering() {
+            // Everything predicted is on screen: that is the line now.
+            run.base = run.lines[run.matched].clone();
+            run.lines = vec![run.base.clone()];
+            run.ops.clear();
+            run.matched = 0;
+        }
+        if !echoed.is_empty() {
+            if self.confirmed {
+                self.prove_line();
+            } else if self.proof_seq.is_none() {
+                self.proof_seq = echoed.into_iter().min();
+            }
         }
         self.confirm_proof();
         self.is_showing() != showing || (showing && advanced)
@@ -381,33 +1030,43 @@ impl Predictor {
 
     /// Drops predictions whose echo is overdue. Returns whether anything was dropped.
     pub fn expire(&mut self, now: Instant) -> bool {
+        let wait = self.unechoed_wait();
         let overdue = self.run.as_ref().is_some_and(|run| {
             run.ops.iter().skip(run.matched).any(|p| {
-                now.saturating_duration_since(p.sent_at) >= UNMATCHED_AFTER_SEND
+                now.saturating_duration_since(p.sent_at) >= wait
                     || p.acked_at.is_some_and(|at| now.saturating_duration_since(at) >= UNMATCHED_AFTER_ACK)
             })
         });
         if overdue {
             let showing = self.is_showing();
-            self.invalidate();
+            self.mismatch();
             return showing;
         }
         false
     }
 
+    /// How long a key may wait for its echo after it was sent. At a remembered prompt, before
+    /// anything on the line was echoed, no longer than twice the slowest recent echo.
+    fn unechoed_wait(&self) -> Duration {
+        match self.echo_rtt.iter().max() {
+            Some(&slowest) if self.trust_only => (slowest * 2 + TRUSTED_SLACK).clamp(TRUSTED_MIN_WAIT, UNMATCHED_AFTER_SEND),
+            _ => UNMATCHED_AFTER_SEND,
+        }
+    }
+
     /// When `expire` may next drop something.
     pub fn next_deadline(&self) -> Option<Instant> {
         let run = self.run.as_ref()?;
+        let wait = self.unechoed_wait();
         run.ops
             .iter()
             .skip(run.matched)
-            .flat_map(|p| [Some(p.sent_at + UNMATCHED_AFTER_SEND), p.acked_at.map(|at| at + UNMATCHED_AFTER_ACK)])
+            .flat_map(|p| [Some(p.sent_at + wait), p.acked_at.map(|at| at + UNMATCHED_AFTER_ACK)])
             .flatten()
             .min()
     }
 
-    /// What to draw over the authoritative grid: predicted cells (underlined by
-    /// the renderer) and the predicted cursor.
+    /// What to draw over the authoritative grid: predicted cells and the predicted cursor.
     pub fn overlay(&self, ctx: &PredictContext) -> Option<Overlay> {
         if !self.is_showing() || !self.mode.allows() || !ctx.allows() || !ctx.at_ground {
             return None;
@@ -416,23 +1075,18 @@ impl Predictor {
         if run.cols != ctx.cols {
             return None;
         }
-        let shown = run.text(run.matched);
-        let full = run.text(run.ops.len());
-        let (col0, row) = run.origin;
-        let cells = (0..full.len().max(shown.len()))
-            .filter(|&i| full.get(i) != shown.get(i))
-            .map(|i| PredictedCell { col: col0 + i as u16, row, ch: full.get(i).copied().unwrap_or(' ') })
+        let shown = &run.lines[run.matched].text;
+        let full = run.last();
+        let (col0, row) = (run.start, run.row);
+        let cells = (0..full.text.len().max(shown.len()))
+            .filter(|&i| full.text.get(i) != shown.get(i))
+            .map(|i| PredictedCell { col: col0 + i as u16, row, ch: full.text.get(i).copied().unwrap_or(' ') })
             .collect();
-        Some(Overlay { cells, cursor: (col0 + full.len() as u16, row) })
-    }
-}
-
-/// A key the predictor can model: one printable ASCII character, or one backspace.
-fn classify(bytes: &[u8]) -> Option<Op> {
-    match bytes {
-        [0x7f] | [0x08] => Some(Op::Backspace),
-        [b] if b.is_ascii_graphic() || *b == b' ' => Some(Op::Char(*b as char)),
-        _ => None,
+        if run.entering() {
+            let scroll = row + 1 >= ctx.rows;
+            return Some(Overlay { cells, cursor: (0, if scroll { row } else { row + 1 }), scroll });
+        }
+        Some(Overlay { cells, cursor: (col0 + full.point as u16, row), scroll: false })
     }
 }
 
@@ -455,12 +1109,14 @@ mod tests {
             at_ground: true,
             cursor: (col, row),
             cols: 80,
+            rows: 24,
         }
     }
 
     /// A tiny remote screen: one row of text and a cursor.
     struct Screen {
         row: u16,
+        cols: u16,
         text: Vec<char>,
         cursor: (u16, u16),
         output: Vec<u8>,
@@ -469,7 +1125,7 @@ mod tests {
     impl Screen {
         fn new(prompt: &str, row: u16) -> Self {
             let text: Vec<char> = prompt.chars().collect();
-            Self { row, cursor: (text.len() as u16, row), text, output: prompt.as_bytes().to_vec() }
+            Self { row, cols: 80, cursor: (text.len() as u16, row), text, output: prompt.as_bytes().to_vec() }
         }
         fn echo(&mut self, s: &str) {
             for c in s.chars() {
@@ -486,7 +1142,8 @@ mod tests {
         }
         fn reconcile(&mut self, p: &mut Predictor) -> bool {
             let (text, row) = (&self.text, self.row);
-            p.on_output(&std::mem::take(&mut self.output), &ctx(self.cursor.0, self.cursor.1), |c, r| {
+            let c = PredictContext { cols: self.cols, ..ctx(self.cursor.0, self.cursor.1) };
+            p.on_output(&std::mem::take(&mut self.output), &c, Instant::now(), |c, r| {
                 (r == row).then(|| text.get(c as usize).copied().unwrap_or(' '))
             })
         }
@@ -524,11 +1181,16 @@ mod tests {
             rig
         }
         fn key(&mut self, s: &str, screen: &Screen) {
-            self.key_ctx(s, ctx(screen.cursor.0, screen.cursor.1));
+            self.seq += 1;
+            let (text, row) = (&screen.text, screen.row);
+            let c = PredictContext { cols: screen.cols, ..ctx(screen.cursor.0, screen.cursor.1) };
+            self.p.on_input(self.seq, s.as_bytes(), &c, self.now, |col, r| {
+                (r == row).then(|| text.get(col as usize).copied().unwrap_or(' '))
+            });
         }
         fn key_ctx(&mut self, s: &str, c: PredictContext) {
             self.seq += 1;
-            self.p.on_input(self.seq, s.as_bytes(), &c, self.now);
+            self.p.on_input(self.seq, s.as_bytes(), &c, self.now, |_, _| Some(' '));
         }
         fn ack(&mut self, flags: u8) {
             self.ack_through(self.seq, flags);
@@ -595,6 +1257,77 @@ mod tests {
     }
 
     #[test]
+    fn a_key_drawn_at_a_prompt_that_turns_out_silent_or_masked_is_removed_at_once() {
+        // False negative: at a remembered prompt the first keys are drawn before the
+        // client can know the program reads a secret. As soon as it knows, nothing
+        // predicted stays on screen.
+        // A canonical no-echo sample (getpass, ssh, `read -s`) arrives.
+        let (mut rig, screen) = trusted_prompt();
+        rig.key("h", &screen);
+        rig.key("u", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_some());
+        rig.ack(SECRET);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "removed when the sample arrives");
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.trusted.is_empty());
+        rig.key("n", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "and nothing after it is drawn");
+        // The program masks the key.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("h", &screen);
+        rig.key("u", &screen);
+        screen.draw(b"*", "$ *", 3);
+        assert!(screen.reconcile(&mut rig.p), "the drawn keys change: removed");
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        assert!(rig.p.trusted.is_empty());
+        rig.key("n", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        // Nothing comes back at all: removed at the echo deadline.
+        let (mut rig, screen) = trusted_prompt();
+        rig.key("h", &screen);
+        let due = rig.p.next_deadline().expect("a deadline");
+        assert!(rig.p.expire(due));
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        assert!(rig.p.trusted.is_empty());
+    }
+
+    #[test]
+    fn keys_hidden_wrongly_show_as_soon_as_the_remote_echoes_them() {
+        // False positive: the client holds keys back (a stale no-echo sample) but the line
+        // editor echoes them. The authoritative screen shows them; no overlay hides or
+        // blanks any of it.
+        use crate::vt::Vt;
+        let mut vt = Vt::new(80, 24);
+        let now = Instant::now();
+        let live = |vt: &Vt| PredictContext { cursor: vt.cursor_xy(), at_ground: vt.at_ground(), ..ctx(0, 0) };
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"$ ");
+        p.on_pty_state(SECRET, 0, now);
+        for (i, k) in "ls".bytes().enumerate() {
+            p.on_input(i as u64 + 1, &[k], &live(&vt), now, |c, r| vt.prediction_char(c, r));
+            assert!(p.overlay(&live(&vt)).is_none());
+        }
+        vt.write(b"ls");
+        p.on_output(b"ls", &live(&vt), now, |c, r| vt.prediction_char(c, r));
+        p.on_pty_state(RAW, 2, now);
+        assert!(p.overlay(&live(&vt)).is_none());
+        assert_eq!((vt.prediction_char(2, 0), vt.prediction_char(3, 0)), (Some('l'), Some('s')));
+        assert_eq!(vt.cursor_xy(), (4, 0));
+        // A predicted erase the remote does not do: the real character is what shows.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("a", &screen);
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x7f", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cells, vec![PredictedCell { col: 2, row: 1, ch: ' ' }]);
+        screen.draw(b"*", "$ a*", 4);
+        screen.reconcile(&mut rig.p);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "no stale blank over 'a'");
+    }
+
+    #[test]
     fn no_echo_termios_wins_over_any_echo_proof() {
         // Even if the screen shows the keys where they would be predicted, ICANON without
         // ECHO is secret input: nothing is tracked or drawn.
@@ -621,8 +1354,15 @@ mod tests {
         screen.echo(""); // no output at all
         for k in ["s", "e", "c"] {
             rig.key(k, &screen);
-            assert!(rig.p.overlay(&ctx(screen.cursor.0, 0)).is_none(), "unproven epoch drew {k}");
+            // Only the predicted Enter shows (the cursor on the next row), never the keys after it.
+            let o = rig.p.overlay(&ctx(screen.cursor.0, 0));
+            assert!(o.as_ref().is_none_or(|o| o.cells.is_empty() && o.cursor == (0, 1)), "drew {k}: {o:?}");
         }
+        // The Enter is never echoed: it is dropped, and the keys stay hidden.
+        assert!(rig.p.expire(rig.now + UNMATCHED_AFTER_SEND));
+        rig.ack(COOKED);
+        rig.key("x", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 0)).is_none());
     }
 
     #[test]
@@ -717,10 +1457,10 @@ mod tests {
         screen.echo("a");
         screen.reconcile(&mut rig.p);
         assert_eq!(rig.p.overlay(&ctx(start + 1, 0)).unwrap().cells[0].ch, ' ');
-        rig.p.on_output(b"\x08\x1b", &PredictContext { at_ground: false, ..ctx(start, 0) }, |_, _| Some('a'));
+        rig.p.on_output(b"\x08\x1b", &PredictContext { at_ground: false, ..ctx(start, 0) }, rig.now, |_, _| Some('a'));
         assert!(!rig.p.is_showing(), "do not draw over a partially received erase");
         assert!(rig.p.next_deadline().is_some(), "its echo has not finished");
-        rig.p.on_output(b"[K", &ctx(start, 0), |_, _| Some(' '));
+        rig.p.on_output(b"[K", &ctx(start, 0), rig.now, |_, _| Some(' '));
         assert!(rig.p.next_deadline().is_none());
     }
 
@@ -748,7 +1488,7 @@ mod tests {
 
     #[test]
     fn control_keys_and_pastes_start_a_new_epoch() {
-        for k in ["\r", "\t", "\x1b", "\x1b[A", "\x03", "\x04", "pasted text", "é"] {
+        for k in ["\t", "\x1b", "\x1b[A", "\x03", "\x04", "pasted text", "é"] {
             let mut screen = Screen::new("$ ", 0);
             let mut rig = Rig::proven(COOKED, &mut screen);
             rig.key("a", &screen);
@@ -781,9 +1521,55 @@ mod tests {
         screen.echo("\x7f");
         screen.reconcile(&mut rig.p);
         assert!(!rig.p.is_showing());
-        // Erasing text it did not predict is left to the remote.
+        // Echoed text of the line is erased at once too, but never the text before the line's start.
         rig.key("\x7f", &screen);
-        assert!(!rig.p.is_showing());
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 0)).unwrap().cursor, (start, 0));
+        rig.key("\x7f", &screen);
+        rig.key("\x7f", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 0)).unwrap().cursor, (start - 2, 0), "the run began after 'x'");
+        // 'x' was typed before the run began: it is the line's, and bash erases it. The run
+        // does not know what is left of its start, so the key is sent as usual.
+        rig.key("\x7f", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 0)).is_none(), "not a bell: the line goes on to the left");
+        assert!(rig.p.run.is_none());
+    }
+
+    #[test]
+    fn keys_reaching_past_the_start_of_an_unknown_line_are_not_predicted() {
+        for k in ["\x7f", "\x17", "\x15", "\x01", "\x1b[D", "\x1bb", "\x1b\x7f", "\x14"] {
+            let mut screen = Screen::new("$ ", 0);
+            let mut rig = Rig::proven(RAW, &mut screen);
+            assert!(!rig.p.run.as_ref().unwrap().whole, "the run began after 'x'");
+            // The run holds "yz"; to its start, then the key.
+            rig.key("\x02", &screen);
+            rig.key("\x02", &screen);
+            assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 0)).map(|o| o.cursor), Some((3, 0)));
+            rig.key(k, &screen);
+            assert!(rig.p.run.is_none(), "{k:?}");
+            assert!(rig.p.overlay(&ctx(screen.cursor.0, 0)).is_none(), "{k:?}");
+        }
+        // At a line's start (its first key at an unknown prompt) they are bells.
+        let mut rig = Rig { p: Predictor::new(), seq: 0, now: Instant::now() };
+        rig.p.attach(true);
+        rig.p.on_pty_state(RAW, 0, rig.now);
+        let screen = Screen::new("? ", 0);
+        rig.seq += 1;
+        rig.p.on_unpredicted_input(rig.seq, b"");
+        rig.p.line_typed = false;
+        rig.ack(RAW);
+        rig.key("\x7f", &screen);
+        assert!(rig.p.run.as_ref().is_some_and(|r| r.whole && r.bells == 1));
+        // A cursor with text to its right does not start an unknown line.
+        let mut screen = Screen::new("$ ab", 0);
+        screen.cursor = (2, 0);
+        let mut rig = Rig { p: Predictor::new(), seq: 0, now: Instant::now() };
+        rig.p.attach(true);
+        rig.p.on_pty_state(RAW, 0, rig.now);
+        rig.seq = 1;
+        rig.p.on_unpredicted_input(1, b"");
+        rig.ack(RAW);
+        rig.key("x", &screen);
+        assert!(rig.p.run.is_none());
     }
 
     #[test]
@@ -807,20 +1593,20 @@ mod tests {
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
-        assert!(rig.p.on_output(b"a", &PredictContext { alt_screen: true, ..ctx(screen.cursor.0, 0) }, |_, _| Some('a')));
+        assert!(rig.p.on_output(b"a", &PredictContext { alt_screen: true, ..ctx(screen.cursor.0, 0) }, rig.now, |_, _| Some('a')));
         assert!(!rig.p.is_showing());
         // A screen that was resized cannot reconcile an old prediction.
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
-        assert!(rig.p.on_output(b"a", &PredictContext { cols: 40, ..ctx(screen.cursor.0, 0) }, |_, _| Some('a')));
+        assert!(rig.p.on_output(b"a", &PredictContext { cols: 40, ..ctx(screen.cursor.0, 0) }, rig.now, |_, _| Some('a')));
         // Never predicts into the last column: wrapping is the remote's.
         let mut screen = Screen::new("$ ", 0);
+        screen.cols = 8;
         let mut rig = Rig::proven(COOKED, &mut screen);
-        let narrow = |col| PredictContext { cols: screen.cursor.0 + 2, ..ctx(col, 0) };
-        rig.key_ctx("a", narrow(screen.cursor.0));
+        rig.key("a", &screen);
         assert!(rig.p.is_showing());
-        rig.key_ctx("b", narrow(screen.cursor.0));
+        rig.key("b", &screen);
         assert!(!rig.p.is_showing());
     }
 
@@ -836,9 +1622,9 @@ mod tests {
         let mut seq = 0;
         for k in "hello".chars() {
             seq += 1;
-            p.on_input(seq, k.to_string().as_bytes(), &tui, now);
+            p.on_input(seq, k.to_string().as_bytes(), &tui, now, |_, _| Some(' '));
             p.on_pty_state(RAW, seq, now);
-            p.on_output(b"\x1b[3A\x1b[J", &tui, |_, _| Some('x'));
+            p.on_output(b"\x1b[3A\x1b[J", &tui, now, |_, _| Some('x'));
             assert!(p.overlay(&tui).is_none());
             assert!(p.overlay(&PredictContext { cursor_visible: true, ..tui }).is_none());
         }
@@ -891,7 +1677,7 @@ mod tests {
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
-        rig.p.on_input(rig.seq, b"b", &ctx(screen.cursor.0, 0), rig.now);
+        rig.p.on_input(rig.seq, b"b", &ctx(screen.cursor.0, 0), rig.now, |_, _| Some(' '));
         assert!(!rig.p.is_showing());
     }
 
@@ -933,7 +1719,7 @@ mod tests {
     fn keys_in_flight_after_a_rollback_block_a_new_run_until_acknowledged() {
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
-        rig.key("\r", &screen); // in flight, untracked
+        rig.key("\x03", &screen); // in flight, untracked
         let enter = rig.seq;
         rig.key("a", &screen); // the cursor here is stale (still on the old row)
         rig.key("b", &screen);
@@ -978,8 +1764,8 @@ mod tests {
         let now = Instant::now();
         p.on_pty_state(COOKED, 0, now);
         for k in "echo hi".bytes() {
-            p.on_input(0, &[k], &ctx(2, 0), now);
-            p.on_output(b" ", &ctx(2, 0), |_, _| Some(' '));
+            p.on_input(0, &[k], &ctx(2, 0), now, |_, _| Some(' '));
+            p.on_output(b" ", &ctx(2, 0), now, |_, _| Some(' '));
         }
         assert!(!p.is_showing());
         assert!(p.overlay(&ctx(2, 0)).is_none());
@@ -990,10 +1776,10 @@ mod tests {
         p.on_pty_state(COOKED, 0, now);
         let mut col = 2;
         for (i, k) in "echo hi".chars().enumerate() {
-            p.on_input(i as u64 + 1, k.to_string().as_bytes(), &ctx(col, 0), now);
+            p.on_input(i as u64 + 1, k.to_string().as_bytes(), &ctx(col, 0), now, |_, _| Some(' '));
             col += 1;
             p.on_pty_state(COOKED, 0, now);
-            p.on_output(k.to_string().as_bytes(), &ctx(col, 0), |_, _| Some(k));
+            p.on_output(k.to_string().as_bytes(), &ctx(col, 0), now, |_, _| Some(k));
             assert!(p.overlay(&ctx(col, 0)).is_none());
         }
 
@@ -1019,5 +1805,801 @@ mod tests {
         rig.seq = 0;
         rig.key("b", &screen);
         assert!(rig.p.run.is_none(), "no positive ACK on the new attachment yet");
+    }
+
+    // ---- Line editing, trusted prompts and Enter ----
+
+    impl Screen {
+        /// The remote printed `out`, leaving `text` on the row and the cursor at `col`.
+        fn draw(&mut self, out: &[u8], text: &str, col: u16) {
+            self.output.extend_from_slice(out);
+            self.text = text.chars().collect();
+            self.cursor = (col, self.row);
+        }
+    }
+
+    /// Attached at a bash prompt (`$ ` on row 0, readline: ECHO and ICANON off),
+    /// with one line typed, proven, submitted, and the next prompt on row 1.
+    fn trusted_prompt() -> (Rig, Screen) {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig { p: Predictor::new(), seq: 0, now: Instant::now() };
+        rig.p.attach(true);
+        rig.p.on_pty_state(FLAG_ECHO, 0, rig.now);
+        screen.reconcile(&mut rig.p);
+        for k in ["l", "s"] {
+            rig.key(k, &screen);
+            screen.echo(k);
+            screen.reconcile(&mut rig.p);
+            rig.ack(RAW);
+        }
+        assert!(rig.p.line_proven, "the echo of 'l' and its ACK proved the line");
+        rig.key("\r", &screen);
+        let mut next = Screen::new("$ ", 1);
+        next.output = b"\r\nfile\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert_eq!(rig.p.trusted, vec![("$ ".chars().collect::<Vec<_>>(), EchoMode::Application)]);
+        (rig, next)
+    }
+
+    #[test]
+    fn first_key_after_a_proven_line_shows_at_once() {
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("x", &screen);
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).expect("the first key of the new line");
+        assert_eq!(o.cells, vec![PredictedCell { col: 2, row: 1, ch: 'x' }]);
+        // Its echo confirms it silently; the next keys follow.
+        screen.echo("x");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing());
+        rig.key("y", &screen);
+        assert!(rig.p.is_showing());
+    }
+
+    #[test]
+    fn a_trusted_first_key_that_is_not_echoed_rolls_back_and_forgets_the_prompt() {
+        // Mismatch: the program at the same prompt answered with something else.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("x", &screen);
+        screen.draw(b"*", "$ *", 3);
+        assert!(screen.reconcile(&mut rig.p));
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.trusted.is_empty());
+        // Silence: the echo never comes.
+        let (mut rig, screen) = trusted_prompt();
+        rig.key("x", &screen);
+        assert!(rig.p.expire(rig.now + UNMATCHED_AFTER_SEND));
+        assert!(rig.p.trusted.is_empty());
+    }
+
+    #[test]
+    fn first_key_after_a_password_prompt_stays_hidden() {
+        let (mut rig, screen) = trusted_prompt();
+        // `sudo ls`: proven, submitted.
+        for k in "sudo ls".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        let mut screen = screen;
+        screen.echo("sudo ls");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        // sudo reads the password with ECHO and ICANON off, like readline.
+        let mut prompt = Screen::new("[sudo] password for pe: ", 2);
+        prompt.output = b"\r\n[sudo] password for pe: ".to_vec();
+        prompt.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        for k in ["h", "u", "n", "t", "e", "r"] {
+            rig.key(k, &prompt);
+            assert!(rig.p.overlay(&ctx(prompt.cursor.0, 2)).is_none(), "secret key {k} drawn");
+        }
+        rig.ack(RAW);
+        rig.key("\r", &prompt);
+        assert!(rig.p.trusted.is_empty(), "keys typed and never echoed: no prompt is trusted any more");
+        // Back at the shell prompt, even the very same one: the first key waits for its echo.
+        let mut shell = Screen::new("$ ", 3);
+        shell.output = b"\r\n$ ".to_vec();
+        shell.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("x", &shell);
+        assert!(rig.p.overlay(&ctx(shell.cursor.0, 3)).is_none());
+    }
+
+    #[test]
+    fn a_prompt_that_is_not_remembered_or_a_no_echo_sample_keeps_the_first_key_hidden() {
+        let (mut rig, _) = trusted_prompt();
+        let other = Screen::new("Password: ", 1);
+        rig.key("x", &other);
+        assert!(rig.p.overlay(&ctx(other.cursor.0, 1)).is_none());
+
+        let (mut rig, screen) = trusted_prompt();
+        rig.p.on_pty_state(FLAG_ICANON, rig.seq, rig.now);
+        assert!(rig.p.trusted.is_empty(), "a canonical no-echo sample forgets every prompt");
+        rig.ack(RAW);
+        rig.key("x", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+
+        // Masked: keys echoed as '*' never prove the line, so its Enter forgets the prompts.
+        let (mut rig, mut screen) = trusted_prompt();
+        let mut masked = Screen::new("Passphrase: ", 1);
+        masked.output = b"\x1b[2K\rPassphrase: ".to_vec();
+        masked.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("a", &masked);
+        masked.draw(b"*", "Passphrase: *", 13);
+        masked.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &masked);
+        assert!(rig.p.trusted.is_empty());
+        screen.output.clear();
+        let _ = &mut screen;
+    }
+
+    #[test]
+    fn backspace_over_echoed_text() {
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in ["e", "c", "h", "o"] {
+            rig.key(k, &screen);
+            screen.echo(k);
+            screen.reconcile(&mut rig.p);
+            rig.ack(RAW);
+        }
+        // All four are the remote's now. Backspace erases them at once.
+        rig.key("\x7f", &screen);
+        rig.key("\x7f", &screen);
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap();
+        assert_eq!(o.cells, vec![PredictedCell { col: 4, row: 1, ch: ' ' }, PredictedCell { col: 5, row: 1, ch: ' ' }]);
+        assert_eq!(o.cursor, (4, 1));
+        // readline: "\b \b" at the end of the line.
+        screen.draw(b"\x08 \x08\x08 \x08", "$ ec", 4);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing());
+        // Never into the prompt: at the line's start, Backspace only rings the bell.
+        rig.key("\x7f", &screen);
+        rig.key("\x7f", &screen);
+        rig.key("\x7f", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cursor, (2, 1));
+        screen.draw(b"\x08\x1b[K\x08\x1b[K\x07", "$ ", 2);
+        screen.reconcile(&mut rig.p);
+        assert!(rig.p.run.is_some(), "the bell was expected");
+    }
+
+    #[test]
+    fn backspace_mismatch_rolls_back() {
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in ["a", "b"] {
+            rig.key(k, &screen);
+            screen.echo(k);
+            screen.reconcile(&mut rig.p);
+            rig.ack(RAW);
+        }
+        rig.key("\x7f", &screen);
+        assert!(rig.p.is_showing());
+        // vi command mode (or another editor) answers Backspace by moving left only.
+        screen.draw(b"\x08", "$ ab", 3);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing(), "a cursor move is not the predicted erase");
+        assert!(rig.p.expire(rig.now + UNMATCHED_AFTER_ACK) || rig.p.run.is_none());
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "no stale erase left drawn");
+    }
+
+    #[test]
+    fn ctrl_w_over_words_and_trailing_spaces() {
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in "echo foo  bar  ".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        screen.echo("echo foo  bar  ");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        // Trailing spaces, then the word: "bar  " goes.
+        rig.key("\x17", &screen);
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap();
+        assert_eq!(o.cursor, (12, 1));
+        // Again: "foo  " goes, before the echo of the first.
+        rig.key("\x17", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cursor, (7, 1));
+        // readline's own bytes, from bash 5: backspaces, then erase to the end of the line.
+        screen.draw(b"\x08\x08\x08\x08\x08\x1b[K", "$ echo foo  ", 12);
+        screen.reconcile(&mut rig.p);
+        assert!(rig.p.is_showing(), "the second word is still predicted");
+        screen.draw(b"\x08\x08\x08\x08\x08\x1b[K", "$ echo ", 7);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.run.is_some());
+    }
+
+    #[test]
+    fn ctrl_w_mismatch_rolls_back() {
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in "a bc".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        screen.echo("a bc");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x17", &screen);
+        assert!(rig.p.is_showing());
+        // Another editor erased one character only.
+        screen.draw(b"\x08 \x08", "$ a b", 5);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing(), "an echo it cannot settle hides the prediction at once");
+        rig.p.expire(rig.now + UNMATCHED_AFTER_ACK);
+        assert!(rig.p.run.is_none(), "and drops it when overdue");
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+    }
+
+    #[test]
+    fn kernel_line_discipline_erases_words_and_lines() {
+        // `cat`: cooked mode, the kernel echoes WERASE and KILL as "\b \b" per character.
+        let mut screen = Screen::new("", 0);
+        let mut rig = Rig::proven(COOKED, &mut screen);
+        for k in [" ", "a", "b"] {
+            rig.key(k, &screen);
+            screen.echo(k);
+            screen.reconcile(&mut rig.p);
+            rig.ack(COOKED);
+        }
+        rig.key("\x17", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 0)).unwrap().cursor, (4, 0));
+        screen.draw(b"\x08 \x08\x08 \x08", "xyz ", 4);
+        screen.reconcile(&mut rig.p);
+        rig.ack(COOKED);
+        // The kernel's KILL takes the whole line, 'x' too, which was typed before the run began.
+        rig.key("\x15", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 0)).is_none(), "the run does not know where the line starts");
+        // Readline-only keys are not the kernel's: not predicted in cooked mode.
+        let (mut rig2, screen2) = {
+            let mut s = Screen::new("", 0);
+            (Rig::proven(COOKED, &mut s), s)
+        };
+        rig2.key("\x01", &screen2);
+        assert!(!rig2.p.is_showing());
+    }
+
+    #[test]
+    fn cursor_moves_and_edits_follow_readline() {
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in "ab cd".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        screen.echo("ab cd");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        let cursor = |rig: &Rig, s: &Screen| rig.p.overlay(&ctx(s.cursor.0, 1)).map(|o| o.cursor);
+        rig.key("\x1bb", &screen); // Alt+B: start of "cd"
+        assert_eq!(cursor(&rig, &screen), Some((5, 1)));
+        rig.key("\x02", &screen); // Ctrl+B
+        assert_eq!(cursor(&rig, &screen), Some((4, 1)));
+        rig.key("X", &screen); // insert in the middle
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap();
+        assert_eq!(o.cursor, (5, 1));
+        assert_eq!(o.cells.iter().map(|c| c.ch).collect::<String>(), "X cd");
+        // bash 5's bytes for those three keys.
+        screen.draw(b"\x08\x08\x08", "$ ab cd", 5);
+        screen.draw(b"\x08", "$ ab cd", 4);
+        screen.draw(b"\x1b[1@X", "$ abX cd", 5);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing());
+        rig.key("\x01", &screen); // Ctrl+A
+        assert_eq!(cursor(&rig, &screen), Some((2, 1)));
+        rig.key("\x0b", &screen); // Ctrl+K
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap();
+        assert_eq!(o.cells.len(), 6, "the whole line blanked");
+        screen.draw(b"\r$ \x1b[K", "$ ", 2);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.run.is_some());
+    }
+
+    #[test]
+    fn line_editing_keys_change_the_line_like_readline() {
+        let line = |s: &str, p: usize| Line { text: s.chars().collect(), point: p };
+        let app = EchoMode::Application;
+        type Case = (&'static [u8], (&'static str, usize), (&'static str, usize));
+        let cases: &[Case] = &[
+            (b"\x7f", ("abc", 2), ("ac", 1)),
+            (b"\x08", ("abc", 3), ("ab", 2)),
+            (b"\x04", ("abc", 1), ("ac", 1)),
+            (b"\x1b[3~", ("abc", 0), ("bc", 0)),
+            (b"\x17", ("echo foo  bar  ", 15), ("echo foo  ", 10)),
+            (b"\x17", ("a b-c", 5), ("a ", 2)),
+            (b"\x15", ("abc def", 4), ("def", 0)),
+            (b"\x0b", ("abc def", 4), ("abc ", 4)),
+            (b"\x14", ("abcd", 2), ("acbd", 3)),
+            (b"\x14", ("abcd", 4), ("abdc", 4)),
+            (b"\x1b[D", ("ab", 2), ("ab", 1)),
+            (b"\x06", ("ab", 1), ("ab", 2)),
+            (b"\x1bOH", ("ab", 2), ("ab", 0)),
+            (b"\x05", ("ab", 0), ("ab", 2)),
+            (b"\x1bb", ("foo bar-baz", 11), ("foo bar-baz", 8)),
+            (b"\x1bf", ("foo bar-baz", 0), ("foo bar-baz", 3)),
+            (b"\x1bd", ("foo bar", 3), ("foo", 3)),
+            (b"\x1b\x7f", ("foo bar-baz", 11), ("foo bar-", 8)),
+        ];
+        for (key, from, to) in cases {
+            let op = classify(key, app).unwrap_or_else(|| panic!("{key:?} not classified"));
+            assert_eq!(line(from.0, from.1).apply(op, app), Some(line(to.0, to.1)), "{key:?} on {from:?}");
+        }
+        // Keys that would only ring the bell are not predictions.
+        for (key, from) in [(&b"\x7f"[..], ("ab", 0)), (b"\x04", ("ab", 2)), (b"\x04", ("", 0)), (b"\x1b[C", ("ab", 2)), (b"\x15", ("ab", 0))] {
+            let op = classify(key, app).unwrap();
+            assert_eq!(line(from.0, from.1).apply(op, app), None, "{key:?}");
+        }
+        // Remote-dependent keys are never classified.
+        for key in [&b"\t"[..], b"\x1b[A", b"\x1b[B", b"\x12", b"\x03", b"\x0c", b"\x19", b"\n"] {
+            assert_eq!(classify(key, app), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn enter_moves_to_the_next_row_and_is_confirmed_by_its_echo() {
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("l", &screen);
+        rig.key("s", &screen);
+        rig.key("\r", &screen);
+        let o = rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap();
+        assert_eq!(o.cursor, (0, 2));
+        assert!(!o.scroll);
+        assert_eq!(o.cells.len(), 2, "the typed keys are drawn too");
+        // A key typed after Enter belongs to the next line: never drawn on this one.
+        rig.key("x", &screen);
+        assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cells.len(), 2);
+        screen.draw(b"ls\r\n\x1b[?2004l\rfile\r\n\x1b[?2004h$ ", "$ ", 2);
+        screen.reconcile(&mut rig.p);
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.trusted.len() == 1, "the line was proven: its prompt stays trusted");
+        assert!(rig.p.line_typed, "'x' was typed on the new line");
+    }
+
+    #[test]
+    fn enter_on_the_last_row_scrolls_and_rolls_back_on_mismatch() {
+        let (mut rig, mut screen) = trusted_prompt();
+        let last = PredictContext { rows: 2, ..ctx(screen.cursor.0, 1) };
+        rig.key("a", &screen);
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        let o = rig.p.overlay(&last).unwrap();
+        assert!(o.scroll);
+        assert_eq!(o.cursor, (0, 1));
+        // The remote answered with something other than a newline: rolled back.
+        screen.draw(b"\x07", "$ a", 3);
+        screen.reconcile(&mut rig.p);
+        assert!(rig.p.overlay(&last).is_none());
+        assert!(rig.p.run.is_none());
+    }
+
+    #[test]
+    fn enter_is_not_predicted_mid_line_unproven_or_in_no_echo() {
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("a", &screen);
+        rig.key("b", &screen);
+        screen.echo("ab");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x02", &screen);
+        rig.key("\r", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none_or(|o| o.cursor != (0, 2)), "readline redraws the rest first");
+        // Unproven: a prompt nobody remembers.
+        let mut rig = Rig { p: Predictor::new(), seq: 0, now: Instant::now() };
+        rig.p.attach(true);
+        let s = Screen::new("? ", 0);
+        rig.p.on_pty_state(FLAG_ECHO, 0, rig.now);
+        rig.key("y", &s);
+        rig.key("\r", &s);
+        assert!(rig.p.overlay(&ctx(s.cursor.0, 0)).is_none());
+    }
+
+    /// Replays a recorded bash session through the real terminal engine: keys as the
+    /// app sends them, bash's bytes as the core relays them, the ACK after each.
+    /// Every prediction drawn must be exactly what bash then drew. Returns which keys
+    /// were drawn before their echo.
+    fn replay(start: &[u8], steps: &[(&[u8], &[u8])]) -> Vec<bool> {
+        use crate::vt::Vt;
+        let mut vt = Vt::new(80, 24);
+        let now = Instant::now();
+        let live = |vt: &Vt| PredictContext {
+            alt_screen: vt.alt_screen(),
+            mouse_tracking: vt.mouse_tracking(),
+            kitty_keyboard_flags: vt.kitty_keyboard_flags(),
+            scrolled: false,
+            marked: false,
+            cursor_visible: vt.cursor_visible(),
+            at_ground: vt.at_ground(),
+            cursor: vt.cursor_xy(),
+            cols: vt.cols,
+            rows: vt.rows,
+        };
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(start);
+        p.on_pty_state(RAW, 0, now);
+        p.on_output(start, &live(&vt), now, |c, r| vt.prediction_char(c, r));
+        let mut shown = Vec::new();
+        for (i, (key, out)) in steps.iter().enumerate() {
+            let seq = i as u64 + 1;
+            p.on_input(seq, key, &live(&vt), now, |c, r| vt.prediction_char(c, r));
+            let overlay = p.overlay(&live(&vt));
+            vt.write(out);
+            p.on_output(out, &live(&vt), now, |c, r| vt.prediction_char(c, r));
+            p.on_pty_state(RAW, seq, now);
+            if let Some(o) = &overlay {
+                if *key == b"\r" {
+                    assert!(out.starts_with(b"\r\n"), "step {i}");
+                } else {
+                    // What was drawn early is exactly what bash drew.
+                    for c in &o.cells {
+                        assert_eq!(vt.prediction_char(c.col, c.row), Some(c.ch), "step {i} key {key:?} cell {c:?}");
+                    }
+                    assert_eq!(vt.cursor_xy(), o.cursor, "step {i} key {key:?}");
+                }
+            }
+            shown.push(overlay.is_some());
+        }
+        shown
+    }
+
+    #[test]
+    fn real_bash_session_replays_without_a_single_rollback() {
+        let shown = replay(BASH_START, BASH);
+        let line1 = 8; // "echo hi" + Enter
+        assert!(!shown[0] && !shown[1], "the first line after attach must prove its echo");
+        assert!(shown[2..line1].iter().all(|s| *s), "{shown:?}");
+        // The second line, from its very first key, and the keys after it.
+        let first_of_line2 = line1;
+        assert!(shown[first_of_line2], "first key at the remembered prompt");
+        let hidden: Vec<_> = (line1..BASH.len()).filter(|&i| !shown[i]).map(|i| BASH[i].0).collect();
+        // Only keys that change nothing are not drawn (bash prints nothing or rings the bell).
+        let noop: &[&[u8]] = &[b"\x05", b"\x15", b"\x7f", b"\x1b[D"];
+        assert!(hidden.iter().all(|k| noop.contains(k)), "hidden: {hidden:?}");
+        assert!(*shown.last().unwrap(), "the first key after the second Enter");
+    }
+
+    /// Recorded from bash 5.3 (`bash --norc -i`, PS1='$ ', INPUTRC=/dev/null, TERM=xterm-256color, 80x24):
+    /// each key as written to the PTY, then everything bash printed in reply.
+    const BASH_START: &[u8] = b"\x1b[?2004h$ ";
+    const BASH: &[(&[u8], &[u8])] = &[
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"h", b"h"),
+        (b"i", b"i"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dhi\x0d\x0a\x1b[?2004h$ "),
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"f", b"f"),
+        (b"o", b"o"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b" ", b" "),
+        (b"b", b"b"),
+        (b"a", b"a"),
+        (b"r", b"r"),
+        (b"-", b"-"),
+        (b"b", b"b"),
+        (b"a", b"a"),
+        (b"z", b"z"),
+        (b" ", b" "),
+        (b"q", b"q"),
+        (b"u", b"u"),
+        (b"x", b"x"),
+        (b"\x1b[D", b"\x08"),
+        (b"\x02", b"\x08"),
+        (b"\x1b[C", b"u"),
+        (b"\x06", b"x"),
+        (b"\x1b[H", b"\x0d$ "),
+        (b"\x05", b"echo foo  bar-baz qux"),
+        (b"\x01", b"\x0d$ "),
+        (b"\x1b[F", b"echo foo  bar-baz qux"),
+        (b"\x1bb", b"\x08\x08\x08"),
+        (b"\x1bb", b"\x08\x08\x08\x08"),
+        (b"\x1bf", b"baz"),
+        (b"X", b"\x1b[1@X"),
+        (b"\x7f", b"\x08\x1b[1P"),
+        (b"Y", b"\x1b[1@Y"),
+        (b"\x08", b"\x08\x1b[1P"),
+        (b"\x04", b"\x1b[1P"),
+        (b"\x1b[3~", b"\x1b[1P"),
+        (b"\x14", b"\x08uz"),
+        (b"\x1bd", b"\x1b[K"),
+        (b"\x05", b""),
+        (b"\x14", b"\x08\x08zu"),
+        (b"\x7f", b"\x08 \x08"),
+        (b"\x17", b"\x08\x08\x08\x08\x08\x08\x08\x1b[K"),
+        (b" ", b" "),
+        (b" ", b" "),
+        (b"\x17", b"\x08\x08\x08\x08\x08\x08\x08\x1b[K"),
+        (b"z", b"z"),
+        (b"\x1b\x7f", b"\x08\x1b[K"),
+        (b"\x01", b"\x0d$ "),
+        (b"\x1bf", b"echo"),
+        (b"\x0b", b"\x1b[K"),
+        (b"\x05", b""),
+        (b"\x1b[D", b"\x08"),
+        (b"\x1b[D", b"\x08"),
+        (b"\x15", b"\x08\x08\x1b[2P"),
+        (b"q", b"\x1b[1@q"),
+        (b"\x01", b"\x08"),
+        (b"\x15", b"\x07"),
+        (b"\x0b", b"\x1b[K"),
+        (b"\x7f", b"\x07"),
+        (b"\x1b[D", b"\x07"),
+        (b"w", b"w"),
+        (b"\x05", b""),
+        (b"\x7f", b"\x08 \x08"),
+        (b"\x7f", b"\x07"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d\x1b[?2004h$ "),
+        (b"x", b"x"),
+    ];
+
+    #[test]
+    fn real_bash_session_with_a_colored_prompt_and_mid_line_edits() {
+        let shown = replay(BASH2_START, BASH2);
+        assert!(!shown[0] && !shown[1]);
+        assert!(shown[2..].iter().all(|s| *s), "every key after the first echo, both Enters, the first key of each new line: {shown:?}");
+    }
+
+    /// bash 5.3, a colored prompt, readline emacs mode, TERM=xterm-256color, 80x24.
+    const BASH2_START: &[u8] = b"\x1b[?2004h\x1b[1;32mpe@vm\x1b[0m:\x1b[34m~\x1b[0m$ ";
+    const BASH2: &[(&[u8], &[u8])] = &[
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"h", b"h"),
+        (b"i", b"i"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dhi\x0d\x0a\x1b[?2004h\x1b[1;32mpe@vm\x1b[0m:\x1b[34m~\x1b[0m$ "),
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"a", b"a"),
+        (b"b", b"b"),
+        (b" ", b" "),
+        (b"c", b"c"),
+        (b"d", b"d"),
+        (b"\x01", b"\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08"),
+        (b"\x05", b"echo ab cd"),
+        (b"\x1bb", b"\x08\x08"),
+        (b"\x7f", b"\x08\x1b[1P"),
+        (b"\x1b[H", b"\x08\x08\x08\x08\x08\x08\x08"),
+        (b"\x1bf", b"echo"),
+        (b"\x17", b"\x08\x08\x08\x08\x1b[4P"),
+        (b"\x1b[F", b" abcd"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dbash: abcd: command not found\x0d\x0a\x1b[?2004h\x1b[1;32mpe@vm\x1b[0m:\x1b[34m~\x1b[0m$ "),
+        (b"x", b"x"),
+    ];
+
+    #[test]
+    fn keys_at_a_remembered_prompt_wait_for_an_echo_no_longer_than_recent_echoes_took() {
+        // A program prints the remembered prompt in the same mode and reads silently
+        // (`read -s -n1 -p '$ '`, or bash after `stty -echo`). The core sends no ACK
+        // without output, so only the echo deadline bounds what is shown.
+        let (mut rig, screen) = trusted_prompt();
+        rig.p.echo_rtt = [Duration::from_millis(100)].into();
+        rig.key("h", &screen);
+        rig.key("u", &screen);
+        assert!(rig.p.is_showing());
+        let wait = Duration::from_millis(100) * 2 + TRUSTED_SLACK;
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + wait));
+        assert!(!rig.p.expire(rig.now + wait - Duration::from_millis(1)));
+        assert!(rig.p.expire(rig.now + wait));
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none());
+        assert!(rig.p.trusted.is_empty(), "the prompt did not echo: forgotten");
+
+        // Once the line has echoed, its keys get the usual time.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.p.echo_rtt = [Duration::from_millis(100)].into();
+        rig.key("a", &screen);
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.p.echo_rtt = [Duration::from_millis(100)].into();
+        rig.key("b", &screen);
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + UNMATCHED_AFTER_SEND));
+        // Without any measured echo, the usual time too; never less than the floor.
+        let (mut rig, screen) = trusted_prompt();
+        rig.p.echo_rtt.clear();
+        rig.key("a", &screen);
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + UNMATCHED_AFTER_SEND));
+        rig.p.echo_rtt = [Duration::from_millis(1)].into();
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + TRUSTED_MIN_WAIT));
+    }
+
+    #[test]
+    fn echo_latency_is_measured_from_matched_keys() {
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.p.echo_rtt.clear();
+        rig.key("a", &screen);
+        screen.echo("a");
+        let c = ctx(screen.cursor.0, 1);
+        let text = screen.text.clone();
+        rig.p.on_output(&std::mem::take(&mut screen.output), &c, rig.now + Duration::from_millis(240), |col, r| {
+            (r == 1).then(|| text.get(col as usize).copied().unwrap_or(' '))
+        });
+        assert_eq!(rig.p.echo_rtt.iter().copied().collect::<Vec<_>>(), [Duration::from_millis(240)]);
+    }
+
+    #[test]
+    fn ctrl_c_on_a_line_that_never_echoed_forgets_the_prompts() {
+        let (mut rig, screen) = trusted_prompt();
+        let mut sudo = Screen::new("[sudo] password for pe: ", screen.row);
+        sudo.output = b"[sudo] password for pe: ".to_vec();
+        sudo.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        for k in ["h", "u", "n"] {
+            rig.key(k, &sudo);
+        }
+        rig.key("\x03", &sudo);
+        assert!(rig.p.trusted.is_empty(), "a password given up with Ctrl+C is still a line that never echoed");
+        assert!(!rig.p.line_typed, "bash starts a new line");
+        // Ctrl+C on an echoed line keeps them.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("a", &screen);
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x03", &screen);
+        assert_eq!(rig.p.trusted.len(), 1);
+    }
+
+    #[test]
+    fn a_line_submitted_before_a_predicted_enter_echoed_forgets_the_prompts() {
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("l", &screen);
+        screen.echo("l");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        // Typed ahead: a password and its Enter, before the newline arrives.
+        for k in ["p", "w", "\r"] {
+            rig.key(k, &screen);
+        }
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_some_and(|o| o.cells.is_empty()));
+        let mut next = Screen::new("$ ", 2);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        assert!(rig.p.trusted.is_empty(), "the typed-ahead line was never seen echoed");
+        rig.ack(RAW);
+        rig.key("x", &next);
+        assert!(rig.p.overlay(&ctx(next.cursor.0, 2)).is_none());
+        // The same through a paste after the predicted Enter.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("l", &screen);
+        screen.echo("l");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        rig.seq += 1;
+        rig.p.on_unpredicted_input(rig.seq, b"secret\r");
+        assert!(rig.p.trusted.is_empty());
+    }
+
+    #[test]
+    fn a_line_running_stty_forgets_the_prompts() {
+        assert!(mentions_stty(&"stty -echo".chars().collect::<Vec<_>>()));
+        assert!(mentions_stty(&"ls; /bin/stty -echo".chars().collect::<Vec<_>>()));
+        assert!(!mentions_stty(&"echo sttyx".chars().collect::<Vec<_>>()));
+        let (mut rig, mut screen) = trusted_prompt();
+        for k in "stty -echo".chars().map(String::from) {
+            rig.key(&k, &screen);
+        }
+        screen.echo("stty -echo");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        let mut next = Screen::new("$ ", 2);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(rig.p.trusted.is_empty(), "readline stops echoing; termios reports the same mode");
+        rig.key("x", &next);
+        assert!(rig.p.overlay(&ctx(next.cursor.0, 2)).is_none());
+    }
+
+    /// As `replay`, but `lag` keys are in flight at once (a slow link): all are sent,
+    /// then bash's replies to all of them arrive together, then one ACK. Whatever was
+    /// drawn before the replies must be exactly what bash then drew.
+    fn replay_lagged(start: &[u8], steps: &[(&[u8], &[u8])], lag: usize) -> usize {
+        use crate::vt::Vt;
+        let mut vt = Vt::new(80, 24);
+        let now = Instant::now();
+        let live = |vt: &Vt| PredictContext {
+            alt_screen: vt.alt_screen(),
+            mouse_tracking: vt.mouse_tracking(),
+            kitty_keyboard_flags: vt.kitty_keyboard_flags(),
+            scrolled: false,
+            marked: false,
+            cursor_visible: vt.cursor_visible(),
+            at_ground: vt.at_ground(),
+            cursor: vt.cursor_xy(),
+            cols: vt.cols,
+            rows: vt.rows,
+        };
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(start);
+        p.on_pty_state(RAW, 0, now);
+        p.on_output(start, &live(&vt), now, |c, r| vt.prediction_char(c, r));
+        let (mut seq, mut drawn) = (0, 0);
+        for (n, chunk) in steps.chunks(lag).enumerate() {
+            for (key, _) in chunk {
+                seq += 1;
+                p.on_input(seq, key, &live(&vt), now, |c, r| vt.prediction_char(c, r));
+            }
+            let overlay = p.overlay(&live(&vt));
+            for (_, out) in chunk {
+                vt.write(out);
+                p.on_output(out, &live(&vt), now, |c, r| vt.prediction_char(c, r));
+            }
+            p.on_pty_state(RAW, seq, now);
+            if let Some(o) = overlay {
+                drawn += 1;
+                for c in &o.cells {
+                    assert_eq!(vt.prediction_char(c.col, c.row), Some(c.ch), "lag {lag} chunk {n} cell {c:?}");
+                }
+                if !chunk.iter().any(|(k, _)| *k == b"\r") {
+                    assert_eq!(vt.cursor_xy(), o.cursor, "lag {lag} chunk {n}");
+                }
+            }
+        }
+        drawn
+    }
+
+    #[test]
+    fn real_bash_sessions_replay_with_several_keys_in_flight() {
+        for lag in 2..=5 {
+            for (start, steps) in [(BASH_START, BASH), (BASH2_START, BASH2)] {
+                let chunks = steps.len().div_ceil(lag);
+                let drawn = replay_lagged(start, steps, lag);
+                // From lag 5 on the first line is never proven (its keys are all in flight
+                // before the first ACK) and the later lines start unknown: correct, not much.
+                assert!(lag >= 5 || drawn * 2 >= chunks, "lag {lag}: only {drawn} of {chunks} drawn early");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remembered_prompt_is_trusted_only_in_the_mode_it_was_proven_in() {
+        // `read -p '$ '` in cooked mode prints the shell's prompt: not the line editor that echoed.
+        let (mut rig, screen) = trusted_prompt();
+        rig.ack(COOKED);
+        assert_eq!(rig.p.mode, EchoMode::Kernel);
+        rig.key("x", &screen);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, 1)).is_none(), "trusted in Application mode only");
+    }
+
+    #[test]
+    fn a_rewritten_prompt_or_a_screen_that_disagrees_with_the_model_rolls_back() {
+        // Readline returns to column 0 and rewrites the row: a different prompt is not an echo.
+        let (mut rig, mut screen) = trusted_prompt();
+        rig.key("x", &screen);
+        assert!(rig.p.is_showing());
+        screen.draw(b"\r# x", "# x", 3);
+        screen.reconcile(&mut rig.p);
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.run.is_none());
+        // The bytes follow the model, but the live screen shows something else.
+        let (mut rig, screen) = trusted_prompt();
+        rig.key("x", &screen);
+        rig.p.on_output(b"x", &ctx(3, 1), rig.now, |c, r| (r == 1).then(|| ['$', ' ', 'y'].get(c as usize).copied().unwrap_or(' ')));
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.run.is_none());
     }
 }

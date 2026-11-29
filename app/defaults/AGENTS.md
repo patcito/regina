@@ -932,8 +932,10 @@ What's about the user, never a look:
   pastes clipboard text. Middle-click pastes the clipboard on Windows and does
   nothing on macOS. Programs that capture the mouse still receive middle-clicks.
   Hold Shift while dragging in programs that capture the mouse.
-- `echo_prediction` draws underlined predictions in remote terminals after a
-  matching key and its ACK (default `true`). Known canonical no-echo mode,
+- `echo_prediction` draws typed characters, line-editing keys (Backspace,
+  Ctrl+W, Ctrl+U, Ctrl+K, cursor moves, word moves) and Enter in remote terminals
+  before their echo, after a matching key and its ACK or at a prompt where an
+  earlier line was echoed (default `true`). Known canonical no-echo mode,
   unsupported cores, alternate screens, and terminal redraws use remote echo.
   A program can stop echoing before Regina can detect the change, so set
   `false` to always wait for remote echo when handling secrets. Takes effect
