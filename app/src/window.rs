@@ -1174,7 +1174,8 @@ impl AppWindow {
         }
     }
 
-    /// Live folders used for unnamed spaces; not restart state.
+    /// Live folders used for unnamed spaces; not restart state. A remote
+    /// home a new session started in is learned from them.
     fn note_pane_folders(&mut self) {
         let panes: Vec<(String, String)> =
             self.model.tabs().flat_map(|c| c.root.terminals()).filter_map(|n| Some((n.id.clone(), n.terminal()?.to_owned()))).collect();
@@ -1184,6 +1185,7 @@ impl AppWindow {
                 self.model.pane_folders.insert(pane, cwd.clone());
             }
         }
+        self.model.learn_start_folders();
     }
 
     /// Writes the clicks to the layout's state file and, only when something
@@ -2773,11 +2775,12 @@ impl AppWindow {
         if let Some(name) = ctx_name {
             tab.set_manual_name(name);
         }
+        let session = session_marks(&folder);
+        tab.rest.extend(session.clone());
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
             p.machine = machine;
-            // Named "New session - <when>" until a folder or a name of its own names it.
-            p.rest.insert(model::CREATED.into(), json!(model::now_ms()));
+            p.rest.extend(session);
         }
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
@@ -2793,9 +2796,10 @@ impl AppWindow {
         let on = self.machine_of(&space);
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
-        let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, window)?;
+        let (addr, started) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, window)?;
         let mut tab = Tab::new(&ctx, "", &pane, &addr);
         tab.set_manual_name(name);
+        tab.rest.extend(session_marks(&started));
         self.add_new_tab(&space, tab, focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
@@ -5511,6 +5515,19 @@ fn run_following_folder(mut folder: String, follow: bool, on: Option<&str>, mut 
         result => result?,
     };
     Ok((address, folder))
+}
+
+/// What a new space or tab started in `folder` keeps about its start: when
+/// and where, if that is a machine's home (this computer's, or "" for another
+/// machine's), so it is called "New session - <when>" while it stays there.
+fn session_marks(folder: &str) -> serde_json::Map<String, Value> {
+    let trim = |s: &str| s.trim_end_matches(['/', '\\']).to_owned();
+    let mut marks = serde_json::Map::new();
+    if folder.is_empty() || trim(folder) == trim(&home()) {
+        marks.insert(model::CREATED.into(), json!(model::now_ms()));
+        marks.insert(model::STARTED_IN.into(), json!(folder));
+    }
+    marks
 }
 
 fn new_space_machine(args: &Value, person: bool, model: &Model) -> Option<String> {
@@ -9013,5 +9030,18 @@ export default class Probe extends View { render() { return div().child("probe")
         if let Ok(path) = std::env::var("HERDR_VTABS_SHOT") {
             image.save(path).unwrap();
         }
+    }
+
+    /// Only spaces and tabs started at a machine's home get "New session" marks.
+    #[test]
+    fn new_sessions_are_marked_only_at_home() {
+        let home = super::home();
+        for at in [home.as_str(), &format!("{home}/"), ""] {
+            let marks = super::session_marks(at);
+            assert!(marks[crate::model::CREATED].as_u64().is_some(), "{at:?}");
+            assert_eq!(marks[crate::model::STARTED_IN], at, "{at:?}");
+        }
+        assert!(super::session_marks(&format!("{home}/src/api")).is_empty());
+        assert!(super::session_marks("/srv/app").is_empty());
     }
 }

@@ -111,6 +111,9 @@ export interface TabInfo {
   name: string;
   /** Someone named it (tab.rename, tab.new {name}). */
   named: boolean;
+  /** Its name is automatic: "New session - <when>" (made at home, while it stays there) or the
+   *  name the core gave its first terminal (`hc run --auto-name`, `hc rename`). */
+  session: boolean;
   /** The one its space shows. */
   active: boolean;
   /** Most urgent agent status in it, or null. */

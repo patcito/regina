@@ -184,9 +184,8 @@ impl EventLines {
             "status" => set(&["status", "records", "reported"]),
             "turn" => set(&["turn"]),
             "title" => set(&["title"]),
-            // A rename, or a name the core made up (`hc run --auto-name`).
-            "name" => set(&["name"]),
             "labels" => set(&["labels"]),
+            "name" => set(&["name"]),
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
             "foreground" => t["foreground"] = data.clone(),
@@ -508,7 +507,8 @@ impl Core {
     /// Starts a terminal, here or on another machine (`on`: its name in `hc machine ls`).
     pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, size: Option<(u16, u16)>, display: Value) -> Result<String> {
         let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
-        let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
+        // Every new session gets a made-up unique name (`drifting-cedar`); it can be renamed later.
+        let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display, "auto_name": true});
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
             params["size"] = json!({"cols": cols, "rows": rows});
@@ -696,13 +696,12 @@ mod tests {
         assert!(got.terminals && !got.docs);
         assert_eq!(addresses(&lines), ["t1", "t2"]);
         assert_eq!(lines.live()["terminals"][0]["title"], "hi");
-        lines.push(event(8, "status", "t2", json!({"status": {"state": "working"}, "records": {}, "reported": true})).as_bytes());
-        lines.push(event(9, "foreground", "t2", json!({"pid": 7, "name": "vim", "argv": ["vim"], "cwd": "/src"})).as_bytes());
+        lines.push(event(8, "name", "t1", json!({"name": "demo"})).as_bytes());
+        assert_eq!(lines.live()["terminals"][0]["name"], "demo", "a rename shows at once");
+        lines.push(event(9, "status", "t2", json!({"status": {"state": "working"}, "records": {}, "reported": true})).as_bytes());
+        lines.push(event(10, "foreground", "t2", json!({"pid": 7, "name": "vim", "argv": ["vim"], "cwd": "/src"})).as_bytes());
         assert_eq!(lines.live()["terminals"][1]["status"]["state"], "working");
         assert_eq!(lines.live()["terminals"][1]["foreground"]["cwd"], "/src");
-        // A rename shows at once, not on the next listing.
-        assert!(lines.push(event(10, "name", "t2", json!({"name": "drifting-cedar"})).as_bytes()).terminals);
-        assert_eq!(lines.live()["terminals"][1]["name"], "drifting-cedar");
         lines.push(event(11, "finished", "t1", json!({"reason": "exited", "exit_code": 0, "signal": null, "finished_ms": 1})).as_bytes());
         assert_eq!(addresses(&lines), ["t2"], "finished: no longer live");
         lines.push(event(12, "removed", "t2", json!({})).as_bytes());
@@ -818,6 +817,7 @@ mod tests {
             assert_eq!(request["method"], "terminal.run");
             assert_eq!(request["params"]["size"], json!({"cols": 80, "rows": 24}));
             assert_eq!(request["params"]["display"], expected);
+            assert_eq!(request["params"]["auto_name"], true, "a new session gets a made-up name");
             routes.lock().unwrap().replies.remove(&request["id"].as_u64().unwrap()).unwrap()
                 .send(Ok(json!({"address": "t1"}))).unwrap();
         });
