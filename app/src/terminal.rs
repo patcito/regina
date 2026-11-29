@@ -2615,7 +2615,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
 
     paint_images(ImageLayer::AboveText, window);
 
-    // Predicted keys: drawn underlined over the remote's cells until the remote echo replaces them.
+    // Predicted keys: drawn over the remote's cells (underlined only with echo_prediction_underline) until the remote echo replaces them.
     if let Some(overlay) = &prediction {
         let fg = hsla(vt::theme().fg);
         for pc in &overlay.cells {
@@ -2627,8 +2627,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
                 let line = window.text_system().shape_line(s.into(), px(crate::settings::font_size()), &[run], None);
                 paint_cell_text(&line, p, metrics, window, cx);
             }
-            let under = Bounds::new(p + point(px(0.0), metrics.underline), size(cell.width, metrics.underline_thickness));
-            window.paint_quad(fill(snap_box(under), fg));
+            if crate::settings::get().echo_prediction_underline {
+                let under = Bounds::new(p + point(px(0.0), metrics.underline), size(cell.width, metrics.underline_thickness));
+                window.paint_quad(fill(snap_box(under), fg));
+            }
         }
     }
 

@@ -404,6 +404,9 @@ pub struct Person {
     /// Draw keys typed into remote terminals before their echo arrives (echo_predict.rs). On unless set to false.
     #[serde(skip_serializing_if = "is_true")]
     pub echo_prediction: bool,
+    /// Underline predicted keys until the remote echo confirms them. Off unless set to true.
+    #[serde(skip_serializing_if = "is_false")]
+    pub echo_prediction_underline: bool,
     /// Copy a mouse selection to the clipboard when the button is released.
     #[serde(skip_serializing_if = "is_true")]
     pub copy_on_select: bool,
@@ -456,6 +459,10 @@ impl OptionAsAlt {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn is_true(b: &bool) -> bool {
     *b
 }
@@ -477,6 +484,7 @@ impl Default for Person {
             ui_font: None,
             telemetry: true,
             echo_prediction: true,
+            echo_prediction_underline: false,
             clipboard_write: true,
             copy_on_select: true,
             pane_scrollbars: true,
@@ -527,6 +535,7 @@ pub struct Settings {
     /// 0..1: below 1, what's behind a terminal shows through.
     pub terminal_opacity: f32,
     pub echo_prediction: bool,
+    pub echo_prediction_underline: bool,
     pub clipboard_write: bool,
     pub copy_on_select: bool,
     pub minimum_contrast: f32,
@@ -576,6 +585,7 @@ impl Default for Settings {
             terminal_padding: [10.0, 6.0],
             terminal_opacity: 1.0,
             echo_prediction: true,
+            echo_prediction_underline: false,
             clipboard_write: true,
             copy_on_select: true,
             minimum_contrast: 1.0,
@@ -622,6 +632,7 @@ impl Settings {
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
             echo_prediction: person.echo_prediction,
+            echo_prediction_underline: person.echo_prediction_underline,
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
             minimum_contrast: person.minimum_contrast,
@@ -1077,6 +1088,17 @@ mod tests {
         let off: Person = serde_json::from_str(r#"{"clipboard_write":false}"#).unwrap();
         assert!(!Settings::compose(&off, &crate::layout::Look::default(), true).clipboard_write);
         assert_eq!(serde_json::to_value(off).unwrap()["clipboard_write"], false);
+    }
+
+    #[test]
+    fn echo_prediction_underline_defaults_off_and_can_be_enabled() {
+        let default = Person::default();
+        assert!(!default.echo_prediction_underline);
+        assert!(!Settings::default().echo_prediction_underline);
+        assert!(serde_json::to_value(&default).unwrap().get("echo_prediction_underline").is_none());
+        let on: Person = serde_json::from_str(r#"{"echo_prediction_underline":true}"#).unwrap();
+        assert!(Settings::compose(&on, &crate::layout::Look::default(), true).echo_prediction_underline);
+        assert!(!Settings::compose(&default, &crate::layout::Look::default(), true).echo_prediction_underline);
     }
 
     #[test]
