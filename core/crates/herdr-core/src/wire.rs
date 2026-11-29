@@ -389,6 +389,24 @@ impl Conn {
 }
 
 impl Stream {
+    /// The output the marks stand behind was dropped for a replacement paint:
+    /// they wait for it, and READY takes on a new grid.
+    fn supersede_marks(&mut self, size: Option<&[u8]>) {
+        if self.marks.is_empty() {
+            return;
+        }
+        self.marks_wait = true;
+        for (at, frame) in &mut self.marks {
+            *at = 0;
+            if let Some(size) = size.filter(|size| size.len() == 4)
+                && frame[4] == READY
+                && frame.len() == HEADER + 8
+            {
+                frame[HEADER..HEADER + 4].copy_from_slice(size);
+            }
+        }
+    }
+
     /// Bytes to send, or a HISTORY frame free to go.
     fn has_output(&self) -> bool {
         !self.pending.is_empty() || (self.history.is_some() && self.marks.is_empty())
@@ -401,6 +419,8 @@ struct Stream {
     pty_states: VecDeque<(usize, u8, u64)>,
     /// Whole frames that keep their place among the pending bytes (READY).
     marks: VecDeque<(usize, Vec<u8>)>,
+    /// The output the marks followed was dropped: they follow its replacement paint instead.
+    marks_wait: bool,
     /// The next HISTORY frame: it goes when no mark waits, taking turns with DATA.
     history: Option<Vec<u8>>,
     history_turn: bool,
@@ -453,6 +473,7 @@ impl Outbox {
                 resizes: VecDeque::new(),
                 pty_states: VecDeque::new(),
                 marks: VecDeque::new(),
+                marks_wait: false,
                 history: None,
                 history_turn: false,
                 paused: false,
@@ -548,7 +569,7 @@ impl Outbox {
     pub fn resize(&mut self, channel: u32, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.clear();
-            s.marks.iter_mut().for_each(|(at, _)| *at = 0);
+            s.supersede_marks(Some(size));
             s.resizes.clear();
             s.resizes.push_back((0, size.to_vec()));
             if let Some((_, flags, ack_seq)) = s.pty_states.pop_back() {
@@ -594,7 +615,7 @@ impl Outbox {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
         if s.pending.len() + bytes.len() > MAX_PENDING {
             s.pending.clear();
-            s.marks.iter_mut().for_each(|(at, _)| *at = 0);
+            s.supersede_marks(None);
             let latest = s.resizes.pop_back();
             s.resizes.clear();
             if let Some((_, size)) = latest {
@@ -607,6 +628,10 @@ impl Outbox {
             return false;
         }
         s.pending.extend(bytes);
+        if std::mem::take(&mut s.marks_wait) {
+            let at = s.pending.len();
+            s.marks.iter_mut().for_each(|(mark, _)| *mark = at);
+        }
         true
     }
 
@@ -683,6 +708,7 @@ impl Outbox {
             !s.paused
                 && s.resizes.front().is_none_or(|(at, _)| *at > 0)
                 && s.pty_states.front().is_none_or(|(at, _, _)| *at > 0)
+                && !s.marks_wait
                 && s.marks.front().is_some_and(|(at, _)| *at == 0)
         }) {
             return s.marks.pop_front().map(|(_, frame)| frame);
@@ -736,7 +762,7 @@ impl Outbox {
         let resize_boundary = s.resizes.front().map_or(usize::MAX, |(at, _)| *at);
         let pty_boundary =
             s.pty_states.front().map_or(usize::MAX, |(at, _, _)| if *at == 0 { usize::MAX } else { *at });
-        let mark_boundary = s.marks.front().map_or(usize::MAX, |(at, _)| *at);
+        let mark_boundary = s.marks.front().filter(|_| !s.marks_wait).map_or(usize::MAX, |(at, _)| *at);
         let boundary = resize_boundary.min(pty_boundary).min(mark_boundary);
         let n = s.pending.len().min(s.credit).min(CHUNK).min(boundary);
         for (at, _) in &mut s.resizes {

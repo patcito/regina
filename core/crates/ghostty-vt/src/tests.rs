@@ -456,3 +456,27 @@ fn an_anchor_keeps_its_row_while_output_scrolls_and_is_lost_when_dropped() {
     drop(t);
     drop(anchor); // after its terminal: still fine
 }
+
+#[test]
+fn behind_a_full_screen_app_the_screens_copy_leaves_the_history_out() {
+    let mut t = Terminal::new(40, 5, 64 << 20);
+    for i in 0..20_000 {
+        t.write(format!("\x1b[32mline {i}\x1b[0m\r\n").as_bytes());
+    }
+    t.write(b"\x1b[?1049h\x1b[3;4HFULL \x1b[1mSCREEN");
+    let full = t.primary().unwrap();
+    let (mut copy, rows) = t.screens().unwrap();
+    assert_eq!(rows as u32, full.history_lines(), "the main screen's history, counted");
+    assert_eq!(t.history_lines(), full.history_lines());
+    assert_eq!(copy.screen_rows(), t.screen_rows());
+    copy.write(b"\x18\x1b[?1049l");
+    assert_eq!(copy.screen_rows(), full.screen_rows(), "the hidden main screen came along");
+    assert!(copy.history_lines() < 1000, "but not its history: {}", copy.history_lines());
+    // A screen-only paint behind the app is what it was with the whole copy.
+    let mut a = Terminal::new(40, 5, 1 << 20);
+    a.write(&t.paint(0));
+    assert_eq!(a.screen_rows(), t.screen_rows());
+    a.write(b"\x1b[?1049l");
+    assert_eq!(a.screen_rows(), full.screen_rows());
+    assert!(!a.plain_text().contains("line 100\n"), "no history in a paint without history");
+}

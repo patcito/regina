@@ -272,6 +272,23 @@ fn a_terminal_on_another_machine_keeps_the_history_in_the_first_paint() {
     assert!(String::from_utf8_lossy(&v.paint).contains(&line(100)));
 }
 
+#[test]
+fn behind_a_full_screen_app_the_main_screens_history_follows_ready() {
+    let s = session();
+    let body = "awk 'BEGIN{for(i=1;i<=3000;i++) printf \"line %05d %059d\\n\", i, 0}'; \
+                printf '\\033[?1049h\\033[5;5HFULL SCREEN'; sleep 600";
+    let t = run(&s, &["sh", "-c", &script(&s, body)]);
+    wait_until("the app", || s.json(&["read", &t])["text"].as_str().unwrap().contains("FULL SCREEN"));
+    let mut v = Stream::attach(&s, &t, json!({"history": 500, "deferred_history": true}));
+    v.until("the end of the history", |v| v.end.is_some());
+    assert!(v.screen().iter().any(|r| r.contains("FULL SCREEN")) && v.screen.alt_screen());
+    assert_eq!(v.ready, Some((WIDTH, HEIGHT, 500)));
+    assert!(!String::from_utf8_lossy(&v.paint).contains("line 02000"), "no history before READY");
+    let want: Vec<String> = (2478..=2977).map(|i| format!("line {i:05} {}", "0".repeat(59))).collect();
+    assert_eq!(v.history, want);
+    assert_eq!(v.end, Some(500));
+}
+
 /// Time until a viewer can show the terminal: today's first paint with the history in it,
 /// against READY with the history deferred. 40000 lines keep today's paint under
 /// MAX_PENDING (4 MiB): a bigger one is dropped whole and never arrives. `cargo test --test fast_attach -- --ignored --nocapture`

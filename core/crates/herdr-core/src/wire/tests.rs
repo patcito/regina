@@ -455,14 +455,38 @@ fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
     out.credit(1, 5);
     assert_eq!(out.next_frame().unwrap()[4], HISTORY);
     assert_eq!(out.credit_left(1), 0, "charged its payload");
-    // A resize replacing the paint keeps READY, right behind the new grid.
+}
+
+#[test]
+fn ready_waits_for_the_paint_that_replaces_the_one_it_followed() {
+    let frames = |out: &mut Outbox| std::iter::from_fn(|| out.next_frame()).collect::<Vec<_>>();
+    // A resize before the first paint drains: the new grid, its repaint, then READY with the new grid.
     let mut out = Outbox::default();
-    out.open(2);
+    out.open_paused(2);
     out.data(2, b"paint");
-    out.mark(2, encode(2, READY, &encode_ready(80, 24, 0)));
+    out.mark(2, encode(2, READY, &encode_ready(80, 24, 7)));
     out.resize(2, &[90, 0, 30, 0]);
+    out.resume(2);
+    assert!(frames(&mut out).is_empty(), "nothing to show until the repaint");
     out.data(2, b"repaint");
-    assert_eq!(kinds(&mut out), [RESIZE, READY, DATA]);
+    out.data(2, b"live");
+    let sent = frames(&mut out);
+    let kinds: Vec<u8> = sent.iter().map(|f| f[4]).collect();
+    assert_eq!(kinds, [RESIZE, DATA, READY, DATA]);
+    assert_eq!(&sent[1][HEADER..], b"repaint");
+    assert_eq!(decode_ready(&sent[2][HEADER..]), Some((90, 30, 7)), "READY tells the new grid");
+    assert_eq!(&sent[3][HEADER..], b"live");
+    // Too far behind before READY went: it follows the replacement paint, grid unchanged.
+    let mut out = Outbox::default();
+    out.open(3);
+    out.data(3, b"paint");
+    out.mark(3, encode(3, READY, &encode_ready(80, 24, 0)));
+    assert!(!out.data(3, &vec![b'x'; MAX_PENDING]));
+    out.data(3, b"\x18repaint");
+    let sent = frames(&mut out);
+    assert_eq!(sent.iter().map(|f| f[4]).collect::<Vec<_>>(), [DATA, READY]);
+    assert_eq!(&sent[0][HEADER..], b"\x18repaint");
+    assert_eq!(decode_ready(&sent[1][HEADER..]), Some((80, 24, 0)));
 }
 
 #[test]

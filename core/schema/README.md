@@ -139,6 +139,11 @@ Confirmed, the stream is:
    terminal can be shown now: typing, selection and scrolling work. The
    paint, any PTY_STATE and READY are taken while output is held, so no
    output byte lands between the screen and the history's starting point.
+   If the paint is replaced before it went out (a confirmed observer's
+   resize, or a viewer too far behind), READY waits for the replacement
+   paint and carries its grid. Nothing on the way to READY grows with the
+   history, also behind a full-screen app: its main screen is copied for
+   the history only after READY.
 3. The live stream, raw as before, and in between its DATA frames the
    history, newest first: each HISTORY frame holds the lines just above
    those sent before it. Payload: `[lines u32][cols u16][VT]`: `lines`
@@ -159,7 +164,8 @@ READY and HISTORY_END do not. Rows that scroll into the history after the
 attach reach the viewer as live output, not as HISTORY, so no row comes
 twice. HISTORY_END can come with fewer lines than READY announced when the
 rows went meanwhile (the scrollback limit dropped them, a reset cleared
-them, a resize pulled them back onto the screen, or the terminal ended).
+them, a resize pulled them back onto the screen, a full-screen app left
+before its main screen was copied, or the terminal ended).
 CLOSE can come before HISTORY_END; the history is then incomplete. A
 repaint (a viewer too far behind, or a confirmed observer's resize)
 replaces the live screen only; the history keeps coming. `hc attach` does

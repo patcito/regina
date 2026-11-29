@@ -7,12 +7,18 @@
 //! anchor on the next row to send keeps its place while output scrolls the
 //! terminal; the rows that scroll in after the attach reach the viewer as
 //! live output, so it never gets a row twice.
+//!
+//! Behind a full-screen app the main screen cannot be formatted live, so its
+//! history comes from a copy. Nothing about that copy is on the way to READY:
+//! the count comes from the screens alone, and the copy is taken after READY
+//! (the encode under the lock, the decode on a thread of its own).
 
 use crate::runtime::{Core, State};
 use crate::wire::{self, Conn};
 use ghostty_vt::{Anchor, Terminal};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 /// About this many bytes of text per chunk, whatever the width.
 const CHUNK_CELLS: u32 = 32 * 1024;
@@ -30,7 +36,28 @@ enum Source {
     /// A copy of the main screen taken while a full-screen app hides it:
     /// rows below `end` are still owed.
     Copy(Terminal, u32),
+    /// Behind a full-screen app since the attach: the copy is not taken yet.
+    Hidden,
+    /// The copy is being decoded off the lock; `None` end: all of its history.
+    Decoding(mpsc::Receiver<Option<Terminal>>, Option<u32>),
     Done,
+}
+
+/// Decodes a snapshot of `screen` on its own thread, as its main screen, and wakes `conn`'s writer.
+fn decode_primary(screen: &Terminal, end: Option<u32>, conn: &Arc<Conn>) -> Source {
+    let Some(snapshot) = screen.snapshot() else { return Source::Done };
+    let (tx, rx) = mpsc::channel();
+    let conn = conn.clone();
+    std::thread::spawn(move || {
+        let primary = Terminal::restore(&snapshot, usize::MAX).map(|mut t| {
+            t.write(b"\x18\x1b[?1049l");
+            t
+        });
+        let _ = tx.send(primary);
+        conn.history.store(true, Ordering::SeqCst);
+        conn.wake.notify_one();
+    });
+    Source::Decoding(rx, end)
 }
 
 impl Feed {
@@ -40,12 +67,9 @@ impl Feed {
         let (source, lines) = if want == 0 {
             (Source::Done, 0)
         } else if screen.alt_screen() {
-            match screen.primary() {
-                Some(primary) => {
-                    let end = primary.history_lines();
-                    (Source::Copy(primary, end), want.min(end))
-                }
-                None => (Source::Done, 0),
+            match want.min(screen.history_lines()) {
+                0 => (Source::Done, 0),
+                lines => (Source::Hidden, lines),
             }
         } else {
             let end = screen.history_lines();
@@ -59,20 +83,41 @@ impl Feed {
 
     /// The next frame: a HISTORY chunk, or HISTORY_END once nothing more can come
     /// (all sent, the terminal is gone, or its rows were dropped meanwhile).
-    pub(crate) fn next(&mut self, screen: Option<&Terminal>) -> (u8, Vec<u8>) {
+    /// None: a copy is still being decoded; `conn` is woken when it is done.
+    pub(crate) fn next(&mut self, screen: Option<&Terminal>, conn: &Arc<Conn>) -> Option<(u8, Vec<u8>)> {
         loop {
             if self.left == 0 {
                 self.source = Source::Done;
             }
             let (term, to) = match &mut self.source {
-                Source::Done => return (wire::HISTORY_END, self.sent.to_le_bytes().to_vec()),
+                Source::Done => return Some((wire::HISTORY_END, self.sent.to_le_bytes().to_vec())),
                 Source::Copy(term, end) => (&*term, *end),
+                Source::Hidden => {
+                    // Still behind the app: its main screen has not changed since the attach.
+                    self.source = match screen {
+                        Some(screen) if screen.alt_screen() => decode_primary(screen, None, conn),
+                        _ => Source::Done,
+                    };
+                    continue;
+                }
+                Source::Decoding(rx, end) => match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return None,
+                    Ok(Some(primary)) => {
+                        let end = end.unwrap_or_else(|| primary.history_lines());
+                        self.source = Source::Copy(primary, end);
+                        continue;
+                    }
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                        self.source = Source::Done;
+                        continue;
+                    }
+                },
                 Source::Live(anchor) => {
                     let row = anchor.history_row();
                     match (screen, row) {
                         // A full-screen app took over: what is left is on its hidden main screen.
                         (Some(screen), Some(row)) if screen.alt_screen() => {
-                            self.source = screen.primary().map_or(Source::Done, |p| Source::Copy(p, row + 1));
+                            self.source = decode_primary(screen, Some(row + 1), conn);
                             continue;
                         }
                         (Some(screen), Some(row)) => (screen, row + 1),
@@ -98,14 +143,14 @@ impl Feed {
                     *end = from;
                     true
                 }
-                Source::Done => false,
+                Source::Hidden | Source::Decoding(..) | Source::Done => false,
             };
             if !moved {
                 self.source = Source::Done;
             }
             self.left -= n;
             self.sent += n;
-            return (wire::HISTORY, wire::encode_history(n, cols, &vt));
+            return Some((wire::HISTORY, wire::encode_history(n, cols, &vt)));
         }
     }
 }
@@ -127,7 +172,10 @@ impl Core {
                     waiting = true;
                     continue;
                 }
-                let (kind, payload) = feed.next(screens.get(id));
+                let Some((kind, payload)) = feed.next(screens.get(id), conn) else {
+                    waiting = true;
+                    continue;
+                };
                 if kind == wire::HISTORY_END {
                     v.history = None;
                 } else {
@@ -157,10 +205,20 @@ mod tests {
         out
     }
 
+    fn next(feed: &mut Feed, screen: Option<&Terminal>) -> (u8, Vec<u8>) {
+        let conn = Arc::new(Conn::default());
+        loop {
+            match feed.next(screen, &conn) {
+                Some(frame) => return frame,
+                None => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+    }
+
     fn drain(feed: &mut Feed, screen: &Terminal) -> Vec<(u8, Vec<u8>)> {
         let mut frames = Vec::new();
         loop {
-            let frame = feed.next(Some(screen));
+            let frame = next(feed, Some(screen));
             let end = frame.0 == wire::HISTORY_END;
             frames.push(frame);
             if end {
@@ -177,7 +235,7 @@ mod tests {
         }
         let (mut feed, n) = Feed::start(&t, 150);
         assert_eq!(n, 150);
-        let (kind, first) = feed.next(Some(&t));
+        let (kind, first) = next(&mut feed, Some(&t));
         assert_eq!(kind, wire::HISTORY);
         let (chunk, cols, _) = wire::decode_history(&first).unwrap();
         assert_eq!((chunk, cols), (32, 1000), "32 KiB of cells at 1000 columns");
@@ -200,7 +258,7 @@ mod tests {
         }
         let (mut feed, n) = Feed::start(&t, usize::MAX);
         assert_eq!(n, t.history_lines());
-        let mut frames = vec![feed.next(Some(&t))];
+        let mut frames = vec![next(&mut feed, Some(&t))];
         t.write(b"\x1b[?1049hFULL SCREEN");
         frames.extend(drain(&mut feed, &t));
         let got = lines(&frames);
@@ -219,19 +277,51 @@ mod tests {
             t.write(format!("line {i}\r\n").as_bytes());
         }
         let (mut feed, _) = Feed::start(&t, usize::MAX);
-        let first = feed.next(Some(&t));
+        let first = next(&mut feed, Some(&t));
         t.write(b"\x1bc");
         let rest = drain(&mut feed, &t);
         let (chunk, _, _) = wire::decode_history(&first.1).unwrap();
         assert_eq!(rest, [(wire::HISTORY_END, chunk.to_le_bytes().to_vec())]);
-        assert_eq!(feed.next(None).0, wire::HISTORY_END, "no screen: nothing more");
+        assert_eq!(next(&mut feed, None).0, wire::HISTORY_END, "no screen: nothing more");
 
         // Nothing asked or nothing there: READY says 0 and the end comes at once.
         let empty = Terminal::new(40, 5, 1 << 20);
         for (screen, history) in [(&t, 0), (&empty, 100)] {
             let (mut feed, n) = Feed::start(screen, history);
             assert_eq!(n, 0);
-            assert_eq!(feed.next(Some(screen)), (wire::HISTORY_END, 0u32.to_le_bytes().to_vec()));
+            assert_eq!(next(&mut feed, Some(screen)), (wire::HISTORY_END, 0u32.to_le_bytes().to_vec()));
         }
+    }
+
+    #[test]
+    fn behind_a_full_screen_app_the_attach_does_not_copy_the_history() {
+        let mut t = Terminal::new(100, 30, 256 << 20);
+        for i in 0..100_000 {
+            t.write(format!("\x1b[3{}mline {i} {}\x1b[0m\r\n", i % 7 + 1, "x".repeat(80)).as_bytes());
+        }
+        t.write(b"\x1b[?1049hvim");
+        let copy = std::time::Instant::now();
+        let full = Terminal::restore(&t.snapshot().unwrap(), usize::MAX).unwrap();
+        let copy = copy.elapsed();
+        let attach = std::time::Instant::now();
+        let paint = t.paint(0);
+        let (mut feed, n) = Feed::start(&t, 2000);
+        let attach = attach.elapsed();
+        assert!(attach * 4 < copy, "attach {attach:?} must not scale with the history (a copy takes {copy:?})");
+        assert_eq!(n, 2000);
+        assert!(paint.len() < 64 * 1024);
+        drop(full);
+        // The copy comes after READY, off the attach path, and the lines are right.
+        let got = lines(&drain(&mut feed, &t));
+        let want: Vec<String> = (97_971..=99_970).map(|i| format!("line {i} {}", "x".repeat(80))).collect();
+        assert_eq!(got.len(), 2000);
+        assert_eq!(got.last(), want.last());
+        assert_eq!(got.first(), want.first());
+
+        // The app left before the copy was taken: the history ends at once, saying so.
+        let (mut feed, n) = Feed::start(&t, 10);
+        assert_eq!(n, 10);
+        t.write(b"\x1b[?1049lback\r\n");
+        assert_eq!(drain(&mut feed, &t), [(wire::HISTORY_END, 0u32.to_le_bytes().to_vec())]);
     }
 }
