@@ -1,6 +1,6 @@
 # Maintainer: Patrick Aljord <patcito@gmail.com>
 pkgname=regina-core
-pkgver=0.1.25
+pkgver=0.1.26
 pkgrel=1
 pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / hc)"
 arch=('x86_64')
