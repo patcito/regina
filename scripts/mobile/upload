@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Uploads a built Regina app to its own EAS project (slug `regina`, separate
+# from every other app), either as a shareable internal build or as a store
+# submission.
+#
+#   scripts/mobile/upload ios mobile/dist/ios/regina-...-signed.ipa      # eas upload: a share link
+#   scripts/mobile/upload android mobile/dist/android/regina-....apk
+#   scripts/mobile/upload ios <signed.ipa> --submit        # eas submit: TestFlight
+#   scripts/mobile/upload android <app.aab> --submit       # eas submit: Play (internal track)
+#   scripts/mobile/upload <platform> <file> --dry-run      # check inputs, print the command
+#
+# Environment:
+#   EXPO_TOKEN                     an Expo access token for the account owning the project
+#   REGINA_EAS_PROJECT_ID          the EAS project id of the `regina` project
+#   REGINA_EAS_OWNER               the Expo account or organisation that owns it
+#   REGINA_ASC_APP_ID              --submit ios: the App Store Connect app id (ascAppId)
+#   REGINA_PLAY_SERVICE_ACCOUNT    --submit android: path to the Play service account JSON
+#   EAS_CLI                        the eas command (default: bunx --bun eas-cli@27.11.0)
+#
+# Nothing here creates the EAS project, credentials or store records: those are
+# made once by a person, then named through the variables above. The Expo
+# config EAS needs is generated in a temporary directory for each run.
+set -euo pipefail
+# shellcheck source=scripts/mobile/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+PLATFORM="${1:-}"
+case "$PLATFORM" in
+  android|ios) shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; die "name the platform: android or ios" ;;
+esac
+FILE=""
+SUBMIT=0
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --submit) SUBMIT=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) [ -z "$FILE" ] || die "one file at a time"; FILE="$1"; shift ;;
+  esac
+done
+[ -n "$FILE" ] || die "name the build file"
+[ -f "$FILE" ] || die "$FILE does not exist"
+FILE="$(cd "$(dirname "$FILE")" && pwd)/$(basename "$FILE")"
+
+case "$PLATFORM:$FILE" in
+  ios:*.ipa) ;;
+  android:*.apk) [ "$SUBMIT" = 0 ] || die "Play takes an .aab: build-native android --bundle" ;;
+  android:*.aab) ;;
+  *) die "$FILE is not an $([ "$PLATFORM" = ios ] && echo .ipa || echo '.apk or .aab')" ;;
+esac
+if [ "$PLATFORM" = ios ] && [ "$SUBMIT" = 1 ]; then
+  case "$FILE" in *-signed.ipa) ;; *) die "submit a signed .ipa (scripts/mobile/sign-ios writes <name>-signed.ipa)" ;; esac
+fi
+
+need_env EXPO_TOKEN REGINA_EAS_PROJECT_ID REGINA_EAS_OWNER
+if [ "$SUBMIT" = 1 ]; then
+  case "$PLATFORM" in
+    ios) need_env REGINA_ASC_APP_ID ;;
+    android) need_file REGINA_PLAY_SERVICE_ACCOUNT ;;
+  esac
+fi
+
+read -r -a EAS <<<"${EAS_CLI:-bunx --bun eas-cli@27.11.0}"
+
+# EAS reads the project from an Expo config and eas.json in the working
+# directory; Regina's live in a throwaway directory, never in the repo.
+CONF="$(mktemp -d "${TMPDIR:-/tmp}/regina-eas.XXXXXX")"
+trap 'rm -rf -- "$CONF"' EXIT
+cat >"$CONF/app.json" <<JSON
+{
+  "expo": {
+    "name": "Regina",
+    "slug": "$EAS_SLUG",
+    "owner": "$REGINA_EAS_OWNER",
+    "ios": { "bundleIdentifier": "$APP_ID" },
+    "android": { "package": "$APP_ID" },
+    "extra": { "eas": { "projectId": "$REGINA_EAS_PROJECT_ID" } }
+  }
+}
+JSON
+cat >"$CONF/eas.json" <<JSON
+{
+  "cli": { "appVersionSource": "local" },
+  "submit": {
+    "production": {
+      "ios": { "ascAppId": "${REGINA_ASC_APP_ID:-}" },
+      "android": { "serviceAccountKeyPath": "${REGINA_PLAY_SERVICE_ACCOUNT:-}", "track": "internal" }
+    }
+  }
+}
+JSON
+
+if [ "$SUBMIT" = 1 ]; then
+  cmd=("${EAS[@]}" submit --platform "$PLATFORM" --profile production --path "$FILE" --non-interactive --wait)
+else
+  cmd=("${EAS[@]}" upload --platform "$PLATFORM" --build-path "$FILE" --non-interactive --json)
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "dry-run: project $REGINA_EAS_OWNER/$EAS_SLUG ($REGINA_EAS_PROJECT_ID)"
+  echo "dry-run: (cd <generated config> && EXPO_TOKEN=*** ${cmd[*]})"
+  exit 0
+fi
+
+note "${cmd[*]}"
+(cd "$CONF" && EXPO_TOKEN="$EXPO_TOKEN" "${cmd[@]}")

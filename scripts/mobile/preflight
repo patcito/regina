@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Checks that this machine can build the Regina mobile apps before a build
+# starts, and names every missing piece at once.
+#
+#   scripts/mobile/preflight                    # android and ios
+#   scripts/mobile/preflight --platform android
+#   scripts/mobile/preflight --platform ios
+#   scripts/mobile/preflight --skip-exact-check # only Regina's own checks
+#
+# Checks: free disk (REGINA_MIN_FREE_GB, default 25), the shared build lock
+# (/tmp/exact-rust-build.lock) not held, bun, rustup and the Rust targets, the
+# Exact SDK at the pin in mobile/EXACT_SDK_PIN with its app shim, the
+# libghostty-vt libraries for each target (verified by build-mobile-libs.sh),
+# and per platform: ANDROID_HOME (or REGINA_ANDROID_HOME) with the SDK platform Exact pins, an NDK,
+# JAVA_HOME; EXACT_APPLE_SDK and rcodesign for iOS. Last, Exact's own
+# `setup --check --platform <p>` is run, which is authoritative.
+#
+# Exit status 0 when everything is ready, 1 otherwise. Nothing is installed.
+set -euo pipefail
+# shellcheck source=scripts/mobile/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+PLATFORMS=(android ios)
+EXACT_CHECK=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --platform) [ "$#" -ge 2 ] || die "--platform needs android or ios"; PLATFORMS=("$2"); shift 2 ;;
+    --platform=*) PLATFORMS=("${1#*=}"); shift ;;
+    --skip-exact-check) EXACT_CHECK=0; shift ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+for p in "${PLATFORMS[@]}"; do
+  case "$p" in android|ios) ;; *) die "unknown platform: $p (android or ios)" ;; esac
+done
+
+problems=0
+ok() { printf 'ok       %s\n' "$*"; }
+bad() { printf 'MISSING  %s\n' "$*"; problems=$((problems + 1)); }
+
+# Disk and lock first: they are what other builds on a shared machine need.
+gb="$(free_gb "$ROOT")"
+if [ "$gb" -ge "$MIN_FREE_GB" ]; then ok "disk: ${gb} GB free (need ${MIN_FREE_GB})"; else bad "disk: ${gb} GB free on $(df -P "$ROOT" | awk 'NR==2{print $6}'), need ${MIN_FREE_GB} GB"; fi
+
+if [ -n "${REGINA_LOCK_HELD:-}" ]; then
+  ok "build lock: held by the build that runs this preflight"
+elif command -v flock >/dev/null 2>&1; then
+  if flock -n "$BUILD_LOCK" true 2>/dev/null; then ok "build lock: $BUILD_LOCK is free"
+  else bad "build lock: $BUILD_LOCK is held by another build (build-native waits for it; preflight only reports)"; fi
+else
+  bad "flock: not installed (util-linux); builds serialise on $BUILD_LOCK"
+fi
+
+if command -v bun >/dev/null 2>&1; then ok "bun: $(bun --version)"; else bad "bun: not on PATH (https://bun.sh)"; fi
+if command -v rustup >/dev/null 2>&1; then
+  ok "rustup: $(rustup --version 2>/dev/null | head -1)"
+  installed="$(rustup target list --installed 2>/dev/null || true)"
+  for p in "${PLATFORMS[@]}"; do
+    case "$p" in
+      android) want=(aarch64-linux-android) ;;
+      ios) want=(aarch64-apple-ios) ;;
+    esac
+    for t in "${want[@]}"; do
+      if grep -qx "$t" <<<"$installed"; then ok "rust target $t"; else bad "rust target $t: rustup target add $t"; fi
+    done
+  done
+else
+  bad "rustup: not on PATH (https://rustup.rs)"
+fi
+
+pin="$("$ROOT/scripts/mobile/fetch-exact" --print-pin)"
+sdk="$APP_DIR/.vendor/exact"
+if [ -d "$sdk/.git" ]; then
+  have="$(git -C "$sdk" rev-parse HEAD 2>/dev/null || true)"
+  if [ "$have" = "$pin" ]; then ok "exact sdk: $pin"; else bad "exact sdk: at ${have:-?}, pin is $pin (scripts/mobile/fetch-exact)"; fi
+else
+  bad "exact sdk: $sdk is missing (scripts/mobile/fetch-exact)"
+fi
+if [ -x "$APP_DIR/exact.mjs" ]; then ok "app shim: mobile/regina/exact.mjs"; else bad "app shim: mobile/regina/exact.mjs is missing (scripts/mobile/fetch-exact)"; fi
+
+lib_targets=(host)
+for p in "${PLATFORMS[@]}"; do
+  case "$p" in
+    android) lib_targets+=(android-arm64) ;;
+    ios) lib_targets+=(ios-arm64) ;;
+  esac
+done
+if "$ROOT/scripts/build-mobile-libs.sh" --verify-only --target "$(IFS=,; echo "${lib_targets[*]}")" >/tmp/regina-preflight-libs.$$ 2>&1; then
+  ok "libghostty-vt: ${lib_targets[*]} built and verified"
+else
+  bad "libghostty-vt: not built or not verified for ${lib_targets[*]} (scripts/build-mobile-libs.sh --target $(IFS=,; echo "${lib_targets[*]}")):"
+  sed 's/^/           /' /tmp/regina-preflight-libs.$$ | grep -E 'FAIL|missing' || true
+fi
+rm -f "/tmp/regina-preflight-libs.$$"
+
+for p in "${PLATFORMS[@]}"; do
+  case "$p" in
+    android)
+      if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME" ]; then
+        ok "ANDROID_HOME: $ANDROID_HOME"
+        if ls -d "$ANDROID_HOME"/ndk/*/ >/dev/null 2>&1 || [ -n "${ANDROID_NDK_HOME:-}" ]; then ok "android ndk"; else bad "android ndk: none under $ANDROID_HOME/ndk"; fi
+      else
+        bad "ANDROID_HOME: not set or not a directory"
+      fi
+      if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then ok "JAVA_HOME: $JAVA_HOME"
+      else bad "JAVA_HOME: not set to a JDK 17+ (needs bin/javac)"; fi
+      ;;
+    ios)
+      if [ -n "${EXACT_APPLE_SDK:-}" ] && [ -d "$EXACT_APPLE_SDK" ]; then ok "EXACT_APPLE_SDK: $EXACT_APPLE_SDK"
+      elif [ "$(uname -s)" = Darwin ]; then ok "EXACT_APPLE_SDK: not needed on macOS (Xcode)"
+      else bad "EXACT_APPLE_SDK: set it to a darwin.artifactbundle (Exact's scripts/fetch-sdk.sh makes one)"; fi
+      signer="${RCODESIGN:-$(command -v rcodesign || true)}"
+      [ -n "$signer" ] || [ ! -x "$HOME/.local/bin/rcodesign" ] || signer="$HOME/.local/bin/rcodesign"
+      if [ -n "$signer" ] && [ -x "$signer" ]; then
+        ok "rcodesign: $signer"
+        # Exact's own check below looks for it too.
+        export EXACT_APPLE_CODESIGN="$signer"
+      else bad "rcodesign: not on PATH (apple-codesign 0.29.0; RCODESIGN names it)"; fi
+      ;;
+  esac
+done
+
+if [ "$EXACT_CHECK" = 1 ] && [ -x "$APP_DIR/exact.mjs" ] && command -v bun >/dev/null 2>&1; then
+  for p in "${PLATFORMS[@]}"; do
+    extra=()
+    [ "$p" = ios ] && extra=(--device)
+    note "exact setup --check --platform $p ${extra[*]}"
+    if (cd "$APP_DIR" && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs setup --check --platform "$p" "${extra[@]}"); then
+      ok "exact setup --check --platform $p"
+    else
+      bad "exact setup --check --platform $p (see its lines above)"
+    fi
+  done
+fi
+
+echo
+if [ "$problems" -gt 0 ]; then
+  echo "preflight: $problems problem(s); nothing was built"
+  exit 1
+fi
+echo "preflight: ready for ${PLATFORMS[*]}"

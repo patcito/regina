@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Signs an unsigned Regina .ipa (from `build-native ios`) on Linux with
+# rcodesign, embeds the provisioning profile, and verifies the result.
+#
+#   scripts/mobile/sign-ios mobile/dist/ios/regina-0.1.0-1-<sha>.ipa
+#   scripts/mobile/sign-ios <unsigned.ipa> --out <signed.ipa>
+#   scripts/mobile/sign-ios <unsigned.ipa> --dry-run   # check inputs, print the steps
+#   scripts/mobile/sign-ios --verify <signed.ipa>      # only the verification
+#
+# Environment (nothing is stored in the repo; every path is yours):
+#   REGINA_IOS_P12                 the distribution (or development) certificate + key, .p12
+#   REGINA_IOS_P12_PASSWORD_FILE   a file holding the .p12 password
+#   REGINA_IOS_PROFILE             the .mobileprovision for com.patcito.regina
+#                                  (or com.patcito.regina.dev for the dev variant)
+#   REGINA_IOS_ENTITLEMENTS        optional entitlements plist; by default the
+#                                  profile's own Entitlements dictionary is used
+#   RCODESIGN                      rcodesign (default: PATH, then ~/.local/bin)
+#
+# Output: <input without .ipa>-signed.ipa unless --out is given.
+# Verification (also run after signing): the app's executable is a Mach-O
+# arm64 for platform ios; Payload/<App>.app/embedded.mobileprovision is the
+# profile byte for byte; the profile's application-identifier is
+# <team>.<CFBundleIdentifier>; the signature carries entitlements with that
+# application-identifier; the profile has not expired.
+set -euo pipefail
+# shellcheck source=scripts/mobile/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+IPA=""
+OUT=""
+DRY_RUN=0
+VERIFY_ONLY=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) [ "$#" -ge 2 ] || die "--out needs a path"; OUT="$2"; shift 2 ;;
+    --out=*) OUT="${1#*=}"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --verify) VERIFY_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) [ -z "$IPA" ] || die "one .ipa at a time"; IPA="$1"; shift ;;
+  esac
+done
+[ -n "$IPA" ] || { usage >&2; die "name the .ipa"; }
+[ -f "$IPA" ] || die "$IPA does not exist"
+IPA="$(cd "$(dirname "$IPA")" && pwd)/$(basename "$IPA")"
+[ -n "$OUT" ] || OUT="${IPA%.ipa}-signed.ipa"
+
+RCODESIGN="${RCODESIGN:-$(command -v rcodesign || true)}"
+[ -n "$RCODESIGN" ] || [ ! -x "$HOME/.local/bin/rcodesign" ] || RCODESIGN="$HOME/.local/bin/rcodesign"
+for tool in unzip zip file openssl; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+[ -n "$RCODESIGN" ] && [ -x "$RCODESIGN" ] || die "rcodesign not found: set RCODESIGN or put it on PATH (apple-codesign 0.29.0)"
+OBJDUMP="$(command -v llvm-objdump || true)"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/regina-sign.XXXXXX")"
+trap 'rm -rf -- "$WORK"' EXIT
+
+# The profile is CMS-signed XML; openssl unwraps it without trusting it (the
+# point here is reading it, Apple checks the chain at install).
+profile_xml() { openssl smime -inform der -verify -noverify -in "$1" 2>/dev/null || openssl cms -inform der -verify -noverify -in "$1" 2>/dev/null; }
+# The <string> after <key>$2</key> in XML plist $1 (first match).
+plist_string() { tr -d '\n\t' <"$1" | sed -n "s:.*<key>$2</key> *<string>\([^<]*\)</string>.*:\1:p" | head -1; }
+
+app_of() { # <unzipped dir> -> Payload/<App>.app
+  local app
+  app="$(find "$1/Payload" -mindepth 1 -maxdepth 1 -type d -name '*.app' | head -1)"
+  [ -n "$app" ] || die "no Payload/*.app in the .ipa"
+  printf '%s\n' "$app"
+}
+
+bundle_id_of() { # <App>.app -> CFBundleIdentifier (XML or binary Info.plist)
+  local plist="$1/Info.plist" id
+  [ -f "$plist" ] || die "$plist is missing"
+  if head -c 6 "$plist" | grep -q bplist; then
+    # A binary plist: ask rcodesign, which reads bundles natively.
+    id="$("$RCODESIGN" print-signature-info "$1" 2>/dev/null | sed -n 's/.*identifier: *\([A-Za-z0-9.-]*\).*/\1/p' | head -1)"
+  else
+    id="$(plist_string "$plist" CFBundleIdentifier)"
+  fi
+  [ -n "$id" ] || die "cannot read CFBundleIdentifier from $plist"
+  printf '%s\n' "$id"
+}
+
+verify() { # <signed .ipa> [<profile>]
+  local ipa="$1" profile="${2:-}" dir app exe id desc platform xml appid expiry fails=0
+  dir="$WORK/verify"; rm -rf -- "$dir"; mkdir -p "$dir"
+  unzip -q "$ipa" -d "$dir"
+  app="$(app_of "$dir")"
+  id="$(bundle_id_of "$app")"
+  exe="$app/$(plist_string "$app/Info.plist" CFBundleExecutable)"
+  [ -f "$exe" ] || exe="$app/$(basename "$app" .app)"
+  [ -f "$exe" ] || { echo "FAIL executable not found in $app"; return 1; }
+
+  desc="$(file -b "$exe")"
+  case "$desc" in *"Mach-O 64-bit"*arm64*) echo "ok   executable: $desc" ;; *) echo "FAIL executable is not Mach-O arm64: $desc"; fails=1 ;; esac
+  if [ -n "$OBJDUMP" ]; then
+    platform="$("$OBJDUMP" --macho --private-headers "$exe" | awk '/cmd LC_BUILD_VERSION/ { b = 1 } b && $1 == "platform" { print $2; exit }')"
+    [ "$platform" = ios ] && echo "ok   platform: ios" || { echo "FAIL platform: ${platform:-none}, expected ios"; fails=1; }
+  fi
+
+  if [ ! -f "$app/embedded.mobileprovision" ]; then
+    echo "FAIL no embedded.mobileprovision"; fails=1
+  else
+    if [ -n "$profile" ]; then
+      cmp -s "$profile" "$app/embedded.mobileprovision" && echo "ok   embedded profile is REGINA_IOS_PROFILE" || { echo "FAIL embedded profile differs from REGINA_IOS_PROFILE"; fails=1; }
+    fi
+    xml="$WORK/profile.xml"
+    profile_xml "$app/embedded.mobileprovision" >"$xml" || { echo "FAIL cannot decode the embedded profile"; fails=1; }
+    appid="$(plist_string "$xml" application-identifier)"
+    case "$appid" in
+      *."$id") echo "ok   profile application-identifier $appid matches $id" ;;
+      *) echo "FAIL profile application-identifier '$appid' is not <team>.$id"; fails=1 ;;
+    esac
+    expiry="$(tr -d '\n\t' <"$xml" | sed -n 's:.*<key>ExpirationDate</key> *<date>\([^<]*\)</date>.*:\1:p')"
+    if [ -n "$expiry" ] && [ "$(date -u -d "$expiry" +%s 2>/dev/null || echo 0)" -gt "$(date -u +%s)" ]; then
+      echo "ok   profile valid until $expiry"
+    else
+      echo "FAIL profile expired or unreadable expiry ($expiry)"; fails=1
+    fi
+  fi
+
+  if "$RCODESIGN" print-signature-info "$app" >"$WORK/sig.txt" 2>&1; then
+    if grep -q "application-identifier" "$WORK/sig.txt" && grep -q -- "$id" "$WORK/sig.txt"; then
+      echo "ok   signature carries entitlements for $id"
+    else
+      echo "FAIL signature has no application-identifier entitlement for $id"; fails=1
+    fi
+  else
+    echo "FAIL rcodesign print-signature-info failed:"; sed 's/^/     /' "$WORK/sig.txt"; fails=1
+  fi
+  [ "$fails" = 0 ]
+}
+
+if [ "$VERIFY_ONLY" = 1 ]; then
+  verify "$IPA" "${REGINA_IOS_PROFILE:-}"
+  exit $?
+fi
+
+need_file REGINA_IOS_P12 REGINA_IOS_P12_PASSWORD_FILE REGINA_IOS_PROFILE
+[ -z "${REGINA_IOS_ENTITLEMENTS:-}" ] || need_file REGINA_IOS_ENTITLEMENTS
+
+if [ "$DRY_RUN" = 1 ]; then
+  cat <<STEPS
+dry-run: unzip $IPA
+dry-run: copy \$REGINA_IOS_PROFILE to Payload/<App>.app/embedded.mobileprovision
+dry-run: entitlements from ${REGINA_IOS_ENTITLEMENTS:-the Entitlements dictionary of the profile}
+dry-run: $RCODESIGN sign --config-file /dev/null --timestamp-url none --p12-file \$REGINA_IOS_P12 --p12-password-file \$REGINA_IOS_P12_PASSWORD_FILE --entitlements-xml-file main:<entitlements> Payload/<App>.app
+dry-run: zip -qry -X $OUT Payload
+dry-run: verify $OUT
+STEPS
+  exit 0
+fi
+
+note "unpacking $IPA"
+mkdir -p "$WORK/ipa"
+unzip -q "$IPA" -d "$WORK/ipa"
+APP="$(app_of "$WORK/ipa")"
+APP_NAME="$(basename "$APP" .app)"
+BUNDLE_ID="$(bundle_id_of "$APP")"
+case "$BUNDLE_ID" in "$APP_ID"|"$APP_ID".dev) ;; *) die "$IPA is $BUNDLE_ID, not Regina ($APP_ID or $APP_ID.dev)" ;; esac
+
+profile_xml "$REGINA_IOS_PROFILE" >"$WORK/profile.xml" || die "cannot decode $REGINA_IOS_PROFILE (is it a .mobileprovision?)"
+PROFILE_APPID="$(plist_string "$WORK/profile.xml" application-identifier)"
+case "$PROFILE_APPID" in *."$BUNDLE_ID") ;; *) die "REGINA_IOS_PROFILE is for '$PROFILE_APPID', the app is $BUNDLE_ID" ;; esac
+
+ENTITLEMENTS="${REGINA_IOS_ENTITLEMENTS:-$WORK/entitlements.plist}"
+if [ -z "${REGINA_IOS_ENTITLEMENTS:-}" ]; then
+  # The profile's <key>Entitlements</key><dict>...</dict>, as its own plist.
+  {
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n'
+    awk '/<key>Entitlements<\/key>/ { on = 1; next } on && /<dict>/ { depth++ } on && depth > 0 { print } on && /<\/dict>/ { depth--; if (depth == 0) exit }' "$WORK/profile.xml"
+    printf '</plist>\n'
+  } >"$ENTITLEMENTS"
+  grep -q "application-identifier" "$ENTITLEMENTS" || die "the profile has no Entitlements dictionary; set REGINA_IOS_ENTITLEMENTS"
+fi
+
+cp -f "$REGINA_IOS_PROFILE" "$APP/embedded.mobileprovision"
+note "signing $APP_NAME.app ($BUNDLE_ID)"
+(cd "$WORK/ipa" && "$RCODESIGN" sign --config-file /dev/null --timestamp-url none \
+  --p12-file "$REGINA_IOS_P12" --p12-password-file "$REGINA_IOS_P12_PASSWORD_FILE" \
+  --entitlements-xml-file "main:$ENTITLEMENTS" "Payload/$APP_NAME.app")
+rm -f "$OUT"
+(cd "$WORK/ipa" && zip -qry -X "$OUT" Payload)
+
+note "verifying $OUT"
+verify "$OUT" "$REGINA_IOS_PROFILE" || die "verification failed; $OUT is not fit to upload"
+echo "$OUT"
