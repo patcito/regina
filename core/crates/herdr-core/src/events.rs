@@ -146,6 +146,12 @@ impl Core {
         st.events.subs.retain(|s| !matches!(&s.sink, Sink::Waiter(w) if w.same_channel(tx)));
     }
 
+    /// Whether anyone outside the core hears terminal facts: polled facts
+    /// (`ports`) are only looked for then.
+    pub fn watched(&self, st: &State) -> bool {
+        st.events.subs.iter().any(|s| !matches!(s.sink, Sink::Waiter(_)) && s.filter.wants_terminals())
+    }
+
     pub fn subscribed(&self, st: &State, conn: &Arc<Conn>, channel: u32) -> bool {
         st.events
             .subs

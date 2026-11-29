@@ -34,6 +34,7 @@ Talk to programs
   wait <t>                    wait until it stops working (--output X: until it prints X,
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
+  ports <t>                   ports its programs listen on, with the process (--udp)
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -443,6 +444,22 @@ Arguments:
 
 Options:
       --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc ports
+
+```text
+The ports a terminal's programs listen on, with the process holding each
+
+Usage: hc ports [OPTIONS] [TERMINAL]
+
+Arguments:
+  [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
+
+Options:
+      --json  JSON output even in a terminal
+      --udp   Also bound UDP sockets that are not connected anywhere
   -h, --help  Print help
 ```
 

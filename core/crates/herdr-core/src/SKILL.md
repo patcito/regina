@@ -236,6 +236,23 @@ text rewriting needed: only the edit travels.
 Remote paths start at that machine's home unless you set `--cwd`; local
 paths start at your current folder. Prefer explicit paths for remote work.
 
+### Ports a terminal listens on
+
+```sh
+hc ports t3          # tcp 127.0.0.1:5173  4242 node
+hc ports vps/t3      # same on another machine
+hc ports t3 --udp    # also bound UDP sockets
+```
+
+It lists TCP sockets in LISTEN held by the terminal's programs (its root
+program, everything it started, their children) with the pid and process name
+holding each. Linux and macOS; Windows answers `unsupported`. While anything
+subscribes to events, a `ports` event follows each change, about every 2 s:
+`data` has `ports` (all now), `added` and `removed`, each entry naming the pid
+and process that opened or closed it. To wait for a dev server instead of
+sleeping: follow `hc events --terminal t3` until a `ports` event adds the port,
+or poll `hc ports t3`.
+
 ## Status, recovery, and cleanup
 
 - State is `live` or `finished`. Status comes from the program's OSC 7501

@@ -509,6 +509,42 @@
         ],
         "type": "object"
       },
+      "Listener": {
+        "description": "One listening socket and the process holding it.",
+        "properties": {
+          "address": {
+            "description": "The local address it listens on as the OS reports it (`127.0.0.1`,\n`0.0.0.0`, `::`; macOS `*` for any).",
+            "type": "string"
+          },
+          "pid": {
+            "description": "The process holding the socket.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process": {
+            "description": "Its name as the OS has it (`node`, `python3`).",
+            "type": "string"
+          },
+          "proto": {
+            "description": "`tcp`, or `udp` (only with `udp`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proto",
+          "address",
+          "port",
+          "pid",
+          "process"
+        ],
+        "type": "object"
+      },
       "LoginSession": {
         "description": "The OS login a process inherited, rather than text restored from its environment.",
         "properties": {
@@ -726,6 +762,21 @@
           "host",
           "version",
           "state"
+        ],
+        "type": "object"
+      },
+      "PortsResult": {
+        "properties": {
+          "ports": {
+            "description": "Sorted by protocol, address and port.",
+            "items": {
+              "$ref": "#/components/schemas/Listener"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ports"
         ],
         "type": "object"
       },
@@ -3438,6 +3489,75 @@
       }
     },
     {
+      "description": "The sockets a live terminal's programs listen on (its root program, everything carrying its token, their descendants): TCP in LISTEN, with `udp` also unconnected UDP, each with the pid and process name holding it. A `ports` event follows each change while anyone subscribes. Linux and macOS.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unsupported"
+          },
+          "message": "unsupported"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.ports",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Also bound UDP sockets that are not connected anywhere.",
+          "name": "udp",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Also bound UDP sockets that are not connected anywhere.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PortsResult"
+        }
+      }
+    },
+    {
       "description": "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",
       "errors": [
         {
@@ -4064,7 +4184,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,

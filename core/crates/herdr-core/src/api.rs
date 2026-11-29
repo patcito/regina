@@ -139,6 +139,9 @@ methods! { Ctx<'_>;
     "terminal.put_abort" => terminal_put_abort, PutTransferParams => Empty,
         "Between cores: give up a put; what came is removed. Also happens when its connection or terminal goes.",
         errors ["invalid_params", "unavailable", "needs_framed"];
+    "terminal.ports" => crate::ports::terminal_ports, crate::ports::PortsParams => crate::ports::PortsResult,
+        "The sockets a live terminal's programs listen on (its root program, everything carrying its token, their descendants): TCP in LISTEN, with `udp` also unconnected UDP, each with the pid and process name holding it. A `ports` event follows each change while anyone subscribes. Linux and macOS.",
+        errors ["not_found", "machine_unknown", "finished", "unsupported", "unavailable"];
     "machine.exec" => machine_exec, ExecParams => ExecResult,
         "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",
         errors ["invalid_params", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
@@ -158,7 +161,7 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
@@ -184,12 +187,12 @@ fn version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
 
-fn resolve(core: &Core, address: &str) -> Result<u32, RpcError> {
+pub(crate) fn resolve(core: &Core, address: &str) -> Result<u32, RpcError> {
     let local = crate::addr::local(address, &core.info.id, &core.info.name)?;
     core.lock().reg.resolve(local)
 }
 
-fn record(core: &Core, id: u32) -> Result<Terminal, RpcError> {
+pub(crate) fn record(core: &Core, id: u32) -> Result<Terminal, RpcError> {
     core.lock().reg.terminals.get(&id).cloned().ok_or_else(|| {
         RpcError::new("not_found", format!("{} was removed", crate::terminals::address(id)), "see `hc ls --all`")
     })

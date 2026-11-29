@@ -5,6 +5,9 @@
 mod session;
 pub use session::{LoginSession, holder_current};
 
+mod ports;
+pub use ports::listening;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

@@ -159,6 +159,27 @@ pub(super) fn short(t: &Value) -> Value {
     Value::Object(out)
 }
 
+/// `hc ports`: one line per socket, or a word when there are none.
+pub(super) fn ports_table(r: &Value) -> String {
+    let rows: Vec<String> = r["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            let at = l["address"].as_str().unwrap_or("?");
+            let at = if at.contains(':') { format!("[{at}]") } else { at.to_string() };
+            format!(
+                "{} {at}:{}  {} {}",
+                l["proto"].as_str().unwrap_or("?"),
+                l["port"],
+                l["pid"],
+                l["process"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    if rows.is_empty() { "nothing listening".into() } else { rows.join("\n") }
+}
+
 pub(super) fn describe_wait(r: &Value) -> String {
     let t = r["terminal"].as_str().unwrap_or("?");
     let mut lines: Vec<String> = r["children"].as_array().into_iter().flatten().map(describe_wait).collect();

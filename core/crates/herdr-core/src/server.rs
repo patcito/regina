@@ -87,6 +87,7 @@ pub fn serve() -> io::Result<()> {
         crate::remote::start_all(&core);
         bind_remote_listeners(&core, &core.settings()).await;
         tokio::spawn(core.clone().watch_foreground());
+        tokio::spawn(core.clone().watch_ports());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
         let term = platform::termination();
