@@ -132,6 +132,52 @@
         ],
         "type": "object"
       },
+      "CompleteEntry": {
+        "properties": {
+          "kind": {
+            "description": "`dir`, `file`, or `link` (a symbolic link, whatever it points at).",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "CompleteResult": {
+        "properties": {
+          "cwd": {
+            "description": "The foreground shell's working directory now.",
+            "type": "string"
+          },
+          "dir": {
+            "description": "The word's directory part as typed (`\"\"` for the working directory), ending in `/`.",
+            "type": "string"
+          },
+          "entries": {
+            "description": "Entries of that directory whose names start with the word's last\ncomponent, sorted by name; never `.` or `..`.",
+            "items": {
+              "$ref": "#/components/schemas/CompleteEntry"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "More entries matched than `entries` holds.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cwd",
+          "dir",
+          "entries",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "CoreInfo": {
         "properties": {
           "id": {
@@ -4945,6 +4991,61 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "File names a shell's filename completion would consider for `word`: the entries of the word's directory (relative to the foreground shell's working directory now, or absolute) whose names start with its last component, at most 512. Only while a shell is in the foreground. The desktop app prefetches them to draw a Tab before the shell answers.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.complete",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The word being completed, as typed: relative to the shell's working\ndirectory, or absolute. Its directory part names the directory listed.",
+          "name": "word",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The word being completed, as typed: relative to the shell's working\ndirectory, or absolute. Its directory part names the directory listed.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CompleteResult"
         }
       }
     },

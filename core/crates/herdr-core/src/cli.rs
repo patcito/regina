@@ -1027,7 +1027,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("forward rm", "forward.rm"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores.
+/// pieces of a put between cores, and the desktop app's completion prefetch.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -1038,6 +1038,7 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_abort",
     "file.write_bytes",
     "tunnel.open",
+    "terminal.complete",
 ];
 
 #[cfg(test)]

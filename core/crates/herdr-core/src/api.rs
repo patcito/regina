@@ -164,6 +164,9 @@ methods! { Ctx<'_>;
     "terminal.put_abort" => terminal_put_abort, PutTransferParams => Empty,
         "Between cores: give up a put; what came is removed. Also happens when its connection or terminal goes.",
         errors ["invalid_params", "unavailable", "needs_framed"];
+    "terminal.complete" => crate::complete::terminal_complete, crate::complete::CompleteParams => crate::complete::CompleteResult,
+        "File names a shell's filename completion would consider for `word`: the entries of the word's directory (relative to the foreground shell's working directory now, or absolute) whose names start with its last component, at most 512. Only while a shell is in the foreground. The desktop app prefetches them to draw a Tab before the shell answers.",
+        errors ["not_found", "machine_unknown", "unavailable"];
     "terminal.ports" => crate::ports::terminal_ports, crate::ports::PortsParams => crate::ports::PortsResult,
         "The sockets a live terminal's programs listen on (its root program, everything carrying its token, their descendants): TCP in LISTEN, with `udp` also unconnected UDP, each with the pid and process name holding it. A `ports` event follows each change while anyone subscribes. Linux and macOS.",
         errors ["not_found", "machine_unknown", "finished", "unsupported", "unavailable"];

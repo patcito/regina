@@ -21,6 +21,7 @@ pub(crate) const ON_A_TERMINAL: &[&str] = &[
     "terminal.wait",
     "terminal.put",
     "terminal.ports",
+    "terminal.complete",
 ];
 
 /// Where a call goes when it isn't here.

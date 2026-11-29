@@ -869,8 +869,33 @@ impl TerminalView {
         if showing || g.predictor.is_showing() {
             cx.notify();
         }
+        let wanted = g.predictor.listing_wanted().map(|dir| (dir, g.core.clone()));
         drop(g);
+        if let Some((dir, core)) = wanted {
+            self.fetch_listing(core, dir, cx);
+        }
         self.arm_prediction_expiry(cx);
+    }
+
+    /// Asks the remote core for the directory a Tab may complete in, ahead of the Tab.
+    fn fetch_listing(&mut self, core: Arc<Core>, dir: String, cx: &mut Context<Self>) {
+        let address = self.address.clone();
+        cx.spawn(async move |this, cx| {
+            let params = serde_json::json!({"terminal": address, "word": dir});
+            let answer = cx
+                .background_executor()
+                .spawn(async move { core.call_timeout("terminal.complete", params, Duration::from_secs(5)) })
+                .await;
+            let _ = this.update(cx, |this, _| {
+                let predictor = &mut this.grid.borrow_mut().predictor;
+                match answer {
+                    Ok(r) => predictor.listing(dir, crate::echo_predict::parse_listing(&r)),
+                    Err(e) if format!("{e:#}").contains("unknown method") => predictor.listing_unsupported(),
+                    Err(_) => predictor.listing(dir, None),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Wakes when the oldest unechoed prediction is overdue, so a lost echo never leaves it drawn.
