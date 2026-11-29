@@ -130,8 +130,8 @@ impl Core {
         // All under the state lock: no output lands between the paint and the history's anchor.
         let paint = first_paint(&st, id, if req.deferred_history { 0 } else { req.history });
         let ready = req.deferred_history.then(|| {
-            let screen = &st.screens[&id];
-            let (feed, lines) = history::Feed::start(screen, req.history);
+            let screen = st.screens.get(&id).expect("screen");
+            let (feed, lines) = history::Feed::start(&screen, req.history);
             let (cols, rows) = screen.size();
             (feed, crate::wire::encode(channel, crate::wire::READY, &crate::wire::encode_ready(cols, rows, lines)))
         });

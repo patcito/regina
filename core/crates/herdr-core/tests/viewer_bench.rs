@@ -66,6 +66,7 @@ fn memory_per_attached_viewer_after_its_first_paint() {
                     display: Display::default(),
                     resumed: false,
                     focused: false,
+                    deferred_history: false,
                 };
                 let channel = core.attach(&conn, id, req).unwrap();
                 (conn, channel)

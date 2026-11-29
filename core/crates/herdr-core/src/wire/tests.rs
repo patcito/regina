@@ -425,16 +425,16 @@ fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
     out.data(1, b"paint");
     out.pty_state(1, 3, 0);
     out.mark(1, encode(1, READY, &encode_ready(80, 24, 9)));
-    assert!(!out.history_room(1), "nothing before the reply");
+    assert!(!out.history_room(1, false), "nothing before the reply");
     out.control(encode(0, DATA, b"reply"));
     out.resume(1);
-    assert!(!out.history_room(1), "no history before READY");
+    assert!(!out.history_room(1, false), "no history before READY");
     let kinds = |out: &mut Outbox| std::iter::from_fn(|| out.next_frame()).map(|f| f[4]).collect::<Vec<_>>();
     assert_eq!(kinds(&mut out), [DATA, DATA, PTY_STATE, READY]);
-    assert!(out.history_room(1));
+    assert!(out.history_room(1, false));
     let chunk = |n: u8| encode(1, HISTORY, &encode_history(1, 80, &[n; 10]));
     out.history(1, chunk(1));
-    assert!(!out.history_room(1), "one chunk at a time");
+    assert!(!out.history_room(1, false), "one chunk at a time");
     out.data(1, &vec![b'x'; CHUNK * 2]);
     let first = out.next_frame().unwrap();
     assert_eq!(first[4], DATA, "live output first");
@@ -446,7 +446,7 @@ fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
         out.data(1, &vec![b'y'; CHUNK]);
         while out.next_frame().is_some() {}
     }
-    assert!(!out.history_room(1));
+    assert!(!out.history_room(1, false));
     out.history(1, chunk(2));
     assert!(out.next_frame().is_none());
     out.credit(1, 5);
@@ -455,6 +455,8 @@ fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
     out.credit(1, 5);
     assert_eq!(out.next_frame().unwrap()[4], HISTORY);
     assert_eq!(out.credit_left(1), 0, "charged its payload");
+    out.credit(1, 16);
+    assert_eq!(out.credit_left(1), 5, "repaid the 11-byte excess before restoring credit");
 }
 
 #[test]
@@ -507,4 +509,33 @@ fn a_viewer_that_got_everything_holds_no_buffer_until_more_comes() {
     assert!(out.held() > 0);
     assert_eq!(&out.next_frame().unwrap()[HEADER..], b"more");
     assert_eq!(out.held(), 0);
+}
+
+#[test]
+fn history_credit_is_conserved_through_a_relay_and_end_is_free() {
+    let mut out = Outbox::default();
+    out.open(1);
+    out.set_relayed(1, true);
+    let payload = encode_history(1, 80, &vec![b'x'; WINDOW]);
+    out.mark(1, encode(1, HISTORY, &payload));
+    assert_eq!(out.next_frame().unwrap()[4], HISTORY);
+    assert_eq!(out.credit_left(1), 0);
+    out.mark(1, encode(1, HISTORY_END, &1u32.to_le_bytes()));
+    assert_eq!(out.next_frame().unwrap()[4], HISTORY_END);
+    out.credit(1, payload.len());
+    assert_eq!(out.credit_left(1), WINDOW);
+
+    out.open(2);
+    out.history(2, encode(2, HISTORY, &payload));
+    assert_eq!(out.next_frame().unwrap()[4], HISTORY);
+    assert!(out.history_room(2, true));
+    out.resize(2, &[90, 0, 30, 0]);
+    out.history(2, encode(2, HISTORY_END, &1u32.to_le_bytes()));
+    assert_eq!(out.next_frame().unwrap()[4], HISTORY_END);
+    assert!(out.next_frame().is_none(), "an observer's resize still waits for paint credit");
+    out.credit(2, payload.len());
+    assert_eq!(out.credit_left(2), WINDOW);
+    out.data(2, b"paint");
+    assert_eq!(out.next_frame().unwrap()[4], RESIZE);
+    assert_eq!(out.next_frame().unwrap()[4], DATA);
 }

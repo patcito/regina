@@ -451,9 +451,24 @@ impl Stream {
         }
     }
 
-    /// Bytes to send, or a HISTORY frame free to go.
+    /// Whole HISTORY frames can exceed the remaining window. Repay that
+    /// excess before sending further credit-bearing output.
+    fn charge_history(&mut self, frame: &[u8]) {
+        if frame[4] == HISTORY {
+            let bytes = frame.len() - HEADER;
+            self.history_debt = bytes.saturating_sub(self.credit);
+            self.credit = self.credit.saturating_sub(bytes);
+        }
+    }
+
     fn has_output(&self) -> bool {
         !self.pending.is_empty() || (self.history.is_some() && self.marks.is_empty())
+    }
+
+    /// A completed feed may signal its end while waiting for a credit refund.
+    fn free_history_end(&self) -> bool {
+        self.credit == 0 && self.marks.is_empty()
+            && self.history.as_ref().is_some_and(|frame| frame[4] == HISTORY_END)
     }
 }
 
@@ -470,6 +485,7 @@ struct Stream {
     history_turn: bool,
     paused: bool,
     credit: usize,
+    history_debt: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
     ending: Option<Vec<u8>>,
     /// This channel is relayed to another core.
@@ -522,6 +538,7 @@ impl Outbox {
                 history_turn: false,
                 paused: false,
                 credit: WINDOW,
+                history_debt: 0,
                 ending: None,
                 relayed: false,
                 focused: false,
@@ -595,11 +612,11 @@ impl Outbox {
     }
 
     /// Whether `channel` can take its next HISTORY frame now: it is out of
-    /// the reply's way, past its marks, has credit and nothing queued.
-    pub fn history_room(&self, channel: u32) -> bool {
+    /// the reply's way, past its marks and has nothing queued. HISTORY_END needs no credit.
+    pub fn history_room(&self, channel: u32, finished: bool) -> bool {
         self.streams
             .get(&channel)
-            .is_some_and(|s| !s.paused && s.credit > 0 && s.marks.is_empty() && s.history.is_none())
+            .is_some_and(|s| !s.paused && (finished || s.credit > 0) && s.marks.is_empty() && s.history.is_none())
     }
 
     pub fn history(&mut self, channel: u32, frame: Vec<u8>) {
@@ -711,7 +728,9 @@ impl Outbox {
 
     pub fn credit(&mut self, channel: u32, bytes: usize) {
         if let Some(s) = self.streams.get_mut(&channel) {
-            s.credit = s.credit.saturating_add(bytes);
+            let repaid = bytes.min(s.history_debt);
+            s.history_debt -= repaid;
+            s.credit = s.credit.saturating_add(bytes - repaid);
         }
     }
 
@@ -750,12 +769,18 @@ impl Outbox {
         }
         if let Some(s) = self.streams.values_mut().find(|s| {
             !s.paused
-                && s.resizes.front().is_none_or(|(at, _)| *at > 0)
-                && s.pty_states.front().is_none_or(|(at, _, _)| *at > 0)
-                && !s.marks_wait
-                && s.marks.front().is_some_and(|(at, _)| *at == 0)
+                && (s.free_history_end()
+                    || (!s.marks_wait
+                        && s.marks.front().is_some_and(|(at, frame)| *at == 0 && (frame[4] != HISTORY || s.credit > 0))
+                        && s.resizes.front().is_none_or(|(at, _)| *at > 0)
+                        && s.pty_states.front().is_none_or(|(at, _, _)| *at > 0)))
         }) {
-            return s.marks.pop_front().map(|(_, frame)| frame);
+            if s.free_history_end() {
+                return s.history.take();
+            }
+            let (_, frame) = s.marks.pop_front()?;
+            s.charge_history(&frame);
+            return Some(frame);
         }
         if let Some((&channel, _)) = self.streams.iter().find(|(_, s)| {
             !s.paused && s.ending.is_some() && s.pending.is_empty() && s.pty_states.is_empty() && s.marks.is_empty()
@@ -795,7 +820,7 @@ impl Outbox {
         }
         if s.marks.is_empty() && (s.pending.is_empty() || s.history_turn) && s.history.is_some() {
             let frame = s.history.take().expect("history frame");
-            s.credit = s.credit.saturating_sub(frame.len() - HEADER);
+            s.charge_history(&frame);
             s.history_turn = false;
             if !s.focused {
                 s.last_sent = Some(now);

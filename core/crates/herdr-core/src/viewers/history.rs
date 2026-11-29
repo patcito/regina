@@ -81,6 +81,10 @@ impl Feed {
         (Feed { source, left: lines, sent: 0 }, lines)
     }
 
+    fn finished(&self) -> bool {
+        self.left == 0 || matches!(self.source, Source::Done)
+    }
+
     /// The next frame: a HISTORY chunk, or HISTORY_END once nothing more can come
     /// (all sent, the terminal is gone, or its rows were dropped meanwhile).
     /// None: a copy is still being decoded; `conn` is woken when it is done.
@@ -168,11 +172,11 @@ impl Core {
         for (id, vs) in viewers.iter_mut() {
             for v in vs.iter_mut().filter(|v| Arc::ptr_eq(&v.conn, conn)) {
                 let Some(feed) = v.history.as_mut() else { continue };
-                if !conn.outbox().history_room(v.channel) {
+                if !conn.outbox().history_room(v.channel, feed.finished()) {
                     waiting = true;
                     continue;
                 }
-                let Some((kind, payload)) = feed.next(screens.get(id), conn) else {
+                let Some((kind, payload)) = feed.next(screens.get(id).as_deref(), conn) else {
                     waiting = true;
                     continue;
                 };
