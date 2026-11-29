@@ -548,8 +548,45 @@ impl Terminal {
     /// for mouse reports (tracking mode and format); empty when its mode does not
     /// report this event (or it asked for none).
     pub fn encode_mouse(&self, m: Mouse, col: u16, row: u16) -> Vec<u8> {
-        let (cols, rows) = self.size();
-        let (cw, ch) = self.hooks.cell;
+        self.encode_mouse_on(m, col, row, self.size(), self.hooks.cell)
+    }
+
+    /// The program's mouse tracking mode (`x10`, `normal`, `button`, `any`; None when
+    /// off) and report format (`x10`, `utf8`, `sgr`, `urxvt`, `sgr_pixels`): the ones
+    /// the encoder uses, which are the last set in each group whatever other DEC
+    /// flags remain on. Libghostty exposes them only through the encoder, so they
+    /// are read back from what it encodes for probe events on a large grid.
+    pub fn mouse_mode(&self) -> (Option<&'static str>, &'static str) {
+        let (grid, cell) = ((1000, 1000), (10, 20));
+        let probe = |action, button, pressed, col| {
+            self.encode_mouse_on(Mouse { action, button, mods: 0, pressed }, col, 4, grid, cell)
+        };
+        // Near the corner, which every format can say.
+        let tracking = if !self.mouse_tracking() {
+            None
+        } else if !probe(MouseAction::Motion, None, false, 2).is_empty() {
+            Some("any")
+        } else if !probe(MouseAction::Motion, Some(1), true, 2).is_empty() {
+            Some("button")
+        } else if !probe(MouseAction::Release, Some(1), false, 2).is_empty() {
+            Some("normal")
+        } else {
+            Some("x10")
+        };
+        // A press at column 301: SGR says 301, SGR pixels 3001; UTF-8 needs two bytes
+        // for it where X10 cannot say it at all; urxvt is decimal without `<`.
+        let press = probe(MouseAction::Press, Some(1), false, 300);
+        let format = match press.strip_prefix(b"\x1b[") {
+            Some(rest) if rest.starts_with(b"<0;301;") => "sgr",
+            Some(rest) if rest.starts_with(b"<") => "sgr_pixels",
+            Some(rest) if rest.starts_with(b"M") && rest.len() > 4 => "utf8",
+            Some(rest) if rest.first().is_some_and(u8::is_ascii_digit) => "urxvt",
+            _ => "x10",
+        };
+        (tracking, format)
+    }
+
+    fn encode_mouse_on(&self, m: Mouse, col: u16, row: u16, (cols, rows): (u16, u16), (cw, ch): (u32, u32)) -> Vec<u8> {
         unsafe {
             let (mut enc, mut ev) = (ptr::null_mut(), ptr::null_mut());
             if ffi::ghostty_mouse_encoder_new(ptr::null(), &mut enc) != ffi::SUCCESS {

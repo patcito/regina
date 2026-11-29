@@ -61,3 +61,16 @@ fn releases_and_mouse_events_reach_programs_that_asked_and_are_refused_otherwise
     let (_, err) = s.err(&["mouse", &mouse, "down", "--at", "9999,1"]);
     assert_eq!(err["error"]["kind"], "invalid_params", "{err}");
 }
+
+#[test]
+fn a_program_that_switches_mouse_modes_gets_and_is_told_the_last_one() {
+    let mut s = Session::new();
+    s.env.push(("HC_QUIET_MS".into(), "0".into()));
+    // Any-event SGR first, then normal urxvt, never resetting the earlier flags.
+    let (t, log) = recorder(&s, "\\033[?1003h\\033[?1006h\\033[?1000h\\033[?1015h");
+    let r = s.json(&["mouse", &t, "down", "--at", "2,3"]);
+    assert_eq!((r["mode"].as_str(), r["format"].as_str()), (Some("normal"), Some("urxvt")), "{r}");
+    received(&log, b"\x1b[32;3;2M");
+    let (_, err) = s.err(&["mouse", &t, "move", "--at", "2,3"]);
+    assert!(err["error"]["message"].as_str().unwrap().contains("(normal) does not report move"), "{err}");
+}

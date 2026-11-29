@@ -90,21 +90,10 @@ pub fn encode(screen: &Screen, spec: &str) -> Result<Vec<u8>, RpcError> {
     if bytes.is_empty() { Err(bad()) } else { Ok(bytes) }
 }
 
-/// The program's mouse mode as people name it: `x10`, `normal`, `button`, `any`
-/// (most to least specific last wins), and its report format.
+/// The program's mouse mode as people name it (`x10`, `normal`, `button`, `any`;
+/// None when off) and its report format: what it would really receive.
 pub fn mouse_mode(screen: &Screen) -> (Option<&'static str>, &'static str) {
-    let tracking = [(9, "x10"), (1000, "normal"), (1002, "button"), (1003, "any")]
-        .into_iter()
-        .filter(|(m, _)| screen.dec_mode(*m))
-        .map(|(_, name)| name)
-        .next_back();
-    let format = [(1005, "utf8"), (1015, "urxvt"), (1006, "sgr"), (1016, "sgr_pixels")]
-        .into_iter()
-        .filter(|(m, _)| screen.dec_mode(*m))
-        .map(|(_, name)| name)
-        .next_back()
-        .unwrap_or("x10");
-    (tracking.filter(|_| screen.mouse_tracking()), format)
+    screen.mouse_mode()
 }
 
 /// A mouse event at `row,col` (from 1, as reports count): `move`, `down`, `up`,
@@ -274,6 +263,20 @@ mod tests {
         screen.write(b"\x1b[?1003h");
         assert_eq!(mouse_mode(&screen), (Some("any"), "sgr"));
         assert_eq!(mouse_at(&screen, "move", "24,80", None, &[]).unwrap(), "\x1b[<35;80;24M");
+
+        // Switching modes without resetting the old flags: the last set wins, as the
+        // program receives it, and so do the refusals.
+        screen.write(b"\x1b[?1000h\x1b[?1015h");
+        assert_eq!(mouse_mode(&screen), (Some("normal"), "urxvt"));
+        assert_eq!(mouse_at(&screen, "down", "5,10", None, &[]).unwrap(), "\x1b[32;10;5M");
+        let moved = mouse_at(&screen, "move", "5,10", None, &[]).unwrap_err();
+        assert!(moved.contains("(normal) does not report move"), "{moved}");
+        screen.write(b"\x1b[?1002h\x1b[?1005h");
+        assert_eq!(mouse_mode(&screen), (Some("button"), "utf8"));
+        screen.write(b"\x1b[?9h\x1b[?1016h");
+        assert_eq!(mouse_mode(&screen), (Some("x10"), "sgr_pixels"));
+        screen.write(b"\x1b[?1003h\x1b[?1006h");
+        assert_eq!(mouse_mode(&screen), (Some("any"), "sgr"));
 
         for (action, at, button, mods) in [
             ("hover", "1,1", None, &[][..]),
