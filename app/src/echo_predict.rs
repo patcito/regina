@@ -12,11 +12,12 @@
 //! readline's emacs mode (bash's default) whose result follows from the input
 //! line alone: Backspace / Ctrl+H, Delete / Ctrl+D (not on an empty line),
 //! Ctrl+W, Ctrl+U, Ctrl+K, Ctrl+T, Left / Right / Ctrl+B / Ctrl+F, Home / End /
-//! Ctrl+A / Ctrl+E, Alt+B / Alt+F, Alt+D, Alt+Backspace. In the kernel's own
+//! Ctrl+A / Ctrl+E, Alt+B / Alt+F, Alt+D, Alt+Backspace, Enter at the end of the line,
+//! and Up / Down through the history lines this terminal saw submitted. In the kernel's own
 //! line discipline (cooked mode) only characters, Backspace (DEL), Ctrl+W and
 //! Ctrl+U, which the kernel itself edits and echoes. Keys whose result depends
-//! on the remote program (Enter, Tab, Up / Down history, Ctrl+R, Ctrl+C, Ctrl+L,
-//! anything else) are sent as they are and end the prediction.
+//! on the remote program (Tab, history older than this attachment, Ctrl+R, Ctrl+C,
+//! Ctrl+L, anything else) are sent as they are and end the prediction.
 //!
 //! When it shows nothing early:
 //! - The terminal is local, the setting is off, or the core lacks `regina_echo`
@@ -74,6 +75,8 @@ pub const UNMATCHED_AFTER_ACK: Duration = Duration::from_millis(500);
 const MAX_OPS: usize = 256;
 /// Remembered prompts.
 const MAX_TRUSTED: usize = 8;
+/// History entries kept.
+const MAX_HISTORY: usize = 500;
 /// A prompt cell the predictor cannot read (wide, combining, concealed).
 const UNREADABLE: char = '\u{FFFD}';
 /// Echo latencies kept to bound how long keys at a remembered prompt show unechoed.
@@ -167,6 +170,9 @@ enum Op {
     KillWordLeft,
     /// Enter at the end of a line: the cursor goes to the start of the next row.
     Enter,
+    /// Up / Ctrl+P, Down / Ctrl+N: an entry of the shell's history this terminal has seen submitted.
+    HistoryPrev,
+    HistoryNext,
 }
 
 /// The input line as the line editor holds it: the text after the prompt and the cursor in it.
@@ -303,6 +309,8 @@ fn classify(bytes: &[u8], mode: EchoMode) -> Option<Op> {
         [0x04] | b"\x1b[3~" => Op::Delete,
         [0x0b] => Op::KillToEnd,
         [0x14] => Op::Transpose,
+        [0x10] | b"\x1b[A" | b"\x1bOA" => Op::HistoryPrev,
+        [0x0e] | b"\x1b[B" | b"\x1bOB" => Op::HistoryNext,
         [0x02] | b"\x1b[D" | b"\x1bOD" => Op::Left,
         [0x06] | b"\x1b[C" | b"\x1bOC" => Op::Right,
         [0x01] | b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => Op::Home,
@@ -522,6 +530,16 @@ pub struct Predictor {
     proof_seq: Option<u64>,
     /// Prompts where a typed line was echoed, with the mode they were proven in.
     trusted: Vec<(Vec<char>, EchoMode)>,
+    /// History: lines this terminal saw submitted at a remembered or proven prompt, oldest
+    /// first, as readline holds them (it keeps edits made to a recalled entry until that
+    /// entry is submitted, which restores it). Only the newest entries the shell has are
+    /// known; Up past them is not predicted.
+    history: Vec<HistEntry>,
+    /// How far back readline's history position is (0: the line being typed). `None`: lost
+    /// track (an unmodelled key, a rollback); no history key is predicted until Enter.
+    hist_pos: Option<usize>,
+    /// The line being typed, kept by readline while the user browses history.
+    hist_saved: Vec<char>,
     /// Since the last Enter: characters were typed, a typed character was echoed, the line's prompt.
     line_typed: bool,
     line_proven: bool,
@@ -534,6 +552,15 @@ pub struct Predictor {
     typed_ahead: bool,
     /// A line was submitted after a predicted Enter, before its echo: never observed.
     ahead_submitted: bool,
+    /// Other keys (history, editing) were typed after a predicted Enter.
+    ahead_moved: bool,
+}
+
+/// A history entry as readline holds it: its text now, and as it was submitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistEntry {
+    text: Vec<char>,
+    original: Vec<char>,
 }
 
 impl Default for Predictor {
@@ -556,6 +583,9 @@ impl Predictor {
             run: None,
             proof_seq: None,
             trusted: Vec::new(),
+            history: Vec::new(),
+            hist_pos: Some(0),
+            hist_saved: Vec::new(),
             line_typed: false,
             line_proven: false,
             line_prompt: None,
@@ -563,6 +593,7 @@ impl Predictor {
             closing: false,
             typed_ahead: false,
             ahead_submitted: false,
+            ahead_moved: false,
         }
     }
 
@@ -577,6 +608,7 @@ impl Predictor {
         self.mode = EchoMode::Unknown;
         self.ack_seq = 0;
         self.forget_prompts();
+        self.history.clear();
         self.invalidate();
     }
 
@@ -597,9 +629,11 @@ impl Predictor {
             // remembered only if the line was proven; nothing is forgotten here (a mode
             // change after Enter is normal), a mismatch has already forgotten.
             self.closing = false;
+            let submitted = self.submitted();
             if self.line_proven {
-                self.end_line();
+                self.end_line(submitted);
             } else {
+                self.end_history(submitted);
                 self.line_proven = false;
                 self.line_prompt = None;
             }
@@ -616,9 +650,14 @@ impl Predictor {
     /// echoed or not (a password typed ahead at sudo's prompt): every prompt is forgotten.
     fn after_close(&mut self) {
         self.line_typed = std::mem::take(&mut self.typed_ahead);
+        let moved = std::mem::take(&mut self.ahead_moved);
         if std::mem::take(&mut self.ahead_submitted) {
             self.forget_prompts();
+            // The shell recorded a line this terminal never saw.
+            self.history.clear();
             self.line_typed = true;
+        } else if moved {
+            self.lose_history_track();
         }
     }
 
@@ -629,6 +668,9 @@ impl Predictor {
         }
         if bytes.iter().any(|b| b.is_ascii_graphic() || *b == b' ') {
             self.typed_ahead = true;
+        }
+        if bytes.iter().any(|b| !(b.is_ascii_graphic() || matches!(b, b' ' | b'\r' | b'\n'))) {
+            self.ahead_moved = true;
         }
     }
 
@@ -656,12 +698,14 @@ impl Predictor {
         if !self.line_proven || self.closing {
             self.forget_prompts();
         }
+        self.lose_history_track();
         self.invalidate();
     }
 
     /// Enter: the line is submitted. A proven line's prompt is remembered; a line
     /// whose typed keys were never echoed (a password) drops every remembered prompt.
-    fn end_line(&mut self) {
+    fn end_line(&mut self, submitted: Option<Vec<char>>) {
+        self.end_history(submitted);
         if self.run.as_ref().is_some_and(|r| mentions_stty(&r.last().text)) {
             // `stty -echo` stops readline's echo without changing what termios reports.
             self.forget_prompts();
@@ -688,6 +732,59 @@ impl Predictor {
         self.line_prompt = None;
     }
 
+    /// The line the shell gets on Enter, if the run knows all of it.
+    fn submitted(&self) -> Option<Vec<char>> {
+        self.run.as_ref().filter(|r| r.whole).map(|r| r.last().text.clone())
+    }
+
+    /// History after Enter: the submitted line is the newest entry (bash does not record
+    /// an empty line), and a recalled entry it was edited from gets its old text back. A
+    /// line whose text or recording is not known makes the whole history unknown.
+    fn end_history(&mut self, submitted: Option<Vec<char>>) {
+        if self.mode == EchoMode::Kernel {
+            // Input to a cooked program (`cat`, `read`): the shell's history is unchanged.
+            self.hist_pos = Some(0);
+            self.hist_saved.clear();
+            return;
+        }
+        // A leading space (HISTCONTROL=ignorespace), a history expansion (`!!`, `!$`, `^a^b`:
+        // bash records what it expands to) leave what bash records unknown.
+        let unknown = |t: &[char]| {
+            t.first().is_some_and(|c| matches!(c, ' ' | '^'))
+                || t.iter().enumerate().any(|(i, &c)| c == '!' && t.get(i + 1).is_some_and(|n| !matches!(n, ' ' | '\t' | '=' | '(')))
+        };
+        match (self.hist_pos, submitted) {
+            // Only an echoed line: keys typed at a prompt that never echoed them (a password)
+            // are never history, and their text cannot be trusted anyway.
+            (Some(pos), Some(text)) if (self.line_proven || text.is_empty()) && !unknown(&text) => {
+                let len = self.history.len();
+                if pos > 0 && pos <= len {
+                    let entry = &mut self.history[len - pos];
+                    entry.text = entry.original.clone();
+                }
+                if !text.is_empty() {
+                    self.history.push(HistEntry { original: text.clone(), text });
+                    if self.history.len() > MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                }
+            }
+            (Some(0), None) if !self.line_typed && self.run.is_none() => {}
+            _ => self.history.clear(),
+        }
+        self.hist_pos = Some(0);
+        self.hist_saved.clear();
+    }
+
+    /// An unmodelled key or a rollback: the position in the history is unknown until
+    /// Enter, and a recalled entry may have been edited in ways the model did not see.
+    fn lose_history_track(&mut self) {
+        if self.hist_pos.is_some_and(|p| p > 0) {
+            self.history.clear();
+        }
+        self.hist_pos = None;
+    }
+
     pub fn on_unpredicted_input(&mut self, seq: u64, bytes: &[u8]) {
         if self.enabled {
             self.sent_seq = self.sent_seq.max(seq);
@@ -698,8 +795,9 @@ impl Predictor {
             }
             // A paste or a key binding may carry a password or a submitted line.
             self.line_typed = true;
+            self.lose_history_track();
             if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
-                self.end_line();
+                self.end_line(None);
             }
             self.invalidate();
         }
@@ -728,12 +826,15 @@ impl Predictor {
                 return;
             }
             if bytes == [0x03] {
+                self.lose_history_track();
                 self.invalidate();
                 self.abandon_line();
                 return;
             }
             if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
-                self.end_line();
+                self.end_line(None);
+            } else {
+                self.lose_history_track();
             }
             self.invalidate();
             return;
@@ -759,11 +860,12 @@ impl Predictor {
                 self.closing = true;
                 return;
             }
-            self.end_line();
+            let submitted = self.submitted();
+            self.end_line(submitted);
             self.invalidate();
             return;
         }
-        let fresh = !self.line_typed;
+        let fresh = !self.line_typed && self.hist_pos == Some(0);
         if matches!(op, Op::Char(_)) && !self.line_typed {
             // The first key of a line: the row before the cursor is its prompt, if the
             // screen is current (nothing typed before is still in flight).
@@ -773,20 +875,34 @@ impl Predictor {
             }
             self.line_typed = true;
         }
+        let history = matches!(op, Op::HistoryPrev | Op::HistoryNext);
         if !self.mode.allows() || !ctx.allows() || !ctx.at_ground {
+            if history {
+                self.lose_history_track();
+            }
             self.invalidate();
             return;
         }
         if self.run.as_ref().is_some_and(|r| r.cols != ctx.cols || (r.row != ctx.cursor.1)) {
+            if history {
+                self.lose_history_track();
+            }
             self.invalidate();
             return;
         }
         if self.run.is_none() {
             // A run needs a positive ACK on this attachment and nothing untracked in flight.
             if self.ack_seq == 0 || self.ack_seq < self.untracked_through || !self.start_run(ctx, fresh, &cell_at) {
+                if history {
+                    self.lose_history_track();
+                }
                 self.invalidate();
                 return;
             }
+        }
+        if history {
+            self.recall(op, seq, now);
+            return;
         }
         let mode = self.mode;
         let run = self.run.as_mut().expect("run");
@@ -808,6 +924,49 @@ impl Predictor {
         }
         run.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
         run.lines.push(next);
+    }
+
+    /// Up or Down: the line becomes the neighbouring history entry, cursor at its end.
+    /// The line left behind is kept where readline keeps it (an edited entry stays edited).
+    fn recall(&mut self, op: Op, seq: u64, now: Instant) {
+        let run = self.run.as_mut().expect("run");
+        let (Some(pos), true) = (self.hist_pos, run.whole) else {
+            self.lose_history_track();
+            self.invalidate();
+            return;
+        };
+        let len = self.history.len();
+        let next = match op {
+            // Older entries than the ones seen here come from the shell's history file.
+            Op::HistoryPrev if pos < len => pos + 1,
+            Op::HistoryNext if pos > 0 => pos - 1,
+            // Down on the line being typed: readline rings the bell.
+            Op::HistoryNext => {
+                run.bells += 1;
+                return;
+            }
+            _ => {
+                self.lose_history_track();
+                self.invalidate();
+                return;
+            }
+        };
+        let current = run.last().text.clone();
+        if pos == 0 {
+            self.hist_saved = current;
+        } else {
+            self.history[len - pos].text = current;
+        }
+        let text = if next == 0 { self.hist_saved.clone() } else { self.history[len - next].text.clone() };
+        if run.start as usize + text.len() + 1 >= run.cols as usize || run.ops.len() >= MAX_OPS {
+            self.lose_history_track();
+            self.invalidate();
+            return;
+        }
+        self.hist_pos = Some(next);
+        let point = text.len();
+        run.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
+        run.lines.push(Line { text, point });
     }
 
     /// Starts the model of the input line at the cursor. At a row that begins with
@@ -983,7 +1142,8 @@ impl Predictor {
                 self.prove_line();
             }
             self.closing = false;
-            self.end_line();
+            let submitted = self.submitted();
+            self.end_line(submitted);
             self.after_close();
             self.invalidate();
             return showing;
@@ -1556,6 +1716,7 @@ mod tests {
         rig.seq += 1;
         rig.p.on_unpredicted_input(rig.seq, b"");
         rig.p.line_typed = false;
+        rig.p.hist_pos = Some(0);
         rig.ack(RAW);
         rig.key("\x7f", &screen);
         assert!(rig.p.run.as_ref().is_some_and(|r| r.whole && r.bells == 1));
@@ -2134,7 +2295,7 @@ mod tests {
             assert_eq!(line(from.0, from.1).apply(op, app), None, "{key:?}");
         }
         // Remote-dependent keys are never classified.
-        for key in [&b"\t"[..], b"\x1b[A", b"\x1b[B", b"\x12", b"\x03", b"\x0c", b"\x19", b"\n"] {
+        for key in [&b"\t"[..], b"\x12", b"\x03", b"\x0c", b"\x19", b"\n"] {
             assert_eq!(classify(key, app), None, "{key:?}");
         }
     }
@@ -2572,6 +2733,9 @@ mod tests {
                 // before the first ACK) and the later lines start unknown: correct, not much.
                 assert!(lag >= 5 || drawn * 2 >= chunks, "lag {lag}: only {drawn} of {chunks} drawn early");
             }
+            // History: whatever is drawn is right (recalls need whole runs, fewer are drawn).
+            replay_lagged(HIST_START, HIST, lag);
+            replay_lagged(HIST2_START, HIST2, lag);
         }
     }
 
@@ -2601,5 +2765,314 @@ mod tests {
         rig.p.on_output(b"x", &ctx(3, 1), rig.now, |c, r| (r == 1).then(|| ['$', ' ', 'y'].get(c as usize).copied().unwrap_or(' ')));
         assert!(!rig.p.is_showing());
         assert!(rig.p.run.is_none());
+    }
+
+    #[test]
+    fn real_bash_history_recall() {
+        let shown = replay(HIST_START, HIST);
+        let up = 29; // after "echo one", "echo two!" and "ls -d /tm"
+        assert_eq!(HIST[up].0, b"\x1b[A");
+        assert!(shown[up] && shown[up + 1], "Up twice: the two lines this terminal saw submitted");
+        // The first line after attach was not whole (its first key had no ACK yet), so
+        // bash's third entry is unknown here: Up does not guess it.
+        assert!(!shown[up + 2]);
+        assert!(*shown.last().unwrap());
+    }
+
+    /// A proven bash line typed at the trusted prompt on `row` and submitted; the next prompt below.
+    fn submit(rig: &mut Rig, screen: &mut Screen, line: &str) {
+        for k in line.chars().map(String::from) {
+            rig.key(&k, screen);
+        }
+        screen.echo(line);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", screen);
+        let mut next = Screen::new("$ ", screen.row + 1);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        *screen = next;
+    }
+
+    #[test]
+    fn up_and_down_recall_lines_this_terminal_submitted() {
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "echo one");
+        submit(&mut rig, &mut screen, "make");
+        let row = screen.row;
+        let text = |rig: &Rig| rig.p.run.as_ref().map(|r| r.last().text.iter().collect::<String>());
+        rig.key("g", &screen);
+        rig.key("\x1b[A", &screen);
+        assert_eq!(text(&rig).as_deref(), Some("make"));
+        let o = rig.p.overlay(&ctx(screen.cursor.0, row)).unwrap();
+        assert_eq!(o.cursor, (6, row));
+        rig.key("\x10", &screen); // Ctrl+P
+        assert_eq!(text(&rig).as_deref(), Some("echo one"));
+        rig.key("\x7f", &screen); // edit the recalled entry: readline keeps the edit
+        rig.key("\x1b[B", &screen);
+        assert_eq!(text(&rig).as_deref(), Some("make"));
+        rig.key("\x1b[A", &screen);
+        assert_eq!(text(&rig).as_deref(), Some("echo on"), "the edited entry");
+        rig.key("\x0e", &screen);
+        rig.key("\x0e", &screen); // back to the line being typed
+        assert_eq!(text(&rig).as_deref(), Some("g"));
+        rig.key("\x0e", &screen); // Down on it: a bell, nothing predicted
+        assert_eq!(text(&rig).as_deref(), Some("g"));
+        // Past what this terminal saw (older entries come from the history file): not guessed.
+        rig.key("\x1b[A", &screen);
+        rig.key("\x1b[A", &screen);
+        rig.key("\x1b[A", &screen);
+        rig.key("\x1b[A", &screen);
+        assert_eq!(rig.p.hist_pos, None);
+        assert!(rig.p.overlay(&ctx(screen.cursor.0, row)).is_none_or(|o| o.cells.iter().all(|c| c.ch != 'X')));
+    }
+
+    #[test]
+    fn readline_echo_of_a_recall_confirms_it_and_a_mismatch_forgets_the_history() {
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "ls -d /tm");
+        rig.key("\x1b[A", &screen);
+        assert!(rig.p.is_showing());
+        screen.draw(b"ls -d /tm", "$ ls -d /tm", 11);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert!(!rig.p.is_showing());
+        assert!(rig.p.run.is_some(), "confirmed, no rollback");
+        // Another shell (or HISTCONTROL) recalls something else: rolled back, history dropped.
+        rig.key("\x0e", &screen);
+        rig.key("\x1b[A", &screen);
+        assert!(rig.p.is_showing());
+        screen.draw(b"\r$ \x1b[K", "$ ", 2);
+        screen.draw(b"\r$ cd /", "$ cd /", 6);
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.p.expire(rig.now + UNMATCHED_AFTER_SEND);
+        assert!(rig.p.run.is_none());
+        assert!(rig.p.history.is_empty());
+        assert_eq!(rig.p.hist_pos, None);
+    }
+
+    #[test]
+    fn history_never_holds_a_line_whose_text_is_not_known() {
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "whoami");
+        assert_eq!(rig.p.history.len(), 1, "'whoami' (the first line after attach was not seen whole)");
+        // A password typed at sudo's prompt: never echoed. The secret never enters the
+        // history, and since bash's history is now unknown, it is dropped.
+        let mut sudo = Screen::new("[sudo] password for pe: ", screen.row);
+        sudo.output = b"[sudo] password for pe: ".to_vec();
+        sudo.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("s", &sudo);
+        rig.key("\r", &sudo);
+        assert!(rig.p.history.is_empty());
+        let _ = &mut screen;
+        // A paste with a newline: unknown too.
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "whoami");
+        rig.seq += 1;
+        rig.p.on_unpredicted_input(rig.seq, b"pasted\r");
+        assert!(rig.p.history.is_empty());
+        // An empty Enter adds nothing and keeps what is known.
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "whoami");
+        rig.key("\r", &screen);
+        assert_eq!(rig.p.history.len(), 1);
+        // Tab (unmodelled) on a recalled entry: position and edits unknown, history dropped.
+        rig.ack(RAW);
+        let mut next = Screen::new("$ ", screen.row + 1);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x1b[A", &next);
+        rig.key("\t", &next);
+        assert!(rig.p.history.is_empty());
+        assert_eq!(rig.p.hist_pos, None);
+        // Cooked mode has no history: Up is not a prediction there.
+        assert_eq!(classify(b"\x1b[A", EchoMode::Kernel), None);
+    }
+
+    /// bash 5.3 history recall (HISTFILE=/dev/null), recorded as BASH is.
+    const HIST_START: &[u8] = b"\x1b[?2004h$ ";
+    const HIST: &[(&[u8], &[u8])] = &[
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"o", b"o"),
+        (b"n", b"n"),
+        (b"e", b"e"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0done\x0d\x0a\x1b[?2004h$ "),
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"t", b"t"),
+        (b"w", b"w"),
+        (b"o", b"o"),
+        (b"!", b"!"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dtwo!\x0d\x0a\x1b[?2004h$ "),
+        (b"l", b"l"),
+        (b"s", b"s"),
+        (b" ", b" "),
+        (b"-", b"-"),
+        (b"d", b"d"),
+        (b" ", b" "),
+        (b"/", b"/"),
+        (b"t", b"t"),
+        (b"m", b"m"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dls: cannot access '/tm': No such file or directory\x0d\x0a\x1b[?2004h$ "),
+        (b"\x1b[A", b"ls -d /tm"),
+        (b"\x1b[A", b"\x0d$ echo two!"),
+        (b"\x1b[A", b"\x08\x08\x08\x08\x1b[1Pone"),
+        (b"\x7f", b"\x08 \x08"),
+        (b"X", b"X"),
+        (b"\x1b[B", b"\x08\x08\x08two!"),
+        (b"\x10", b"\x08\x08\x08\x08\x1b[1PonX"),
+        (b"\x1b[A", b"\x07"),
+        (b"\x1b[A", b"\x07"),
+        (b"\x1b[A", b"\x07"),
+        (b"\x0e", b"\x08\x08\x08two!"),
+        (b"\x0e", b"\x0d$ ls -d /tm"),
+        (b"\x0e", b"\x0d$ \x1b[K"),
+        (b"\x0e", b"\x07"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d\x1b[?2004h$ "),
+        (b"\x1b[A", b"ls -d /tm"),
+        (b"\x1b[B", b"\x0d$ \x1b[K"),
+        (b"\x1b[B", b"\x07"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d\x1b[?2004h$ "),
+        (b"\x1b[A", b"ls -d /tm"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dls: cannot access '/tm': No such file or directory\x0d\x0a\x1b[?2004h$ "),
+        (b"x", b"x"),
+    ];
+
+    #[test]
+    fn real_bash_submitting_an_edited_entry_restores_it() {
+        let shown = replay(HIST2_START, HIST2);
+        assert!(shown[21] && shown[24] && shown[25], "Up, Up over the edit, Down back to it");
+        // bash put "echo b" back when the edit of it was submitted.
+        assert!(shown[27] && shown[28] && shown[29], "{shown:?}");
+        assert!(*shown.last().unwrap());
+    }
+
+    /// bash 5.3, as HIST: an entry recalled, edited and submitted.
+    const HIST2_START: &[u8] = b"\x1b[?2004h$ ";
+    const HIST2: &[(&[u8], &[u8])] = &[
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"z", b"z"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dz\x0d\x0a\x1b[?2004h$ "),
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"a", b"a"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0da\x0d\x0a\x1b[?2004h$ "),
+        (b"e", b"e"),
+        (b"c", b"c"),
+        (b"h", b"h"),
+        (b"o", b"o"),
+        (b" ", b" "),
+        (b"b", b"b"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0db\x0d\x0a\x1b[?2004h$ "),
+        (b"\x1b[A", b"echo b"),
+        (b"\x7f", b"\x08\x1b[K"),
+        (b"x", b"x"),
+        (b"\x1b[A", b"\x08a"),
+        (b"\x1b[B", b"\x08x"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dx\x0d\x0a\x1b[?2004h$ "),
+        (b"\x1b[A", b"echo x"),
+        (b"\x1b[A", b"\x08b"),
+        (b"\x1b[A", b"\x08a"),
+        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0da\x0d\x0a\x1b[?2004h$ "),
+        (b"x", b"x"),
+    ];
+
+    #[test]
+    fn history_skips_cooked_input_and_forgets_what_bash_may_record_differently() {
+        // Lines typed to `cat` (cooked mode) are not the shell's history.
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "make");
+        rig.ack(COOKED);
+        let mut cat = Screen::new("", screen.row);
+        for k in ["a", "b"] {
+            rig.key(k, &cat);
+            cat.echo(k);
+            cat.reconcile(&mut rig.p);
+            rig.ack(COOKED);
+        }
+        rig.key("\r", &cat);
+        let mut next = Screen::new("$ ", cat.row + 1);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\x1b[A", &next);
+        assert_eq!(rig.p.run.as_ref().map(|r| r.last().text.iter().collect::<String>()).as_deref(), Some("make"));
+        // A leading space or a history expansion: what bash recorded is unknown.
+        for line in [" export K=v", "echo !!", "sudo !$", "^a^b"] {
+            let (mut rig, mut screen) = trusted_prompt();
+            submit(&mut rig, &mut screen, "make");
+            submit(&mut rig, &mut screen, line);
+            assert!(rig.p.history.is_empty(), "{line:?}");
+        }
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "make");
+        submit(&mut rig, &mut screen, "echo hi!");
+        assert_eq!(rig.p.history.len(), 2, "a '!' before the end is not an expansion");
+        // A line submitted ahead of a predicted Enter's echo.
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "make");
+        rig.key("l", &screen);
+        screen.echo("l");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        rig.key("x", &screen);
+        rig.key("\r", &screen);
+        let mut next = Screen::new("$ ", screen.row + 1);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        assert!(rig.p.history.is_empty());
+        // Up typed ahead of it: the position is unknown.
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "make");
+        rig.key("l", &screen);
+        screen.echo("l");
+        screen.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        rig.key("\r", &screen);
+        rig.key("\x1b[A", &screen);
+        let mut next = Screen::new("$ ", screen.row + 1);
+        next.output = b"\r\n$ ".to_vec();
+        next.reconcile(&mut rig.p);
+        assert_eq!(rig.p.hist_pos, None);
+        assert_eq!(rig.p.history.len(), 2);
+    }
+
+    #[test]
+    fn up_is_not_predicted_when_the_run_does_not_hold_the_whole_line() {
+        let (mut rig, mut screen) = trusted_prompt();
+        submit(&mut rig, &mut screen, "make");
+        let mut other = Screen::new("> ", screen.row);
+        other.output = b"> ".to_vec();
+        other.reconcile(&mut rig.p);
+        rig.key("a", &other);
+        // The cursor hides for a moment: the run ends, the history position is still known.
+        rig.key_ctx("b", PredictContext { cursor_visible: false, ..ctx(3, other.row) });
+        other.echo("ab");
+        other.reconcile(&mut rig.p);
+        rig.ack(RAW);
+        assert_eq!(rig.p.hist_pos, Some(0));
+        // Up now: the run would start after "ab", which readline would keep as the line being typed.
+        rig.key("\x1b[A", &other);
+        assert!(rig.p.run.as_ref().is_none_or(|r| !r.ops.iter().any(|p| p.op == Op::HistoryPrev)));
+        assert_eq!(rig.p.hist_pos, None);
     }
 }
