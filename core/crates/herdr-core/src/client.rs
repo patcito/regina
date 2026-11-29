@@ -12,6 +12,11 @@ static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Remembers our binary's path at startup. After an update swaps the file,
 /// asking the OS again would name the deleted old binary.
+/// Our binary, as remembered at startup.
+pub fn exe() -> Option<std::path::PathBuf> {
+    EXE.get().cloned().or_else(|| std::env::current_exe().ok())
+}
+
 pub fn remember_exe() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = EXE.set(exe);

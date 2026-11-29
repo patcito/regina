@@ -812,3 +812,29 @@ fn read_gives_ansi_or_html_with_the_same_lines_as_text() {
     wait_finished(&s, &t);
     assert_eq!(read("html")["text"], html["text"]);
 }
+
+#[test]
+fn every_terminal_finds_hc_on_its_path_and_a_path_that_has_one_is_left_alone() {
+    let mut s = Session::new();
+    s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let t = run(&s, &["sh", "-c", "echo \"[$(command -v hc)]\"; hc --version; echo \"PATH=$PATH\"; sleep 100"]);
+    wait_text(&s, &t, "PATH=");
+    let shim = s.root.join("state/herdr-core/test/bin");
+    let out = text(&s, &t);
+    assert!(out.contains(&format!("[{}/hc]", shim.display())), "{out}");
+    assert!(out.contains(&format!("hc {}", env!("CARGO_PKG_VERSION"))), "it runs this build: {out}");
+    assert!(out.contains(&format!("PATH={}:/usr/bin:/bin", shim.display())), "{out}");
+    assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), std::path::Path::new(BIN));
+    s.hc(&["server", "stop"]);
+
+    // One already on PATH wins: nothing is added.
+    let mine = s.root.join("mine");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::os::unix::fs::symlink(BIN, mine.join("hc")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", mine.display());
+    s.env.push(("PATH".into(), path.clone()));
+    let t = run(&s, &["sh", "-c", "echo \"PATH=$PATH\"; sleep 100"]);
+    wait_text(&s, &t, "PATH=");
+    let out = text(&s, &t);
+    assert!(out.lines().any(|l| l == format!("PATH={path}")), "{out}");
+}

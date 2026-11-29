@@ -223,7 +223,33 @@ pub(crate) fn terminal_env(
     if let Some(resume) = resume {
         env.insert(crate::resume::TOKEN.into(), resume.token().into());
     }
+    // `hc` works in every terminal: this build's, unless PATH already has one.
+    static HC_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let dir =
+        HC_DIR.get_or_init(|| crate::client::exe().and_then(|exe| crate::platform::hc_dir(&exe, &core.paths.state)));
+    if let Some(dir) = dir {
+        let key = env.keys().find(|k| crate::platform::environment_key_eq(k.as_ref(), "PATH")).cloned();
+        let key = key.unwrap_or_else(|| "PATH".into());
+        let has_hc = |d: &std::path::Path| d.join(crate::platform::HC).is_file();
+        if let Some(path) = path_with_hc(env.get(&key).map(String::as_str), dir, has_hc) {
+            env.insert(key, path);
+        }
+    }
     (env, scope)
+}
+
+/// `path` with `dir` first, or None when a folder on it already has `hc`.
+pub(crate) fn path_with_hc(
+    path: Option<&str>,
+    dir: &std::path::Path,
+    has_hc: impl Fn(&std::path::Path) -> bool,
+) -> Option<String> {
+    let folders: Vec<std::path::PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    if folders.iter().any(|f| !f.as_os_str().is_empty() && has_hc(f)) {
+        return None;
+    }
+    let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(folders)).ok()?;
+    joined.into_string().ok()
 }
 
 pub(crate) fn terminal_identity(env: &BTreeMap<String, String>) -> String {
@@ -294,6 +320,18 @@ mod tests {
         }
         let env = super::child_env(Default::default(), overrides);
         assert!(!env.keys().any(|key| key.eq_ignore_ascii_case(crate::resume::TOKEN)));
+    }
+
+    #[test]
+    fn hc_goes_first_on_path_only_when_no_folder_there_has_one() {
+        let dir = std::path::Path::new("/opt/hc-bin");
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let path = format!("/usr/bin{sep}/bin");
+        let none = |_: &std::path::Path| false;
+        assert_eq!(super::path_with_hc(Some(&path), dir, none), Some(format!("/opt/hc-bin{sep}{path}")));
+        assert_eq!(super::path_with_hc(None, dir, none).as_deref(), Some("/opt/hc-bin"));
+        let in_bin = |d: &std::path::Path| d == std::path::Path::new("/bin");
+        assert_eq!(super::path_with_hc(Some(&path), dir, in_bin), None, "already resolvable: PATH untouched");
     }
 
     #[test]

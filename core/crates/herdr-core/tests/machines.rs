@@ -516,3 +516,14 @@ fn adding_says_what_went_wrong_and_saves_nothing() {
     assert_eq!(kind(&["rm", "nope"]), "machine_unknown");
     assert_eq!(s.json(&["machine", "ls"])["machines"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn terminals_on_a_machine_find_hc_there_too() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let r = s.json(&["run", "--on", "rohan", "command -v hc"]);
+    let shim = rohan.root.join("state/herdr-core/test/bin/hc");
+    assert_eq!(r["output"].as_str().map(str::trim), Some(shim.to_str().unwrap()), "{r}");
+}

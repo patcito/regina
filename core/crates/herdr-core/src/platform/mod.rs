@@ -94,6 +94,36 @@ pub fn logout_linger() -> (Option<bool>, Option<String>) {
     }
 }
 
+/// The file name `hc` has here.
+pub const HC: &str = if cfg!(windows) { "hc.exe" } else { "hc" };
+
+/// A folder whose `hc` runs this build: its own folder when that has one,
+/// else (Unix) `<state>/bin`, holding a link to it. Windows: its own folder,
+/// where `herdr-core` at least resolves.
+pub fn hc_dir(exe: &std::path::Path, state: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = exe.parent()?;
+    if exe.file_name().is_some_and(|n| n == HC) || dir.join(HC).is_file() {
+        return Some(dir.into());
+    }
+    #[cfg(unix)]
+    {
+        let bin = state.join("bin");
+        let link = bin.join(HC);
+        if std::fs::read_link(&link).ok().as_deref() != Some(exe) {
+            std::fs::create_dir_all(&bin).ok()?;
+            let tmp = bin.join(format!(".hc-{}", random_hex()));
+            std::os::unix::fs::symlink(exe, &tmp).ok()?;
+            std::fs::rename(&tmp, &link).inspect_err(|_| drop(std::fs::remove_file(&tmp))).ok()?;
+        }
+        Some(bin)
+    }
+    #[cfg(windows)]
+    {
+        let _ = state;
+        Some(dir.into())
+    }
+}
+
 /// Refresh logout survival away from request handling.
 pub fn start_logout_linger() {
     #[cfg(target_os = "linux")]
