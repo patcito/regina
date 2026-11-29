@@ -561,3 +561,16 @@ pub mod signal {
 #[cfg(test)]
 #[path = "environment_tests.rs"]
 mod environment_tests;
+
+/// The identity of this host's loopback. Linux network namespaces have
+/// separate loopbacks even when they share a kernel and boot ID.
+pub fn host_identity() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        && !id.trim().is_empty()
+        && let Ok(net) = std::fs::read_link("/proc/self/ns/net")
+    {
+        return Some(format!("{}:{}", id.trim(), net.display()));
+    }
+    machine_id()
+}

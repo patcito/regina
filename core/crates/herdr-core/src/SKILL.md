@@ -313,6 +313,29 @@ A direct (QUIC/TCP) connection made with a `quic_clients` key has a name and
 maybe `read_only` (hello's `client`). A read-only key can list and read terminals, wait and
 watch; anything else fails with kind `forbidden`: don't retry, ask for a full key.
 
+### Port forwarding: reach a server on a machine from here
+
+```sh
+hc forward add --on vps 5173            # http://127.0.0.1:5173 -> vps:5173  0 connections
+hc forward add --on vps 8080 --local 9000
+hc forward ls                           # local URL, machine:port, connections now
+hc forward rm 5173                      # by the local port
+```
+
+The core here listens on 127.0.0.1 and carries each connection over the
+machine's existing line (ssh, `--via` or QUIC) to 127.0.0.1 (or ::1) on that
+machine. Nothing else to set up: no `ssh -L`, no open port there. The local
+port is the same number when it is free (unless the machine is this host),
+else any free one. Pass `--local` to choose it. `add` is idempotent: asking
+again for the same machine and port returns the existing forward
+(`created: false`), with its `url`. Forwards last until `rm`, the machine's
+removal, or a core restart. They are not saved.
+A connection to a port where nothing listens there is closed at once; start
+the server first (`hc ports vps/t3` shows what a terminal listens on). Events:
+`forward` with `change` = `added`, `removed` or `connections`.
+To show a dev server from a remote agent: start it in a terminal there, wait
+for its port, `hc forward add --on <machine> <port>`, then open the `url`.
+
 ## Status, recovery, and cleanup
 
 - State is `live` or `finished`. Status comes from the program's OSC 7501

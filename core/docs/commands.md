@@ -43,6 +43,8 @@ Talk to programs
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)
+  forward add --on m <port> [--local p]   reach a port there on 127.0.0.1 here
+  forward ls|rm <local>                    forwards and their connections; stop one
   file read|write|edit [--on m] <path>
                               a file here or there: print it, write what is piped
                               in, or replace exact text (--old X --new Y)
@@ -265,6 +267,68 @@ Options:
       --on <MACHINE>  On another machine (see `hc machine ls`)
       --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
   -h, --help          Print help
+```
+
+## hc forward
+
+```text
+Reach a port on a machine from here (add, ls, rm)
+
+Usage: hc forward [OPTIONS] <COMMAND>
+
+Commands:
+  add   Reach --on <machine>'s <port> here on 127.0.0.1 (--local to choose the port); prints the URL
+  ls    Forwards: local port, machine:port, connections now
+  rm    Stop the forward on this local port
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc forward add
+
+```text
+Reach --on <machine>'s <port> here on 127.0.0.1 (--local to choose the port); prints the URL
+
+Usage: hc forward add [OPTIONS] --on <MACHINE> <PORT>
+
+Arguments:
+  <PORT>  The port there, on its 127.0.0.1 (or ::1)
+
+Options:
+      --json           JSON output even in a terminal
+      --on <MACHINE>   The machine whose port it is (see `hc machine ls`)
+      --local <LOCAL>  The port here (default: the same number when free and the machine is not this host, else any free one)
+  -h, --help           Print help
+```
+
+## hc forward ls
+
+```text
+Forwards: local port, machine:port, connections now
+
+Usage: hc forward ls [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc forward rm
+
+```text
+Stop the forward on this local port
+
+Usage: hc forward rm [OPTIONS] <LOCAL>
+
+Arguments:
+  <LOCAL>  The local port of the forward (see `hc forward ls`)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## hc get

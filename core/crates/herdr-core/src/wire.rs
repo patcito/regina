@@ -275,6 +275,8 @@ pub struct Conn {
     pub(crate) peer_addr: std::sync::OnceLock<std::net::SocketAddr>,
     /// The client a direct (QUIC/TCP) connection authenticated as with its own key.
     pub(crate) client: std::sync::OnceLock<crate::api::DirectClient>,
+    /// Forwarded TCP connections on it, by channel (`forward.rs`).
+    pub tunnels: std::sync::Mutex<std::collections::HashMap<u32, crate::forward::Tunnel>>,
 }
 
 impl Conn {
@@ -731,6 +733,12 @@ impl Outbox {
             let repaid = bytes.min(s.history_debt);
             s.history_debt -= repaid;
             s.credit = s.credit.saturating_add(bytes - repaid);
+        }
+    }
+
+    pub(crate) fn tunnel_credit(&mut self, channel: u32, bytes: usize) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.credit = s.credit.saturating_add(bytes).min(WINDOW);
         }
     }
 

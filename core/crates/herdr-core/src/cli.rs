@@ -13,12 +13,14 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
+mod forward;
 mod machine;
 mod output;
 mod run;
 mod server;
 mod update;
 use file::*;
+use forward::*;
 use machine::*;
 use output::*;
 use run::*;
@@ -101,6 +103,11 @@ enum Cmd {
         from: String,
         /// Where it goes; ending in `/`, a folder that keeps its name.
         to: String,
+    },
+    /// Reach a port on a machine from here (add, ls, rm).
+    Forward {
+        #[command(subcommand)]
+        action: ForwardCmd,
     },
     /// Start, stop or inspect the core.
     Server {
@@ -745,6 +752,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = format!("copied {} bytes to {}", r["bytes"], r["path"].as_str().unwrap_or_default());
             Out { json: r, human }
         }
+        Cmd::Forward { action } => forwards(action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -983,6 +991,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine login", "machine.connect"),
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
+    ("forward add", "forward.add"),
+    ("forward ls", "forward.list"),
+    ("forward rm", "forward.rm"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.
@@ -995,6 +1006,7 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_finish",
     "terminal.put_abort",
     "file.write_bytes",
+    "tunnel.open",
 ];
 
 #[cfg(test)]
