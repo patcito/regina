@@ -66,6 +66,8 @@ export default class GoTo extends View {
     const p = props() ?? {};
     this.machine = p.machine ?? null;
     this.base = p.folder || null;
+    // The space whose machine is listed: the terminal opens there, whatever is shown by then.
+    this.space = p.space ?? null;
     const start = this.base ? join(this.base.replace(/[\\/]+$/, "") || "/", "") : "~/";
     this.text = start;
     this.input = InputState.new({ value: start, placeholder: "A folder, like /srv or ~/code" });
@@ -153,7 +155,7 @@ export default class GoTo extends View {
     const folder = this.target();
     if (!folder || folder.startsWith("~")) return;
     closeOverlay(props().overlay);
-    run("terminal.go_to_folder", place ? { folder, place } : { folder });
+    run("terminal.go_to_folder", { folder, ...(place ? { place } : {}), ...(this.space ? { space: this.space } : {}) });
   }
 
   render() {

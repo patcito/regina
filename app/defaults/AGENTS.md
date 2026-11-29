@@ -652,9 +652,10 @@ The main ones:
   children with a pane or `herdr.space` label.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
-  `terminal.go_to_folder {folder?, place?}` (Ctrl+Shift+G, Cmd+Shift+G on macOS, and Go to
-  folder… in the palette: a new terminal in `folder` on the focused space's machine, as a
-  tab by default or right/down; without `folder` it asks the person with the `goto` mod,
+  `terminal.go_to_folder {folder?, place?, space?}` (Ctrl+Shift+G, Cmd+Shift+G on macOS, and Go to
+  folder… in the palette: a new terminal in `folder` on `space`'s machine (default: the shown
+  space; the prompt passes the space it listed, so showing another meanwhile changes nothing),
+  as a tab in that space by default or right/down of the focused pane (which must be in it); without `folder` it asks the person with the `goto` mod,
   which lists that machine's folders as they type, remote ones through herdr-core too,
   starting at the focused terminal's folder; Tab completes, Enter opens; scripts must pass `folder`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a

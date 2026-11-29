@@ -2658,13 +2658,29 @@ impl AppWindow {
 
     /// The go-to-folder prompt for a space: its machine, and where to start
     /// (the focused terminal's folder, else the space's).
+    /// Where go-to-folder opens: the given space (it must still exist), else the
+    /// shown one. A split goes beside the focused pane, so that pane must be in it.
+    fn go_to_folder_space(&self, space: Option<&str>, place: &str) -> Result<String, String> {
+        let space = match space {
+            Some(id) => self.model.space(id).map(|p| p.id.clone()).ok_or_else(|| format!("no space {id:?}: it was closed"))?,
+            None => self.model.active_space().map(|p| p.id.clone()).ok_or("no space yet: make one first (space.new)")?,
+        };
+        if matches!(place, "right" | "down") {
+            let focused = self.model.focused_pane().and_then(|p| self.model.space_of(&p).map(|s| s.id.clone()));
+            if focused.as_deref() != Some(space.as_str()) {
+                return Err(format!("the focused pane is not in space {space:?}: open it as a tab (place \"tab\") or show that space"));
+            }
+        }
+        Ok(space)
+    }
+
     fn go_to_folder_spec(&self, space: &str) -> Value {
         let folder = self.model.space(space).and_then(|p| {
             let cwd = p.active_tab().and_then(|t| t.focused_pane()).and_then(|pane| self.model.address_of(&pane)).and_then(|a| self.cwds.get(&a).cloned());
             cwd.or_else(|| Some(p.folder.clone()).filter(|f| !f.is_empty()))
         });
         json!({ "mod": "goto", "kind": "popup", "at": "top", "offset": 60, "width": 620, "height": 0.8,
-            "props": { "machine": self.machine_of(space), "folder": folder } })
+            "props": { "machine": self.machine_of(space), "folder": folder, "space": space } })
     }
 
     fn machine_of(&self, space: &str) -> Option<String> {
@@ -3434,10 +3450,15 @@ impl AppWindow {
             "terminal.go_to_folder" => {
                 if let Some(folder) = Self::owned(a, "folder").filter(|f| !f.trim().is_empty()) {
                     let place = Self::arg(a, "place").unwrap_or("tab");
+                    // The space the prompt listed folders for: its machine, even if another space is shown now.
+                    let space = match self.go_to_folder_space(Self::arg(a, "space"), place) {
+                        Ok(space) => space,
+                        Err(e) => return self.fail(e),
+                    };
                     let r = match place {
                         "right" => self.split(None, Axis::Row, None, Some(folder), window),
                         "down" => self.split(None, Axis::Column, None, Some(folder), window),
-                        "tab" => self.new_tab(None, &folder_tab_name(&folder), Some(folder), None, None, true, window),
+                        "tab" => self.new_tab(Some(space), &folder_tab_name(&folder), Some(folder), None, None, true, window),
                         other => return self.fail(format!("terminal.go_to_folder place is \"tab\", \"right\" or \"down\", not {other:?}")),
                     };
                     return self.answer(r);
@@ -7314,8 +7335,8 @@ mod tests {
         }));
         let spec = cx.update(|_, cx| view.read_with(cx, |this, _| (this.go_to_folder_spec("s1"), this.go_to_folder_spec("s2"))));
         assert_eq!(spec.0["mod"], "goto");
-        assert_eq!(spec.0["props"], json!({ "machine": null, "folder": "/srv" }), "no cwd yet: the space's folder");
-        assert_eq!(spec.1["props"], json!({ "machine": "vps", "folder": "/var/www" }), "the focused terminal's folder on its machine");
+        assert_eq!(spec.0["props"], json!({ "machine": null, "folder": "/srv", "space": "s1" }), "no cwd yet: the space's folder");
+        assert_eq!(spec.1["props"], json!({ "machine": "vps", "folder": "/var/www", "space": "s2" }), "the focused terminal's folder on its machine");
 
         let open = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.read_with(cx, |this, _| this.overlays.iter().any(|o| o.id == "goto")));
         let run = |args: serde_json::Value, person: bool, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
@@ -7336,6 +7357,15 @@ mod tests {
         assert_eq!(super::folder_tab_name("/srv/api/"), "api");
         assert_eq!(super::folder_tab_name("C:\\Users\\me"), "me");
         assert_eq!(super::folder_tab_name("/"), "shell");
+        // The prompt was opened on the remote space s2; the local space s1 is shown when it submits:
+        // the terminal still opens in s2, on vps.
+        let target = |space: Option<&str>, place: &str, cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.read_with(cx, |this, _| this.go_to_folder_space(space, place)));
+        assert_eq!(target(Some("s2"), "tab", cx), Ok("s2".into()));
+        assert_eq!(target(None, "tab", cx), Ok("s1".into()), "without one: the shown space");
+        assert!(target(Some("gone"), "tab", cx).unwrap_err().contains("closed"));
+        assert!(target(Some("s2"), "right", cx).unwrap_err().contains("not in space"), "a split beside a pane of another space is refused");
+        let closed = run(json!({ "folder": "/srv", "space": "gone" }), false, cx);
+        assert!(closed["error"].as_str().is_some_and(|e| e.contains("closed")), "{closed}");
     }
 
     /// A picture of the Go to folder prompt listing this machine's /usr, to look at:

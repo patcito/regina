@@ -1755,7 +1755,7 @@ fn settled(cx: &mut TestAppContext, staged: &Staged, entry: &str, props: Value, 
 fn go_to_folder_lists_the_machines_folders_as_you_type(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    let remote = json!({"overlay":"o1","machine":"vps","folder":"/srv/app"});
+    let remote = json!({"overlay":"o1","machine":"vps","folder":"/srv/app","space":"s2"});
     // Starts at the focused terminal's folder, listed on that machine; hidden folders wait for a dot.
     let (tree, _) = settled(cx, &staged, "mods/goto", remote.clone(), "");
     assert!(tree.contains("on vps") && tree.contains("from-vps"), "{tree}");
@@ -1768,7 +1768,8 @@ fn go_to_folder_lists_the_machines_folders_as_you_type(cx: &mut TestAppContext) 
     assert!(tree.contains("Opens /srv/app/docs"), "{tree}");
     assert!(effects.is_empty(), "{effects:?}");
     let (_, effects) = settled(cx, &staged, "mods/goto", remote.clone(), "this.typed('/srv/app/dow', cx); cx.spawn(async (cx) => { this.lists.set('/srv/app/', await this.list('/srv/app/')); this.open(); });");
-    assert!(effects.contains(&("run".into(), vec![json!("terminal.go_to_folder"), json!({"folder":"/srv/app/Downloads"})])), "{effects:?}");
+    // The space it listed for goes with it: another space shown meanwhile does not change the machine.
+    assert!(effects.contains(&("run".into(), vec![json!("terminal.go_to_folder"), json!({"folder":"/srv/app/Downloads","space":"s2"})])), "{effects:?}");
     assert!(effects.iter().any(|(name, _)| name == "closeOverlay"), "{effects:?}");
     // Tab completes into the folder and lists it; ~ is that machine's home.
     let (tree, _) = settled(cx, &staged, "mods/goto", remote.clone(), "this.typed('/srv/app/sr', cx); cx.spawn(async (cx) => { this.lists.set('/srv/app/', await this.list('/srv/app/')); this.complete(cx); });");

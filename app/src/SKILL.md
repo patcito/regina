@@ -70,8 +70,8 @@ including when `--argv` supplies a program. Without `--folder`, it follows the
 focused terminal's folder. If an inherited local folder was deleted, new spaces,
 tabs and splits retry in that machine's home. An explicit invalid folder
 still fails.
-`terminal.go_to_folder --folder /srv/api` opens a new terminal tab in that
-folder on the focused space's machine (`--place right|down` splits instead).
+`terminal.go_to_folder --folder /srv/api [--space ID]` opens a new terminal tab in that
+folder on that space's machine (default: the shown space; `--place right|down` splits instead).
 Without `--folder` it is the person's Go to folder prompt (Ctrl+Shift+G,
 Cmd+Shift+G on macOS), which lists that machine's folders as they type; from
 `do` it needs `--folder`.
