@@ -22,6 +22,8 @@ pub struct Tab {
     /// Put away (ms since the epoch): out of the lists, still running. Comes
     /// back when it's shown or one of its agents needs the person.
     pub settled: Option<u64>,
+    /// Floating windows over the tab, bottom first (`floating`).
+    pub floats: Vec<crate::floating::Floating>,
     /// Fields of its document entry this build doesn't read (a newer build's),
     /// written back as they were.
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -132,6 +134,7 @@ impl Tab {
             root: Node::container(id, Axis::Row, vec![pane]),
             zoomed: None,
             settled: None,
+            floats: Vec::new(),
             rest: Default::default(),
         }
     }
@@ -150,11 +153,13 @@ impl Tab {
             }
         }
         self.focused = Some(pane.to_owned());
+        // A pane with the keyboard is never out of sight: its window comes up.
+        self.raise(pane);
     }
 
     /// The focused pane, else the first one.
     pub fn focused_pane(&self) -> Option<String> {
-        self.focused.clone().filter(|p| self.root.find(p).is_some()).or_else(|| self.root.panes().first().map(|n| n.id.clone()))
+        self.focused.clone().filter(|p| self.find(p).is_some()).or_else(|| self.panes().into_iter().find(|n| self.visible(&n.id)).map(|n| n.id.clone()))
     }
 
     /// What's drawn: only the zoomed pane when one is zoomed.
@@ -264,16 +269,16 @@ impl Model {
 
     /// The space holding a tab or a node inside one.
     pub fn space_of(&self, node: &str) -> Option<&Space> {
-        self.spaces.iter().find(|p| p.tabs.iter().any(|c| c.id == node || c.root.find(node).is_some()))
+        self.spaces.iter().find(|p| p.tabs.iter().any(|c| c.id == node || c.find(node).is_some()))
     }
 
     /// The tab holding a node (pane, container).
     pub fn tab_of(&self, node: &str) -> Option<&Tab> {
-        self.tabs().find(|c| c.root.find(node).is_some())
+        self.tabs().find(|c| c.find(node).is_some())
     }
 
-    fn tab_of_mut(&mut self, node: &str) -> Option<&mut Tab> {
-        self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.root.find(node).is_some())
+    pub(crate) fn tab_of_mut(&mut self, node: &str) -> Option<&mut Tab> {
+        self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.find(node).is_some())
     }
 
     /// What a space is called: its name; else the name the core gave its first
@@ -285,7 +290,7 @@ impl Model {
         if !p.name.is_empty() {
             return p.name.clone();
         }
-        let first = p.tabs.iter().flat_map(|c| c.root.terminals()).next();
+        let first = p.tabs.iter().flat_map(|c| c.terminals()).next();
         if let Some(name) = self.session_name(&p.rest, first) {
             return name;
         }
@@ -408,7 +413,7 @@ impl Model {
         let container = self.fresh_id_on("s", machine.as_deref());
         let new_pane = block.id.clone();
         let Some(c) = self.tab_of_mut(target) else { return false };
-        if !c.root.split(target, axis, block, container) {
+        if !c.tree_of_mut(target).is_some_and(|t| t.split(target, axis, block, container)) {
             return false;
         }
         c.zoomed = None;
@@ -423,34 +428,36 @@ impl Model {
             return false;
         }
         let Some(tab) = self.tab_of(source) else { return false };
-        if !tab.root.find(source).is_some_and(Node::is_pane) || !tab.root.find(target).is_some_and(Node::is_pane) {
+        if !tab.find(source).is_some_and(Node::is_pane) || !tab.find(target).is_some_and(Node::is_pane) {
             return false;
         }
-        let mut root = tab.root.clone();
+        // Tiled or floating, one tree or across two: worked on a copy, kept only when it all fits.
+        let mut copy = tab.clone();
         if let Some(edge) = edge {
             use crate::layout::Edge;
-            let mut pane = root.remove(source).unwrap();
+            let mut pane = copy.take(source).unwrap();
             pane.size = None;
             let axis = if matches!(edge, Edge::Left | Edge::Right) { Axis::Row } else { Axis::Column };
             let machine = self.space_of(source).and_then(|s| s.machine.clone());
             let container = self.fresh_id_on("s", machine.as_deref());
-            if !root.split(target, axis, pane, container) {
+            if !copy.tree_of_mut(target).is_some_and(|t| t.split(target, axis, pane, container)) {
                 return false;
             }
             if matches!(edge, Edge::Left | Edge::Top) {
-                root.swap(source, target);
+                copy.swap_nodes(source, target);
             }
-        } else if !root.swap(source, target) {
+        } else if !copy.swap_nodes(source, target) {
             return false;
         }
         let tab = self.tab_of_mut(source).unwrap();
-        tab.root = root;
+        *tab = copy;
+        tab.settle_zoom();
         tab.focus(source);
         true
     }
 
     pub fn swap_panes(&mut self, pane: &str, target: &str) -> Result<(), String> {
-        let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
+        let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.find(id)).is_some_and(Node::is_pane);
         if !is_pane(self, pane) {
             return Err(format!("no pane {pane:?}"));
         }
@@ -461,26 +468,27 @@ impl Model {
             return Err("pane.swap target is the pane itself".into());
         }
         let Some(c) = self.tab_of_mut(pane) else { return Err(format!("no pane {pane:?}")) };
-        if c.root.find(target).is_none() {
+        if c.find(target).is_none() {
             return Err(format!("pane.swap target {target:?} is in another tab"));
         }
-        c.root.swap(pane, target);
+        c.swap_nodes(pane, target);
         Ok(())
     }
 
     /// Removes a pane. Returns what else closed: the tab, and the space if it was its last.
     pub fn remove_pane(&mut self, pane_id: &str) -> (bool, bool) {
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
-        c.root.remove(pane_id);
+        c.take(pane_id);
         // One pane left is all there is to show: the zoom ends with the split.
-        if c.zoomed.as_deref() == Some(pane_id) || c.root.panes().len() < 2 {
+        let zoom_tree = c.zoomed.as_deref().and_then(|z| c.tree_of(z)).map_or(0, |t| t.panes().len());
+        if c.zoomed.as_deref() == Some(pane_id) || zoom_tree < 2 {
             c.zoomed = None;
         }
-        if !c.root.panes().is_empty() {
+        if !c.panes().is_empty() {
             c.before.retain(|p| p != pane_id);
             if c.focused.as_deref() == Some(pane_id) {
                 // Back to the pane focused before it that's still here, else the first.
-                let here: Vec<String> = c.root.panes().iter().map(|n| n.id.clone()).collect();
+                let here: Vec<String> = c.panes().iter().filter(|n| c.visible(&n.id)).map(|n| n.id.clone()).collect();
                 c.before.retain(|p| here.contains(p));
                 c.focused = c.before.pop().or_else(|| here.first().cloned());
             }
@@ -506,7 +514,7 @@ impl Model {
             let id = p.id.clone();
             self.remove_space(&id);
         }
-        (addresses(&removed.root), closed)
+        (removed.addresses(), closed)
     }
 
     /// Removes a space (remembered in `recent`). Returns its terminal addresses.
@@ -520,7 +528,7 @@ impl Model {
         if was_active {
             self.active = self.spaces.get(pi).or(self.spaces.last()).map(|p| p.id.clone());
         }
-        p.tabs.iter().flat_map(|c| addresses(&c.root)).collect()
+        p.tabs.iter().flat_map(Tab::addresses).collect()
     }
 
     /// The focused pane of the selected space's selected tab.
@@ -562,7 +570,7 @@ impl Model {
     /// the pane that has the keyboard. Returns whether the pane is now zoomed.
     pub fn toggle_zoom(&mut self, pane_id: &str) -> bool {
         let Some(c) = self.tab_of_mut(pane_id) else { return false };
-        if c.root.panes().len() < 2 {
+        if c.tree_of(pane_id).is_none_or(|t| t.panes().len() < 2) {
             return false;
         }
         if c.zoomed.as_deref() == Some(pane_id) {
@@ -584,16 +592,16 @@ impl Model {
 
     /// The address shown in a pane block.
     pub fn address_of(&self, pane_id: &str) -> Option<String> {
-        self.tabs().find_map(|c| c.root.find(pane_id)).and_then(|n| n.terminal()).map(str::to_owned)
+        self.tabs().find_map(|c| c.find(pane_id)).and_then(|n| n.terminal()).map(str::to_owned)
     }
 
     pub fn pane_of(&self, address: &str) -> Option<String> {
-        self.tabs().flat_map(|c| c.root.terminals()).find(|n| n.terminal() == Some(address)).map(|n| n.id.clone())
+        self.tabs().flat_map(|c| c.terminals()).find(|n| n.terminal() == Some(address)).map(|n| n.id.clone())
     }
 
     /// Every terminal in every tab, in space → tab → pane order.
     pub fn all_addresses(&self) -> Vec<String> {
-        self.tabs().flat_map(|c| addresses(&c.root)).collect()
+        self.tabs().flat_map(Tab::addresses).collect()
     }
 
     /// Applies a status word from core (Herdr's seen rules).
@@ -676,12 +684,12 @@ impl Model {
 
     /// When something in a tab last changed state, ms (None: nothing since the app started).
     pub fn changed_at(&self, c: &Tab) -> Option<u64> {
-        addresses(&c.root).iter().filter_map(|a| self.agents.get(a)).map(|a| a.since).filter(|t| *t > 0).max()
+        c.addresses().iter().filter_map(|a| self.agents.get(a)).map(|a| a.since).filter(|t| *t > 0).max()
     }
 
     /// Since when an agent in a tab has been working, ms (the earliest, if several).
     pub fn working_since(&self, c: &Tab) -> Option<u64> {
-        addresses(&c.root)
+        c.addresses()
             .iter()
             .filter_map(|a| self.agents.get(a))
             .filter(|a| a.word.as_deref() == Some("working") && a.since > 0)
@@ -766,8 +774,9 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
                 "named": !c.name.is_empty(),
                 "session": session,
                 "active": Some(&c.id) == active.as_ref(),
-                "status": m.rollup(&addresses(&c.root)),
-                "panes": c.root.panes().len(),
+                "status": m.rollup(&c.addresses()),
+                "panes": c.panes().len(),
+                "floats": c.floats.iter().map(crate::floating::json).collect::<Vec<_>>(),
                 "zoomed": c.zoomed.is_some(),
                 "settled": c.settled.is_some(),
                 "settled_at": c.settled,
@@ -777,7 +786,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
             })
         })
         .collect();
-    let all: Vec<String> = p.tabs.iter().flat_map(|c| addresses(&c.root)).collect();
+    let all: Vec<String> = p.tabs.iter().flat_map(Tab::addresses).collect();
     json!({
         "id": p.id,
         "index": index + 1,

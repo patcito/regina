@@ -5,6 +5,7 @@
 //! anything: keys, mods, menus and agents all run them.
 
 use crate::hc::Core;
+mod float_windows;
 mod floats;
 mod movable;
 mod overview;
@@ -406,6 +407,8 @@ pub struct AppWindow {
     tab_preview: Option<overview::Preview>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
+    /// A floating pane window being moved or resized.
+    float_window_drag: Option<float_windows::Grab>,
     pane_grip_hover: Option<String>,
     /// Each pane's top row the grip sits centered in: its top header, else a strip.
     pane_grip_rows: RefCell<HashMap<String, f32>>,
@@ -546,6 +549,7 @@ impl AppWindow {
             tab_preview: None,
             float_drag: None,
             pane_drag: None,
+            float_window_drag: None,
             pane_grip_hover: None,
             pane_grip_rows: RefCell::default(),
             win_drag: None,
@@ -879,7 +883,7 @@ impl AppWindow {
             agents: agents.iter().map(|a| a.app.clone()).collect(),
             spaces: m.spaces.len(),
             tabs: m.spaces.iter().map(|p| p.tabs.len()).sum(),
-            terminals: m.spaces.iter().flat_map(|p| &p.tabs).map(|c| model::addresses(&c.root).len()).sum(),
+            terminals: m.spaces.iter().flat_map(|p| &p.tabs).map(|c| c.addresses().len()).sum(),
             layout: self.layout_name.clone(),
             mods: self.visible().1.into_iter().map(|(_, i)| i.name).collect(),
             theme: settings::get().theme.clone(),
@@ -1178,7 +1182,7 @@ impl AppWindow {
     /// home a new session started in is learned from them.
     fn note_pane_folders(&mut self) {
         let panes: Vec<(String, String)> =
-            self.model.tabs().flat_map(|c| c.root.terminals()).filter_map(|n| Some((n.id.clone(), n.terminal()?.to_owned()))).collect();
+            self.model.tabs().flat_map(|c| c.terminals()).filter_map(|n| Some((n.id.clone(), n.terminal()?.to_owned()))).collect();
         self.model.pane_folders.retain(|p, _| panes.iter().any(|(id, _)| id == p));
         for (pane, addr) in panes {
             if let Some(cwd) = self.cwds.get(&addr) {
@@ -1397,7 +1401,7 @@ impl AppWindow {
                 HeaderContent::Builtin(_) => None,
             });
         for c in self.model.tabs() {
-            for n in c.root.walk() {
+            for n in c.walk() {
                 if let Some(Content::Mod { name, props }) = n.content() {
                     out.insert(n.id.clone(), inst(name, props));
                 }
@@ -1592,7 +1596,7 @@ impl AppWindow {
         // Every tab's terminals stay attached (only visible ones are drawn): tab
         // switches are instant and kitty images survive, which a repaint can't bring back.
         for c in self.model.tabs() {
-            for n in c.root.terminals() {
+            for n in c.terminals() {
                 if let Some(a) = n.terminal()
                     && !terms.iter().any(|(id, _)| *id == n.id)
                 {
@@ -1677,7 +1681,7 @@ impl AppWindow {
         }
         // Mod blocks too, so `pane.go` goes back to a mod it came from.
         self.pane_history.retain(|id| {
-            self.copies.contains_key(id) || self.model.spaces.iter().any(|s| s.tabs.iter().any(|t| t.root.find(id).is_some()))
+            self.copies.contains_key(id) || self.model.spaces.iter().any(|s| s.tabs.iter().any(|t| t.find(id).is_some()))
         });
         if let Some(id) = self.focused_block.as_ref().or(model_pane.as_ref()) {
             remember_pane(&mut self.pane_history, id);
@@ -1964,12 +1968,14 @@ impl AppWindow {
         let mut panes = Vec::new();
         for pr in &m.spaces {
             for (ci, ctx) in pr.tabs.iter().enumerate() {
-                for p in ctx.root.panes() {
+                for p in ctx.panes() {
                     let focused = m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str());
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
+                    // The floating window it's in, null when tiled.
+                    let float = ctx.float_of(&p.id).map(|f| f.id.clone());
                     // A mod pane: what it shows, no terminal.
                     if let Some(Content::Mod { name, .. }) = p.content() {
-                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id), "float": float }));
                         continue;
                     }
                     let Some(addr) = p.terminal() else { continue };
@@ -1981,7 +1987,7 @@ impl AppWindow {
                         "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
                         "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
                         "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
-                        "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
+                        "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id), "float": float,
                     }));
                     let Some(status) = m.status(addr) else { continue };
                     agents.push(json!({
@@ -2035,7 +2041,7 @@ impl AppWindow {
         for p in &m.spaces {
             let name = m.space_name(p, &home);
             for c in &p.tabs {
-                for a in model::addresses(&c.root) {
+                for a in c.addresses() {
                     want.insert(a, format!("{name} / {}", Model::tab_name(p, c)));
                 }
             }
@@ -2477,7 +2483,7 @@ impl AppWindow {
         if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
-        let missing = self.model.tabs().flat_map(|c| c.root.terminals()).chain(self.chrome.terminals())
+        let missing = self.model.tabs().flat_map(|c| c.terminals()).chain(self.chrome.terminals())
             .filter_map(|n| n.terminal().filter(|a| !self.live.contains_key(*a) && !self.just_born(a)).map(|a| (n.id.clone(), a.to_owned())))
             .collect::<Vec<_>>();
         if !missing.is_empty() && !self.checking_closed {
@@ -2874,7 +2880,7 @@ impl AppWindow {
         // A split stays on the machine of the pane it splits (else its space's).
         let on = target_addr.and_then(|a| a.split_once('/').map(|(m, _)| m.to_owned())).or_else(|| self.machine_of(&space));
         let new = self.model.fresh_id_on("p", on.as_deref());
-        let mut root = self.model.tab(&ctx).expect("target tab").root.clone();
+        let mut root = self.model.tab(&ctx).and_then(|t| t.tree_of(&target)).expect("target tab").clone();
         root.split(&target, axis, Node::block(new.clone(), Content::Terminal { terminal: String::new() }), "initial-size".into());
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
             .and_then(|_| self.initial_size(&root, &new, window));
@@ -3219,8 +3225,10 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
-            let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park" | "pane.float" | "pane.dock" | "pane.move")
+            || name.starts_with("float.")
+        {
+            let node = ["id", "space", "pane", "float"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
@@ -3252,7 +3260,7 @@ impl AppWindow {
             }
             "pane.rename" => {
                 let id = Self::owned(&args, "pane").or_else(|| self.model.focused_pane());
-                let current = id.as_deref().and_then(|i| self.model.tab_of(i)?.root.find(i)?.title.clone());
+                let current = id.as_deref().and_then(|i| self.model.tab_of(i)?.find(i)?.title.clone());
                 args["pane"] = json!(id);
                 ("rename pane", "empty: unnamed", current)
             }
@@ -3290,7 +3298,7 @@ impl AppWindow {
                     if !person {
                         return self.fail("space.close ends its terminals: pass confirmed: true");
                     }
-                    let panes: usize = p.tabs.iter().map(|c| c.root.panes().len()).sum();
+                    let panes: usize = p.tabs.iter().map(|c| c.panes().len()).sum();
                     let detail = format!("{} \u{2014} {} tabs, {} terminals", self.model.space_name(p, &home()), p.tabs.len(), panes);
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
@@ -3370,7 +3378,7 @@ impl AppWindow {
                 let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else { return self.fail("no pane to rename") };
                 let Some(name) = Self::arg(a, "name") else { return self.fail("pane.rename needs name (empty: unnamed)") };
                 let tab = self.model.tab_of(&pane).map(|c| c.id.clone());
-                let Some(node) = tab.and_then(|t| self.model.tab_mut(&t)).and_then(|c| c.root.find_mut(&pane)).filter(|n| n.is_pane()) else {
+                let Some(node) = tab.and_then(|t| self.model.tab_mut(&t)).and_then(|c| c.find_mut(&pane)).filter(|n| n.is_pane()) else {
                     return self.fail(format!("no pane {pane:?}"));
                 };
                 let name = name.trim();
@@ -3420,10 +3428,10 @@ impl AppWindow {
             "pane.close" => {
                 let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else { return self.fail("no pane to close") };
                 let Some(c) = self.model.tab_of(&pane) else { return self.fail(format!("no pane {pane:?}")) };
-                if c.root.find(&pane).is_some_and(|n| !n.closable()) {
+                if c.find(&pane).is_some_and(|n| !n.closable()) {
                     return;
                 }
-                if c.root.panes().len() == 1 {
+                if c.panes().len() == 1 {
                     let id = c.id.clone();
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
@@ -3962,6 +3970,13 @@ impl AppWindow {
             }
             "tab.overview" | "tab.preview" => return self.overview_command(name, a, window, cx),
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
+            "pane.float" | "pane.dock" | "pane.move" | "float.close" | "float.minimize" | "float.restore" | "float.hide" | "float.show" | "float.raise" | "float.move" => {
+                match self.float_command(name, a, cx) {
+                    Ok(Some(reply)) => self.answer(Ok(reply)),
+                    Ok(None) => {}
+                    Err(e) => return self.fail(e),
+                }
+            }
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
             other => {
@@ -3976,7 +3991,7 @@ impl AppWindow {
         if self.chrome.find(id).is_some() {
             return self.chrome.find_mut(id);
         }
-        self.model.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find_map(|c| c.root.find_mut(id))
+        self.model.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find_map(|c| c.find_mut(id))
     }
 
     /// The nearest visible pane, also considering focusable mods for `pane.go`.
@@ -3984,7 +3999,8 @@ impl AppWindow {
         let bounds = self.bounds.borrow();
         let cur = *bounds.get(from)?;
         let mut candidates: Vec<String> = self.model.active_tab().into_iter()
-            .flat_map(|c| c.shown().visible_blocks().into_iter().filter(|n| n.is_pane()).map(|n| n.id.clone()))
+            // Inside a floating window: its panes; else the tiled ones (the windows sit above).
+            .flat_map(|c| c.float_of(from).map_or_else(|| c.shown(), |f| c.float_shown(f)).visible_blocks().into_iter().filter(|n| n.is_pane()).map(|n| n.id.clone()))
             .collect();
         if use_history {
             candidates.extend(self.chrome.visible_blocks().into_iter().filter(|n| self.focusable(&n.id)).map(|n| n.id.clone()));
@@ -4034,7 +4050,7 @@ impl AppWindow {
     fn mod_block_shown(&self, id: &str) -> bool {
         self.copies.contains_key(id)
             && (self.chrome.visible_blocks().iter().any(|n| n.id == id && matches!(n.content(), Some(Content::Mod { .. })))
-                || self.model.active_tab().is_some_and(|t| t.shown().visible_blocks().iter().any(|n| n.id == id)))
+                || self.model.active_tab().is_some_and(|t| t.shown().visible_blocks().iter().any(|n| n.id == id) || t.float_of(id).is_some_and(crate::floating::Floating::shown)))
     }
 
     /// Its mod.json says `"focusable": true` (`go` asks only of visible blocks).
@@ -4058,13 +4074,14 @@ impl AppWindow {
             if !self.shows_tab() || self.model.active_tab().map(|t| &t.id) != Some(&tab.id) {
                 return Err("that pane isn't on screen".into());
             }
-            if !tab.shown().visible_blocks().iter().any(|node| node.id == pane && node.is_pane()) {
+            if !tab.drawn(pane) || !tab.find(pane).is_some_and(Node::is_pane) {
                 return Err("that pane isn't on screen".into());
             }
-            if tab.zoomed.is_some() {
+            // Its own tree: the tiled layout or the floating window it is in.
+            let root = tab.tree_of(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
+            if tab.zoomed.as_deref().is_some_and(|zoomed| root.find(zoomed).is_some()) {
                 return Ok(());
             }
-            let root = &tab.root;
             let path = root.path_to(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
             let mut found = None;
             for i in (0..path.len().saturating_sub(1)).rev() {
@@ -4400,6 +4417,8 @@ impl AppWindow {
                 "layout": self.layout_name,
                 "agent": self.shown_agent(),
                 "floats": self.float_status(),
+                // The shown tab's floating windows, bottom first.
+                "floating": self.model.active_tab().map(|c| c.floats.iter().map(crate::floating::json).collect::<Vec<_>>()).unwrap_or_default(),
                 "overlays": self.overlays.iter().map(|o| match &o.layout {
                     Some(_) => Some("layout".to_owned()),
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
@@ -4424,10 +4443,10 @@ impl AppWindow {
             out.sort();
             out
         };
-        let terminal = |pane: &str, addr: &str| {
+        let terminal = |pane: &str, addr: &str, float: Option<&str>| {
             let rec = self.live.get(addr);
             json!({
-                "terminal": addr, "pane": pane, "status": m.status(addr),
+                "terminal": addr, "pane": pane, "float": float, "status": m.status(addr),
                 "app": m.agents.get(addr).and_then(|a| a.app.clone()),
                 "name": rec.and_then(|r| r.get("name")).cloned(),
                 "sub_agents": children(addr),
@@ -4442,8 +4461,11 @@ impl AppWindow {
                     .tabs
                     .iter()
                     .map(|c| {
-                        let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
-                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
+                        let terms: Vec<Value> = c.terminals().iter()
+                            .filter_map(|n| Some(terminal(&n.id, n.terminal()?, c.float_of(&n.id).map(|f| f.id.as_str()))))
+                            .collect();
+                        let floats: Vec<Value> = c.floats.iter().map(crate::floating::json).collect();
+                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms, "floats": floats })
                     })
                     .collect();
                 json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
@@ -4720,7 +4742,7 @@ impl AppWindow {
                 return out;
             }
             if let Some(c) = self.model.active_tab()
-                && let Some(path) = c.root.path_to(p)
+                && let Some(path) = c.path_to(p)
             {
                 out.extend(path);
             }
@@ -4889,7 +4911,10 @@ impl AppWindow {
                     .into_any_element(),
             },
             Content::Context { .. } => match self.model.active_tab() {
-                Some(c) => self.render_node(c.shown(), focused, self.pane_frame(), rendered_dividers, cx),
+                Some(c) => {
+                    let tiled = self.render_node(c.shown(), focused, self.pane_frame(), rendered_dividers, cx);
+                    self.render_tab_with_floats(c, tiled, focused, rendered_dividers, cx)
+                }
                 None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
                 None => {
                     let key = crate::keys::listing().into_iter().find(|(_, _, a)| a == "space.new").map(|(_, k, _)| format!(" ({k})"));
@@ -5536,10 +5561,10 @@ enum SwapBy<'a> {
 }
 
 fn swap_with_neighbor(model: &mut Model, from: &str, explicit: bool, neighbor: Option<String>) -> Result<(), String> {
-    if explicit && model.tab_of(from).and_then(|c| c.root.find(from)).is_none_or(|n| !n.is_pane()) {
+    if explicit && model.tab_of(from).and_then(|c| c.find(from)).is_none_or(|n| !n.is_pane()) {
         return Err(format!("no pane {from:?}"));
     }
-    let shown = model.active_tab().is_some_and(|c| c.shown().visible_blocks().iter().any(|n| n.id == from));
+    let shown = model.active_tab().is_some_and(|c| c.drawn(from));
     if explicit && !shown {
         return Err(format!("pane.swap direction needs a pane in the shown tab, not {from:?}"));
     }
@@ -5547,7 +5572,7 @@ fn swap_with_neighbor(model: &mut Model, from: &str, explicit: bool, neighbor: O
         && let Some(ctx) = model.tab_of(from).map(|c| c.id.clone())
         && let Some(c) = model.tab_mut(&ctx)
     {
-        c.root.swap(from, &to);
+        c.swap_nodes(from, &to);
     }
     Ok(())
 }
@@ -5606,7 +5631,7 @@ fn forwarded_url(url: &str, reply: anyhow::Result<Value>) -> Result<String, Stri
 
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
-        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" | "pane.float" | "pane.dock" | "pane.move" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "terminal.open" | "terminal.keep" | "terminal.go_to_folder" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
@@ -5904,6 +5929,7 @@ impl Render for AppWindow {
         let pane_drag = self.pane_drag_layer(cx);
         let overview = self.overview_layer(window.viewport_size(), cx);
         let preview = self.preview_layer(cx);
+        let float_drag = self.float_window_layer(cx);
         div()
             .id("herdr")
             .track_focus(&self.focus)
@@ -5992,6 +6018,7 @@ impl Render for AppWindow {
             .child(pane_drag)
             .children(overview)
             .children(preview)
+            .children(float_drag)
             .child(crate::bench::frame_end())
     }
 }
@@ -7388,6 +7415,245 @@ mod tests {
             this.run("pane.rename", json!({}), window, cx);
             assert_eq!(this.overlays.iter().filter(|o| o.id == "rename").count(), 1, "a person is asked");
         }));
+    }
+
+    #[test]
+    fn panes_float_minimize_and_dock() {
+        in_own_process("float_commands_round_trip");
+    }
+
+    #[gpui::test]
+    fn float_commands_round_trip(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("float_commands_round_trip") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+            tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+            this.model.add_space("sp1", "", "/tmp", tab);
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            let r = this.run_as("pane.float", json!({ "pane": "p2", "rect": [0.5, 0.1, 0.4, 0.4] }), false, window, cx);
+            assert_eq!(r["pane"], "p2", "{r}");
+            let float = r["float"].as_str().unwrap().to_owned();
+            let status = this.control(json!({ "status": true }), window, cx);
+            assert_eq!(status["floating"][0]["id"], json!(float), "{status}");
+            assert_eq!(status["floating"][0]["rect"], json!([0.5, 0.1, 0.4, 0.4]));
+            let ls = this.control(json!({ "ls": true }), window, cx);
+            let terms = &ls["spaces"][0]["tabs"][0]["terminals"];
+            assert_eq!(terms[0]["float"], serde_json::Value::Null, "{ls}");
+            assert_eq!(terms[1]["float"], json!(float));
+            assert_eq!(ls["spaces"][0]["tabs"][0]["floats"][0]["panes"], json!(["p2"]));
+        }));
+        // Drawn over the tab, with its bar, and the strip once minimized.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.bounds.borrow().keys().any(|k| k.starts_with("\u{0}floating-area")), "the tab area is measured for dragging");
+            let float = this.model.tab("tb1").unwrap().floats[0].id.clone();
+            assert!(this.run_as("float.minimize", json!({}), false, window, cx).get("error").is_none());
+            assert_eq!(this.model.focused_pane().as_deref(), Some("p1"));
+            assert!(this.run_as("float.minimize", json!({}), false, window, cx).get("error").is_some(), "p1 isn't floating");
+            assert!(this.run_as("float.restore", json!({}), false, window, cx).get("error").is_none());
+            assert_eq!(this.model.focused_pane().as_deref(), Some("p2"), "back with the keyboard");
+            let r = this.run_as("float.move", json!({ "rect": [0.0, 0.0, 2.0, 0.5] }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(this.model.tab("tb1").unwrap().floats[0].rect, [0.0, 0.0, 1.0, 0.5]);
+            assert!(this.run_as("float.move", json!({ "rect": "big" }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.float", json!({ "pane": "p2" }), false, window, cx)["error"].as_str().unwrap().contains("already floating"));
+            assert!(this.run_as("pane.dock", json!({ "float": float }), false, window, cx).get("error").is_none());
+            assert!(this.model.tab("tb1").unwrap().floats.is_empty());
+            assert_eq!(this.model.tab("tb1").unwrap().root.panes().len(), 2);
+            // Moving a pane into a window and back.
+            let f = this.run_as("pane.float", json!({ "pane": "p1" }), false, window, cx)["float"].as_str().unwrap().to_owned();
+            this.model.split("p2", super::Axis::Row, "p3", "t3");
+            let r = this.run_as("pane.move", json!({ "pane": "p3", "target": "p1", "edge": "bottom" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(this.model.tab("tb1").unwrap().float_of("p3").map(|x| x.id.clone()), Some(f.clone()));
+            assert!(this.run_as("pane.move", json!({ "pane": "p3", "target": "p1", "edge": "middle" }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("float.close", json!({ "float": "p3" }), false, window, cx).get("error").is_none());
+            assert!(this.model.tab("tb1").unwrap().floats.is_empty());
+            assert_eq!(this.model.tab("tb1").unwrap().root.panes().len(), 1);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[test]
+    fn splits_inside_a_window_resize_and_swap_by_direction() {
+        in_own_process("float_split_resize_and_swap");
+    }
+
+    /// Review #8 P2: `pane.resize` and directional `pane.swap` act on a split
+    /// inside a floating window, which is drawn, instead of calling it off screen.
+    #[gpui::test]
+    fn float_split_resize_and_swap(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("float_split_resize_and_swap") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+            tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+            this.model.add_space("sp1", "", "/tmp", tab);
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            let r = this.run_as("pane.float", json!({ "pane": "p2", "rect": [0.1, 0.1, 0.6, 0.8] }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            this.model.split("p2", super::Axis::Column, "p3", "t3");
+            this.sync(window, cx);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let sizes = |this: &super::AppWindow| {
+                let f = &this.model.tab("tb1").unwrap().floats[0];
+                serde_json::to_value(&f.root).unwrap().to_string()
+            };
+            let before = sizes(this);
+            let r = this.run_as("pane.resize", json!({ "pane": "p2", "direction": "down", "px": 30 }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_ne!(sizes(this), before, "the split inside the window moved");
+            let order = |this: &super::AppWindow| this.model.tab("tb1").unwrap().floats[0].root.panes().iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+            assert_eq!(order(this), ["p2", "p3"]);
+            let r = this.run_as("pane.swap", json!({ "pane": "p2", "direction": "down" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(order(this), ["p3", "p2"]);
+            // The zoom belongs to the tiled tree. The floating split is still drawn.
+            this.model.split("p1", super::Axis::Row, "p4", "t4");
+            assert!(this.model.toggle_zoom("p1"));
+            this.sync(window, cx);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let before = serde_json::to_value(&this.model.tab("tb1").unwrap().floats[0].root).unwrap();
+            let r = this.run_as("pane.resize", json!({ "pane": "p3", "direction": "up", "px": 30 }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_ne!(serde_json::to_value(&this.model.tab("tb1").unwrap().floats[0].root).unwrap(), before);
+            // A minimized window's panes aren't on screen.
+            assert!(this.run_as("float.minimize", json!({ "float": "p2" }), false, window, cx).get("error").is_none());
+            assert!(this.run_as("pane.resize", json!({ "pane": "p2", "direction": "down" }), false, window, cx).get("error").is_some());
+        }));
+    }
+
+    #[test]
+    fn floating_windows_draw_where_their_rect_says() {
+        in_own_process("float_windows_draw");
+    }
+
+    #[gpui::test]
+    fn float_windows_draw(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("float_windows_draw") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+            tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+            tab.root.split("p2", super::Axis::Row, crate::model::pane("p3", "t3"), "row".into());
+            tab.root.split("p3", super::Axis::Row, crate::model::pane("p4", "t4"), "row".into());
+            this.model.add_space("sp1", "", "/tmp", tab);
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            for (pane, rect) in [("p2", json!([0.1, 0.1, 0.5, 0.5])), ("p3", json!([0.4, 0.3, 0.5, 0.5])), ("p4", json!(null))] {
+                let r = this.run_as("pane.float", json!({ "pane": pane, "rect": rect }), false, window, cx);
+                assert!(r.get("error").is_none(), "{r}");
+            }
+            assert!(this.run_as("float.minimize", json!({ "float": "p4" }), false, window, cx).get("error").is_none());
+            this.model.split("p3", super::Axis::Column, "p5", "t5");
+            this.sync(window, cx);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update(cx, |this, _| {
+            let bounds = this.bounds.borrow();
+            let area = bounds["\u{0}floating-area"];
+            let tab = this.model.tab("tb1").unwrap();
+            for f in tab.floats.iter().filter(|f| f.shown()) {
+                let b = bounds[&format!("\u{0}floating-area:{}", f.id)];
+                let near = |a: gpui::Pixels, b: f32| (f32::from(a) - b).abs() <= 2.;
+                assert!(near(b.origin.x - area.origin.x, f.rect[0] as f32 * f32::from(area.size.width)), "{b:?} {area:?}");
+                assert!(near(b.size.height, f.rect[3] as f32 * f32::from(area.size.height)), "{b:?} {area:?}");
+            }
+            // Both panes of the split window are laid out inside it.
+            let window = bounds[&format!("\u{0}floating-area:{}", tab.float_of("p5").unwrap().id)];
+            for pane in ["p3", "p5"] {
+                let p = bounds[pane];
+                assert!(window.contains(&p.origin) && p.size.height < window.size.height, "{pane} {p:?} in {window:?}");
+            }
+        });
+    }
+
+    /// A picture of floating windows over a tab, to look at:
+    /// `HERDR_FLOAT_SHOT=<file.png> cargo test -- --ignored floating_windows_picture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn floating_windows_picture() {
+        in_own_process("float_windows_picture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn float_windows_picture() {
+        use gpui::{AppContext as _, size};
+        use serde_json::json;
+        if !running_alone("float_windows_picture") {
+            return;
+        }
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = gpui::HeadlessAppContext::with_platform(platform, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), json!({
+            "id": "root", "type": "block", "padding": 8, "content": { "tab": "active", "pane": { "gap": 6, "radius": 6, "border": { "color": "border" } } }
+        }).to_string()).unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+                for (at, p, t) in [("p1", "p2", "t2"), ("p2", "p3", "t3"), ("p3", "p4", "t4")] {
+                    tab.root.split(at, super::Axis::Row, crate::model::pane(p, t), "row".into());
+                }
+                this.model.add_space("sp1", "", "/tmp", tab);
+                this.documents.entry(String::new()).or_default().available = true;
+                this.sync(window, cx);
+                for (pane, rect) in [("p2", json!([0.08, 0.1, 0.45, 0.5])), ("p3", json!([0.42, 0.28, 0.5, 0.55])), ("p4", json!(null))] {
+                    let r = this.run_as("pane.float", json!({ "pane": pane, "rect": rect }), false, window, cx);
+                    assert!(r.get("error").is_none(), "{r}");
+                }
+                this.model.split("p3", super::Axis::Column, "p5", "t5");
+                assert!(this.run_as("float.minimize", json!({ "float": "p4" }), false, window, cx).get("error").is_none());
+                this.sync(window, cx);
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        let image = cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            window.render_to_image().unwrap()
+        }).unwrap();
+        if let Ok(path) = std::env::var("HERDR_FLOAT_SHOT") {
+            image.save(path).unwrap();
+        }
     }
 
     #[test]

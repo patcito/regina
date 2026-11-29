@@ -304,6 +304,91 @@ Swap a pane (default: the focused one) with its neighbor in a direction, or with
 | `pane` | no |
 | `target` | no |
 
+## `pane.float`
+
+Float a pane (default: the focused one) out of the tiled layout into a window of its own over the tab, on top and focused. rect: [x, y, width, height], fractions of the tab (default: centered, cascading). A pane sharing a floating window gets a window of its own; a tab's only pane floats too. Replies {float, pane}.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `rect` | no |
+
+## `pane.dock`
+
+Put a floating window (float, or the window of pane; default: the focused pane's) back into the tiled layout beside the last tiled pane focused, keeping its splits. A pane of a split window docks alone.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `float` | no |
+
+## `pane.move`
+
+Move a pane (default: the focused one) beside target, another pane of its tab, at its "left", "right", "top" or "bottom": into a floating window, within one, or back to the tiled layout.
+
+| Argument | Required |
+|---|---|
+| `target` | yes |
+| `edge` | yes |
+| `pane` | no |
+
+## `float.minimize`
+
+Minimize a floating window (float: its id or one of its panes; default: the focused pane's) to the strip along the bottom of the tab.
+
+| Argument | Required |
+|---|---|
+| `float` | no |
+
+## `float.restore`
+
+Bring a minimized or hidden floating window back on top, focused (default: the last one put away in the shown tab).
+
+| Argument | Required |
+|---|---|
+| `float` | no |
+
+## `float.hide`
+
+Hide a floating window (default: the focused pane's): out of sight and off the strip until float.show or one of its panes is focused.
+
+| Argument | Required |
+|---|---|
+| `float` | no |
+
+## `float.show`
+
+Show a hidden or minimized floating window again, on top (default: the last one put away in the shown tab).
+
+| Argument | Required |
+|---|---|
+| `float` | no |
+
+## `float.raise`
+
+Bring a floating window to the front (default: the focused pane's) and focus it.
+
+| Argument | Required |
+|---|---|
+| `float` | no |
+
+## `float.move`
+
+Move and resize a floating window (default: the focused pane's): rect [x, y, width, height], fractions of the tab, kept inside it.
+
+| Argument | Required |
+|---|---|
+| `rect` | yes |
+| `float` | no |
+
+## `float.close`
+
+Close a floating window (default: the focused pane's) and end its terminals.
+
+| Argument | Required |
+|---|---|
+| `float` | no |
+
 ## `terminal.peek`
 
 Peek at a running terminal over the tab, with keep-as-tab and close controls.
