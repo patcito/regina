@@ -1,0 +1,15 @@
+[package]
+name = "regina-vt"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Regina mobile: a safe wrapper over the prebuilt libghostty-vt (mobile/libs) that turns VT bytes into a drawable grid"
+links = "ghostty-vt"
+
+# Standalone so `cargo test` runs here; as a path dependency of the Exact data
+# crate this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_vt"
