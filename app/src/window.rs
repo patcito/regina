@@ -4077,11 +4077,11 @@ impl AppWindow {
             if !tab.drawn(pane) || !tab.find(pane).is_some_and(Node::is_pane) {
                 return Err("that pane isn't on screen".into());
             }
-            if tab.zoomed.is_some() {
-                return Ok(());
-            }
             // Its own tree: the tiled layout or the floating window it is in.
             let root = tab.tree_of(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
+            if tab.zoomed.as_deref().is_some_and(|zoomed| root.find(zoomed).is_some()) {
+                return Ok(());
+            }
             let path = root.path_to(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
             let mut found = None;
             for i in (0..path.len().saturating_sub(1)).rev() {
@@ -7523,6 +7523,17 @@ mod tests {
             let r = this.run_as("pane.swap", json!({ "pane": "p2", "direction": "down" }), false, window, cx);
             assert!(r.get("error").is_none(), "{r}");
             assert_eq!(order(this), ["p3", "p2"]);
+            // The zoom belongs to the tiled tree. The floating split is still drawn.
+            this.model.split("p1", super::Axis::Row, "p4", "t4");
+            assert!(this.model.toggle_zoom("p1"));
+            this.sync(window, cx);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let before = serde_json::to_value(&this.model.tab("tb1").unwrap().floats[0].root).unwrap();
+            let r = this.run_as("pane.resize", json!({ "pane": "p3", "direction": "up", "px": 30 }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_ne!(serde_json::to_value(&this.model.tab("tb1").unwrap().floats[0].root).unwrap(), before);
             // A minimized window's panes aren't on screen.
             assert!(this.run_as("float.minimize", json!({ "float": "p2" }), false, window, cx).get("error").is_none());
             assert!(this.run_as("pane.resize", json!({ "pane": "p2", "direction": "down" }), false, window, cx).get("error").is_some());

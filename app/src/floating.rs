@@ -386,6 +386,10 @@ impl Model {
         tab.zoomed = tab.zoomed.take().filter(|z| tab.find(z).is_some());
         tab.before.retain(|p| root.find(p).is_none());
         tab.refocus();
+        if tab.panes().is_empty() {
+            let id = tab.id.clone();
+            self.remove_tab(&id);
+        }
         Ok(crate::model::addresses(&root))
     }
 
@@ -591,6 +595,18 @@ mod tests {
         assert!(m.move_pane("p1", "p2", Some(crate::layout::Edge::Bottom)));
         assert!(tiled(&m).is_empty());
         assert_eq!(tab(&m).float_of("p1").map(|x| x.id.clone()), Some(g));
+    }
+
+    #[test]
+    fn closing_the_only_float_closes_its_tab() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/w", Tab::new("t", "", "p1", "a1"));
+        m.add_tab("s", Tab::new("other", "", "p2", "a2"));
+        m.select_tab("t");
+        let f = m.float_pane("p1", None).unwrap();
+        assert_eq!(m.close_float(&f).unwrap(), ["a1"]);
+        assert!(m.tab("t").is_none());
+        assert_eq!(m.focused_pane().as_deref(), Some("p2"));
     }
 
     /// Review #8 P2: a split inside a shown window is drawn, so directional
