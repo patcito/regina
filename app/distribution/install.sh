@@ -89,6 +89,12 @@ if [ "$os" = linux ]; then
   ln -sfn "$home/herdr-app" "$bin/herdr-app"
   mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
   cp "$home/herdr-app.svg" "$data/icons/hicolor/scalable/apps/herdr-app.svg"
+  for s in 16 32 48 64 128 256 512; do
+    if [ -f "$home/icons/${s}x${s}/herdr-app.png" ]; then
+      mkdir -p "$data/icons/hicolor/${s}x${s}/apps"
+      cp "$home/icons/${s}x${s}/herdr-app.png" "$data/icons/hicolor/${s}x${s}/apps/herdr-app.png"
+    fi
+  done
   cat > "$data/applications/herdr-app.desktop" <<EOF
 [Desktop Entry]
 Type=Application
