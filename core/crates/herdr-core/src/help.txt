@@ -22,7 +22,8 @@ Terminals
 
 Talk to programs
   send <t> <text>             paste text and press enter
-  keys <t> <keys...>          press keys: enter, esc, up, ctrl+c
+  keys <t> <keys...>          press keys: enter, esc, up, ctrl+c (a:up releases, kitty only)
+  mouse <t> <action> --at r,c move|down|up|drag|scroll, if the program enabled mouse
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,
                               --children: your helpers). Use it instead of sleep.

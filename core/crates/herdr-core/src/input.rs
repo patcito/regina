@@ -594,6 +594,22 @@ impl Core {
         .await
     }
 
+    /// One mouse event, encoded for the program's mouse mode, typed at once.
+    pub async fn mouse(
+        &self,
+        id: u32,
+        p: &crate::api::MouseParams,
+    ) -> Result<(Option<String>, u64, String, String), RpcError> {
+        self.type_in(id, Duration::ZERO, false, |st, t| {
+            let screen = st.screens.get(&id).expect("live terminal has a screen");
+            let bytes = crate::keys::mouse(screen, &p.action, &p.at, p.button.as_deref(), &p.mods)?;
+            let (mode, format) = crate::keys::mouse_mode(screen);
+            let facts = (state_word(t), t.turn, mode.unwrap_or_default().to_string(), format.to_string());
+            Ok((facts, vec![Step::Write(bytes)]))
+        })
+        .await
+    }
+
     /// Esc for programs that report status, else ctrl+c; then watch what happens.
     pub async fn interrupt(&self, id: u32, timeout: Duration) -> Result<(Interrupted, String), RpcError> {
         let (reported, pid) = {

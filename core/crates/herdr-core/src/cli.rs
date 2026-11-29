@@ -74,6 +74,8 @@ enum Cmd {
     Wait(WaitParams),
     /// Press named keys (enter, esc, up, ctrl+c, alt+x, f5, a...).
     Keys(KeysParams),
+    /// Simulate the mouse: move, down, up, drag or scroll at --at row,col (for programs that enabled mouse reporting).
+    Mouse(crate::api::MouseParams),
     /// Press the stop key and report what happened.
     Interrupt(InterruptParams),
     /// Put this terminal on a core terminal (detach: ctrl+\).
@@ -417,6 +419,17 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             p.caller = Some(caller());
             let r = call("terminal.keys", to(&p))?;
             Out { json: r, human: "keys sent".into() }
+        }
+        Cmd::Mouse(mut p) => {
+            p.caller = Some(caller());
+            let r = call("terminal.mouse", to(&p))?;
+            let human = format!(
+                "mouse {} sent ({} mode, {})",
+                p.action,
+                r["mode"].as_str().unwrap_or("?"),
+                r["format"].as_str().unwrap_or("?")
+            );
+            Out { json: r, human }
         }
         Cmd::Interrupt(mut p) => {
             p.terminal = pick(p.terminal)?;
@@ -926,6 +939,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("send", "terminal.send"),
     ("wait", "terminal.wait"),
     ("keys", "terminal.keys"),
+    ("mouse", "terminal.mouse"),
     ("interrupt", "terminal.interrupt"),
     ("attach", "terminal.attach"),
     ("read", "terminal.read"),

@@ -59,6 +59,8 @@ mod ffi {
     pub const DATA_COLOR_FOREGROUND_DEFAULT: i32 = 22;
     pub const DATA_COLOR_BACKGROUND_DEFAULT: i32 = 23;
     pub const DATA_COLOR_CURSOR_DEFAULT: i32 = 24;
+    pub const DATA_KITTY_KEYBOARD_FLAGS: i32 = 8;
+    pub const DATA_MOUSE_TRACKING: i32 = 11;
     pub const DATA_MODE: i32 = 37;
     pub const FORMAT_PLAIN: i32 = 0;
     pub const FORMAT_VT: i32 = 1;
@@ -270,6 +272,7 @@ mod ffi {
         pub fn ghostty_mouse_event_set_action(ev: MouseEvent, action: i32);
         pub fn ghostty_mouse_event_set_button(ev: MouseEvent, button: i32);
         pub fn ghostty_mouse_event_set_position(ev: MouseEvent, pos: MousePosition);
+        pub fn ghostty_mouse_event_set_mods(ev: MouseEvent, mods: u16);
     }
 }
 
@@ -282,6 +285,34 @@ const DEFAULT_FG: Rgb = [0xff, 0xff, 0xff];
 const DEFAULT_BG: Rgb = [0x28, 0x2c, 0x34];
 
 pub type Rgb = [u8; 3];
+
+/// GhosttyKeyAction values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeyAction {
+    Release = 0,
+    Press = 1,
+    Repeat = 2,
+}
+
+/// GhosttyMouseAction values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MouseAction {
+    Press = 0,
+    Release = 1,
+    Motion = 2,
+}
+
+/// One mouse event for `encode_mouse`.
+#[derive(Clone, Copy, Debug)]
+pub struct Mouse {
+    pub action: MouseAction,
+    /// GhosttyMouseButton: left 1, right 2, middle 3, wheel up 4, down 5, left 6, right 7; None for plain motion.
+    pub button: Option<i32>,
+    /// GHOSTTY_MODS bits: shift 1, ctrl 2, alt 4.
+    pub mods: u16,
+    /// A button is held (motion is then a drag).
+    pub pressed: bool,
+}
 
 /// One OSC 7501 report, exactly as the program sent it (strings decoded).
 #[derive(Clone, Debug, PartialEq)]
@@ -472,6 +503,12 @@ impl Terminal {
     /// keys, kitty keyboard, modifyOtherKeys). `key` is a `GhosttyKey` value;
     /// `mods` uses GHOSTTY_MODS bits (shift 1, ctrl 2, alt 4, super 8).
     pub fn encode_key(&self, key: i32, mods: u16, text: &str, unshifted: u32) -> Vec<u8> {
+        self.encode_key_action(key, mods, text, unshifted, KeyAction::Press)
+    }
+
+    /// `encode_key` for a press, repeat or release. Outside the kitty keyboard
+    /// protocol with event reporting, a release encodes to nothing.
+    pub fn encode_key_action(&self, key: i32, mods: u16, text: &str, unshifted: u32, action: KeyAction) -> Vec<u8> {
         let (mut enc, mut ev) = (ptr::null_mut(), ptr::null_mut());
         unsafe {
             if ffi::ghostty_key_encoder_new(ptr::null(), &mut enc) != ffi::SUCCESS {
@@ -485,7 +522,7 @@ impl Terminal {
             // These are named keys, not a Mac keyboard: alt always means alt.
             let option_as_alt: i32 = 1;
             ffi::ghostty_key_encoder_setopt(enc, 6, (&raw const option_as_alt).cast());
-            ffi::ghostty_key_event_set_action(ev, 1);
+            ffi::ghostty_key_event_set_action(ev, action as i32);
             ffi::ghostty_key_event_set_key(ev, key);
             ffi::ghostty_key_event_set_mods(ev, mods);
             ffi::ghostty_key_event_set_utf8(ev, text.as_ptr(), text.len());
@@ -503,7 +540,53 @@ impl Terminal {
     /// asked for mouse reports; empty if it didn't ask (it doesn't take the wheel).
     pub fn wheel(&self, up: bool) -> Vec<u8> {
         let (cols, rows) = self.size();
-        let (cw, ch) = self.hooks.cell;
+        let at = Mouse { action: MouseAction::Press, button: Some(if up { 4 } else { 5 }), mods: 0, pressed: false };
+        self.encode_mouse(at, cols / 2, rows / 2)
+    }
+
+    /// A mouse event at cell (`col`, `row`), from 0, encoded the way the program asked
+    /// for mouse reports (tracking mode and format); empty when its mode does not
+    /// report this event (or it asked for none).
+    pub fn encode_mouse(&self, m: Mouse, col: u16, row: u16) -> Vec<u8> {
+        self.encode_mouse_on(m, col, row, self.size(), self.hooks.cell)
+    }
+
+    /// The program's mouse tracking mode (`x10`, `normal`, `button`, `any`; None when
+    /// off) and report format (`x10`, `utf8`, `sgr`, `urxvt`, `sgr_pixels`): the ones
+    /// the encoder uses, which are the last set in each group whatever other DEC
+    /// flags remain on. Libghostty exposes them only through the encoder, so they
+    /// are read back from what it encodes for probe events on a large grid.
+    pub fn mouse_mode(&self) -> (Option<&'static str>, &'static str) {
+        let (grid, cell) = ((1000, 1000), (10, 20));
+        let probe = |action, button, pressed, col| {
+            self.encode_mouse_on(Mouse { action, button, mods: 0, pressed }, col, 4, grid, cell)
+        };
+        // Near the corner, which every format can say.
+        let tracking = if !self.mouse_tracking() {
+            None
+        } else if !probe(MouseAction::Motion, None, false, 2).is_empty() {
+            Some("any")
+        } else if !probe(MouseAction::Motion, Some(1), true, 2).is_empty() {
+            Some("button")
+        } else if !probe(MouseAction::Release, Some(1), false, 2).is_empty() {
+            Some("normal")
+        } else {
+            Some("x10")
+        };
+        // A press at column 301: SGR says 301, SGR pixels 3001; UTF-8 needs two bytes
+        // for it where X10 cannot say it at all; urxvt is decimal without `<`.
+        let press = probe(MouseAction::Press, Some(1), false, 300);
+        let format = match press.strip_prefix(b"\x1b[") {
+            Some(rest) if rest.starts_with(b"<0;301;") => "sgr",
+            Some(rest) if rest.starts_with(b"<") => "sgr_pixels",
+            Some(rest) if rest.starts_with(b"M") && rest.len() > 4 => "utf8",
+            Some(rest) if rest.first().is_some_and(u8::is_ascii_digit) => "urxvt",
+            _ => "x10",
+        };
+        (tracking, format)
+    }
+
+    fn encode_mouse_on(&self, m: Mouse, col: u16, row: u16, (cols, rows): (u16, u16), (cw, ch): (u32, u32)) -> Vec<u8> {
         unsafe {
             let (mut enc, mut ev) = (ptr::null_mut(), ptr::null_mut());
             if ffi::ghostty_mouse_encoder_new(ptr::null(), &mut enc) != ffi::SUCCESS {
@@ -526,10 +609,13 @@ impl Terminal {
                 padding_left: 0,
             };
             ffi::ghostty_mouse_encoder_setopt(enc, 2, (&raw const size).cast());
-            ffi::ghostty_mouse_event_set_action(ev, 0);
-            ffi::ghostty_mouse_event_set_button(ev, if up { 4 } else { 5 });
-            let at =
-                ffi::MousePosition { x: (cols / 2) as f32 * cw as f32 + 1.0, y: (rows / 2) as f32 * ch as f32 + 1.0 };
+            ffi::ghostty_mouse_encoder_setopt(enc, 3, (&raw const m.pressed).cast());
+            ffi::ghostty_mouse_event_set_action(ev, m.action as i32);
+            if let Some(button) = m.button {
+                ffi::ghostty_mouse_event_set_button(ev, button);
+            }
+            ffi::ghostty_mouse_event_set_mods(ev, m.mods);
+            let at = ffi::MousePosition { x: col as f32 * cw as f32 + 1.0, y: row as f32 * ch as f32 + 1.0 };
             ffi::ghostty_mouse_event_set_position(ev, at);
             let mut buf = [0u8; 64];
             let mut len = 0usize;
@@ -538,6 +624,20 @@ impl Terminal {
             ffi::ghostty_mouse_encoder_free(enc);
             if rc == ffi::SUCCESS { buf[..len].to_vec() } else { Vec::new() }
         }
+    }
+
+    /// The kitty keyboard flags the program set (bit 1: report press/release events).
+    pub fn kitty_flags(&self) -> u8 {
+        let mut flags = 0u8;
+        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_KITTY_KEYBOARD_FLAGS, (&raw mut flags).cast()) };
+        flags
+    }
+
+    /// Whether the program asked for any mouse reports (modes 9, 1000, 1002, 1003).
+    pub fn mouse_tracking(&self) -> bool {
+        let mut on = false;
+        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_MOUSE_TRACKING, (&raw mut on).cast()) };
+        on
     }
 
     /// The visible screen as rows, each padded to the screen width.

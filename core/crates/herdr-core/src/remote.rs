@@ -995,6 +995,7 @@ pub(crate) const ON_A_TERMINAL: &[&str] = &[
     "terminal.read",
     "terminal.send",
     "terminal.keys",
+    "terminal.mouse",
     "terminal.interrupt",
     "terminal.wait",
     "terminal.put",
