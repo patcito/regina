@@ -2656,8 +2656,6 @@ impl AppWindow {
         }
     }
 
-    /// The go-to-folder prompt for a space: its machine, and where to start
-    /// (the focused terminal's folder, else the space's).
     /// Where go-to-folder opens: the given space (it must still exist), else the
     /// shown one. A split goes beside the focused pane, so that pane must be in it.
     fn go_to_folder_space(&self, space: Option<&str>, place: &str) -> Result<String, String> {
@@ -2674,6 +2672,8 @@ impl AppWindow {
         Ok(space)
     }
 
+    /// The go-to-folder prompt for a space: its machine, and where to start
+    /// (the focused terminal's folder, else the space's).
     fn go_to_folder_spec(&self, space: &str) -> Value {
         let folder = self.model.space(space).and_then(|p| {
             let cwd = p.active_tab().and_then(|t| t.focused_pane()).and_then(|pane| self.model.address_of(&pane)).and_then(|a| self.cwds.get(&a).cloned());
@@ -7366,6 +7366,28 @@ mod tests {
         assert!(target(Some("s2"), "right", cx).unwrap_err().contains("not in space"), "a split beside a pane of another space is refused");
         let closed = run(json!({ "folder": "/srv", "space": "gone" }), false, cx);
         assert!(closed["error"].as_str().is_some_and(|e| e.contains("closed")), "{closed}");
+        let invalid = run(json!({ "folder": "/srv", "space": 42 }), false, cx);
+        assert!(invalid["error"].as_str().is_some_and(|e| e.contains("space must be a string")), "{invalid}");
+
+        // Complete the prompt's command after another client has selected the
+        // local space. Verify the actual terminal.run request and the new tab.
+        let (sent, received) = std::sync::mpsc::channel();
+        let reply = cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry("vps".into()).or_default().available = true;
+            this.core = crate::hc::test_rpc(move |request| {
+                if request["method"] == "terminal.run" {
+                    sent.send(request["params"].clone()).unwrap();
+                    return json!({"address":"vps/t3"});
+                }
+                json!({})
+            });
+            this.run_as("terminal.go_to_folder", json!({ "folder": "/srv", "space": spec.1["props"]["space"] }), false, window, cx)
+        }));
+        assert_eq!(reply["space"], "s2", "{reply}");
+        assert_eq!(reply["terminal"], "vps/t3", "{reply}");
+        let params = received.try_recv().unwrap();
+        assert_eq!(params["on"], "vps");
+        assert_eq!(params["cwd"], "/srv");
     }
 
     /// A picture of the Go to folder prompt listing this machine's /usr, to look at:
