@@ -325,7 +325,7 @@ mod tests {
     }
 
     fn copied(bytes: &[u8]) -> impl FnOnce(Value) -> Result<Value, String> {
-        |params| {
+        move |params| {
             let file = PathBuf::from(params["to"]["path"].as_str().unwrap());
             std::fs::write(&file, bytes).unwrap();
             Ok(json!({"path": file, "bytes": bytes.len()}))
