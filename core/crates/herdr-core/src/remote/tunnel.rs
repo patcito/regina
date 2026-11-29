@@ -7,24 +7,28 @@
 //! other CLOSE ends it all.
 
 use super::*;
-use crate::forward::{CHUNK, Inbox, TUNNEL, Tunnel};
+use crate::forward::{CHUNK, EOF, Inbox, TUNNEL, Tunnel, receive};
 use tokio::io::AsyncReadExt;
 
 /// A frame from there on a tunnel channel: to the connection it carries.
 pub(super) fn frame(line: &Line, channel: u32, kind: u8, payload: Vec<u8>) {
     let mut tunnels = lock(&line.tunnels);
-    if crate::forward::abort_frame(kind, &payload) {
+    if kind == wire::CLOSE && payload != EOF {
         tunnels.remove(&channel);
         return;
     }
-    if !matches!(kind, wire::DATA | wire::CREDIT | wire::CLOSE) {
-        return;
-    }
-    if let Some(t) = tunnels.get(&channel)
-        && !t.give(kind, payload)
-    {
-        tunnels.remove(&channel); // past its credit: its task sees the end
-        let _ = line.frames.send(wire::encode(channel, wire::CLOSE, b""));
+    let Some(tunnel) = tunnels.get(&channel) else { return };
+    let accepted = match kind {
+        wire::DATA if !payload.is_empty() => tunnel.give(payload),
+        wire::CLOSE => tunnel.give(Vec::new()), // the remote service's EOF
+        wire::CREDIT if let Ok(bytes) = <[u8; 4]>::try_from(payload.as_slice()) => {
+            tunnel.grant(u32::from_le_bytes(bytes) as usize);
+            true
+        }
+        _ => return,
+    };
+    if !accepted {
+        tunnels.remove(&channel);
     }
 }
 
@@ -50,7 +54,10 @@ impl Drop for Mapped<'_> {
 /// Whether `m` may be this host: its core has our name, or the same machine
 /// id (names differ when one core was made before a hostname change).
 fn same_host(core: &Core, m: &Machine, line: &Line) -> bool {
-    m.host == core.info.name || line.host_id.is_some() && line.host_id == crate::forward::host_id()
+    match (&line.host_id, crate::forward::host_id()) {
+        (Some(there), Some(here)) => *there == here,
+        _ => m.host == core.info.name,
+    }
 }
 
 /// Carries `sock` to 127.0.0.1:`port` on `m` until either end closes.
@@ -85,53 +92,30 @@ pub async fn carry(core: &Core, m: &Machine, port: u16, sock: tokio::net::TcpStr
     Ok(())
 }
 
-async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, mut inbox: Inbox) -> bool {
-    let send = |kind, bytes: &[u8]| line.frames.send(wire::encode(channel, kind, bytes)).is_ok();
-    let (mut r, mut w) = sock.into_split();
-    let (mut credit, mut reading, mut writing) = (wire::WINDOW, true, true);
-    let mut buf = vec![0; CHUNK];
-    while reading || writing {
-        let room = credit.min(CHUNK);
-        tokio::select! {
-            _ = &mut inbox.cancelled => return false,
-            n = r.read(&mut buf[..room]), if reading && room > 0 => match n {
-                Ok(0) => {
-                    reading = false;
-                    send(wire::DATA, b""); // our side wrote its last
-                }
-                Ok(n) => {
-                    credit -= n;
-                    if !send(wire::DATA, &buf[..n]) {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
-            },
-            msg = inbox.rx.recv() => match msg {
-                None => return false, // the line is gone, or the far end went past its credit
-                Some((wire::DATA, bytes)) => {
-                    let wrote = tokio::select! {
-                        _ = &mut inbox.cancelled => return false,
-                        result = w.write_all(&bytes) => result,
-                    };
-                    inbox.consumed(wire::DATA, bytes.len());
-                    if wrote.is_err() {
-                        return false;
-                    }
-                    send(wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
-                }
-                Some((wire::CREDIT, n)) if n.len() == 4 => {
-                    inbox.consumed(wire::CREDIT, n.len());
-                    credit = credit.saturating_add(u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize).min(wire::WINDOW);
-                }
-                Some((wire::CLOSE, reason)) => {
-                    inbox.consumed(wire::CLOSE, reason.len());
-                    let _ = w.shutdown().await;
-                    writing = false; // the service there wrote its last; ours may still go
-                }
-                Some((kind, bytes)) => inbox.consumed(kind, bytes.len()),
-            },
+async fn pump(line: &Line, channel: u32, sock: tokio::net::TcpStream, inbox: Inbox) -> bool {
+    let Inbox { rx, flow, mut cancelled } = inbox;
+    let send_frame = |kind, bytes: &[u8]| {
+        line.frames
+            .send(wire::encode(channel, kind, bytes))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+    };
+    let (mut r, w) = sock.into_split();
+    let send = async {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            let room = flow.room().await;
+            let n = r.read(&mut buf[..room]).await?;
+            flow.spent(n);
+            send_frame(wire::DATA, &buf[..n])?;
+            if n == 0 {
+                return Ok(());
+            }
         }
+    };
+    let recv = receive(rx, &flow, w, |n| send_frame(wire::CREDIT, &(n as u32).to_le_bytes()));
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => false,
+        result = async { tokio::try_join!(send, recv) } => result.is_ok(),
     }
-    true
 }

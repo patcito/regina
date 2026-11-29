@@ -10,11 +10,11 @@ use crate::wire::{self, Conn};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Channels with this bit carry a forwarded connection; the side that dials
 /// picks them, so they never meet the channels a core hands out.
@@ -26,64 +26,95 @@ pub const CHUNK: usize = 16 * 1024;
 /// flows (a half-close). Any other CLOSE ends the tunnel.
 pub const EOF: &[u8] = b"eof";
 
-/// Where a tunnel's frames go: the task carrying its socket, and how many
-/// bytes wait there unwritten. An honest sender never has more than the
-/// window it was granted in flight, so more than that waiting is a sender
-/// past its credit: the tunnel is closed rather than queued without end.
+/// A tunnel's ordered payload plus an out-of-band abort. Every queued frame
+/// carries at least one byte except for its single, terminal EOF marker.
 pub struct Tunnel {
-    tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
-    waiting: Arc<AtomicUsize>,
-    data: Arc<AtomicUsize>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    flow: Arc<Flow>,
+    eof: AtomicBool,
     _keep_alive: oneshot::Sender<()>,
 }
 
-/// The task's end of a tunnel: frames, and the count to lower as DATA is written.
 pub struct Inbox {
-    pub rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
-    waiting: Arc<AtomicUsize>,
-    data: Arc<AtomicUsize>,
+    pub rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub flow: Arc<Flow>,
     pub cancelled: oneshot::Receiver<()>,
+}
+
+pub struct Flow {
+    waiting: AtomicUsize,
+    credit: AtomicUsize,
+    granted: Notify,
 }
 
 impl Tunnel {
     pub fn new() -> (Tunnel, Inbox) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let waiting = Arc::new(AtomicUsize::new(0));
-        let data = Arc::new(AtomicUsize::new(0));
+        let flow = Arc::new(Flow {
+            waiting: AtomicUsize::new(0),
+            credit: AtomicUsize::new(wire::WINDOW),
+            granted: Notify::new(),
+        });
         let (keep_alive, cancelled) = oneshot::channel();
-        (
-            Tunnel { tx, waiting: waiting.clone(), data: data.clone(), _keep_alive: keep_alive },
-            Inbox { rx, waiting, data, cancelled },
-        )
+        let tunnel = Tunnel { tx, flow: flow.clone(), eof: AtomicBool::new(false), _keep_alive: keep_alive };
+        (tunnel, Inbox { rx, flow, cancelled })
     }
 
-    /// Passes a frame on. False: the sender went past its credit, or the task is gone.
-    pub fn give(&self, kind: u8, payload: Vec<u8>) -> bool {
-        let len = payload.len();
-        if kind == wire::DATA && self.data.fetch_add(len, Ordering::Relaxed) + len > wire::WINDOW {
+    /// False if this direction ended or the sender exceeded the granted window.
+    pub fn give(&self, payload: Vec<u8>) -> bool {
+        if self.eof.load(Ordering::Relaxed) {
             return false;
         }
-        // Count one overhead unit even for an empty frame. A window of
-        // one-byte DATA frames plus their EOF must still fit.
-        let charge = len + 1;
-        if self.waiting.fetch_add(charge, Ordering::Relaxed) + charge > 2 * wire::WINDOW + 1024 {
+        if payload.is_empty() {
+            self.eof.store(true, Ordering::Relaxed);
+        } else if self.flow.waiting.fetch_add(payload.len(), Ordering::Relaxed) + payload.len() > wire::WINDOW {
             return false;
         }
-        self.tx.send((kind, payload)).is_ok()
+        self.tx.send(payload).is_ok()
+    }
+
+    /// CREDIT never sits behind a stalled write to the local socket.
+    pub fn grant(&self, bytes: usize) {
+        let _ = self.flow.credit.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |credit| {
+            Some(credit.saturating_add(bytes).min(wire::WINDOW))
+        });
+        self.flow.granted.notify_one();
     }
 }
 
-impl Inbox {
-    pub fn consumed(&self, kind: u8, n: usize) {
-        self.waiting.fetch_sub(n + 1, Ordering::Relaxed);
-        if kind == wire::DATA {
-            self.data.fetch_sub(n, Ordering::Relaxed);
+impl Flow {
+    pub async fn room(&self) -> usize {
+        loop {
+            let credit = self.credit.load(Ordering::Relaxed);
+            if credit > 0 {
+                return credit.min(CHUNK);
+            }
+            self.granted.notified().await;
         }
+    }
+
+    pub fn spent(&self, bytes: usize) {
+        self.credit.fetch_sub(bytes, Ordering::Relaxed);
     }
 }
 
-pub fn abort_frame(kind: u8, payload: &[u8]) -> bool {
-    kind == wire::CLOSE && payload != EOF
+/// Writes a received TCP stream in order, returning credit after its bytes
+/// reach the socket. An empty payload shuts down only this direction.
+pub async fn receive(
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    flow: &Flow,
+    mut socket: impl AsyncWrite + Unpin,
+    mut grant: impl FnMut(usize) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    while let Some(bytes) = rx.recv().await {
+        if bytes.is_empty() {
+            return socket.shutdown().await;
+        }
+        socket.write_all(&bytes).await?;
+        flow.waiting.fetch_sub(bytes.len(), Ordering::Relaxed);
+        grant(bytes.len())?;
+    }
+    Err(std::io::ErrorKind::ConnectionAborted.into())
 }
 
 /// This machine's identity for telling whether a machine is this host, also
@@ -385,7 +416,7 @@ pub fn tunnel_in(conn: &Conn, channel: u32, kind: u8, payload: &[u8]) -> bool {
     } else if kind == wire::DATA {
         let mut tunnels = lock(&conn.tunnels);
         if let Some(t) = tunnels.get(&channel)
-            && !t.give(kind, payload.to_vec())
+            && !t.give(payload.to_vec())
         {
             tunnels.remove(&channel);
             conn.with(|out| out.close(channel, b""));
@@ -441,51 +472,37 @@ async fn loopback(port: u16) -> Result<tokio::net::TcpStream, RpcError> {
 /// Each direction ends on its own: the service's last byte goes out as CLOSE
 /// `eof` once delivered, the caller's as an empty DATA; the socket goes when
 /// both have, or at once on an abort.
-async fn carry_here(conn: Arc<Conn>, channel: u32, sock: tokio::net::TcpStream, mut inbox: Inbox) {
-    let (mut r, mut w) = sock.into_split();
-    let mut buf = vec![0; CHUNK];
-    let (mut reading, mut writing) = (true, true);
-    while reading || writing {
-        // What we queue goes out as the caller grants it; never more than a window waits.
-        let room = conn.outbox().queued(channel) < wire::WINDOW;
-        tokio::select! {
-            _ = &mut inbox.cancelled => return,
-            n = r.read(&mut buf), if reading && room => match n {
-                Ok(n) if n > 0 => conn.with(|out| {
-                    out.data(channel, &buf[..n]);
-                }),
-                Ok(_) => {
-                    reading = false;
-                    conn.with(|out| out.finish(channel, EOF)); // once all of it is out
-                }
-                Err(_) => {
-                    conn.with(|out| out.close(channel, b""));
-                    break;
-                }
-            },
-            () = tokio::time::sleep(Duration::from_millis(5)), if reading && !room => {}
-            msg = inbox.rx.recv() => match msg {
-                Some((wire::DATA, bytes)) if bytes.is_empty() => {
-                    inbox.consumed(wire::DATA, 0);
-                    let _ = w.shutdown().await;
-                    writing = false;
-                }
-                Some((wire::DATA, bytes)) => {
-                    let wrote = tokio::select! {
-                        _ = &mut inbox.cancelled => return,
-                        result = w.write_all(&bytes) => result,
-                    };
-                    inbox.consumed(wire::DATA, bytes.len());
-                    if wrote.is_err() {
-                        conn.with(|out| out.close(channel, b""));
-                        break;
-                    }
-                    let granted = wire::encode(channel, wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
-                    conn.with(|out| out.control(granted));
-                }
-                None => return,
-                Some((kind, bytes)) => inbox.consumed(kind, bytes.len()),
-            },
+async fn carry_here(conn: Arc<Conn>, channel: u32, sock: tokio::net::TcpStream, inbox: Inbox) {
+    let Inbox { rx, flow, mut cancelled } = inbox;
+    let (mut r, w) = sock.into_split();
+    let send = async {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            let room = wire::WINDOW.saturating_sub(conn.outbox().queued(channel)).min(CHUNK);
+            if room == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            let n = r.read(&mut buf[..room]).await?;
+            if n == 0 {
+                conn.with(|out| out.finish(channel, EOF));
+                return Ok(());
+            }
+            conn.with(|out| out.data(channel, &buf[..n]));
+        }
+    };
+    let recv = receive(rx, &flow, w, |n| {
+        let granted = wire::encode(channel, wire::CREDIT, &(n as u32).to_le_bytes());
+        conn.with(|out| out.control(granted));
+        Ok(())
+    });
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => return,
+        result = async { tokio::try_join!(send, recv) } => {
+            if result.is_err() {
+                conn.with(|out| out.close(channel, b""));
+            }
         }
     }
     lock(&conn.tunnels).remove(&channel);
@@ -511,7 +528,7 @@ mod tests {
         assert_eq!(conn.outbox().next_frame(), Some(wire::encode(channel, wire::CLOSE, b"")));
         let (mut queued, mut ended) = (0, false);
         while let Ok(frame) = inbox.rx.try_recv() {
-            queued += frame.1.len();
+            queued += frame.len();
         }
         if inbox.rx.try_recv() == Err(mpsc::error::TryRecvError::Disconnected) {
             ended = true;
@@ -531,6 +548,17 @@ mod tests {
         tunnel_in(&conn, channel, wire::CLOSE, b"");
         assert!(matches!(inbox.cancelled.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
         assert!(!lock(&conn.tunnels).contains_key(&channel));
-        assert_eq!(inbox.rx.try_recv().unwrap().1, b"waiting to be written");
+        assert_eq!(inbox.rx.try_recv().unwrap(), b"waiting to be written");
+    }
+    #[tokio::test]
+    async fn tunnel_credit_remains_available_when_writes_are_waiting() {
+        let (tunnel, mut inbox) = Tunnel::new();
+        inbox.flow.spent(wire::WINDOW);
+        assert!(tunnel.give(vec![1; wire::WINDOW]));
+        tunnel.grant(23);
+        assert_eq!(inbox.flow.room().await, 23);
+        assert_eq!(inbox.rx.try_recv().unwrap().len(), wire::WINDOW);
+        assert!(tunnel.give(Vec::new()), "EOF is allowed after a full window");
+        assert!(!tunnel.give(Vec::new()), "only one EOF can be buffered");
     }
 }
