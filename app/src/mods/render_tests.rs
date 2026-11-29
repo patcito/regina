@@ -1396,6 +1396,17 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         }
         assert!(tree.contains(if checking { "Checking" } else if succeeded { "Up to date" } else { "Check your connection" }), "check status missing: {tree}");
     }
+    // A release build leaves its updates to its package: no checks, no "every hour".
+    for packaged in [true, false] {
+        let mut p = props();
+        p["section"] = json!("updates");
+        let mut u = updates("source", "current");
+        u["app"]["packaged"] = json!(packaged);
+        let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
+        assert_eq!(tree.contains("updates with its package"), packaged, "{tree}");
+        assert_eq!(tree.contains("build from source"), !packaged, "{tree}");
+        assert!(!tree.contains("every hour") && !tree.contains("check-app"), "{tree}");
+    }
     eprintln!("27 settings cases, each twice: {:?}", start.elapsed());
 }
 

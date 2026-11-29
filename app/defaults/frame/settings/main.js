@@ -786,8 +786,10 @@ export default class Settings extends View {
               });
     const primary = (id, label, f) =>
       div().id(id).px(12).py(5).rounded(7).cursor_pointer().bg(t.accent).text_color(t.accent_foreground).text_size(13).font_semibold().hover((s) => s.opacity(0.9)).on_click(f).child(label);
+    // A release build leaves updates to its package: upstream Herdr's release service is not Regina's.
+    const packaged = Boolean(u.app.packaged) && !u.checks;
     const app = !u.app.updates
-      ? ["A build from source: it updates with git, not here.", null]
+      ? [packaged ? "Regina updates with its package (AUR or the GitHub release), not here." : "A build from source: it updates with git, not here.", null]
       : u.app.ready
         ? [`${u.app.ready} is ready. Restart to switch now; it also switches when you quit.`, primary("st-app-update", "Restart to update", () => run("app.update"))]
         : [result, check("st-check-app")];
@@ -802,7 +804,7 @@ export default class Settings extends View {
             ? [`${c.ready} is ready. Your terminals keep running through it.`, primary("st-core-update", "Update herdr-core", () => run("app.update_core"))]
             : u.checks
               ? [result, check("st-check-core")]
-              : ["Not checked: a build from source looks for no updates.", null];
+              : [packaged ? "Not checked here: update it with its package (regina-core)." : "Not checked: a build from source looks for no updates.", null];
     return v_flex()
       .w_full()
       .child(this.heading(t, "Regina"))
@@ -812,7 +814,7 @@ export default class Settings extends View {
       .child(div().h(18))
       .child(this.heading(t, "herdr-core"))
       .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()))
-      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Regina looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates."));
+      .when(u.checks, (el) => el.child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Regina looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates.")));
   }
 
 

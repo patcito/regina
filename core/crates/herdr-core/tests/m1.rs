@@ -857,6 +857,24 @@ fn every_terminal_finds_hc_on_its_path_and_a_path_that_has_one_is_left_alone() {
     assert!(out.lines().any(|l| l == format!("rc {version}")), "{out}");
     assert!(out.lines().any(|l| l == format!("hc {version}")), "{out}");
     assert!(out.contains(&format!("PATH={}:{}:/usr/bin:/bin", shim.display(), old.display())), "{out}");
+    s.hc(&["server", "stop"]);
+
+    // Another program called `rc` (a shell) ahead of the core's: it is not
+    // the CLI, so this build's folder still goes first.
+    let shell = s.root.join("shell");
+    std::fs::create_dir_all(&shell).unwrap();
+    std::fs::write(shell.join("rc"), "#!/bin/sh\necho an rc shell\n").unwrap();
+    std::fs::set_permissions(shell.join("rc"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    s.env.push(("PATH".into(), format!("{}:{}:/usr/bin:/bin", shell.display(), mine.display())));
+    let t = run(&s, &["sh", "-c", "rc --version; echo \"PATH=$PATH\"; sleep 100"]);
+    wait_text(&s, &t, "PATH=");
+    let out = text(&s, &t);
+    assert!(out.lines().any(|l| l == format!("rc {version}")), "{out}");
+    assert!(!out.contains("an rc shell"), "{out}");
+    assert!(
+        out.contains(&format!("PATH={}:{}:{}:/usr/bin:/bin", shim.display(), shell.display(), mine.display())),
+        "{out}"
+    );
 }
 
 #[test]

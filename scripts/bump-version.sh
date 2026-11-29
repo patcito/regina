@@ -29,10 +29,15 @@ v="$1"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-grep -q "^## \[${v}\] - " app/CHANGELOG.md || {
-  echo "error: write the app's notes first: app/CHANGELOG.md needs '## [${v}] - YYYY-MM-DD' on top" >&2
-  exit 1
-}
+# On top: the app shows the first entry as this version's notes, and a test checks it.
+case "$(grep -m1 '^## \[' app/CHANGELOG.md)" in
+  "## [${v}] - "*) ;;
+  *)
+    echo "error: write the app's notes first: app/CHANGELOG.md needs '## [${v}] - YYYY-MM-DD' on top" >&2
+    echo "(notes written under an unreleased version go under ${v} instead)" >&2
+    exit 1
+    ;;
+esac
 
 # The first `version = ` of a manifest's [package], and the lock entry after `name = "<crate>"`.
 sed -i "0,/^version = \".*\"/s//version = \"${v}\"/" core/crates/herdr-core/Cargo.toml app/Cargo.toml

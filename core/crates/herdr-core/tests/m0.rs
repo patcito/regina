@@ -272,3 +272,25 @@ fn read_frame(r: &mut impl Read) -> (u32, u8, Vec<u8>) {
     r.read_exact(&mut payload).unwrap();
     (channel, kind, payload)
 }
+
+/// Apps, installers and cores up to 0.1.26 accept a core only if `--version`
+/// starts `hc `, and they run it as `herdr-core` or `hc`: those keep `hc`.
+/// Typed as `rc`, it says `rc`.
+#[test]
+fn version_keeps_the_old_prefix_except_run_as_rc() {
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = test_tmp().join(format!("version-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let says = |program: &std::path::Path| {
+        let out = std::process::Command::new(program).arg("--version").output().unwrap();
+        assert!(out.status.success(), "{}", program.display());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(says(std::path::Path::new(BIN)), format!("hc {version}"), "as herdr-core");
+    for (name, prefix) in [(herdr_core::LEGACY_CLI, "hc"), (herdr_core::CLI, "rc")] {
+        let link = dir.join(name);
+        std::os::unix::fs::symlink(BIN, &link).unwrap();
+        assert_eq!(says(&link), format!("{prefix} {version}"), "as {name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

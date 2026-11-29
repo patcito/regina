@@ -108,20 +108,64 @@ pub fn cli_files(name: &str) -> Vec<String> {
     if cfg!(windows) { vec![format!("{name}.cmd"), format!("{name}.exe")] } else { vec![name.into()] }
 }
 
-/// Whether `dir` has a CLI called `name` the shell can run: a file,
-/// executable on Unix.
+/// What `dir` holds under the CLI name `name`: None when nothing the shell
+/// runs, else whether every such file runs a herdr-core. Both names are
+/// taken by other programs (`rc` is a shell, and Windows' resource compiler;
+/// some window managers ship an `hc`), and one of those must not count as
+/// the CLI being there.
+pub fn cli_named(dir: &std::path::Path, name: &str) -> Option<bool> {
+    let found: Vec<std::path::PathBuf> = cli_files(name)
+        .iter()
+        .map(|file| dir.join(file))
+        .filter(|path| {
+            let Ok(meta) = std::fs::metadata(path) else { return false };
+            #[cfg(unix)]
+            {
+                meta.is_file() && unix::is_executable(path)
+            }
+            #[cfg(windows)]
+            {
+                meta.is_file()
+            }
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.iter().all(|path| runs_a_core(path)))
+}
+
+/// Whether `dir` has a CLI called `name` the shell can run, and it is a
+/// herdr-core (see [`cli_named`]).
 pub fn has_cli_named(dir: &std::path::Path, name: &str) -> bool {
-    cli_files(name).iter().any(|file| {
-        let Ok(meta) = std::fs::metadata(dir.join(file)) else { return false };
-        #[cfg(unix)]
-        {
-            meta.is_file() && unix::is_executable(&dir.join(file))
+    cli_named(dir, name) == Some(true)
+}
+
+/// Whether the file at `path` runs a herdr-core: a link to a file of that
+/// name (every installer and package links the CLI that way), or on Windows
+/// a hard link to the `herdr-core.exe` beside it or [`cli_dir`]'s shim.
+/// Anything else (a real binary called `rc`) is another program. Checked
+/// without running it: this is asked for every terminal started.
+fn runs_a_core(path: &std::path::Path) -> bool {
+    let core = format!("herdr-core{}", std::env::consts::EXE_SUFFIX);
+    let real = path.canonicalize().ok();
+    if real.as_deref().and_then(std::path::Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case(&core))
+        || real
+            .is_some_and(|real| std::env::current_exe().and_then(|exe| exe.canonicalize()).is_ok_and(|exe| exe == real))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        if is("cmd") {
+            return std::fs::read_to_string(path).ok().as_deref() == Some(windows::HC_SHIM);
         }
-        #[cfg(windows)]
+        if is("exe")
+            && let (Some(dir), Ok(meta)) = (path.parent(), std::fs::metadata(path))
+            && let Ok(beside) = std::fs::metadata(dir.join(&core))
         {
-            meta.is_file()
+            return file_identity(&meta) == file_identity(&beside);
         }
-    })
+    }
+    false
 }
 
 /// A folder where every name in [`CLI_NAMES`] runs this build: its own folder
@@ -196,19 +240,28 @@ mod cli_tests {
         let root = root("dir");
         let (bin, state) = (root.join("bin"), root.join("state"));
         let exe = bin.join("herdr-core");
-        std::fs::write(&exe, "").unwrap();
+        executable(&exe);
         let shim = super::cli_dir(&exe, &state).unwrap();
         assert_eq!(shim, state.join("bin"));
         assert_eq!(std::fs::read_link(shim.join("rc")).unwrap(), exe);
         assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), exe, "the old name too");
         // A plain file called rc that can't run is no rc.
         std::fs::write(bin.join("rc"), "").unwrap();
-        assert!(!super::has_cli_named(&bin, "rc"));
+        assert_eq!(super::cli_named(&bin, "rc"), None);
         assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"));
+        // One that runs but is another program (an rc shell, a window manager's hc) is not ours.
         std::fs::set_permissions(bin.join("rc"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(super::has_cli_named(&bin, "rc"));
-        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "rc alone: hc would be missing");
         executable(&bin.join("hc"));
+        assert_eq!(super::cli_named(&bin, "rc"), Some(false));
+        assert!(!super::has_cli_named(&bin, "rc"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "other programs' rc and hc");
+        // Links to the core, as installers and packages make them.
+        std::fs::remove_file(bin.join("rc")).unwrap();
+        std::os::unix::fs::symlink("herdr-core", bin.join("rc")).unwrap();
+        assert!(super::has_cli_named(&bin, "rc"));
+        assert_eq!(super::cli_dir(&exe, &state).unwrap(), state.join("bin"), "rc alone: hc is another program");
+        std::fs::remove_file(bin.join("hc")).unwrap();
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
         assert_eq!(super::cli_dir(&exe, &state).unwrap(), bin, "its own rc and hc win");
         // Another build path: the links follow it.
         let other = root.join("other-herdr-core");
