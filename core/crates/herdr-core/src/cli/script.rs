@@ -239,10 +239,16 @@ impl UserData for Sub {
             let rx = sub.rx.borrow();
             let Some(rx) = rx.as_ref() else { return (LuaValue::Nil, "closed").into_lua_multi(lua) };
             let msg = match timeout {
-                Some(s) => rx.recv_timeout(Duration::from_secs_f64(s.max(0.0))).map_err(|e| match e {
-                    mpsc::RecvTimeoutError::Timeout => "timeout",
-                    mpsc::RecvTimeoutError::Disconnected => "closed",
-                }),
+                Some(s) => {
+                    let duration = Duration::try_from_secs_f64(s.max(0.0))
+                        .ok()
+                        .filter(|d| Instant::now().checked_add(*d).is_some())
+                        .ok_or_else(|| mlua::Error::runtime("event wait timeout is out of range"))?;
+                    rx.recv_timeout(duration).map_err(|e| match e {
+                        mpsc::RecvTimeoutError::Timeout => "timeout",
+                        mpsc::RecvTimeoutError::Disconnected => "closed",
+                    })
+                }
                 None => rx.recv().map_err(|_| "closed"),
             };
             match msg {

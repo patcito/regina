@@ -95,6 +95,45 @@ fn a_stream_opened_by_terminal_name_hears_that_terminal() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "true\ttrue\n");
 }
 
+#[test]
+fn an_event_subscription_can_select_a_remote_terminal_by_name() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let out = s.hc(&[
+        "script",
+        "-e",
+        r#"
+          local t = hc.run{on = 'rohan', argv = {'sleep', '30'}, name = 'web'}
+          local stream = hc.events{terminal = 'rohan/web', kind = 'labels'}
+          hc.label{terminal = t.address, labels = {stage = 'done'}}
+          local event = assert(stream:next(5))
+          assert(event.terminal == t.address)
+          hc.kill{terminal = t.address}
+        "#,
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn an_invalid_event_timeout_is_a_lua_error() {
+    let s = Session::new();
+    let out = s.hc(&[
+        "script",
+        "-e",
+        r#"
+          local stream = hc.events{}
+          for _, timeout in ipairs({math.huge, 1e30, 0/0}) do
+              local ok, err = pcall(stream.next, stream, timeout)
+              assert(not ok and tostring(err):match('timeout'))
+          end
+          stream:close()
+        "#,
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn closing_an_idle_stream_ends_its_reader_at_once() {

@@ -92,8 +92,11 @@ end
 --- (it fell behind; the third value is the `missed` event with a fresh snapshot),
 --- "timeout" (after `timeout` seconds) or "closed" (the core went away).
 function Stream:wait(filter, timeout)
-    filter = resolved(filter)
+    if timeout ~= nil and (type(timeout) ~= "number" or timeout ~= timeout or math.abs(timeout) == math.huge) then
+        error("timeout must be a finite number of seconds", 2)
+    end
     local deadline = timeout and raw.now() + timeout
+    filter = resolved(filter)
     while true do
         local left = deadline and math.max(0, deadline - raw.now())
         local event, why = self.sub:recv(left)
@@ -170,10 +173,11 @@ hc.events = hc.events or {}
 setmetatable(hc.events, {
     __call = function(_, filter)
         local params = {}
+        filter = resolved(filter)
         if type(filter) == "table" and type(filter.terminal) == "string" then
             params.terminal = filter.terminal
         end
-        return subscribe(params, resolved(filter))
+        return subscribe(params, filter)
     end,
 })
 
