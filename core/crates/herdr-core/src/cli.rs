@@ -480,18 +480,34 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             p.terminal = pick(p.terminal)?;
             p.caller = Some(caller());
             let r = call("terminal.read", to(&p))?;
-            let mut human = r["text"].as_str().unwrap_or_default().to_string();
-            if r["why"] == "working" {
-                human.push_str("\n[hc] only its screen: it is working; read again once it stops for its history");
+            let text = r["text"].as_str().unwrap_or_default().to_string();
+            let note = if r["why"] == "working" {
+                Some("only its screen: it is working; read again once it stops for its history".to_string())
             } else if let Some(state @ ("blocked" | "error")) = r["why"].as_str() {
-                human
-                    .push_str(&format!("\n[hc] only its screen: it is {state}; history is not scrolled in this state"));
+                Some(format!("only its screen: it is {state}; history is not scrolled in this state"))
             } else if r["complete"] == false {
-                human.push_str("\n[hc] incomplete: older output may be missing");
-            }
+                Some("incomplete: older output may be missing".into())
+            } else {
+                None
+            };
+            let human = match &note {
+                Some(note) => format!("{text}\n[hc] {note}"),
+                None => text.clone(),
+            };
             // Its output is text: plain even when piped, JSON only when asked.
-            if !asked {
+            if !asked && p.format == crate::api::ReadFormat::Text {
                 println!("{human}");
+                return Ok(None);
+            }
+            if !asked {
+                // ANSI or HTML stays exactly that on stdout; notes go to stderr.
+                println!("{text}");
+                if r["format"].is_null() {
+                    eprintln!("[hc] that core only reads text: update hc there");
+                }
+                if let Some(note) = note {
+                    eprintln!("[hc] {note}");
+                }
                 return Ok(None);
             }
             Out { json: r, human }

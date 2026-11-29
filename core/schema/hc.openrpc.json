@@ -773,11 +773,23 @@
         ],
         "type": "object"
       },
+      "ReadFormat": {
+        "enum": [
+          "text",
+          "ansi",
+          "html"
+        ],
+        "type": "string"
+      },
       "ReadResult": {
         "properties": {
           "complete": {
             "description": "False when part of what was asked for may be missing.",
             "type": "boolean"
+          },
+          "format": {
+            "$ref": "#/components/schemas/ReadFormat",
+            "description": "What `text` is in. Absent from a core too old to know `format`: text."
           },
           "how": {
             "description": "\"screen\", \"history\", or \"stitched\" (a full-screen app, read by scrolling it).",
@@ -796,6 +808,7 @@
         },
         "required": [
           "text",
+          "format",
           "complete",
           "how"
         ],
@@ -2406,7 +2419,7 @@
       }
     },
     {
-      "description": "The screen plus `lines` of history as text, live or finished.",
+      "description": "The screen plus `lines` of history, live or finished, as text, ANSI or HTML (`format`).",
       "errors": [
         {
           "code": -32000,
@@ -2434,6 +2447,16 @@
               "string",
               "null"
             ]
+          }
+        },
+        {
+          "description": "text (default), ansi (colors and styles as SGR escapes, one line never\nstyling the next) or html (a `<pre>` fragment, all text escaped). A\nstitched read has no styles: its history is read as text.",
+          "name": "format",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/ReadFormat",
+            "default": "text",
+            "description": "text (default), ansi (colors and styles as SGR escapes, one line never\nstyling the next) or html (a `<pre>` fragment, all text escaped). A\nstitched read has no styles: its history is read as text."
           }
         },
         {

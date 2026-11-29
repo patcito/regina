@@ -33,11 +33,13 @@ pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSI
 
 mod doc;
 mod put;
+mod read;
 mod run;
 mod types;
 use doc::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
+use read::*;
 mod waiting;
 use run::*;
 pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_identity};
@@ -105,7 +107,7 @@ methods! { Ctx<'_>;
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable"];
     "terminal.read" => terminal_read, ReadParams => ReadResult,
-        "The screen plus `lines` of history as text, live or finished.",
+        "The screen plus `lines` of history, live or finished, as text, ANSI or HTML (`format`).",
         errors ["not_found", "machine_unknown"];
     "terminal.attach" => terminal_attach, AttachParams => AttachResult,
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
@@ -403,61 +405,6 @@ async fn terminal_label(core: Ctx<'_>, p: LabelParams) -> Result<Public, RpcErro
     let result = record(core, id).map(Public);
     core.flush_saved().await?;
     result
-}
-
-async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcError> {
-    let id = resolve(core, &p.terminal)?;
-    core.saw(p.caller.as_deref(), id);
-    // A full-screen app keeps its history to itself: scroll it to read it.
-    let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
-    if full_screen && p.lines > 0 {
-        let lines = p.lines.min(FINISHED_LINES);
-        let result = match core.stitch(id, lines).await {
-            Some((text, complete)) => ReadResult { text, complete, how: "stitched".into(), why: None },
-            None => {
-                let st = core.lock();
-                let text = st.screens.get(&id).map(|s| crate::stitch::text(&s.screen_rows())).unwrap_or_default();
-                let why = st
-                    .reg
-                    .terminals
-                    .get(&id)
-                    .and_then(|t| t.status.as_ref())
-                    .filter(|s| matches!(s.state.as_str(), "working" | "blocked" | "error"))
-                    .map(|s| s.state.clone());
-                ReadResult { text, complete: false, how: "screen".into(), why }
-            }
-        };
-        core.flush_observed().await?;
-        return Ok(result);
-    }
-    let result = {
-        let st = core.lock();
-        let t = st.reg.terminals.get(&id).expect("resolved");
-        let lines = if t.is_live() { p.lines } else { p.lines.min(FINISHED_LINES) };
-        let rows = t.rows as usize;
-        let exact = t.screen == "exact";
-        let text = core.screen_text(&st, id);
-        let mut complete = exact && text.is_some();
-        let text = text.unwrap_or_default();
-        let all: Vec<&str> = text.trim_end_matches('\n').lines().collect();
-        let start = all.len().saturating_sub(rows + lines);
-        // Asked for more than is kept, and more was printed than is kept: some is gone.
-        let kept = all.len().saturating_sub(rows).min(lines);
-        if p.lines > kept && t.printed > (kept + rows) as u64 {
-            complete = false;
-        }
-        if p.lines > 0 && !t.is_live() && t.full_screen {
-            complete = false;
-        }
-        ReadResult {
-            text: all[start..].join("\n"),
-            complete,
-            how: if p.lines == 0 { "screen" } else { "history" }.into(),
-            why: None,
-        }
-    };
-    core.flush_observed().await?;
-    Ok(result)
 }
 
 async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult, RpcError> {

@@ -638,6 +638,14 @@ impl Terminal {
         String::from_utf8_lossy(&self.format(ffi::FORMAT_PLAIN, None, false)).into_owned()
     }
 
+    /// Like [`Self::plain_text`], line for line, with each line's colors and
+    /// styles as standalone SGR sequences (`\x1b[0m` first; a line never
+    /// carries style into the next). Lines end in `\n`.
+    pub fn styled_text(&self) -> String {
+        let vt = self.format_with(ffi::FORMAT_VT, None, false, true);
+        String::from_utf8_lossy(&vt).replace("\r\n", "\n")
+    }
+
     fn grid_ref(&self, tag: i32, x: u16, y: u32) -> Option<ffi::GridRef> {
         let point = ffi::Point { tag, value: ffi::PointValue { coord: ffi::Coord { x, y } } };
         let mut out = ffi::GridRef { size: size_of::<ffi::GridRef>(), node: ptr::null_mut(), x: 0, y: 0 };

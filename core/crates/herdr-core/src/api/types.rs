@@ -389,11 +389,28 @@ pub struct ReadParams {
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
     pub lines: usize,
+    /// text (default), ansi (colors and styles as SGR escapes, one line never
+    /// styling the next) or html (a `<pre>` fragment, all text escaped). A
+    /// stitched read has no styles: its history is read as text.
+    #[arg(long, value_enum, default_value_t = ReadFormat::Text)]
+    #[serde(default)]
+    pub format: ReadFormat,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug, clap::ValueEnum, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadFormat {
+    #[default]
+    Text,
+    Ansi,
+    Html,
 }
 
 #[derive(Serialize, JsonSchema)]
 pub struct ReadResult {
     pub text: String,
+    /// What `text` is in. Absent from a core too old to know `format`: text.
+    pub format: ReadFormat,
     /// False when part of what was asked for may be missing.
     pub complete: bool,
     /// "screen", "history", or "stitched" (a full-screen app, read by scrolling it).

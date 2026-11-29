@@ -10,6 +10,7 @@ Terminals
   get <t>                     show one terminal
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
+                              (--format ansi|html: with its colors)
   kill <t>                    end its program
   rm <t>                      remove a finished terminal
   label <t> k=v...            set labels

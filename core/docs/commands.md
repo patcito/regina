@@ -20,6 +20,7 @@ Terminals
   get <t>                     show one terminal
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
+                              (--format ansi|html: with its colors)
   kill <t>                    end its program
   rm <t>                      remove a finished terminal
   label <t> k=v...            set labels
@@ -472,9 +473,10 @@ Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
 
 Options:
-      --json           JSON output even in a terminal
-      --lines <LINES>  Lines of history above the screen [default: 0]
-  -h, --help           Print help
+      --json             JSON output even in a terminal
+      --lines <LINES>    Lines of history above the screen [default: 0]
+      --format <FORMAT>  text (default), ansi (colors and styles as SGR escapes, one line never styling the next) or html (a `<pre>` fragment, all text escaped). A stitched read has no styles: its history is read as text [default: text] [possible values: text, ansi, html]
+  -h, --help             Print help
 ```
 
 ## hc rm

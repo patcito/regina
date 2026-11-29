@@ -300,3 +300,33 @@ fn a_replay_of_a_full_screen_program_keeps_what_it_hid_then_its_last_frame() {
         "{text:?}"
     );
 }
+
+#[test]
+fn styled_text_matches_plain_text_line_for_line_and_keeps_styles_per_line() {
+    let mut t = Terminal::new(10, 4, 1 << 20);
+    t.write(b"\x1b[1;31mred bold\r\nstill red\x1b[0m\r\n\r\nplain <&>\r\n");
+    t.write(b"a long line wraps here\r\nlast");
+    let (plain, styled) = (t.plain_text(), t.styled_text());
+    let strip = |l: &str| {
+        let mut out = String::new();
+        let mut chars = l.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                chars.by_ref().find(|c| c.is_ascii_alphabetic());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    let plain: Vec<&str> = plain.trim_end_matches('\n').lines().collect();
+    let styled: Vec<&str> = styled.trim_end_matches('\n').lines().collect();
+    assert_eq!(styled.iter().map(|l| strip(l)).collect::<Vec<_>>(), plain);
+    assert!(plain.contains(&"a long line wraps here"), "soft wraps joined: {plain:?}");
+    assert!(
+        styled[1].starts_with("\x1b[0m\x1b[1m\x1b[38;5;1mstill red"),
+        "each line opens its own style: {:?}",
+        styled[1]
+    );
+    assert!(styled.iter().all(|l| !l.contains('\r')));
+}
