@@ -177,6 +177,23 @@
         ],
         "type": "object"
       },
+      "DirectClient": {
+        "description": "A direct client: the name its key maps to and what it may do. Every client\nacts as this core's own account; `read_only` ones only watch.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "read_only": {
+            "description": "Reads, lists, waits and observes; never starts, types, writes or stops anything.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "read_only"
+        ],
+        "type": "object"
+      },
       "Display": {
         "description": "What a viewer's own terminal looks like, reported by the client.",
         "properties": {
@@ -481,6 +498,17 @@
       },
       "HelloResult": {
         "properties": {
+          "client": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DirectClient"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who this direct (QUIC/TCP) connection authenticated as, with its own key\nfrom `quic_clients`. Absent for local connections, SSH and the shared token."
+          },
           "core": {
             "$ref": "#/components/schemas/CoreInfo"
           },

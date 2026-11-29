@@ -270,24 +270,26 @@ pub struct TcpTlsServer {
     local_addr: SocketAddr,
     identity: Identity,
     server_config: Arc<rustls::ServerConfig>,
-    auth_token: Arc<str>,
+    auth: Arc<cert::Auth>,
 }
 
 impl TcpTlsServer {
     /// Binds a pinned-TLS TCP server on `addr`, loading or generating its Ed25519 cert in `state_dir`.
-    /// Requires a non-empty `auth_token` of at least 16 characters.
-    pub async fn bind(addr: SocketAddr, state_dir: &Path, auth_token: &str) -> io::Result<Self> {
-        cert::validate_auth_token(Some(auth_token))?;
+    pub async fn bind(addr: SocketAddr, state_dir: &Path, auth: Arc<cert::Auth>) -> io::Result<Self> {
         let identity = cert::load_or_generate(state_dir)?;
-        Self::bind_with_identity(addr, identity, auth_token).await
+        Self::bind_with_auth(addr, identity, auth).await
     }
 
+    /// Requires a non-empty `auth_token` of at least 16 characters.
     pub async fn bind_with_identity(addr: SocketAddr, identity: Identity, auth_token: &str) -> io::Result<Self> {
-        let auth_token = cert::validate_auth_token(Some(auth_token))?;
+        Self::bind_with_auth(addr, identity, Arc::new(cert::Auth::shared(auth_token)?)).await
+    }
+
+    pub async fn bind_with_auth(addr: SocketAddr, identity: Identity, auth: Arc<cert::Auth>) -> io::Result<Self> {
         let server_config = server_tls_config(&identity)?;
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        Ok(Self { listener, local_addr, identity, server_config, auth_token: Arc::from(auth_token) })
+        Ok(Self { listener, local_addr, identity, server_config, auth })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -304,7 +306,7 @@ impl TcpTlsServer {
         let (tcp, peer) = self.listener.accept().await?;
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let mut stream = accept_tls_stream(tcp, self.server_config.clone()).await?;
-            if let Err(e) = cert::read_and_verify_auth_preamble(&mut stream, &self.auth_token).await {
+            if let Err(e) = cert::read_and_verify_auth_preamble(&mut stream, &self.auth).await {
                 let _ = stream.shutdown().await;
                 return Err(e);
             }
@@ -328,23 +330,31 @@ impl TcpTlsServer {
                 Ok((tcp, peer)) => {
                     let core = core.clone();
                     let cfg = self.server_config.clone();
-                    let auth_token = self.auth_token.clone();
+                    let auth = self.auth.clone();
                     tokio::spawn(async move {
                         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
                             let mut stream = accept_tls_stream(tcp, cfg).await?;
-                            if let Err(e) = cert::read_and_verify_auth_preamble(&mut stream, &auth_token).await {
-                                let _ = stream.shutdown().await;
-                                return Err(e);
+                            match cert::read_and_verify_auth_preamble(&mut stream, &auth).await {
+                                Ok(client) => Ok((stream, client)),
+                                Err(e) => {
+                                    let _ = stream.shutdown().await;
+                                    Err(e)
+                                }
                             }
-                            Ok(stream)
                         })
                         .await;
                         match accepted {
-                            Ok(Ok(stream)) => {
+                            Ok(Ok((stream, client))) => {
                                 let (read, write) = tokio::io::split(stream);
                                 let wire_conn = Arc::new(Conn::default());
                                 let _ = wire_conn.arrived.set(("tls".into(), peer.to_string()));
                                 let _ = wire_conn.peer_addr.set(peer);
+                                if let Some(client) = client {
+                                    let name = &client.name;
+                                    let _ =
+                                        writeln!(io::stderr(), "core: tcp-tls client {name:?} connected from {peer}");
+                                    let _ = wire_conn.client.set(client);
+                                }
                                 if let Err(e) =
                                     crate::server::serve_framed_io(core, wire_conn, read, write, false).await
                                 {

@@ -198,6 +198,25 @@ pub fn start_logout_linger() {
     systemd::start_logout_linger();
 }
 
+/// Why another account could change `path` (owner or group/other write bits),
+/// if it could. A missing file is nobody's. Windows: per-user profile ACLs.
+pub fn writable_by_others(path: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Some(format!("is owned by uid {}", meta.uid()));
+        }
+        (meta.mode() & 0o022 != 0).then(|| format!("is writable by others (mode {:o})", meta.mode() & 0o777))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Whether foreground observations can distinguish a shell from its jobs.
 pub fn foreground_tracks_jobs() -> bool {
     cfg!(unix)

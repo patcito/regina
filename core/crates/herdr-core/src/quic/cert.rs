@@ -1,5 +1,6 @@
 //! Self-signed Ed25519 certificate persistence and SHA-256 fingerprint pinning.
 
+use crate::api::DirectClient;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, ring, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -66,12 +67,79 @@ pub async fn write_auth_preamble<W: AsyncWrite + Unpin>(w: &mut W, token: &str) 
     w.flush().await
 }
 
+/// Who may connect directly: the shared `quic_auth_token`, and clients with
+/// their own key (`quic_clients`), which map to a name and what it may do.
+pub struct Auth {
+    shared: Option<Box<str>>,
+    clients: Vec<(DirectClient, [u8; 32])>,
+}
+
+impl Auth {
+    pub fn shared(token: &str) -> io::Result<Auth> {
+        Ok(Auth { shared: Some(validate_auth_token(Some(token))?.into()), clients: Vec::new() })
+    }
+
+    /// From config. A bad entry is left out with a warning (it can only take
+    /// access away); with nothing usable left, nobody could connect: an error.
+    pub fn new(shared: Option<&str>, clients: &[crate::config::QuicClient]) -> io::Result<(Auth, Vec<String>)> {
+        let mut warnings = Vec::new();
+        let shared = match shared.map(|token| validate_auth_token(Some(token))) {
+            None => None,
+            Some(Ok(token)) => Some(token.into()),
+            Some(Err(e)) => {
+                warnings.push(e.to_string());
+                None
+            }
+        };
+        let mut keys: Vec<(DirectClient, [u8; 32])> = Vec::new();
+        for (i, c) in clients.iter().enumerate() {
+            let name = c.name.trim();
+            let refused = match parse_sha256_hex(&c.token_sha256) {
+                _ if name.is_empty() => Some("has no name".to_string()),
+                _ if keys.iter().any(|(k, _)| k.name == name) => Some(format!("{name:?} is named twice")),
+                Err(_) => Some(format!("{name:?}: token_sha256 must be 64 hex characters")),
+                Ok(digest) if keys.iter().any(|(_, d)| *d == digest) => Some(format!("{name:?} reuses another key")),
+                Ok(digest) => {
+                    keys.push((DirectClient { name: name.into(), read_only: c.read_only }, digest));
+                    None
+                }
+            };
+            if let Some(why) = refused {
+                warnings.push(format!("quic_clients[{i}] {why}: left out"));
+            }
+        }
+        if shared.is_none() && keys.is_empty() {
+            warnings.push("quic_auth_token (at least 16 chars) or quic_clients must be configured".into());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, warnings.join("; ")));
+        }
+        Ok((Auth { shared, clients: keys }, warnings))
+    }
+
+    /// Some(None): the shared token. Some(client): its own key. None: refused.
+    /// Every key is compared, in constant time, whatever matches.
+    pub fn verify(&self, token: &[u8]) -> Option<Option<DirectClient>> {
+        let digest: [u8; 32] = Sha256::digest(token).into();
+        let mut found = None;
+        for (client, key) in &self.clients {
+            if constant_time_eq(&digest, key) && found.is_none() {
+                found = Some(client.clone());
+            }
+        }
+        let shared = self.shared.as_ref().is_some_and(|s| constant_time_eq(token, s.as_bytes()));
+        match found {
+            Some(client) => Some(Some(client)),
+            None => shared.then_some(None),
+        }
+    }
+}
+
 /// Reads and verifies the pre-RPC transport auth preamble directly from `r` without
-/// buffering ahead into subsequent JSON-RPC / framed bytes.
+/// buffering ahead into subsequent JSON-RPC / framed bytes. Returns the client
+/// its key maps to (None for the shared token).
 pub async fn read_and_verify_auth_preamble<R: AsyncRead + Unpin>(
     r: &mut R,
-    expected_token: &str,
-) -> io::Result<()> {
+    auth: &Auth,
+) -> io::Result<Option<DirectClient>> {
     let mut magic = [0u8; 12];
     r.read_exact(&mut magic).await?;
     if !constant_time_eq(&magic, AUTH_MAGIC) {
@@ -85,10 +153,7 @@ pub async fn read_and_verify_auth_preamble<R: AsyncRead + Unpin>(
     }
     let mut token_buf = vec![0u8; len];
     r.read_exact(&mut token_buf).await?;
-    if !constant_time_eq(&token_buf, expected_token.as_bytes()) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid REGINA-AUTH token"));
-    }
-    Ok(())
+    auth.verify(&token_buf).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "invalid REGINA-AUTH token"))
 }
 
 /// Persisted self-signed Ed25519 certificate and private key (DER-encoded).

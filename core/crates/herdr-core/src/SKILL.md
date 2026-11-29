@@ -298,6 +298,10 @@ A terminal started on another machine is a login there, like SSH: `who` and
 `written: false` with `reason` (no permission for utmp and no `utempter`
 helper, or `login_records = "off"` in that machine's config.toml).
 
+A direct (QUIC/TCP) connection made with a `quic_clients` key has a name and
+maybe `read_only` (hello's `client`). A read-only key can list and read terminals, wait and
+watch; anything else fails with kind `forbidden`: don't retry, ask for a full key.
+
 ## Status, recovery, and cleanup
 
 - State is `live` or `finished`. Status comes from the program's OSC 7501

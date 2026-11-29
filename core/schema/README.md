@@ -39,6 +39,16 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 {"code":-32000,"message":"no terminal t9","data":{"kind":"not_found","hint":"..."}}
 ```
 
+A direct QUIC or TLS-TCP connection (`quic_listen`, `tcp_listen`) first sends
+`REGINA-AUTH\n`, the token length (u32 LE) and the token. A token from
+`quic_clients` names the client: `hello` answers with `client: {name, read_only}`.
+A read-only client may call only `hello`, `server.status`, `templates.list`,
+`terminal.list`, `terminal.get`, `terminal.read`, `terminal.attach` (always as
+an observer), `terminal.wait`, `doc.get`, `events.subscribe`, `machine.list` and
+`rpc.discover`; anything else (file reads included: files can hold secrets such as
+the shared token) fails with kind `forbidden`, and its input, resize and focus
+frames are dropped. A read-only key cannot dial in as a core (`hello` with `core`).
+
 `hello` with `{"framed": true}` switches the connection to **framed mode**
 after its reply. Use framed mode for `terminal.attach` and the four upload
 methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and

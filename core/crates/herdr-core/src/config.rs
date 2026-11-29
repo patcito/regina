@@ -47,6 +47,10 @@ pub struct Config {
     /// core or client on another machine starts, `all` for every terminal, or `off`.
     #[serde(default)]
     pub login_records: Option<String>,
+    /// Per-client keys for `quic_listen` / `tcp_listen`: each maps a token (by its
+    /// SHA-256) to a client name and what it may do. Also enough to bind alone.
+    #[serde(default)]
+    pub quic_clients: Vec<QuicClient>,
     /// Explicit opt-in directory roots authorized for Kitty graphics `t=f`/`t=t` file rewriting.
     /// Empty by default (rewriting disabled).
     #[serde(default)]
@@ -54,6 +58,19 @@ pub struct Config {
     /// Rules controlling OSC 7577 resume and opt-in restart commands for kept terminals.
     #[serde(default)]
     pub resume_rules: Vec<ResumeRule>,
+}
+
+/// One direct client: its name, its token's SHA-256, and whether it only watches.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct QuicClient {
+    /// Who it is: shown in `hello` (`client`) and in core.log when it connects.
+    pub name: String,
+    /// Lowercase hex SHA-256 of its token (`printf %s "$TOKEN" | sha256sum`), so
+    /// config.toml never holds the secret itself.
+    pub token_sha256: String,
+    /// Read, list, wait and observe only.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Opt-in rule controlling OSC 7577 resume and restart commands for kept terminals.
