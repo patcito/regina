@@ -17,6 +17,8 @@ mod forward;
 mod machine;
 mod output;
 mod run;
+#[cfg(feature = "script")]
+mod script;
 mod server;
 mod update;
 use file::*;
@@ -26,6 +28,19 @@ use output::*;
 use run::*;
 use server::*;
 use update::*;
+
+/// A build without the `script` feature still knows the command, and says why it cannot.
+#[cfg(not(feature = "script"))]
+mod script {
+    pub(super) fn script(
+        _: &crate::paths::Paths,
+        _: Option<String>,
+        _: Option<String>,
+        _: Vec<String>,
+    ) -> Result<(), crate::rpc::RpcError> {
+        Err(crate::rpc::RpcError::new("unsupported", "this hc was built without scripting", "use a release build"))
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "hc", version, about = "herdr-core: a terminal runtime for coding agents")]
@@ -123,6 +138,18 @@ enum Cmd {
     Events(SubscribeParams),
     /// Who is connected to the core: the app, `hc attach`, other cores, event followers.
     Clients,
+    /// Run a Lua 5.4 script over the API: hc.call, hc.run, hc.events, hc.wait_event (see hc --skill).
+    Script {
+        /// Run this code instead of a file; every positional is then an argument.
+        #[arg(short = 'e', value_name = "CODE")]
+        code: Option<String>,
+        /// Calls that take a machine go there unless the script names one.
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+        /// The script (`-` reads stdin), then its arguments (`arg[1]`, `...`).
+        #[arg(value_name = "FILE [ARGS]", trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Templates you can run by name (~/.config/herdr-core/templates).
     Templates,
     /// Swap this hc for another build and restart (terminals keep running).
@@ -639,6 +666,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let r = call("server.clients", json!({}))?;
             let human = clients_table(&r);
             Out { json: r, human }
+        }
+        Cmd::Script { code, on, args } => {
+            script::script(&paths, code, on, args)?;
+            return Ok(None);
         }
         Cmd::Templates => {
             let r = call("templates.list", json!({}))?;

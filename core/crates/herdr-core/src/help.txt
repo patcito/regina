@@ -45,6 +45,8 @@ More
   templates                   list templates
   events                      follow changes live
   clients                     who is connected: app, attach, other cores, events
+  script <file.lua> [args]    Lua over the API: hc.run, hc.events, hc.wait_event
+                              (-e '<code>'; --on m: calls that take a machine go there)
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build

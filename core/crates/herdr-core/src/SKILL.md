@@ -215,6 +215,42 @@ A direct link with chunk support times out per piece. On a multi-hop route,
 a core sending the whole file to a relay applies its machine timeout to that call.
 `hc label <t> key=value` adds labels.
 
+### Scripts: react to events in Lua
+
+`hc script <file.lua> [args...]` (or `hc script -e '<code>'`) runs Lua 5.4
+against the API, for steps that wait on each other: start this, wait for
+that event, then do the next thing. It runs in hc, not in the core.
+
+```lua
+local finished = hc.events{kind = "finished"}       -- listen first
+local t = hc.run{argv = {"cargo", "test"}}           -- same params as terminal.run
+local e = assert(finished:wait({terminal = t.address}, 600))
+print(e.data.exit_code)
+```
+
+- `hc.call(method, params)` is one API call (`hc schema` lists them);
+  `hc.terminal.run{...}`, `hc.machine.exec{...}`, ... exist for every method,
+  and `hc.run`, `hc.ls`, `hc.get`, `hc.send`, `hc.wait`, `hc.read`,
+  `hc.label`, `hc.kill`, `hc.rm`, `hc.keys`, `hc.exec` name the same methods
+  as the commands. Results are tables. `caller` is filled in as for the CLI;
+  `terminal.run` does not wait unless you pass `wait = true`.
+- A core error is a Lua error `{kind, message, hint, code}`: catch it with
+  `pcall`. Uncaught, hc prints it and exits with that kind's code, as the
+  command would. Other script errors are kind `script` (exit 1).
+- `hc.events(filter)` is the live stream from now on: `for e in s do`,
+  `s:next(seconds)`, `s:wait(filter, seconds)`, `s:close()`. An event is
+  `{kind, terminal, machine, seq, data}` (`kind` is the API's `type`).
+  A filter's fields match the event's, else its `data`'s: `{kind = "labels",
+  labels = {stage = "done"}}`. A table matches a subset, a function decides.
+  `hc.wait_event(filter, seconds)` is the first match. Both return
+  `nil, "timeout"` or `nil, "closed"`. Subscribe before you cause the event,
+  or it may happen before you listen. A `missed` event means you fell behind.
+- `--on <machine>` sends calls that take a machine there unless the script
+  names one (`hc.on`); addresses it returns are already `machine/t7`.
+- JSON `null` is `hc.null`; `{}` is sent as an object, `hc.array()` as `[]`.
+  `hc.json(v)` encodes, `hc.sleep(s)` sleeps, `arg[1]...` are the arguments.
+- Not a sandbox: Lua's standard `io` and `os` are there, as in `lua`.
+
 ## Other machines and files
 
 Your harness's own file tools touch only the machine you run on. Use hc for
