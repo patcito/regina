@@ -386,7 +386,7 @@ impl Core {
         let mut stdin = child.stdin.take().unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let hello = (|| -> Result<Value> {
-            stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")?;
+            stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true,\"client\":\"app\"}}\n")?;
             let mut line = String::new();
             reader.read_line(&mut line)?;
             serde_json::from_str(&line).context("bad hello reply from core")

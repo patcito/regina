@@ -79,6 +79,12 @@ In human-readable output, `ls` shows the `where` label or the current folder;
 it is unknown. JSON keeps `cwd` as the launch folder; `get` also includes the
 current folder in `foreground.cwd`.
 
+`get` also lists `viewers`: every attach stream on it now (client number,
+`kind` app/cli/core, `mode` attach or observe, `relay` when through another
+core, `size`, `owns_size`, `input`, `focused`, `since_ms`). `hc clients` lists
+everything connected to the core: the app, `hc attach`, other cores, `hc events`
+followers. `hc events` also reports `attached`/`detached` (`data.viewer`).
+
 `read --lines 0` reads only the visible screen. History reads may scroll a
 full-screen app, then restore its view. While its status is `working`,
 `blocked` or `error`, history reads return only the screen immediately,

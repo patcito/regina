@@ -110,6 +110,8 @@ pub struct HelloParams {
     /// Features supported by a core dialing in, including relaying size notifications.
     #[serde(default)]
     pub features: Vec<String>,
+    /// What is connecting (`app`, `cli`): how `server.clients` and viewers name it.
+    pub client: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -890,6 +892,22 @@ pub struct MachineRenameParams {
     pub machine: String,
     /// Its new name. Addresses with the old one stop working.
     pub new_name: String,
+}
+
+/// One terminal's facts plus who is looking at it.
+#[derive(Serialize, JsonSchema)]
+pub struct TerminalInfo {
+    #[serde(flatten)]
+    pub terminal: Public,
+    /// Its attach streams right now (none once finished).
+    pub viewers: Vec<crate::viewers::ViewerView>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ClientsResult {
+    /// Every connected client, oldest first: framed connections (the app,
+    /// `hc attach`, other cores) and plain event subscribers (`hc events`).
+    pub clients: Vec<crate::viewers::ClientView>,
 }
 
 #[derive(Serialize, JsonSchema)]

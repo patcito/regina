@@ -159,6 +159,16 @@ Each event's `data`, and how to apply it to a snapshot:
 | `size` | `{cols, rows}` | set both |
 | `foreground` | `{pid, name, argv, cwd}`, or null: what runs in it now (the foreground process group's leader) and its folder; read about twice a second | set `foreground` |
 | `ports` | `{ports, added, removed}`: lists of `{proto, address, port, pid, process}`, the TCP sockets its programs listen on now and what changed, each with the process that opened or closed it; looked for about every 2 s, only while anyone subscribes (the first look after a quiet spell reports what changed since the previous look, at first everything as added) | nothing (not on the record; `terminal.ports` lists them) |
+| `attached` | `{viewer}`: a `ViewerView` (client, channel, kind, mode, relay, size, owns_size, input, focused, since_ms) | nothing in the record; `terminal.get` lists `viewers` |
+| `detached` | `{viewer}`: the `ViewerView` as it was | nothing in the record. A program's end closes every viewer: one `detached` each follows its `finished` (or `lost`) |
+
+What a person watching a terminal wants maps onto these: a client connected
+is `attached`, a size change is `size`, the terminal closing is `finished`
+(`exit_code` and `signal` carry the child's exit) then `removed`, and a kept
+terminal losing its program is `lost`. `server.clients` lists every connected
+client (what its `hello` `client` said it is: `app`, `cli`; `core` for another
+core), its transport, viewers and event subscriptions. Clients that do not
+recognise a type ignore it.
 
 Terminals on machines this core added are in the same stream, addressed as
 seen from here (`rohan/t7`), in the same order and filters (`terminal`,

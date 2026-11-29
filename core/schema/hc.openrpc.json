@@ -56,6 +56,77 @@
         ],
         "type": "string"
       },
+      "ClientView": {
+        "description": "One connected client.",
+        "properties": {
+          "id": {
+            "description": "Its number on this core, as viewers name it (`client`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "What it said it is in its hello (`app`, `cli`), or `core` for another\ncore dialing in; null when it did not say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine": {
+            "description": "The machine it speaks for: another core's name here; null for one on this machine.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "description": "When it connected, ms since the epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subscriptions": {
+            "description": "How many event subscriptions it holds.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transport": {
+            "description": "`local` (this machine's socket, also `ssh box hc connect`), `quic` or `tcp`.",
+            "type": "string"
+          },
+          "viewers": {
+            "description": "Its attach streams.",
+            "items": {
+              "$ref": "#/components/schemas/ViewerView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "transport",
+          "since_ms",
+          "viewers",
+          "subscriptions"
+        ],
+        "type": "object"
+      },
+      "ClientsResult": {
+        "properties": {
+          "clients": {
+            "description": "Every connected client, oldest first: framed connections (the app,\n`hc attach`, other cores) and plain event subscribers (`hc events`).",
+            "items": {
+              "$ref": "#/components/schemas/ClientView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clients"
+        ],
+        "type": "object"
+      },
       "CoreInfo": {
         "properties": {
           "id": {
@@ -1715,6 +1786,328 @@
         ],
         "type": "object"
       },
+      "TerminalInfo": {
+        "description": "One terminal's facts plus who is looking at it.",
+        "properties": {
+          "address": {
+            "description": "`t7`: this terminal forever on this core.",
+            "type": "string"
+          },
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cols": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "die_with_parent": {
+            "default": false,
+            "type": "boolean"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "finished_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "first_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FirstMessage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A template first message that was not sent; retained for later inspection."
+          },
+          "foreground": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Foreground"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What runs in it right now and where (null once it has finished)."
+          },
+          "identity": {
+            "default": "",
+            "description": "Which terminal the program believes it runs in (TERM_PROGRAM and\nversion), fixed at start; XTVERSION answers with it.",
+            "type": "string"
+          },
+          "keep": {
+            "default": false,
+            "description": "Recover a lost terminal in place using its OSC 7577 resume command or a shell. Ordinary exits and kills are final.",
+            "type": "boolean"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notify": {
+            "default": false,
+            "description": "Its parent gets notes about it (see `--no-notify`).",
+            "type": "boolean"
+          },
+          "parent": {
+            "default": null,
+            "description": "The terminal that started it (`t3`), set once at start.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paste_gap_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "records": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Status"
+            },
+            "description": "Other 7501 records by id (programs reporting on several things).",
+            "type": "object"
+          },
+          "reported": {
+            "default": false,
+            "description": "Whether the program ever sent a 7501 report.",
+            "type": "boolean"
+          },
+          "rm": {
+            "default": false,
+            "description": "Removed right after it exits (once a waiting parent has the exit code).",
+            "type": "boolean"
+          },
+          "rows": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "screen": {
+            "description": "\"exact\", or \"inexact\" after a core crash (older history may be missing).",
+            "type": "string"
+          },
+          "signal": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "\"live\" or \"finished\".",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Status"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The program's own word for what it's doing (OSC 7501 root record);\nnull if it never said, or after it exited."
+          },
+          "status_ms": {
+            "default": null,
+            "description": "When that word last changed, ms since the epoch; null if it never said.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "submit": {
+            "description": "Template overrides: the key that submits a message, the stop key, the pause\nbetween paste and submit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {
+            "default": null,
+            "description": "The template that started it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "default": "",
+            "type": "string"
+          },
+          "turn": {
+            "default": 0,
+            "description": "Goes up each time the status leaves `working`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "viewers": {
+            "description": "Its attach streams right now (none once finished).",
+            "items": {
+              "$ref": "#/components/schemas/ViewerView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "address",
+          "labels",
+          "argv",
+          "cwd",
+          "state",
+          "created_ms",
+          "screen",
+          "cols",
+          "rows",
+          "viewers"
+        ],
+        "type": "object"
+      },
+      "ViewerView": {
+        "description": "One attach stream on a terminal.",
+        "properties": {
+          "channel": {
+            "description": "Its channel on that client's connection.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "client": {
+            "description": "The client holding it (see `server.clients`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "focused": {
+            "type": "boolean"
+          },
+          "input": {
+            "description": "It can type (attach, not observe).",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "The client's kind (`app`, `cli`, `core`), null when it did not say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "description": "`attach` (may type and size) or `observe` (watches only).",
+            "type": "string"
+          },
+          "owns_size": {
+            "description": "Its size is the terminal's: the most recently active typing viewer. Null for\na terminal on another machine: that machine decides (`hc get` there).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "relay": {
+            "description": "Through another core (that core's name here): its own viewer is over there.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "description": "When it attached, ms since the epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "size": {
+            "description": "The size it asked for: `[cols, rows]`.",
+            "items": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "terminal": {
+            "description": "The terminal it views.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "terminal",
+          "client",
+          "channel",
+          "mode",
+          "size",
+          "input",
+          "focused",
+          "since_ms"
+        ],
+        "type": "object"
+      },
       "WaitResult": {
         "properties": {
           "children": {
@@ -1866,6 +2259,18 @@
           }
         },
         {
+          "description": "What is connecting (`app`, `cli`): how `server.clients` and viewers name it.",
+          "name": "client",
+          "required": false,
+          "schema": {
+            "description": "What is connecting (`app`, `cli`): how `server.clients` and viewers name it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
           "description": "Another core dialing in: who it is. Its terminals may then be parents\nof terminals here, and hear from them.",
           "name": "core",
           "required": false,
@@ -1977,6 +2382,19 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/WhoamiResult"
+        }
+      }
+    },
+    {
+      "description": "Every client connected to this core: what it is, how and since when, its viewers and event subscriptions.",
+      "errors": [],
+      "name": "server.clients",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ClientsResult"
         }
       }
     },
@@ -2387,7 +2805,7 @@
       }
     },
     {
-      "description": "One terminal's facts, live or finished.",
+      "description": "One terminal's facts, live or finished, and its viewers (attach streams) now.",
       "errors": [
         {
           "code": -32000,
@@ -2432,7 +2850,7 @@
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/Terminal"
+          "$ref": "#/components/schemas/TerminalInfo"
         }
       }
     },

@@ -82,6 +82,9 @@ methods! { Ctx<'_>;
     "server.whoami" => server_whoami, WhoamiParams => WhoamiResult,
         "Who the answering core runs as (user, host, pid, session) and how the call got there: this core's socket, then with `on` the line to that machine (ssh target, via command, or QUIC address and pinned certificate). An older core there answers with what it said when dialed.",
         errors ["machine_unknown", "unavailable"];
+    "server.clients" => server_clients, Empty => ClientsResult,
+        "Every client connected to this core: what it is, how and since when, its viewers and event subscriptions.",
+        errors [];
     "server.stop" => server_stop, Empty => StopResult,
         "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts.",
         errors [];
@@ -97,8 +100,8 @@ methods! { Ctx<'_>;
     "terminal.list" => terminal_list, ListParams => ListResult,
         "Live terminals (all with `all`), optionally filtered by labels.",
         errors [];
-    "terminal.get" => terminal_get, TerminalParams => Public,
-        "One terminal's facts, live or finished.",
+    "terminal.get" => terminal_get, TerminalParams => TerminalInfo,
+        "One terminal's facts, live or finished, and its viewers (attach streams) now.",
         errors ["not_found", "machine_unknown"];
     "terminal.kill" => terminal_kill, TerminalParams => Public,
         "End the program: hangup, then terminate, then kill. Returns the observed result.",
@@ -344,12 +347,17 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
     Ok(ListResult { terminals, hidden_finished, machines })
 }
 
-async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
+async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<TerminalInfo, RpcError> {
     let id = resolve(core, &p.terminal)?;
     core.saw(p.caller.as_deref(), id);
-    let result = record(core, id).map(Public);
+    let result =
+        record(core, id).map(|t| TerminalInfo { terminal: Public(t), viewers: core.viewers_of(&core.lock(), id) });
     core.flush_observed().await?;
     result
+}
+
+async fn server_clients(core: Ctx<'_>, _: Empty) -> Result<ClientsResult, RpcError> {
+    Ok(ClientsResult { clients: core.clients(&core.lock()) })
 }
 
 async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {

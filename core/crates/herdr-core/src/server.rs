@@ -249,6 +249,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
     let mut ahead = Vec::new(); // what came while an exec ran
+    let mut hello = Value::Null; // what the caller said it is, for `server.clients`
     loop {
         line.clear();
         match ahead.iter().position(|b| *b == b'\n') {
@@ -265,7 +266,11 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
         let handling = handle(&core, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
-        let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
+        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        let method = request["method"].as_str().map(String::from);
+        if method.as_deref() == Some("hello") {
+            hello = request["params"].clone();
+        }
         let handled = match method.as_deref() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
@@ -308,7 +313,12 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         wrote?;
         let sub = plain.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(sub) = sub {
-            return plain_events(&core, sub, read, write).await;
+            let token = Arc::new(());
+            let key = Arc::as_ptr(&token) as usize;
+            core.client_joined(key, &hello, "local", true);
+            let result = plain_events(&core, sub, read, write).await;
+            core.client_left(key);
+            return result;
         }
         if handled.framed {
             break;
@@ -319,6 +329,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
     crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    core.client_joined(crate::remote::conn_key(&conn), &hello["params"], "local", false);
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
@@ -334,6 +345,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
+    core.client_left(crate::remote::conn_key(&conn));
     let key = crate::remote::conn_key(&conn);
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
@@ -466,6 +478,7 @@ where
     let mut writer = tokio::spawn(write_frames_io(core.clone(), conn.clone(), write));
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
     crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    core.client_joined(crate::remote::conn_key(&conn), &hello["params"], if quic { "quic" } else { "tcp" }, false);
     let result = tokio::select! {
         result = read_frames_io(&core, &conn, &mut read) => result,
         _ = &mut writer => Ok(()),
@@ -479,6 +492,7 @@ where
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
+    core.client_left(crate::remote::conn_key(&conn));
     let key = crate::remote::conn_key(&conn);
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();

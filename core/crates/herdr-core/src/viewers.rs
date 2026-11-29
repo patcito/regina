@@ -13,8 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+mod clients;
 #[cfg(test)]
 mod tests;
+pub use clients::*;
 
 /// What a viewer's own terminal looks like, reported by the client.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Default, Debug, PartialEq)]
@@ -47,6 +49,8 @@ pub struct Viewer {
     input_ledger: crate::quic::proto::SeqLedger,
     /// Last `(termios_flags, ack_seq)` sent in a `PTY_STATE` frame.
     last_sent_pty_state: Option<(u8, u64)>,
+    /// When it attached, ms since the epoch.
+    since_ms: u64,
 }
 
 impl Display {
@@ -105,6 +109,7 @@ impl Core {
             answers: Default::default(),
             input_ledger: Default::default(),
             last_sent_pty_state: None,
+            since_ms: crate::runtime::now_ms(),
         });
         if !req.observe {
             self.apply_size(&mut st, id);
@@ -131,6 +136,8 @@ impl Core {
                 out.pty_state(channel, flags, 0);
             }
         });
+        let viewer = self.viewers_of(&st, id).pop().expect("just attached");
+        self.emit(&mut st, "attached", id, serde_json::json!({"viewer": viewer}));
         Ok(channel)
     }
 
@@ -596,19 +603,22 @@ impl Core {
 
     fn detach_locked(&self, st: &mut State, conn: &Arc<Conn>, channel: Option<u32>) {
         self.unsubscribe(st, conn, channel);
-        let mut touched = Vec::new();
-        for (id, vs) in st.viewers.iter_mut() {
-            let mut typing_left = false;
-            vs.retain(|v| {
-                let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
-                typing_left |= leaves && !v.observe;
-                !leaves
-            });
-            if typing_left {
-                touched.push(*id);
-            }
+        // Seen as they were (who owned the size), for their `detached` events.
+        let leaves = |v: &Viewer| Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
+        let mut left: Vec<(u32, ViewerView)> = Vec::new();
+        for (id, vs) in &st.viewers {
+            let views = self.viewers_of(st, *id).into_iter().zip(vs);
+            left.extend(views.filter(|(_, v)| leaves(v)).map(|(view, _)| (*id, view)));
+        }
+        for vs in st.viewers.values_mut() {
+            vs.retain(|v| !leaves(v));
         }
         st.viewers.retain(|_, vs| !vs.is_empty());
+        let mut touched: Vec<u32> = left.iter().filter(|(_, v)| v.input).map(|(id, _)| *id).collect();
+        touched.dedup();
+        for (id, view) in left {
+            self.emit(st, "detached", id, serde_json::json!({"viewer": view}));
+        }
         for id in touched {
             self.apply_size(st, id);
         }
