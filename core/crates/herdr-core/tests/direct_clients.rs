@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 const WATCHER: &str = "watcher-secret-token-002";
 const LAPTOP: &str = "laptop-secret-token-0001";
+const SHARED: &str = "shared-full-access-token-03";
 
 fn sha256(token: &str) -> String {
     herdr_core::quic::cert::cert_sha256_hex(token.as_bytes())
@@ -33,7 +34,7 @@ async fn a_read_only_key_watches_a_terminal_but_never_types_in_it() {
     std::fs::write(
         s.root.join("config/herdr-core/config.toml"),
         format!(
-            "quic_listen = \"127.0.0.1:0\"\n\
+            "quic_listen = \"127.0.0.1:0\"\nquic_auth_token = \"{SHARED}\"\n\
              [[quic_clients]]\nname = \"watcher\"\ntoken_sha256 = \"{}\"\nread_only = true\n\
              [[quic_clients]]\nname = \"laptop\"\ntoken_sha256 = \"{}\"\n",
             sha256(WATCHER),
@@ -55,6 +56,11 @@ async fn a_read_only_key_watches_a_terminal_but_never_types_in_it() {
     assert_eq!(sent["error"]["data"]["kind"], "forbidden", "{sent}");
     let exec = call(&mut watcher, 4, "machine.exec", json!({"argv": ["true"]})).await;
     assert_eq!(exec["error"]["data"]["kind"], "forbidden", "{exec}");
+    // The shared full-access token sits in config.toml: a watcher must not read it.
+    let config = s.root.join("config/herdr-core/config.toml").display().to_string();
+    let read = call(&mut watcher, 5, "file.read", json!({"path": config})).await;
+    assert_eq!(read["error"]["data"]["kind"], "forbidden", "{read}");
+    assert!(!read.to_string().contains(SHARED));
 
     let mut laptop = dial(addr, pin, LAPTOP, json!({"framed": true})).await.unwrap();
     assert_eq!(laptop.hello["client"], json!({"name": "laptop", "read_only": false}));

@@ -51,9 +51,9 @@ read_only = true
 
 The shared token gives full access and names nobody. A `quic_clients` key maps
 its token to a client name (shown in `hello` as `client`, and in core.log when it
-connects) and to what it may do: full, or `read_only` (list, read, wait,
-subscribe and watch attached terminals; never start, type, resize, write, exec
-or stop anything). Every client acts as the core's own account: a core cannot
+connects) and to what it may do: full, or `read_only` (list and read terminals, wait,
+subscribe and watch attached terminals; never read or write files, start, type,
+resize, exec, stop anything or dial in as a core). Every client acts as the core's own account: a core cannot
 act as another user. config.toml holds only each token's SHA-256, never the
 token. Tokens are compared in constant time and never logged. The core ignores
 `quic_clients` when config.toml is owned by another account or writable by

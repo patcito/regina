@@ -54,7 +54,6 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "terminal.read",
     "terminal.attach",
     "terminal.wait",
-    "file.read",
     "doc.get",
     "events.subscribe",
     "machine.list",
@@ -71,6 +70,15 @@ pub(crate) fn read_only(conn: &crate::wire::Conn) -> bool {
 /// a request (or not JSON) is left to the usual handling.
 pub(crate) fn read_only_call(request: &mut serde_json::Value) -> Result<(), crate::rpc::RpcError> {
     let Some(method) = request["method"].as_str() else { return Ok(()) };
+    // A read-only key must not become a peer core: registering one rewrites the
+    // record of the core it names, takes over its line and its queued messages.
+    if method == "hello" && !request["params"]["core"].is_null() {
+        return Err(crate::rpc::RpcError::new(
+            "forbidden",
+            "a read-only key cannot dial in as a core",
+            "give that core its own full key in quic_clients",
+        ));
+    }
     if !READ_ONLY_METHODS.contains(&method) {
         return Err(crate::rpc::RpcError::new(
             "forbidden",

@@ -491,6 +491,12 @@ fn a_read_only_call_may_only_watch() {
         assert_eq!(call(method, json!({})), Err("forbidden".into()), "{method}");
     }
     assert_eq!(call("machine.exec", json!({"argv": ["id"]})), Err("forbidden".into()));
+    // Files hold secrets (config.toml may hold the shared full-access token).
+    assert_eq!(call("file.read", json!({"path": "config.toml"})), Err("forbidden".into()));
+    assert_eq!(call("file.read", json!({"path": "x", "on": "box"})), Err("forbidden".into()));
+    // Not a peer core: that would take over the line and queued messages of the core it names.
+    assert_eq!(call("hello", json!({"framed": true, "core": {"id": "c1", "name": "box"}})), Err("forbidden".into()));
+    assert!(call("hello", json!({"framed": true})).is_ok());
     assert_eq!(call("terminal.read", json!({"terminal": "t1"})), Ok(json!({"terminal": "t1"})));
     assert_eq!(call("terminal.attach", json!({"terminal": "t1"})).unwrap()["observe"], true, "attach only observes");
     assert_eq!(call("terminal.attach", serde_json::Value::Null).unwrap()["observe"], true);
@@ -525,9 +531,12 @@ async fn direct_clients_are_named_in_hello_and_read_only_ones_cannot_change_anyt
     let server = QuicServer::bind_with_auth(addr, cert::generate().unwrap(), Arc::new(auth)).unwrap();
     let (addr, pin) = (server.local_addr().to_string(), server.cert_sha256().to_owned());
     let endpoint = server.endpoint().clone();
-    let serving = tokio::spawn(server.run(core));
+    let serving = tokio::spawn(server.run(core.clone()));
 
     assert!(client::dial(&addr, &pin, TEST_AUTH_TOKEN, json!({"framed": true})).await.is_err(), "unknown key");
+    let as_core = json!({"framed": true, "core": {"id": "laptop-core", "name": "laptop"}});
+    assert!(client::dial(&addr, &pin, WATCHER, as_core).await.is_err(), "a read-only key is no peer core");
+    assert!(core.lock().peers.is_empty() && core.lock().peer_lines.is_empty());
     let mut watcher = client::dial(&addr, &pin, WATCHER, json!({"framed": true})).await.unwrap();
     assert_eq!(watcher.hello["client"], json!({"name": "watcher", "read_only": true}));
     let mut laptop = client::dial(&addr, &pin, LAPTOP, json!({"framed": true})).await.unwrap();

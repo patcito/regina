@@ -514,7 +514,10 @@ where
     }
     let mut writer = tokio::spawn(write_frames_io(core.clone(), conn.clone(), write));
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    // Refused at hello already; a read-only connection is never a peer line.
+    if !crate::quic::read_only(&conn) {
+        crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    }
     core.client_joined(crate::remote::conn_key(&conn), &hello["params"], if quic { "quic" } else { "tcp" }, false);
     let result = tokio::select! {
         result = read_frames_io(&core, &conn, &mut read) => result,
