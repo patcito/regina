@@ -67,6 +67,7 @@ async fn reattach_viewer(
         let mut params = r.params.clone();
         params["history"] = 0.into();
         params["resumed"] = true.into();
+        params["deferred_history"] = false.into();
         let sent_focused = r.conn.outbox().is_focused(here);
         params["focused"] = sent_focused.into();
         negotiate_resize(line, &mut params);
@@ -283,6 +284,8 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
     }
     let line = line(core, m).await?;
     negotiate_resize(&line, &mut params);
+    // Relays forward only the frame kinds they know: the history comes in the first paint.
+    params["deferred_history"] = false.into();
     let here = conn.new_channel();
     conn.with(|out| out.open_paused(here));
     let mut paused = PausedChannel(conn, Some(here));
@@ -308,6 +311,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             params["resize_notifications"] = enabled.into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
+            r["deferred_history"] = false.into();
             let initial_focused = params["focused"] == true;
             let viewer = Relayed {
                 automatic_input,

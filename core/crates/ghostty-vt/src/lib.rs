@@ -11,6 +11,7 @@ mod ffi {
 
     pub type Terminal = *mut c_void;
     pub type Formatter = *mut c_void;
+    pub type TrackedGridRef = *mut c_void;
     pub type Decoder = *mut c_void;
     pub type KeyEncoder = *mut c_void;
     pub type KeyEvent = *mut c_void;
@@ -210,6 +211,10 @@ mod ffi {
         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+        pub fn ghostty_terminal_grid_ref_track(t: Terminal, point: Point, out: *mut TrackedGridRef) -> i32;
+        pub fn ghostty_tracked_grid_ref_point(r: TrackedGridRef, tag: i32, out: *mut Coord) -> i32;
+        pub fn ghostty_tracked_grid_ref_set(r: TrackedGridRef, t: Terminal, point: Point) -> i32;
+        pub fn ghostty_tracked_grid_ref_free(r: TrackedGridRef);
         pub fn ghostty_formatter_terminal_new(
             alloc: *const c_void,
             out: *mut Formatter,
@@ -348,6 +353,37 @@ pub struct Terminal {
 
 // The handle is only touched through `&mut self` / `&self`; libghostty keeps no thread state.
 unsafe impl Send for Terminal {}
+
+/// A scrollback row that keeps its place while output scrolls the terminal:
+/// libghostty moves it along, and forgets it once that row is dropped (the
+/// scrollback limit, a reset). Use it only with the terminal that made it, and
+/// on the same thread or under the same lock as that terminal.
+pub struct Anchor(ffi::TrackedGridRef);
+
+// Same rule as the terminal it belongs to.
+unsafe impl Send for Anchor {}
+
+impl Anchor {
+    /// The row's scrollback index now (0 is the oldest), or None once it is
+    /// gone or back on the screen.
+    pub fn history_row(&self) -> Option<u32> {
+        let mut at = ffi::Coord { x: 0, y: 0 };
+        (unsafe { ffi::ghostty_tracked_grid_ref_point(self.0, ffi::POINT_HISTORY, &mut at) } == ffi::SUCCESS)
+            .then_some(at.y)
+    }
+
+    /// Moves it to scrollback row `y` of `t`, the terminal that made it.
+    pub fn set(&mut self, t: &Terminal, y: u32) -> bool {
+        let point = ffi::Point { tag: ffi::POINT_HISTORY, value: ffi::PointValue { coord: ffi::Coord { x: 0, y } } };
+        unsafe { ffi::ghostty_tracked_grid_ref_set(self.0, t.raw, point) == ffi::SUCCESS }
+    }
+}
+
+impl Drop for Anchor {
+    fn drop(&mut self) {
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
 
 extern "C" fn on_write_pty(_: ffi::Terminal, ud: *mut c_void, data: *const u8, len: usize) {
     let hooks = unsafe { &mut *ud.cast::<Hooks>() };
@@ -857,6 +893,52 @@ impl Terminal {
         if !title.is_empty() {
             out.extend(format!("\x1b]2;{title}\x1b\\").as_bytes());
         }
+        out
+    }
+
+    /// Scrollback rows above the main screen: of the hidden primary screen while
+    /// a full-screen app runs, as `paint` shows them.
+    pub fn history_lines(&self) -> u32 {
+        if self.alt_screen() { self.primary().map_or(0, |p| p.history_rows()) } else { self.history_rows() }
+    }
+
+    /// Tracks scrollback row `y` (0 is the oldest) of the active screen.
+    pub fn anchor(&self, y: u32) -> Option<Anchor> {
+        let point = ffi::Point { tag: ffi::POINT_HISTORY, value: ffi::PointValue { coord: ffi::Coord { x: 0, y } } };
+        let mut out = ptr::null_mut();
+        let rc = unsafe { ffi::ghostty_terminal_grid_ref_track(self.raw, point, &mut out) };
+        (rc == ffi::SUCCESS && !out.is_null()).then_some(Anchor(out))
+    }
+
+    /// The main screen on its own: a copy with the alternate screen left, or None
+    /// when this one is already on it (or the copy fails).
+    pub fn primary(&self) -> Option<Terminal> {
+        if !self.alt_screen() {
+            return None;
+        }
+        let mut primary = Self::restore(&self.snapshot()?, usize::MAX)?;
+        primary.write(b"\x18\x1b[?1049l");
+        Some(primary)
+    }
+
+    /// Scrollback rows `from..to` (0 is the oldest) with their colors, oldest
+    /// first, one row per line: CRLF between rows, none after the last, and
+    /// the pen reset at both ends. Feed it to an emulator of this width.
+    pub fn history_vt(&self, from: u32, to: u32) -> Vec<u8> {
+        let (cols, _) = self.size();
+        let to = to.min(self.history_rows());
+        if from >= to {
+            return Vec::new();
+        }
+        let Some(sel) = self.select(ffi::POINT_HISTORY, (0, from), (cols.saturating_sub(1), to - 1)) else {
+            return Vec::new();
+        };
+        let mut out = b"\x1b[0m".to_vec();
+        out.extend(self.format_with(ffi::FORMAT_VT, Some(&sel), false, false));
+        while out.ends_with(b"\r\n") {
+            out.truncate(out.len() - 2);
+        }
+        out.extend(b"\x1b[0m");
         out
     }
 

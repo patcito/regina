@@ -553,6 +553,8 @@ async fn write_frames_io<W: tokio::io::AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     loop {
         core.prepare_repaints(&conn);
+        core.prepare_history(&conn);
+        let mut wrote = false;
         let pace_deadline = loop {
             let (next, deadline) = {
                 let mut out = conn.outbox();
@@ -561,11 +563,18 @@ async fn write_frames_io<W: tokio::io::AsyncWrite + Unpin>(
                 (next, deadline)
             };
             match next {
-                Some(frame) => write.write_all(&frame).await?,
+                Some(frame) => {
+                    wrote = true;
+                    write.write_all(&frame).await?
+                }
                 None => break deadline,
             }
         };
         write.flush().await?;
+        // What went out (READY, a chunk) may have made room for the next history chunk.
+        if wrote && conn.history.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
         match pace_deadline {
             Some(deadline) => {
                 tokio::select! {

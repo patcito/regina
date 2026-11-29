@@ -212,6 +212,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
 
     let (cols, rows) = window_size();
     let caller = crate::client::terminal_id();
+    // No `deferred_history`: a plain terminal cannot put lines above its scrollback,
+    // so the history stays in the first paint.
     let params = json!({"terminal": terminal, "observe": observe, "history": history, "cols": cols, "rows": rows, "display": facts, "caller": caller});
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.attach", "params": params});
     send(0, wire::DATA, req.to_string().as_bytes());

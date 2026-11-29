@@ -31,6 +31,47 @@ pub const PTY_STATE: u8 = 7;
 pub const INPUT_SEQ: u8 = 8;
 /// Restore scheduling priority after a resumed attach, without reporting terminal activity.
 pub const SCHED_FOCUS: u8 = 9;
+/// Core → viewer, after the first paint of a `deferred_history` attach:
+/// `[cols u16 LE][rows u16 LE][lines u32 LE]` (the grid, and how many history lines follow).
+pub const READY: u8 = 10;
+/// Core → viewer: `[lines u32 LE][cols u16 LE][VT bytes]`, history lines just above the
+/// ones sent before (newest chunk first), oldest first within the chunk. Uses credit.
+pub const HISTORY: u8 = 11;
+/// Core → viewer: `[lines u32 LE]`, the history is complete with this many lines in all.
+pub const HISTORY_END: u8 = 12;
+
+pub fn encode_ready(cols: u16, rows: u16, lines: u32) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0..2].copy_from_slice(&cols.to_le_bytes());
+    buf[2..4].copy_from_slice(&rows.to_le_bytes());
+    buf[4..8].copy_from_slice(&lines.to_le_bytes());
+    buf
+}
+
+pub fn decode_ready(payload: &[u8]) -> Option<(u16, u16, u32)> {
+    let p: &[u8; 8] = payload.try_into().ok()?;
+    Some((
+        u16::from_le_bytes([p[0], p[1]]),
+        u16::from_le_bytes([p[2], p[3]]),
+        u32::from_le_bytes(p[4..8].try_into().ok()?),
+    ))
+}
+
+pub fn encode_history(lines: u32, cols: u16, vt: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + vt.len());
+    out.extend_from_slice(&lines.to_le_bytes());
+    out.extend_from_slice(&cols.to_le_bytes());
+    out.extend_from_slice(vt);
+    out
+}
+
+pub fn decode_history(payload: &[u8]) -> Option<(u32, u16, &[u8])> {
+    if payload.len() < 6 {
+        return None;
+    }
+    let lines = u32::from_le_bytes(payload[..4].try_into().ok()?);
+    Some((lines, u16::from_le_bytes([payload[4], payload[5]]), &payload[6..]))
+}
 
 pub fn encode_pty_state(flags: u8, ack_seq: u64) -> [u8; 9] {
     let mut buf = [0u8; 9];
@@ -212,6 +253,8 @@ pub struct Conn {
     pub end: tokio::sync::Notify,
     /// A viewer on it may have a resize repaint waiting, so its writer must look in the state.
     pub repaints: std::sync::atomic::AtomicBool,
+    /// A viewer on it is still being sent its history (`viewers::history`).
+    pub history: std::sync::atomic::AtomicBool,
     /// Per-channel relayed input buffers & sequence translation offsets.
     relay_meta: std::sync::Mutex<std::collections::HashMap<u32, RelayViewerMeta>>,
     /// The other end of a direct (QUIC/TCP) connection.
@@ -246,12 +289,7 @@ impl Conn {
 
     /// Allocates the next contiguous 1-based upstream sequence for `channel` (when `supports_echo`
     /// and `client_seq.is_some()`) and records in O(1) that an unconfirmed write was enqueued.
-    pub fn record_relayed_send(
-        &self,
-        channel: u32,
-        client_seq: Option<u64>,
-        supports_echo: bool,
-    ) -> Option<u64> {
+    pub fn record_relayed_send(&self, channel: u32, client_seq: Option<u64>, supports_echo: bool) -> Option<u64> {
         let mut meta = self.relay_meta();
         let m = meta.entry(channel).or_default();
         if supports_echo && let Some(cs) = client_seq {
@@ -307,8 +345,7 @@ impl Conn {
             return m.confirmed_client_seq;
         }
         m.confirmed_upstream_seq = m.confirmed_upstream_seq.max(upstream_ack_seq);
-        let confirmed_keys: Vec<u64> =
-            m.upstream_to_client.range(..=upstream_ack_seq).map(|(&k, _)| k).collect();
+        let confirmed_keys: Vec<u64> = m.upstream_to_client.range(..=upstream_ack_seq).map(|(&k, _)| k).collect();
         for k in confirmed_keys {
             if let Some(cs) = m.upstream_to_client.remove(&k)
                 && !m.ack_blocked
@@ -351,10 +388,22 @@ impl Conn {
     }
 }
 
+impl Stream {
+    /// Bytes to send, or a HISTORY frame free to go.
+    fn has_output(&self) -> bool {
+        !self.pending.is_empty() || (self.history.is_some() && self.marks.is_empty())
+    }
+}
+
 struct Stream {
     pending: VecDeque<u8>,
     resizes: VecDeque<(usize, Vec<u8>)>,
     pty_states: VecDeque<(usize, u8, u64)>,
+    /// Whole frames that keep their place among the pending bytes (READY).
+    marks: VecDeque<(usize, Vec<u8>)>,
+    /// The next HISTORY frame: it goes when no mark waits, taking turns with DATA.
+    history: Option<Vec<u8>>,
+    history_turn: bool,
     paused: bool,
     credit: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
@@ -403,6 +452,9 @@ impl Outbox {
                 pending: VecDeque::new(),
                 resizes: VecDeque::new(),
                 pty_states: VecDeque::new(),
+                marks: VecDeque::new(),
+                history: None,
+                history_turn: false,
                 paused: false,
                 credit: WINDOW,
                 ending: None,
@@ -470,11 +522,33 @@ impl Outbox {
         }
     }
 
+    /// Queues a whole frame behind the output queued so far on `channel`.
+    pub fn mark(&mut self, channel: u32, frame: Vec<u8>) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.marks.push_back((s.pending.len(), frame));
+        }
+    }
+
+    /// Whether `channel` can take its next HISTORY frame now: it is out of
+    /// the reply's way, past its marks, has credit and nothing queued.
+    pub fn history_room(&self, channel: u32) -> bool {
+        self.streams
+            .get(&channel)
+            .is_some_and(|s| !s.paused && s.credit > 0 && s.marks.is_empty() && s.history.is_none())
+    }
+
+    pub fn history(&mut self, channel: u32, frame: Vec<u8>) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.history = Some(frame);
+        }
+    }
+
     /// Supersede pending output with a new grid and an authoritative repaint.
     /// A partly delivered escape sequence is cancelled by the repaint's CAN.
     pub fn resize(&mut self, channel: u32, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.clear();
+            s.marks.iter_mut().for_each(|(at, _)| *at = 0);
             s.resizes.clear();
             s.resizes.push_back((0, size.to_vec()));
             if let Some((_, flags, ack_seq)) = s.pty_states.pop_back() {
@@ -520,6 +594,7 @@ impl Outbox {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
         if s.pending.len() + bytes.len() > MAX_PENDING {
             s.pending.clear();
+            s.marks.iter_mut().for_each(|(at, _)| *at = 0);
             let latest = s.resizes.pop_back();
             s.resizes.clear();
             if let Some((_, size)) = latest {
@@ -556,6 +631,11 @@ impl Outbox {
             + self.streams.values().map(|s| s.pending.capacity()).sum::<usize>()
     }
 
+    #[cfg(test)]
+    fn credit_left(&self, channel: u32) -> usize {
+        self.streams.get(&channel).map_or(0, |s| s.credit)
+    }
+
     pub fn queued(&self, channel: u32) -> usize {
         self.streams.get(&channel).map_or(0, |s| s.pending.len())
     }
@@ -574,7 +654,7 @@ impl Outbox {
         }
         self.streams
             .values()
-            .filter(|s| !s.focused && !s.paused && s.credit > 0 && !s.pending.is_empty())
+            .filter(|s| !s.focused && !s.paused && s.credit > 0 && s.has_output())
             .filter_map(|s| s.last_sent.map(|t| t + BACKGROUND_DEGRADED_INTERVAL))
             .min()
     }
@@ -599,11 +679,17 @@ impl Outbox {
             let (_, flags, ack_seq) = self.streams.get_mut(&channel).unwrap().pty_states.pop_front().unwrap();
             return Some(encode(channel, PTY_STATE, &encode_pty_state(flags, ack_seq)));
         }
-        if let Some((&channel, _)) = self
-            .streams
-            .iter()
-            .find(|(_, s)| !s.paused && s.ending.is_some() && s.pending.is_empty() && s.pty_states.is_empty())
-        {
+        if let Some(s) = self.streams.values_mut().find(|s| {
+            !s.paused
+                && s.resizes.front().is_none_or(|(at, _)| *at > 0)
+                && s.pty_states.front().is_none_or(|(at, _, _)| *at > 0)
+                && s.marks.front().is_some_and(|(at, _)| *at == 0)
+        }) {
+            return s.marks.pop_front().map(|(_, frame)| frame);
+        }
+        if let Some((&channel, _)) = self.streams.iter().find(|(_, s)| {
+            !s.paused && s.ending.is_some() && s.pending.is_empty() && s.pty_states.is_empty() && s.marks.is_empty()
+        }) {
             let reason = self.streams.remove(&channel).and_then(|s| s.ending).unwrap_or_default();
             return Some(encode(channel, CLOSE, &reason));
         }
@@ -611,7 +697,7 @@ impl Outbox {
         let focused_ready: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, s)| s.focused && !s.paused && s.credit > 0 && !s.pending.is_empty())
+            .filter(|(_, s)| s.focused && !s.paused && s.credit > 0 && s.has_output())
             .map(|(ch, _)| *ch)
             .collect();
         let ready: Vec<u32> = if !focused_ready.is_empty() {
@@ -622,7 +708,7 @@ impl Outbox {
                 .filter(|(_, s)| {
                     !s.paused
                         && s.credit > 0
-                        && !s.pending.is_empty()
+                        && s.has_output()
                         && (!degraded
                             || s.last_sent
                                 .is_none_or(|t| now.saturating_duration_since(t) >= BACKGROUND_DEGRADED_INTERVAL))
@@ -637,11 +723,26 @@ impl Outbox {
             let (_, size) = s.resizes.pop_front().unwrap();
             return Some(encode(channel, RESIZE, &size));
         }
+        if s.marks.is_empty() && (s.pending.is_empty() || s.history_turn) && s.history.is_some() {
+            let frame = s.history.take().expect("history frame");
+            s.credit = s.credit.saturating_sub(frame.len() - HEADER);
+            s.history_turn = false;
+            if !s.focused {
+                s.last_sent = Some(now);
+            }
+            return Some(frame);
+        }
+        s.history_turn = s.history.is_some();
         let resize_boundary = s.resizes.front().map_or(usize::MAX, |(at, _)| *at);
-        let pty_boundary = s.pty_states.front().map_or(usize::MAX, |(at, _, _)| if *at == 0 { usize::MAX } else { *at });
-        let boundary = resize_boundary.min(pty_boundary);
+        let pty_boundary =
+            s.pty_states.front().map_or(usize::MAX, |(at, _, _)| if *at == 0 { usize::MAX } else { *at });
+        let mark_boundary = s.marks.front().map_or(usize::MAX, |(at, _)| *at);
+        let boundary = resize_boundary.min(pty_boundary).min(mark_boundary);
         let n = s.pending.len().min(s.credit).min(CHUNK).min(boundary);
         for (at, _) in &mut s.resizes {
+            *at -= n;
+        }
+        for (at, _) in &mut s.marks {
             *at -= n;
         }
         for (at, _, _) in &mut s.pty_states {
@@ -661,444 +762,4 @@ impl Outbox {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_viewer_that_got_everything_holds_no_buffer_until_more_comes() {
-        let mut out = Outbox::default();
-        out.open(1);
-        out.control(encode(0, DATA, b"attach reply"));
-        out.data(1, &vec![b'p'; 200 << 10]); // a first paint with history
-        assert!(out.held() >= 200 << 10);
-        let mut sent = 0;
-        while let Some(frame) = out.next_frame() {
-            sent += frame.len();
-            out.credit(1, WINDOW);
-        }
-        assert!(sent > 200 << 10);
-        assert_eq!(out.held(), 0, "idle after its first paint");
-        out.data(1, b"more");
-        assert!(out.held() > 0);
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"more");
-        assert_eq!(out.held(), 0);
-    }
-
-    #[test]
-    fn resize_replaces_stalled_and_partially_sent_paints_atomically() {
-        let mut out = Outbox::default();
-        out.open(1);
-        out.data(1, &vec![b'a'; WINDOW + 10]);
-        while out.next_frame().is_some() {}
-        out.resize(1, &[80, 0, 24, 0]);
-        out.data(1, b"paint A");
-        out.resize(1, &[90, 0, 30, 0]);
-        out.data(1, &vec![b'b'; CHUNK * 2]);
-        assert!(out.next_frame().is_none(), "no size transition ahead of stalled DATA");
-        out.credit(1, CHUNK);
-        let size = out.next_frame().unwrap();
-        assert_eq!(size[4], RESIZE);
-        assert_eq!(&size[HEADER..], &[90, 0, 30, 0]);
-        assert_eq!(out.next_frame().unwrap()[4], DATA);
-        out.resize(1, &[100, 0, 40, 0]);
-        assert!(!out.data(1, &vec![0; MAX_PENDING + 1]));
-        out.data(1, b"\x18latest");
-        assert!(out.next_frame().is_none());
-        out.credit(1, 100);
-        let size = out.next_frame().unwrap();
-        assert_eq!(size[4], RESIZE);
-        assert_eq!(&size[HEADER..], &[100, 0, 40, 0]);
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"\x18latest");
-        assert!(out.next_frame().is_none());
-    }
-
-    #[test]
-    fn a_relay_keeps_charged_bytes_before_their_resize_boundary() {
-        let mut out = Outbox::default();
-        out.open(1);
-        out.data(1, &vec![b'a'; WINDOW + 10]);
-        while out.next_frame().is_some() {}
-        out.ordered_resize(1, &[90, 0, 30, 0]);
-        out.data(1, b"paint");
-        assert_eq!(out.queued(1), 15, "upstream bytes must not lose their eventual CREDIT");
-        assert!(out.next_frame().is_none());
-        out.credit(1, 15);
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], &[b'a'; 10]);
-        assert_eq!(out.next_frame().unwrap()[4], RESIZE);
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"paint");
-        assert!(out.next_frame().is_none());
-    }
-
-    #[test]
-    fn attach_stream_waits_for_its_reply_before_announcing_the_grid() {
-        let mut out = Outbox::default();
-        out.open_paused(1);
-        out.resize(1, &[80, 0, 24, 0]);
-        out.data(1, b"paint");
-        assert!(out.next_frame().is_none());
-        out.control(encode(0, DATA, b"attach reply"));
-        out.resume(1);
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"attach reply");
-        assert_eq!(out.next_frame().unwrap()[4], RESIZE);
-        assert_eq!(out.next_frame().unwrap()[4], DATA);
-    }
-
-    #[test]
-    fn round_trips_and_rejects_oversized_frames() {
-        let frame = encode(7, DATA, b"hi");
-        let (channel, kind, len) = decode_header(frame[..HEADER].try_into().unwrap()).unwrap();
-        assert_eq!((channel, kind, len, &frame[HEADER..]), (7, DATA, 2, &b"hi"[..]));
-
-        let mut huge = [0u8; HEADER];
-        huge[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_header(&huge).is_err());
-    }
-
-    #[test]
-    fn replies_past_the_cap_drop_everything_and_take_nothing_more() {
-        let mut out = Outbox::default();
-        out.control(vec![0; MAX_CONTROL / 2]);
-        assert!(out.next_frame().is_some(), "what is sent stops counting");
-        out.control(vec![0; MAX_CONTROL / 2]);
-        out.control(vec![0; MAX_CONTROL / 2]);
-        assert!(!out.overflowed);
-        out.control(vec![0; 1]);
-        out.control(vec![0; 1]);
-        assert!(out.overflowed && out.next_frame().is_none());
-    }
-
-    #[test]
-    fn a_program_that_ends_still_delivers_its_last_output_first() {
-        let mut out = Outbox::default();
-        out.open(1);
-        assert!(out.data(1, &vec![b'a'; WINDOW]));
-        assert!(out.data(1, b"FINAL"));
-        out.finish(1, b"{}");
-        let kinds = |out: &mut Outbox| {
-            std::iter::from_fn(|| out.next_frame()).map(|f| (f[4], f.len() - HEADER)).collect::<Vec<_>>()
-        };
-        let first = kinds(&mut out);
-        assert!(first.iter().all(|(kind, _)| *kind == DATA), "no CLOSE while output waits for credit");
-        out.credit(1, 5);
-        let rest = kinds(&mut out);
-        assert_eq!(rest, [(DATA, 5), (CLOSE, 2)], "the last output, then the end");
-    }
-
-    #[test]
-    fn a_line_stream_that_falls_behind_still_delivers_whole_lines() {
-        let mut out = Outbox::default();
-        out.open(1);
-        let line = [vec![b'x'; 99], b"\n".to_vec()].concat();
-        let mut overflowed = false;
-        let mut sent = Vec::new();
-        for _ in 0..MAX_PENDING / line.len() + 10_000 {
-            if !out.data_lines(1, &line) {
-                overflowed = out.data(1, b"MISSED\n");
-                break;
-            }
-            while let Some(f) = out.next_frame() {
-                sent.extend(&f[HEADER..]); // the window, ending mid-line
-            }
-        }
-        assert!(overflowed);
-        out.credit(1, usize::MAX / 2);
-        while let Some(f) = out.next_frame() {
-            sent.extend(&f[HEADER..]);
-        }
-        let text = String::from_utf8(sent).unwrap();
-        assert!(text.ends_with("MISSED\n"));
-        assert!(text.lines().all(|l| l == "MISSED" || l.len() == 99), "a line was cut");
-    }
-
-    #[test]
-    fn a_stalled_stream_never_blocks_control_or_other_streams() {
-        let mut out = Outbox::default();
-        out.open(1);
-        out.open(2);
-        assert!(out.data(1, &vec![b'a'; WINDOW * 2]));
-        // Drain stream 1's whole window: it's now stalled waiting for credit.
-        let mut sent = 0;
-        while let Some(f) = out.next_frame() {
-            sent += f.len() - HEADER;
-        }
-        assert_eq!(sent, WINDOW);
-
-        out.control(encode(0, DATA, b"reply"));
-        assert!(out.data(2, b"other viewer"));
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"reply");
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"other viewer");
-        assert!(out.next_frame().is_none());
-
-        // Streams take turns rather than one starving the other.
-        out.credit(1, 100);
-        assert!(out.data(2, b"more"));
-        let first = out.next_frame().unwrap();
-        let second = out.next_frame().unwrap();
-        assert_ne!(first[..4], second[..4]);
-
-        // Too far behind: the backlog is dropped so the caller can repaint.
-        assert!(!out.data(1, &vec![b'b'; MAX_PENDING]));
-    }
-
-    #[test]
-    fn relay_ack_requires_a_known_mapping_in_the_current_attachment() {
-        let conn = Conn::default();
-        assert_eq!(conn.confirm_relayed_ack(1, 30), 0);
-        assert_eq!(conn.record_relayed_send(1, Some(30), true), Some(1));
-        assert_eq!(conn.confirm_relayed_ack(1, 2), 0);
-        assert_eq!(conn.confirm_relayed_ack(1, 1), 30);
-        assert_eq!(conn.record_relayed_send(1, Some(31), true), Some(2));
-        assert!(conn.on_relayed_line_lost(1));
-        conn.on_relayed_reattach(1);
-        assert_eq!(conn.record_relayed_send(1, Some(32), true), Some(1));
-        assert_eq!(conn.confirm_relayed_ack(1, 1), 30);
-    }
-
-    #[test]
-    fn relay_ack_edges_never_confirm_more_than_was_sent() {
-        let conn = Conn::default();
-        // An ACK beyond anything sent (a peer counting its own numbers) confirms nothing new.
-        assert_eq!(conn.confirm_relayed_ack(1, u64::MAX), 0);
-        assert_eq!(conn.record_relayed_send(1, Some(u64::MAX - 1), true), Some(1));
-        assert_eq!(conn.record_relayed_send(1, Some(u64::MAX), true), Some(2));
-        assert_eq!(conn.confirm_relayed_ack(1, u64::MAX), 0, "out of range upstream numbers are not cumulative");
-        assert_eq!(conn.confirm_relayed_ack(1, 2), u64::MAX);
-        assert_eq!(conn.confirm_relayed_ack(1, 1), u64::MAX, "a stale lower ACK never lowers the translation");
-        // A downgraded (unsequenced) write blocks every later confirmation for the attachment.
-        let conn = Conn::default();
-        assert_eq!(conn.record_relayed_send(1, Some(1), true), Some(1));
-        conn.mark_relayed_unconfirmed_data(1, true);
-        assert_eq!(conn.record_relayed_send(1, Some(3), true), Some(2));
-        assert_eq!(conn.confirm_relayed_ack(1, 2), 0);
-        // Legacy DATA without a sequence does not block, and a relay without a sequence
-        // mapping (no regina_echo there) never invents one.
-        let conn = Conn::default();
-        conn.mark_relayed_unconfirmed_data(1, false);
-        assert_eq!(conn.record_relayed_send(1, Some(9), false), None);
-        assert_eq!(conn.confirm_relayed_ack(1, 1), 0);
-    }
-
-    fn rng(state: &mut u64) -> u64 {
-        *state ^= *state >> 12;
-        *state ^= *state << 25;
-        *state ^= *state >> 27;
-        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    #[tokio::test]
-    async fn frame_and_payload_codecs_survive_arbitrary_bytes() {
-        let mut state = 0xA076_1D64_78BD_642Fu64;
-        for _ in 0..20_000 {
-            let len = (rng(&mut state) % 40) as usize;
-            let bytes: Vec<u8> = (0..len).map(|_| rng(&mut state) as u8).collect();
-            match decode_input_seq(&bytes) {
-                Some((seq, rest)) => {
-                    assert!(bytes.len() >= 8);
-                    assert_eq!(encode_input_seq(seq, rest), bytes);
-                }
-                None => assert!(bytes.len() < 8),
-            }
-            match decode_pty_state(&bytes) {
-                Some((flags, ack)) => assert_eq!(encode_pty_state(flags, ack).as_slice(), bytes.as_slice()),
-                None => assert_ne!(bytes.len(), 9),
-            }
-            if let Ok(header) = <[u8; HEADER]>::try_from(bytes.as_slice()) {
-                match decode_header(&header) {
-                    Ok((_, _, len)) => assert!(len <= MAX_PAYLOAD),
-                    Err(_) => assert!(u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize > MAX_PAYLOAD),
-                }
-            }
-        }
-        // A header announcing more than a frame may carry is an error before any allocation,
-        // and a frame cut anywhere is a clean end or an error, never a panic or a hang.
-        let (mut client, mut server) = tokio::io::duplex(1 << 16);
-        let mut oversized = encode(1, DATA, b"");
-        oversized[5..9].copy_from_slice(&((MAX_PAYLOAD as u32) + 1).to_le_bytes());
-        tokio::io::AsyncWriteExt::write_all(&mut client, &oversized).await.unwrap();
-        assert!(read_frame(&mut server).await.is_err());
-        let frame = encode(7, INPUT_SEQ, &encode_input_seq(3, b"abc"));
-        for cut in 0..=frame.len() {
-            let (mut client, mut server) = tokio::io::duplex(1 << 16);
-            tokio::io::AsyncWriteExt::write_all(&mut client, &frame[..cut]).await.unwrap();
-            drop(client);
-            match read_frame(&mut server).await {
-                Ok(Some(whole)) => {
-                    assert_eq!(cut, frame.len());
-                    assert_eq!(whole, (7, INPUT_SEQ, encode_input_seq(3, b"abc")));
-                }
-                Ok(None) => assert!(cut < HEADER, "a clean end is only between frames"),
-                Err(e) => assert!(cut >= HEADER && cut < frame.len(), "{e} at cut {cut}"),
-            }
-        }
-    }
-
-    #[test]
-    fn focused_streams_always_drain_before_background_streams() {
-        let mut out = Outbox::default();
-        out.open(1); // unfocused background
-        out.open(2); // focused
-        out.open(3); // unfocused background
-        out.open(4); // focused
-        out.set_focused(2, true);
-        out.set_focused(4, true);
-        assert!(!out.is_focused(1));
-        assert!(out.is_focused(2));
-
-        // Queue multi-chunk output on background streams first, then focused streams.
-        assert!(out.data(1, &vec![b'1'; CHUNK * 2]));
-        assert!(out.data(3, &vec![b'3'; CHUNK * 2]));
-        assert!(out.data(2, &vec![b'2'; CHUNK * 2]));
-        assert!(out.data(4, &vec![b'4'; CHUNK * 2]));
-
-        let t0 = Instant::now();
-        let mut channels = Vec::new();
-        while let Some(f) = out.next_frame_at(t0) {
-            channels.push(u32::from_le_bytes(f[..4].try_into().unwrap()));
-        }
-        assert_eq!(channels.len(), 8);
-        assert!(
-            channels[..4].iter().all(|ch| *ch == 2 || *ch == 4),
-            "focused streams must drain completely before background: {channels:?}"
-        );
-        assert!(
-            channels[4..].iter().all(|ch| *ch == 1 || *ch == 3),
-            "background streams drain after focused streams: {channels:?}"
-        );
-
-        // Dynamic focus flip immediately reprioritizes the newly focused channel.
-        out.set_focused(2, false);
-        out.set_focused(1, true);
-        assert!(out.data(2, &vec![b'2'; CHUNK * 2]));
-        assert!(out.data(1, &vec![b'1'; CHUNK * 2]));
-        let mut flipped = Vec::new();
-        while let Some(f) = out.next_frame_at(t0) {
-            flipped.push(u32::from_le_bytes(f[..4].try_into().unwrap()));
-        }
-        assert_eq!(flipped, vec![1, 1, 2, 2]);
-    }
-
-    #[test]
-    fn degraded_link_paces_background_streams_while_focused_stays_unthrottled() {
-        let mut out = Outbox::default();
-        out.open(1); // focused
-        out.open(2); // unfocused background
-        out.open(3); // unfocused background
-        out.set_focused(1, true);
-        let degraded = LinkHealth { rtt_ms: 180, loss_bps: 300, degraded: true };
-        out.set_link_health(degraded);
-        assert_eq!(out.link_health(), degraded);
-
-        assert!(out.data(1, &vec![b'f'; CHUNK * 3]));
-        assert!(out.data(2, &vec![b'b'; CHUNK * 3]));
-        assert!(out.data(3, &vec![b'c'; CHUNK * 3]));
-
-        let t0 = Instant::now();
-        // Focused stream drains all 3 chunks immediately without pacing.
-        for _ in 0..3 {
-            let f = out.next_frame_at(t0).expect("focused stream unthrottled");
-            assert_eq!(u32::from_le_bytes(f[..4].try_into().unwrap()), 1);
-        }
-
-        // Each unfocused stream gets at most 1 chunk in this 250ms window.
-        let b1 = out.next_frame_at(t0).expect("first chunk for background stream 2");
-        assert_eq!(u32::from_le_bytes(b1[..4].try_into().unwrap()), 2);
-        let b2 = out.next_frame_at(t0 + Duration::from_millis(10)).expect("first chunk for background stream 3");
-        assert_eq!(u32::from_le_bytes(b2[..4].try_into().unwrap()), 3);
-
-        // Before 250ms elapses, both background streams are throttled.
-        assert!(out.next_frame_at(t0 + Duration::from_millis(200)).is_none());
-        assert!(out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL - Duration::from_millis(1)).is_none());
-
-        // Stream 2 becomes eligible again at t0 + 250ms, while stream 3 waits until t0 + 260ms.
-        let b1_next = out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL).expect("stream 2 paced chunk");
-        assert_eq!(u32::from_le_bytes(b1_next[..4].try_into().unwrap()), 2);
-        assert!(out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL).is_none());
-
-        let b2_next =
-            out.next_frame_at(t0 + BACKGROUND_DEGRADED_INTERVAL + Duration::from_millis(10)).expect("stream 3 paced");
-        assert_eq!(u32::from_le_bytes(b2_next[..4].try_into().unwrap()), 3);
-
-        // If paced background chatter fills past MAX_PENDING, the backlog naturally coalesces.
-        assert!(!out.data(2, &vec![b'z'; MAX_PENDING]));
-        assert_eq!(out.queued(2), 0);
-    }
-
-    #[test]
-    fn healthy_link_delivers_background_streams_unthrottled() {
-        let mut out = Outbox::default();
-        out.open(1);
-        out.open(2);
-        out.set_link_health(LinkHealth { rtt_ms: 25, loss_bps: 0, degraded: false });
-
-        assert!(out.data(1, &vec![b'a'; CHUNK * 4]));
-        assert!(out.data(2, &vec![b'b'; CHUNK * 4]));
-
-        let t0 = Instant::now();
-        let mut count = 0usize;
-        while out.next_frame_at(t0).is_some() {
-            count += 1;
-        }
-        assert_eq!(count, 8, "all background chunks must drain without pacing when degraded == false");
-
-        // Recovering from degraded -> healthy immediately releases throttled chunks.
-        out.set_link_health(LinkHealth { rtt_ms: 200, loss_bps: 0, degraded: true });
-        assert!(out.data(1, &vec![b'x'; CHUNK * 3]));
-        let t1 = t0 + BACKGROUND_DEGRADED_INTERVAL;
-        assert!(out.next_frame_at(t1).is_some());
-        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_none(), "throttled while degraded");
-
-        out.set_link_health(LinkHealth { rtt_ms: 30, loss_bps: 0, degraded: false });
-        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_some());
-        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_some());
-        assert!(out.next_frame_at(t1 + Duration::from_millis(5)).is_none());
-    }
-
-    #[test]
-    fn pty_state_drains_in_order_after_attach_reply_and_preceding_data() {
-        let mut out = Outbox::default();
-        out.open_paused(1);
-        out.data(1, b"paint");
-        out.pty_state(1, 3, 0);
-        // Must not emit PTY_STATE while channel is paused ahead of attach reply.
-        assert!(out.next_frame().is_none());
-
-        out.control(encode(0, DATA, b"attach reply"));
-        out.resume(1);
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"attach reply");
-        let data = out.next_frame().unwrap();
-        assert_eq!((data[4], &data[HEADER..]), (DATA, b"paint".as_slice()));
-        let state = out.next_frame().unwrap();
-        assert_eq!(state[4], PTY_STATE);
-        assert_eq!(decode_pty_state(&state[HEADER..]), Some((3, 0)));
-
-        // Subsequent live output followed by PTY_STATE preserves DATA -> PTY_STATE ordering.
-        out.data(1, b"echo");
-        out.pty_state(1, 3, 5);
-        out.data(1, b"more");
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"echo");
-        let st = out.next_frame().unwrap();
-        assert_eq!(decode_pty_state(&st[HEADER..]), Some((3, 5)));
-        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"more");
-        assert!(out.next_frame().is_none());
-    }
-
-    #[test]
-    fn next_pace_deadline_reports_earliest_throttled_background_stream() {
-        let mut out = Outbox::default();
-        out.open(2);
-        out.open(3);
-        out.set_link_health(LinkHealth { rtt_ms: 200, loss_bps: 300, degraded: true });
-        assert!(out.next_pace_deadline().is_none());
-
-        out.data(2, &vec![b'b'; CHUNK * 2]);
-        out.data(3, &vec![b'c'; CHUNK * 2]);
-        let t0 = Instant::now();
-        assert!(out.next_frame_at(t0).is_some());
-        assert!(out.next_frame_at(t0 + Duration::from_millis(10)).is_some());
-        assert!(out.next_frame_at(t0 + Duration::from_millis(20)).is_none());
-        assert_eq!(out.next_pace_deadline(), Some(t0 + BACKGROUND_DEGRADED_INTERVAL));
-
-        out.set_link_health(LinkHealth { rtt_ms: 20, loss_bps: 0, degraded: false });
-        assert!(out.next_pace_deadline().is_none());
-    }
-}
+mod tests;

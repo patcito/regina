@@ -482,6 +482,11 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub focused: bool,
+    /// Viewer understands READY (kind 10), HISTORY (11) and HISTORY_END (12): the first
+    /// paint is the screen alone, READY follows it, then `history` lines arrive newest first.
+    #[arg(skip)]
+    #[serde(default)]
+    pub deferred_history: bool,
     /// Who is calling (`HC_TERMINAL_ID` inside a terminal): never itself.
     #[arg(skip)]
     #[serde(default)]
@@ -499,6 +504,9 @@ pub struct AttachResult {
     pub resize_notifications: bool,
     /// The entire attach path accepts AUTOMATIC_INPUT (kind 6). Absent means use DATA.
     pub automatic_input: bool,
+    /// The stream sends READY after the screen, then the history as HISTORY frames.
+    /// False or absent: the history is in the first paint and no READY comes.
+    pub deferred_history: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]

@@ -386,3 +386,73 @@ fn a_partial_restore_has_the_screen_and_only_the_history_asked_for() {
     bad[mid] ^= 1;
     assert!(Terminal::decode_from(&mut bad.as_slice(), &t.facts(), None).is_none());
 }
+
+#[test]
+fn history_rows_come_out_in_chunks_that_reassemble_newest_first() {
+    let mut t = Terminal::new(30, 4, 1 << 20);
+    for i in 0..20 {
+        t.write(format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 7 + 1).as_bytes());
+    }
+    t.write(&[b'w'; 45]); // one line soft-wrapped over two rows
+    t.write(b"\r\n\r\n\r\n\r\nprompt> ");
+    let lines = t.history_lines();
+    assert!(lines >= 21, "{lines}");
+    let whole = t.history_vt(0, lines);
+    assert!(whole.windows(9).any(|w| w == b"\x1b[38;5;1m"), "colors kept: {whole:?}");
+    let mut chunks = Vec::new();
+    let mut to = lines;
+    while to > 0 {
+        let from = to.saturating_sub(3);
+        chunks.push(t.history_vt(from, to)); // newest first
+        to = from;
+    }
+    let rows = |vt: &[u8]| {
+        let mut v = Terminal::new(30, lines as u16, 1 << 20);
+        v.write(vt);
+        v.screen_rows()
+    };
+    let mut joined = Vec::new();
+    for (i, chunk) in chunks.iter().rev().enumerate() {
+        if i > 0 {
+            joined.extend(b"\r\n");
+        }
+        joined.extend(chunk);
+    }
+    assert_eq!(rows(&joined), rows(&whole), "chunks prepend into the same rows");
+    let shown = rows(&whole);
+    assert_eq!(shown[0].trim_end(), "line 0");
+    assert_eq!(shown[20].trim_end(), "w".repeat(30), "a wrapped row is one row");
+    assert_eq!(shown[21].trim_end(), "w".repeat(15));
+    assert!(t.history_vt(lines, lines + 5).is_empty());
+    assert!(t.primary().is_none());
+
+    t.write(b"\x1b[?1049hFULL");
+    assert_eq!(t.history_lines(), lines, "a full-screen app hides the primary history, still there");
+    let primary = t.primary().unwrap();
+    assert!(!primary.alt_screen() && t.alt_screen());
+    assert_eq!(rows(&primary.history_vt(0, lines)), shown);
+}
+
+#[test]
+fn an_anchor_keeps_its_row_while_output_scrolls_and_is_lost_when_dropped() {
+    let mut t = Terminal::new(20, 3, 64 << 10);
+    for i in 0..10 {
+        t.write(format!("row {i}\r\n").as_bytes());
+    }
+    let top = t.history_lines();
+    let mut anchor = t.anchor(top - 1).unwrap();
+    let row = |t: &Terminal, y: u32| String::from_utf8_lossy(&t.history_vt(y, y + 1)).replace("\x1b[0m", "");
+    let marked = row(&t, top - 1);
+    t.write(b"more\r\nand more\r\n");
+    let now = anchor.history_row().unwrap();
+    assert_eq!(now, t.history_lines() - 3, "two rows scrolled in below it");
+    assert_eq!(row(&t, now), marked);
+    assert!(anchor.set(&t, 0));
+    assert_eq!(anchor.history_row(), Some(0));
+    for i in 0..50_000 {
+        t.write(format!("flood {i} {}\r\n", "y".repeat(15)).as_bytes());
+    }
+    assert_eq!(anchor.history_row(), None, "the scrollback limit dropped its row");
+    drop(t);
+    drop(anchor); // after its terminal: still fine
+}
