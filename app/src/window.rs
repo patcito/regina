@@ -2656,6 +2656,17 @@ impl AppWindow {
         }
     }
 
+    /// The go-to-folder prompt for a space: its machine, and where to start
+    /// (the focused terminal's folder, else the space's).
+    fn go_to_folder_spec(&self, space: &str) -> Value {
+        let folder = self.model.space(space).and_then(|p| {
+            let cwd = p.active_tab().and_then(|t| t.focused_pane()).and_then(|pane| self.model.address_of(&pane)).and_then(|a| self.cwds.get(&a).cloned());
+            cwd.or_else(|| Some(p.folder.clone()).filter(|f| !f.is_empty()))
+        });
+        json!({ "mod": "goto", "kind": "popup", "at": "top", "offset": 60, "width": 620, "height": 0.8,
+            "props": { "machine": self.machine_of(space), "folder": folder } })
+    }
+
     fn machine_of(&self, space: &str) -> Option<String> {
         self.model.space(space).and_then(|p| p.machine.clone())
     }
@@ -3419,6 +3430,30 @@ impl AppWindow {
                     }
                 };
                 self.answer(r);
+            }
+            "terminal.go_to_folder" => {
+                if let Some(folder) = Self::owned(a, "folder").filter(|f| !f.trim().is_empty()) {
+                    let place = Self::arg(a, "place").unwrap_or("tab");
+                    let r = match place {
+                        "right" => self.split(None, Axis::Row, None, Some(folder), window),
+                        "down" => self.split(None, Axis::Column, None, Some(folder), window),
+                        "tab" => self.new_tab(None, &folder_tab_name(&folder), Some(folder), None, None, true, window),
+                        other => return self.fail(format!("terminal.go_to_folder place is \"tab\", \"right\" or \"down\", not {other:?}")),
+                    };
+                    return self.answer(r);
+                }
+                if !person {
+                    return self.fail("terminal.go_to_folder needs folder");
+                }
+                // Once: a second press closes the prompt instead of stacking another.
+                if self.overlays.iter().any(|o| o.id == "goto") {
+                    self.close_overlay("goto", window, cx);
+                    return;
+                }
+                let Some(space) = self.model.active_space() else { return self.fail("no space yet: make one first (space.new)") };
+                let spec = self.go_to_folder_spec(&space.id.clone());
+                self.open_overlay("goto".into(), spec, window, cx);
+                return;
             }
             "terminal.keep" => {
                 let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
@@ -5402,11 +5437,16 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
     }
 }
 
+/// A go-to-folder tab is called after its folder's last part.
+fn folder_tab_name(folder: &str) -> String {
+    folder.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("shell").to_owned()
+}
+
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
-        "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
+        "terminal.open" | "terminal.keep" | "terminal.go_to_folder" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
     }
 }
@@ -7247,6 +7287,119 @@ mod tests {
     }
 
     #[test]
+    fn go_to_folder_asks_on_the_focused_spaces_machine() {
+        in_own_process("go_to_folder_prompt");
+    }
+
+    /// `terminal.go_to_folder` without a folder opens the `goto` prompt for
+    /// the person, on the shown space's machine and starting at the focused
+    /// terminal's folder; pressing it again closes it. Scripts must pass a
+    /// folder; one is opened as a terminal (here the offline core refuses it).
+    #[gpui::test]
+    fn go_to_folder_prompt(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("go_to_folder_prompt") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "board", "", json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("s1", "one", "/srv", crate::model::Tab::new("a", "a", "pa", "t1"));
+            this.model.add_space("s2", "two", "/home/me", crate::model::Tab::new("b", "b", "pb", "vps/t2"));
+            this.model.space_mut("s2").unwrap().machine = Some("vps".into());
+            this.cwds.insert("vps/t2".into(), "/var/www".into());
+            this.model.active = Some("s1".into());
+            this.sync(window, cx);
+        }));
+        let spec = cx.update(|_, cx| view.read_with(cx, |this, _| (this.go_to_folder_spec("s1"), this.go_to_folder_spec("s2"))));
+        assert_eq!(spec.0["mod"], "goto");
+        assert_eq!(spec.0["props"], json!({ "machine": null, "folder": "/srv" }), "no cwd yet: the space's folder");
+        assert_eq!(spec.1["props"], json!({ "machine": "vps", "folder": "/var/www" }), "the focused terminal's folder on its machine");
+
+        let open = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.read_with(cx, |this, _| this.overlays.iter().any(|o| o.id == "goto")));
+        let run = |args: serde_json::Value, person: bool, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.run_as("terminal.go_to_folder", args, person, window, cx)
+        }));
+        let script = run(json!({}), false, cx);
+        assert!(script["error"].as_str().is_some_and(|e| e.contains("needs folder")), "{script}");
+        assert!(!open(cx));
+        run(json!({}), true, cx);
+        assert!(open(cx), "the person is asked");
+        run(json!({}), true, cx);
+        assert!(!open(cx), "again: closed");
+        let bad = run(json!({ "folder": "/tmp", "place": "sideways" }), false, cx);
+        assert!(bad["error"].as_str().is_some_and(|e| e.contains("place")), "{bad}");
+        let opened = run(json!({ "folder": "/tmp" }), false, cx);
+        let error = opened["error"].as_str().unwrap_or_default();
+        assert!(!error.is_empty() && !error.contains("needs folder") && !error.contains("place"), "reaches the core: {opened}");
+        assert_eq!(super::folder_tab_name("/srv/api/"), "api");
+        assert_eq!(super::folder_tab_name("C:\\Users\\me"), "me");
+        assert_eq!(super::folder_tab_name("/"), "shell");
+    }
+
+    /// A picture of the Go to folder prompt listing this machine's /usr, to look at:
+    /// `HERDR_GOTO_SHOT=<file.png> cargo test -- --ignored go_to_folder_picture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn go_to_folder_picture() {
+        in_own_process("go_to_folder_shot");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn go_to_folder_shot() {
+        use gpui::{AppContext as _, size};
+        use serde_json::json;
+        if !running_alone("go_to_folder_shot") {
+            return;
+        }
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = gpui::HeadlessAppContext::with_platform(platform, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), json!({
+            "id": "root", "type": "block", "padding": 8, "content": { "tab": "active", "pane": { "gap": 6, "radius": 6, "border": { "color": "border" } } }
+        }).to_string()).unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(1000.), px(640.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                this.model.add_space("sp1", "", "/usr", crate::model::Tab::new("tb1", "", "p1", "t1"));
+                this.documents.entry(String::new()).or_default().available = true;
+                this.sync(window, cx);
+                let r = this.run_as("terminal.go_to_folder", json!({}), true, window, cx);
+                assert!(r.get("error").is_none(), "{r}");
+            });
+        }).unwrap();
+        // The listing runs `sh` off the UI thread.
+        for _ in 0..40 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let image = cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            window.render_to_image().unwrap()
+        }).unwrap();
+        if let Ok(path) = std::env::var("HERDR_GOTO_SHOT") {
+            image.save(path).unwrap();
+        }
+    }
+
+    #[test]
     fn new_tabs_without_focus_leave_the_shown_tab() {
         in_own_process("tab_new_without_focus");
     }
@@ -8282,7 +8435,7 @@ export default class Probe extends View { render() { return div().child("probe")
             assert!(!super::needs_model_pane(name, &json!({"pane": "explicit-pane"})), "{name}");
         }
         assert!(super::needs_model_pane("pane.go", &json!({"pane": "explicit-pane"})));
-        for name in ["terminal.open", "terminal.keep"] {
+        for name in ["terminal.open", "terminal.keep", "terminal.go_to_folder"] {
             for place in ["right", "down"] {
                 assert!(super::needs_model_pane(name, &json!({"place": place})), "{name} {place}");
             }

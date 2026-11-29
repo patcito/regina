@@ -32,19 +32,21 @@ pub const DEFAULTS: &str = include_str!("../defaults/keys.json");
 #[cfg(target_os = "macos")]
 pub const DEFAULTS: &str = include_str!("../defaults/keys.macos.json");
 
-// Exact originals from release tags, deduplicated across v0.1.4–v0.1.15.
+// Exact originals from release tags, deduplicated across v0.1.4–v0.1.18.
 // Keep these when defaults change: only untouched shipped files may migrate.
 #[cfg(any(not(target_os = "macos"), test))]
 const SHIPPED_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.json"),
     include_str!("keys/shipped/v0.1.5-keys.json"),
     include_str!("keys/shipped/v0.1.12-keys.json"),
+    include_str!("keys/shipped/v0.1.18-keys.json"),
 ];
 #[cfg(any(target_os = "macos", test))]
 const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.macos.json"),
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.15-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.18-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -426,6 +428,19 @@ mod tests {
     fn shipped_keys_load() {
         for keys in [include_str!("../defaults/keys.json"), include_str!("../defaults/keys.macos.json")] {
             assert_eq!(super::parse(keys).err(), None);
+        }
+    }
+
+    #[test]
+    fn go_to_folder_has_shift_g_on_every_system() {
+        for (keys, key) in [(include_str!("../defaults/keys.json"), "ctrl-shift-g"), (include_str!("../defaults/keys.macos.json"), "cmd-shift-g")] {
+            let global: serde_json::Value = serde_json::from_str(keys).unwrap();
+            assert_eq!(global["global"][key], "terminal.go_to_folder", "{key}");
+        }
+        // An untouched v0.1.18 file upgrades to the new key.
+        for shipped in [include_str!("keys/shipped/v0.1.18-keys.json"), include_str!("keys/shipped/v0.1.18-keys.macos.json")] {
+            assert!(super::SHIPPED_KEYS.contains(&shipped) || super::SHIPPED_MACOS_KEYS.contains(&shipped));
+            assert!(!shipped.contains("terminal.go_to_folder"));
         }
     }
 }

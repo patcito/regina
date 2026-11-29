@@ -70,6 +70,11 @@ including when `--argv` supplies a program. Without `--folder`, it follows the
 focused terminal's folder. If an inherited local folder was deleted, new spaces,
 tabs and splits retry in that machine's home. An explicit invalid folder
 still fails.
+`terminal.go_to_folder --folder /srv/api` opens a new terminal tab in that
+folder on the focused space's machine (`--place right|down` splits instead).
+Without `--folder` it is the person's Go to folder prompt (Ctrl+Shift+G,
+Cmd+Shift+G on macOS), which lists that machine's folders as they type; from
+`do` it needs `--folder`.
 `hc machine ls` lists machines. Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 

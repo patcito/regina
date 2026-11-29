@@ -652,6 +652,11 @@ The main ones:
   children with a pane or `herdr.space` label.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
+  `terminal.go_to_folder {folder?, place?}` (Ctrl+Shift+G, Cmd+Shift+G on macOS, and Go to
+  folder… in the palette: a new terminal in `folder` on the focused space's machine, as a
+  tab by default or right/down; without `folder` it asks the person with the `goto` mod,
+  which lists that machine's folders as they type, remote ones through herdr-core too,
+  starting at the focused terminal's folder; Tab completes, Enter opens; scripts must pass `folder`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
   pane or `herdr.space` label; core still applies parent-lifetime rules),
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
@@ -957,6 +962,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   mod showing it, including images that were missing or invalid on first load.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
+  `goto` (Go to folder: props `{machine, folder}`, lists folders with `exec(..., { on })`),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts), and `worktree`
   (git worktrees as spaces: the space menu's and the + menu's New worktree,
