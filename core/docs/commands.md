@@ -18,6 +18,8 @@ Terminals
   ls                          list live terminals (--all: finished too)
                               --table prints a table even when piped
   get <t>                     show one terminal and who views it
+                              (--methods: its API and events,
+                              --process: child, foreground, process tree, or its exit)
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
                               (--format ansi|html: with its colors)
@@ -56,6 +58,7 @@ More
   whoami [--on m]             who you are, the core you reach, and how
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
+  call <method> [json]        send any API method, print its result
 
 <t> is an address like t7 or t1b, or a name. In a terminal, attach, read, get,
 kill, rm, wait and interrupt pick one when it's left out.
@@ -92,6 +95,22 @@ Options:
       --observe            Watch only: never type or resize
       --history <HISTORY>  Scrollback lines to show first (main screen only) [default: 0]
   -h, --help               Print help
+```
+
+## hc call
+
+```text
+Send one API call and print its result: hc call terminal.process '{"terminal":"t1"}'
+
+Usage: hc call [OPTIONS] <METHOD> [PARAMS]
+
+Arguments:
+  <METHOD>  The method, as `hc schema` names it
+  [PARAMS]  Its params as one JSON object (default `{}`)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## hc clients
@@ -231,7 +250,7 @@ Options:
 ## hc get
 
 ```text
-Show one terminal
+Show one terminal (--methods: what it can do; --process: what runs in it)
 
 Usage: hc get [OPTIONS] [TERMINAL]
 
@@ -239,8 +258,10 @@ Arguments:
   [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --json     JSON output even in a terminal
+      --methods  Its own API instead: the methods that act on it and the events it emits
+      --process  What runs in it instead: child, foreground program, process tree, or how it ended
+  -h, --help     Print help
 ```
 
 ## hc interrupt

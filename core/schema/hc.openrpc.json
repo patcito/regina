@@ -144,6 +144,39 @@
         ],
         "type": "object"
       },
+      "DescribeResult": {
+        "description": "What a terminal can do and tell: its own API.",
+        "properties": {
+          "events": {
+            "description": "Every event type a terminal emits (schema/README.md, Events).",
+            "items": {
+              "$ref": "#/components/schemas/EventInfo"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "What it is: `terminal`.",
+            "type": "string"
+          },
+          "methods": {
+            "description": "Every method that acts on a terminal (its `terminal` param names it).",
+            "items": {
+              "$ref": "#/components/schemas/MethodInfo"
+            },
+            "type": "array"
+          },
+          "terminal": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "terminal",
+          "kind",
+          "methods",
+          "events"
+        ],
+        "type": "object"
+      },
       "Display": {
         "description": "What a viewer's own terminal looks like, reported by the client.",
         "properties": {
@@ -233,6 +266,21 @@
       "Empty": {
         "type": "object"
       },
+      "EventInfo": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "description"
+        ],
+        "type": "object"
+      },
       "ExecResult": {
         "properties": {
           "code": {
@@ -281,6 +329,40 @@
           "timed_out",
           "ms"
         ],
+        "type": "object"
+      },
+      "ExitInfo": {
+        "properties": {
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "finished_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "exited, killed, server_stop, ... (as the terminal record's `reason`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signal": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "FileReadResult": {
@@ -915,6 +997,21 @@
         ],
         "type": "object"
       },
+      "MethodInfo": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description"
+        ],
+        "type": "object"
+      },
       "PortsResult": {
         "properties": {
           "ports": {
@@ -927,6 +1024,76 @@
         },
         "required": [
           "ports"
+        ],
+        "type": "object"
+      },
+      "ProcessNode": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "pid": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "ppid": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "ppid",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ProcessResult": {
+        "description": "What runs in a terminal: its child (usually the shell), the foreground\nprogram, and the tree beneath the child; or how it ended.",
+        "properties": {
+          "child": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Foreground"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The process the terminal started (null once ended or while lost)."
+          },
+          "exit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExitInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Once finished: how it ended."
+          },
+          "foreground": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Foreground"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The foreground process group's leader (`vim` in a shell), as `terminal.get` has it."
+          },
+          "tree": {
+            "description": "The child and every process beneath it, parents first (empty on Windows).",
+            "items": {
+              "$ref": "#/components/schemas/ProcessNode"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tree"
         ],
         "type": "object"
       },
@@ -2851,6 +3018,106 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/TerminalInfo"
+        }
+      }
+    },
+    {
+      "description": "A terminal's own API: the methods that act on it and the events it emits.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        }
+      ],
+      "name": "terminal.describe",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling; a parent looking at its child has seen its news.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling; a parent looking at its child has seen its news.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DescribeResult"
+        }
+      }
+    },
+    {
+      "description": "What runs in it: the child it started (often a shell), the foreground program, and the process tree beneath the child; how it ended once finished.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        }
+      ],
+      "name": "terminal.process",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling; a parent looking at its child has seen its news.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling; a parent looking at its child has seen its news.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProcessResult"
         }
       }
     },

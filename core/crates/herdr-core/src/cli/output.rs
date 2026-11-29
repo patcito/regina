@@ -361,6 +361,54 @@ pub(super) fn describe(t: &Value) -> String {
     description
 }
 
+/// `get --methods`: one line per method, then the events.
+pub(super) fn describe_api(r: &Value) -> String {
+    let rows = |key: &str, name: &str| -> Vec<String> {
+        let items = r[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        items
+            .iter()
+            .map(|m| format!("  {:<20} {}", m[name].as_str().unwrap_or("?"), m["description"].as_str().unwrap_or("")))
+            .collect()
+    };
+    let (methods, events) = (rows("methods", "name"), rows("events", "type"));
+    format!(
+        "{} ({})\nmethods (hc call <method> '{{\"terminal\":\"{}\"}}'):\n{}\nevents (hc events --terminal {}):\n{}",
+        r["terminal"].as_str().unwrap_or("?"),
+        r["kind"].as_str().unwrap_or("?"),
+        r["terminal"].as_str().unwrap_or("?"),
+        methods.join("\n"),
+        r["terminal"].as_str().unwrap_or("?"),
+        events.join("\n"),
+    )
+}
+
+/// `get --process`: child, foreground, the tree; or how it ended.
+pub(super) fn describe_process(r: &Value) -> String {
+    if let Some(exit) = r.get("exit").filter(|e| !e.is_null()) {
+        let how = match (exit["exit_code"].as_i64(), exit["signal"].as_i64()) {
+            (Some(code), _) => format!("exit {code}"),
+            (_, Some(signal)) => format!("signal {signal}"),
+            _ => "no exit code".into(),
+        };
+        return format!("ended: {} ({how})", exit["reason"].as_str().unwrap_or("?"));
+    }
+    let one = |p: &Value| match p["pid"].as_i64() {
+        Some(pid) => {
+            format!("{} (pid {pid}) in {}", p["name"].as_str().unwrap_or("?"), p["cwd"].as_str().unwrap_or("?"))
+        }
+        None => "-".into(),
+    };
+    let mut out = format!("child: {}\nforeground: {}", one(&r["child"]), one(&r["foreground"]));
+    let tree = r["tree"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !tree.is_empty() {
+        out.push_str("\ntree:");
+        for p in tree {
+            out.push_str(&format!("\n  {} {} (parent {})", p["pid"], p["name"].as_str().unwrap_or("?"), p["ppid"]));
+        }
+    }
+    out
+}
+
 /// An exec's output as the program wrote it, then its exit code as ours.
 pub(super) fn exec_out(r: &Value) -> ! {
     use std::io::Write;

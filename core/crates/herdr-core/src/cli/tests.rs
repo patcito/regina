@@ -111,6 +111,25 @@ fn get_and_clients_name_each_viewer_for_people() {
 }
 
 #[test]
+fn get_methods_and_process_read_for_people() {
+    let api = json!({"terminal": "t1", "kind": "terminal",
+        "methods": [{"name": "terminal.process", "description": "What runs in it."}],
+        "events": [{"type": "size", "description": "its size changed"}]});
+    assert_eq!(
+        describe_api(&api),
+        "t1 (terminal)\nmethods (hc call <method> '{\"terminal\":\"t1\"}'):\n  terminal.process     What runs in it.\nevents (hc events --terminal t1):\n  size                 its size changed"
+    );
+    let live = json!({"child": {"pid": 7, "name": "zsh", "cwd": "/w"}, "foreground": {"pid": 9, "name": "nvim", "cwd": "/w"},
+        "tree": [{"pid": 7, "ppid": 1, "name": "zsh"}, {"pid": 9, "ppid": 7, "name": "nvim"}], "exit": null});
+    assert_eq!(
+        describe_process(&live),
+        "child: zsh (pid 7) in /w\nforeground: nvim (pid 9) in /w\ntree:\n  7 zsh (parent 1)\n  9 nvim (parent 7)"
+    );
+    let ended = json!({"child": null, "tree": [], "exit": {"reason": "exited", "exit_code": 3, "signal": null}});
+    assert_eq!(describe_process(&ended), "ended: exited (exit 3)");
+}
+
+#[test]
 fn every_api_method_has_a_command_or_is_api_only() {
     Cli::command().debug_assert();
     for method in crate::api::METHOD_NAMES {
