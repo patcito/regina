@@ -93,3 +93,19 @@ fn ports_of_a_finished_terminal_is_an_error() {
     let (_, err) = s.err(&["ports", &t]);
     assert_eq!(err["error"]["kind"], "finished", "{err}");
 }
+
+#[test]
+fn a_terminal_that_ends_reports_its_ports_as_removed() {
+    let mut s = Session::new();
+    s.env.push(("HC_PORTS_MS".into(), "300".into()));
+    s.json(&["server", "status"]);
+    let mut conn = s.connect();
+    conn.call(1, "events.subscribe", json!({}));
+    let argv = listener(&s.root);
+    let t = run(&s, &argv.iter().map(String::as_str).collect::<Vec<_>>());
+    let port = port_in(&s.root);
+    next_event(&mut conn, |m| m["params"]["type"] == "ports" && has(&m["params"]["data"]["added"], port));
+    s.json(&["kill", &t]); // well inside one look: the terminal is gone by the next
+    let gone = next_event(&mut conn, |m| m["params"]["type"] == "ports" && has(&m["params"]["data"]["removed"], port));
+    assert_eq!(gone["params"]["terminal"], t.as_str());
+}

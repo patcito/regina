@@ -14,7 +14,7 @@ use crate::sweep::Group;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -112,28 +112,45 @@ pub fn changes(was: &[Listener], now: &[Listener]) -> (Vec<Listener>, Vec<Listen
     (added, removed)
 }
 
+/// Terminals that listened at the last look and are no longer live, with
+/// what they listened on (all of it went with them); forgotten here.
+fn ended(known: &mut HashMap<u32, Vec<Listener>>, live: &HashSet<u32>) -> Vec<(u32, Vec<Listener>)> {
+    let gone: Vec<u32> = known.keys().filter(|id| !live.contains(id)).copied().collect();
+    gone.into_iter()
+        .filter_map(|id| known.remove(&id).map(|was| (id, was)))
+        .filter(|(_, was)| !was.is_empty())
+        .collect()
+}
+
 impl Core {
-    /// Emits `ports` when a live terminal's listening TCP sockets change,
-    /// while anyone subscribes. The first look after a quiet spell reports
-    /// what changed since the last look (at first: everything, as added).
+    /// Emits `ports` when a terminal's listening TCP sockets change, while
+    /// anyone subscribes; a terminal that ends reports all of its as removed.
+    /// The first look after a quiet spell reports what changed since the last
+    /// look (at first: everything, as added).
     pub async fn watch_ports(self: Arc<Self>) {
         let ms = std::env::var("HC_PORTS_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
         let mut known: HashMap<u32, Vec<Listener>> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let (watched, live) = {
-                let st = self.lock();
-                let live: Vec<(u32, crate::sweep::Group)> = st
+            let live: Vec<(u32, crate::sweep::Group)> = {
+                let mut st = self.lock();
+                if !self.watched(&st) {
+                    continue; // nobody to tell: nothing read, nothing copied
+                }
+                let live: Vec<_> = st
                     .reg
                     .terminals
                     .values()
                     .filter(|t| t.is_live())
                     .map(|t| (t.id(), (t.scope.clone().into_iter().collect(), t.pid.map(|p| p as i32))))
                     .collect();
-                (self.watched(&st), live)
+                let ids: HashSet<u32> = live.iter().map(|(id, _)| *id).collect();
+                for (id, was) in ended(&mut known, &ids) {
+                    self.emit(&mut st, "ports", id, json!({"ports": [], "added": [], "removed": was}));
+                }
+                live
             };
-            known.retain(|id, _| live.iter().any(|(l, _)| l == id));
-            if !watched || live.is_empty() {
+            if live.is_empty() {
                 continue;
             }
             let groups: Vec<_> = live.iter().map(|(_, g)| g.clone()).collect();
@@ -142,7 +159,8 @@ impl Core {
             for ((id, _), now) in live.iter().zip(scanned) {
                 let was = known.entry(*id).or_default();
                 let (added, removed) = changes(was, &now);
-                if (!added.is_empty() || !removed.is_empty()) && st.reg.terminals.get(id).is_some_and(|t| t.is_live()) {
+                // Ended meanwhile: its record still says what it listened on; the next look reports the rest.
+                if !added.is_empty() || !removed.is_empty() {
                     self.emit(&mut st, "ports", *id, json!({"ports": now, "added": added, "removed": removed}));
                 }
                 *was = now;
@@ -157,6 +175,27 @@ mod tests {
 
     fn l(port: u16, pid: i32) -> Listener {
         Listener { proto: "tcp".into(), address: "127.0.0.1".into(), port, pid, process: "x".into() }
+    }
+
+    #[test]
+    fn a_terminal_that_ended_reports_what_it_listened_on_once() {
+        let mut known = HashMap::from([(1, vec![l(80, 10)]), (2, vec![l(81, 11)]), (3, vec![])]);
+        let live = HashSet::from([2]);
+        assert_eq!(ended(&mut known, &live), vec![(1, vec![l(80, 10)])], "3 listened on nothing");
+        assert!(ended(&mut known, &live).is_empty(), "forgotten once reported");
+        assert!(known.contains_key(&2));
+    }
+
+    #[test]
+    fn finding_ended_terminals_is_linear_in_the_terminals() {
+        // A pass that searched the live list for each known terminal took
+        // seconds here; this must stay a hash lookup each.
+        let n = 50_000u32;
+        let mut known: HashMap<u32, Vec<Listener>> = (0..n).map(|id| (id, vec![l(1, 1)])).collect();
+        let live: HashSet<u32> = (1..n).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(ended(&mut known, &live).len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
     #[test]
