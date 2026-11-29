@@ -6,7 +6,18 @@
 # notes, and publish the 4 AUR packages.
 #
 # Usage:
-#   scripts/build-release-local.sh v0.1.23 [--upload] [--publish]
+#   scripts/build-release-local.sh v0.1.25 [--upload] [--publish] [--package-only]
+#
+# Under safewrap: the cargo builds run fine (set ZIG to the Zig 0.16.0 binary),
+# but makepkg cannot (safewrap hides /etc/makepkg.conf) and neither can docker,
+# so the script stops after the tarballs with a clear error. Then run it again
+# OUTSIDE safewrap with --package-only, which reuses the tarballs in dist/<tag>/
+# and only builds the Arch packages, uploads and publishes:
+#   safewrap env ZIG="$(mise where zig@0.16.0)/zig" scripts/build-release-local.sh v0.1.25
+#   scripts/build-release-local.sh v0.1.25 --package-only --publish
+#
+# The draft release is pinned to this checkout's HEAD (--target), so a later
+# merge to main cannot move the tag.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -18,10 +29,12 @@ TAG="$1"
 shift
 UPLOAD=0
 PUBLISH=0
+PACKAGE_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --upload) UPLOAD=1 ;;
     --publish) UPLOAD=1; PUBLISH=1 ;;
+    --package-only) PACKAGE_ONLY=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -34,6 +47,14 @@ mkdir -p "$OUT_DIR"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
+# core/scripts/package and app/scripts/package default TMPDIR to /var/tmp,
+# which does not exist inside safewrap. Fall back to our own stage dir.
+if [ -z "${TMPDIR:-}" ] && ! { [ -d /var/tmp ] && [ -w /var/tmp ]; }; then
+  export TMPDIR="$STAGE"
+fi
+
+# Builds the core and app tarballs into OUT_DIR (skipped with --package-only).
+build_tarballs() {
 # Resolve Zig 0.16.0 (needed by ghostty-vt and ghostty-sys; mise on vm-ft has
 # no global zig shim default).
 if [ -z "${ZIG:-}" ]; then
@@ -99,6 +120,16 @@ echo "==> Building herdr-app (${TAG}, linux-x86_64)"
   scripts/package
   cp dist/herdr-app-linux-x86_64.tar.gz "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz"
 )
+}
+
+if [ "$PACKAGE_ONLY" = 1 ]; then
+  for f in herdr-core-linux-x86_64.tar.gz herdr-app-linux-x86_64.tar.gz; do
+    test -s "${OUT_DIR}/${f}" || { echo "error: --package-only needs ${OUT_DIR}/${f} (build it first)" >&2; exit 1; }
+  done
+  echo "==> --package-only: reusing tarballs in ${OUT_DIR}"
+else
+  build_tarballs
+fi
 
 echo "==> Building Arch packages (regina-core, regina-app)"
 core_sha="$(sha256sum "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" | awk '{print $1}')"
@@ -114,21 +145,18 @@ sed -i "s/^sha256sums=.*/sha256sums=('${core_sha}')/" "${STAGE}/regina-core/PKGB
 cp "${ROOT}/packaging/arch/regina-app/PKGBUILD" "${ROOT}/packaging/arch/regina-app/herdr-app.desktop" "${STAGE}/regina-app/"
 cp "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" "${STAGE}/regina-app/"
 sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-app/PKGBUILD"
-python3 - "${STAGE}/regina-app/PKGBUILD" "$app_sha" "$desktop_sha" <<'PY'
-import pathlib, re, sys
-p = pathlib.Path(sys.argv[1])
-text = p.read_text()
-new = f"sha256sums=(\n  '{sys.argv[2]}'\n  '{sys.argv[3]}'\n)"
-updated, n = re.subn(r"sha256sums=\([^)]*\)", new, text, count=1, flags=re.S)
-assert n == 1, "failed to replace sha256sums in regina-app PKGBUILD"
-p.write_text(updated)
-PY
+sed -i "/^sha256sums=(/,/^)/c\\sha256sums=(\n  '${app_sha}'\n  '${desktop_sha}'\n)" "${STAGE}/regina-app/PKGBUILD"
+grep -q "^  '${app_sha}'$" "${STAGE}/regina-app/PKGBUILD" || { echo "failed to replace sha256sums in regina-app PKGBUILD" >&2; exit 1; }
 
-if command -v makepkg >/dev/null 2>&1; then
+if command -v makepkg >/dev/null 2>&1 && [ -r /etc/makepkg.conf ]; then
   for pkg in regina-core regina-app; do
     (cd "${STAGE}/${pkg}" && makepkg -f --noconfirm --nodeps)
     cp "${STAGE}/${pkg}"/*.pkg.tar.zst "${OUT_DIR}/"
   done
+elif ! docker info >/dev/null 2>&1; then
+  echo "error: cannot build Arch packages here: makepkg needs /etc/makepkg.conf and docker is unavailable." >&2
+  echo "Under safewrap this is expected: rerun outside safewrap with: $0 ${TAG} --package-only [--upload|--publish]" >&2
+  exit 1
 else
   docker run --rm \
     -v "${STAGE}:/work/stage" \
@@ -162,7 +190,7 @@ if [ "$UPLOAD" = 1 ]; then
     if gh release view "$TAG" >/dev/null 2>&1; then
       gh release upload "$TAG" "${assets[@]}" --clobber
     else
-      gh release create "$TAG" "${assets[@]}" --draft --title "Regina ${TAG}" --notes "Built on vm-ft; pending release.yml publish."
+      gh release create "$TAG" "${assets[@]}" --draft --target "$(git rev-parse HEAD)" --title "Regina ${TAG}" --notes "Built on vm-ft; pending release.yml publish."
     fi
   )
 fi
