@@ -158,6 +158,7 @@ if [ "$UPLOAD" = 1 ]; then
   )
   (
     cd "$ROOT"
+    export GH_REPO="${GH_REPO:-patcito/regina}"
     if gh release view "$TAG" >/dev/null 2>&1; then
       gh release upload "$TAG" "${assets[@]}" --clobber
     else
@@ -168,5 +169,5 @@ fi
 
 if [ "$PUBLISH" = 1 ]; then
   echo "==> Triggering publishing-only release.yml for ${TAG}"
-  (cd "$ROOT" && gh workflow run release.yml -f tag="$TAG" -f publish_aur=true)
+  (cd "$ROOT" && GH_REPO="${GH_REPO:-patcito/regina}" gh workflow run release.yml -f tag="$TAG" -f publish_aur=true)
 fi
