@@ -16,6 +16,7 @@ mod kept;
 pub mod keys;
 pub mod locale;
 pub mod machines;
+pub mod names;
 pub mod notes;
 pub mod paths;
 pub mod picker;

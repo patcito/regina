@@ -1910,6 +1910,15 @@
           }
         },
         {
+          "description": "Without `name`: make one up (`drifting-cedar`) that no terminal here has.",
+          "name": "auto_name",
+          "required": false,
+          "schema": {
+            "description": "Without `name`: make one up (`drifting-cedar`) that no terminal here has.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal).",
           "name": "caller",
           "required": false,
@@ -2450,6 +2459,74 @@
             },
             "description": "Labels to set, key=value; `key=` removes one.",
             "type": "object"
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Terminal"
+        }
+      }
+    },
+    {
+      "description": "Give a live terminal a new name, unique among live terminals. Its id never changes; a `name` event tells subscribers.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "name_taken"
+          },
+          "message": "name_taken"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.rename",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Its new name, unique among live terminals: 1-32 of a-z 0-9 - _ .",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "Its new name, unique among live terminals: 1-32 of a-z 0-9 - _ .",
+            "type": "string"
           }
         },
         {
@@ -4184,7 +4261,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, name, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,

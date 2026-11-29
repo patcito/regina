@@ -24,6 +24,7 @@ Terminals
   kill <t>                    end its program
   rm <t>                      remove a finished terminal
   label <t> k=v...            set labels
+  rename <t> <name>           rename a live terminal (run --auto-name: made-up name)
   keep <t> [--off]            recover lost terminals in place (also run --keep)
                               signal death recovers too; streams end on loss, reattach
 
@@ -496,6 +497,22 @@ Options:
   -h, --help             Print help
 ```
 
+## hc rename
+
+```text
+Give a live terminal a new name
+
+Usage: hc rename [OPTIONS] <TERMINAL> <NAME>
+
+Arguments:
+  <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
+  <NAME>      Its new name, unique among live terminals: 1-32 of a-z 0-9 - _ 
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
 ## hc rm
 
 ```text
@@ -524,6 +541,7 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --name <NAME>        Name, unique among live terminals: 1-32 of a-z 0-9 - _ 
+      --auto-name          Without `name`: make one up (`drifting-cedar`) that no terminal here has
       --cwd <CWD>          Working directory (default: where hc runs; through the API, the core's; with --on, that machine's home)
       --on <MACHINE>       Run it on another machine (see `hc machine ls`); its address is `machine/t7`
       --label <K=V>        Labels, key=value (repeatable)

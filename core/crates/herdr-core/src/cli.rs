@@ -55,6 +55,8 @@ enum Cmd {
     Rm(TerminalParams),
     /// Set labels (key=value; key= removes).
     Label(LabelParams),
+    /// Give a live terminal a new name.
+    Rename(crate::api::RenameParams),
     /// Keep a live terminal after loss (--off disables).
     Keep(crate::api::KeepParams),
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
@@ -473,6 +475,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = describe(&r);
             Out { json: r, human }
         }
+        Cmd::Rename(p) => {
+            let r = call("terminal.rename", to(&p))?;
+            let human = describe(&r);
+            Out { json: r, human }
+        }
         Cmd::Label(p) => {
             let r = call("terminal.label", to(&p))?;
             let human = describe(&r);
@@ -865,6 +872,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("kill", "terminal.kill"),
     ("rm", "terminal.rm"),
     ("label", "terminal.label"),
+    ("rename", "terminal.rename"),
     ("keep", "terminal.keep"),
     ("send", "terminal.send"),
     ("wait", "terminal.wait"),

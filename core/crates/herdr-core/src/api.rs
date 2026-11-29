@@ -106,6 +106,9 @@ methods! { Ctx<'_>;
     "terminal.label" => terminal_label, LabelParams => Public,
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable"];
+    "terminal.rename" => terminal_rename, RenameParams => Public,
+        "Give a live terminal a new name, unique among live terminals. Its id never changes; a `name` event tells subscribers.",
+        errors ["not_found", "machine_unknown", "invalid_params", "name_taken", "unavailable"];
     "terminal.read" => terminal_read, ReadParams => ReadResult,
         "The screen plus `lines` of history, live or finished, as text, ANSI or HTML (`format`).",
         errors ["not_found", "machine_unknown"];
@@ -161,7 +164,7 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, name, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
@@ -410,6 +413,21 @@ async fn terminal_label(core: Ctx<'_>, p: LabelParams) -> Result<Public, RpcErro
     result
 }
 
+async fn terminal_rename(core: Ctx<'_>, p: RenameParams) -> Result<Public, RpcError> {
+    let id = resolve(core, &p.terminal)?;
+    {
+        let mut st = core.lock();
+        let was = st.reg.terminals.get(&id).cloned();
+        st.reg.rename(id, &p.name)?;
+        if was.as_ref().and_then(|t| t.name.as_deref()) != Some(p.name.as_str()) {
+            core.save(&st);
+            core.emit_from(&mut st, "name", id, json!({"name": p.name}), was.as_ref());
+        }
+    }
+    let result = record(core, id).map(Public);
+    core.flush_saved().await?;
+    result
+}
 async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult, RpcError> {
     let Some(conn) = core.conn else {
         return Err(RpcError::new(

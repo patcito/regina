@@ -240,17 +240,21 @@ pub struct NewTerminal {
     pub identity: String,
 }
 
+fn name_taken(name: &str) -> RpcError {
+    RpcError::new(
+        "name_taken",
+        format!("a live terminal is already named {name:?}"),
+        "pick another name, or kill the one holding it",
+    )
+}
+
 impl Registry {
     /// Validates and records a new live terminal (pid set once the holder spawned it).
     pub fn create(&mut self, new: NewTerminal, now_ms: u64) -> Result<u32, RpcError> {
         if let Some(name) = &new.name {
             crate::addr::check_name(name)?;
             if self.live_named(name).is_some() {
-                return Err(RpcError::new(
-                    "name_taken",
-                    format!("a live terminal is already named {name:?}"),
-                    "pick another name, or kill the one holding it",
-                ));
+                return Err(name_taken(name));
             }
         }
         for key in new.labels.keys() {
@@ -393,6 +397,25 @@ impl Registry {
             }
         }
         Ok(())
+    }
+
+    /// Gives a live terminal another name, unique among live terminals.
+    pub fn rename(&mut self, id: u32, name: &str) -> Result<(), RpcError> {
+        crate::addr::check_name(name)?;
+        if self.live_named(name).is_some_and(|t| t.id() != id) {
+            return Err(name_taken(name));
+        }
+        let t = self.terminals.get_mut(&id).expect("resolved id");
+        if !t.is_live() {
+            return Err(RpcError::invalid_params("only live terminals can be renamed"));
+        }
+        t.name = Some(name.into());
+        Ok(())
+    }
+
+    /// A made-up name (`drifting-cedar`) that no terminal here has, live or finished.
+    pub fn auto_name(&self) -> String {
+        crate::names::auto(crate::names::seed(), |n| self.terminals.values().any(|t| t.name.as_deref() == Some(n)))
     }
 
     /// Finished terminals past retention, for the caller to remove.
@@ -541,6 +564,22 @@ mod tests {
         r.terminals.get_mut(&child).unwrap().seen = 0;
         r.finish(parent, Some(0), None, "exited", 0);
         assert!(r.expired(RETAIN_MS + 10).contains(&child));
+    }
+
+    #[test]
+    fn a_live_terminal_is_renamed_to_a_name_no_other_live_one_holds() {
+        let mut r = Registry::default();
+        let a = r.create(new(Some("a")), 0).unwrap();
+        let b = r.create(new(None), 0).unwrap();
+        assert_eq!(r.rename(b, "a").unwrap_err().kind, "name_taken");
+        assert_eq!(r.rename(b, "t9").unwrap_err().kind, "invalid_params");
+        r.rename(a, "a").unwrap(); // its own name: nothing changes
+        r.rename(b, "demo").unwrap();
+        assert_eq!(r.resolve("demo").unwrap(), b);
+        r.finish(b, Some(0), None, "exited", 1);
+        assert_eq!(r.rename(b, "again").unwrap_err().kind, "invalid_params", "finished");
+        let auto = r.auto_name();
+        assert!(auto.contains('-') && !["a", "demo"].contains(&auto.as_str()));
     }
 
     #[test]

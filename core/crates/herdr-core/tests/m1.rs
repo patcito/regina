@@ -876,3 +876,28 @@ fn an_hc_on_a_relative_path_is_resolved_from_the_terminal_folder() {
     assert!(out.lines().any(|line| line == "bin/hc" || found.to_str() == Some(line)), "{out}");
     assert!(out.lines().any(|line| line == format!("PATH={path}")), "{out}");
 }
+
+#[test]
+fn a_live_terminal_is_renamed_subscribers_hear_it_and_runs_can_get_made_up_names() {
+    let s = Session::new();
+    let t = run(&s, &["--name", "worker", "sleep", "100"]);
+    let mut events = s.connect();
+    events.call(1, "events.subscribe", serde_json::json!({}));
+    let r = s.json(&["rename", "worker", "demo"]);
+    assert_eq!((r["address"].as_str(), r["name"].as_str()), (Some(t.as_str()), Some("demo")));
+    let event = next_event(&mut events, |m| m["params"]["type"] == "name");
+    assert_eq!((&event["params"]["terminal"], &event["params"]["data"]["name"]), (&t.as_str().into(), &"demo".into()));
+    assert_eq!(get(&s, "demo")["address"], t.as_str());
+    assert_eq!(s.err(&["get", "worker"]).1["error"]["kind"], "not_found", "the old name is gone");
+
+    let other = run(&s, &["sleep", "100"]);
+    assert_eq!(s.err(&["rename", &other, "demo"]).1["error"]["kind"], "name_taken");
+    let made_up: Vec<String> = (0..3)
+        .map(|_| s.json(&["run", "--bg", "--auto-name", "sleep", "100"])["name"].as_str().unwrap().to_string())
+        .collect();
+    for name in &made_up {
+        assert!(name.split('-').count() == 2, "adjective-noun: {name}");
+    }
+    assert!(made_up[0] != made_up[1] && made_up[1] != made_up[2] && made_up[0] != made_up[2], "{made_up:?}");
+    assert!(get(&s, &other)["name"].is_null(), "without --auto-name, no name as before");
+}

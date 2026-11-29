@@ -139,6 +139,7 @@ pub(super) async fn start(
             })?
             .instance
             .clone();
+        let name = if p.auto_name && p.name.is_none() { Some(st.reg.auto_name()) } else { p.name };
         let new = NewTerminal {
             template,
             die_with_parent: parent.is_some() && !p.outlive_parent,
@@ -146,7 +147,7 @@ pub(super) async fn start(
             notify: !p.no_notify,
             rm: p.rm,
             keep: p.keep,
-            name: p.name,
+            name,
             labels: labels(&p.labels),
             argv: p.argv.clone(),
             cwd: cwd.clone(),

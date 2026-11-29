@@ -11,6 +11,7 @@ pub(super) fn flags_after_task(paths: &Paths, p: RunParams) -> Result<(RunParams
     let merged = RunParams {
         argv: q.argv,
         name: q.name.or(p.name),
+        auto_name: p.auto_name || q.auto_name,
         cwd: q.cwd.or(p.cwd),
         on: q.on.or(p.on),
         labels: [p.labels, q.labels].concat(),
