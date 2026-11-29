@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+mod lazy;
+pub use lazy::LazyBuf;
+
 pub const HEADER: usize = 9;
 pub const MAX_PAYLOAD: usize = 16 << 20;
 
@@ -540,6 +543,13 @@ impl Outbox {
         true
     }
 
+    /// Bytes of buffer this outbox holds now, sent or not.
+    pub fn held(&self) -> usize {
+        self.control.capacity() * size_of::<Vec<u8>>()
+            + self.control.iter().map(Vec::capacity).sum::<usize>()
+            + self.streams.values().map(|s| s.pending.capacity()).sum::<usize>()
+    }
+
     pub fn queued(&self, channel: u32) -> usize {
         self.streams.get(&channel).map_or(0, |s| s.pending.len())
     }
@@ -570,6 +580,9 @@ impl Outbox {
     pub(crate) fn next_frame_at(&mut self, now: Instant) -> Option<Vec<u8>> {
         if let Some(frame) = self.control.pop_front() {
             self.control_bytes -= frame.len();
+            if self.control.is_empty() {
+                self.control = VecDeque::new();
+            }
             return Some(frame);
         }
         if let Some((&channel, _)) = self.streams.iter().find(|(_, s)| {
@@ -633,6 +646,10 @@ impl Outbox {
             s.last_sent = Some(now);
         }
         let chunk: Vec<u8> = s.pending.drain(..n).collect();
+        // Sent all it had (a first paint, a burst): an idle viewer keeps no buffer.
+        if s.pending.is_empty() {
+            s.pending = VecDeque::new();
+        }
         Some(encode(channel, DATA, &chunk))
     }
 }
@@ -640,6 +657,26 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewer_that_got_everything_holds_no_buffer_until_more_comes() {
+        let mut out = Outbox::default();
+        out.open(1);
+        out.control(encode(0, DATA, b"attach reply"));
+        out.data(1, &vec![b'p'; 200 << 10]); // a first paint with history
+        assert!(out.held() >= 200 << 10);
+        let mut sent = 0;
+        while let Some(frame) = out.next_frame() {
+            sent += frame.len();
+            out.credit(1, WINDOW);
+        }
+        assert!(sent > 200 << 10);
+        assert_eq!(out.held(), 0, "idle after its first paint");
+        out.data(1, b"more");
+        assert!(out.held() > 0);
+        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"more");
+        assert_eq!(out.held(), 0);
+    }
 
     #[test]
     fn resize_replaces_stalled_and_partially_sent_paints_atomically() {

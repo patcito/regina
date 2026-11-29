@@ -11,7 +11,8 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use wire::LazyBuf;
 
 tokio::task_local! {
     pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
@@ -37,7 +38,8 @@ pub(crate) async fn send_cancelled() -> RpcError {
     }
 }
 
-type Reader = BufReader<platform::AsyncRead>;
+/// Holds no read buffer while its connection is quiet.
+type Reader = LazyBuf<platform::AsyncRead>;
 type Writer = platform::AsyncWrite;
 
 pub fn serve() -> io::Result<()> {
@@ -240,7 +242,7 @@ fn hostname() -> String {
 /// A connection starts in plain mode (one JSON-RPC message per line);
 /// a successful `hello` with `framed: true` switches it to frames.
 async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Writer) -> io::Result<()> {
-    let mut read = BufReader::new(read);
+    let mut read = LazyBuf::new(read);
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
     let mut ahead = Vec::new(); // what came while an exec ran
@@ -424,7 +426,7 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let mut read = BufReader::new(read);
+    let mut read = LazyBuf::new(read);
     let mut line = String::new();
     loop {
         line.clear();
