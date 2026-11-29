@@ -8629,7 +8629,7 @@ export default class Probe extends View { render() { return div().child("probe")
             for i in 1..40 {
                 this.model.add_tab("sp1", crate::model::Tab::new(&format!("tb{i}"), "", &format!("p{i}"), &format!("t{i}")));
             }
-            this.model.select_tab("tb0");
+            this.model.select_tab("tb39");
             this.documents.entry(String::new()).or_default().available = true;
             this.sync(window, cx);
             this.run_as("tab.overview", json!({ "open": true }), true, window, cx);
@@ -8645,7 +8645,14 @@ export default class Probe extends View { render() { return div().child("probe")
             (o.selected.clone().unwrap(), card.top() >= view.top() && card.bottom() <= view.bottom(), card, view)
         }));
         draw(cx);
-        assert!(in_view(cx).1, "the shown tab starts in view: {:?}", in_view(cx));
+        draw(cx);
+        let (selected, shown, card, bounds) = in_view(cx);
+        assert_eq!(selected, "tb39");
+        assert!(shown, "opening reveals the active tab: card {card:?} view {bounds:?}");
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        draw(cx);
+        assert!(in_view(cx).1, "Home reveals the first tab: {:?}", in_view(cx));
         cx.simulate_keystrokes("end");
         draw(cx);
         draw(cx);

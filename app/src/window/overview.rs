@@ -264,7 +264,7 @@ impl AppWindow {
                         selected,
                         scroll: ScrollHandle::new(),
                         cards: Rc::default(),
-                        reveal: std::cell::Cell::new(false),
+                        reveal: std::cell::Cell::new(true),
                         _tick: tick,
                     });
                     // The keys are the overview's while it's open, not the terminal's.
@@ -520,10 +520,11 @@ impl AppWindow {
         let o = self.overview.as_ref()?;
         // The keys moved the selection: scroll it into view, from where the
         // cards were drawn last (this frame draws at the new offset).
-        if o.reveal.take()
+        if o.reveal.get()
             && let Some(sel) = o.selected.as_ref()
             && let Some(at) = o.cards.borrow().get(sel)
         {
+            o.reveal.set(false);
             let view = o.scroll.bounds();
             let offset = o.scroll.offset();
             let y = reveal(
@@ -536,6 +537,8 @@ impl AppWindow {
             );
             o.scroll.set_offset(point(offset.x, px(y)));
         }
+        // Only keep geometry from the last layout. The canvases refill it in prepaint.
+        o.cards.borrow_mut().clear();
         let card = self.overview_columns(viewport.width).1;
         let pic_h = card / self.tab_aspect();
         let home = home();
