@@ -1,0 +1,47 @@
+{
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "Regina",
+  "short_name": "Regina",
+  "id": "com.patcito.regina",
+  "start_url": "/",
+  "display": "standalone",
+  "icons": [
+    {
+      "src": "assets/icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "app": {
+    "id": "com.patcito.regina",
+    "name": "Regina"
+  },
+  "host": {
+    "ios": {
+      "minimumOS": "17.0",
+      "deviceFamily": [
+        "iphone",
+        "ipad"
+      ]
+    },
+    "android": {}
+  },
+  "deploy": {
+    "store": {
+      "ios": "0"
+    }
+  },
+  "variants": {
+    "dev": {
+      "idSuffix": ".dev",
+      "name": "Regina Dev"
+    }
+  },
+  "rust": {
+    "data": {
+      "crate": "regina-data",
+      "type": "regina_data::Regina"
+    }
+  }
+}

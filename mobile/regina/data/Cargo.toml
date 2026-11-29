@@ -1,0 +1,23 @@
+# Regina's data source: what app.contract's sources answer (Exact docs/reference.md,
+# "Rust data sources"). A member of the workspace Exact generates from app.json at
+# .exact/shells, which also holds the iOS and Android host crates that link it, so
+# libghostty-vt (through regina-vt) ends up in every host binary.
+[package]
+name = "regina-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+workspace = "../.exact/shells"
+
+[lib]
+name = "regina_data"
+crate-type = ["rlib"]
+
+[dependencies]
+exact-runner.workspace = true
+regina-vt = { path = "../../crates/regina-vt" }
+
+# build.rs writes the view's shapes as Rust structs (`contract rust`).
+[build-dependencies]
+contract.workspace = true

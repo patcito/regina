@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Fetches the Expo Exact SDK (https://github.com/expo/exact) at the pinned
+# commit into mobile/regina/.vendor/exact (gitignored, never committed) and
+# installs its JS dependencies. Every other mobile script runs Exact from there.
+#
+#   scripts/mobile/fetch-exact            # fetch (or move to) the pin, bun install
+#   scripts/mobile/fetch-exact --no-install
+#   scripts/mobile/fetch-exact --print-pin
+#
+# The pin lives in mobile/EXACT_SDK_PIN so a bump is a one-line, reviewable
+# change. EXACT_SDK_DIR overrides where the checkout goes.
+#
+# bun is run through safewrap when safewrap is on PATH (vm-ft rule); set
+# REGINA_NO_SAFEWRAP=1 to run it directly (CI, a Mac).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+APP_DIR="$ROOT/mobile/regina"
+PIN_FILE="$ROOT/mobile/EXACT_SDK_PIN"
+REPO_URL="${EXACT_SDK_REPO:-https://github.com/expo/exact.git}"
+DEST="${EXACT_SDK_DIR:-$ROOT/mobile/regina/.vendor/exact}"
+INSTALL=1
+
+die() { echo "fetch-exact: error: $*" >&2; exit 1; }
+
+PIN="$(sed -n 's/^\([0-9a-f]\{40\}\).*/\1/p' "$PIN_FILE" | head -1)"
+[ -n "$PIN" ] || die "$PIN_FILE must start with a full 40-character commit sha"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-install) INSTALL=0; shift ;;
+    --print-pin) echo "$PIN"; exit 0 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+command -v git >/dev/null || die "git is required"
+
+if [ -d "$DEST/.git" ] && [ "$(git -C "$DEST" rev-parse HEAD 2>/dev/null)" = "$PIN" ]; then
+  echo "exact sdk already at $PIN ($DEST)"
+else
+  mkdir -p "$DEST"
+  if [ ! -d "$DEST/.git" ]; then
+    git -C "$DEST" init -q
+    git -C "$DEST" remote add origin "$REPO_URL"
+  fi
+  echo "fetching expo/exact $PIN into $DEST"
+  git -C "$DEST" fetch -q --depth 1 origin "$PIN"
+  git -C "$DEST" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
+  if [ -f "$DEST/.gitmodules" ]; then
+    git -C "$DEST" submodule update -q --init --depth 1 --recursive
+  fi
+fi
+
+[ "$(git -C "$DEST" rev-parse HEAD)" = "$PIN" ] || die "checkout is not at $PIN"
+
+run_bun() { # <dir> <args...>: bun in <dir>, under safewrap where the machine has it
+  local dir="$1"; shift
+  if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null; then
+    (cd "$dir" && safewrap bun --no-env-file "$@")
+  else
+    (cd "$dir" && bun --no-env-file "$@")
+  fi
+}
+
+if [ "$INSTALL" = 1 ]; then
+  command -v bun >/dev/null || die "bun is required (https://bun.sh)"
+  run_bun "$DEST" install --frozen-lockfile
+  # The shim's seed is the SDK's path relative to the app, so it only works
+  # for the default location.
+  if [ "$DEST" = "$APP_DIR/.vendor/exact" ]; then
+    run_bun "$APP_DIR" .vendor/exact/scripts/exact.mjs new --update .
+    [ -x "$APP_DIR/exact.mjs" ] || die "exact new --update wrote no $APP_DIR/exact.mjs"
+  else
+    echo "EXACT_SDK_DIR is not the default: run 'EXACT=$DEST bun <your exact.mjs>' yourself"
+  fi
+fi
+echo "exact sdk ready: $DEST ($PIN)"
