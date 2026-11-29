@@ -479,19 +479,36 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Read(mut p) => {
             p.terminal = pick(p.terminal)?;
             p.caller = Some(caller());
-            let r = call("terminal.read", to(&p))?;
-            let mut human = r["text"].as_str().unwrap_or_default().to_string();
-            if r["why"] == "working" {
-                human.push_str("\n[hc] only its screen: it is working; read again once it stops for its history");
+            let mut r = call("terminal.read", to(&p))?;
+            let older = from_older_core(&mut r, p.format);
+            let text = r["text"].as_str().unwrap_or_default().to_string();
+            let note = if r["why"] == "working" {
+                Some("only its screen: it is working; read again once it stops for its history".to_string())
             } else if let Some(state @ ("blocked" | "error")) = r["why"].as_str() {
-                human
-                    .push_str(&format!("\n[hc] only its screen: it is {state}; history is not scrolled in this state"));
+                Some(format!("only its screen: it is {state}; history is not scrolled in this state"))
             } else if r["complete"] == false {
-                human.push_str("\n[hc] incomplete: older output may be missing");
-            }
+                Some("incomplete: older output may be missing".into())
+            } else {
+                None
+            };
+            let human = match &note {
+                Some(note) => format!("{text}\n[hc] {note}"),
+                None => text.clone(),
+            };
             // Its output is text: plain even when piped, JSON only when asked.
-            if !asked {
+            if !asked && p.format == crate::api::ReadFormat::Text {
                 println!("{human}");
+                return Ok(None);
+            }
+            if !asked {
+                // ANSI or HTML stays exactly that on stdout; notes go to stderr.
+                println!("{text}");
+                if older {
+                    eprintln!("[hc] that core only reads text, so no colors: update hc there");
+                }
+                if let Some(note) = note {
+                    eprintln!("[hc] {note}");
+                }
                 return Ok(None);
             }
             Out { json: r, human }
@@ -641,6 +658,21 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             None => return Ok(None),
         },
     }))
+}
+
+/// A read from a core too old for `format` came back as plain text: put it
+/// in the format asked for here (HTML escaped), so nothing printed is ever
+/// raw program text where markup was promised. True when that happened.
+fn from_older_core(r: &mut Value, format: crate::api::ReadFormat) -> bool {
+    if !r["format"].is_null() || format == crate::api::ReadFormat::Text {
+        return false;
+    }
+    let text = r["text"].as_str().unwrap_or_default();
+    if format == crate::api::ReadFormat::Html {
+        r["text"] = crate::html::from_styled(text).into();
+    }
+    r["format"] = serde_json::to_value(format).unwrap_or_default();
+    true
 }
 
 /// A request as the JSON the API takes.

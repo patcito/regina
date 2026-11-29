@@ -241,3 +241,17 @@ fn viewers_never_see_the_scrolling_and_a_persons_key_wins() {
     v.shows("keys=x");
     assert!(v.text().contains("line 050"), "the view was restored first:\n{}", v.text());
 }
+
+#[test]
+fn a_stitched_read_in_html_is_the_same_lines_escaped() {
+    let s = session();
+    let t = app(&s, &["--lines", "50"]);
+    let text = read(&s, &t)["text"].as_str().unwrap().to_string();
+    let r = s.json(&["read", &t, "--lines", "200", "--format", "html"]);
+    assert_eq!((r["how"].as_str(), r["format"].as_str()), (Some("stitched"), Some("html")), "{r}");
+    let html = r["text"].as_str().unwrap();
+    let inner = html.strip_prefix("<pre style=\"font-family:monospace;white-space:pre\">").unwrap();
+    let inner = inner.strip_suffix("</pre>").unwrap();
+    let unescaped = inner.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
+    assert_eq!(unescaped.replace("&amp;", "&"), text);
+}

@@ -164,3 +164,21 @@ fn connect_counts_the_plain_lines_the_core_answers() {
         assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
     }
 }
+
+#[test]
+fn an_html_read_from_a_core_without_format_is_escaped_here() {
+    use crate::api::ReadFormat;
+    let old = || serde_json::json!({"text": "<script>alert(1)</script> & \x1b]0;x\x07", "complete": true});
+    let mut r = old();
+    assert!(from_older_core(&mut r, ReadFormat::Html));
+    assert_eq!(r["format"], "html");
+    let html = r["text"].as_str().unwrap();
+    assert!(html.starts_with("<pre") && !html.contains("<script>"), "{html}");
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; "), "{html}");
+    let mut r = old();
+    assert!(from_older_core(&mut r, ReadFormat::Ansi) && r["text"] == old()["text"], "plain text is ANSI already");
+    let mut r = old();
+    assert!(!from_older_core(&mut r, ReadFormat::Text) && r["format"].is_null(), "text reads unchanged");
+    let mut new = serde_json::json!({"text": "<pre>ok</pre>", "format": "html"});
+    assert!(!from_older_core(&mut new, ReadFormat::Html) && new["text"] == "<pre>ok</pre>");
+}

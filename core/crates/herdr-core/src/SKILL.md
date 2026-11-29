@@ -76,6 +76,11 @@ full-screen app, then restore its view. While its status is `working`,
 `blocked` or `error`, history reads return only the screen immediately,
 marked incomplete with `why` set to that status; no scroll input is sent.
 
+`read --format ansi` keeps colors and styles as SGR escapes (each line
+self-contained); `--format html` gives a `<pre>` fragment with every
+character escaped. Both have the same lines as text. A stitched read
+(`how: stitched`) carries no styles.
+
 Keep doing useful work while children work. When you need their results:
 
 ```sh

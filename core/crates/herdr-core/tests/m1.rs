@@ -787,3 +787,28 @@ fn title_changes_are_saved_shortly_after_not_right_away() {
     assert_eq!(saved(), "", "saved on a title change");
     wait_until("title saved", || saved() == "spin 9");
 }
+
+#[test]
+fn read_gives_ansi_or_html_with_the_same_lines_as_text() {
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", "printf '\\033[1;31mred <b>&\\033[0m\\nnext\\n'; sleep 100"]);
+    wait_text(&s, &t, "next");
+    let read = |format: &str| s.json(&["read", &t, "--lines", "10", "--format", format]);
+    let text = read("text");
+    assert_eq!((text["format"].as_str(), text["text"].as_str()), (Some("text"), Some("red <b>&\nnext")));
+    let ansi = read("ansi");
+    assert_eq!(ansi["text"], "\x1b[0m\x1b[1m\x1b[38;5;1mred <b>&\x1b[0m\nnext", "{ansi}");
+    let html = read("html");
+    assert_eq!(
+        html["text"],
+        "<pre style=\"font-family:monospace;white-space:pre\">\
+         <span style=\"color:#cd0000;font-weight:bold;\">red &lt;b&gt;&amp;</span>\nnext</pre>"
+    );
+    // Printed as is, even piped: nothing appended to the HTML.
+    let out = String::from_utf8(s.hc(&["read", &t, "--format", "html"]).stdout).unwrap();
+    assert!(out.starts_with("<pre") && out.ends_with("</pre>\n"), "{out:?}");
+    // A finished terminal reads from its saved screen the same way.
+    s.json(&["kill", &t]);
+    wait_finished(&s, &t);
+    assert_eq!(read("html")["text"], html["text"]);
+}

@@ -10,6 +10,7 @@ pub mod files;
 pub mod foreground;
 pub mod holder;
 pub mod holder_proto;
+pub mod html;
 pub mod input;
 mod kept;
 pub mod keys;
