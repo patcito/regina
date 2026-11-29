@@ -184,14 +184,19 @@ the highlighted line shows where it will land.
 Each file is one whole window. `layout.switch` (`ctrl-shift-l`) cycles
 through them, `layout.switch {name}` picks one; `shared("layout")` is the
 shown one's name. Herdr ships `main` ("Herdr": spaces by machine and the
-agents list on the left, `workspace-chrome`; tabs as pills with a + menu
-that starts a terminal or any installed agent, `new-menu`; panes as cards
+agents list on the left, `workspace-chrome`; tabs as pills titled with
+where their pane is and what runs there (`~/src/web: pnpm dev - pnpm`), a
+close button on the shown and the hovered tab, a search button that opens the
+space and tab picker, and a + menu that starts a terminal or any installed
+agent, `new-menu`; panes as cards
 with a header; Files and Changes panels on the right, `files` and
 `changes`, opened from the tab bar and remembered per space (which ones:
 shared `"workspace.panels"`, set by the welcome); a status bar,
 `workspace-status`), and as examples `terminals` ("Terminals": tabs in
 the title bar, panes as cards, a space picker) and `win98`
-("Herdr 98": a whole desktop in one mod, `win98`). Add a layout by
+("Herdr 98": a whole desktop in one mod, `win98`), and `vertical`
+("Vertical tabs": Herdr with its tabs listed down the side, the `tabs` mod
+with `props: { "vertical": true }`; horizontal tabs stay the default). Add a layout by
 writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load

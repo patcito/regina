@@ -106,6 +106,15 @@ pub fn priority(status: Option<&str>) -> u8 {
 }
 
 impl Tab {
+    pub fn set_manual_name(&mut self, name: &str) {
+        self.name = name.trim().to_owned();
+        if self.name.is_empty() {
+            self.rest.remove("manual_name");
+        } else {
+            self.rest.insert("manual_name".into(), Value::Bool(true));
+        }
+    }
+
     /// A tab with one terminal pane.
     pub fn new(id: &str, name: &str, pane_id: &str, address: &str) -> Tab {
         Tab::with_pane(id, name, pane(pane_id, address))
@@ -685,6 +694,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
                 "settled_at": c.settled,
                 "changed_at": m.changed_at(c),
                 "working_since": m.working_since(c),
+                "manual_name": c.rest.get("manual_name").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect();
@@ -956,6 +966,25 @@ mod tests {
         let order: Vec<&str> = m.spaces[0].tabs.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(order, ["c1", "c3", "c2"]);
         assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c3"));
+    }
+
+    #[test]
+    fn manual_tab_names_survive_document_round_trip() {
+        let mut m = Model::default();
+        let mut tab = Tab::new("t1", "", "p1", "a1");
+        tab.set_manual_name(" Claude Code ");
+        m.add_space("s1", "work", "/tmp", tab);
+        let doc = crate::mirror::Document::capture(&m, None);
+        let mut restored = Model::default();
+        doc.replace(&mut restored, None);
+        let space = restored.space("s1").unwrap();
+        let list = space_json(&restored, space, 0, None, "/home/me");
+        assert_eq!(list["tabs"][0]["name"], "Claude Code");
+        assert_eq!(list["tabs"][0]["manual_name"], true);
+        restored.tab_mut("t1").unwrap().set_manual_name("");
+        let space = restored.space("s1").unwrap();
+        let list = space_json(&restored, space, 0, None, "/home/me");
+        assert_eq!(list["tabs"][0]["manual_name"], false);
     }
 
     fn three_panes_and_another_tab() -> Model {

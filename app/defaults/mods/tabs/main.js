@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, props, home } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -14,17 +14,54 @@ function find(node, id) {
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 
-// A tab Herdr named (unnamed, or after its program) follows its agent's live
-// title, as the agents list does; a name the person gave stays.
-function label(tab, lead) {
-  const prog = lead?.program?.name;
-  const base = tab.named ? tab.name : prog ?? "Terminal";
-  if (!lead?.program?.agent) return base;
-  const live = clean(lead.title);
+// A folder as people read it: `~` for home, `~/...` under it.
+function folder(cwd, h) {
+  const dir = (cwd ?? "").replace(/[/\\]+$/, "");
+  const top = (h ?? "").replace(/[/\\]+$/, "");
+  if (!dir) return "";
+  if (top && dir === top) return "~";
+  return top && (dir.startsWith(top + "/") || dir.startsWith(top + "\\")) ? "~" + dir.slice(top.length) : dir;
+}
+
+// What a pane is called: where it is and what runs there, as the tab overview
+// titles it: "~/src/web: pnpm dev - pnpm"; a shell at its prompt "~/src/web - fish".
+// The program's title counts when it says something (an agent's session, a
+// command), not when it repeats the program, the terminal, a path or user@host.
+function telling(p) {
+  const prog = p?.program?.name || "Terminal";
+  const live = clean(p?.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
-  return (tab.name === prog || !tab.named) && telling ? live : base;
+  const path = /^[~/]|^[A-Za-z]:\\/.test((p?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  return Boolean(live) && live !== p.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== (p.program?.key ?? "") ? live : null;
+}
+
+function paneLabel(p, h) {
+  if (!p) return "Terminal";
+  if (p.mod) return p.name ?? p.title;
+  const prog = p.program?.name || "Terminal";
+  const live = telling(p);
+  const where = folder(p.cwd, h);
+  const body = live ? `${live} - ${prog}` : prog;
+  if (!where) return body;
+  return p.program?.shell && !live ? `${where} - ${body}` : `${where}: ${body}`;
+}
+
+// A name the person gave a tab stays, even one that is a program's name (a
+// shell tab renamed "zsh"). A tab Herdr named (unnamed, or after the agent it
+// opened from the + menu) is called after its lead pane, following it live.
+function label(tab, lead, h) {
+  const prog = lead?.program?.name;
+  if (tab.named && (tab.manual_name || !(lead?.program?.agent && tab.name === prog))) return tab.name;
+  // A new session (spaces and tabs made at home, #20) keeps "New session - <when>"
+  // until something runs there that says what it is.
+  if (tab.session && !(lead && !lead.mod && telling(lead))) return tab.name;
+  return lead ? paneLabel(lead, h) : tab.named ? tab.name : "Terminal";
+}
+
+// The pane a tab speaks for: the focused one, else its agent, else the first.
+function leadOf(all, id) {
+  const mine = all.filter((p) => p.tab === id);
+  return mine.find((p) => p.focused) ?? mine.find((p) => p.program?.agent) ?? mine[0];
 }
 
 export default class Tabs extends View {
@@ -59,12 +96,14 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The hover preview follows the pointer: shown for the tab it rests on, gone when it leaves.
-  preview(id, bounds) {
+  // The hover preview follows the pointer: shown for the tab it rests on (below it,
+  // or beside it when the tabs run down the side), gone when it leaves.
+  preview(id, bounds, beside = false) {
     if (bounds) {
       if (this.previewing === id) return;
       this.previewing = id;
-      run("tab.preview", { id, at: { x: bounds.x, y: bounds.y + bounds.height } });
+      const at = beside ? { x: bounds.x + bounds.width + 4, y: bounds.y - 4 } : { x: bounds.x, y: bounds.y + bounds.height };
+      run("tab.preview", { id, at });
     } else if (this.previewing === id) {
       this.previewing = null;
       run("tab.preview", {});
@@ -113,18 +152,28 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    const vertical = Boolean(props()?.vertical);
+    const all = panes(), h = home();
     const item = (c, i) => {
-      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
+      const lead = leadOf(all, c.id);
       const program = lead?.program;
-      const name = label(c, lead);
+      const name = label(c, lead, h);
+      // The close button: on the shown tab and the one under the pointer. Others
+      // keep its room, so tabs don't shift as the pointer moves.
+      const closable = c.active || this.hovered === c.id;
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
+        .when(vertical, el => el.w_full().min_w(0))
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
         // Another tab shows a live picture of itself below once the pointer rests on it (Herdr waits 400 ms).
-        .on_mouse_move(e => { if (!c.active && e.bounds) this.preview(c.id, e.bounds); })
-        .on_hover(hovered => { if (!hovered) this.preview(c.id, null); })
+        .on_mouse_move(e => { if (!c.active && e.bounds) this.preview(c.id, e.bounds, vertical); })
+        .on_hover((hovered, cx) => {
+          if (hovered) this.hovered = c.id;
+          else { this.preview(c.id, null); if (this.hovered === c.id) this.hovered = null; }
+          cx?.notify();
+        })
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.preview(c.id, null); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
@@ -132,11 +181,15 @@ export default class Tabs extends View {
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).flex_none().text_color(t.muted) : image(program.icon).size(14).flex_none()))
+        .child(div().min_w(0).truncate().when(vertical, el => el.flex_1()).when(!vertical, el => el.max_w(240)).child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).flex_none().rounded(3).bg(t[c.status])))
+        .child(div().id(`close-${c.id}`).flex_none().size(16).flex().items_center().justify_center().rounded(4)
+          .text_color(closable ? t.dim : "#00000000")
+          .when(closable, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.preview(c.id, null); run("tab.close", { id: c.id }); }))
+          .child(svg("mods/pane/close.svg").size(12)));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
@@ -156,17 +209,35 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
+    // Find a space or tab: the picker (as ctrl+shift+k / cmd+p).
+    const search = button("tab-search", svg("mods/tabs/search.svg").size(14), () => run("mod.open", { name: "picker" }));
+    const add = button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }));
+    const windowButtons = el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
+      .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
+      .child(button("close-window", w.platform === "windows" ? svg("mods/tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close")));
+    if (vertical) {
+      // Tabs down the side (the "vertical" layout): search, + and the window
+      // buttons on top, the tabs listed below, the panels at the bottom.
+      return v_flex().size_full().min_w(0).p(8).gap(6).bg(t.chrome).border_r(1).border_color(t.border)
+        .on_mouse_up("left", () => { this.pressed = null; })
+        .child(h_flex().id("tab-top").flex_none().h(30).gap(3).items_center()
+          .child(search).child(div().flex_1()).child(add).when(w?.buttons, windowButtons))
+        .child(v_flex().id("tab-scroll").flex_1().min_h(0).w_full().gap(3).overflow_y_scrollbar().track_scroll(this.scroll)
+          .children(shown.map(item)))
+        .child(h_flex().flex_none().gap(4).flex_wrap()
+          .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
+          .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg"))));
+    }
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => this.wheel(e))
+      .child(search)
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
         .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
         .children(shown.map(item)))
-      .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
+      .child(add)
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-      .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
-        .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
-        .child(button("close-window", w.platform === "windows" ? svg("mods/tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));
+      .when(w?.buttons, windowButtons);
   }
 }

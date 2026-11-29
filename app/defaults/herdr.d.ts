@@ -126,6 +126,8 @@ export interface TabInfo {
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
   working_since: number | null;
+  /** The application recorded an explicit tab name (including one equal to the program). */
+  manual_name?: boolean;
 }
 
 export interface SpaceInfo {

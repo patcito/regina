@@ -149,12 +149,16 @@ fn launch_failure(record: &Value, output: &str) -> Option<String> {
 /// sidebar, tab bar).
 const LAYOUTS: &[(&str, &str)] = &[
     ("main", include_str!("../defaults/layouts/main.json")),
+    ("vertical", include_str!("../defaults/layouts/vertical.json")),
     ("terminals", include_str!("../defaults/layouts/terminals.json")),
     ("win98", include_str!("../defaults/layouts/win98.json")),
 ];
 
 /// Pictures shipped layouts name as their `preview`, written beside them.
-const LAYOUT_PREVIEWS: &[(&str, &str)] = &[("win98.svg", include_str!("../defaults/layouts/win98.svg"))];
+const LAYOUT_PREVIEWS: &[(&str, &str)] = &[
+    ("vertical.svg", include_str!("../defaults/layouts/vertical.svg")),
+    ("win98.svg", include_str!("../defaults/layouts/win98.svg")),
+];
 
 pub fn shipped_layouts() -> Vec<&'static str> {
     LAYOUTS.iter().map(|(n, _)| *n).collect()
@@ -2730,8 +2734,10 @@ impl AppWindow {
         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let (addr, folder) = self.spawn(Self::agent_argv(argv.clone(), task, on).or(argv), folder, follow, &space, &ctx, on, size, window)?;
-        let ctx_name = ctx_name.map(str::trim).unwrap_or_default();
-        let tab = Tab::new(&ctx, ctx_name, &pane, &addr);
+        let mut tab = Tab::new(&ctx, "", &pane, &addr);
+        if let Some(name) = ctx_name {
+            tab.set_manual_name(name);
+        }
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
             p.machine = machine;
@@ -2751,7 +2757,9 @@ impl AppWindow {
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, window)?;
-        self.add_new_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr), focus);
+        let mut tab = Tab::new(&ctx, "", &pane, &addr);
+        tab.set_manual_name(name);
+        self.add_new_tab(&space, tab, focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
 
@@ -3272,7 +3280,7 @@ impl AppWindow {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
                 let Some(name) = Self::arg(a, "name") else { return self.fail("tab.rename needs name (empty: its number)") };
                 let Some(c) = self.model.tab_mut(&id) else { return self.fail(format!("no tab {id:?}")) };
-                c.name = name.trim().to_owned();
+                c.set_manual_name(name);
             }
             "tab.move" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
@@ -8696,5 +8704,99 @@ export default class Probe extends View { render() { return div().child("probe")
         cx.executor().advance_clock(std::time::Duration::from_millis(2000));
         cx.run_until_parked();
         assert_eq!(frames.get(), 0, "and its clock stops");
+    }
+
+    /// Pictures of the shipped tab bar, across the top and down the side, to look at:
+    /// `HERDR_TABS_SHOT=<file.png> HERDR_VTABS_SHOT=<file.png> cargo test -- --ignored tab_strip_pictures`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn tab_strip_pictures() {
+        in_own_process("tab_strip_picture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tab_strip_picture() {
+        use gpui::AppContext as _;
+        use serde_json::json;
+        if !running_alone("tab_strip_picture") {
+            return;
+        }
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let home = crate::mods::app_dir();
+        // The mods' icons, as the app loads them.
+        let assets = std::sync::Arc::new(herdr_shell::AppAssets::new(home.clone()).following_links());
+        let mut cx = gpui::HeadlessAppContext::with_platform(platform, assets, gpui_platform::current_headless_renderer);
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        let main = json!({ "tab": "active", "pane": { "gap": 6, "radius": 6, "border": { "color": "border" } } });
+        let across = json!({ "id": "root", "type": "column", "children": [
+            { "id": "tabs", "type": "block", "size": { "px": 42 }, "content": { "mod": "tabs" } },
+            { "id": "main", "type": "block", "padding": 8, "content": main },
+        ] });
+        let down = json!({ "id": "root", "type": "row", "children": [
+            { "id": "tabs", "type": "block", "size": { "px": 236 }, "content": { "mod": "tabs", "props": { "vertical": true } } },
+            { "id": "main", "type": "block", "padding": 8, "content": main },
+        ] });
+        std::fs::write(home.join("layouts/across.json"), across.to_string()).unwrap();
+        std::fs::write(home.join("layouts/down.json"), down.to_string()).unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("across"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(1100.), px(560.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        let home_dir = super::home();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+                tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+                this.model.add_space("sp1", "web", "/tmp", tab);
+                this.model.add_tab("sp1", crate::model::Tab::new("tb2", "", "p3", "t3"));
+                this.model.add_tab("sp1", crate::model::Tab::new("tb3", "", "p4", "t4"));
+                this.model.add_tab("sp1", crate::model::Tab::new("tb4", "notes", "p5", "t5"));
+                this.model.select_tab("tb2");
+                this.documents.entry(String::new()).or_default().available = true;
+                for (t, cwd, argv) in [("t1", "/Apps/replay-web", json!(["pnpm", "dev"])), ("t2", "/Apps/replay-web", json!(["fish"])),
+                    ("t3", "", json!(["fish"])), ("t4", "/src/regina", json!(["lazygit"])), ("t5", "/notes", json!(["fish"]))] {
+                    this.live.insert(t.into(), json!({ "address": t, "state": "live", "argv": argv, "labels": {} }));
+                    this.cwds.insert(t.into(), format!("{home_dir}{cwd}"));
+                }
+                this.sync(window, cx);
+                this.terms["p1"].view.update(cx, |v, _| v.title = "pnpm dev".into());
+                this.terms["p3"].view.read(cx).feed(b"\x1b[1;32m~\x1b[0m $ ls\r\nApps  notes  src\r\n\x1b[1;32m~\x1b[0m $ ");
+                this.publish(cx);
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        let shot = |cx: &mut gpui::HeadlessAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                window.render_to_image().unwrap()
+            }).unwrap()
+        };
+        let image = shot(&mut cx);
+        if let Ok(path) = std::env::var("HERDR_TABS_SHOT") {
+            image.save(path).unwrap();
+        }
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                assert!(this.run_as("layout.switch", json!({ "name": "down" }), true, window, cx).get("error").is_none());
+            });
+        }).unwrap();
+        let image = shot(&mut cx);
+        if let Ok(path) = std::env::var("HERDR_VTABS_SHOT") {
+            image.save(path).unwrap();
+        }
     }
 }
