@@ -678,7 +678,6 @@ const SYNC_OUTPUT: GhosttyMode = 2026;
 /// On from the start, as in Ghostty: VS16 makes ✍️ two cells wide and in color.
 const GRAPHEME_CLUSTER: GhosttyMode = 2027;
 const BRACKETED_PASTE: GhosttyMode = 2004;
-const CURSOR_VISIBLE: GhosttyMode = 25;
 const MAX_HOLD: Duration = Duration::from_millis(1000);
 const SCROLLBACK_MAX_LINES: usize = 10_000;
 // Bound memory per terminal; wide or heavily styled rows may hit this first.
@@ -1066,11 +1065,7 @@ impl Vt {
     }
 
     fn cursor_position(&self) -> CellPosition {
-        let (mut col, mut row) = (0u16, 0u16);
-        unsafe {
-            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut col as *mut _ as *mut c_void);
-            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut row as *mut _ as *mut c_void);
-        }
+        let (col, row) = self.cursor_xy();
         let reference = self.grid_ref(GHOSTTY_POINT_TAG_ACTIVE, col, row as u32).expect("cursor is in the active screen");
         self.cell_position(&reference).expect("cursor is in the screen")
     }
@@ -1463,7 +1458,29 @@ impl Vt {
 
     /// DECTCEM: the program shows the terminal cursor (TUIs that draw their own hide it).
     pub fn cursor_visible(&self) -> bool {
-        self.mode(CURSOR_VISIBLE)
+        self.get_bool(GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE)
+    }
+
+    /// A single visible, narrow character at an active-screen cell, or a blank.
+    pub fn prediction_char(&self, col: u16, row: u16) -> Option<char> {
+        let reference = self.grid_ref(GHOSTTY_POINT_TAG_ACTIVE, col, row.into())?;
+        unsafe {
+            let mut cell = GhosttyCell::default();
+            let mut wide: GhosttyCellWide = GHOSTTY_CELL_WIDE_NARROW;
+            let mut style = GhosttyStyle { size: std::mem::size_of::<GhosttyStyle>(), ..Default::default() };
+            let mut codepoint = 0u32;
+            let mut len = 0;
+            if ghostty_grid_ref_cell(&reference, &mut cell) != GHOSTTY_SUCCESS
+                || ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void) != GHOSTTY_SUCCESS
+                || wide != GHOSTTY_CELL_WIDE_NARROW
+                || ghostty_grid_ref_style(&reference, &mut style) != GHOSTTY_SUCCESS
+                || style.invisible
+                || ghostty_grid_ref_graphemes(&reference, &mut codepoint, 1, &mut len) != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            if len == 0 { Some(' ') } else { char::from_u32(codepoint) }
+        }
     }
 
     pub fn mouse_tracking(&self) -> bool {
@@ -3055,5 +3072,17 @@ mod tests {
         assert!(!vt.cursor_visible());
         vt.write(b"\x1b[?25h");
         assert!(vt.cursor_visible());
+    }
+
+    #[test]
+    fn prediction_char_requires_a_visible_single_width_cell() {
+        let mut vt = Vt::new(20, 4);
+        vt.write("a\x1b[8mb\x1b[0m界e\u{301}".as_bytes());
+        assert_eq!(vt.prediction_char(0, 0), Some('a'));
+        assert_eq!(vt.prediction_char(1, 0), None, "concealed character");
+        assert_eq!(vt.prediction_char(2, 0), None, "wide character");
+        assert_eq!(vt.prediction_char(3, 0), None, "tail of wide character");
+        assert_eq!(vt.prediction_char(4, 0), None, "combining sequence");
+        assert_eq!(vt.prediction_char(5, 0), Some(' '));
     }
 }

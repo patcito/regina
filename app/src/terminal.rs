@@ -304,15 +304,18 @@ pub fn initial_display(window: &Window) -> serde_json::Value {
 }
 
 impl Grid {
-    /// Returns the `INPUT_SEQ` number it went out with, 0 for legacy DATA.
-    fn send_input(&mut self, channel: u32, remote: bool, bytes: &[u8]) -> u64 {
+    fn send_input(&mut self, channel: u32, remote: bool, bytes: &[u8], predict_at: Option<Instant>) {
         if remote && self.core.supports_regina_echo() {
             let seq = self.input.sequence();
             self.core.input_seq(channel, seq, bytes);
-            seq
+            if let Some(now) = predict_at.filter(|_| self.predictor.is_enabled()) {
+                let ctx = self.predict_context();
+                self.predictor.on_input(seq, bytes, &ctx, now);
+            } else {
+                self.predictor.on_unpredicted_input(seq);
+            }
         } else {
             self.core.input(channel, bytes);
-            0
         }
     }
 
@@ -324,7 +327,8 @@ impl Grid {
             kitty_keyboard_flags: self.vt.kitty_keyboard_flags(),
             scrolled: sb.total > sb.offset.saturating_add(sb.len),
             marked: self.composing,
-            cursor_visible: self.vt.cursor_visible(),
+            cursor_visible: self.vt.cursor_visible() && self.vt.render_hold_deadline().is_none(),
+            at_ground: self.vt.at_ground(),
             cursor: self.vt.cursor_xy(),
             cols: self.vt.cols,
         }
@@ -357,6 +361,7 @@ impl Grid {
         if (cols, rows) == (self.vt.cols, self.vt.rows) && dev == self.vt_cell {
             return;
         }
+        self.predictor.invalidate();
         self.vt.resize(cols, rows, dev.0, dev.1);
         self.vt_cell = dev;
         if let Some(chan) = self.channel {
@@ -477,6 +482,7 @@ impl TerminalView {
     /// take seconds, and the window must keep drawing meanwhile.
     fn connect(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         self._render_hold = None;
+        self._predict_expiry = None;
         self.history = None;
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
@@ -579,9 +585,7 @@ impl TerminalView {
                 }
                 match g.input.take_buffer() {
                     Ok(bytes) if !bytes.is_empty() => {
-                        let seq = g.send_input(attached.channel, self.address.contains('/'), &bytes);
-                        let ctx = g.predict_context();
-                        g.predictor.on_input(seq, &bytes, &ctx, Instant::now());
+                        g.send_input(attached.channel, self.address.contains('/'), &bytes, None);
                     }
                     Err(()) => cx.emit(TerminalEvent::Notice {
                         title: "Disconnected input discarded".into(),
@@ -682,13 +686,17 @@ impl TerminalView {
                 match item {
                     Stream::PtyState { flags, ack_seq } => {
                         let showing = g.predictor.is_showing();
-                        g.predictor.on_pty_state(flags, ack_seq, Instant::now());
+                        g.predictor.on_pty_state(flags, ack_seq, cx.background_executor().now());
                         prediction_changed |= showing != g.predictor.is_showing();
                     }
                     Stream::Data(bytes) => {
-                        g.predictor.note_output();
                         g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
                         g.vt.write(&bytes);
+                        if g.predictor.is_enabled() {
+                            let ctx = g.predict_context();
+                            let Grid { predictor, vt, .. } = &mut *g;
+                            prediction_changed |= predictor.on_output(&bytes, &ctx, |col, row| vt.prediction_char(col, row));
+                        }
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -703,6 +711,10 @@ impl TerminalView {
                             g.core.credit(ch, bytes.len());
                             // What the core leaves to viewers (e.g. kitty graphics replies).
                             let replies = g.vt.take_replies();
+                            if !replies.is_empty() {
+                                prediction_changed |= g.predictor.is_showing();
+                                g.predictor.invalidate();
+                            }
                             g.core.automatic_input(ch, &replies);
                         }
                     }
@@ -724,6 +736,7 @@ impl TerminalView {
                     Stream::Lost => {
                         g.channel = None;
                         g.predictor.line_lost();
+                        self._predict_expiry = None;
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -780,7 +793,9 @@ impl TerminalView {
         // Output in a terminal nobody sees doesn't redraw the window; it's
         // drawn fresh when shown again. Nor does output that changed nothing
         // on screen (an agent spinning its title).
-        if self.shown_in.get() == FRAME.load(Ordering::Relaxed) && (self.grid.borrow_mut().vt.shows_change() | prediction_changed) {
+        if prediction_changed {
+            cx.notify();
+        } else if self.shown_in.get() == FRAME.load(Ordering::Relaxed) && self.grid.borrow_mut().vt.shows_change() {
             self.redraw_soon(cx);
         }
         self.arm_prediction_expiry(cx);
@@ -836,30 +851,23 @@ impl TerminalView {
         self.shown_in.get() == FRAME.load(Ordering::Relaxed)
     }
 
-    /// Returns whether a prediction appeared or went away (the pane needs a redraw).
-    fn send(&self, bytes: &[u8]) -> bool {
+    fn send(&mut self, bytes: &[u8], predict: bool, cx: &mut Context<Self>) {
         self.typed_at.set(Some(Instant::now()));
         if bytes.is_empty() {
-            return false;
+            return;
         }
         let mut g = self.grid.borrow_mut();
         let Some(ch) = g.channel else {
             g.input.buffer(bytes);
-            return false;
+            return;
         };
         g.vt.scroll_to_bottom();
-        let seq = g.send_input(ch, self.address.contains('/'), bytes);
-        let ctx = g.predict_context();
         let showing = g.predictor.is_showing();
-        g.predictor.on_input(seq, bytes, &ctx, Instant::now());
-        showing || g.predictor.is_showing()
-    }
-
-    /// Typed keys: draw the prediction now and drop it if its echo is overdue.
-    fn typed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        if self.send(bytes) {
+        g.send_input(ch, self.address.contains('/'), bytes, predict.then(|| cx.background_executor().now()));
+        if showing || g.predictor.is_showing() {
             cx.notify();
         }
+        drop(g);
         self.arm_prediction_expiry(cx);
     }
 
@@ -870,10 +878,10 @@ impl TerminalView {
             return;
         }
         self._predict_expiry = due.map(|at| (at, cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(at.saturating_duration_since(Instant::now())).await;
+            cx.background_executor().timer(at.saturating_duration_since(cx.background_executor().now())).await;
             let _ = this.update(cx, |this, cx| {
                 this._predict_expiry = None;
-                if this.grid.borrow_mut().predictor.expire(Instant::now()) {
+                if this.grid.borrow_mut().predictor.expire(cx.background_executor().now()) {
                     cx.notify();
                 }
                 this.arm_prediction_expiry(cx);
@@ -881,11 +889,11 @@ impl TerminalView {
         })));
     }
 
-    fn paste_paths(&self, paths: impl IntoIterator<Item = String>) {
+    fn paste_paths(&mut self, paths: impl IntoIterator<Item = String>, cx: &mut Context<Self>) {
         match drag_paths::quote_paths(paths, &self.address, cfg!(windows)) {
             Ok(text) => {
                 let bytes = self.grid.borrow().vt.paste_bytes(&text);
-                self.send(&bytes);
+                self.send(&bytes, false, cx);
             }
             Err(body) => drag_paths::unavailable(body),
         }
@@ -904,7 +912,7 @@ impl TerminalView {
             Ok(same) => {
                 self.focus.focus(window, cx);
                 if same {
-                    self.paste_paths(paths.paths.clone());
+                    self.paste_paths(paths.paths.clone(), cx);
                 } else {
                     self.dropped(paths.paths.iter().map(PathBuf::from).collect(), cx);
                 }
@@ -919,7 +927,7 @@ impl TerminalView {
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
-            return self.paste_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+            return self.paste_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()), cx);
         }
         self.put_there(paths, false, cx);
     }
@@ -962,7 +970,7 @@ impl TerminalView {
                 this.sending.retain(|(s, _)| *s != send);
                 cx.notify();
                 if !here.is_empty() {
-                    this.paste_paths(here);
+                    this.paste_paths(here, cx);
                 }
                 if let Some((title, body)) = refusal_notice(&refused) {
                     cx.emit(TerminalEvent::Notice { title: title.replace("send", "download"), body });
@@ -1027,7 +1035,7 @@ impl TerminalView {
                 this.sending.retain(|(s, _)| *s != send);
                 cx.notify();
                 if !there.is_empty() {
-                    this.paste_paths(there);
+                    this.paste_paths(there, cx);
                 }
                 if let Some((title, body)) = refusal_notice(&refused) {
                     cx.emit(TerminalEvent::Notice { title, body });
@@ -1045,7 +1053,7 @@ impl TerminalView {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
-            self.send(&bytes);
+            self.send(&bytes, false, cx);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
             self.paste_image(cx);
         }
@@ -1059,7 +1067,7 @@ impl TerminalView {
         let text = if cfg!(windows) { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
         let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
         if let Some(bytes) = bytes {
-            self.send(&bytes);
+            self.send(&bytes, false, cx);
         }
     }
 
@@ -1292,7 +1300,7 @@ impl TerminalView {
         }
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, ev);
         if let Some(bytes) = bytes {
-            self.typed(&bytes, cx);
+            self.send(&bytes, true, cx);
             cx.stop_propagation();
         }
     }
@@ -1310,6 +1318,7 @@ impl TerminalView {
             let ((x, y), size) = mouse_at(&g, ev.position);
             let out = scroll_mouse_bytes(&mut g.vt, steps, ev.modifiers, x, y, size);
             if let Some(ch) = g.channel {
+                g.predictor.invalidate();
                 g.core.input(ch, &out);
             }
         } else if n == 0 {
@@ -1321,10 +1330,12 @@ impl TerminalView {
                 out.extend(g.vt.encode_key(key, 0, 0, None, None));
             }
             if let Some(ch) = g.channel {
+                g.predictor.invalidate();
                 g.core.input(ch, &out);
             }
         } else {
             g.vt.scroll_viewport(if up { -(n as isize) } else { n as isize });
+            g.predictor.invalidate();
         }
         drop(g);
         self.publish_scroll_if_changed(cx);
@@ -1341,6 +1352,7 @@ impl TerminalView {
             ScrollTarget::Top => g.vt.scroll_to_top(),
             ScrollTarget::Bottom => g.vt.scroll_to_bottom(),
         }
+        g.predictor.invalidate();
         drop(g);
         self.publish_scroll_if_changed(cx);
         cx.notify();
@@ -1391,6 +1403,7 @@ impl TerminalView {
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
         if let Some(ch) = g.channel {
+            g.predictor.invalidate();
             g.core.input(ch, &bytes);
         }
         true
@@ -1465,6 +1478,7 @@ impl TerminalView {
                     let lines = selection_scroll_lines(y, f32::from(g.cell.height), g.vt.rows);
                     if lines != 0 {
                         g.vt.scroll_viewport(lines);
+                        g.predictor.invalidate();
                         drop(g);
                         this.select(Select::Drag, this.selection_pointer, cx);
                         this.publish_scroll_if_changed(cx);
@@ -2383,28 +2397,17 @@ fn find_input_style() -> InputEditorStyle {
     }
 }
 
-/// Checks the predictions against the frame the remote's output produced and
-/// returns what to draw over it (echo_predict.rs).
+/// Returns the prediction to draw over the authoritative frame.
 fn predict_over(g: &mut Grid, frame: &vt::Frame) -> Option<crate::echo_predict::Overlay> {
-    if !g.predictor.is_enabled() {
+    if !g.predictor.is_showing() || frame.cursor.is_none() {
         return None;
     }
-    let mut ctx = g.predict_context();
-    // What is drawn decides: a cursor the frame does not show hides the predictions too.
-    ctx.cursor_visible &= frame.cursor.is_some();
-    if let Some(cursor) = frame.cursor_cell {
-        ctx.cursor = cursor;
+    let overlay = g.predictor.overlay(&g.predict_context())?;
+    if overlay.cells.iter().any(|cell| g.vt.prediction_char(cell.col, cell.row).is_none()) {
+        g.predictor.invalidate();
+        return None;
     }
-    g.predictor.check_context(&ctx);
-    if g.predictor.needs_reconcile()
-        && let Some(cursor) = frame.cursor_cell
-    {
-        g.predictor.reconcile(cursor, |col, row| {
-            let cell = frame.rows.get(row as usize)?.get(col as usize)?;
-            Some(cell.text.chars().next().unwrap_or(' '))
-        });
-    }
-    g.predictor.overlay(&ctx)
+    Some(overlay)
 }
 
 fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, window: &mut Window, cx: &mut App) {
@@ -2634,14 +2637,18 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
             Some(o) => (o.cursor.0 as usize, o.cursor.1 as usize),
             None => (cur.x as usize, cur.y as usize),
         };
-        let wide = frame.rows.get(y).and_then(|r| r.get(x)).is_some_and(|c| c.wide);
+        // A predicted erase can move the cursor over a blanked cell. The block
+        // cursor must not repaint that cell's old authoritative glyph.
+        let covered = prediction.as_ref().is_some_and(|o| o.cells.iter().any(|c| (c.col as usize, c.row as usize) == (x, y)));
+        let cursor_cell = frame.rows.get(y).and_then(|r| r.get(x)).filter(|_| !covered);
+        let wide = cursor_cell.is_some_and(|c| c.wide);
         let w = cell.width * if wide { 2.0 } else { 1.0 };
         let color = hsla(cur.color);
         let p = at(x, y);
         match (focused, cur.shape) {
             (true, CursorShape::Block) => {
                 window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
-                if let Some(c) = frame.rows.get(y).and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
+                if let Some(c) = cursor_cell.filter(|c| !c.text.is_empty()) {
                     let run = TextRun {
                         len: c.text.len(),
                         font: cell_font(c.bold, c.italic),
@@ -2717,13 +2724,13 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn replace_text_in_range(&mut self, _range: Option<std::ops::Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        let was_composing = self.marked.take().is_some();
         // While the find field holds the keys, the input-method path must not
         // be a way around that (see `key_down`); with the terminal focused,
         // input methods type into the program as usual.
         self.grid.borrow_mut().composing = false;
         if !self.find_field_focused(window, cx) {
-            self.typed(text.as_bytes(), cx);
+            self.send(text.as_bytes(), !was_composing, cx);
         }
         cx.notify();
     }
@@ -2741,7 +2748,11 @@ impl EntityInputHandler for TerminalView {
             return;
         }
         self.marked = (!text.is_empty()).then(|| text.to_owned());
-        self.grid.borrow_mut().composing = self.marked.is_some();
+        let mut g = self.grid.borrow_mut();
+        g.composing = self.marked.is_some();
+        if g.composing {
+            g.predictor.invalidate();
+        }
         cx.notify();
     }
 
@@ -2828,7 +2839,7 @@ impl Render for TerminalView {
                 // `send:<text>` bindings from keys.json type into this terminal.
                 match a.id().strip_prefix("send:") {
                     Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
-                    Some(text) => this.typed(text.as_bytes(), cx),
+                    Some(text) => this.send(text.as_bytes(), false, cx),
                     None => cx.propagate(),
                 }
             }))
@@ -2880,6 +2891,7 @@ impl Render for TerminalView {
                         let top = f32::from(ev.position.y - track.origin.y) - grab;
                         let min = f32::from(g.cell.height);
                         g.vt.scroll_to_row(scrollbar_row_at(sb.total, sb.len, f32::from(track.size.height), min, top));
+                        g.predictor.invalidate();
                     }
                     drop(g);
                     this.publish_scroll_if_changed(cx);
@@ -2912,7 +2924,7 @@ impl Render for TerminalView {
                     #[cfg(target_os = "linux")]
                     if let Some(text) = _cx.read_from_primary().and_then(|item| item.text()).filter(|text| !text.is_empty()) {
                         let bytes = this.grid.borrow().vt.paste_bytes(&text);
-                        this.send(&bytes);
+                        this.send(&bytes, false, _cx);
                     }
                     #[cfg(target_os = "windows")]
                     this.paste(_cx);
@@ -2949,6 +2961,7 @@ impl Render for TerminalView {
                                         let (track, min) = (f32::from(g.cell.height) * f32::from(g.vt.rows), f32::from(g.cell.height));
                                         let top = f32::from(ev.position.y - g.origin.y) - this.scrollbar_grab.unwrap_or(0.0);
                                         g.vt.scroll_to_row(scrollbar_row_at(sb.total, sb.len, track, min, top));
+                                        g.predictor.invalidate();
                                         drop(g);
                                         this.publish_scroll_if_changed(cx);
                                         cx.notify();
@@ -3203,7 +3216,7 @@ mod tests {
         view.update(cx, |view, cx| {
             view.grid.borrow_mut().channel = Some(7);
             view.ingest([crate::hc::Stream::Data(b"a".to_vec())], cx);
-            view.send(b"b");
+            view.send(b"b", true, cx);
             let frame = view.grid.borrow_mut().vt.frame();
             assert_eq!(frame.cursor_cell, Some((1, 0)));
             assert_eq!(frame.rows[0][0].text.as_str(), "a");
@@ -3217,11 +3230,18 @@ mod tests {
 
     /// The view end to end: termios and ACKs from the core, keys from the user, the remote's echo.
     fn predicting_view(cx: &mut gpui::TestAppContext, features: serde_json::Value, address: &str) -> gpui::Entity<super::TerminalView> {
-        use gpui::*;
         let mut core = crate::hc::offline();
         std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({ "features": features });
+        view_on_test_channel(cx, core, address)
+    }
+
+    fn view_on_test_channel(cx: &mut gpui::TestAppContext, core: std::sync::Arc<crate::hc::Core>, address: &str) -> gpui::Entity<super::TerminalView> {
+        use gpui::*;
         let view = cx.new(|cx| super::TerminalView::attach(core, address.into(), (40, 4), cx));
-        view.update(cx, |view, _| view.grid.borrow_mut().channel = Some(7));
+        view.update(cx, |view, _| {
+            view._reader = None;
+            view.grid.borrow_mut().channel = Some(7);
+        });
         view
     }
 
@@ -3239,17 +3259,19 @@ mod tests {
         view.update(cx, |view, cx| {
             // bash readline: ECHO and ICANON off, the line editor echoes.
             view.ingest([Stream::PtyState { flags: 0, ack_seq: 0 }, Stream::Data(b"$ ".to_vec())], cx);
-            view.send(b"l");
+            view.send(b"l", true, cx);
             assert!(drawn(view).is_none(), "nothing acknowledged yet");
             view.ingest([Stream::Data(b"l".to_vec()), Stream::PtyState { flags: 0, ack_seq: 1 }], cx);
             assert!(drawn(view).is_none());
-            view.send(b"s");
-            view.send(b" ");
+            view.send(b"s", true, cx);
+            view.send(b" ", true, cx);
             assert!(drawn(view).is_none(), "an unproven epoch is hidden");
-            view.ingest([Stream::Data(b"s".to_vec()), Stream::PtyState { flags: 0, ack_seq: 2 }], cx);
+            view.ingest([Stream::Data(b"s".to_vec())], cx);
+            assert!(drawn(view).is_none(), "matching output still needs its ACK");
+            view.ingest([Stream::PtyState { flags: 0, ack_seq: 2 }], cx);
             let o = drawn(view).expect("the echo of 's' proved the epoch");
             assert_eq!(o.cells, vec![PredictedCell { col: 4, row: 0, ch: ' ' }]);
-            view.send(b"-");
+            view.send(b"-", true, cx);
             let o = drawn(view).unwrap();
             assert_eq!(o.cells, vec![PredictedCell { col: 4, row: 0, ch: ' ' }, PredictedCell { col: 5, row: 0, ch: '-' }]);
             assert_eq!(o.cursor, (6, 0));
@@ -3263,26 +3285,149 @@ mod tests {
         });
     }
 
+    fn prove_remote_echo(view: &mut super::TerminalView, cx: &mut gpui::Context<super::TerminalView>, flags: u8) {
+        use crate::hc::Stream;
+
+        view.ingest([Stream::PtyState { flags, ack_seq: 0 }, Stream::Data(b"$ ".to_vec())], cx);
+        for (i, key) in b"ab".iter().enumerate() {
+            view.send(&[*key], true, cx);
+            view.ingest([Stream::Data(vec![*key]), Stream::PtyState { flags, ack_seq: i as u64 + 1 }], cx);
+        }
+    }
+
     #[gpui::test]
-    fn remote_password_prompt_is_never_predicted(cx: &mut gpui::TestAppContext) {
+    fn prediction_timer_expires_after_ack_without_more_output(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+
+        let view = predicting_view(cx, json!(["regina_echo"]), "remote/t1");
+        view.update(cx, |view, cx| {
+            prove_remote_echo(view, cx, 3);
+            view.send(b"c", true, cx);
+            assert!(drawn(view).is_some());
+            view.ingest([crate::hc::Stream::PtyState { flags: 3, ack_seq: 3 }], cx);
+        });
+        while cx.executor().tick() {}
+        cx.executor().advance_clock(Duration::from_millis(499));
+        while cx.executor().tick() {}
+        view.update(cx, |view, _| assert!(drawn(view).is_some()));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        while cx.executor().tick() {}
+        view.update(cx, |view, _| {
+            assert!(drawn(view).is_none());
+            assert!(view._predict_expiry.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn prediction_rollback_notifies_without_waiting_for_output_clock(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        let view = predicting_view(cx, json!(["regina_echo"]), "remote/t1");
+        let notifies = Rc::new(Cell::new(0));
+        let _sub = cx.update(|cx| cx.observe(&view, {
+            let notifies = notifies.clone();
+            move |_, _| notifies.set(notifies.get() + 1)
+        }));
+        view.update(cx, |view, cx| {
+            prove_remote_echo(view, cx, 3);
+            view.send(b"c", true, cx);
+            assert!(drawn(view).is_some());
+            view.mark_shown();
+            view.typed_at.set(Some(Instant::now() - Duration::from_millis(250)));
+        });
+        notifies.set(0);
+        view.update(cx, |view, cx| {
+            view.ingest([crate::hc::Stream::PtyState { flags: 2, ack_seq: 3 }], cx);
+            assert!(drawn(view).is_none());
+        });
+        assert_eq!(notifies.get(), 1);
+    }
+
+    #[gpui::test]
+    fn prediction_drops_through_same_position_redraw_and_resize(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
         use crate::hc::Stream;
         let view = predicting_view(cx, json!(["regina_echo"]), "remote/t1");
         view.update(cx, |view, cx| {
-            view.ingest([Stream::PtyState { flags: 3, ack_seq: 0 }, Stream::Data(b"$ ".to_vec())], cx);
-            for (i, k) in b"sudo ls".iter().enumerate() {
-                view.send(&[*k]);
-                view.ingest([Stream::Data(vec![*k]), Stream::PtyState { flags: 0, ack_seq: i as u64 + 1 }], cx);
-                drawn(view);
-            }
-            view.send(b"\r");
-            // sudo: ECHO off in cooked mode, then the prompt.
-            view.ingest([Stream::PtyState { flags: 2, ack_seq: 8 }, Stream::Data(b"\r\n[sudo] password for pe: ".to_vec())], cx);
-            drawn(view);
-            for k in b"hunter2" {
-                view.send(&[*k]);
-                assert!(drawn(view).is_none(), "secret key drawn");
-            }
+            prove_remote_echo(view, cx, 1);
+            view.send(b"c", true, cx);
+            view.send(b"d", true, cx);
+            assert!(drawn(view).is_some());
+            view.ingest([Stream::Data(b"\x1b[?25l\x1b[2J\x1b[1;5Hc\x1b[?25h".to_vec())], cx);
+            assert!(drawn(view).is_none(), "redraw restored the cursor and matching cell");
+            view.ingest([Stream::PtyState { flags: 1, ack_seq: 4 }], cx);
+            view.send(b"e", true, cx);
+            view.ingest([Stream::Data(b"e".to_vec()), Stream::PtyState { flags: 1, ack_seq: 5 }], cx);
+            view.fit(40, 5, size(px(8.), px(18.)), 1.);
+            view.send(b"f", true, cx);
+            assert!(drawn(view).is_none(), "a height-only resize invalidates an idle epoch");
         });
+    }
+
+    #[gpui::test]
+    fn prediction_is_cleared_even_for_a_single_character_paste(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        let view = predicting_view(cx, json!(["regina_echo"]), "remote/t1");
+        view.update(cx, |view, cx| {
+            prove_remote_echo(view, cx, 3);
+            view.send(b"c", true, cx);
+            assert!(drawn(view).is_some());
+            cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
+            view.paste(cx);
+            assert!(drawn(view).is_none());
+            assert!(view._predict_expiry.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn prediction_is_cleared_when_ime_starts_and_cancels_without_painting(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        cx.update(gpui_base::init);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut core = crate::hc::offline();
+            std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({ "features": ["regina_echo"] });
+            super::TerminalView::attach(core, "remote/t1".into(), (40, 4), cx)
+        });
+        view.update_in(cx, |view, window, cx| {
+            view._reader = None;
+            view.grid.borrow_mut().channel = Some(7);
+            prove_remote_echo(view, cx, 3);
+            view.send(b"c", true, cx);
+            assert!(drawn(view).is_some());
+            view.replace_and_mark_text_in_range(None, "x", None, window, cx);
+            view.unmark_text(window, cx);
+            assert!(drawn(view).is_none(), "composition must invalidate prediction even between paints");
+        });
+    }
+
+    #[gpui::test]
+    fn remote_password_prompts_after_enter_do_not_predict(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+
+        // Canonical password reader, cbreak without echo (sudo), and sudo
+        // with pwfeedback. The raw-mode cases keep the shell's termios bits.
+        for (flags, mask) in [(2, None), (0, None), (0, Some(b'*'))] {
+            let view = predicting_view(cx, json!(["regina_echo"]), "remote/t1");
+            view.update(cx, |view, cx| {
+                prove_remote_echo(view, cx, 0);
+                view.send(b"c", true, cx);
+                assert!(drawn(view).is_some(), "the shell was predicting");
+                view.send(b"\r", true, cx);
+                view.ingest([Stream::PtyState { flags, ack_seq: 4 }, Stream::Data(b"\r\nPassword: ".to_vec())], cx);
+                for (i, key) in b"**abcd".iter().enumerate() {
+                    view.send(&[*key], true, cx);
+                    assert!(drawn(view).is_none(), "secret key drawn");
+                    if let Some(mask) = mask {
+                        view.ingest([Stream::Data(vec![mask]), Stream::PtyState { flags, ack_seq: i as u64 + 5 }], cx);
+                        assert!(drawn(view).is_none(), "masked input must not prove the epoch");
+                    }
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -3292,7 +3437,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.ingest([Stream::PtyState { flags: 3, ack_seq: 0 }, Stream::Data(b"$ ".to_vec())], cx);
                 for (i, k) in b"echo hello".iter().enumerate() {
-                    view.send(&[*k]);
+                    view.send(&[*k], true, cx);
                     assert!(drawn(view).is_none());
                     view.ingest([Stream::Data(vec![*k]), Stream::PtyState { flags: 3, ack_seq: i as u64 + 1 }], cx);
                     assert!(drawn(view).is_none());
@@ -3300,7 +3445,14 @@ mod tests {
             });
         };
         // herdr 0.1.19: no regina_echo. Input stays legacy DATA.
-        let old = predicting_view(cx, json!([]), "remote/t1");
+        let (mut core, frames) = crate::hc::offline_with_frames();
+        std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({ "version": "0.1.19", "features": [] });
+        let old = view_on_test_channel(cx, core, "remote/t1");
+        old.update(cx, |view, cx| view.send(b"a", true, cx));
+        let frame = frames.try_recv().expect("the outgoing frame");
+        assert_eq!(&frame[..4], &7u32.to_le_bytes());
+        assert_eq!(frame[4], crate::hc::DATA);
+        assert_eq!(&frame[9..], b"a");
         run(&old, cx);
         old.update(cx, |view, _| assert!(!view.grid.borrow().predictor.is_enabled()));
         // A local terminal.

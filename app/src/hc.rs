@@ -352,14 +352,19 @@ fn attach_params(hello: &Value, terminal: &str, cols: u16, rows: u16, display: V
     params
 }
 
-/// READY, HISTORY and HISTORY_END payloads (all little-endian); None for
-/// another kind or a short payload.
-/// `PTY_STATE` payload: exactly 9 bytes, or it is skipped.
-fn pty_state(payload: &[u8]) -> Option<(u8, u64)> {
-    let payload: &[u8; 9] = payload.try_into().ok()?;
-    Some((payload[0], u64::from_le_bytes(payload[1..].try_into().unwrap())))
+/// A malformed state invalidates the previous sample just like a relay loss.
+fn pty_state(payload: &[u8]) -> Stream {
+    match <&[u8; 9]>::try_from(payload) {
+        Ok([flags, ack @ ..]) => Stream::PtyState {
+            flags: *flags,
+            ack_seq: u64::from_le_bytes(*ack),
+        },
+        _ => Stream::PtyState { flags: 0, ack_seq: 0 },
+    }
 }
 
+/// READY, HISTORY and HISTORY_END payloads (all little-endian); None for
+/// another kind or a short payload.
 fn history_frame(kind: u8, payload: Vec<u8>) -> Option<Stream> {
     let u32_at = |at: usize| payload.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let u16_at = |at: usize| payload.get(at..at + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
@@ -495,10 +500,7 @@ impl Core {
                 }
                 let item = match kind {
                     DATA => Stream::Data(payload),
-                    PTY_STATE => match pty_state(&payload) {
-                        Some((flags, ack_seq)) => Stream::PtyState { flags, ack_seq },
-                        None => continue,
-                    },
+                    PTY_STATE => pty_state(&payload),
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => match history_frame(kind, payload) {
                         Some(item) => item,
@@ -692,19 +694,24 @@ pub fn is_local_home(folder: &str) -> bool {
 /// fails at once, and it never reports the loss (so nothing reconnects).
 #[cfg(test)]
 pub fn offline() -> Arc<Core> {
+    let (core, _) = offline_with_frames();
+    core
+}
+
+#[cfg(test)]
+pub fn offline_with_frames() -> (Arc<Core>, mpsc::Receiver<Vec<u8>>) {
     let (writer, frames) = mpsc::channel();
-    std::mem::forget(frames);
     let (lost_tx, lost) = async_channel::bounded(1);
     std::mem::forget(lost_tx);
     let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    Arc::new(Core {
+    (Arc::new(Core {
         hello: Value::Null,
         writer,
         routes: Arc::new(Mutex::new(Routes { closed: true, ..Default::default() })),
         next_id: AtomicU64::new(1),
         child: Mutex::new(child),
         lost,
-    })
+    }), frames)
 }
 
 /// Test peer that replies to the production RPC call path without a daemon.
@@ -754,9 +761,10 @@ mod tests {
     fn pty_state_frames_are_nine_bytes_little_endian() {
         let mut payload = vec![3u8];
         payload.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
-        assert_eq!(pty_state(&payload), Some((3, 0x0102_0304_0506_0708)));
-        assert_eq!(pty_state(&payload[..8]), None, "short: skipped");
-        assert_eq!(pty_state(&[payload.as_slice(), &[0]].concat()), None, "long: skipped");
+        assert!(matches!(pty_state(&payload), Stream::PtyState { flags: 3, ack_seq: 0x0102_0304_0506_0708 }));
+        for invalid in [&payload[..8], &[payload.as_slice(), &[0]].concat()] {
+            assert!(matches!(pty_state(invalid), Stream::PtyState { flags: 0, ack_seq: 0 }));
+        }
     }
 
     #[test]

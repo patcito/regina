@@ -14,18 +14,15 @@
 //! - No positive input ACK has arrived on this attachment yet (`ack_seq == 0`).
 //!   A relay to a hop without `regina_echo` never confirms a sequence, so it
 //!   never predicts.
-//! - The remote PTY is in the no-echo state (`ICANON` on, `ECHO` off: sudo, ssh,
-//!   passwd, `read -s`, getpass), or its termios state is unknown or was
-//!   invalidated (`PTY_STATE` 0/0 after a lost line).
+//! - The remote PTY reports canonical no-echo (`ICANON` on, `ECHO` off), or
+//!   the sample is unknown or was invalidated (`PTY_STATE` 0/0 after a lost line).
 //! - Alternate screen, mouse tracking, Kitty keyboard mode, a hidden cursor
 //!   (TUIs such as Claude Code's input box draw their own), scrollback view,
 //!   IME composition, a resize, or the run would reach the last column.
 //! - A new epoch has not been proven yet. Enter, Tab, Escape, arrows, control
 //!   keys, pastes, a mismatch, a mode change, or remote output arriving while
 //!   nothing was predicted all start a new epoch. Keys of an unproven epoch are
-//!   tracked but hidden; only when the remote echoes one of them exactly where it
-//!   was predicted does the rest of the epoch become visible. A password prompt
-//!   that echoes nothing (or `*`) therefore never proves an epoch.
+//!   tracked but hidden until a matching visible echo and its ACK have arrived.
 //! - Keys sent while nothing was tracked (after a rollback, a control key, ...)
 //!   are still in flight: a new run starts only once the input ACK watermark
 //!   covers them, so a run's origin is never computed from a stale cursor.
@@ -33,7 +30,8 @@
 //! Termios: a line editor (bash readline, zsh, fish) switches `ECHO` and
 //! `ICANON` off while it edits and echoes keys itself. That state is
 //! "application echo": predicted only under the same epoch proof. Only the
-//! cooked no-echo state is treated as secret input.
+//! cooked no-echo state is distinguishable from application echo. Termios
+//! samples and ACKs do not describe how the program will handle the next key.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -88,6 +86,7 @@ pub struct PredictContext {
     /// IME composition in progress.
     pub marked: bool,
     pub cursor_visible: bool,
+    pub at_ground: bool,
     /// The cursor's cell in the active screen.
     pub cursor: (u16, u16),
     pub cols: u16,
@@ -126,6 +125,8 @@ struct Run {
     ops: VecDeque<Pending>,
     /// The first `matched` ops are already on the authoritative screen.
     matched: usize,
+    /// A backspace echo can be split across DATA frames.
+    erase: &'static [u8],
 }
 
 impl Run {
@@ -169,8 +170,8 @@ pub struct Predictor {
     /// The current epoch was proven by an authoritative echo.
     confirmed: bool,
     run: Option<Run>,
-    /// Remote output arrived since the last reconcile.
-    output_dirty: bool,
+    /// Earliest matching visible key in this epoch, awaiting its ACK.
+    proof_seq: Option<u64>,
 }
 
 impl Default for Predictor {
@@ -189,7 +190,7 @@ impl Predictor {
             untracked_through: 0,
             confirmed: false,
             run: None,
-            output_dirty: false,
+            proof_seq: None,
         }
     }
 
@@ -202,7 +203,8 @@ impl Predictor {
     /// The line to the core dropped: nothing more is known about the remote PTY.
     pub fn line_lost(&mut self) {
         self.mode = EchoMode::Unknown;
-        self.rollback();
+        self.ack_seq = 0;
+        self.invalidate();
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -211,61 +213,56 @@ impl Predictor {
 
     /// Something is drawn early right now (given a context that allows it).
     pub fn is_showing(&self) -> bool {
-        self.confirmed && self.run.as_ref().is_some_and(|r| r.matched < r.ops.len())
+        self.confirmed && self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.erase.is_empty())
     }
 
     /// Drops every prediction and starts a new, unproven epoch. Everything sent so
     /// far must be acknowledged before a new run starts.
-    fn rollback(&mut self) {
+    pub fn invalidate(&mut self) {
         self.run = None;
         self.confirmed = false;
+        self.proof_seq = None;
         self.untracked_through = self.untracked_through.max(self.sent_seq);
     }
 
-    /// A key that will not be predicted is in flight.
-    fn untracked(&mut self, seq: u64) {
-        self.run = None;
-        self.untracked_through = self.untracked_through.max(seq);
+    pub fn on_unpredicted_input(&mut self, seq: u64) {
+        if self.enabled {
+            self.sent_seq = self.sent_seq.max(seq);
+            self.invalidate();
+        }
     }
 
     /// Records human input sent as `INPUT_SEQ` number `seq` (0: sent as legacy DATA).
     pub fn on_input(&mut self, seq: u64, bytes: &[u8], ctx: &PredictContext, now: Instant) {
-        if bytes.is_empty() {
-            return;
-        }
-        if !self.enabled || seq == 0 {
-            self.rollback();
+        if !self.enabled || bytes.is_empty() {
             return;
         }
         if seq <= self.sent_seq {
             // Sequences only grow within an attachment; anything else is not ours to model.
-            self.rollback();
+            self.invalidate();
             return;
         }
         self.sent_seq = seq;
         let Some(op) = classify(bytes) else {
             // Enter, Tab, Escape, arrows, control keys, pastes: the remote may change mode now.
-            self.untracked(seq);
-            self.confirmed = false;
+            self.invalidate();
             return;
         };
-        if !self.mode.allows() || !ctx.allows() {
-            self.untracked(seq);
-            self.confirmed = false;
+        if !self.mode.allows() || !ctx.allows() || !ctx.at_ground {
+            self.invalidate();
             return;
         }
         if self.run.as_ref().is_some_and(|r| r.cols != ctx.cols) {
-            self.rollback();
-            self.untracked(seq);
+            self.invalidate();
             return;
         }
         if self.run.is_none() {
             // A run needs a positive ACK on this attachment and nothing untracked in flight.
             if op == Op::Backspace || self.ack_seq == 0 || self.ack_seq < self.untracked_through {
-                self.untracked(seq);
+                self.invalidate();
                 return;
             }
-            self.run = Some(Run { origin: ctx.cursor, cols: ctx.cols, ops: VecDeque::new(), matched: 0 });
+            self.run = Some(Run { origin: ctx.cursor, cols: ctx.cols, ops: VecDeque::new(), matched: 0, erase: &[] });
         }
         let run = self.run.as_mut().expect("run");
         let len = run.text(run.ops.len()).len() as u16;
@@ -275,8 +272,7 @@ impl Predictor {
         };
         if !fits || run.ops.len() >= MAX_OPS {
             // Line wrap and erasing into text it did not predict belong to the remote.
-            self.untracked(seq);
-            self.confirmed = false;
+            self.invalidate();
             return;
         }
         run.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
@@ -284,22 +280,21 @@ impl Predictor {
 
     /// `PTY_STATE`: sampled termios flags and the cumulative input ACK.
     pub fn on_pty_state(&mut self, flags: u8, ack_seq: u64, now: Instant) {
-        if ack_seq > self.sent_seq {
-            // An ACK for keys never sent on this attachment: trust nothing.
-            self.mode = EchoMode::Unknown;
-            self.rollback();
+        if !self.enabled {
             return;
         }
-        if flags == 0 && ack_seq == 0 {
-            // The relay's invalidation (lost line) or a first sample with nothing confirmed.
-            self.mode = EchoMode::Unknown;
-            self.rollback();
+        if ack_seq > self.sent_seq || flags & !(FLAG_ECHO | FLAG_ICANON) != 0 || (flags == 0 && ack_seq == 0) {
+            self.line_lost();
             return;
         }
         let mode = EchoMode::from_bits(flags);
+        if ack_seq < self.ack_seq && mode.allows() {
+            // A stale ACK cannot re-enable prediction or replace a newer mode.
+            return;
+        }
         if mode != self.mode {
             self.mode = mode;
-            self.rollback();
+            self.invalidate();
         }
         // Reordered or repeated ACKs never move the watermark back.
         self.ack_seq = self.ack_seq.max(ack_seq);
@@ -308,62 +303,80 @@ impl Predictor {
                 p.acked_at.get_or_insert(now);
             }
         }
+        self.confirm_proof();
     }
 
-    /// Remote output was written to the terminal.
-    pub fn note_output(&mut self) {
-        self.output_dirty = true;
-    }
-
-    pub fn needs_reconcile(&self) -> bool {
-        self.output_dirty || self.run.is_some()
-    }
-
-    /// Drops predictions the context no longer allows. Returns whether anything was dropped.
-    pub fn check_context(&mut self, ctx: &PredictContext) -> bool {
-        let Some(run) = &self.run else { return false };
-        if !self.mode.allows() || !ctx.allows() || run.cols != ctx.cols {
-            self.rollback();
-            return true;
+    fn confirm_proof(&mut self) {
+        if self.proof_seq.is_some_and(|seq| seq <= self.ack_seq) {
+            self.confirmed = true;
+            self.proof_seq = None;
         }
-        false
     }
 
-    /// Compares the predictions with the authoritative screen: `cursor` is the
-    /// remote cursor, `cell_at(col, row)` the remote cell's first character
-    /// (`' '` when blank). Returns whether what is drawn changed.
-    pub fn reconcile(&mut self, cursor: (u16, u16), mut cell_at: impl FnMut(u16, u16) -> Option<char>) -> bool {
-        let dirty = std::mem::take(&mut self.output_dirty);
-        let showing = self.is_showing();
-        let Some(run) = self.run.as_mut() else {
-            if dirty {
-                // Output while nothing was predicted: the program may have changed anything.
-                self.confirmed = false;
-            }
+    /// Accepts only ordered, modelled echo bytes and verifies the resulting live
+    /// screen. A redraw that happens to leave the expected cursor and cells is
+    /// still a redraw. This runs on receipt, even if the pane is never painted.
+    pub fn on_output(&mut self, bytes: &[u8], ctx: &PredictContext, mut cell_at: impl FnMut(u16, u16) -> Option<char>) -> bool {
+        if !self.enabled || bytes.is_empty() {
             return false;
-        };
-        let (col0, row) = run.origin;
-        let matches = |text: &[char], cell_at: &mut dyn FnMut(u16, u16) -> Option<char>| {
-            cursor.1 == row
-                && cursor.0 == col0 + text.len() as u16
-                && text.iter().enumerate().all(|(i, &c)| cell_at(col0 + i as u16, row) == Some(c))
-        };
-        let found = (run.matched..=run.ops.len()).rev().find(|&k| matches(&run.text(k), &mut cell_at));
-        let Some(k) = found else {
-            self.rollback();
+        }
+        let showing = self.is_showing();
+        let Some(run) = self.run.as_mut().filter(|run| ctx.allows() && self.mode.allows() && run.cols == ctx.cols) else {
+            self.invalidate();
             return showing;
         };
-        let advanced = k > run.matched;
-        if advanced {
-            if run.ops.iter().skip(run.matched).take(k - run.matched).any(|p| matches!(p.op, Op::Char(c) if c != '*')) {
-                self.confirmed = true;
+        let before = run.matched;
+        let old_len = run.text(before).len();
+        for &byte in bytes {
+            let Some(p) = run.ops.get(run.matched) else {
+                self.invalidate();
+                return showing;
+            };
+            match (p.op, run.erase, byte) {
+                (Op::Char(ch), [], b) if ch as u8 == b => run.matched += 1,
+                (Op::Backspace, [], 8) => run.erase = b" ",
+                (Op::Backspace, b" ", b' ') => run.erase = b"\x08",
+                (Op::Backspace, b" ", 0x1b) => run.erase = b"[K",
+                (Op::Backspace, [next, rest @ ..], b) if b == *next => {
+                    run.erase = rest;
+                    if rest.is_empty() {
+                        run.matched += 1;
+                    }
+                }
+                _ => {
+                    self.invalidate();
+                    return showing;
+                }
             }
-            run.matched = k;
         }
+        if !run.erase.is_empty() {
+            return showing;
+        }
+        let (col, row) = run.origin;
+        let text = run.text(run.matched);
+        if !ctx.at_ground || ctx.cursor != (col + text.len() as u16, row)
+            || (0..text.len().max(old_len)).any(|i| cell_at(col + i as u16, row) != Some(text.get(i).copied().unwrap_or(' ')))
+        {
+            self.invalidate();
+            return showing;
+        }
+        if !self.confirmed && self.proof_seq.is_none() {
+            let mut erased = 0;
+            for p in run.ops.range(before..run.matched).rev() {
+                match p.op {
+                    Op::Backspace => erased += 1,
+                    Op::Char(_) if erased > 0 => erased -= 1,
+                    Op::Char(ch) if ch.is_ascii_graphic() && ch != '*' => self.proof_seq = Some(p.seq),
+                    Op::Char(_) => {}
+                }
+            }
+        }
+        let advanced = run.matched > before;
         if run.matched == run.ops.len() {
             self.run = None;
         }
-        advanced || showing != self.is_showing()
+        self.confirm_proof();
+        self.is_showing() != showing || (showing && advanced)
     }
 
     /// Drops predictions whose echo is overdue. Returns whether anything was dropped.
@@ -376,7 +389,7 @@ impl Predictor {
         });
         if overdue {
             let showing = self.is_showing();
-            self.rollback();
+            self.invalidate();
             return showing;
         }
         false
@@ -396,7 +409,7 @@ impl Predictor {
     /// What to draw over the authoritative grid: predicted cells (underlined by
     /// the renderer) and the predicted cursor.
     pub fn overlay(&self, ctx: &PredictContext) -> Option<Overlay> {
-        if !self.is_showing() || !self.mode.allows() || !ctx.allows() {
+        if !self.is_showing() || !self.mode.allows() || !ctx.allows() || !ctx.at_ground {
             return None;
         }
         let run = self.run.as_ref()?;
@@ -439,6 +452,7 @@ mod tests {
             scrolled: false,
             marked: false,
             cursor_visible: true,
+            at_ground: true,
             cursor: (col, row),
             cols: 80,
         }
@@ -449,27 +463,32 @@ mod tests {
         row: u16,
         text: Vec<char>,
         cursor: (u16, u16),
+        output: Vec<u8>,
     }
 
     impl Screen {
         fn new(prompt: &str, row: u16) -> Self {
             let text: Vec<char> = prompt.chars().collect();
-            Self { row, cursor: (text.len() as u16, row), text }
+            Self { row, cursor: (text.len() as u16, row), text, output: prompt.as_bytes().to_vec() }
         }
         fn echo(&mut self, s: &str) {
             for c in s.chars() {
                 if c == '\x7f' {
                     self.text.pop();
+                    self.output.extend_from_slice(b"\x08 \x08");
                 } else {
                     self.text.push(c);
+                    let mut utf8 = [0; 4];
+                    self.output.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
                 }
             }
             self.cursor = (self.text.len() as u16, self.row);
         }
-        fn reconcile(&self, p: &mut Predictor) -> bool {
-            p.note_output();
+        fn reconcile(&mut self, p: &mut Predictor) -> bool {
             let (text, row) = (&self.text, self.row);
-            p.reconcile(self.cursor, |c, r| (r == row).then(|| text.get(c as usize).copied().unwrap_or(' ')))
+            p.on_output(&std::mem::take(&mut self.output), &ctx(self.cursor.0, self.cursor.1), |c, r| {
+                (r == row).then(|| text.get(c as usize).copied().unwrap_or(' '))
+            })
         }
     }
 
@@ -485,6 +504,7 @@ mod tests {
             let mut rig = Rig { p: Predictor::new(), seq: 0, now: Instant::now() };
             rig.p.attach(true);
             rig.p.on_pty_state(flags, 0, rig.now);
+            screen.reconcile(&mut rig.p);
             rig.key("x", screen);
             screen.echo("x");
             rig.ack(flags);
@@ -557,10 +577,10 @@ mod tests {
     fn password_prompt_with_echo_off_never_shows_a_key() {
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
-        // `sudo ls` + Enter: Enter starts a new epoch, sudo switches ECHO off and prompts.
+        // Enter starts a new epoch, then a canonical password reader disables ECHO.
         rig.key("\r", &screen);
         rig.ack(SECRET);
-        let prompt = Screen::new("[sudo] password: ", 1);
+        let mut prompt = Screen::new("Password: ", 1);
         prompt.reconcile(&mut rig.p);
         for k in ["h", "u", "n", "t", "e", "r", "2"] {
             rig.key(k, &prompt);
@@ -652,11 +672,65 @@ mod tests {
     }
 
     #[test]
+    fn a_matching_cell_needs_the_ack_for_its_key_to_prove_an_epoch() {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig::proven(RAW, &mut screen);
+        screen.output.extend_from_slice(b"\x07");
+        screen.reconcile(&mut rig.p);
+        rig.key("a", &screen);
+        let a = rig.seq;
+        rig.key("b", &screen);
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        assert!(!rig.p.is_showing());
+        rig.ack_through(a - 1, RAW);
+        assert!(!rig.p.is_showing(), "an old positive ACK cannot prove the new key");
+        rig.ack_through(a, RAW);
+        assert!(rig.p.is_showing());
+    }
+
+    #[test]
+    fn a_frame_with_the_right_cursor_and_cell_can_still_be_a_redraw() {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig::proven(RAW, &mut screen);
+        rig.key("a", &screen);
+        rig.key("b", &screen);
+        screen.output.extend_from_slice(b"\x1b7\x1b[2J\x1b8");
+        screen.echo("a");
+        rig.ack(RAW);
+        assert!(screen.reconcile(&mut rig.p));
+        assert!(!rig.p.is_showing(), "a redraw must drop even predictions with matching cells");
+    }
+
+    #[test]
+    fn an_unchanged_frame_cannot_confirm_unreceived_input_or_an_erase() {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig::proven(COOKED, &mut screen);
+        rig.key("a", &screen);
+        rig.key("\x7f", &screen);
+        rig.ack(COOKED);
+        assert!(rig.p.is_showing());
+        assert!(!screen.reconcile(&mut rig.p));
+        assert!(rig.p.is_showing(), "no echo has arrived for either edit");
+        let start = screen.cursor.0;
+
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        assert_eq!(rig.p.overlay(&ctx(start + 1, 0)).unwrap().cells[0].ch, ' ');
+        rig.p.on_output(b"\x08\x1b", &PredictContext { at_ground: false, ..ctx(start, 0) }, |_, _| Some('a'));
+        assert!(!rig.p.is_showing(), "do not draw over a partially received erase");
+        assert!(rig.p.next_deadline().is_some(), "its echo has not finished");
+        rig.p.on_output(b"[K", &ctx(start, 0), |_, _| Some(' '));
+        assert!(rig.p.next_deadline().is_none());
+    }
+
+    #[test]
     fn cursor_leaving_the_row_or_a_redraw_rolls_back() {
         let mut screen = Screen::new("$ ", 2);
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
         screen.cursor = (0, 5); // full-screen redraw moved the cursor
+        screen.output.extend_from_slice(b"\x1b[6;1H");
         screen.reconcile(&mut rig.p);
         assert!(!rig.p.is_showing());
     }
@@ -665,7 +739,7 @@ mod tests {
     fn unsolicited_output_while_idle_starts_a_new_epoch() {
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
-        let other = Screen::new("Password: ", 4);
+        let mut other = Screen::new("Password: ", 4);
         other.reconcile(&mut rig.p);
         rig.ack(COOKED);
         rig.key("a", &other);
@@ -733,13 +807,13 @@ mod tests {
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
-        assert!(rig.p.check_context(&PredictContext { alt_screen: true, ..ctx(screen.cursor.0, 0) }));
+        assert!(rig.p.on_output(b"a", &PredictContext { alt_screen: true, ..ctx(screen.cursor.0, 0) }, |_, _| Some('a')));
         assert!(!rig.p.is_showing());
-        // Resize.
+        // A screen that was resized cannot reconcile an old prediction.
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
-        assert!(rig.p.check_context(&PredictContext { cols: 40, ..ctx(screen.cursor.0, 0) }));
+        assert!(rig.p.on_output(b"a", &PredictContext { cols: 40, ..ctx(screen.cursor.0, 0) }, |_, _| Some('a')));
         // Never predicts into the last column: wrapping is the remote's.
         let mut screen = Screen::new("$ ", 0);
         let mut rig = Rig::proven(COOKED, &mut screen);
@@ -764,8 +838,7 @@ mod tests {
             seq += 1;
             p.on_input(seq, k.to_string().as_bytes(), &tui, now);
             p.on_pty_state(RAW, seq, now);
-            p.note_output();
-            p.reconcile((4 + seq as u16, 10), |_, _| Some('x'));
+            p.on_output(b"\x1b[3A\x1b[J", &tui, |_, _| Some('x'));
             assert!(p.overlay(&tui).is_none());
             assert!(p.overlay(&PredictContext { cursor_visible: true, ..tui }).is_none());
         }
@@ -775,6 +848,7 @@ mod tests {
         rig.key("h", &screen);
         assert!(rig.p.is_showing());
         screen.cursor = (0, 7); // erase-lines redraw moves up
+        screen.output.extend_from_slice(b"\x1b[3A\x1b[J");
         screen.reconcile(&mut rig.p);
         assert!(!rig.p.is_showing(), "a redraw the predictor cannot model rolls back");
     }
@@ -795,6 +869,7 @@ mod tests {
         rig.p.on_pty_state(COOKED, rig.seq + 5, rig.now);
         assert!(!rig.p.is_showing());
         assert_eq!(rig.p.mode, EchoMode::Unknown);
+        assert_eq!(rig.p.ack_seq, 0);
 
         // Lost: the echo never comes. The prediction is dropped after its deadline.
         let mut screen = Screen::new("$ ", 0);
@@ -817,6 +892,40 @@ mod tests {
         let mut rig = Rig::proven(COOKED, &mut screen);
         rig.key("a", &screen);
         rig.p.on_input(rig.seq, b"b", &ctx(screen.cursor.0, 0), rig.now);
+        assert!(!rig.p.is_showing());
+    }
+
+    #[test]
+    fn a_stale_echo_on_sample_cannot_replace_an_echo_off_sample() {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig::proven(COOKED, &mut screen);
+        rig.key("a", &screen);
+        let previous = rig.seq;
+        rig.key("b", &screen);
+        rig.ack(SECRET);
+        rig.ack_through(previous, COOKED);
+        assert_eq!(rig.p.mode, EchoMode::NoEcho);
+        rig.key("c", &screen);
+        assert!(rig.p.run.is_none());
+        // State changes can legitimately share a watermark on this ordered stream.
+        rig.ack_through(previous + 1, COOKED);
+        assert_eq!(rig.p.mode, EchoMode::Kernel);
+    }
+
+    #[test]
+    fn out_of_order_echo_drops_the_run_even_when_both_keys_were_acked() {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig::proven(COOKED, &mut screen);
+        rig.key("a", &screen);
+        rig.key("b", &screen);
+        rig.ack(COOKED);
+        screen.echo("b");
+        screen.reconcile(&mut rig.p);
+        assert!(!rig.p.is_showing());
+        screen.echo("a");
+        screen.reconcile(&mut rig.p);
+        rig.ack(COOKED);
+        rig.key("c", &screen);
         assert!(!rig.p.is_showing());
     }
 
@@ -858,6 +967,7 @@ mod tests {
         rig.p.on_pty_state(0, 0, rig.now); // the relay lost its line
         assert!(!rig.p.is_showing());
         assert_eq!(rig.p.mode, EchoMode::Unknown);
+        assert_eq!(rig.p.ack_seq, 0);
     }
 
     #[test]
@@ -869,8 +979,7 @@ mod tests {
         p.on_pty_state(COOKED, 0, now);
         for k in "echo hi".bytes() {
             p.on_input(0, &[k], &ctx(2, 0), now);
-            p.note_output();
-            p.reconcile((2, 0), |_, _| Some(' '));
+            p.on_output(b" ", &ctx(2, 0), |_, _| Some(' '));
         }
         assert!(!p.is_showing());
         assert!(p.overlay(&ctx(2, 0)).is_none());
@@ -884,8 +993,7 @@ mod tests {
             p.on_input(i as u64 + 1, k.to_string().as_bytes(), &ctx(col, 0), now);
             col += 1;
             p.on_pty_state(COOKED, 0, now);
-            p.note_output();
-            p.reconcile((col, 0), |_, _| Some(k));
+            p.on_output(k.to_string().as_bytes(), &ctx(col, 0), |_, _| Some(k));
             assert!(p.overlay(&ctx(col, 0)).is_none());
         }
 
