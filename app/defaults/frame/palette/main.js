@@ -34,6 +34,13 @@ const NAMED = [
   ["pane.split", { direction: "down" }, "Pane", "Split down", "horizontal"],
   ["pane.close", {}, "Pane", "Close pane", "kill"],
   ["pane.zoom", {}, "Pane", "Zoom pane", "maximize fullscreen"],
+  ["pane.float", {}, "Pane", "Float pane", "floating window popup detach"],
+  ["pane.dock", {}, "Pane", "Dock floating pane", "tile attach back unfloat"],
+  ["float.minimize", {}, "Pane", "Minimize floating window", "taskbar strip"],
+  ["float.restore", {}, "Pane", "Restore floating window", "unminimize back"],
+  ["float.hide", {}, "Pane", "Hide floating window", "floating"],
+  ["float.show", {}, "Pane", "Show floating window", "unhide floating"],
+  ["float.close", {}, "Pane", "Close floating window", "kill floating"],
   ...["left", "right", "up", "down"].map((d) => ["pane.go", { direction: d }, "Pane", `Focus pane ${d}`, "move go"]),
   ...["left", "right", "up", "down"].map((d) => ["pane.swap", { direction: d }, "Pane", `Swap pane ${d}`, "move"]),
   ["space.new", {}, "Space", "New space", "workspace"],
@@ -71,7 +78,7 @@ const HIDDEN = new Set([
   "space.move", "tab.move", "space.select", "tab.select", "pane.focus", "terminal.keep",
   "terminal.park", "terminal.kill", "terminal.show", "agent.focus", "layout.set", "layout.toggle",
   "layout.show", "layout.hide", "layout.resize", "layout.select", "mod.open", "overlay.close",
-  "tab.settle", "tab.unsettle", "tab.preview",
+  "tab.settle", "tab.unsettle", "tab.preview", "float.raise",
   "app.palette", "app.hide", "app.hide_others", "app.show_all", "app.theme", "app.settings",
 ]);
 

@@ -703,7 +703,10 @@ The main ones:
   they come back after a restart. `panes()[i].float` is a pane's window (null:
   tiled); `spaces()[i].tabs[j].floats` lists a tab's windows bottom first
   (`id`, `rect`, `minimized`, `hidden`, `panes`), as do `herdr-app ls` and
-  `herdr-app status` (`floating`, the shown tab's).
+  `herdr-app status` (`floating`, the shown tab's). The `pane` header mod has a
+  float button (floating: minimize and dock); default keys: Ctrl+Shift+G float,
+  Ctrl+Shift+D dock, Ctrl+Shift+M minimize, Ctrl+Shift+R restore (macOS:
+  Cmd+Shift+G, Cmd+Alt+G, Cmd+Shift+M, Cmd+Alt+M); the palette names them.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.go_to_folder {folder?, place?, space?}` (Ctrl+Shift+G, Cmd+Shift+G on macOS, and Go to
