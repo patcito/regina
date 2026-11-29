@@ -1,256 +1,89 @@
-# Tagged release workflow for patcito/regina:
-#   - herdr-core-linux-x86_64.tar.gz (static musl herdr-core binary + notices)
-#   - herdr-app-linux-x86_64.tar.gz (glibc 2.35 Linux desktop app bundle + icon + notices)
-#   - regina-core-<ver>-1-x86_64.pkg.tar.zst (Arch Linux package, provides/conflicts herdr-core)
-#   - regina-app-<ver>-1-x86_64.pkg.tar.zst (Arch Linux package, provides/conflicts herdr-app)
-#   - SHA256SUMS.txt + release notes listing every asset and binary SHA-256
+# Publishing-only release workflow for patcito/regina.
 #
-# Push a `v*` tag to publish a GitHub Release, or run via workflow_dispatch
-# to verify the full build + packaging pipeline without publishing.
+# All builds (core static musl tarball, Linux desktop app tarball, and Arch
+# .pkg.tar.zst packages) happen on vm-ft via `scripts/build-release-local.sh`,
+# which uploads the built assets to the GitHub Release for `<tag>`.
+#
+# This workflow takes those uploaded release assets for `<tag>`, verifies them,
+# computes & uploads SHA256SUMS.txt + release notes (with asset and unpacked
+# binary SHA-256 checksums), and optionally publishes all four AUR packages
+# (regina-core, regina-app, regina-core-bin, regina-app-bin).
 name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag whose vm-ft-built assets are uploaded (e.g. v0.1.23)'
+        required: true
+        type: string
+      publish_aur:
+        description: 'Also publish regina-core, regina-app, regina-core-bin, regina-app-bin to AUR'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: regina-release-${{ github.ref }}
+  group: regina-publish-${{ inputs.tag }}
   cancel-in-progress: false
 
-env:
-  RUST_TOOLCHAIN: 1.95.0
-  ZIG_VERSION: 0.16.0
-
 jobs:
-  build-core:
-    name: build core (linux-x86_64 musl)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: x86_64-unknown-linux-musl
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: ${{ env.ZIG_VERSION }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: core -> target
-          key: regina-core-linux-x86_64-musl-release
-          cache-workspace-crates: true
-          cache-bin: false
-      - name: Install musl C toolchain
-        timeout-minutes: 10
-        run: app/scripts/ci-apt musl-tools
-      - name: Build static herdr-core
-        working-directory: core
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p herdr-core
-      - name: Verify and pack herdr-core
-        working-directory: core
-        run: |
-          bin="target/x86_64-unknown-linux-musl/release/herdr-core"
-          "$bin" --version
-          file "$bin" | grep -q 'static' || { file "$bin"; echo "herdr-core is not statically linked"; exit 1; }
-          mkdir -p dist
-          sha256sum "$bin" | awk '{print $1 "  herdr-core"}' > dist/herdr-core.sha256
-          sh scripts/package "$bin" dist/herdr-core-linux-x86_64.tar.gz
-          cat dist/herdr-core.sha256
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: regina-core-linux-x86_64
-          path: |
-            core/dist/herdr-core-linux-x86_64.tar.gz
-            core/dist/herdr-core.sha256
-          if-no-files-found: error
-          retention-days: 7
-
-  build-app:
-    name: build app (linux-x86_64)
-    # Build on Ubuntu 22.04 (glibc 2.35) so the binary runs on Arch and older distros.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: ${{ env.ZIG_VERSION }}
-      - name: Restore app build cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: &app-cache-paths |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            app/target
-          key: regina-app-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('app/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            regina-app-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('app/Cargo.lock') }}-
-            regina-app-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
-      - name: Install Linux GUI build dependencies
-        timeout-minutes: 10
-        run: |
-          app/scripts/ci-apt \
-            pkg-config clang libclang-dev \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libvulkan-dev libfontconfig-dev libfreetype-dev
-      - name: Build and pack herdr-app
-        working-directory: app
-        run: |
-          scripts/package
-          sha256sum target/release/herdr-app | awk '{print $1 "  herdr-app"}' > dist/herdr-app.sha256
-          cat dist/herdr-app.sha256
-      - name: Save app build cache
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *app-cache-paths
-          key: regina-app-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('app/Cargo.lock') }}-${{ github.sha }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: regina-app-linux-x86_64
-          path: |
-            app/dist/herdr-app-linux-x86_64.tar.gz
-            app/dist/herdr-app.sha256
-          if-no-files-found: error
-          retention-days: 7
-
-  build-arch-packages:
-    name: build Arch packages (.pkg.tar.zst)
-    needs: [build-core, build-app]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Build regina-core and regina-app Arch packages
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          RUN_NUMBER: ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          if [ "$REF_TYPE" = "tag" ]; then
-            raw_ver="${REF_NAME#v}"
-          else
-            raw_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' core/crates/herdr-core/Cargo.toml | head -1).dev.${RUN_NUMBER}"
-          fi
-          # Arch pkgver disallows '-' and whitespace.
-          pkgver="$(printf '%s' "$raw_ver" | tr '-' '_')"
-          core_sha="$(sha256sum dist/herdr-core-linux-x86_64.tar.gz | awk '{print $1}')"
-          app_sha="$(sha256sum dist/herdr-app-linux-x86_64.tar.gz | awk '{print $1}')"
-          desktop_sha="$(sha256sum packaging/arch/regina-app/herdr-app.desktop | awk '{print $1}')"
-
-          mkdir -p arch-stage/regina-core arch-stage/regina-app arch-dist
-          cp packaging/arch/regina-core/PKGBUILD arch-stage/regina-core/PKGBUILD
-          cp dist/herdr-core-linux-x86_64.tar.gz arch-stage/regina-core/
-          sed -i "s/^pkgver=.*/pkgver=${pkgver}/" arch-stage/regina-core/PKGBUILD
-          sed -i "s/^sha256sums=.*/sha256sums=('${core_sha}')/" arch-stage/regina-core/PKGBUILD
-
-          cp packaging/arch/regina-app/PKGBUILD packaging/arch/regina-app/herdr-app.desktop arch-stage/regina-app/
-          cp dist/herdr-app-linux-x86_64.tar.gz arch-stage/regina-app/
-          sed -i "s/^pkgver=.*/pkgver=${pkgver}/" arch-stage/regina-app/PKGBUILD
-          python3 - arch-stage/regina-app/PKGBUILD "$app_sha" "$desktop_sha" <<'PY'
-          import pathlib, re, sys
-          p = pathlib.Path(sys.argv[1])
-          text = p.read_text()
-          new = f"sha256sums=(\n  '{sys.argv[2]}'\n  '{sys.argv[3]}'\n)"
-          updated, n = re.subn(r"sha256sums=\([^)]*\)", new, text, count=1, flags=re.S)
-          assert n == 1, "failed to replace sha256sums in regina-app PKGBUILD"
-          p.write_text(updated)
-          PY
-
-          docker run --rm \
-            -v "$PWD/arch-stage:/work/stage" \
-            -v "$PWD/arch-dist:/work/out" \
-            archlinux:latest \
-            bash -euxo pipefail -c '
-              pacman -Syu --noconfirm base-devel zstd
-              useradd -m builder
-              chown -R builder:builder /work/stage /work/out
-              for pkg in regina-core regina-app; do
-                su - builder -c "cd /work/stage/${pkg} && makepkg -f --noconfirm --nodeps"
-                cp /work/stage/${pkg}/*.pkg.tar.zst /work/out/
-              done
-              ls -la /work/out/
-              for zst in /work/out/*.pkg.tar.zst; do
-                echo "=== $zst ==="
-                tar --zstd -tf "$zst"
-              done
-            '
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: regina-arch-packages
-          path: arch-dist/*.pkg.tar.zst
-          if-no-files-found: error
-          retention-days: 7
-
-  release:
-    name: publish GitHub Release
-    needs: [build-core, build-app, build-arch-packages]
+  publish-release:
+    name: publish checksums & release notes
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: release-work
-          merge-multiple: true
-      - name: Generate checksums and release notes
-        env:
-          REF_NAME: ${{ github.ref_name }}
+      - name: Download vm-ft-built release assets
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          cp release-work/herdr-core-linux-x86_64.tar.gz release-assets/
-          cp release-work/herdr-app-linux-x86_64.tar.gz release-assets/
-          cp release-work/*.pkg.tar.zst release-assets/
+          VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
+          mkdir -p release-assets inspect
+
+          expected=(
+            "herdr-core-linux-x86_64.tar.gz"
+            "herdr-app-linux-x86_64.tar.gz"
+            "regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
+            "regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
+          )
+
+          for f in "${expected[@]}"; do
+            gh release download "$TAG" --pattern "$f" --dir release-assets --clobber
+            test -s "release-assets/$f" || { echo "Missing or empty release asset: $f" >&2; exit 1; }
+          done
+
+      - name: Compute asset & unpacked binary SHA-256 and update release
+        run: |
+          set -euo pipefail
+          VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
+          core_pkg="regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
+          app_pkg="regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
+
+          tar -xzf release-assets/herdr-core-linux-x86_64.tar.gz -C inspect herdr-core
+          tar -xzf release-assets/herdr-app-linux-x86_64.tar.gz -C inspect herdr-app/herdr-app
+
+          core_bin_sha="$(sha256sum inspect/herdr-core | awk '{print $1}')"
+          app_bin_sha="$(sha256sum inspect/herdr-app/herdr-app | awk '{print $1}')"
 
           (
             cd release-assets
-            sha256sum herdr-core-linux-x86_64.tar.gz herdr-app-linux-x86_64.tar.gz *.pkg.tar.zst > SHA256SUMS.txt
+            sha256sum herdr-core-linux-x86_64.tar.gz herdr-app-linux-x86_64.tar.gz "$core_pkg" "$app_pkg" > SHA256SUMS.txt
           )
-
-          core_bin_sha="$(awk '{print $1}' release-work/herdr-core.sha256)"
-          app_bin_sha="$(awk '{print $1}' release-work/herdr-app.sha256)"
           sums_sha="$(sha256sum release-assets/SHA256SUMS.txt | awk '{print $1}')"
 
           {
-            echo "## Regina ${REF_NAME}"
+            echo "## Regina ${TAG}"
             echo ""
             echo "### Release Asset SHA-256 Checksums"
             echo ""
@@ -266,36 +99,24 @@ jobs:
             echo "| Binary | SHA-256 |"
             echo "| --- | --- |"
             echo "| \`herdr-core\` (static linux-x86_64 musl) | \`${core_bin_sha}\` |"
-            echo "| \`herdr-app\` (linux-x86_64, glibc 2.35+) | \`${app_bin_sha}\` |"
+            echo "| \`herdr-app\` (linux-x86_64) | \`${app_bin_sha}\` |"
             echo ""
             echo "### Install"
             echo ""
-            echo "- **Arch Linux**: \`sudo pacman -U regina-core-*.pkg.tar.zst regina-app-*.pkg.tar.zst\`"
+            echo "- **Arch Linux**: \`sudo pacman -U ${core_pkg} ${app_pkg}\`"
+            echo "- **AUR**: \`yay -S regina-core-bin regina-app-bin\` (or from-source \`regina-core regina-app\`)"
             echo "- **Linux VMs (core only)**: extract \`herdr-core-linux-x86_64.tar.gz\` and symlink \`hc -> herdr-core\`"
           } > RELEASE_NOTES.md
 
           cat RELEASE_NOTES.md
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: regina-release-bundle
-          path: |
-            release-assets/*
-            RELEASE_NOTES.md
-          if-no-files-found: error
-          retention-days: 7
-      - name: Create or update GitHub Release
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "Regina ${TAG}" --notes-file RELEASE_NOTES.md
-          else
-            gh release create "$TAG" release-assets/* \
-              --title "Regina ${TAG}" \
-              --notes-file RELEASE_NOTES.md
-          fi
+          gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --title "Regina ${TAG}" --notes-file RELEASE_NOTES.md --draft=false
+
+  publish-aur:
+    name: publish AUR (source + -bin)
+    needs: [publish-release]
+    if: inputs.publish_aur
+    uses: ./.github/workflows/publish-aur.yml
+    with:
+      tag: ${{ inputs.tag }}
+    secrets: inherit
