@@ -21,7 +21,7 @@ optdepends=(
   'regina-core: local persistent terminal daemon (herdr-core / hc)'
 )
 provides=('herdr-app')
-conflicts=('herdr-app')
+conflicts=('herdr-app' 'regina-app-bin')
 options=('!strip' '!debug')
 source=(
   "herdr-app-linux-x86_64.tar.gz::https://github.com/patcito/regina/releases/download/v${pkgver}/herdr-app-linux-x86_64.tar.gz"
