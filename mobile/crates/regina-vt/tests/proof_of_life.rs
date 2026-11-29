@@ -1,7 +1,7 @@
 //! Feeds the proof-of-life VT string through the real libghostty-vt (the host
 //! build in mobile/libs/host) and checks the grid cell by cell.
 
-use regina_vt::{proof_of_life, Rgb, Terminal, Width};
+use regina_vt::{Rgb, Terminal, Width, proof_of_life};
 
 #[test]
 fn text_lands_where_the_bytes_put_it() {

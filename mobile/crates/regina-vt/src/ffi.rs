@@ -1,7 +1,14 @@
 //! The slice of libghostty-vt's C ABI (include/ghostty/vt/{terminal,render,
 //! screen,style}.h) this crate uses, declared by hand: handles are opaque
 //! pointers, enums are C `int`s, and the only struct mirrored field by field is
-//! `GhosttyStyle`, whose size the library checks (`GHOSTTY_INIT_SIZED`).
+//! `GhosttyStyle`. The library does NOT check that struct's `size` on the
+//! render-state style read: it writes all of its own `GhosttyStyle` through the
+//! pointer whatever the caller says (src/terminal/c/style.zig, `Style.write`),
+//! so a mirror smaller than the library's would be written past its end. The
+//! `layout` test below is therefore the guard: it compares every constant and
+//! every field offset here with the type manifest the linked library itself
+//! exports (`ghostty_type_json`), so a ghostty bump that moves a field fails
+//! the tests instead of corrupting memory.
 
 use crate::{Error, Grid};
 
@@ -94,6 +101,8 @@ mod sys {
         pub fn ghostty_render_state_row_cells_next(c: RowCells) -> bool;
         pub fn ghostty_render_state_row_cells_get(c: RowCells, data: c_int, out: *mut c_void) -> Result;
         pub fn ghostty_cell_get(cell: Cell, data: c_int, out: *mut c_void) -> Result;
+        #[cfg(test)]
+        pub fn ghostty_type_json() -> *const std::ffi::c_char;
     }
 }
 
@@ -108,11 +117,7 @@ mod linked {
     use std::ptr;
 
     fn check(call: &'static str, r: sys::Result) -> Result<(), Error> {
-        if r == sys::SUCCESS {
-            Ok(())
-        } else {
-            Err(Error::Ghostty(call, r))
-        }
+        if r == sys::SUCCESS { Ok(()) } else { Err(Error::Ghostty(call, r)) }
     }
 
     fn out<T>(v: &mut T) -> *mut c_void {
@@ -208,14 +213,23 @@ mod linked {
 
             let (mut visible, mut in_view, mut cx, mut cy) = (false, false, 0u16, 0u16);
             unsafe {
-                check("cursor visible", sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VISIBLE, out(&mut visible)))?;
+                check(
+                    "cursor visible",
+                    sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VISIBLE, out(&mut visible)),
+                )?;
                 check(
                     "cursor in viewport",
                     sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VIEWPORT_HAS_VALUE, out(&mut in_view)),
                 )?;
                 if in_view {
-                    check("cursor x", sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VIEWPORT_X, out(&mut cx)))?;
-                    check("cursor y", sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VIEWPORT_Y, out(&mut cy)))?;
+                    check(
+                        "cursor x",
+                        sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VIEWPORT_X, out(&mut cx)),
+                    )?;
+                    check(
+                        "cursor y",
+                        sys::ghostty_render_state_get(self.state, sys::RS_CURSOR_VIEWPORT_Y, out(&mut cy)),
+                    )?;
                 }
             }
 
@@ -292,7 +306,10 @@ mod linked {
             };
 
             let mut style = sys::Style { size: std::mem::size_of::<sys::Style>(), ..Default::default() };
-            check("cell style", sys::ghostty_render_state_row_cells_get(self.cells, sys::CELLS_STYLE, out(&mut style)))?;
+            check(
+                "cell style",
+                sys::ghostty_render_state_row_cells_get(self.cells, sys::CELLS_STYLE, out(&mut style)),
+            )?;
 
             Ok(Cell {
                 text,
@@ -336,16 +353,140 @@ impl Handles {
 
 #[cfg(all(test, regina_vt_linked))]
 mod layout {
-    use super::sys::{Style, StyleColor};
+    use super::sys;
+    use super::sys::{ColorRgb, Style, StyleColor};
     use std::mem::{align_of, offset_of, size_of};
 
-    /// The numbers libghostty-vt's own type manifest gives for 64-bit
-    /// targets (aarch64-linux-android and x86_64-linux-gnu builds agree).
+    /// The linked library's own type manifest (`ghostty_type_json`).
+    fn manifest() -> String {
+        let p = unsafe { sys::ghostty_type_json() };
+        assert!(!p.is_null(), "ghostty_type_json returned NULL");
+        unsafe { std::ffi::CStr::from_ptr(p) }.to_str().expect("utf-8 manifest").to_owned()
+    }
+
+    /// The JSON object that is the value of `"<key>":` (first occurrence).
+    fn object<'a>(json: &'a str, key: &str) -> &'a str {
+        let start = json.find(&format!("\"{key}\":{{")).unwrap_or_else(|| panic!("{key} is not in the manifest"))
+            + key.len()
+            + 3;
+        let mut depth = 0;
+        for (i, ch) in json[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &json[start..=start + i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("{key}: unterminated object")
+    }
+
+    fn has(obj: &str, needle: &str, what: &str) {
+        assert!(obj.contains(needle), "{what}: the library says otherwise (wanted {needle} in {obj})");
+    }
+
+    fn header(obj: &str, ty: &str, size: usize, align: usize) {
+        has(obj, &format!("\"size\":{size},\"align\":{align},"), &format!("{ty} size/align"));
+    }
+
+    fn field(obj: &str, ty: &str, name: &str, offset: usize, size: usize) {
+        has(obj, &format!("\"{name}\":{{\"offset\":{offset},\"size\":{size},"), &format!("{ty}.{name}"));
+    }
+
     #[test]
-    fn style_matches_the_library_manifest() {
-        assert_eq!(size_of::<StyleColor>(), 16);
-        assert_eq!((size_of::<Style>(), align_of::<Style>()), (72, 8));
-        assert_eq!(offset_of!(Style, bold), 56);
-        assert_eq!(offset_of!(Style, underline), 64);
+    fn style_mirror_matches_the_linked_library() {
+        let m = manifest();
+        // Field sizes come from the Rust fields themselves, so a retyped field
+        // (an `int` mirrored as `u8`) fails even where padding hides it.
+        let d = Style::default();
+        macro_rules! sz {
+            ($e:expr) => {
+                std::mem::size_of_val(&$e)
+            };
+        }
+        let s = object(&m, "GhosttyStyle");
+        header(s, "GhosttyStyle", size_of::<Style>(), align_of::<Style>());
+        field(s, "GhosttyStyle", "size", offset_of!(Style, size), sz!(d.size));
+        for (name, off, size) in [
+            ("fg_color", offset_of!(Style, fg_color), sz!(d.fg_color)),
+            ("bg_color", offset_of!(Style, bg_color), sz!(d.bg_color)),
+            ("underline_color", offset_of!(Style, underline_color), sz!(d.underline_color)),
+            ("bold", offset_of!(Style, bold), sz!(d.bold)),
+            ("italic", offset_of!(Style, italic), sz!(d.italic)),
+            ("faint", offset_of!(Style, faint), sz!(d.faint)),
+            ("blink", offset_of!(Style, blink), sz!(d.blink)),
+            ("inverse", offset_of!(Style, inverse), sz!(d.inverse)),
+            ("invisible", offset_of!(Style, invisible), sz!(d.invisible)),
+            ("strikethrough", offset_of!(Style, strikethrough), sz!(d.strikethrough)),
+            ("overline", offset_of!(Style, overline), sz!(d.overline)),
+            ("underline", offset_of!(Style, underline), sz!(d.underline)),
+        ] {
+            field(s, "GhosttyStyle", name, off, size);
+        }
+        // Every library field is mirrored: as many `"offset":` as Rust fields.
+        assert_eq!(s.matches("\"offset\":").count(), 13, "GhosttyStyle gained or lost a field");
+
+        let c = object(&m, "GhosttyStyleColor");
+        header(c, "GhosttyStyleColor", size_of::<StyleColor>(), align_of::<StyleColor>());
+        let dc = StyleColor::default();
+        field(c, "GhosttyStyleColor", "tag", offset_of!(StyleColor, tag), sz!(dc.tag));
+        field(c, "GhosttyStyleColor", "value", offset_of!(StyleColor, value), sz!(dc.value));
+
+        let rgb = object(&m, "GhosttyColorRgb");
+        header(rgb, "GhosttyColorRgb", size_of::<ColorRgb>(), align_of::<ColorRgb>());
+    }
+
+    #[test]
+    fn enum_values_match_the_linked_library() {
+        let m = manifest();
+        let check = |ty: &str, pairs: &[(&str, i32)]| {
+            let e = object(&m, ty);
+            for (name, v) in pairs {
+                has(e, &format!("\"{name}\":{v},"), &format!("{ty}::{name}"));
+            }
+        };
+        check("GhosttyResult", &[("SUCCESS", sys::SUCCESS), ("INVALID_VALUE", sys::INVALID_VALUE)]);
+        check(
+            "GhosttyRenderStateData",
+            &[
+                ("ROW_ITERATOR", sys::RS_ROW_ITERATOR),
+                ("COLOR_BACKGROUND", sys::RS_COLOR_BACKGROUND),
+                ("COLOR_FOREGROUND", sys::RS_COLOR_FOREGROUND),
+                ("CURSOR_VISIBLE", sys::RS_CURSOR_VISIBLE),
+                ("CURSOR_VIEWPORT_HAS_VALUE", sys::RS_CURSOR_VIEWPORT_HAS_VALUE),
+                ("CURSOR_VIEWPORT_X", sys::RS_CURSOR_VIEWPORT_X),
+                ("CURSOR_VIEWPORT_Y", sys::RS_CURSOR_VIEWPORT_Y),
+            ],
+        );
+        check("GhosttyRenderStateRowData", &[("CELLS", sys::ROW_CELLS)]);
+        check(
+            "GhosttyRenderStateRowCellsData",
+            &[
+                ("RAW", sys::CELLS_RAW),
+                ("STYLE", sys::CELLS_STYLE),
+                ("GRAPHEMES_LEN", sys::CELLS_GRAPHEMES_LEN),
+                ("GRAPHEMES_BUF", sys::CELLS_GRAPHEMES_BUF),
+                ("BG_COLOR", sys::CELLS_BG_COLOR),
+                ("FG_COLOR", sys::CELLS_FG_COLOR),
+            ],
+        );
+        check("GhosttyCellData", &[("WIDE", sys::CELL_WIDE)]);
+        check(
+            "GhosttyCellWide",
+            &[("WIDE", sys::WIDE_WIDE), ("SPACER_TAIL", sys::WIDE_SPACER_TAIL), ("SPACER_HEAD", sys::WIDE_SPACER_HEAD)],
+        );
+    }
+
+    /// The self-test: the checks above must fail on a wrong number, or a
+    /// loosened helper would pass every ghostty bump in silence.
+    #[test]
+    #[should_panic(expected = "GhosttyStyle.bold")]
+    fn a_moved_field_is_caught() {
+        let m = manifest();
+        field(object(&m, "GhosttyStyle"), "GhosttyStyle", "bold", offset_of!(Style, bold) + 1, 1);
     }
 }

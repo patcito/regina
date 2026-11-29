@@ -34,7 +34,9 @@ fn main() {
         None => match lib_name(&target) {
             Some(name) => manifest.join("../../libs").join(name).join("lib"),
             None => {
-                println!("cargo:warning=regina-vt: no libghostty-vt for {target}; Terminal::new will return Error::Unavailable");
+                println!(
+                    "cargo:warning=regina-vt: no libghostty-vt for {target}; Terminal::new will return Error::Unavailable"
+                );
                 return;
             }
         },
