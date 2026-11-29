@@ -310,9 +310,10 @@ impl Grid {
             self.core.input_seq(channel, seq, bytes);
             if let Some(now) = predict_at.filter(|_| self.predictor.is_enabled()) {
                 let ctx = self.predict_context();
-                self.predictor.on_input(seq, bytes, &ctx, now);
+                let Grid { predictor, vt, .. } = self;
+                predictor.on_input(seq, bytes, &ctx, now, |col, row| vt.prediction_char(col, row));
             } else {
-                self.predictor.on_unpredicted_input(seq);
+                self.predictor.on_unpredicted_input(seq, bytes);
             }
         } else {
             self.core.input(channel, bytes);
@@ -331,6 +332,7 @@ impl Grid {
             at_ground: self.vt.at_ground(),
             cursor: self.vt.cursor_xy(),
             cols: self.vt.cols,
+            rows: self.vt.rows,
         }
     }
 
@@ -2410,6 +2412,23 @@ fn predict_over(g: &mut Grid, frame: &vt::Frame) -> Option<crate::echo_predict::
     Some(overlay)
 }
 
+/// A predicted Enter on the last row shows the screen scrolled up by one row, the
+/// way the remote's newline will scroll it. Display only: the grid is unchanged.
+fn scrolled_for(mut frame: vt::Frame, prediction: Option<&crate::echo_predict::Overlay>) -> vt::Frame {
+    if prediction.is_some_and(|o| o.scroll) && !frame.rows.is_empty() {
+        let cols = frame.rows[0].len();
+        frame.rows.remove(0);
+        frame.rows.push(Rc::new(vec![vt::Cell::default(); cols]));
+        frame.all = true;
+        frame.search_spans.clear();
+        if let Some(cursor) = frame.cursor.as_mut() {
+            cursor.y = cursor.y.saturating_sub(1);
+        }
+        frame.cursor_cell = frame.cursor_cell.map(|(x, y)| (x, y.saturating_sub(1)));
+    }
+    frame
+}
+
 fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
@@ -2461,6 +2480,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     let link_spans = g.link_spans.clone();
     let prediction = predict_over(&mut g, &frame);
     drop(g);
+    let frame = scrolled_for(frame, prediction.as_ref());
+    let lift = usize::from(prediction.as_ref().is_some_and(|o| o.scroll));
 
     window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
     let at = |x: usize, y: usize| origin + point(cell.width * x as f32, cell.height * y as f32);
@@ -2618,8 +2639,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     // Predicted keys: drawn over the remote's cells (underlined only with echo_prediction_underline) until the remote echo replaces them.
     if let Some(overlay) = &prediction {
         let fg = hsla(vt::theme().fg);
-        for pc in &overlay.cells {
-            let p = at(pc.col as usize, pc.row as usize);
+        for pc in overlay.cells.iter().filter(|pc| pc.row as usize >= lift) {
+            let p = at(pc.col as usize, pc.row as usize - lift);
             window.paint_quad(fill(snap_box(Bounds::new(p, cell)), hsla(frame.bg)));
             if pc.ch != ' ' {
                 let s = pc.ch.to_string();
@@ -2641,7 +2662,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         };
         // A predicted erase can move the cursor over a blanked cell. The block
         // cursor must not repaint that cell's old authoritative glyph.
-        let covered = prediction.as_ref().is_some_and(|o| o.cells.iter().any(|c| (c.col as usize, c.row as usize) == (x, y)));
+        let covered = prediction.as_ref().is_some_and(|o| o.cells.iter().any(|c| (c.col as usize, (c.row as usize).wrapping_sub(lift)) == (x, y)));
         let cursor_cell = frame.rows.get(y).and_then(|r| r.get(x)).filter(|_| !covered);
         let wide = cursor_cell.is_some_and(|c| c.wide);
         let w = cell.width * if wide { 2.0 } else { 1.0 };
@@ -3251,6 +3272,21 @@ mod tests {
         let mut g = view.grid.borrow_mut();
         let frame = g.vt.frame();
         super::predict_over(&mut g, &frame)
+    }
+
+    #[test]
+    fn a_predicted_enter_on_the_last_row_scrolls_the_drawn_frame_only() {
+        let mut vt = crate::vt::Vt::new(10, 3);
+        vt.write(b"a\r\nb\r\n$ ls");
+        let overlay = crate::echo_predict::Overlay { cells: vec![], cursor: (0, 2), scroll: true };
+        let frame = super::scrolled_for(vt.frame(), Some(&overlay));
+        assert_eq!(frame.rows[0][0].text, "b");
+        assert_eq!(frame.rows[1][0].text, "$");
+        assert!(frame.rows[2].iter().all(|c| c.text.is_empty()));
+        assert_eq!(frame.cursor_cell, Some((4, 1)));
+        assert_eq!(vt.prediction_char(0, 0), Some('a'), "the grid itself does not scroll");
+        let unscrolled = super::scrolled_for(vt.frame(), None);
+        assert_eq!(unscrolled.cursor_cell, Some((4, 2)));
     }
 
     #[gpui::test]
