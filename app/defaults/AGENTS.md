@@ -679,6 +679,31 @@ The main ones:
   children and keeps children started with `--outlive-parent` running.
   On cores older than 0.1.13, Herdr ends hidden children too, stopping at
   children with a pane or `herdr.space` label.
+- Floating windows: `pane.float {pane?, rect?}` takes a pane out of the tiled
+  layout into a window over the tab (rect `[x, y, width, height]`, fractions of
+  the tab; replies `{float, pane}`); the tiled panes stay in sight around it. A
+  window is a full window: split its panes (`pane.split` on one of them), move
+  panes in, out or within it with `pane.move {pane?, target, edge}` (edge
+  left/right/top/bottom of target, another pane of the tab, tiled or floating)
+  or by dragging their grip, swap with `pane.swap {target}`, zoom one with
+  `pane.zoom`. `pane.dock {pane? | float?}` puts a window back into the tiles
+  beside the last tiled pane focused, with its splits (one pane of a split
+  window docks alone). `float.minimize {float?}` puts it in the strip along the
+  bottom of the tab, `float.hide {float?}` out of sight entirely,
+  `float.restore {float?}` and `float.show {float?}` bring one back on top
+  (default: the last put away), `float.raise {float?}` brings it to the front,
+  `float.move {float?, rect}` moves and resizes it, `float.close {float?}` closes
+  it and ends its terminals. `float` is a window's id or any of its panes;
+  default: the focused pane's window. Windows stack like windows: the last
+  raised, clicked or focused is on top, and focusing a pane of a minimized or
+  hidden window brings it back. A tab keeps at least one tiled pane; when its
+  last tiled pane closes, its top window becomes the tiled layout. Windows,
+  their splits, places, order and minimized/hidden state are kept in the
+  machine's layout (the tab's `floating` list), so every screen shows them and
+  they come back after a restart. `panes()[i].float` is a pane's window (null:
+  tiled); `spaces()[i].tabs[j].floats` lists a tab's windows bottom first
+  (`id`, `rect`, `minimized`, `hidden`, `panes`), as do `herdr-app ls` and
+  `herdr-app status` (`floating`, the shown tab's).
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.go_to_folder {folder?, place?, space?}` (Ctrl+Shift+G, Cmd+Shift+G on macOS, and Go to

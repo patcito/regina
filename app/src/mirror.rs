@@ -92,6 +92,18 @@ fn map_node(node: &mut Node, map: &impl Fn(&str) -> String) {
     }
 }
 
+fn map_floats(floats: &[crate::floating::Floating], map: &impl Fn(&str) -> String) -> Vec<crate::floating::Floating> {
+    floats
+        .iter()
+        .map(|f| {
+            let mut f = f.clone();
+            f.id = map(&f.id);
+            map_node(&mut f.root, map);
+            f
+        })
+        .collect()
+}
+
 impl Document {
     pub fn capture(model: &Model, machine: Option<&str>) -> Self {
         let map = |s: &str| local(s, machine).to_owned();
@@ -110,7 +122,11 @@ impl Document {
                         .map(|t| {
                             let mut root = t.root.clone();
                             map_node(&mut root, &map);
-                            SharedTab { id: map(&t.id), name: t.name.clone(), root, rest: t.rest.clone() }
+                            let mut rest = t.rest.clone();
+                            if !t.floats.is_empty() {
+                                rest.insert("floating".into(), crate::floating::write(&map_floats(&t.floats, &map)));
+                            }
+                            SharedTab { id: map(&t.id), name: t.name.clone(), root, rest }
                         })
                         .collect(),
                     rest: s.rest.clone(),
@@ -136,7 +152,14 @@ impl Document {
                 .map(|t| {
                     let mut root = t.root.clone();
                     map_node(&mut root, &map);
-                    Tab { id: map(&t.id), name: t.name.clone(), root, focused: None, before: vec![], zoomed: None, settled: None, rest: t.rest.clone() }
+                    // `floating` this build reads becomes its windows; a list it can't read stays unknown.
+                    let mut rest = t.rest.clone();
+                    let floats = rest.get("floating").and_then(crate::floating::read).map(|f| map_floats(&f, &map));
+                    if floats.is_some() {
+                        rest.remove("floating");
+                    }
+                    let floats = floats.unwrap_or_default();
+                    Tab { id: map(&t.id), name: t.name.clone(), root, focused: None, before: vec![], zoomed: None, settled: None, floats, rest }
                 })
                 .collect(),
             rest: s.rest.clone(),
@@ -206,9 +229,9 @@ impl View {
             s.active = self.spaces.get(&s.id).cloned().flatten().filter(|id| s.tab(id).is_some()).or_else(|| s.tabs.first().map(|t| t.id.clone()));
             for t in &mut s.tabs {
                 if let Some(v) = self.tabs.get(&t.id) {
-                    t.focused = v.focused.clone().filter(|id| t.root.find(id).is_some());
-                    t.zoomed = v.zoomed.as_ref().filter(|id| t.root.panes().len() >= 2 && t.root.find(id).is_some()).cloned();
-                    t.before = v.before.iter().filter(|id| t.root.find(id).is_some()).cloned().collect();
+                    t.focused = v.focused.clone().filter(|id| t.visible(id));
+                    t.zoomed = v.zoomed.as_ref().filter(|id| t.tree_of(id).is_some_and(|r| r.panes().len() >= 2)).cloned();
+                    t.before = v.before.iter().filter(|id| t.find(id).is_some()).cloned().collect();
                     t.settled = v.settled;
                 }
                 if t.focused.is_none() {
@@ -317,13 +340,14 @@ mod tests {
         saved.apply_machine(&mut m, None);
         assert!(m.agents["t1"].seen);
     }
-    /// A newer build may add fields to a space or tab (#718's `floating`): this
-    /// build writes them back as they were, so a mixed-version machine keeps them.
+    /// A newer build may add fields to a space or tab: this build writes them
+    /// back as they were, so a mixed-version machine keeps them. (#718's
+    /// `floating` is read now: floating::tests covers it.)
     #[test]
     fn unknown_space_and_tab_fields_survive_a_read_and_write() {
         let text = serde_json::json!({"spaces":[{"id":"s","name":"work","folder":"/w","color":"teal","tabs":[{"id":"t","name":"","root":
             {"id":"t","type":"row","children":[{"id":"p","type":"block","content":{"terminal":"t1"}}]},
-            "floating":[{"pane":{"id":"q","type":"block","content":{"terminal":"t2"}},"rect":[0.2,0.2,0.6,0.6]}]}]}]});
+            "pinned_note":[{"pane":{"id":"q","type":"block","content":{"terminal":"t2"}},"rect":[0.2,0.2,0.6,0.6]}]}]}]});
         let read: Document = serde_json::from_value(text.clone()).unwrap();
         for machine in [None, Some("mac")] {
             let mut m = Model::default();
@@ -332,7 +356,7 @@ mod tests {
             m.split(&id("p"), Axis::Row, &id("p2"), &id("t3"));
             let written = serde_json::to_value(Document::capture(&m, machine)).unwrap();
             assert_eq!(written["spaces"][0]["color"], "teal", "{machine:?}");
-            assert_eq!(written["spaces"][0]["tabs"][0]["floating"], text["spaces"][0]["tabs"][0]["floating"], "{machine:?}");
+            assert_eq!(written["spaces"][0]["tabs"][0]["pinned_note"], text["spaces"][0]["tabs"][0]["pinned_note"], "{machine:?}");
         }
         // Read and written alone: the same document.
         let mut m = Model::default();

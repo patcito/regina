@@ -8,6 +8,7 @@ mod control;
 mod core_bin;
 mod download;
 mod files;
+mod floating;
 mod hc;
 mod keys;
 mod layout;

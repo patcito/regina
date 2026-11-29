@@ -10,7 +10,7 @@ Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 
 ```sh
 herdr-app ls          # spaces > tabs > terminals, including pane IDs
-herdr-app status      # current layout, focus, overlays, zoom and file/mod errors
+herdr-app status      # current layout, focus, overlays, zoom, floating windows and file/mod errors
 herdr-app commands    # available commands, arguments and descriptions
 ```
 
@@ -106,6 +106,20 @@ herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
 `tab.overview` shows every tab of every space as live pictures, for the person to
 pick one (`--open false` closes it). It doesn't change anything; don't open it to
 find a tab yourself: use `ls`.
+
+A pane can float over its tab in a window of its own, which can hold splits:
+`pane.float {pane?, rect?}` (rect `[x, y, width, height]`, fractions of the tab;
+replies `{float, pane}`), `pane.move {pane?, target, edge}` into, within or out
+of a window, `pane.dock {pane? | float?}` back to the tiles, and `float.minimize`,
+`float.restore`, `float.hide`, `float.show`, `float.raise`, `float.move {rect}`,
+`float.close` (each `{float?}`: a window id or one of its panes, default the
+focused pane's). `ls` gives each terminal's `float` and each tab's `floats`;
+`status` gives the shown tab's `floating`. They are kept in the machine's layout:
+
+```sh
+herdr-app do pane.float '{"pane":"p12","rect":[0.55,0.1,0.4,0.5]}'
+herdr-app do float.minimize --float p12
+```
 
 `terminal.select_all {terminal?}` selects a terminal's whole screen and scrollback,
 ready for `terminal.copy`. Without a target it follows keyboard focus. In vim and
