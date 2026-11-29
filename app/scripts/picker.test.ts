@@ -228,6 +228,11 @@ test("search finds a tab by what the tab bar shows: its folder, title and progra
   const tabs = (filter: string) => { view.filter = filter; return view.rows().filter((r: any) => r.kind === "ctx").map((r: any) => r.ctx.id); };
   expect(tabs("quokka")).toEqual(["t2"]);
   expect(tabs("~/src/quokka-api")).toEqual(["t2"]);
+  expect(tabs("~/src/quokka-api - zsh")).toEqual(["t2"]);
+  testPanes[1].title = "pnpm dev";
+  testPanes[1].program = { name: "pnpm" };
+  expect(tabs("~/src/quokka-api: pnpm dev - pnpm")).toEqual(["t2"]);
+  testPanes[1].program = { name: "zsh", shell: true };
   expect(tabs("zsh")).toEqual(["t1", "t2"]);
   expect(tabs("nothing-like-it")).toEqual([]);
   testPanes = [];

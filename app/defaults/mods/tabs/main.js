@@ -51,7 +51,7 @@ function paneLabel(p, h) {
 // opened from the + menu) is called after its lead pane, following it live.
 function label(tab, lead, h) {
   const prog = lead?.program?.name;
-  if (tab.named && !(lead?.program?.agent && tab.name === prog)) return tab.name;
+  if (tab.named && (tab.manual_name || !(lead?.program?.agent && tab.name === prog))) return tab.name;
   // A new session (spaces and tabs made at home, #20) keeps "New session - <when>"
   // until something runs there that says what it is.
   if (tab.session && !(lead && !lead.mod && telling(lead))) return tab.name;

@@ -2734,8 +2734,10 @@ impl AppWindow {
         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let (addr, folder) = self.spawn(Self::agent_argv(argv.clone(), task, on).or(argv), folder, follow, &space, &ctx, on, size, window)?;
-        let ctx_name = ctx_name.map(str::trim).unwrap_or_default();
-        let tab = Tab::new(&ctx, ctx_name, &pane, &addr);
+        let mut tab = Tab::new(&ctx, "", &pane, &addr);
+        if let Some(name) = ctx_name {
+            tab.set_manual_name(name);
+        }
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
         if let Some(p) = self.model.space_mut(&space) {
             p.machine = machine;
@@ -2755,7 +2757,9 @@ impl AppWindow {
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, window)?;
-        self.add_new_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr), focus);
+        let mut tab = Tab::new(&ctx, "", &pane, &addr);
+        tab.set_manual_name(name);
+        self.add_new_tab(&space, tab, focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
 
@@ -3276,7 +3280,7 @@ impl AppWindow {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
                 let Some(name) = Self::arg(a, "name") else { return self.fail("tab.rename needs name (empty: its number)") };
                 let Some(c) = self.model.tab_mut(&id) else { return self.fail(format!("no tab {id:?}")) };
-                c.name = name.trim().to_owned();
+                c.set_manual_name(name);
             }
             "tab.move" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };

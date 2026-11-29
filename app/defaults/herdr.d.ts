@@ -111,6 +111,8 @@ export interface TabInfo {
   name: string;
   /** Someone named it (tab.rename, tab.new {name}). */
   named: boolean;
+  /** The application recorded an explicit tab name (including one equal to the program). */
+  manual_name?: boolean;
   /** The one its space shows. */
   active: boolean;
   /** Most urgent agent status in it, or null. */

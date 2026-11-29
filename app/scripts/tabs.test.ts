@@ -255,6 +255,7 @@ test("vertical tabs list the tabs down the side, previews beside them", () => {
 test("a name the person gave stays even when it is the program's name", () => {
   const zsh = { terminal: "t1", cwd: "/home/me/src", title: "~/src", program: { name: "zsh", key: "zsh", shell: true } };
   expect(label({ name: "zsh", named: true }, zsh, "/home/me")).toBe("zsh");
+  expect(label({ name: "Claude Code", named: true, manual_name: true }, claude, "/home/me")).toBe("Claude Code");
   // A tab Herdr named after the agent it opened still follows the agent.
   expect(label({ name: "Claude Code", named: true }, { ...claude, cwd: "/home/me/w" }, "/home/me")).toBe("~/w: my-task - Claude Code");
 });

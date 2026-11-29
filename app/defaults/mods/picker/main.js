@@ -17,6 +17,8 @@ function folder(cwd, h) {
   return top && (dir.startsWith(top + "/") || dir.startsWith(top + "\\")) ? "~" + dir.slice(top.length) : dir;
 }
 
+const searchTitle = (text) => text.toLowerCase().replace(/:\s+|\s+-\s+/g, " ").replace(/\s+/g, " ").trim();
+
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
 // Space colors, kept by space id in shared "space.colors": a theme
@@ -91,16 +93,27 @@ export default class Picker extends View {
       addrs.forEach(walk);
       return n;
     };
-    // What the tab bar shows for each tab: its panes' folders, titles and programs.
-    const h = home(), paneList = panes();
-    const shown = (id) => paneList.filter((p) => p.tab === id).flatMap((p) => [folder(p.cwd, h), p.title ?? "", p.program?.name ?? "", p.name ?? ""]);
+    // Index the component fields and both title forms the tab bar composes.
+    // Shell prompts can repeat the cwd, which the bar omits from the title.
+    const paneTitles = new Map();
+    if (f) {
+      const h = home();
+      for (const p of panes()) {
+        if (!paneTitles.has(p.tab)) paneTitles.set(p.tab, []);
+        const dir = folder(p.cwd, h), title = p.title ?? "", program = p.program?.name ?? "";
+        paneTitles.get(p.tab).push(p.name ?? "", title, [dir, program].join(" "), [dir, title, program].join(" "));
+      }
+    }
+    const query = searchTitle(f);
     const groups = spaces().map((w) => {
       const ctxs = w.tabs
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
           return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
         })
-        .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? ""), ...shown(c.ctx.id)].join(" ").toLowerCase().includes(f));
+        .filter((c) => !f
+          || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f)
+          || (query && (paneTitles.get(c.ctx.id) ?? []).some(text => searchTitle(text).includes(query))));
       return { w, ctxs };
     });
     const busy = groups.filter((p) => p.w.status && p.ctxs.length);
