@@ -112,15 +112,18 @@ component Regina
               button id="back" press=back aria-label="Close" testId="settings-close"
                 image "symbol:close"
             list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              // The five groups of mobile/DESIGN.md, section 4.
               section
                 row
                   text "General"
                 row
                   text "Remote Hosts"
+              section
                 row
                   text "Interface"
                 row
                   text "Themes"
+              section
                 row
                   text "Terminal"
                 row
@@ -128,6 +131,7 @@ component Regina
               section
                 row
                   text "Developer"
+              section
                 row
                   text "About"
         if e.name == "switcher"

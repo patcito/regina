@@ -4,5 +4,4 @@
 /mobile/dist/
 /mobile/.build/
 /mobile/crates/*/target/
-/.mobile-build/
-.vendor/
+/mobile/**/.vendor/

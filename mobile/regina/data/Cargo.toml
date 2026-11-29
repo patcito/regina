@@ -6,7 +6,8 @@
 name = "regina-data"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# Regina's own licence, not the MIT that Exact's generated workspace declares.
+license = "Apache-2.0"
 publish = false
 workspace = "../.exact/shells"
 
