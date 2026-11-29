@@ -71,6 +71,8 @@ enum Cmd {
     Read(ReadParams),
     /// Send a local file beside a terminal (on its machine); prints where it landed.
     Put(PutParams),
+    /// The ports a terminal's programs listen on, with the process holding each.
+    Ports(crate::ports::PortsParams),
     /// Run one program without a terminal, here or on a machine: exactly what it wrote, and its exit code.
     Exec(ExecParams),
     /// Read, write or edit a file here or on a machine: an agent's hands there.
@@ -504,6 +506,12 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = r["path"].as_str().unwrap_or_default().to_string();
             Out { json: r, human }
         }
+        Cmd::Ports(mut p) => {
+            p.terminal = pick(p.terminal)?;
+            let r = call("terminal.ports", to(&p))?;
+            let human = ports_table(&r);
+            Out { json: r, human }
+        }
         Cmd::Exec(mut p) => {
             if p.on.is_none() {
                 p.cwd = from_here(p.cwd);
@@ -833,6 +841,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("attach", "terminal.attach"),
     ("read", "terminal.read"),
     ("put", "terminal.put"),
+    ("ports", "terminal.ports"),
     ("exec", "machine.exec"),
     ("file read", "file.read"),
     ("file write", "file.write"),

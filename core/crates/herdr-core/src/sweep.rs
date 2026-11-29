@@ -9,6 +9,8 @@ pub const VAR: &str = "HC_SCOPE";
 /// Marks hc's own cores and holders: never swept, nor anything beneath them
 /// (a terminal may start another session's core, which is not its own).
 pub const RUNTIME: &str = "HC_RUNTIME";
+/// One terminal's processes, to look for: its cleanup tokens and its root pid.
+pub type Group = (Vec<String>, Option<i32>);
 
 /// A fresh cleanup token, stamped with when it was made: no process
 /// started before it can carry it, so a sweep need not read those.
@@ -67,6 +69,11 @@ pub fn members(_: &[String]) -> Vec<i32> {
     Vec::new()
 }
 
+#[cfg(windows)]
+pub fn trees(groups: &[Group]) -> Vec<Vec<i32>> {
+    vec![Vec::new(); groups.len()]
+}
+
 /// Hang up, then terminate, then kill every process carrying one of
 /// `tokens`, looking again before each step (they may fork). Returns once none
 /// remain or KILL had its time.
@@ -107,33 +114,56 @@ pub fn members(tokens: &[String]) -> Vec<i32> {
     if tokens.is_empty() {
         return Vec::new();
     }
-    let entries: std::collections::HashSet<Vec<u8>> =
-        tokens.iter().map(|t| format!("{VAR}={t}").into_bytes()).collect();
+    trees(&[(tokens.to_vec(), None)]).remove(0)
+}
+
+/// `members` for many groups in one look at the process table: each group's
+/// processes carrying one of its tokens, its root pid when given, and their
+/// descendants. A process belongs to the first group that claims it.
+#[cfg(unix)]
+pub fn trees(groups: &[Group]) -> Vec<Vec<i32>> {
+    use std::collections::{HashMap, HashSet};
+    let entries: HashMap<Vec<u8>, usize> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (tokens, _))| tokens.iter().map(move |t| (format!("{VAR}={t}").into_bytes(), i)))
+        .collect();
     let runtime = format!("{RUNTIME}=1").into_bytes();
     let me = std::process::id() as i32;
-    let (mut set, mut hc) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let (mut owner, mut hc) = (HashMap::new(), HashSet::new());
     let live: Vec<(i32, i32, u64)> = processes().into_iter().filter(|(pid, ..)| *pid != me).collect();
-    let oldest = oldest(tokens);
-    for &(pid, ..) in live.iter().filter(|(.., started)| *started >= oldest) {
-        let Some(env) = environ(pid) else { continue };
-        let mut vars = env.split(|b| *b == 0);
-        if vars.clone().any(|e| e == runtime) {
-            hc.insert(pid);
-        } else if vars.any(|e| entries.contains(e)) {
-            set.insert(pid);
+    let tokens: Vec<String> = groups.iter().flat_map(|(t, _)| t.iter().cloned()).collect();
+    if !tokens.is_empty() {
+        let oldest = oldest(&tokens);
+        for &(pid, ..) in live.iter().filter(|(.., started)| *started >= oldest) {
+            let Some(env) = environ(pid) else { continue };
+            let mut vars = env.split(|b| *b == 0);
+            if vars.clone().any(|e| e == runtime) {
+                hc.insert(pid);
+            } else if let Some(i) = vars.find_map(|e| entries.get(e)) {
+                owner.insert(pid, *i);
+            }
+        }
+    }
+    for (i, (_, root)) in groups.iter().enumerate() {
+        if let Some(root) = root.filter(|r| live.iter().any(|(pid, ..)| pid == r) && !hc.contains(r)) {
+            owner.entry(root).or_insert(i);
         }
     }
     loop {
-        let before = set.len();
-        let children: Vec<i32> = live
+        let children: Vec<(i32, usize)> = live
             .iter()
-            .filter(|(pid, ppid, _)| set.contains(ppid) && !hc.contains(pid))
-            .map(|(pid, ..)| *pid)
+            .filter(|(pid, ..)| !owner.contains_key(pid) && !hc.contains(pid))
+            .filter_map(|(pid, ppid, _)| owner.get(ppid).map(|i| (*pid, *i)))
             .collect();
-        set.extend(children);
-        if set.len() == before {
-            return set.into_iter().collect();
+        if children.is_empty() {
+            let mut out = vec![Vec::new(); groups.len()];
+            for (pid, i) in owner {
+                out[i].push(pid);
+            }
+            return out;
         }
+        owner.extend(children);
     }
 }
 
@@ -213,6 +243,19 @@ mod tests {
         sweep(&tokens);
         parent.wait().unwrap();
         assert!(members(&tokens).is_empty());
+    }
+
+    #[test]
+    fn trees_split_processes_by_token_and_take_a_root_without_one() {
+        let (a, b) = (token(), token());
+        let (mut one, mut two) = (spawn_sleeper(&a), spawn_sleeper(&b));
+        let mut bare = std::process::Command::new("sleep").arg("30").env_remove(VAR).spawn().unwrap();
+        let groups = [(vec![a], None), (vec![b], None), (Vec::new(), Some(bare.id() as i32))];
+        assert_eq!(trees(&groups), [[one.id() as i32], [two.id() as i32], [bare.id() as i32]]);
+        for child in [&mut one, &mut two, &mut bare] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
     }
 
     #[test]
