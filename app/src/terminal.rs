@@ -5542,6 +5542,56 @@ mod tests {
         });
     }
 
+    /// A terminal on another machine, through a relay that confirmed
+    /// `deferred_history`: its screen first, READY, then its history above.
+    #[gpui::test]
+    fn a_remote_terminal_takes_the_deferred_path_through_a_relay(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "vps/t7".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.ingest([Stream::Data(b"r1\r\nr2\r\n$ ".to_vec()), Stream::Ready { lines: 2 }], cx));
+            assert_eq!(all_rows(terminal), ["r1", "r2", "$"], "the screen at READY, before any history");
+            assert_eq!(terminal.history, Some(super::HistoryLoad::new(2)));
+            let chunk = Stream::History { lines: 2, cols: 20, vt: b"h1\r\nh2".to_vec(), credit: 6 };
+            assert!(terminal.ingest([chunk, Stream::HistoryEnd { lines: 2 }], cx));
+            assert_eq!(all_rows(terminal), ["h1", "h2", "r1", "r2", "$"]);
+            assert_eq!(terminal.history, None);
+        });
+    }
+
+    /// The relay's line dropped before HISTORY_END: it ends the history with
+    /// what came (READY 0 first when READY had not come). The stream stays
+    /// open, what arrived stays, and no loading line is left behind.
+    #[gpui::test]
+    fn a_relay_cut_short_ends_the_history_with_what_came(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "vps/t7".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            // READY came: one chunk of four announced lines, then the cut.
+            assert!(terminal.ingest([Stream::Data(b"r1\r\n$ ".to_vec()), Stream::Ready { lines: 4 }], cx));
+            let chunk = Stream::History { lines: 2, cols: 20, vt: b"h3\r\nh4".to_vec(), credit: 6 };
+            assert!(terminal.ingest([chunk, Stream::HistoryEnd { lines: 2 }], cx));
+            assert_eq!(terminal.history, None, "ended with fewer lines than announced");
+            assert_eq!(all_rows(terminal), ["h3", "h4", "r1", "$"]);
+            terminal.grid.borrow_mut().vt.scroll_to_top();
+            assert_eq!(terminal.history_banner(), None);
+        });
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "vps/t8".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            // READY never came: the relay sends READY 0, then HISTORY_END 0.
+            assert!(terminal.ingest([Stream::Data(b"r1\r\n$ ".to_vec()), Stream::Ready { lines: 0 }, Stream::HistoryEnd { lines: 0 }], cx));
+            assert_eq!(terminal.history, None);
+            // The reattach's plain repaint after the line returns: no history state.
+            assert!(terminal.ingest([Stream::Data(b"\x1b[H\x1b[2Jr1\r\n$ ".to_vec())], cx));
+            assert_eq!(terminal.history, None);
+        });
+    }
+
     /// Behind a full-screen app the core may end the history at once with
     /// nothing sent (#17): no loading line is left behind.
     #[gpui::test]

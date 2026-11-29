@@ -732,6 +732,8 @@ mod tests {
         assert_eq!(attach_params(&new, "t1", 80, 24, Value::Null)["deferred_history"], true);
         assert!(attach_params(&old, "t1", 80, 24, Value::Null).get("deferred_history").is_none(), "old cores keep today's attach");
         assert_eq!(attach_params(&old, "t1", 80, 24, Value::Null)["history"], 2000);
+        // A remote terminal asks the same; the relay forwards it only when the far core can.
+        assert_eq!(attach_params(&new, "vps/t7", 80, 24, Value::Null)["deferred_history"], true);
     }
 
     #[test]
