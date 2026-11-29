@@ -486,7 +486,9 @@ async fn carry_here(conn: Arc<Conn>, channel: u32, sock: tokio::net::TcpStream, 
                 conn.with(|out| out.finish(channel, EOF));
                 return Ok(());
             }
-            conn.with(|out| out.data(channel, &buf[..n]));
+            conn.with(|out| {
+                out.data(channel, &buf[..n]);
+            });
         }
     };
     let recv = receive(rx, &flow, w, |n| {
