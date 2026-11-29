@@ -43,6 +43,8 @@ mod mirror;
 mod put;
 mod route;
 mod run;
+mod tunnel;
+pub use tunnel::carry;
 mod viewers;
 #[cfg(test)]
 use mirror::mirror_event;
@@ -85,6 +87,13 @@ pub struct Line {
     bulk: put::Lane,
     /// Given up though it still hears from there (`remote/put.rs`): dialed again.
     pub(super) retired: tokio::sync::Notify,
+    /// Forwarded TCP connections on it, by channel (`remote/tunnel.rs`).
+    tunnels: Mutex<HashMap<u32, crate::forward::TunnelTx>>,
+    next_tunnel: std::sync::atomic::AtomicU32,
+    /// Where our open tunnels come from on the loopback there (`remote/tunnel.rs`).
+    froms: Mutex<Vec<u16>>,
+    /// Tunnels whose `tunnel.open` is on its way, by channel.
+    opening: Mutex<Vec<u32>>,
 }
 
 impl Line {
@@ -101,6 +110,10 @@ impl Line {
             mirror: Mutex::default(),
             bulk: Default::default(),
             retired: Default::default(),
+            tunnels: Mutex::default(),
+            next_tunnel: Default::default(),
+            froms: Mutex::default(),
+            opening: Mutex::default(),
         })
     }
 
@@ -131,6 +144,7 @@ impl Line {
             }
             return;
         };
+        tunnel::opened(self, &reply);
         let mut allocation = None;
         if let Some((sink, require_resize)) = sink {
             if let Some(ch) = channel {
@@ -543,6 +557,10 @@ async fn hold_io<R, W>(
                 break;
             }
         };
+        if channel & crate::forward::TUNNEL != 0 {
+            tunnel::frame(&line, channel, kind, payload);
+            continue;
+        }
         match (channel, kind) {
             (0, wire::DATA) => {
                 let Ok(message) = serde_json::from_slice::<Value>(&payload) else { continue };
@@ -633,6 +651,7 @@ async fn hold_io<R, W>(
     }
     // Calls still waiting on it fail now ("lost the line"), not at their deadline.
     line.close();
+    lock(&line.tunnels).clear();
     // Viewers here hear that the line is gone and stay open; the programs keep
     // running there, and the viewers get them back with the line.
     let notice = lost_notice(&m.name);

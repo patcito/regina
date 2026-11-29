@@ -194,7 +194,7 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, name, size, foreground, ports, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, name, size, foreground, ports, doc, and forward for subscribers that select nothing) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
@@ -211,6 +211,18 @@ methods! { Ctx<'_>;
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
         "Forget a machine. Its terminals keep running there.",
         errors ["machine_unknown"];
+    "forward.add" => crate::forward::forward_add, crate::forward::ForwardAddParams => crate::forward::ForwardAddResult,
+        "Reach a port on a machine (`on`) from here: listen on 127.0.0.1:`local` (default the same number when free and the machine is not this host, else any free one) and carry each connection over the machine's line to its 127.0.0.1 (or ::1) `port`. Idempotent: an existing forward for that machine and port is returned with `created: false`. Lives as long as this core process. Emits `forward` events.",
+        errors ["invalid_params", "machine_unknown", "taken", "denied", "internal"];
+    "forward.list" => crate::forward::forward_list, Empty => crate::forward::ForwardListResult,
+        "Forwards from here: local port, machine and port there, connections carried now.",
+        errors [];
+    "forward.rm" => crate::forward::forward_rm, crate::forward::ForwardRmParams => crate::forward::ForwardView,
+        "Stop a forward by its local port: it stops listening and its connections close.",
+        errors ["not_found", "denied"];
+    "tunnel.open" => crate::forward::tunnel_open, crate::forward::TunnelOpenParams => crate::forward::TunnelOpenResult,
+        "Between cores: connect to `port` on this machine's loopback and carry it on `channel` of this framed connection (DATA both ways, CREDIT grants, empty DATA ends one direction, CLOSE ends it).",
+        errors ["invalid_params", "refused", "needs_framed"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -788,6 +800,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
     crate::machines::save(&core.paths.state, &st.machines);
     let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
     drop(st);
+    crate::forward::forget_machine(core, &gone.id);
     if last_on_target {
         crate::machines::logout(&core.paths, gone.reach());
     }

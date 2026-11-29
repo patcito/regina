@@ -1,0 +1,391 @@
+//! `forward.*`: a port on a machine, reachable here. This core listens on
+//! 127.0.0.1:<local> and carries each connection over the machine's line to
+//! 127.0.0.1:<port> there (`remote/tunnel.rs`); `tunnel.open` is the far end.
+//! Forwards live as long as this core process; they are not saved.
+
+use crate::api::Call;
+use crate::rpc::RpcError;
+use crate::runtime::Core;
+use crate::wire::{self, Conn};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+/// Channels with this bit carry a forwarded connection; the side that dials
+/// picks them, so they never meet the channels a core hands out.
+pub const TUNNEL: u32 = 1 << 31;
+/// Bytes read at once from a forwarded socket.
+pub const CHUNK: usize = 16 * 1024;
+
+/// Where a tunnel's frames go: the task carrying its socket.
+pub type TunnelTx = mpsc::UnboundedSender<(u8, Vec<u8>)>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardAddParams {
+    /// The machine whose port it is (see `hc machine ls`).
+    #[arg(long, value_name = "MACHINE")]
+    pub on: String,
+    /// The port there, on its 127.0.0.1 (or ::1).
+    pub port: u16,
+    /// The port here (default: the same number when free and the machine is
+    /// not this host, else any free one).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<u16>,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardRmParams {
+    /// The local port of the forward (see `hc forward ls`).
+    pub local: u16,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct ForwardView {
+    /// The port here, on 127.0.0.1.
+    pub local: u16,
+    /// What to open here: `http://127.0.0.1:<local>`.
+    pub url: String,
+    /// The machine, by its name here.
+    pub machine: String,
+    /// The port there.
+    pub port: u16,
+    /// Connections being carried now.
+    pub connections: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ForwardAddResult {
+    #[serde(flatten)]
+    pub forward: ForwardView,
+    /// False: it was already forwarded, and this is that forward.
+    pub created: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ForwardListResult {
+    /// By local port.
+    pub forwards: Vec<ForwardView>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct TunnelOpenParams {
+    /// The port to reach on this machine's loopback.
+    pub port: u16,
+    /// The channel the caller carries it on, with the TUNNEL bit (1 << 31).
+    pub channel: u32,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct TunnelOpenResult {
+    pub channel: u32,
+    /// The port our connection to it comes from, on this machine's loopback.
+    pub from: u16,
+}
+
+struct Forward {
+    local: u16,
+    /// The machine's id: a rename keeps the forward.
+    machine: String,
+    port: u16,
+    connections: Arc<AtomicUsize>,
+    task: tokio::task::AbortHandle,
+}
+
+#[derive(Default)]
+pub struct Forwards(Mutex<Vec<Forward>>);
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.task.abort(); // its listener and every connection it carries
+    }
+}
+
+fn view(core: &Core, f: &Forward) -> ForwardView {
+    let st = core.lock();
+    let machine = st.machines.iter().find(|m| m.id == f.machine).map_or_else(|| f.machine.clone(), |m| m.name.clone());
+    ForwardView {
+        local: f.local,
+        url: format!("http://127.0.0.1:{}", f.local),
+        machine,
+        port: f.port,
+        connections: f.connections.load(Ordering::SeqCst),
+    }
+}
+
+/// Tells subscribers: `change` is `added`, `removed` or `connections`.
+fn tell(core: &Core, change: &str, v: &ForwardView) {
+    let mut data = json!(v);
+    data["change"] = change.into();
+    let mut st = core.lock();
+    core.core_event(&mut st, "forward", data);
+}
+
+fn refuse_afar(core: &Call<'_>) -> Result<(), RpcError> {
+    match core.conn.is_some_and(|c| crate::remote::is_peer(core, c)) {
+        true => Err(RpcError::new("denied", "forwards are set up by the core that listens", "")),
+        false => Ok(()),
+    }
+}
+
+pub(crate) async fn forward_add(core: &Call<'_>, p: ForwardAddParams) -> Result<ForwardAddResult, RpcError> {
+    refuse_afar(core)?;
+    if p.port == 0 {
+        return Err(RpcError::invalid_params("port 0 is not a port"));
+    }
+    let m = {
+        let st = core.lock();
+        let found = st.machines.iter().find(|m| m.name == p.on).cloned();
+        found.ok_or_else(|| crate::machines::unknown(&st.machines, &p.on))?
+    };
+    let existing = lock(&core.forwards.0).iter().position(|f| f.machine == m.id && f.port == p.port);
+    if let Some(i) = existing {
+        let v = view(core, &lock(&core.forwards.0)[i]);
+        if p.local.is_some_and(|l| l != v.local) {
+            return Err(RpcError::new(
+                "taken",
+                format!("{}:{} is already forwarded to local port {}", m.name, p.port, v.local),
+                format!("use it, or hc forward rm {} first", v.local),
+            ));
+        }
+        return Ok(ForwardAddResult { forward: v, created: false });
+    }
+    // The same number reads best, unless the machine is this host: there that
+    // port is its own, and a forward to it with nothing there would reach itself.
+    let same = (m.host != core.info.name).then_some(p.port);
+    let listener = bind(p.local, same).await?;
+    let local = listener.local_addr().map_err(|e| RpcError::internal(e.to_string()))?.port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(accept(core.core.clone(), m.id.clone(), local, p.port, listener, connections.clone()));
+    let f = Forward { local, machine: m.id, port: p.port, connections, task: task.abort_handle() };
+    let v = view(core, &f);
+    lock(&core.forwards.0).push(f);
+    tell(core, "added", &v);
+    Ok(ForwardAddResult { forward: v, created: true })
+}
+
+async fn bind(local: Option<u16>, same: Option<u16>) -> Result<tokio::net::TcpListener, RpcError> {
+    let at = |p: u16| tokio::net::TcpListener::bind(("127.0.0.1", p));
+    match local {
+        Some(l) => at(l).await.map_err(|e| {
+            RpcError::new(
+                "taken",
+                format!("can't listen on local port {l}: {e}"),
+                "pick another --local, or leave it out",
+            )
+        }),
+        None => match at(same.unwrap_or(0)).await {
+            Ok(listener) => Ok(listener),
+            Err(_) => at(0).await.map_err(|e| RpcError::internal(format!("can't listen here: {e}"))),
+        },
+    }
+}
+
+pub(crate) async fn forward_list(core: &Call<'_>, _: crate::api::Empty) -> Result<ForwardListResult, RpcError> {
+    let mut forwards: Vec<ForwardView> = lock(&core.forwards.0).iter().map(|f| view(core, f)).collect();
+    forwards.sort_by_key(|f| f.local);
+    Ok(ForwardListResult { forwards })
+}
+
+pub(crate) async fn forward_rm(core: &Call<'_>, p: ForwardRmParams) -> Result<ForwardView, RpcError> {
+    refuse_afar(core)?;
+    let gone = {
+        let mut forwards = lock(&core.forwards.0);
+        let i = forwards.iter().position(|f| f.local == p.local).ok_or_else(|| {
+            RpcError::new("not_found", format!("no forward on local port {}", p.local), "see hc forward ls")
+        })?;
+        forwards.remove(i)
+    };
+    let v = view(core, &gone);
+    drop(gone);
+    tell(core, "removed", &v);
+    Ok(v)
+}
+
+/// A machine was forgotten: its forwards go with it.
+pub fn forget_machine(core: &Core, id: &str) {
+    let gone: Vec<Forward> = {
+        let mut forwards = lock(&core.forwards.0);
+        let (gone, kept) = std::mem::take(&mut *forwards).into_iter().partition(|f| f.machine == id);
+        *forwards = kept;
+        gone
+    };
+    for f in gone {
+        let v = view(core, &f);
+        drop(f);
+        tell(core, "removed", &v);
+    }
+}
+
+/// Counts a carried connection while it lives, telling subscribers.
+struct Counted {
+    core: Arc<Core>,
+    local: u16,
+}
+
+impl Counted {
+    fn new(core: Arc<Core>, local: u16, n: &AtomicUsize) -> Counted {
+        n.fetch_add(1, Ordering::SeqCst);
+        connections_changed(&core, local);
+        Counted { core, local }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let forwards = lock(&self.core.forwards.0);
+        if let Some(f) = forwards.iter().find(|f| f.local == self.local) {
+            f.connections.fetch_sub(1, Ordering::SeqCst);
+        }
+        drop(forwards);
+        connections_changed(&self.core, self.local);
+    }
+}
+
+fn connections_changed(core: &Core, local: u16) {
+    let v = lock(&core.forwards.0).iter().find(|f| f.local == local).map(|f| view(core, f));
+    if let Some(v) = v {
+        tell(core, "connections", &v);
+    }
+}
+
+async fn accept(
+    core: Arc<Core>,
+    machine: String,
+    local: u16,
+    port: u16,
+    listener: tokio::net::TcpListener,
+    n: Arc<AtomicUsize>,
+) {
+    let mut carried = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((sock, peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await; // out of descriptors: let some close
+                    continue;
+                };
+                let _ = sock.set_nodelay(true);
+                let (core, machine, n) = (core.clone(), machine.clone(), n.clone());
+                carried.spawn(async move {
+                    let _counted = Counted::new(core.clone(), local, &n);
+                    let m = core.lock().machines.iter().find(|m| m.id == machine).cloned();
+                    let Some(m) = m else { return };
+                    if let Err(e) = crate::remote::carry(&core, &m, port, sock, peer).await {
+                        eprintln!("core: forward {local} -> {}:{port}: {}", m.name, e.message);
+                    }
+                });
+            }
+            Some(_) = carried.join_next(), if !carried.is_empty() => {}
+        }
+    }
+}
+
+// The far end.
+
+/// A frame on a tunnel channel of a connection to us: to its task. CREDIT is
+/// the caller's grant for what we send. False: not a tunnel channel.
+pub fn tunnel_in(conn: &Conn, channel: u32, kind: u8, payload: &[u8]) -> bool {
+    if channel & TUNNEL == 0 {
+        return false;
+    }
+    if kind == wire::CREDIT && payload.len() == 4 {
+        let n = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        conn.with(|out| out.credit(channel, n));
+    } else if let Some(tx) = lock(&conn.tunnels).get(&channel) {
+        let _ = tx.send((kind, payload.to_vec()));
+    }
+    true
+}
+
+/// The connection went: its tunnels close.
+pub fn conn_gone(conn: &Conn) {
+    lock(&conn.tunnels).clear();
+}
+
+pub(crate) async fn tunnel_open(core: &Call<'_>, p: TunnelOpenParams) -> Result<TunnelOpenResult, RpcError> {
+    let Some(conn) = core.conn else {
+        return Err(RpcError::new("needs_framed", "a tunnel needs a framed connection", ""));
+    };
+    let channel = p.channel;
+    if channel & TUNNEL == 0 || lock(&conn.tunnels).contains_key(&channel) {
+        return Err(RpcError::invalid_params(format!("channel {channel} is not a free tunnel channel")));
+    }
+    let sock = loopback(p.port).await?;
+    let from = sock.local_addr().map_or(0, |a| a.port());
+    let _ = sock.set_nodelay(true);
+    let (tx, rx) = mpsc::unbounded_channel();
+    lock(&conn.tunnels).insert(channel, tx);
+    conn.with(|out| out.open(channel));
+    tokio::spawn(carry_here(conn.clone(), channel, sock, rx));
+    Ok(TunnelOpenResult { channel, from })
+}
+
+/// 127.0.0.1, else ::1 (`localhost` servers may listen on either).
+async fn loopback(port: u16) -> Result<tokio::net::TcpStream, RpcError> {
+    let dial =
+        |host: &'static str| tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((host, port)));
+    let mut why = String::new();
+    for host in ["127.0.0.1", "::1"] {
+        match dial(host).await {
+            Ok(Ok(sock)) => return Ok(sock),
+            Ok(Err(e)) => why = e.to_string(),
+            Err(_) => why = "no answer within 5 s".into(),
+        }
+    }
+    Err(RpcError::new("refused", format!("nothing answers on port {port} here: {why}"), "start it, or check the port"))
+}
+
+async fn carry_here(
+    conn: Arc<Conn>,
+    channel: u32,
+    sock: tokio::net::TcpStream,
+    mut rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
+) {
+    let (mut r, mut w) = sock.into_split();
+    let mut buf = vec![0; CHUNK];
+    loop {
+        // What we queue goes out as the caller grants it; never more than a window waits.
+        let room = conn.outbox().queued(channel) < wire::WINDOW;
+        tokio::select! {
+            n = r.read(&mut buf), if room => match n {
+                Ok(n) if n > 0 => conn.with(|out| {
+                    out.data(channel, &buf[..n]);
+                }),
+                _ => {
+                    conn.with(|out| out.finish(channel, b"")); // CLOSE once all of it is out
+                    break;
+                }
+            },
+            () = tokio::time::sleep(Duration::from_millis(5)), if !room => {}
+            msg = rx.recv() => match msg {
+                Some((wire::DATA, bytes)) if bytes.is_empty() => {
+                    let _ = w.shutdown().await;
+                }
+                Some((wire::DATA, bytes)) => {
+                    if w.write_all(&bytes).await.is_err() {
+                        conn.with(|out| out.close(channel, b""));
+                        break;
+                    }
+                    let granted = wire::encode(channel, wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
+                    conn.with(|out| out.control(granted));
+                }
+                Some((wire::CLOSE, _)) | None => {
+                    conn.with(|out| out.discard(channel));
+                    break;
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    lock(&conn.tunnels).remove(&channel);
+}

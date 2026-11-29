@@ -360,6 +360,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
     };
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::forward::conn_gone(&conn);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
@@ -531,6 +532,7 @@ where
         }
     };
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::forward::conn_gone(&conn);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
@@ -604,6 +606,9 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
         // A read-only client never types, resizes or focuses: it only takes output.
         if channel != 0 && crate::quic::read_only(conn) && !matches!(kind, wire::CREDIT | wire::CLOSE) {
+            continue;
+        }
+        if crate::forward::tunnel_in(conn, channel, kind, &payload) {
             continue;
         }
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {

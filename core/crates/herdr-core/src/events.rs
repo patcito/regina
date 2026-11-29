@@ -106,6 +106,8 @@ pub(crate) enum Target<'a> {
     Doc {
         name: &'a str,
     },
+    /// A fact about this core itself (a forward): for subscribers that select nothing.
+    Core,
 }
 
 fn record(t: &Terminal) -> Value {
@@ -217,6 +219,12 @@ impl Core {
         self.deliver_event(st, params, Target::Doc { name });
     }
 
+    /// A fact about this core, not a terminal or document (`forward`): it
+    /// concerns subscribers that select nothing, never a core that dialed in.
+    pub fn core_event(&self, st: &mut State, kind: &str, data: Value) {
+        self.deliver_event(st, json!({"type": kind, "data": data}), Target::Core);
+    }
+
     fn deliver_event(&self, st: &mut State, mut params: Value, target: Target<'_>) {
         st.events.seq += 1;
         params["seq"] = st.events.seq.into();
@@ -238,6 +246,9 @@ impl Core {
                     (was.is_some() && sub.filter.wants_terminals() && sub.filter.matches(record)).then_some(record),
                 ),
                 Target::Doc { name } => (sub.filter.wants_doc(name), false, None),
+                Target::Core => {
+                    (sub.filter.all_terminals() && sub.filter.docs.is_empty() && !sub.filter.here_only, false, None)
+                }
             };
             if !now && !before {
                 return true;
