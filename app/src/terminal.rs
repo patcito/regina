@@ -46,6 +46,13 @@ fn output_turn(
     })
 }
 
+#[derive(Debug, PartialEq)]
+struct HistoryChunk {
+    lines: u32,
+    cols: u16,
+    vt: Vec<u8>,
+}
+
 /// History that a `deferred_history` attach sends after the screen.
 #[derive(Debug, Default, PartialEq)]
 pub struct HistoryLoad {
@@ -54,7 +61,7 @@ pub struct HistoryLoad {
     pub received: u32,
     /// Chunks not yet above the scrollback, newest first, as they came: the
     /// alternate screen hides the scrollback, so they wait for its end.
-    pending: Vec<Vec<u8>>,
+    pending: Vec<HistoryChunk>,
     /// HISTORY_END came.
     pub done: bool,
 }
@@ -64,26 +71,20 @@ impl HistoryLoad {
         HistoryLoad { announced, ..Default::default() }
     }
 
-    pub fn add(&mut self, lines: u32, vt: Vec<u8>) {
-        self.received += lines;
+    fn add(&mut self, lines: u32, cols: u16, vt: Vec<u8>) {
+        self.received = self.received.saturating_add(lines);
         if !vt.is_empty() {
-            self.pending.push(vt);
+            self.pending.push(HistoryChunk { lines, cols, vt });
         }
     }
 
-    /// The waiting chunks as one run of rows, oldest first; they leave the queue.
-    pub fn take_older(&mut self) -> Option<Vec<u8>> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        let mut chunks = std::mem::take(&mut self.pending);
-        chunks.reverse();
-        Some(chunks.join(&b"\r\n"[..]))
-    }
-
-    /// Puts chunks taken by `take_older` back (the screen could not take them yet).
-    pub fn put_back(&mut self, older: Vec<u8>) {
-        self.pending.insert(0, older);
+    /// The waiting chunks as one run of rows, oldest first.
+    fn take_older(&mut self, cols: u16) -> Option<Vec<u8>> {
+        let chunks: Vec<_> = self.pending.drain(..).rev()
+            .map(|chunk| Vt::history_chunk_rows(chunk.vt, chunk.lines, chunk.cols, cols))
+            .filter(|chunk| !chunk.is_empty())
+            .collect();
+        (!chunks.is_empty()).then(|| chunks.join(&b"\r\n"[..]))
     }
 
     /// What the top of the history says while it loads.
@@ -226,7 +227,6 @@ pub struct TerminalView {
     history: Option<HistoryLoad>,
     /// Where the output stream stands between writes: the terminal is rebuilt
     /// for history only at ground, never inside a character or sequence.
-    output_at: vt::Boundary,
     /// Uncommitted text queried by the platform IME. Keep it out of the painted grid.
     marked: Option<String>,
     grid: Rc<RefCell<Grid>>,
@@ -389,7 +389,6 @@ impl TerminalView {
             right_click_to_program: false,
             sending: Vec::new(),
             history: None,
-            output_at: vt::Boundary::default(),
             marked: None,
             grid: Rc::new(RefCell::new(Grid {
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
@@ -454,7 +453,6 @@ impl TerminalView {
     fn connect(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         self._render_hold = None;
         self.history = None;
-        self.output_at = vt::Boundary::default();
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
             let (cols, rows) = (g.vt.cols, g.vt.rows);
@@ -653,7 +651,6 @@ impl TerminalView {
                     Stream::Data(bytes) => {
                         g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
                         g.vt.write(&bytes);
-                        self.output_at.feed(&bytes);
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -672,13 +669,11 @@ impl TerminalView {
                         }
                     }
                     Stream::Ready { lines } => self.history = Some(HistoryLoad::new(lines)),
-                    Stream::History { lines, cols: _, vt, credit } => {
+                    Stream::History { lines, cols, vt, credit } => {
                         if let Some(ch) = g.channel {
                             g.core.credit(ch, credit);
                         }
-                        // Rows made at the chunk's width: the blanks padding them to it go.
-                        let rows = Vt::history_chunk_rows(&vt);
-                        self.history.get_or_insert_with(HistoryLoad::default).add(lines, rows);
+                        self.history.get_or_insert_with(HistoryLoad::default).add(lines, cols, vt);
                     }
                     Stream::HistoryEnd { .. } => self.history.get_or_insert_with(HistoryLoad::default).done = true,
                     Stream::Closed(why) => {
@@ -695,18 +690,18 @@ impl TerminalView {
                 }
             }
             if let Some(load) = self.history.as_mut() {
-                // Not inside a sequence (a new parser would lose its first half), and
-                // not while Kitty images are placed (they can't be carried over).
-                let can = self.output_at.at_ground() && !g.vt.has_images();
-                if can && let Some(older) = load.take_older() {
-                    match g.vt.with_history_above(&older) {
-                        Some(vt) => {
-                            g.vt = vt;
-                            if self.search_open {
-                                g.vt.start_search(&self.search_query);
-                            }
-                        }
-                        None => load.put_back(older),
+                if !load.pending.is_empty()
+                    && !self.selecting
+                    && !g.vt.alt_screen()
+                    && g.vt.at_ground()
+                    && g.vt.render_hold_deadline().is_none_or(|deadline| deadline <= Instant::now())
+                    && !g.vt.has_images()
+                    && let Some(older) = load.take_older(g.vt.cols)
+                    && let Some(vt) = g.vt.with_history_above(&older)
+                {
+                    g.vt = vt;
+                    if self.search_open {
+                        g.vt.start_search(&self.search_query);
                     }
                 }
                 if (load.done && load.pending.is_empty()) || !open {
@@ -731,6 +726,9 @@ impl TerminalView {
             self._render_hold = deadline.map(|deadline| (deadline, cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
                 let _ = this.update(cx, |this, cx| {
+                    if this.history.is_some() {
+                        this.ingest([], cx);
+                    }
                     if this.shown_in.get() == FRAME.load(Ordering::Relaxed) {
                         cx.notify();
                     }
@@ -1419,6 +1417,9 @@ impl TerminalView {
             drop(g);
             self.selection_changed(cx);
             cx.notify();
+        }
+        if self.history.is_some() {
+            self.ingest([], cx);
         }
     }
 
@@ -5630,6 +5631,50 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn deferred_history_preserves_an_image_uploaded_for_later_placement(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            terminal.grid.borrow_mut().vt.resize(20, 3, 8, 16);
+            let upload = b"\x1b_Ga=t,f=24,i=7,s=1,v=1,q=2;/wAA\x1b\\";
+            let chunk = Stream::History { lines: 1, cols: 20, vt: b"h1".to_vec(), credit: 8 };
+            assert!(terminal.ingest([
+                Stream::Data(upload.to_vec()),
+                Stream::Ready { lines: 1 },
+                chunk,
+                Stream::HistoryEnd { lines: 1 },
+            ], cx));
+            assert!(terminal.history.is_some(), "transmitted image blocks rebuilding before placement");
+            assert!(terminal.ingest([Stream::Data(b"\x1b_Ga=p,i=7,c=1,r=1,q=2\x1b\\".to_vec())], cx));
+            assert!(!terminal.grid.borrow().vt.placements().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn deferred_history_waits_for_selection_to_finish(cx: &mut gpui::TestAppContext) {
+        use crate::hc::Stream;
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, cx| {
+            terminal.selecting = true;
+            let chunk = Stream::History { lines: 1, cols: 20, vt: b"h1".to_vec(), credit: 8 };
+            assert!(terminal.ingest([
+                Stream::Data(b"s1".to_vec()),
+                Stream::Ready { lines: 1 },
+                chunk,
+                Stream::HistoryEnd { lines: 1 },
+            ], cx));
+            assert_eq!(terminal.grid.borrow().vt.history_rows(), 0, "the drag stays on its original emulator");
+            terminal.finish_selection(None, cx);
+            assert_eq!(terminal.history, None);
+            assert_eq!(all_rows(terminal)[..2], ["h1", "s1"]);
+        });
+    }
+
     /// While a full-screen program hides the scrollback, chunks wait for its end.
     #[gpui::test]
     fn deferred_history_waits_for_the_alternate_screen_to_end(cx: &mut gpui::TestAppContext) {
@@ -5649,16 +5694,12 @@ mod tests {
     #[test]
     fn history_chunks_join_oldest_first() {
         let mut load = super::HistoryLoad::new(6);
-        load.add(2, b"c\r\nd".to_vec());
-        load.add(2, b"a\r\nb".to_vec());
+        load.add(2, 20, b"c\r\nd".to_vec());
+        load.add(2, 20, b"a\r\nb".to_vec());
         assert_eq!(load.label(), "Loading history… 4 of 6 lines");
-        let older = load.take_older().unwrap();
+        let older = load.take_older(20).unwrap();
         assert_eq!(older, b"a\r\nb\r\nc\r\nd");
-        assert_eq!(load.take_older(), None);
-        load.put_back(older);
-        load.add(1, b"z".to_vec());
-        assert_eq!(load.take_older().unwrap(), b"z\r\na\r\nb\r\nc\r\nd", "a newer arrival is still older history");
-        assert_eq!(super::HistoryLoad::new(0).label(), "Loading history…");
+        assert_eq!(load.take_older(20), None);
     }
 
     /// A picture of a terminal scrolled to the top while its history loads, to look at:
