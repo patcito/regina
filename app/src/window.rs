@@ -8609,4 +8609,85 @@ export default class Probe extends View { render() { return div().child("probe")
             image.save(path).unwrap();
         }
     }
+
+    #[test]
+    fn tab_overview_keeps_the_selected_card_in_view() {
+        in_own_process("tab_overview_reveal");
+    }
+
+    /// End (or any arrow) can select a card below the window: the overview
+    /// scrolls it into view, so Enter never picks a card nobody can see.
+    #[gpui::test]
+    fn tab_overview_reveal(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_overview_reveal") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "many", "/tmp", crate::model::Tab::new("tb0", "", "p0", "t0"));
+            for i in 1..40 {
+                this.model.add_tab("sp1", crate::model::Tab::new(&format!("tb{i}"), "", &format!("p{i}"), &format!("t{i}")));
+            }
+            this.model.select_tab("tb0");
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            this.run_as("tab.overview", json!({ "open": true }), true, window, cx);
+        }));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let in_view = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.update(cx, |this, _| {
+            let o = this.overview.as_ref().unwrap();
+            let card = o.cards.borrow()[o.selected.as_deref().unwrap()];
+            let view = o.scroll.bounds();
+            (o.selected.clone().unwrap(), card.top() >= view.top() && card.bottom() <= view.bottom(), card, view)
+        }));
+        draw(cx);
+        assert!(in_view(cx).1, "the shown tab starts in view: {:?}", in_view(cx));
+        cx.simulate_keystrokes("end");
+        draw(cx);
+        draw(cx);
+        let (selected, shown, card, bounds) = in_view(cx);
+        assert_eq!(selected, "tb39");
+        assert!(shown, "the last card is scrolled into view: card {card:?} view {bounds:?}");
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        draw(cx);
+        assert!(in_view(cx).1, "and back up: {:?}", in_view(cx));
+    }
+
+    #[test]
+    fn tab_preview_stops_when_its_tab_closes() {
+        in_own_process("tab_preview_gone");
+    }
+
+    /// A tab closing under a resting pointer (its program exited) takes its
+    /// preview and the preview's redraw clock with it.
+    #[gpui::test]
+    fn tab_preview_gone(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_preview_gone") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            overview_world(this, window, cx);
+            this.run_as("tab.preview", json!({ "id": "tb2" }), true, window, cx);
+        }));
+        cx.executor().advance_clock(super::overview::PREVIEW_DELAY + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| view.update(cx, |this, _| this.tab_preview.as_ref().map(|p| p.shown))), Some(true));
+        cx.update(|_, cx| view.update(cx, |this, _| { this.model.remove_tab("tb2"); }));
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.update(cx, |this, _| this.tab_preview.is_none())), "the preview goes with its tab");
+        let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = frames.clone();
+        let _counted = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        cx.executor().advance_clock(std::time::Duration::from_millis(2000));
+        cx.run_until_parked();
+        assert_eq!(frames.get(), 0, "and its clock stops");
+    }
 }

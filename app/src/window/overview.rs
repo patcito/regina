@@ -21,7 +21,11 @@ pub(super) struct Overview {
     pub(super) hovered: Option<String>,
     /// The tab the arrow keys move and Enter shows; starts at the shown one.
     pub(super) selected: Option<String>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
+    /// Where each card was drawn last (window px), to scroll the selected one into view.
+    pub(super) cards: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// The keys moved the selection: show it on the next draw.
+    reveal: std::cell::Cell<bool>,
     _tick: Task<()>,
 }
 
@@ -142,28 +146,76 @@ pub(super) fn pane_label(
     }
 }
 
-/// The index the arrow `key` moves to in a grid of `len` cards, `columns` wide.
-pub(super) fn step(index: usize, len: usize, columns: usize, key: &str) -> usize {
+/// The card the arrow `key` moves to. The cards are in `groups` (one per
+/// space, each its count of tabs); every group starts a new row of `columns`,
+/// as the overview draws them. Up and down move a row on screen, keeping the
+/// column (or the row's last card); left, right, Tab, Home and End follow the
+/// cards in order. `index` counts across all groups.
+pub(super) fn step(index: usize, groups: &[usize], columns: usize, key: &str) -> usize {
+    let len: usize = groups.iter().sum();
     if len == 0 {
         return 0;
     }
     let columns = columns.max(1);
     let last = len - 1;
+    let index = index.min(last);
+    // Each card's row on screen and column; each row's first card and size.
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    let mut at = Vec::with_capacity(len);
+    let mut first = 0;
+    for &n in groups {
+        for start in (0..n).step_by(columns) {
+            let size = columns.min(n - start);
+            for c in 0..size {
+                at.push((rows.len(), c));
+            }
+            rows.push((first + start, size));
+        }
+        first += n;
+    }
+    let (row, col) = at[index];
+    let in_row = |r: usize| {
+        let (start, size) = rows[r];
+        start + col.min(size - 1)
+    };
     match key {
         "left" => index.saturating_sub(1),
         "right" | "tab" => (index + 1).min(last),
-        "up" => index.checked_sub(columns).unwrap_or(index),
+        "up" => row.checked_sub(1).map(in_row).unwrap_or(index),
         "down" => {
-            if index + columns <= last {
-                index + columns
+            if row + 1 < rows.len() {
+                in_row(row + 1)
             } else {
                 index
             }
         }
         "home" => 0,
         "end" => last,
-        _ => index.min(last),
+        _ => index,
     }
+}
+
+/// The scroll offset (y, 0 or less) that shows a card from `card_top` to
+/// `card_bottom` in a view from `view_top` to `view_bottom`, moving as little
+/// as it can; all window px as last drawn, with `margin` around the card.
+pub(super) fn reveal(
+    offset: f32,
+    view_top: f32,
+    view_bottom: f32,
+    card_top: f32,
+    card_bottom: f32,
+    margin: f32,
+) -> f32 {
+    let (top, bottom) = (card_top - margin, card_bottom + margin);
+    let to = if top < view_top {
+        offset + (view_top - top)
+    } else if bottom > view_bottom {
+        // A card taller than the view shows its top.
+        offset - (bottom - view_bottom).min(top - view_top)
+    } else {
+        offset
+    };
+    to.min(0.0)
 }
 
 /// What a tile of a tab's picture shows.
@@ -211,6 +263,8 @@ impl AppWindow {
                         hovered: None,
                         selected,
                         scroll: ScrollHandle::new(),
+                        cards: Rc::default(),
+                        reveal: std::cell::Cell::new(false),
                         _tick: tick,
                     });
                     // The keys are the overview's while it's open, not the terminal's.
@@ -251,10 +305,19 @@ impl AppWindow {
                     cx.background_executor().timer(PREVIEW_DELAY).await;
                     loop {
                         let alive = this.update(cx, |this, cx| {
-                            let Some(p) = this.tab_preview.as_mut() else {
+                            let tab = this.tab_preview.as_ref().map(|p| p.tab.clone());
+                            let Some(tab) = tab else {
                                 return false;
                             };
-                            p.shown = true;
+                            // Its tab closed under the pointer: nothing to show, no clock to keep.
+                            if this.model.tab(&tab).is_none() {
+                                this.tab_preview = None;
+                                cx.notify();
+                                return false;
+                            }
+                            if let Some(p) = this.tab_preview.as_mut() {
+                                p.shown = true;
+                            }
                             cx.notify();
                             true
                         });
@@ -292,6 +355,7 @@ impl AppWindow {
             return false;
         };
         let order: Vec<String> = self.model.tabs().map(|t| t.id.clone()).collect();
+        let groups: Vec<usize> = self.model.spaces.iter().map(|s| s.tabs.len()).collect();
         let key = ev.keystroke.key.as_str();
         match key {
             "escape" => {
@@ -311,7 +375,7 @@ impl AppWindow {
                     .unwrap_or(0);
                 let to = step(
                     at,
-                    order.len(),
+                    &groups,
                     columns,
                     if ev.keystroke.modifiers.shift && key == "tab" {
                         "left"
@@ -321,6 +385,7 @@ impl AppWindow {
                 );
                 if let Some(o) = self.overview.as_mut() {
                     o.selected = order.get(to).cloned();
+                    o.reveal.set(true);
                 }
                 cx.notify();
             }
@@ -453,6 +518,24 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let o = self.overview.as_ref()?;
+        // The keys moved the selection: scroll it into view, from where the
+        // cards were drawn last (this frame draws at the new offset).
+        if o.reveal.take()
+            && let Some(sel) = o.selected.as_ref()
+            && let Some(at) = o.cards.borrow().get(sel)
+        {
+            let view = o.scroll.bounds();
+            let offset = o.scroll.offset();
+            let y = reveal(
+                f32::from(offset.y),
+                f32::from(view.top()),
+                f32::from(view.bottom()),
+                f32::from(at.top()),
+                f32::from(at.bottom()),
+                f32::from(settings::z(16.0)),
+            );
+            o.scroll.set_offset(point(offset.x, px(y)));
+        }
         let card = self.overview_columns(viewport.width).1;
         let pic_h = card / self.tab_aspect();
         let home = home();
@@ -467,6 +550,7 @@ impl AppWindow {
                 let caption = self.tab_caption(tab, cx);
                 let picture = self.tab_picture(tab, card, pic_h, cx);
                 let (hover_id, pick_id) = (id.clone(), id.clone());
+                let (cards, card_id) = (o.cards.clone(), id.clone());
                 grid = grid.child(
                     div()
                         .id(SharedString::from(format!("overview-{id}")))
@@ -475,6 +559,17 @@ impl AppWindow {
                         .flex_col()
                         .gap(settings::z(6.0))
                         .cursor_pointer()
+                        .relative()
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    cards.borrow_mut().insert(card_id, b);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if let Some(o) = this.overview.as_mut() {
                                 if *hovered {
@@ -607,7 +702,7 @@ impl AppWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{pane_label, short_folder, step, tiles};
+    use super::{pane_label, reveal, short_folder, step, tiles};
     use crate::layout::{Axis, Size as Span};
     use crate::model::{Tab, pane};
     use serde_json::{Value, json};
@@ -711,19 +806,68 @@ mod tests {
 
     #[test]
     fn arrows_move_through_the_grid() {
-        // 7 cards, 3 across: 0 1 2 / 3 4 5 / 6
-        assert_eq!(step(0, 7, 3, "right"), 1);
-        assert_eq!(step(0, 7, 3, "left"), 0);
-        assert_eq!(step(6, 7, 3, "right"), 6);
-        assert_eq!(step(4, 7, 3, "up"), 1);
-        assert_eq!(step(1, 7, 3, "up"), 1);
-        assert_eq!(step(2, 7, 3, "down"), 5);
-        assert_eq!(step(4, 7, 3, "down"), 4);
-        assert_eq!(step(3, 7, 3, "down"), 6);
-        assert_eq!(step(5, 7, 3, "home"), 0);
-        assert_eq!(step(1, 7, 3, "end"), 6);
-        assert_eq!(step(1, 7, 3, "tab"), 2);
-        assert_eq!(step(9, 7, 3, "x"), 6);
-        assert_eq!(step(0, 0, 3, "down"), 0);
+        // One space of 7 cards, 3 across: 0 1 2 / 3 4 5 / 6
+        let one = [7];
+        assert_eq!(step(0, &one, 3, "right"), 1);
+        assert_eq!(step(0, &one, 3, "left"), 0);
+        assert_eq!(step(6, &one, 3, "right"), 6);
+        assert_eq!(step(4, &one, 3, "up"), 1);
+        assert_eq!(step(1, &one, 3, "up"), 1);
+        assert_eq!(step(2, &one, 3, "down"), 5);
+        // The last row is shorter: its last card.
+        assert_eq!(step(4, &one, 3, "down"), 6);
+        assert_eq!(step(3, &one, 3, "down"), 6);
+        assert_eq!(step(6, &one, 3, "down"), 6);
+        assert_eq!(step(5, &one, 3, "home"), 0);
+        assert_eq!(step(1, &one, 3, "end"), 6);
+        assert_eq!(step(1, &one, 3, "tab"), 2);
+        assert_eq!(step(9, &one, 3, "x"), 6);
+        assert_eq!(step(0, &[], 3, "down"), 0);
+    }
+
+    /// Every space starts its own rows: arrows move as the cards are drawn,
+    /// not through one flat list (the review case: 2 across, spaces of 1 and 2).
+    #[test]
+    fn arrows_follow_each_spaces_own_rows() {
+        let groups = [1, 2];
+        // Space 1: [0]; space 2: [1 2]. Down from 0 is 1 (same column), not 2.
+        assert_eq!(step(0, &groups, 2, "down"), 1);
+        assert_eq!(step(2, &groups, 2, "up"), 0);
+        assert_eq!(step(1, &groups, 2, "up"), 0);
+        assert_eq!(step(1, &groups, 2, "down"), 1);
+        // Spaces of 3 and 3, 2 across: [0 1] [2] / [3 4] [5].
+        let groups = [3, 3];
+        assert_eq!(step(1, &groups, 2, "down"), 2);
+        assert_eq!(step(2, &groups, 2, "down"), 3);
+        assert_eq!(step(4, &groups, 2, "up"), 2);
+        assert_eq!(step(5, &groups, 2, "up"), 3);
+        assert_eq!(step(2, &groups, 2, "right"), 3);
+    }
+
+    #[test]
+    fn revealing_a_card_scrolls_as_little_as_it_can() {
+        // View 100..500 on screen, offset -200 (scrolled down 200).
+        assert_eq!(
+            reveal(-200.0, 100.0, 500.0, 150.0, 300.0, 10.0),
+            -200.0,
+            "in view: stays"
+        );
+        assert_eq!(
+            reveal(-200.0, 100.0, 500.0, 40.0, 190.0, 10.0),
+            -130.0,
+            "above: its top shows"
+        );
+        assert_eq!(
+            reveal(-200.0, 100.0, 500.0, 600.0, 750.0, 10.0),
+            -460.0,
+            "below: its bottom shows"
+        );
+        assert_eq!(
+            reveal(-10.0, 100.0, 500.0, 40.0, 190.0, 10.0),
+            0.0,
+            "never past the top"
+        );
+        // Taller than the view: its top.
+        assert_eq!(reveal(0.0, 100.0, 200.0, 300.0, 600.0, 0.0), -200.0);
     }
 }
