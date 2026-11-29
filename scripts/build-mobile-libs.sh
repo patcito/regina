@@ -310,6 +310,50 @@ verify_archive() { # <target> <archive>
   [ "$bad" = 0 ]
 }
 
+# Mach-O: the archive bundles Zig's compiler_rt, whose memset Zig emits as a
+# strong definition there (weak on ELF), next to ghostty's own strong memset
+# (src/quirks_memset.zig). A linker that loads every member, as the iOS app
+# link does, stops with "duplicate symbol: memset". Every symbol compiler_rt.o
+# shares with another member is weakened, the ELF semantics ghostty relies on,
+# so ghostty's definition wins.
+strong_defs() { # <object> -> its non-weak external definitions, one per line
+  "$OBJDUMP_TOOL" --version >/dev/null 2>&1 || return 1
+  llvm_tool llvm-nm >/dev/null || return 1
+  "$(llvm_tool llvm-nm)" -m --defined-only "$1" 2>/dev/null \
+    | awk '/\(__/ && / external / && !/ weak / { print $NF }' | sort -u
+}
+
+weaken_darwin_compiler_rt() { # <archive>
+  local archive="$1" dir shared sym args=()
+  dir="$(mktemp -d "$WORK_DIR/weaken.XXXXXX")"
+  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; return 1; }
+  if [ ! -f "$dir/compiler_rt.o" ]; then rm -rf -- "$dir"; return 0; fi
+  : >"$dir/others"
+  for f in "$dir"/*.o; do
+    [ "$(basename "$f")" = compiler_rt.o ] || strong_defs "$f" >>"$dir/others"
+  done
+  shared="$(comm -12 <(strong_defs "$dir/compiler_rt.o") <(sort -u "$dir/others"))"
+  if [ -n "$shared" ]; then
+    for sym in $shared; do args+=("--weaken-symbol=$sym"); done
+    note "weakening compiler_rt's ${shared//$'\n'/ } (another member defines it)"
+    "$(llvm_tool llvm-objcopy)" "${args[@]}" "$dir/compiler_rt.o" "$dir/compiler_rt.weak.o"
+    mv -f "$dir/compiler_rt.weak.o" "$dir/compiler_rt.o"
+    (cd "$dir" && "$AR_TOOL" r "$archive" compiler_rt.o)
+  fi
+  rm -rf -- "$dir"
+}
+
+# No symbol may have two strong definitions in one archive (Mach-O targets).
+verify_no_duplicates() { # <archive>
+  local archive="$1" dir dups
+  dir="$(mktemp -d "$WORK_DIR/dups.XXXXXX")"
+  (cd "$dir" && "$AR_TOOL" x "$archive")
+  dups="$(for f in "$dir"/*.o; do strong_defs "$f"; done | sort | uniq -d)"
+  rm -rf -- "$dir"
+  if [ -n "$dups" ]; then echo "  FAIL: defined strongly by two members: ${dups//$'\n'/ }"; return 1; fi
+  echo "  symbols: no strong definition twice"
+}
+
 verify_target() { # <target> <libdir>
   local target="$1" libdir="$2" so desc
   verify_archive "$target" "$libdir/libghostty-vt.a" || return 1
@@ -325,7 +369,10 @@ verify_target() { # <target> <libdir>
       esac
       ;;
   esac
-  if [ "$target" != host ] && [ "${target#ios-}" != "$target" ] && [ -n "$OBJDUMP_TOOL" ]; then
+  if [ "${target#ios-}" != "$target" ]; then
+    verify_no_duplicates "$libdir/libghostty-vt.a" || return 1
+  fi
+  if [ "${target#ios-}" != "$target" ] && [ -n "$OBJDUMP_TOOL" ]; then
     local one
     one="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
     (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a")
@@ -543,6 +590,10 @@ for t in "${REQUESTED[@]}"; do
   [ -f "$out/lib/libghostty-vt.a" ] || { FAILED+=("$t: zig build produced no libghostty-vt.a"); continue; }
 
   echo "  verifying"
+  if [ "$kind" = ios ] && ! weaken_darwin_compiler_rt "$out/lib/libghostty-vt.a"; then
+    FAILED+=("$t: cannot adjust compiler_rt in the archive")
+    continue
+  fi
   if ! verify_target "$t" "$out/lib"; then
     FAILED+=("$t: verification failed (see above)")
     continue
