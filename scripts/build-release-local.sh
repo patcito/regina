@@ -31,10 +31,54 @@ VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
 OUT_DIR="${ROOT}/dist/${TAG}"
 mkdir -p "$OUT_DIR"
 
-echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl)"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+# Resolve Zig 0.16.0 (needed by ghostty-vt and ghostty-sys; mise on vm-ft has
+# no global zig shim default).
+if [ -z "${ZIG:-}" ]; then
+  if command -v mise >/dev/null 2>&1 && zig_dir="$(mise where zig@0.16.0 2>/dev/null)" && [ -x "${zig_dir}/zig" ]; then
+    export ZIG="${zig_dir}/zig"
+    export PATH="${zig_dir}:${PATH}"
+  elif command -v mise >/dev/null 2>&1 && zig_dir="$(mise where zig@0.16.0 2>/dev/null)" && [ -x "${zig_dir}/bin/zig" ]; then
+    export ZIG="${zig_dir}/bin/zig"
+    export PATH="${zig_dir}/bin:${PATH}"
+  elif command -v zig >/dev/null 2>&1 && zig version >/dev/null 2>&1; then
+    export ZIG="$(command -v zig)"
+  else
+    echo "error: Zig 0.16.0 not found (install with 'mise install zig@0.16.0' or set ZIG)" >&2
+    exit 1
+  fi
+fi
+
+# Ensure the x86_64-unknown-linux-musl Rust target is installed.
+if command -v rustup >/dev/null 2>&1; then
+  if ! rustup target list --installed | grep -qx 'x86_64-unknown-linux-musl'; then
+    echo "==> Installing Rust target x86_64-unknown-linux-musl"
+    rustup target add x86_64-unknown-linux-musl
+  fi
+fi
+
+# Pick a C compiler for x86_64-unknown-linux-musl (musl-gcc if installed,
+# otherwise a thin wrapper around `zig cc -target x86_64-linux-musl`).
+MUSL_CC="${CC_x86_64_unknown_linux_musl:-}"
+if [ -z "$MUSL_CC" ]; then
+  if command -v musl-gcc >/dev/null 2>&1; then
+    MUSL_CC="musl-gcc"
+  else
+    MUSL_CC="${STAGE}/zig-musl-cc"
+    cat > "$MUSL_CC" <<EOF
+#!/usr/bin/env bash
+exec "${ZIG}" cc -target x86_64-linux-musl "\$@"
+EOF
+    chmod +x "$MUSL_CC"
+  fi
+fi
+
+echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl, CC=${MUSL_CC})"
 (
   cd "${ROOT}/core"
-  CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-musl-gcc}" \
+  CC_x86_64_unknown_linux_musl="$MUSL_CC" \
     cargo build --release --locked --target x86_64-unknown-linux-musl -p herdr-core
   bin="target/x86_64-unknown-linux-musl/release/herdr-core"
   "$bin" --version
@@ -50,9 +94,6 @@ echo "==> Building herdr-app (${TAG}, linux-x86_64)"
 )
 
 echo "==> Building Arch packages (regina-core, regina-app)"
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-
 core_sha="$(sha256sum "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" | awk '{print $1}')"
 app_sha="$(sha256sum "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" | awk '{print $1}')"
 desktop_sha="$(sha256sum "${ROOT}/packaging/arch/regina-app/herdr-app.desktop" | awk '{print $1}')"
@@ -108,14 +149,17 @@ if [ "$UPLOAD" = 1 ]; then
     "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
     "${OUT_DIR}/regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
   )
-  if gh release view "$TAG" >/dev/null 2>&1; then
-    gh release upload "$TAG" "${assets[@]}" --clobber
-  else
-    gh release create "$TAG" "${assets[@]}" --draft --title "Regina ${TAG}" --notes "Built on vm-ft; pending release.yml publish."
-  fi
+  (
+    cd "$ROOT"
+    if gh release view "$TAG" >/dev/null 2>&1; then
+      gh release upload "$TAG" "${assets[@]}" --clobber
+    else
+      gh release create "$TAG" "${assets[@]}" --draft --title "Regina ${TAG}" --notes "Built on vm-ft; pending release.yml publish."
+    fi
+  )
 fi
 
 if [ "$PUBLISH" = 1 ]; then
   echo "==> Triggering publishing-only release.yml for ${TAG}"
-  gh workflow run release.yml -f tag="$TAG" -f publish_aur=true
+  (cd "$ROOT" && gh workflow run release.yml -f tag="$TAG" -f publish_aur=true)
 fi
