@@ -7,6 +7,7 @@
 use crate::hc::Core;
 mod floats;
 mod movable;
+mod overview;
 mod pane_drag;
 mod pane_size;
 mod titlebar;
@@ -395,6 +396,10 @@ pub struct AppWindow {
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
+    /// The tab overview, while open (`tab.overview`).
+    overview: Option<overview::Overview>,
+    /// A tab's preview under a tab bar (`tab.preview`).
+    tab_preview: Option<overview::Preview>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -533,6 +538,8 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
+            overview: None,
+            tab_preview: None,
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -3798,6 +3805,7 @@ impl AppWindow {
                 crate::update::relaunch();
                 cx.quit();
             }
+            "tab.overview" | "tab.preview" => return self.overview_command(name, a, window, cx),
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
@@ -5688,6 +5696,8 @@ impl Render for AppWindow {
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
+        let overview = self.overview_layer(window.viewport_size(), cx);
+        let preview = self.preview_layer(cx);
         div()
             .id("herdr")
             .track_focus(&self.focus)
@@ -5735,6 +5745,11 @@ impl Render for AppWindow {
                 }
             }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.overview_open() {
+                    this.overview_key(ev, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     if this.pane_drag.is_some() {
                         this.cancel_pane_drag(cx);
@@ -5769,6 +5784,8 @@ impl Render for AppWindow {
             .children(tracker)
             .children(win_tracker)
             .child(pane_drag)
+            .children(overview)
+            .children(preview)
             .child(crate::bench::frame_end())
     }
 }
@@ -8376,5 +8393,220 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    /// Two spaces, three tabs (the last one shown, split in two), for the overview's tests.
+    fn overview_world(this: &mut super::AppWindow, window: &mut Window, cx: &mut Context<super::AppWindow>) {
+        let mut tab = crate::model::Tab::new("tb1", "", "p1", "t1");
+        tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+        this.model.add_space("sp1", "web", "/tmp", tab);
+        this.model.add_tab("sp1", crate::model::Tab::new("tb2", "notes", "p3", "t3"));
+        let mut tab = crate::model::Tab::new("tb3", "", "p4", "t4");
+        tab.root.split("p4", super::Axis::Column, crate::model::pane("p5", "t5"), "col".into());
+        this.model.add_space("sp2", "", "/tmp", tab);
+        this.documents.entry(String::new()).or_default().available = true;
+        this.sync(window, cx);
+    }
+
+    #[test]
+    fn tab_overview_opens_picks_and_closes() {
+        in_own_process("tab_overview_keys");
+    }
+
+    #[gpui::test]
+    fn tab_overview_keys(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_overview_keys") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            overview_world(this, window, cx);
+            assert_eq!(this.model.active_tab().unwrap().id, "tb3");
+            assert_eq!(this.run_as("tab.overview", json!({}), true, window, cx), json!({ "open": true }));
+            assert!(this.overview_open());
+            // open: true on an open overview leaves it; a bad value is refused.
+            assert_eq!(this.run_as("tab.overview", json!({ "open": true }), true, window, cx), json!({ "open": true }));
+            assert!(this.run_as("tab.overview", json!({ "open": "yes" }), true, window, cx).get("error").is_some());
+            assert!(this.overview_open());
+        }));
+        cx.run_until_parked();
+        // Arrows move from the shown tab, in tab order across spaces; Enter shows it.
+        cx.simulate_keystrokes("left left");
+        cx.update(|_, cx| view.update(cx, |this, _| assert_eq!(this.overview.as_ref().unwrap().selected.as_deref(), Some("tb1"))));
+        cx.simulate_keystrokes("right enter");
+        cx.update(|_, cx| view.update(cx, |this, _| {
+            assert!(!this.overview_open());
+            assert_eq!(this.model.active_tab().unwrap().id, "tb2");
+            assert_eq!(this.model.active.as_deref(), Some("sp1"));
+        }));
+        // Typing while it's open goes nowhere; Escape closes it; calling again toggles.
+        cx.update(|window, cx| view.update(cx, |this, cx| { this.run_as("tab.overview", json!(null), true, window, cx); }));
+        cx.simulate_keystrokes("x escape");
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(!this.overview_open());
+            assert_eq!(this.model.active_tab().unwrap().id, "tb2");
+            this.run_as("tab.overview", json!(null), true, window, cx);
+            this.run_as("tab.overview", json!(null), true, window, cx);
+            assert!(!this.overview_open());
+        }));
+    }
+
+    #[test]
+    fn tab_overview_refreshes_only_while_open() {
+        in_own_process("tab_overview_clock");
+    }
+
+    #[gpui::test]
+    fn tab_overview_clock(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_overview_clock") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            overview_world(this, window, cx);
+            this.run_as("tab.overview", json!({ "open": true }), true, window, cx);
+        }));
+        cx.run_until_parked();
+        let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = frames.clone();
+        let _counted = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        cx.executor().advance_clock(std::time::Duration::from_millis(1000));
+        cx.run_until_parked();
+        assert!((4..=6).contains(&frames.get()), "about 5 redraws a second while open: {}", frames.get());
+        cx.update(|window, cx| view.update(cx, |this, cx| { this.run_as("tab.overview", json!({ "open": false }), true, window, cx); }));
+        cx.run_until_parked();
+        let closed = frames.get();
+        cx.executor().advance_clock(std::time::Duration::from_millis(2000));
+        cx.run_until_parked();
+        assert_eq!(frames.get(), closed, "the clock stops with the overview");
+    }
+
+    #[test]
+    fn tab_preview_waits_for_the_pointer_to_rest() {
+        in_own_process("tab_preview_delay");
+    }
+
+    #[gpui::test]
+    fn tab_preview_delay(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("tab_preview_delay") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            overview_world(this, window, cx);
+            assert!(this.run_as("tab.preview", json!({ "id": "nope" }), true, window, cx).get("error").is_some());
+            assert!(this.run_as("tab.preview", json!({ "id": "tb1", "at": 3 }), true, window, cx).get("error").is_some());
+            assert_eq!(this.run_as("tab.preview", json!({ "id": "tb1", "at": { "x": 40, "y": 30 } }), true, window, cx), json!({ "shown": "tb1" }));
+        }));
+        let shown = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.update(cx, |this, _| this.tab_preview.as_ref().map(|p| (p.tab.clone(), p.shown, p.at))));
+        cx.executor().advance_clock(super::overview::PREVIEW_DELAY - std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), Some(("tb1".into(), false, point(px(40.), px(30.)))));
+        cx.executor().advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(shown(cx).map(|s| s.1), Some(true));
+        // The same tab again moves it, without waiting again; another tab waits.
+        cx.update(|window, cx| view.update(cx, |this, cx| { this.run_as("tab.preview", json!({ "id": "tb1", "at": { "x": 50, "y": 30 } }), true, window, cx); }));
+        assert_eq!(shown(cx), Some(("tb1".into(), true, point(px(50.), px(30.)))));
+        cx.update(|window, cx| view.update(cx, |this, cx| { this.run_as("tab.preview", json!({ "id": "tb2" }), true, window, cx); }));
+        assert_eq!(shown(cx).map(|s| s.1), Some(false));
+        // Leaving hides it, and so does the overview opening.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert_eq!(this.run_as("tab.preview", json!({}), true, window, cx), json!({ "shown": null }));
+            assert!(this.tab_preview.is_none());
+            this.run_as("tab.preview", json!({ "id": "tb2" }), true, window, cx);
+            this.run_as("tab.overview", json!({ "open": true }), true, window, cx);
+            assert!(this.tab_preview.is_none());
+            assert_eq!(this.run_as("tab.preview", json!({ "id": "tb2" }), true, window, cx), json!({ "shown": null }));
+            assert!(this.tab_preview.is_none());
+        }));
+    }
+
+    /// Pictures of the tab overview and a tab preview, to look at:
+    /// `HERDR_OVERVIEW_SHOT=<file.png> HERDR_PREVIEW_SHOT=<file.png> cargo test -- --ignored tab_overview_pictures`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn tab_overview_pictures() {
+        in_own_process("tab_overview_picture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tab_overview_picture() {
+        use gpui::AppContext as _;
+        use serde_json::json;
+        if !running_alone("tab_overview_picture") {
+            return;
+        }
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = gpui::HeadlessAppContext::with_platform(platform, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), json!({
+            "id": "root", "type": "block", "padding": 8, "content": { "tab": "active", "pane": { "gap": 6, "radius": 6, "border": { "color": "border" } } }
+        }).to_string()).unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        let screens: [(&str, &[u8]); 5] = [
+            ("p1", b"\x1b[1;32m~/Apps/replay-web\x1b[0m $ pnpm dev\r\n\r\n  \x1b[1;36mVITE\x1b[0m v5.4.2  ready in 312 ms\r\n\r\n  \x1b[32m->\x1b[0m  Local:   \x1b[36mhttp://localhost:5173/\x1b[0m\r\n  \x1b[2m->  Network: use --host to expose\x1b[0m\r\n"),
+            ("p2", b"\x1b[44;37m Files \x1b[0m\r\n src/\r\n   main.rs\r\n   \x1b[33mwindow.rs\x1b[0m\r\n Cargo.toml\r\n"),
+            ("p3", b"# notes\r\n\r\n- overview: grid of live tabs\r\n- preview: hover a tab 400 ms\r\n"),
+            ("p4", b"\x1b[1;35m lazygit \x1b[0m  main \x1b[32m+2\x1b[0m\r\n\x1b[7m M src/window/overview.rs \x1b[0m\r\n   M src/terminal/thumb.rs\r\n"),
+            ("p5", b"top - 12:01:07 up 3 days, load average: 0.42\r\nTasks: 212 total,   1 running\r\n\x1b[7m  PID USER   %CPU COMMAND          \x1b[0m\r\n 4242 me     12.0 herdr-app\r\n"),
+        ];
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                overview_world(this, window, cx);
+                for (pane, bytes) in screens {
+                    // As hidden tabs are: fitted to their panes (half panes in the split tabs).
+                    let cols = if matches!(pane, "p1" | "p2") { 60 } else { 100 };
+                    let rows = if matches!(pane, "p4" | "p5") { 14 } else { 30 };
+                    this.terms[pane].view.read(cx).fit(cols, rows, size(px(9.), px(18.)), 1.0);
+                    this.terms[pane].view.read(cx).feed(bytes);
+                }
+                this.cwds.insert("t1".into(), format!("{}/Apps/replay-web", super::home()));
+                this.run_as("tab.overview", json!({ "open": true }), true, window, cx);
+                if let Some(o) = this.overview.as_mut() {
+                    o.hovered = Some("tb1".into());
+                }
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        let shot = |cx: &mut gpui::HeadlessAppContext| cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            window.render_to_image().unwrap()
+        }).unwrap();
+        let image = shot(&mut cx);
+        if let Ok(path) = std::env::var("HERDR_OVERVIEW_SHOT") {
+            image.save(path).unwrap();
+        }
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                this.run_as("tab.overview", json!({ "open": false }), true, window, cx);
+                this.run_as("tab.preview", json!({ "id": "tb1", "at": { "x": 120, "y": 40 } }), true, window, cx);
+                this.tab_preview.as_mut().unwrap().shown = true;
+            });
+        }).unwrap();
+        let image = shot(&mut cx);
+        if let Ok(path) = std::env::var("HERDR_PREVIEW_SHOT") {
+            image.save(path).unwrap();
+        }
     }
 }

@@ -233,6 +233,23 @@ Show the previous tab.
 
 No arguments.
 
+## `tab.overview`
+
+Show every tab of every space as a live picture of its panes, under its space's name; click one (or arrows and Enter) to show it, Escape closes. Calling again closes it; open true or false sets it.
+
+| Argument | Required |
+|---|---|
+| `open` | no |
+
+## `tab.preview`
+
+A tab bar's hover preview: once the pointer has rested 400 ms, a live picture of tab id below at ({x, y} in window px, e.g. the tab's bottom left; default: the pointer). No id hides it.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+| `at` | no |
+
 ## `pane.zoom`
 
 Show only this pane of its tab, or all again.

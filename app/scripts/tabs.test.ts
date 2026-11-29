@@ -29,12 +29,13 @@ class Element {
 const source = await readFile(new URL("../defaults/mods/tabs/main.js", import.meta.url), "utf8");
 const element = () => new Element();
 const commands: string[] = [];
+const sent: [string, unknown][] = [];
 const store: Record<string, string> = {};
 const values: Record<string, unknown> = {
   View: class {}, div: element, svg: element, image: element, h_flex: element,
   ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
   spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "a" }, { id: "t2", name: "b", active: true }, { id: "t3", name: "c" }] }],
-  panes: () => [], run(command: string) { commands.push(command); }, openOverlay() {}, theme: () => ({}),
+  panes: () => [], run(command: string, args?: unknown) { commands.push(command); sent.push([command, args]); }, openOverlay() {}, theme: () => ({}),
   window: () => null, shared: () => null, layout: () => null, settings: () => ({ zoom: 1 }),
   localStorage: { getItem: (key: string) => store[key] ?? null, setItem(key: string, value: string) { store[key] = value; } },
 };
@@ -52,7 +53,7 @@ function wheel() {
     handler({ delta: { x: 0, y }, delta_lines: lines === undefined ? undefined : { x: 0, y: lines }, touch_phase });
   };
 }
-beforeEach(() => { commands.length = 0; });
+beforeEach(() => { commands.length = 0; sent.length = 0; });
 // Bun runs every test file in one process: give the later ones the real clock.
 afterAll(() => setSystemTime());
 
@@ -174,4 +175,24 @@ test("a shell's title never replaces its tab's name", () => {
   expect(label({ name: "", named: false }, shell)).toBe("zsh");
   expect(label({ name: "notes", named: true }, shell)).toBe("notes");
   expect(label({ name: "", named: false }, undefined)).toBe("Terminal");
+});
+
+test("resting on another tab asks for its preview below it, leaving hides it", () => {
+  const view = new Tabs();
+  view.init();
+  const root = view.render() as Element;
+  const move = (id: string) => root.findById(`tab-${id}`)!.calls.on_mouse_move[0] as Handler;
+  const hover = (id: string) => root.findById(`tab-${id}`)!.calls.on_hover[0] as (hovered: boolean) => void;
+  const bounds = { x: 40, y: 10, width: 90, height: 29 };
+  move("t1")({ bounds });
+  move("t1")({ bounds });
+  expect(sent).toEqual([["tab.preview", { id: "t1", at: { x: 40, y: 39 } }]]);
+  hover("t1")(false);
+  expect(sent.at(-1)).toEqual(["tab.preview", {}]);
+  // The shown tab has no preview of itself.
+  move("t2")({ bounds });
+  expect(sent).toHaveLength(2);
+  // Leaving a tab whose preview already went asks nothing more.
+  hover("t1")(false);
+  expect(sent).toHaveLength(2);
 });

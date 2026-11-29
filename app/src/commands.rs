@@ -56,6 +56,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("tab.unsettle", &[opt("id")], "Bring a settled tab back to the lists."),
     cmd("tab.next", &[], "Show the next tab."),
     cmd("tab.prev", &[], "Show the previous tab."),
+    cmd("tab.overview", &[opt("open")], "Show every tab of every space as a live picture of its panes, under its space's name; click one (or arrows and Enter) to show it, Escape closes. Calling again closes it; open true or false sets it."),
+    cmd("tab.preview", &[opt("id"), opt("at")], "A tab bar's hover preview: once the pointer has rested 400 ms, a live picture of tab id below at ({x, y} in window px, e.g. the tab's bottom left; default: the pointer). No id hides it."),
     cmd("pane.zoom", &[opt("pane")], "Show only this pane of its tab, or all again."),
     cmd("pane.rename", &[opt("pane"), opt("name")], "Name a pane (default: the focused one; asks the person when no name; an empty name: unnamed again)."),
     cmd("pane.focus", &[opt("pane"), opt("terminal")], "Focus a pane (or the pane showing a terminal)."),
