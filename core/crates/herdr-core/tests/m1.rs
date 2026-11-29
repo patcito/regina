@@ -812,3 +812,67 @@ fn read_gives_ansi_or_html_with_the_same_lines_as_text() {
     wait_finished(&s, &t);
     assert_eq!(read("html")["text"], html["text"]);
 }
+
+#[test]
+fn every_terminal_finds_hc_on_its_path_and_a_path_that_has_one_is_left_alone() {
+    let mut s = Session::new();
+    s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let t = run(&s, &["sh", "-c", "echo \"[$(command -v hc)]\"; hc --version; echo \"PATH=$PATH\"; sleep 100"]);
+    wait_text(&s, &t, "PATH=");
+    let shim = s.root.join("state/herdr-core/test/bin");
+    let out = text(&s, &t);
+    assert!(out.contains(&format!("[{}/hc]", shim.display())), "{out}");
+    assert!(out.contains(&format!("hc {}", env!("CARGO_PKG_VERSION"))), "it runs this build: {out}");
+    assert!(out.contains(&format!("PATH={}:/usr/bin:/bin", shim.display())), "{out}");
+    assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), std::path::Path::new(BIN));
+    s.hc(&["server", "stop"]);
+
+    // One already on PATH wins: nothing is added.
+    let mine = s.root.join("mine");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::os::unix::fs::symlink(BIN, mine.join("hc")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", mine.display());
+    s.env.push(("PATH".into(), path.clone()));
+    let t = run(&s, &["sh", "-c", "echo \"PATH=$PATH\"; sleep 100"]);
+    wait_text(&s, &t, "PATH=");
+    let out = text(&s, &t);
+    assert!(out.lines().any(|l| l == format!("PATH={path}")), "{out}");
+}
+
+#[test]
+fn an_hc_on_path_that_cannot_run_does_not_count() {
+    let mut s = Session::new();
+    let junk = s.root.join("junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(junk.join("hc"), "not a program").unwrap(); // mode 0644
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", junk.display())));
+    let t = run(&s, &["sh", "-c", "hc --version; echo done; sleep 100"]);
+    wait_text(&s, &t, "done");
+    let out = text(&s, &t);
+    assert!(out.contains(&format!("hc {}", env!("CARGO_PKG_VERSION"))), "this build's hc goes first: {out}");
+}
+
+#[test]
+fn an_hc_on_a_relative_path_is_resolved_from_the_terminal_folder() {
+    let s = Session::new();
+    s.json(&["server", "status"]);
+    let bin = s.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(BIN, bin.join("hc")).unwrap();
+    let path = "bin:/usr/bin:/bin";
+    let started = s.connect().call(
+        1,
+        "terminal.run",
+        serde_json::json!({
+            "cwd": s.root,
+            "argv": ["sh", "-c", "command -v hc; hc --version; echo PATH=\"$PATH\"; sleep 100"],
+            "env": {"PATH": path},
+        }),
+    );
+    let terminal = started["result"]["address"].as_str().unwrap();
+    wait_text(&s, terminal, "PATH=");
+    let out = text(&s, terminal);
+    let found = bin.join("hc");
+    assert!(out.lines().any(|line| line == "bin/hc" || found.to_str() == Some(line)), "{out}");
+    assert!(out.lines().any(|line| line == format!("PATH={path}")), "{out}");
+}

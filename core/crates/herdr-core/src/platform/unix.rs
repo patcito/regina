@@ -1229,6 +1229,13 @@ impl Write for PtyIo {
 pub type Process = Child;
 
 /// Starts `argv` on a new terminal of `cols`x`rows`.
+pub(super) fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: the path is a NUL-terminated string valid for this call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
 pub fn spawn_pty(
     argv: &[String],
     env: &std::collections::BTreeMap<String, String>,

@@ -94,6 +94,80 @@ pub fn logout_linger() -> (Option<bool>, Option<String>) {
     }
 }
 
+/// The names `hc` can have in a folder on PATH, the first being the one
+/// [`hc_dir`] writes. Windows: a `.cmd` shim, since a copy of the binary would
+/// not find the ConPTY files beside the real one.
+pub const HC: &[&str] = if cfg!(windows) { &["hc.cmd", "hc.exe"] } else { &["hc"] };
+
+/// Whether `dir` has an `hc` the shell can run: a file, executable on Unix.
+pub fn has_hc(dir: &std::path::Path) -> bool {
+    HC.iter().any(|name| {
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else { return false };
+        #[cfg(unix)]
+        {
+            meta.is_file() && unix::is_executable(&dir.join(name))
+        }
+        #[cfg(windows)]
+        {
+            meta.is_file()
+        }
+    })
+}
+
+/// A folder whose `hc` runs this build: its own folder when that has one,
+/// else `<state>/bin`, holding a link to it (Unix) or a `hc.cmd` that runs it
+/// (Windows).
+pub fn hc_dir(exe: &std::path::Path, state: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = exe.parent()?;
+    if exe.file_name().is_some_and(|n| HC.iter().any(|h| n == *h)) || has_hc(dir) {
+        return Some(dir.into());
+    }
+    let bin = state.join("bin");
+    let shim = bin.join(HC[0]);
+    #[cfg(unix)]
+    let current = std::fs::read_link(&shim).ok().as_deref() == Some(exe);
+    #[cfg(windows)]
+    let current = std::fs::read_to_string(&shim).ok().as_deref() == Some(windows::HC_SHIM);
+    if !current {
+        std::fs::create_dir_all(&bin).ok()?;
+        let tmp = bin.join(format!(".hc-{}", random_hex()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(exe, &tmp).ok()?;
+        #[cfg(windows)]
+        std::fs::write(&tmp, windows::HC_SHIM).ok()?;
+        std::fs::rename(&tmp, &shim).inspect_err(|_| drop(std::fs::remove_file(&tmp))).ok()?;
+    }
+    Some(bin)
+}
+
+#[cfg(all(test, unix))]
+mod hc_tests {
+    #[test]
+    fn hc_dir_is_the_builds_folder_when_it_has_hc_else_a_link_under_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(format!("/var/tmp/hc-dir-{}", super::random_hex()));
+        let (bin, state) = (root.join("bin"), root.join("state"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("herdr-core");
+        std::fs::write(&exe, "").unwrap();
+        let shim = super::hc_dir(&exe, &state).unwrap();
+        assert_eq!(shim, state.join("bin"));
+        assert_eq!(std::fs::read_link(shim.join("hc")).unwrap(), exe);
+        // A plain file called hc that can't run is no hc.
+        std::fs::write(bin.join("hc"), "").unwrap();
+        assert!(!super::has_hc(&bin));
+        assert_eq!(super::hc_dir(&exe, &state).unwrap(), state.join("bin"));
+        std::fs::set_permissions(bin.join("hc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::has_hc(&bin));
+        assert_eq!(super::hc_dir(&exe, &state).unwrap(), bin, "its own hc wins");
+        // Another build path: the link follows it.
+        let other = root.join("other-herdr-core");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(std::fs::read_link(super::hc_dir(&other, &state).unwrap().join("hc")).unwrap(), other);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Refresh logout survival away from request handling.
 pub fn start_logout_linger() {
     #[cfg(target_os = "linux")]
@@ -258,6 +332,8 @@ pub fn monitor_host_shutdown() -> impl Sized {
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::HC_SHIM_EXE;
 #[cfg(windows)]
 pub use windows::*;
 #[cfg(windows)]
