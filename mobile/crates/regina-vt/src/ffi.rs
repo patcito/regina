@@ -333,3 +333,19 @@ impl Handles {
         Err(Error::Unavailable)
     }
 }
+
+#[cfg(all(test, regina_vt_linked))]
+mod layout {
+    use super::sys::{Style, StyleColor};
+    use std::mem::{align_of, offset_of, size_of};
+
+    /// The numbers libghostty-vt's own type manifest gives for 64-bit
+    /// targets (aarch64-linux-android and x86_64-linux-gnu builds agree).
+    #[test]
+    fn style_matches_the_library_manifest() {
+        assert_eq!(size_of::<StyleColor>(), 16);
+        assert_eq!((size_of::<Style>(), align_of::<Style>()), (72, 8));
+        assert_eq!(offset_of!(Style, bold), 56);
+        assert_eq!(offset_of!(Style, underline), 64);
+    }
+}
