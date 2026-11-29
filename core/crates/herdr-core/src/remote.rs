@@ -868,9 +868,10 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
 /// Where a terminal started on `conn` logs in from, as sshd would put it: the
 /// IP of a direct connection, else the dialing core's name. None: this machine.
 pub fn login_host(core: &Core, conn: Option<&Arc<Conn>>) -> Option<String> {
-    let conn = conn?;
+    let ip = |addr: &std::net::SocketAddr| addr.ip().to_canonical().to_string();
+    let Some(conn) = conn else { return crate::server::PLAIN_PEER.try_with(ip).ok() };
     if let Some(addr) = conn.peer_addr.get() {
-        return Some(addr.ip().to_canonical().to_string());
+        return Some(ip(addr));
     }
     let key = conn_key(conn);
     let st = core.lock();

@@ -105,14 +105,15 @@ mod imp {
             }
             Err(e) => e,
         };
-        let denied = matches!(direct.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS));
-        let reason = format!("{}: {direct}", files.utmp.display());
+        // The helper is the system's own libc: it may write what the core may not or cannot.
+        let permission = matches!(direct.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS));
+        let denied = permission || matches!(direct.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Unsupported);
+        let mut reason = format!("{}: {direct}", files.utmp.display());
+        if permission {
+            reason.push_str(" (needs root or the utmp group)");
+        }
         let Some(helper) = files.helpers.iter().find(|h| h.is_file()).filter(|_| denied) else {
-            login.reason = Some(if denied {
-                format!("{reason} (needs root or the utmp group), and no utempter helper is installed")
-            } else {
-                reason
-            });
+            login.reason = Some(if denied { format!("{reason}, and no utempter helper is installed") } else { reason });
             return (login, None);
         };
         match run_helper(helper, master, &["add", host]) {
@@ -197,8 +198,11 @@ mod imp {
 
     #[cfg(not(target_os = "macos"))]
     pub(super) mod os {
-        //! The utmp file format glibc reads (`struct utmp`, 384 bytes on every
-        //! Linux ABI), written with glibc's locking and slot rules.
+        //! The utmp file format glibc reads (`struct utmp`), written with
+        //! glibc's locking and slot rules. Its size depends on the ABI: 384
+        //! bytes where 64-bit glibc keeps 32-bit times for compatibility
+        //! (x86-64), 400 where it does not (aarch64, riscv64, loongarch64).
+        //! Elsewhere the layout is not known here: only the helper writes.
         use super::Files;
         use std::fs::{File, OpenOptions};
         use std::io::{self, Read, Write};
@@ -207,22 +211,49 @@ mod imp {
 
         pub const USER_PROCESS: i16 = 7;
         pub const DEAD_PROCESS: i16 = 8;
-        pub const RECORD: usize = 384;
         const LINE: std::ops::Range<usize> = 8..40;
         const ID: std::ops::Range<usize> = 40..44;
         const USER: std::ops::Range<usize> = 44..76;
         const HOST: std::ops::Range<usize> = 76..332;
 
+        /// One ABI's `struct utmp`: its size, and whether `ut_session` and
+        /// `ut_tv` are 64-bit (`long`, `struct timeval`) or 32-bit.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Layout {
+            pub size: usize,
+            pub wide: bool,
+        }
+
+        pub const COMPAT: Layout = Layout { size: 384, wide: false };
+        pub const WIDE: Layout = Layout { size: 400, wide: true };
+
+        /// This build's layout, if known.
+        pub const NATIVE: Option<Layout> = if cfg!(target_arch = "x86_64") {
+            Some(COMPAT)
+        } else if cfg!(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")) {
+            Some(WIDE)
+        } else {
+            None
+        };
+
         pub fn write(files: &Files, kind: i16, line: &str, pid: u32, user: &str, host: &str) -> io::Result<()> {
+            let Some(layout) = NATIVE else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the utmp layout of this architecture is not known here",
+                ));
+            };
             let session = unsafe { libc::getsid(pid as i32) };
-            let record = encode(kind, pid, line, user, host, session.max(0), super::now());
-            put(&files.utmp, &record)?;
+            let record = encode(layout, kind, pid, line, user, host, session.max(0), super::now());
+            put(&files.utmp, layout, &record)?;
             // wtmp is the history (`last`); the live record above is what matters.
-            let _ = append(&files.wtmp, &record);
+            let _ = append(&files.wtmp, layout, &record);
             Ok(())
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn encode(
+            layout: Layout,
             kind: i16,
             pid: u32,
             line: &str,
@@ -230,9 +261,9 @@ mod imp {
             host: &str,
             session: i32,
             at: (i64, i32),
-        ) -> [u8; RECORD] {
-            let mut r = [0u8; RECORD];
-            let text = |r: &mut [u8; RECORD], at: std::ops::Range<usize>, s: &str| {
+        ) -> Vec<u8> {
+            let mut r = vec![0u8; layout.size];
+            let text = |r: &mut [u8], at: std::ops::Range<usize>, s: &str| {
                 let n = s.len().min(at.len());
                 r[at.start..at.start + n].copy_from_slice(&s.as_bytes()[..n]);
             };
@@ -242,12 +273,20 @@ mod imp {
             r[ID].copy_from_slice(&super::line_id(line));
             text(&mut r, USER, user);
             text(&mut r, HOST, host);
-            r[336..340].copy_from_slice(&session.to_ne_bytes());
-            r[340..344].copy_from_slice(&(at.0 as i32).to_ne_bytes());
-            r[344..348].copy_from_slice(&at.1.to_ne_bytes());
+            let addr = if layout.wide {
+                r[336..344].copy_from_slice(&i64::from(session).to_ne_bytes());
+                r[344..352].copy_from_slice(&at.0.to_ne_bytes());
+                r[352..360].copy_from_slice(&i64::from(at.1).to_ne_bytes());
+                360
+            } else {
+                r[336..340].copy_from_slice(&session.to_ne_bytes());
+                r[340..344].copy_from_slice(&(at.0 as i32).to_ne_bytes());
+                r[344..348].copy_from_slice(&at.1.to_ne_bytes());
+                348
+            };
             match host.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(ip)) => r[348..352].copy_from_slice(&ip.octets()),
-                Ok(std::net::IpAddr::V6(ip)) => r[348..364].copy_from_slice(&ip.octets()),
+                Ok(std::net::IpAddr::V4(ip)) => r[addr..addr + 4].copy_from_slice(&ip.octets()),
+                Ok(std::net::IpAddr::V6(ip)) => r[addr..addr + 16].copy_from_slice(&ip.octets()),
                 Err(_) => {}
             }
             r
@@ -265,24 +304,36 @@ mod imp {
             (kind, i32::from_ne_bytes(r[4..8].try_into().unwrap()), text(LINE), text(USER), text(HOST))
         }
 
+        /// A file whose length is not whole records of this layout was written
+        /// with another one: writing it would corrupt other logins.
+        fn whole_records(path: &std::path::Path, len: usize, layout: Layout) -> io::Result<()> {
+            match len % layout.size {
+                0 => Ok(()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {len} bytes is not whole {}-byte records", path.display(), layout.size),
+                )),
+            }
+        }
+
         /// glibc's pututxline: replace the slot with the same id (types 5-8), else append.
-        fn put(path: &std::path::Path, record: &[u8; RECORD]) -> io::Result<()> {
+        pub(super) fn put(path: &std::path::Path, layout: Layout, record: &[u8]) -> io::Result<()> {
             let mut file = OpenOptions::new().read(true).write(true).open(path)?;
             lock(&file)?;
             let mut all = Vec::new();
             file.read_to_end(&mut all)?;
+            whole_records(path, all.len(), layout)?;
             let slot = all
-                .as_chunks::<RECORD>()
-                .0
-                .iter()
+                .chunks_exact(layout.size)
                 .position(|r| (5..=8).contains(&i16::from_ne_bytes([r[0], r[1]])) && r[ID] == record[ID]);
-            let at = slot.map_or(all.len() - all.len() % RECORD, |i| i * RECORD);
+            let at = slot.map_or(all.len(), |i| i * layout.size);
             file.write_all_at(record, at as u64)
         }
 
-        fn append(path: &std::path::Path, record: &[u8; RECORD]) -> io::Result<()> {
+        fn append(path: &std::path::Path, layout: Layout, record: &[u8]) -> io::Result<()> {
             let mut file = OpenOptions::new().append(true).open(path)?;
             lock(&file)?;
+            whole_records(path, file.metadata()?.len() as usize, layout)?;
             file.write_all(record)
         }
 
@@ -375,29 +426,69 @@ mod imp {
 
         #[cfg(not(target_os = "macos"))]
         fn records(path: &std::path::Path) -> Vec<(i16, i32, String, String, String)> {
-            std::fs::read(path).unwrap().as_chunks::<{ os::RECORD }>().0.iter().map(|r| os::decode(r)).collect()
+            let size = os::NATIVE.expect("a known layout").size;
+            std::fs::read(path).unwrap().chunks_exact(size).map(os::decode).collect()
         }
 
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         #[test]
         fn the_record_layout_is_glibcs() {
-            assert_eq!(std::mem::size_of::<libc::utmpx>(), os::RECORD);
+            let Some(layout) = os::NATIVE else { return };
+            let (session, tv, addr) = if layout.wide { (336, 344, 360) } else { (336, 340, 348) };
+            assert_eq!(std::mem::size_of::<libc::utmpx>(), layout.size);
             assert_eq!(std::mem::offset_of!(libc::utmpx, ut_line), 8);
             assert_eq!(std::mem::offset_of!(libc::utmpx, ut_id), 40);
             assert_eq!(std::mem::offset_of!(libc::utmpx, ut_user), 44);
             assert_eq!(std::mem::offset_of!(libc::utmpx, ut_host), 76);
-            assert_eq!(std::mem::offset_of!(libc::utmpx, ut_session), 336);
-            assert_eq!(std::mem::offset_of!(libc::utmpx, ut_tv), 340);
-            assert_eq!(std::mem::offset_of!(libc::utmpx, ut_addr_v6), 348);
+            assert_eq!(std::mem::offset_of!(libc::utmpx, ut_session), session);
+            assert_eq!(std::mem::offset_of!(libc::utmpx, ut_tv), tv);
+            assert_eq!(std::mem::offset_of!(libc::utmpx, ut_addr_v6), addr);
+        }
+
+        // aarch64 glibc (no 32-bit time compat): long ut_session, struct timeval ut_tv, 400 bytes.
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn the_wide_layout_puts_session_time_and_address_where_aarch64_glibc_reads_them() {
+            let r = os::encode(os::WIDE, os::USER_PROCESS, 42, "pts/3", "me", "100.64.0.7", 9, (1_800_000_000, 5));
+            assert_eq!(r.len(), 400);
+            assert_eq!(os::decode(&r), (os::USER_PROCESS, 42, "pts/3".into(), "me".into(), "100.64.0.7".into()));
+            assert_eq!(i64::from_ne_bytes(r[336..344].try_into().unwrap()), 9);
+            assert_eq!(i64::from_ne_bytes(r[344..352].try_into().unwrap()), 1_800_000_000);
+            assert_eq!(i64::from_ne_bytes(r[352..360].try_into().unwrap()), 5);
+            assert_eq!(&r[360..364], &[100, 64, 0, 7]);
+            let r = os::encode(os::COMPAT, os::USER_PROCESS, 42, "pts/3", "me", "100.64.0.7", 9, (7, 5));
+            assert_eq!((r.len(), &r[340..344], &r[348..352]), (384, &7i32.to_ne_bytes()[..], &[100, 64, 0, 7][..]));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn a_utmp_of_another_record_size_is_never_written_directly() {
+            let dir = scratch("layout");
+            let files = files(&dir);
+            // One record of the other layout: writing ours after it would split it.
+            let foreign = if os::NATIVE == Some(os::WIDE) { os::COMPAT } else { os::WIDE };
+            let other = os::encode(foreign, os::USER_PROCESS, 1, "pts/999", "root", "10.0.0.9", 1, (1, 0));
+            std::fs::write(&files.utmp, &other).unwrap();
+            std::fs::write(&files.wtmp, &other).unwrap();
+            let (pty, mut child) = pty();
+            let (login, entry) = start(&files, pty.master(), pty.line(), child.id(), "box");
+            assert!(!login.written && entry.is_none(), "{login:?}");
+            assert!(login.reason.unwrap().contains("not whole"));
+            assert_eq!(std::fs::read(&files.utmp).unwrap(), other, "untouched");
+            assert_eq!(std::fs::read(&files.wtmp).unwrap(), other, "untouched");
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         #[cfg(not(target_os = "macos"))]
         #[test]
         fn a_login_is_recorded_like_ssh_and_marked_dead_at_logout() {
+            let Some(layout) = os::NATIVE else { return };
             let dir = scratch("direct");
             let files = files(&dir);
             // Someone else's login keeps its slot.
-            let other = os::encode(os::USER_PROCESS, 1, "pts/999", "root", "10.0.0.9", 1, (1, 0));
+            let other = os::encode(layout, os::USER_PROCESS, 1, "pts/999", "root", "10.0.0.9", 1, (1, 0));
             std::fs::write(&files.utmp, other).unwrap();
             std::fs::write(&files.wtmp, b"").unwrap();
             let (pty, mut child) = pty();

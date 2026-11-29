@@ -1,10 +1,15 @@
-#![cfg(target_os = "linux")] // macOS writes utmpx through libc; covered by the unit tests there.
+// macOS writes utmpx through libc (its unit tests); other Linux ABIs use only the helper.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")
+))]
 
 mod common;
 
 use common::*;
 
-const RECORD: usize = 384;
+/// glibc's `struct utmp`: 384 bytes with 32-bit time compat (x86-64), else 400.
+const RECORD: usize = if cfg!(target_arch = "x86_64") { 384 } else { 400 };
 
 /// Scratch utmp and wtmp for `s` (`HC_LOGIN_FILES`), as a system has them.
 fn login_files(s: &Session) -> std::path::PathBuf {
@@ -85,4 +90,32 @@ fn every_terminal_can_be_a_login_and_a_refused_one_says_why() {
     let login = get(&s, &t)["login"].clone();
     assert_eq!(login["written"], false, "{login}");
     assert!(login["reason"].as_str().unwrap().contains("utmp"), "{login}");
+}
+
+#[tokio::test]
+async fn a_direct_client_running_a_terminal_in_plain_mode_logs_in_from_its_ip() {
+    use tokio::io::AsyncBufReadExt;
+    const TOKEN: &str = "plain-mode-secret-token-01";
+    let s = Session::new();
+    let dir = login_files(&s);
+    std::fs::create_dir_all(s.root.join("config/herdr-core")).unwrap();
+    let config = format!("quic_listen = \"127.0.0.1:0\"\nquic_auth_token = \"{TOKEN}\"\n");
+    std::fs::write(s.root.join("config/herdr-core/config.toml"), config).unwrap();
+    s.json(&["ls"]);
+    let hello = s.connect().call(1, "hello", serde_json::json!({}))["result"].clone();
+    let (addr, pin) = (hello["quic_addr"].as_str().unwrap(), hello["quic_cert_sha256"].as_str().unwrap());
+
+    // No framed mode: plain JSON lines after the hello.
+    let mut direct = herdr_core::quic::client::dial(addr, pin, TOKEN, serde_json::json!({})).await.unwrap();
+    let run = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "terminal.run",
+        "params": {"argv": ["sh", "-c", "sleep 100"]}});
+    direct.send.write_all(format!("{run}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    direct.recv.read_line(&mut line).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let t = reply["result"]["address"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string();
+
+    let login = get(&s, &t)["login"].clone();
+    assert_eq!((login["host"].as_str(), login["written"].as_bool()), (Some("127.0.0.1"), Some(true)), "{login}");
+    assert_eq!(records(&dir.join("utmp"))[0].3, "127.0.0.1");
 }
