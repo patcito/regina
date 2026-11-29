@@ -3505,6 +3505,49 @@ impl AppWindow {
                 self.open_overlay("goto".into(), spec, window, cx);
                 return;
             }
+            "terminal.download" => {
+                let focused = self.focused_terminal(window, cx).map(|t| (t.address.clone(), t.view.read(cx).selected_text()));
+                let (address, selected) = match Self::owned(a, "terminal") {
+                    Some(t) => (Some(t), None),
+                    None => focused.map_or((None, None), |(t, s)| (Some(t), s)),
+                };
+                let Some(address) = address.filter(|t| self.live.contains_key(t)) else { return self.fail("no such running terminal") };
+                let Some((machine, _)) = address.split_once('/') else {
+                    return self.fail("this terminal is on this computer: its files are already here");
+                };
+                let machine = machine.to_owned();
+                let Some(path) = Self::owned(a, "path").filter(|p| !p.trim().is_empty()) else {
+                    if !person {
+                        return self.fail("terminal.download needs path");
+                    }
+                    if self.overlays.iter().any(|o| o.id == "download") {
+                        self.close_overlay("download", window, cx);
+                        return;
+                    }
+                    let value = selected.as_deref().and_then(crate::download::looks_like_path).unwrap_or_default();
+                    let spec = json!({ "mod": "prompt", "kind": "dialog", "width": 460, "props": {
+                        "title": format!("Download from {machine}"), "label": "File", "field": "path", "value": value,
+                        "hint": format!("Saved to {}", crate::download::folder().display()), "button": "Download",
+                        "command": { "name": "terminal.download", "args": { "terminal": address } } } });
+                    self.open_overlay("download".into(), spec, window, cx);
+                    return;
+                };
+                let path = path.trim().to_owned();
+                let cwd = self.cwds.get(&address).cloned();
+                let name = crate::download::name(&path).to_owned();
+                self.layout_notice(&format!("Downloading {name}"), &format!("From {machine}…"), window, cx);
+                let core = self.core.clone();
+                let fetch = cx.background_executor().spawn(async move { crate::download::fetch(&core, &machine, &path, cwd.as_deref()) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = fetch.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(there) => this.layout_notice(&format!("Downloaded {name}"), &format!("Saved to {there}"), window, cx),
+                        Err(error) => this.error_notice(&format!("Cannot download {name}"), &error, window, cx),
+                    });
+                }).detach();
+                self.reply = Some(json!({ "downloading": Self::owned(a, "path"), "to": crate::download::folder() }));
+                return;
+            }
             "terminal.keep" => {
                 let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
                 self.answer(r);
@@ -7356,6 +7399,112 @@ mod tests {
             assert_eq!(this.model.focused_pane().as_deref(), Some("pb"));
             assert_eq!((this.veil(Some(0.5), "pa"), this.veil(Some(0.5), "pb")), (None, None), "a zoomed tab isn't veiled");
         }));
+    }
+
+    /// A picture of the Download a file… prompt and the toasts a download
+    /// shows, to look at: `HERDR_DOWNLOAD_SHOT=<file.png> cargo test -- --ignored download_picture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn download_picture() {
+        in_own_process("download_shot");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn download_shot() {
+        use gpui::{AppContext as _, size};
+        use serde_json::json;
+        if !running_alone("download_shot") {
+            return;
+        }
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = gpui::HeadlessAppContext::with_platform(platform, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), json!({
+            "id": "root", "type": "block", "padding": 8, "content": { "tab": "active" }
+        }).to_string()).unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(1000.), px(640.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                this.model.add_space("sp1", "", "/srv", crate::model::Tab::new("tb1", "", "p1", "vps/t1"));
+                this.live.insert("vps/t1".into(), json!({ "address": "vps/t1", "state": "live" }));
+                this.documents.entry(String::new()).or_default().available = true;
+                this.sync(window, cx);
+                // The offline core refuses the copy: its toasts show under the prompt.
+                let r = this.run_as("terminal.download", json!({ "terminal": "vps/t1", "path": "/srv/app/build.tar.gz" }), false, window, cx);
+                assert!(r.get("error").is_none(), "{r}");
+                let r = this.run_as("terminal.download", json!({ "terminal": "vps/t1" }), true, window, cx);
+                assert!(r.get("error").is_none(), "{r}");
+            });
+        }).unwrap();
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let image = cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            window.render_to_image().unwrap()
+        }).unwrap();
+        if let Ok(path) = std::env::var("HERDR_DOWNLOAD_SHOT") {
+            image.save(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn download_asks_for_a_remote_file_and_refuses_local_ones() {
+        in_own_process("download_prompt");
+    }
+
+    /// `terminal.download`: scripts need a path; a terminal on this computer
+    /// has nothing to download; a person without a path gets the prompt (again:
+    /// closed); with a path the copy starts at once (the offline core then fails it).
+    #[gpui::test]
+    fn download_prompt(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("download_prompt") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "board", "", json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("s1", "one", "/srv", crate::model::Tab::new("a", "a", "pa", "vps/t2"));
+            this.live.insert("vps/t2".into(), json!({ "address": "vps/t2", "state": "live" }));
+            this.live.insert("t1".into(), json!({ "address": "t1", "state": "live" }));
+            this.sync(window, cx);
+        }));
+        let open = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.read_with(cx, |this, _| this.overlays.iter().any(|o| o.id == "download")));
+        let run = |args: serde_json::Value, person: bool, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.run_as("terminal.download", args, person, window, cx)
+        }));
+        let script = run(json!({ "terminal": "vps/t2" }), false, cx);
+        assert!(script["error"].as_str().is_some_and(|e| e.contains("needs path")), "{script}");
+        let local = run(json!({ "terminal": "t1", "path": "/etc/hosts" }), false, cx);
+        assert!(local["error"].as_str().is_some_and(|e| e.contains("already here")), "{local}");
+        let gone = run(json!({ "terminal": "vps/t9", "path": "/x" }), false, cx);
+        assert!(gone["error"].as_str().is_some_and(|e| e.contains("no such running terminal")), "{gone}");
+        run(json!({ "terminal": "vps/t2" }), true, cx);
+        assert!(open(cx), "the person is asked");
+        run(json!({ "terminal": "vps/t2" }), true, cx);
+        assert!(!open(cx), "again: closed");
+        let started = run(json!({ "terminal": "vps/t2", "path": "logs/app.log" }), false, cx);
+        assert_eq!(started["downloading"], "logs/app.log", "{started}");
+        assert_eq!(started["to"], json!(crate::download::folder()), "{started}");
     }
 
     #[test]

@@ -1824,3 +1824,18 @@ fn palette_offers_add_a_remote_host(cx: &mut TestAppContext) {
     assert!(calls.unexpected.is_empty(), "{:?}", calls.unexpected);
     assert!(calls.effects.contains(&("run".into(), vec![json!("mod.open"), json!({"name":"machine-add"})])), "{:?}", calls.effects);
 }
+
+#[gpui::test]
+fn the_download_prompt_asks_for_a_file_and_runs_the_download(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let p = json!({"overlay":"o1","title":"Download from vps","label":"File","field":"path","button":"Download","value":"/srv/app/out.log",
+        "hint":"Saved to /home/me/Downloads","command":{"name":"terminal.download","args":{"terminal":"vps/t2"}}});
+    let (tree, effects) = settled(cx, &staged, "mods/prompt", p, "this.submit();");
+    assert!(tree.contains("text \"File\"") && tree.contains("text \"Download\"") && tree.contains("Saved to /home/me/Downloads"), "{tree}");
+    assert!(effects.contains(&("run".into(), vec![json!("terminal.download"), json!({"terminal":"vps/t2","path":"/srv/app/out.log"})])), "{effects:?}");
+    // Renames keep their Name field and Save button.
+    let (tree, effects) = settled(cx, &staged, "mods/prompt", props(), "this.submit();");
+    assert!(tree.contains("text \"Name\"") && tree.contains("text \"Save\""), "{tree}");
+    assert!(effects.contains(&("run".into(), vec![json!("space.rename"), json!({"id":"s1","name":"Name"})])), "{effects:?}");
+}

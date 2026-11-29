@@ -75,6 +75,10 @@ folder on that space's machine (default: the shown space; `--place right|down` s
 Without `--folder` it is the person's Go to folder prompt (Ctrl+Shift+G,
 Cmd+Shift+G on macOS), which lists that machine's folders as they type; from
 `do` it needs `--folder`.
+`terminal.download --path /srv/app/out.log --terminal vps/t3` saves that
+machine's file into this computer's Downloads folder (relative paths start at
+the terminal's folder); without `--path` it is the person's Download a file…
+prompt. For your own copies use `hc cp vps:/path ./`.
 `hc machine ls` lists machines; the person adds one with Add machine (the sidebar, Settings, or "Add a remote host" in the palette: `mod.open machine-add`). Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 

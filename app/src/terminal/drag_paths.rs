@@ -21,8 +21,15 @@ pub(super) fn same_machine(paths: &DraggedPaths, target: &str) -> Result<bool, &
     match paths.on.as_deref() {
         None => Ok(false),
         Some(source) if target.split_once('/').map(|(machine, _)| machine) == Some(source) => Ok(true),
-        Some(_) => Err("Drop these files into a terminal on their own machine. Copying from another machine is not supported yet."),
+        Some(_) => Err("Drop these files into a terminal on their own machine, or on this computer to download them. Copying between two other machines is hc cp's job (hc cp a:/path b:/path)."),
     }
+}
+
+/// Another machine's files dropped on a terminal on this computer: they are
+/// downloaded (into Downloads) and their paths here pasted. The source machine.
+pub(super) fn download_from<'a>(paths: &'a DraggedPaths, target: &str) -> Result<Option<&'a str>, &'static str> {
+    validate_paths(&paths.paths)?;
+    Ok(paths.on.as_deref().filter(|_| !target.contains('/')))
 }
 
 pub(super) fn validate_upload(paths: &[PathBuf]) -> Result<(), &'static str> {
@@ -78,6 +85,16 @@ mod tests {
         for target in ["t1", "another/t1", "remote-copy/t1"] {
             assert!(same_machine(&paths(Some("remote")), target).is_err(), "{target}");
         }
+    }
+
+    #[test]
+    fn remote_paths_dropped_on_this_computer_are_downloaded() {
+        assert_eq!(download_from(&paths(Some("remote")), "t1"), Ok(Some("remote")));
+        assert_eq!(download_from(&paths(Some("remote")), "remote/t1"), Ok(None), "pasted there as they are");
+        assert_eq!(download_from(&paths(Some("remote")), "another/t1"), Ok(None), "refused by same_machine");
+        assert_eq!(download_from(&paths(None), "t1"), Ok(None), "local files are pasted");
+        let bad = DraggedPaths { paths: vec!["/a\nb".into()], on: Some("remote".into()) };
+        assert!(download_from(&bad, "t1").is_err());
     }
 
     #[test]
