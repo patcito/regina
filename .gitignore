@@ -1,0 +1,8 @@
+# Mobile build output and scratch (see mobile/README.md). The desktop app and
+# core keep their own .gitignore files.
+/mobile/libs/
+/mobile/dist/
+/mobile/.build/
+/mobile/crates/*/target/
+/.mobile-build/
+.vendor/

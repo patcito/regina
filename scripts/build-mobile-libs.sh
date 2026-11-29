@@ -1,0 +1,585 @@
+#!/usr/bin/env bash
+# Cross-compiles libghostty-vt (the VT engine the mobile apps draw) for the
+# Regina mobile targets and installs each one under mobile/libs/<target>/.
+#
+#   scripts/build-mobile-libs.sh                     # every target it can build
+#   scripts/build-mobile-libs.sh --target ios-arm64  # one target
+#   scripts/build-mobile-libs.sh --list              # the target names
+#   scripts/build-mobile-libs.sh --dry-run           # print the commands only
+#   scripts/build-mobile-libs.sh --verify-only       # re-check existing outputs, build nothing
+#   scripts/build-mobile-libs.sh --clean             # delete mobile/libs and .build
+#   scripts/build-mobile-libs.sh --stage-sdk-only    # copy the Apple SDK into
+#                                                    # mobile/.build/ios-sdk and stop
+#                                                    # (run this once outside safewrap,
+#                                                    # which only sees the repo)
+#
+# Targets (the names are the Rust target triples the shared crate will use, so
+# the same directory serves `cargo` and the app builds):
+#
+#   android-arm64    aarch64-linux-android     aarch64-linux-android
+#   android-x86_64   x86_64-linux-android      x86_64-linux-android   (emulator)
+#   ios-arm64        aarch64-ios               aarch64-apple-ios
+#   ios-sim-arm64    aarch64-ios-simulator     aarch64-apple-ios-sim
+#
+# Output per target: lib/libghostty-vt.a (the static library the app links),
+# lib/libghostty-vt.*.dylib|so (for a host-side smoke test only), include/ghostty
+# (the C headers), BUILDINFO.txt (zig version, target, sha256, patch sha).
+# When both iOS slices exist the script also assembles
+# mobile/libs/libghostty-vt.xcframework, which is what an Exact app takes in
+# mobile/regina-mobile/modules/apple (see mobile/README.md).
+#
+# Android: ghostty's build asks for the NDK (it takes the bionic sysroot from
+# it), so the script finds an NDK under $ANDROID_HOME (default
+# /usr/local/lib/android-sdk) and exports ANDROID_NDK_HOME. Without one the
+# target is reported BLOCKED with the exact paths it looked at.
+#
+# iOS: on a macOS host ghostty finds the SDK itself (xcrun) and nothing extra is
+# needed. On Linux/WSL it needs an Apple SDK, which only comes out of Xcode: an
+# xtool / swift-sdk artifact bundle works. Point GHOSTTY_APPLE_SDK (or
+# EXACT_APPLE_SDK) at either the .artifactbundle or a plain *.sdk directory and
+# the script stages it into mobile/.build/ios-sdk (safewrap only sees the repo)
+# and builds with the small patch in mobile/patches/. Without an SDK the iOS
+# targets are reported BLOCKED, naming what is missing; they are never faked.
+#
+# Exit status: 0 when every requested target that can be built was built and
+# verified. A BLOCKED target is not a failure unless --strict is given.
+#
+# Under safewrap (vm-ft), which only sees the repo and clears the env, stage
+# the SDK once outside the sandbox, then build inside it:
+#   GHOSTTY_APPLE_SDK=/path/to/darwin.artifactbundle \
+#     scripts/build-mobile-libs.sh --stage-sdk-only
+#   safewrap env ZIG="$(mise where zig@0.16.0)/zig" scripts/build-mobile-libs.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT_DIR="${OUT_DIR:-$ROOT/mobile/libs}"
+WORK_DIR="${WORK_DIR:-$ROOT/mobile/.build}"
+GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT/app/vendor/ghostty}"
+PATCH_DIR="$ROOT/mobile/patches"
+ANDROID_API="${ANDROID_API:-29}"
+
+TARGETS=(android-arm64 android-x86_64 ios-arm64 ios-sim-arm64)
+# `host` (this Linux machine) is not built by default: it only exists for the
+# VT smoke test in mobile/tests, which links libghostty-vt natively.
+REQUESTED=()
+DRY_RUN=0
+KEEP_CACHE=0
+STRICT=0
+CLEAN=0
+STAGE_SDK=0
+VERIFY_ONLY=0
+JOBS=""
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+die() { echo "error: $*" >&2; exit 1; }
+note() { echo "==> $*"; }
+warn() { echo "warning: $*" >&2; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target) [ "$#" -ge 2 ] || die "--target needs a name"; IFS=, read -r -a more <<<"$2"; REQUESTED+=("${more[@]}"); shift 2 ;;
+    --target=*) IFS=, read -r -a more <<<"${1#*=}"; REQUESTED+=("${more[@]}"); shift ;;
+    --list) printf '%s\n' "${TARGETS[@]}"; exit 0 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --keep-cache) KEEP_CACHE=1; shift ;;
+    --strict) STRICT=1; shift ;;
+    --verify-only) VERIFY_ONLY=1; shift ;;
+    --stage-sdk) STAGE_SDK=1; shift ;;
+    --stage-sdk-only) STAGE_SDK=2; shift ;;
+    --android-api) [ "$#" -ge 2 ] || die "--android-api needs a number"; ANDROID_API="$2"; shift 2 ;;
+    --android-api=*) ANDROID_API="${1#*=}"; shift ;;
+    --jobs) [ "$#" -ge 2 ] || die "--jobs needs a number"; JOBS="$2"; shift 2 ;;
+    --jobs=*) JOBS="${1#*=}"; shift ;;
+    --zig) [ "$#" -ge 2 ] || die "--zig needs a path"; ZIG="$2"; shift 2 ;;
+    --zig=*) ZIG="${1#*=}"; shift ;;
+    --clean)
+      CLEAN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1 (try --help)" ;;
+  esac
+done
+
+if [ "$CLEAN" = 1 ]; then
+  note "removing $OUT_DIR and $WORK_DIR"
+  rm -rf -- "$OUT_DIR" "$WORK_DIR"
+  exit 0
+fi
+
+[ "$#" -eq 0 ] || die "unexpected arguments: $*"
+[ -d "$GHOSTTY_SRC" ] || die "no ghostty checkout at $GHOSTTY_SRC (run: git submodule update --init --depth 1 app/vendor/ghostty)"
+
+if [ "${#REQUESTED[@]}" -eq 0 ]; then
+  REQUESTED=("${TARGETS[@]}")
+fi
+
+target_zig() {
+  case "$1" in
+    android-arm64) echo "aarch64-linux-android" ;;
+    android-x86_64) echo "x86_64-linux-android" ;;
+    ios-arm64) echo "aarch64-ios" ;;
+    ios-sim-arm64) echo "aarch64-ios-simulator" ;;
+    host) case "$(uname -m)" in aarch64|arm64) echo "aarch64-linux-gnu" ;; *) echo "x86_64-linux-gnu" ;; esac ;;
+    *) return 1 ;;
+  esac
+}
+
+target_rust() {
+  case "$1" in
+    android-arm64) echo "aarch64-linux-android" ;;
+    android-x86_64) echo "x86_64-linux-android" ;;
+    ios-arm64) echo "aarch64-apple-ios" ;;
+    ios-sim-arm64) echo "aarch64-apple-ios-sim" ;;
+    host) case "$(uname -m)" in aarch64|arm64) echo "aarch64-unknown-linux-gnu" ;; *) echo "x86_64-unknown-linux-gnu" ;; esac ;;
+    *) return 1 ;;
+  esac
+}
+
+target_kind() {
+  case "$1" in
+    android-*) echo android ;;
+    ios-*) echo ios ;;
+    host) echo host ;;
+    *) return 1 ;;
+  esac
+}
+
+for t in "${REQUESTED[@]}"; do
+  target_zig "$t" >/dev/null || die "unknown target: $t (try --list)"
+done
+
+# ---------------------------------------------------------------- toolchain --
+
+resolve_zig() {
+  if [ -n "${ZIG:-}" ] && [ -x "${ZIG}" ]; then return 0; fi
+  if command -v mise >/dev/null 2>&1; then
+    local dir
+    dir="$(mise where zig@0.16.0 2>/dev/null || true)"
+    if [ -n "$dir" ] && [ -x "$dir/zig" ]; then ZIG="$dir/zig"; return 0; fi
+  fi
+  if command -v zig >/dev/null 2>&1; then ZIG="$(command -v zig)"; return 0; fi
+  return 1
+}
+
+if resolve_zig; then
+  ZIG_VERSION="$("$ZIG" version)"
+elif [ "$VERIFY_ONLY" = 1 ]; then
+  ZIG="none"; ZIG_VERSION="(not needed for --verify-only)"
+else
+  die "Zig not found: set ZIG, install it with 'mise install zig@0.16.0', or put zig on PATH"
+fi
+case "$ZIG_VERSION" in
+  0.16.*|"(not needed"*) ;;
+  *) die "Zig 0.16 is required (libghostty-vt pins it); $ZIG is $ZIG_VERSION" ;;
+esac
+
+ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android-sdk}"
+NDK_PATH=""
+NDK_MISSING=""
+find_ndk() {
+  if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+    if [ -f "$ANDROID_NDK_HOME/source.properties" ]; then NDK_PATH="$ANDROID_NDK_HOME"; return 0; fi
+    NDK_MISSING="ANDROID_NDK_HOME=$ANDROID_NDK_HOME has no source.properties"
+    return 1
+  fi
+  local ndk_dir="$ANDROID_HOME/ndk" best="" name
+  if [ ! -d "$ndk_dir" ]; then
+    NDK_MISSING="$ndk_dir does not exist (ANDROID_HOME=$ANDROID_HOME; install 'ndk;<version>' with sdkmanager)"
+    return 1
+  fi
+  # Highest version wins, the way ghostty's own findLatestNDK picks it.
+  for name in $(ls -1 "$ndk_dir" 2>/dev/null | sort -V); do
+    [ -f "$ndk_dir/$name/source.properties" ] && best="$ndk_dir/$name"
+  done
+  if [ -z "$best" ]; then
+    NDK_MISSING="no NDK under $ndk_dir (no <version>/source.properties; install 'ndk;<version>' with sdkmanager)"
+    return 1
+  fi
+  NDK_PATH="$best"
+}
+
+NDK_VERSION=""
+if find_ndk; then
+  NDK_VERSION="$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' "$NDK_PATH/source.properties" | head -1)"
+fi
+
+# The Apple SDK: an artifact bundle (xtool / swift-sdk), a plain .sdk, or
+# nothing. Sets APPLE_SDK_DIR / APPLE_SIM_SDK_DIR or APPLE_SDK_MISSING.
+APPLE_SDK_DIR=""
+APPLE_SIM_SDK_DIR=""
+APPLE_SDK_MISSING=""
+APPLE_SDK_SOURCE="${GHOSTTY_APPLE_SDK:-${EXACT_APPLE_SDK:-}}"
+
+sdk_from_root() { # <root> <platform> -> prints the .sdk directory
+  local root="$1" platform="$2" candidate
+  if [ -f "$root/SDKSettings.json" ] || [ -d "$root/usr" ]; then printf '%s\n' "$root"; return 0; fi
+  for candidate in \
+    "$root/Developer/Platforms/$platform.platform/Developer/SDKs/$platform.sdk" \
+    "$root/Platforms/$platform.platform/Developer/SDKs/$platform.sdk"; do
+    if [ -d "$candidate" ]; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  # An unversioned .sdk beside a versioned one (what Xcode ships).
+  local newest
+  newest="$(ls -1d "$root/Developer/Platforms/$platform.platform/Developer/SDKs/"*.sdk 2>/dev/null | sort -V | tail -1 || true)"
+  [ -n "$newest" ] && printf '%s\n' "$newest"
+}
+
+if [ -n "$APPLE_SDK_SOURCE" ]; then
+  if [ ! -e "$APPLE_SDK_SOURCE" ]; then
+    APPLE_SDK_MISSING="$APPLE_SDK_SOURCE does not exist"
+  else
+    APPLE_SDK_DIR="$(sdk_from_root "$APPLE_SDK_SOURCE" iPhoneOS || true)"
+    APPLE_SIM_SDK_DIR="$(sdk_from_root "$APPLE_SDK_SOURCE" iPhoneSimulator || true)"
+    if [ -z "$APPLE_SDK_DIR" ]; then
+      APPLE_SDK_MISSING="$APPLE_SDK_SOURCE has no iPhoneOS.platform/Developer/SDKs/*.sdk (it is not an Xcode SDK or a swift-sdk artifact bundle)"
+    fi
+    if [ -z "$APPLE_SIM_SDK_DIR" ] && [ -n "$APPLE_SDK_DIR" ]; then
+      APPLE_SDK_MISSING="$APPLE_SDK_SOURCE has an iPhoneOS SDK but no iPhoneSimulator.platform SDK (ios-sim-arm64 needs it)"
+    fi
+  fi
+else
+  if command -v xcrun >/dev/null 2>&1; then
+    APPLE_SDK_DIR="$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)"
+    APPLE_SIM_SDK_DIR="$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)"
+  fi
+  if [ -z "$APPLE_SDK_DIR" ]; then
+    APPLE_SDK_MISSING="no Apple SDK: set GHOSTTY_APPLE_SDK (or EXACT_APPLE_SDK) to an Xcode SDK or a swift-sdk artifact bundle (e.g. an Exact checkout's .exact/darwin.artifactbundle). Checked: \$GHOSTTY_APPLE_SDK, \$EXACT_APPLE_SDK, xcrun --sdk iphoneos --show-sdk-path"
+  fi
+fi
+
+# A staged copy wins: safewrap only sees the repo, so the SDK is copied in once
+# by --stage-sdk-only (outside the sandbox) and every later run finds it here.
+if [ -d "$WORK_DIR/ios-sdk/iPhoneOS.sdk" ] && [ -d "$WORK_DIR/ios-sdk/iPhoneSimulator.sdk" ]; then
+  APPLE_SDK_DIR="$WORK_DIR/ios-sdk/iPhoneOS.sdk"
+  APPLE_SIM_SDK_DIR="$WORK_DIR/ios-sdk/iPhoneSimulator.sdk"
+  APPLE_SDK_STAGED=1
+else
+  APPLE_SDK_STAGED=0
+fi
+
+# ------------------------------------------------------------------ helpers --
+
+
+llvm_tool() { # <name> -> path, honouring a versioned name
+  local name="$1" candidate
+  if command -v "$name" >/dev/null 2>&1; then command -v "$name"; return 0; fi
+  for candidate in /usr/bin/"$name"-* /usr/lib/llvm-*/bin/"$name"; do
+    [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  return 1
+}
+
+AR_TOOL="$(llvm_tool llvm-ar || llvm_tool ar || true)"
+OBJDUMP_TOOL="$(llvm_tool llvm-objdump || true)"
+
+# Every object in the archive is checked, not a sample: a stray host object in
+# a mobile archive would only show up at the app's link step otherwise.
+# Prints "<count> <description>" per distinct kind and fails on any mismatch.
+verify_archive() { # <target> <archive>
+  local target="$1" archive="$2" dir f desc want_file want_platform platform n=0 bad=0
+  [ -f "$archive" ] || { echo "  FAIL: $archive is missing"; return 1; }
+  [ -n "$AR_TOOL" ] || { echo "  FAIL: no llvm-ar/ar to open $archive"; return 1; }
+  case "$target" in
+    android-arm64) want_file="ELF 64-bit LSB relocatable, ARM aarch64" ;;
+    android-x86_64) want_file="ELF 64-bit LSB relocatable, x86-64" ;;
+    ios-arm64) want_file="Mach-O 64-bit arm64 object"; want_platform=ios ;;
+    ios-sim-arm64) want_file="Mach-O 64-bit arm64 object"; want_platform=iossimulator ;;
+    host) case "$(uname -m)" in aarch64|arm64) want_file="ELF 64-bit LSB relocatable, ARM aarch64" ;; *) want_file="ELF 64-bit LSB relocatable, x86-64" ;; esac ;;
+  esac
+  dir="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
+  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    n=$((n + 1))
+    desc="$(file -b "$f")"
+    case "$desc" in
+      "$want_file"*) ;;
+      *) echo "  FAIL: member $(basename "$f") is '$desc', expected '$want_file'"; bad=1; continue ;;
+    esac
+    if [ -n "${want_platform:-}" ]; then
+      if [ -z "$OBJDUMP_TOOL" ]; then
+        echo "  FAIL: llvm-objdump not found, cannot prove $(basename "$f") targets $want_platform"; bad=1; continue
+      fi
+      platform="$("$OBJDUMP_TOOL" --macho --private-headers "$f" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/ { b = 1 } b && $1 == "platform" { print $2; exit }')"
+      [ "$platform" = "$want_platform" ] || { echo "  FAIL: member $(basename "$f") targets platform '${platform:-none}', expected '$want_platform'"; bad=1; }
+    fi
+  done
+  rm -rf -- "$dir"
+  [ "$n" -gt 0 ] || { echo "  FAIL: $archive has no members"; return 1; }
+  echo "  archive: $n members, all '$want_file'${want_platform:+, platform $want_platform}"
+  [ "$bad" = 0 ]
+}
+
+verify_target() { # <target> <libdir>
+  local target="$1" libdir="$2" so desc
+  verify_archive "$target" "$libdir/libghostty-vt.a" || return 1
+  so="$libdir/libghostty-vt.so.0.1.0"
+  case "$target" in
+    android-*|host)
+      [ -f "$so" ] || return 0
+      desc="$(file -b "$so")"
+      echo "  shared: $desc"
+      case "$target" in
+        android-*) case "$desc" in *"for Android"*) ;; *) echo "  FAIL: $so is not an Android object"; return 1 ;; esac ;;
+        host) case "$desc" in *"for Android"*) echo "  FAIL: $so is an Android object"; return 1 ;; esac ;;
+      esac
+      ;;
+  esac
+  if [ "$target" != host ] && [ "${target#ios-}" != "$target" ] && [ -n "$OBJDUMP_TOOL" ]; then
+    local one
+    one="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
+    (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a")
+    echo "  minos: $("$OBJDUMP_TOOL" --macho --private-headers "$(ls -1 "$one"/* | head -1)" | awk '$1 == "minos" { print $2; exit }')"
+    rm -rf -- "$one"
+  fi
+}
+
+stage_ghostty() {
+  local dst="$WORK_DIR/ghostty-src"
+  # The marker records the ghostty commit and the patch set it was staged
+  # with, so a new submodule commit or an edited patch restages from scratch.
+  local stamp
+  stamp="$(git -C "$GHOSTTY_SRC" rev-parse HEAD 2>/dev/null || echo tarball) $PATCH_SHA"
+  if [ -f "$dst/.regina-staged" ] && [ "$(cat "$dst/.regina-staged")" = "$stamp" ]; then return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then
+    note "dry-run: would stage ghostty sources into $dst and apply $PATCH_DIR/*.patch"
+    return 0
+  fi
+  note "staging ghostty sources into $dst (the patches never touch app/vendor)"
+  rm -rf -- "$dst"
+  mkdir -p "$dst"
+  if [ -d "$GHOSTTY_SRC/.git" ]; then
+    git -C "$GHOSTTY_SRC" archive --format=tar HEAD | tar -x -C "$dst"
+  else
+    # A source tarball (no .git): copy everything but build output.
+    tar -C "$GHOSTTY_SRC" --exclude=.git --exclude=zig-cache --exclude=.zig-cache --exclude=zig-out -cf - . | tar -x -C "$dst"
+  fi
+  local patch
+  for patch in "$PATCH_DIR"/*.patch; do
+    [ -e "$patch" ] || continue
+    note "applying $(basename "$patch")"
+    patch -p1 -d "$dst" --batch --forward --silent -i "$patch" || die "cannot apply $patch to $dst"
+  done
+  printf '%s\n' "$stamp" >"$dst/.regina-staged"
+}
+
+stage_sdk() {
+  # Copies the SDK into the repo once, so a sandboxed (safewrap) build can see it.
+  local dst="$WORK_DIR/ios-sdk" src
+  [ -n "$APPLE_SDK_DIR" ] || return 1
+  [ "$APPLE_SDK_STAGED" = 1 ] && return 0
+  note "staging the Apple SDK into $dst"
+  mkdir -p "$dst"
+  for src in "$APPLE_SDK_DIR" "$APPLE_SIM_SDK_DIR"; do
+    [ -n "$src" ] || continue
+    case "$src" in
+      *iPhoneSimulator*) cp -a "$src" "$dst/iPhoneSimulator.sdk" ;;
+      *) cp -a "$src" "$dst/iPhoneOS.sdk" ;;
+    esac
+  done
+  APPLE_SDK_DIR="$dst/iPhoneOS.sdk"
+  APPLE_SIM_SDK_DIR="$dst/iPhoneSimulator.sdk"
+  APPLE_SDK_STAGED=1
+}
+
+# The layout `xcodebuild -create-xcframework -library ... -headers ...` writes:
+# <id>/libghostty-vt.a and <id>/Headers, described by one Info.plist at the top.
+write_xcframework() {
+  local xcf="$OUT_DIR/libghostty-vt.xcframework" slice from id platform variant entries=""
+  [ -f "$OUT_DIR/ios-arm64/lib/libghostty-vt.a" ] && [ -f "$OUT_DIR/ios-sim-arm64/lib/libghostty-vt.a" ] || return 0
+  note "assembling $xcf (static slices, headers included)"
+  rm -rf -- "$xcf"
+  for slice in ios-arm64:ios-arm64:ios: ios-sim-arm64:ios-arm64-simulator:ios:simulator; do
+    IFS=: read -r from id platform variant <<<"$slice"
+    mkdir -p "$xcf/$id/Headers"
+    cp -a "$OUT_DIR/$from/lib/libghostty-vt.a" "$xcf/$id/"
+    cp -a "$OUT_DIR/$from/include/ghostty" "$xcf/$id/Headers/"
+    entries+="    <dict>
+      <key>BinaryPath</key><string>libghostty-vt.a</string>
+      <key>HeadersPath</key><string>Headers</string>
+      <key>LibraryIdentifier</key><string>$id</string>
+      <key>LibraryPath</key><string>libghostty-vt.a</string>
+      <key>SupportedArchitectures</key><array><string>arm64</string></array>
+      <key>SupportedPlatform</key><string>$platform</string>
+${variant:+      <key>SupportedPlatformVariant</key><string>$variant</string>
+}    </dict>
+"
+  done
+  cat >"$xcf/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AvailableLibraries</key>
+  <array>
+${entries}  </array>
+  <key>CFBundlePackageType</key><string>XFWK</string>
+  <key>XCFrameworkFormatVersion</key><string>1.0</string>
+</dict>
+</plist>
+PLIST
+}
+
+# --------------------------------------------------------------------- build --
+
+mkdir -p "$OUT_DIR" "$WORK_DIR"
+
+if [ "$VERIFY_ONLY" = 1 ]; then
+  failed=0
+  for t in "${REQUESTED[@]}"; do
+    note "verifying $t"
+    if [ ! -f "$OUT_DIR/$t/lib/libghostty-vt.a" ]; then echo "  missing: $OUT_DIR/$t/lib/libghostty-vt.a"; failed=1; continue; fi
+    verify_target "$t" "$OUT_DIR/$t/lib" || failed=1
+  done
+  exit "$failed"
+fi
+
+ZIG_GLOBAL_CACHE="$WORK_DIR/zig-global"
+PATCH_SHA="$(cat "$PATCH_DIR"/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)"
+
+BUILT=()
+BLOCKED=()
+FAILED=()
+
+echo "zig:      $ZIG ($ZIG_VERSION)"
+echo "ghostty:  $GHOSTTY_SRC"
+echo "output:   $OUT_DIR"
+[ -n "$NDK_PATH" ] && echo "ndk:      $NDK_PATH (r${NDK_VERSION})" || echo "ndk:      none ($NDK_MISSING)"
+[ -n "$APPLE_SDK_DIR" ] && echo "ios sdk:  $APPLE_SDK_DIR" || echo "ios sdk:  none ($APPLE_SDK_MISSING)"
+echo
+
+need_android=0
+need_ios=0
+for t in "${REQUESTED[@]}"; do
+  case "$(target_kind "$t")" in
+    android) need_android=1 ;;
+    ios) need_ios=1 ;;
+  esac
+done
+
+if [ "$need_android" = 1 ] && [ -z "$NDK_PATH" ]; then
+  for t in "${REQUESTED[@]}"; do
+    [ "$(target_kind "$t")" = android ] && BLOCKED+=("$t: Android NDK not found. $NDK_MISSING")
+  done
+fi
+
+if [ "$need_ios" = 1 ]; then
+  if [ -z "$APPLE_SDK_DIR" ]; then
+    for t in "${REQUESTED[@]}"; do
+      [ "$(target_kind "$t")" = ios ] && BLOCKED+=("$t: $APPLE_SDK_MISSING")
+    done
+  fi
+fi
+
+if [ "$STAGE_SDK" != 0 ] && [ -n "$APPLE_SDK_DIR" ] && [ "$APPLE_SDK_STAGED" = 0 ]; then
+  stage_sdk || warn "cannot stage the Apple SDK"
+  [ "$STAGE_SDK" = 2 ] && { echo "staged: $APPLE_SDK_DIR"; exit 0; }
+fi
+
+if [ "${#BLOCKED[@]}" -eq 0 ]; then
+  stage_ghostty
+fi
+
+for t in "${REQUESTED[@]}"; do
+  kind="$(target_kind "$t")"
+  triple="$(target_zig "$t")"
+  rust="$(target_rust "$t")"
+  zig_target="$triple"
+  skip=0
+  for b in "${BLOCKED[@]}"; do
+    case "$b" in "$t: "*) skip=1 ;; esac
+  done
+  [ "$skip" = 1 ] && continue
+
+  out="$OUT_DIR/$t"
+  cache="$WORK_DIR/cache-$t"
+
+  case "$kind" in
+    android)
+      zig_target="$triple.$ANDROID_API"
+      [ -n "$NDK_PATH" ] || { BLOCKED+=("$t: Android NDK not found. $NDK_MISSING"); continue; }
+      ;;
+    ios)
+      if [ "$t" = ios-arm64 ] && [ -z "$APPLE_SDK_DIR" ]; then BLOCKED+=("$t: $APPLE_SDK_MISSING"); continue; fi
+      if [ "$t" = ios-sim-arm64 ] && [ -z "$APPLE_SIM_SDK_DIR" ]; then BLOCKED+=("$t: $APPLE_SDK_MISSING"); continue; fi
+      ;;
+  esac
+
+  note "$t -> $zig_target (rust: $rust)"
+
+  env_args=("ZIG=$ZIG")
+  case "$kind" in
+    android) env_args+=("ANDROID_NDK_HOME=$NDK_PATH" "ANDROID_HOME=$ANDROID_HOME") ;;
+    ios)
+      if [ "$t" = ios-arm64 ]; then env_args+=("GHOSTTY_APPLE_SDK=$APPLE_SDK_DIR")
+      else env_args+=("GHOSTTY_APPLE_SDK=$APPLE_SIM_SDK_DIR"); fi
+      ;;
+  esac
+
+  zig_cmd=("$ZIG" build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast
+    "-Dtarget=$zig_target" --prefix "$out" --cache-dir "$cache" --global-cache-dir "$ZIG_GLOBAL_CACHE")
+  [ -n "$JOBS" ] && zig_cmd+=("-j$JOBS")
+
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '   dry-run: (cd %s &&' "$WORK_DIR/ghostty-src"
+    printf ' %q' "${env_args[@]}" "${zig_cmd[@]}"
+    printf ')\n'
+    BUILT+=("$t")
+    continue
+  fi
+
+  # A dry run never touches existing output; a real build starts clean.
+  rm -rf -- "$out"
+  mkdir -p "$out"
+  if ! ( cd "$WORK_DIR/ghostty-src" && env "${env_args[@]}" "${zig_cmd[@]}" ); then
+    FAILED+=("$t: zig build failed")
+    rm -rf -- "$out"
+    continue
+  fi
+
+  # Headers: the C ABI the apps compile against.
+  mkdir -p "$out/include"
+  cp -a "$WORK_DIR/ghostty-src/include/ghostty" "$out/include/"
+  [ -f "$out/lib/libghostty-vt.a" ] || { FAILED+=("$t: zig build produced no libghostty-vt.a"); continue; }
+
+  echo "  verifying"
+  if ! verify_target "$t" "$out/lib"; then
+    FAILED+=("$t: verification failed (see above)")
+    continue
+  fi
+
+  {
+    echo "target:      $t"
+    echo "zig target:  $zig_target"
+    echo "rust target: $rust"
+    echo "zig:         $ZIG_VERSION"
+    [ "$kind" = android ] && echo "ndk:         $NDK_PATH (r$NDK_VERSION)"
+    [ "$kind" = ios ] && echo "apple sdk:   $( [ "$t" = ios-arm64 ] && echo "$APPLE_SDK_DIR" || echo "$APPLE_SIM_SDK_DIR" )"
+    echo "patches:     $PATCH_SHA"
+    echo "archive:     $(sha256sum "$out/lib/libghostty-vt.a" | cut -d' ' -f1)"
+    echo "built:       $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >"$out/BUILDINFO.txt"
+
+  BUILT+=("$t")
+done
+
+if [ "$DRY_RUN" = 0 ] && [ "${#FAILED[@]}" -eq 0 ]; then
+  write_xcframework
+fi
+
+echo
+echo "== summary =="
+for t in "${BUILT[@]}"; do
+  if [ "$DRY_RUN" = 1 ]; then echo "  would build $t"; else echo "  built   $t"; fi
+done
+for b in "${BLOCKED[@]}"; do echo "  BLOCKED $b"; done
+for f in "${FAILED[@]}"; do echo "  FAILED  $f"; done
+
+if [ "${#FAILED[@]}" -gt 0 ]; then exit 1; fi
+if [ "$STRICT" = 1 ] && [ "${#BLOCKED[@]}" -gt 0 ]; then exit 1; fi
+if [ "$KEEP_CACHE" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+  # The per-target zig caches are the big ones; the staged sources stay (cheap
+  # to reuse) unless the caller cleans them.
+  for t in "${REQUESTED[@]}"; do rm -rf -- "$WORK_DIR/cache-$t"; done
+fi
+exit 0

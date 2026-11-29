@@ -1,0 +1,47 @@
+--- a/pkg/apple-sdk/build.zig	2026-11-29 21:43:30.350275642 +0000
++++ b/pkg/apple-sdk/build.zig	2026-11-29 21:52:20.097839633 +0000
+@@ -122,6 +122,29 @@
+         // Zig only bundles macOS headers, so for other Apple platforms
+         // we leave the value as null to produce a descriptive error.
+         if (target.os.tag != .macos) {
++            // REGINA PATCH: an iOS SDK extracted from Xcode (an xtool or
++            // swift-sdk artifact bundle) makes this cross-compile possible.
++            // GHOSTTY_APPLE_SDK names its directory; its headers and stubs
++            // become the libc for the target.
++            if (b.graph.environ_map.get("GHOSTTY_APPLE_SDK")) |sdk| {
++                const usr = b.pathJoin(&.{ sdk, "usr" });
++                // Xcode 27's math.h needs the __need_infinity_nan protocol that
++                // Zig 0.16's bundled float.h predates, so the SDK headers come
++                // through the compatibility directory (as on a Darwin host).
++                const compat = b.dependency("apple_sdk", .{}).path("include").getPath(b);
++                const wf = b.addWriteFiles();
++                const path = wf.add("libc.txt", b.fmt(
++                    \\include_dir={s}
++                    \\sys_include_dir={s}/include
++                    \\crt_dir={s}/lib
++                    \\msvc_lib_dir=
++                    \\kernel32_lib_dir=
++                    \\gcc_dir=
++                    \\
++                , .{ compat, usr, usr }));
++                gop.value_ptr.* = .{ .cross = .{ .libc = path } };
++                break :init;
++            }
+             gop.value_ptr.* = null;
+             break :init;
+         }
+--- a/src/build/GhosttyLibVt.zig	2026-11-29 21:43:30.381925824 +0000
++++ b/src/build/GhosttyLibVt.zig	2026-11-29 21:51:13.029916785 +0000
+@@ -286,8 +286,10 @@
+         lib.headerpad_max_install_names = true;
+ 
+         // If we're not cross compiling then we try to find the Apple
+-        // SDK using standard Apple tooling.
+-        if (builtin.os.tag.isDarwin()) try @import("apple_sdk").addPaths(b, lib);
++        // SDK using standard Apple tooling. REGINA PATCH: also on a
++        // non-Darwin host, where apple_sdk falls back to Zig's bundled
++        // headers or to GHOSTTY_APPLE_SDK.
++        try @import("apple_sdk").addPaths(b, lib);
+     }
+ 
+     // Get our debug symbols (only for shared libs; static libs aren't linked)
