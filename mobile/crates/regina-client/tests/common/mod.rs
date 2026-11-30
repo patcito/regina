@@ -144,10 +144,32 @@ impl Core {
         }
     }
 
-    /// A fresh pairing code, as `pair` prints it.
+    /// The pairing code, as `pair` prints it.
     pub fn pairing(&self) -> Pairing {
-        let r = self.ok(&["pair", "--minutes", "2", "--host", "127.0.0.1"]);
+        let r = self.ok(&["pair", "--host", "127.0.0.1", "--json"]);
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("password")), "{r}");
         pairing::parse(r["uri"].as_str().unwrap()).unwrap()
+    }
+
+    /// Every file under the core's state and config directories, with its size.
+    pub fn state_files(&self) -> Vec<(PathBuf, u64)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => walk(&path, out),
+                    // The registry and logs change on their own; pairing must add nothing.
+                    Ok(m) => out.push((path, m.len())),
+                    Err(_) => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root.join("state"), &mut out);
+        walk(&self.root.join("config"), &mut out);
+        let mut names: Vec<(PathBuf, u64)> = out.into_iter().map(|(p, _)| (p, 0)).collect();
+        names.sort();
+        names
     }
 
     pub fn restart(&self) {

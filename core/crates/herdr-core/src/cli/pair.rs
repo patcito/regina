@@ -1,26 +1,16 @@
-//! `pair`: a code (QR and `regina://pair` link) a device scans to pair with
-//! this core's direct listeners, and the paired devices (`pair ls`, `pair rm`).
+//! `pair`: a QR code and `regina://pair` link a device (the phone app) scans
+//! to reach this core's direct listeners. Stateless: the code is built from
+//! what is already configured (the bound QUIC listener, `tcp_listen`, the
+//! certificate's SHA-256 and `quic_auth_token`) and nothing is created or kept.
+//! The code IS the token: it grants what the token grants until the token is
+//! rotated in config.toml.
 
 use super::*;
-use regina_wire::pairing::{Credential, Pairing};
+use regina_wire::pairing::Pairing;
 use std::net::{IpAddr, SocketAddr};
 
-#[derive(Subcommand)]
-pub(super) enum PairCmd {
-    /// Paired devices.
-    Ls,
-    /// Forget a paired device: its token stops working and its open connections end.
-    Rm {
-        /// Its name, as `pair ls` shows it.
-        name: String,
-    },
-}
-
 #[derive(clap::Args)]
-pub(super) struct PairNew {
-    /// Minutes the code works (it also stops working once used).
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=60))]
-    minutes: u32,
+pub(super) struct PairArgs {
     /// The host or IP address the device should dial, instead of this
     /// machine's own addresses (repeat for more; best first).
     #[arg(long = "host", value_name = "HOST")]
@@ -32,6 +22,12 @@ pub(super) struct PairNew {
     #[arg(long)]
     light: bool,
 }
+
+/// What a person must know before showing the code to a camera.
+pub(super) const WARNING: &str = "This code holds the core's quic_auth_token: whoever has it (a photo of the QR \
+code, the link in a chat or a log) can do anything on this machine that the token allows, until the token is \
+changed. Treat it like a password. If it was seen, set a new quic_auth_token in config.toml, restart the core \
+(rgn server restart) and pair again.";
 
 /// Where a candidate address sits in the order a phone should try: the
 /// tailnet first (it reaches from anywhere), then the LAN, then the rest.
@@ -156,83 +152,74 @@ fn qr(text: &str, light: bool) -> Option<String> {
 }
 
 pub(super) fn pair(
-    action: Option<PairCmd>,
-    new: PairNew,
+    args: PairArgs,
+    paths: &Paths,
     call: impl Fn(&str, Value) -> Result<Value, RpcError>,
 ) -> Result<Out, RpcError> {
-    Ok(match action {
-        Some(PairCmd::Ls) => {
-            let r = call("pair.list", json!({}))?;
-            let now = crate::runtime::now_ms();
-            let lines: Vec<String> = r["devices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|d| {
-                    let days = now.saturating_sub(d["created_ms"].as_u64().unwrap_or(now)) / 86_400_000;
-                    let when = if days == 0 { "today".to_string() } else { format!("{days} days ago") };
-                    format!("{}  paired {when}", d["name"].as_str().unwrap_or("?"))
-                })
-                .collect();
-            let human = if lines.is_empty() { "no paired devices".into() } else { lines.join("\n") };
-            Out { json: r, human }
-        }
-        Some(PairCmd::Rm { name }) => {
-            let r = call("pair.revoke", json!({"name": name}))?;
-            let human = format!("removed {}", r["name"].as_str().unwrap_or("?"));
-            Out { json: r, human }
-        }
-        None => {
-            let r = call("pair.begin", json!({"ttl_s": new.minutes * 60}))?;
-            let ips = local_ips();
-            let quic = candidates(r["quic_addr"].as_str(), &new.hosts, &ips);
-            let tcp = candidates(r["tcp_addr"].as_str(), &new.hosts, &ips);
-            if quic.is_empty() && tcp.is_empty() {
-                return Err(RpcError::new(
-                    "unavailable",
-                    "no address a device could dial",
-                    "give one with --host (this machine's name or IP on the device's network)",
-                ));
-            }
-            let code = Pairing {
-                version: regina_wire::pairing::VERSION,
-                name: r["core"]["name"].as_str().unwrap_or_default().into(),
-                core_id: r["core"]["id"].as_str().unwrap_or_default().into(),
-                quic: quic.clone(),
-                tcp: tcp.clone(),
-                cert_pin: r["cert_sha256"].as_str().unwrap_or_default().into(),
-                credential: Credential::Secret(r["secret"].as_str().unwrap_or_default().into()),
-                expires_at: r["expires_ms"].as_u64().unwrap_or(0).div_ceil(1000),
-            };
-            let uri = code.to_uri();
-            let mut human = String::new();
-            if !new.no_qr
-                && let Some(qr) = qr(&uri, new.light)
-            {
-                human.push_str(&qr);
-                human.push('\n');
-            }
-            let loopback_only = quic.iter().chain(&tcp).all(|a| a.starts_with("127.") || a.starts_with("[::1]"));
-            human.push_str(&format!(
-                "Scan it in the Regina app (Pair via QR Code), or open this link on the device:\n{uri}\n\n\
-                 Works once, for {} minute{}. The device dials {}.",
-                new.minutes,
-                if new.minutes == 1 { "" } else { "s" },
-                quic.iter()
-                    .map(|a| format!("{a} (QUIC)"))
-                    .chain(tcp.iter().map(|a| format!("{a} (TCP)")))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            if loopback_only {
-                human.push_str(
-                    "\nThe listeners are bound to loopback only: a phone cannot reach them. Bind quic_listen to 0.0.0.0 or a tailnet address.",
-                );
-            }
-            let json = json!({"uri": uri, "expires_ms": r["expires_ms"], "quic": quic, "tcp": tcp, "core": r["core"]});
-            Out { json, human }
-        }
-    })
+    let status = call("server.status", json!({}))?;
+    let Some(pin) = status["quic_cert_sha256"].as_str() else {
+        return Err(RpcError::new(
+            "unavailable",
+            "no direct listener is bound",
+            "set quic_listen (and tcp_listen for networks that drop UDP) and quic_auth_token in config.toml, then rgn server restart",
+        ));
+    };
+    let config = crate::config::load(&paths.config)?;
+    let Some(token) = config.quic_auth_token.as_deref().filter(|t| !t.trim().is_empty()) else {
+        return Err(RpcError::new(
+            "unavailable",
+            "no quic_auth_token: a pairing code carries it",
+            "set quic_auth_token (at least 16 characters) in config.toml, then rgn server restart",
+        ));
+    };
+    let token = crate::quic::cert::validate_auth_token(Some(token))
+        .map_err(|e| RpcError::new("unavailable", e.to_string(), "fix quic_auth_token in config.toml"))?;
+    let ips = local_ips();
+    let quic = candidates(status["quic_addr"].as_str(), &args.hosts, &ips);
+    let tcp = candidates(config.tcp_listen.as_deref(), &args.hosts, &ips);
+    if quic.is_empty() && tcp.is_empty() {
+        return Err(RpcError::new(
+            "unavailable",
+            "no address a device could dial",
+            "give one with --host (this machine's name or IP on the device's network)",
+        ));
+    }
+    let code = Pairing {
+        version: regina_wire::pairing::VERSION,
+        name: status["core"]["name"].as_str().unwrap_or_default().into(),
+        core_id: status["core"]["id"].as_str().unwrap_or_default().into(),
+        quic: quic.clone(),
+        tcp: tcp.clone(),
+        cert_pin: pin.into(),
+        token: token.into(),
+    };
+    let uri = code.to_uri();
+    // What this prints is what a device reads: refuse a code it would refuse.
+    Pairing::parse(&uri)
+        .map_err(|e| RpcError::new("invalid_params", format!("cannot make a pairing code: {e}"), ""))?;
+    let mut human = String::new();
+    if !args.no_qr
+        && let Some(qr) = qr(&uri, args.light)
+    {
+        human.push_str(&qr);
+        human.push('\n');
+    }
+    let loopback_only = quic.iter().chain(&tcp).all(|a| a.starts_with("127.") || a.starts_with("[::1]"));
+    human.push_str(&format!(
+        "Scan it in the Regina app (Pair via QR Code), or open this link on the device:\n{uri}\n\nThe device dials {}.\n\n{WARNING}",
+        quic.iter()
+            .map(|a| format!("{a} (QUIC)"))
+            .chain(tcp.iter().map(|a| format!("{a} (TCP)")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    if loopback_only {
+        human.push_str(
+            "\nThe listeners are bound to loopback only: a phone cannot reach them. Bind quic_listen to 0.0.0.0 or a tailnet address.",
+        );
+    }
+    let json = json!({"uri": uri, "quic": quic, "tcp": tcp, "core": status["core"], "warning": WARNING});
+    Ok(Out { json, human })
 }
 
 #[cfg(test)]

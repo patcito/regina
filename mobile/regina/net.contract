@@ -6,7 +6,7 @@
 // Sources (Rust, data/src/net.rs):
 //   reginaNet()                          -> NetState     resource, live (topic regina.net)
 //   reginaScreen(id, cols, rows)         -> Screen       resource, live (topic regina.screen); attaches on first ask
-//   reginaPair(uri, device)              -> NetReply     mutation: read a pairing code, redeem it, keep the host
+//   reginaPair(uri)                      -> NetReply     mutation: read a pairing code (address, pin, token), keep the host
 //   reginaAddHost(name, address, tcpAddress, pin, token) -> NetReply  mutation: a host set up by hand
 //   reginaForget(host)                   -> NetReply     mutation
 //   reginaReconnect(host)                -> NetReply     mutation
@@ -52,8 +52,6 @@ shape NetHost
 
 shape NetState
   hosts: NetHost[]
-  pairing: string
-  pairingError: string
 
 shape NetReply
   ok: bool

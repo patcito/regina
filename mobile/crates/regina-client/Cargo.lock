@@ -379,11 +379,9 @@ dependencies = [
  "quinn",
  "rcgen",
  "regina-wire",
- "ring",
  "rustls",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-rustls",
 ]
@@ -393,7 +391,6 @@ name = "regina-wire"
 version = "0.0.0"
 dependencies = [
  "quinn",
- "ring",
  "rustls",
  "serde_json",
  "sha2",

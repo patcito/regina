@@ -50,10 +50,6 @@ pub struct Core {
     pub quic_info: Mutex<Option<(String, String)>>,
     /// The QUIC listener, closed (with a CONNECTION_CLOSE to every client) when the core stops.
     pub quic_endpoint: Mutex<Option<quinn::Endpoint>>,
-    /// The bound TLS-over-TCP listen address and the same certificate's fingerprint.
-    pub tcp_info: Mutex<Option<(String, String)>>,
-    /// Devices paired with the direct listeners, and pairing codes not used yet.
-    pub devices: Arc<crate::pairing::Devices>,
     /// Local ports carried to machines (`forward.rs`).
     pub forwards: crate::forward::Forwards,
 }
@@ -214,7 +210,6 @@ impl Core {
         let machines = read_state(&paths.state.join("machines.json"))?;
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
-        let devices = Arc::new(crate::pairing::Devices::load(&paths.state));
         let core = Arc::new(Core {
             info,
             login_session: platform::login_session(),
@@ -234,8 +229,6 @@ impl Core {
             image_due: Notify::new(),
             quic_info: Mutex::new(None),
             quic_endpoint: Mutex::new(None),
-            tcp_info: Mutex::new(None),
-            devices,
             forwards: Default::default(),
         });
         core.attach_all()?;

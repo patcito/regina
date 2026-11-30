@@ -229,18 +229,6 @@ methods! { Ctx<'_>;
     "tunnel.open" => crate::forward::tunnel_open, crate::forward::TunnelOpenParams => crate::forward::TunnelOpenResult,
         "Between cores: connect to `port` on this machine's loopback and carry it on `channel` of this framed connection (DATA both ways, CREDIT grants; the end of one direction is an empty DATA from the caller or CLOSE `eof` from here; any other CLOSE ends it; a sender past its credit is closed).",
         errors ["invalid_params", "refused", "needs_framed"];
-    "pair.begin" => crate::pairing::pair_begin, crate::pairing::PairBeginParams => crate::pairing::PairBeginResult,
-        "Make a pairing code for a device (the phone app): a single-use secret, good for `ttl_s` seconds (default 600), that a direct connection (quic_listen or tcp_listen) presents as its token to call pair.redeem. Only on this machine, not over a direct connection. Codes are kept in memory: a restart voids them.",
-        errors ["forbidden", "unavailable", "invalid_params", "internal"];
-    "pair.redeem" => crate::pairing::pair_redeem, crate::pairing::PairRedeemParams => crate::pairing::PairRedeemResult,
-        "On a direct connection made with a pairing code: use the code up and get this device's own token (shown once; only its SHA-256 is kept). A pairing connection may call only hello and this.",
-        errors ["forbidden", "expired", "full", "internal"];
-    "pair.list" => crate::pairing::pair_list, Empty => crate::pairing::PairListResult,
-        "Paired devices: name and when. Only on this machine.",
-        errors ["forbidden"];
-    "pair.revoke" => crate::pairing::pair_revoke, crate::pairing::PairRevokeParams => crate::pairing::DeviceView,
-        "Forget a paired device: its token stops working and its open connections end. Only on this machine.",
-        errors ["forbidden", "not_found", "internal"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];

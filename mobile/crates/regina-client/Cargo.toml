@@ -18,11 +18,9 @@ name = "regina_client"
 # certificate pinning, the hello offer, key retransmission).
 regina-wire = { path = "../../../core/crates/regina-wire" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-ring = { version = "0.17", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 # One current-thread runtime on the client's own thread: no multi-thread
 # scheduler, which the phone hosts do not need.
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "sync", "macros"] }

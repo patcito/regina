@@ -53,13 +53,11 @@ pub async fn write_auth_preamble<W: AsyncWrite + Unpin>(w: &mut W, token: &str) 
 pub struct Auth {
     shared: Option<Box<str>>,
     clients: Vec<(DirectClient, [u8; 32])>,
-    /// Paired devices and pairing codes (`pairing.rs`), when the core keeps them.
-    devices: Option<Arc<crate::pairing::Devices>>,
 }
 
 impl Auth {
     pub fn shared(token: &str) -> io::Result<Auth> {
-        Ok(Auth { shared: Some(validate_auth_token(Some(token))?.into()), clients: Vec::new(), devices: None })
+        Ok(Auth { shared: Some(validate_auth_token(Some(token))?.into()), clients: Vec::new() })
     }
 
     /// From config. A bad entry is left out with a warning (it can only take
@@ -95,7 +93,7 @@ impl Auth {
             warnings.push("quic_auth_token (at least 16 chars) or quic_clients must be configured".into());
             return Err(io::Error::new(io::ErrorKind::InvalidInput, warnings.join("; ")));
         }
-        Ok((Auth { shared, clients: keys, devices: None }, warnings))
+        Ok((Auth { shared, clients: keys }, warnings))
     }
 
     /// Some(None): the shared token. Some(client): its own key. None: refused.
@@ -116,65 +114,13 @@ impl Auth {
     }
 }
 
-impl Auth {
-    /// Paired devices only: listeners for a core with no shared token and no
-    /// `quic_clients`, once a device is paired.
-    pub fn devices_only(devices: Arc<crate::pairing::Devices>) -> Auth {
-        Auth { shared: None, clients: Vec::new(), devices: Some(devices) }
-    }
-
-    /// Also admits paired devices and pairing codes.
-    pub fn with_devices(mut self, devices: Arc<crate::pairing::Devices>) -> Auth {
-        self.devices = Some(devices);
-        self
-    }
-
-    /// Every way a token can prove itself: the shared token, a `quic_clients`
-    /// key, a paired device, a pairing code.
-    pub fn check(&self, token: &[u8]) -> Option<crate::pairing::Verified> {
-        use crate::pairing::Verified;
-        match self.verify(token) {
-            Some(Some(client)) => Some(Verified::Client(client)),
-            Some(None) => Some(Verified::Shared),
-            None => self.devices.as_ref().and_then(|d| d.verify(token)),
-        }
-    }
-
-    /// Records on `conn` what its token proved.
-    pub fn admit(&self, verified: crate::pairing::Verified, conn: &Arc<crate::wire::Conn>) {
-        match &self.devices {
-            Some(devices) => devices.admit(verified, conn),
-            None => {
-                if let crate::pairing::Verified::Client(client) = verified {
-                    let _ = conn.client.set(client);
-                }
-            }
-        }
-    }
-}
-
 /// Reads and verifies the pre-RPC transport auth preamble directly from `r` without
 /// buffering ahead into subsequent JSON-RPC / framed bytes. Returns the client
-/// its key maps to (None for the shared token); a pairing code is refused here.
+/// its key maps to (None for the shared token).
 pub async fn read_and_verify_auth_preamble<R: AsyncRead + Unpin>(
     r: &mut R,
     auth: &Auth,
 ) -> io::Result<Option<DirectClient>> {
-    use crate::pairing::Verified;
-    match read_and_check_auth_preamble(r, auth).await? {
-        Verified::Shared => Ok(None),
-        Verified::Client(c) | Verified::Device(c) => Ok(Some(c)),
-        Verified::Pairing(_) => {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "a pairing code cannot connect here"))
-        }
-    }
-}
-
-/// [`read_and_verify_auth_preamble`], telling every kind of token apart.
-pub async fn read_and_check_auth_preamble<R: AsyncRead + Unpin>(
-    r: &mut R,
-    auth: &Auth,
-) -> io::Result<crate::pairing::Verified> {
     let mut magic = [0u8; 12];
     r.read_exact(&mut magic).await?;
     if !constant_time_eq(&magic, AUTH_MAGIC) {
@@ -188,7 +134,7 @@ pub async fn read_and_check_auth_preamble<R: AsyncRead + Unpin>(
     }
     let mut token_buf = vec![0u8; len];
     r.read_exact(&mut token_buf).await?;
-    auth.check(&token_buf).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "invalid REGINA-AUTH token"))
+    auth.verify(&token_buf).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "invalid REGINA-AUTH token"))
 }
 
 /// Persisted self-signed Ed25519 certificate and private key (DER-encoded).

@@ -135,11 +135,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
                 for warning in warnings {
                     let _ = writeln!(io::stderr(), "core: {warning}");
                 }
-                Some(Arc::new(auth.with_devices(core.devices.clone())))
-            }
-            // Paired devices are keys too: enough to listen for them alone.
-            Err(_) if !core.devices.is_empty() => {
-                Some(Arc::new(crate::quic::cert::Auth::devices_only(core.devices.clone())))
+                Some(Arc::new(auth))
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "core: refusing to bind remote listeners: {e}");
@@ -182,8 +178,6 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
             match listen.parse::<std::net::SocketAddr>() {
                 Ok(addr) => match crate::quic::tcp::TcpTlsServer::bind(addr, &core.paths.state, token.clone()).await {
                     Ok(server) => {
-                        let bound = (server.local_addr().to_string(), server.cert_sha256().to_string());
-                        *core.tcp_info.lock().unwrap_or_else(|p| p.into_inner()) = Some(bound);
                         tokio::spawn(server.run(core.clone()));
                     }
                     Err(e) => {

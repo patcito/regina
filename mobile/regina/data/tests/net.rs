@@ -187,14 +187,14 @@ fn the_view_sources_answer_from_a_real_core() {
 
     // Pairing from a code, as the camera would read it.
     let code = core.run(&["pair", "--host", "127.0.0.1"]);
-    let paired = ask(&mut net, &mut store, "reginaPair", &[s(code["uri"].as_str().unwrap()), s("Test phone")]);
+    let paired = ask(&mut net, &mut store, "reginaPair", &[s(code["uri"].as_str().unwrap())]);
     assert_eq!(field(&paired, 0), &Value::Bool(true), "{paired:?}");
-    until("paired", || {
+    until("the paired host connects", || {
         let state = ask(&mut net, &mut store, "reginaNet", &[]);
-        (text(field(&state, 1)) == "paired" && list(field(&state, 0)).len() == 2).then_some(())
+        let hosts = list(field(&state, 0));
+        (hosts.len() == 2 && hosts.iter().all(|h| text(field(h, 3)) == "connected")).then_some(())
     });
-    assert_eq!(core.run(&["pair", "ls"])["devices"][0]["name"], "Test phone");
-    let bad = ask(&mut net, &mut store, "reginaPair", &[s("regina://pair?v=1&q=x"), s("x")]);
+    let bad = ask(&mut net, &mut store, "reginaPair", &[s("regina://pair?v=1&q=x")]);
     assert_eq!(field(&bad, 0), &Value::Bool(false));
 
     // Close the session, forget the hand-made host.
@@ -206,8 +206,11 @@ fn the_view_sources_answer_from_a_real_core() {
     });
     let forgot = ask(&mut net, &mut store, "reginaForget", &[s(&host_id)]);
     assert_eq!(field(&forgot, 0), &Value::Bool(true));
-    let kept = store.get(HOSTS_SECRET).unwrap().to_string();
-    assert!(!kept.contains(TOKEN), "the forgotten host's token left the store");
+    let kept: serde_json::Value = serde_json::from_str(store.get(HOSTS_SECRET).unwrap()).unwrap();
+    let kept = kept.as_array().unwrap();
+    assert_eq!(kept.len(), 1, "only the paired host is kept: {kept:?}");
+    // The paired one (it knows its core id); the hand-made "desk" (no id) is gone.
+    assert!(kept[0]["core_id"].is_string() && kept[0]["name"] != "desk", "{kept:?}");
     // A fresh Net reads the kept host back and connects to it.
     let mut again = Net::new(Native::default());
     until("the kept host reconnects", || {

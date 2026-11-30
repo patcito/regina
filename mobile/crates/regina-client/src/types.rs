@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// A paired core.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     /// What the person calls it (defaults to the core's own name).
     pub name: String,
@@ -20,6 +20,20 @@ pub struct Host {
     /// The core's permanent id (`hello.core.id`) once known: a different core
     /// answering on the same address is refused.
     pub core_id: Option<String>,
+}
+
+/// Everything but the token, which a `{:?}` in a log must never show.
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("tcp_address", &self.tcp_address)
+            .field("cert_pin", &self.cert_pin)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("core_id", &self.core_id)
+            .finish()
+    }
 }
 
 /// Which transport a connection uses.
@@ -71,10 +85,8 @@ pub enum ErrorKind {
     NotConnected,
     /// No reply in time.
     Timeout,
-    /// A pairing code that is malformed or was altered.
+    /// A pairing code that is malformed.
     BadPairing,
-    /// A pairing code past its expiry (or already used).
-    Expired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +109,6 @@ impl Error {
                 | ErrorKind::Incompatible
                 | ErrorKind::WrongCore
                 | ErrorKind::BadPairing
-                | ErrorKind::Expired
         )
     }
 }
@@ -326,6 +337,6 @@ pub trait Remote: Send + Sync {
 }
 
 /// A pairing code (`regina://pair?...`, shown as a QR code by the core's
-/// `pair` command): [`crate::pairing::parse`] reads one, [`crate::pairing::redeem`]
-/// connects with its one-time secret and returns the [`Host`] with a device token.
-pub use regina_wire::pairing::{Credential, Pairing};
+/// `pair` command): [`crate::pairing::parse`] reads one and
+/// [`crate::pairing::host`] turns it into the [`Host`] to connect to.
+pub use regina_wire::pairing::Pairing;

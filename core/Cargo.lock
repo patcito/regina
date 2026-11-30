@@ -706,7 +706,6 @@ name = "regina-wire"
 version = "0.0.0"
 dependencies = [
  "quinn",
- "ring",
  "rustls",
  "serde_json",
  "sha2",

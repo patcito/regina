@@ -23,8 +23,9 @@ scripts/mobile/                fetch-exact, preflight, build-native, sign-ios, u
 
 Phase 0 changed nothing under `app/` or `core/`. Phase 1's transport adds to
 core: the shared wire-format crate `core/crates/regina-wire` (herdr-core
-re-exports it, the protocol is unchanged), the `pair` command and its four
-`pair.*` methods, and a QUIC close when the core stops. The desktop app is
+re-exports it, the protocol is unchanged), a stateless `pair` command that
+prints what is already configured, and a QUIC close when the core stops. No
+API method, auth path or state file is added. The desktop app is
 untouched.
 
 ## Architecture
@@ -202,36 +203,41 @@ prints a QR code and a `regina://pair?...` link:
 
 ```text
 regina://pair?v=1&n=<core name>&id=<core id>&q=<quic host:port>...&t=<tcp host:port>...
-             &pin=<certificate sha256>&s=<one-time secret>&exp=<unix seconds>&mac=<tag>
+             &pin=<certificate sha256>&tok=<quic_auth_token>
 ```
 
-- The addresses are the listeners' (`quic_listen`, `tcp_listen`); for a
-  listener bound to `0.0.0.0` or `::` the machine's own, tailnet first, then
-  the LAN, at most three each; `--host` names them instead.
-- `s` is a **single-use secret, good for 10 minutes** (`--minutes`, at most
-  60), kept in the core's memory only. A direct connection made with it may
-  only say `hello` and call `pair.redeem`, which uses it up and returns the
-  device's **own long-lived token**; the core keeps only that token's SHA-256
-  (`devices.json` in its state directory), and the device keeps the token in
-  the platform keychain/keystore. `pair ls` lists devices; `pair rm <name>`
-  revokes one and ends its open connections. `pair.begin`, `pair.list` and
-  `pair.revoke` are refused over direct connections.
-- `mac` is HMAC-SHA256 keyed by the secret over every other field: an edited
-  code (another address or pin) is refused before anything is dialed. The
-  connection then proves the pin and the core id on top.
-- A link can also carry `tok=` (a long-lived token, `exp=0`) for a core
-  without device pairing; the app takes either.
-- The QR code is drawn for a dark terminal theme (`--light` for a light one);
-  both were checked to decode (zbarimg) to the printed link.
+- Every value is percent-encoded (RFC 3986 unreserved characters stay as
+  they are); `q` and `t` repeat, best first, and at least one of either is
+  there. Readers ignore fields they do not know.
+- The addresses are the listeners' (the bound QUIC listener, `tcp_listen`);
+  for a listener bound to `0.0.0.0` or `::` the machine's own, tailnet
+  first, then the LAN, at most three each; `--host` names them instead.
+- `pin` is the SHA-256 of the listeners' certificate, `tok` is the core's
+  own `quic_auth_token`, `id` its permanent id. The app connects with them
+  as any direct client does (pinned TLS 1.3 on QUIC and on the TCP fallback,
+  the REGINA-AUTH token, the core id checked after `hello`).
+- `pair` is stateless: it reads `server.status` and config.toml and prints.
+  Nothing is issued, stored or added to the core's API or auth. It refuses to
+  print when there is no direct listener or no `quic_auth_token`.
+- The parser (`regina_wire::pairing`, used by regina-client) refuses a
+  malformed code: no version 1, no pin or a pin that is not 64 hex digits,
+  no address, a token outside 16..=4096 printable characters, more than 16
+  addresses per transport, control or text-direction characters in the
+  name, id or addresses, a code over 8 KB, a repeated field, a bad
+  %-escape. Nothing is signed: anyone can make a code, and what makes one
+  safe to use is the pin and the token the connection proves. `s=` (a
+  one-time secret, from a design no core shipped) is refused.
+- The QR code is drawn for a dark terminal theme (`--light` for a light one).
 
-The trade-off, for Pat: the shared `quic_auth_token` in a QR code would work
-with no core change, but a photo of the screen would be full access for as
-long as that token lives, and revoking one phone would mean changing it
-everywhere. The one-time secret costs a small core addition (`pairing.rs`,
-four API methods, a state file) and gives each device its own revocable
-token. A listener still needs `quic_auth_token` or `quic_clients` in
-config.toml to bind the first time; once a device is paired, its key alone
-is enough.
+**The trade-off (Pat's decision, the simplest design):** the code IS the
+token. A photo of the QR code, or the link pasted in a chat or a log, gives
+whoever has it what the token gives (everything a direct client can do on
+that machine) until the token is changed. `pair` says so every time it
+prints. Treat the QR code like a password: show it only to the phone's
+camera, and if it was seen, set a new `quic_auth_token` in config.toml,
+`rgn server restart`, and pair again (every device paired with the old token
+needs the new code). There is no per-device revocation: all devices share the
+one token.
 
 ### The Exact data crate's network module
 
@@ -249,8 +255,8 @@ the view about changes with Exact topics announced from those threads
 - `reginaScreen(id, cols, rows)` → `Screen`: a live terminal; the first ask
   attaches, a new size resizes, output is fed to libghostty-vt (regina-vt)
   and drawn as styled runs. Watches `regina.screen`.
-- Mutations (`NetReply`): `reginaPair(uri, device)` (parses, redeems on a
-  thread, keeps the host), `reginaAddHost`, `reginaForget`,
+- Mutations (`NetReply`): `reginaPair(uri)` (reads the code, keeps the
+  host, connects), `reginaAddHost`, `reginaForget`,
   `reginaReconnect`, `reginaInput(id, text)` (value: the input sequence),
   `reginaKeys(id, bytes)`, `reginaResize`, `reginaCreate(host, workspace)`,
   `reginaClose`, `reginaRename`.
@@ -269,13 +275,15 @@ crate's `ClientPort` maps one to one onto `regina_client::port::Network`
 pin and token (add the TCP fallback address to it).
 
 Verified here (`mobile/tests/run.sh client`, `netem`): against a real
-herdr-core built from this checkout and started with scratch state, pairing
-and redeem, a shell over QUIC (sequenced input, ACKs, resize, lists,
+herdr-core built from this checkout and started with scratch state, the
+code `pair` prints (and that printing it changes nothing on the core), a shell
+over QUIC (sequenced input, ACKs, resize, lists,
 workspaces, completion, a 3 KB paste in order with keys), the TCP fallback
 when UDP gets nothing, resume after a core restart (the shell's variables
 survive), wrong token, wrong pin and wrong core id refused on both
-transports, pairing-only connections, revocation cutting a live device off,
-an expired code refused by the core, an older core (a relay that hides the
+transports (also from an edited pairing code), a UI that stops draining
+holding a bounded amount of output, dropping a client mid-dial without
+waiting for it, an older core (a relay that hides the
 newer features and drops PTY_STATE: no INPUT_SEQ or kind 6 is ever sent),
 typing over a UDP path with 15% loss and 40 ms delay each way (every key
 exactly once, in order), and the whole suite again under tc netem (40 ±10 ms,

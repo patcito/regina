@@ -8,8 +8,9 @@
 //! (`Native::changed`): `regina.net` for hosts and lists, `regina.screen`
 //! for terminal output. The resources that watch it (`reginaNet`,
 //! `reginaScreen`) are asked again and answer from what has arrived. Nothing
-//! here blocks the view: pairing and every request that waits for the core
-//! run on worker threads (regina_client::port).
+//! here blocks the view: every request that waits for the core runs on a
+//! worker thread (regina_client::port). Pairing is reading the code: it holds
+//! the core's address, certificate pin and token, kept like any other host.
 //!
 //! Shapes are net.contract's; sources and their arguments are listed there.
 
@@ -18,8 +19,6 @@ use exact_runner::{Answer, DataError, Native, Store, Value};
 use regina_client::port::{ConnId, Network, PortEvent, Request, Wake};
 use regina_client::{ConnectionState, Host, Remote, Status, TermEvent, Transport, pairing};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// The secret that holds the paired hosts (tokens included), as JSON.
 pub const HOSTS_SECRET: &str = "regina.hosts";
@@ -73,14 +72,6 @@ struct Live {
     ack: u64,
 }
 
-#[derive(Default)]
-struct Pairing {
-    /// "", "pairing", "paired".
-    state: String,
-    error: String,
-    done: Vec<Host>,
-}
-
 pub struct Net {
     network: Network,
     native: Native,
@@ -90,7 +81,6 @@ pub struct Net {
     /// Hosts changed: written to the secret store at the next answer.
     dirty: bool,
     live: HashMap<String, Live>,
-    pairing: Arc<Mutex<Pairing>>,
 }
 
 impl Net {
@@ -103,7 +93,7 @@ impl Net {
                 Wake::Terminal => TOPIC_SCREEN,
             })
         });
-        Net { network, native, hosts: Vec::new(), loaded: false, dirty: false, live: HashMap::new(), pairing: Arc::default() }
+        Net { network, native, hosts: Vec::new(), loaded: false, dirty: false, live: HashMap::new() }
     }
 
     pub fn grants() -> String {
@@ -151,13 +141,8 @@ impl Net {
         self.hosts.iter().find(|p| p.id == id).ok_or_else(|| DataError::Unavailable(format!("no paired host {id}")))
     }
 
-    /// Takes in what the network gathered: terminal output into the screens,
-    /// finished pairings into the host list.
+    /// Takes in what the network gathered: terminal output into the screens.
     fn pump(&mut self) {
-        let done = std::mem::take(&mut self.pairing.lock().unwrap().done);
-        for host in done {
-            self.add(host);
-        }
         for (conn, event) in self.network.drain() {
             let Some(host) = self.hosts.iter().find(|p| p.conn == conn).map(|p| p.id.clone()) else { continue };
             match event {
@@ -202,12 +187,7 @@ impl Net {
     }
 
     fn state(&self) -> NetState {
-        let p = self.pairing.lock().unwrap();
-        NetState {
-            hosts: self.hosts.iter().map(|h| self.host_value(h)).collect(),
-            pairing: p.state.clone(),
-            pairing_error: p.error.clone(),
-        }
+        NetState { hosts: self.hosts.iter().map(|h| self.host_value(h)).collect() }
     }
 
     fn host_value(&self, p: &Paired) -> NetHost {
@@ -232,7 +212,7 @@ impl Net {
             ConnectionState::Failed { error } => ("failed", "", error.message.clone(), String::new(), false, 0.0),
             ConnectionState::Disconnected => ("disconnected", "", String::new(), String::new(), false, 0.0),
         };
-        let now = regina_client::pairing::now_secs() as f64 * 1000.0;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
         let workspaces = client
             .map(|c| c.workspaces())
             .unwrap_or_default()
@@ -339,38 +319,15 @@ impl Net {
                 store.observe_topic(TOPIC_SCREEN);
                 self.screen(&s(0)?, n(1)?, n(2)?)?.to_value()
             }
-            "reginaPair" => {
-                let (uri, device) = (s(0)?, s(1)?);
-                match pairing::parse(&uri) {
-                    Err(e) => Net::reply(false, 0.0, e.message),
-                    Ok(code) => {
-                        let name = code.name.clone();
-                        {
-                            let mut p = self.pairing.lock().unwrap();
-                            p.state = "pairing".into();
-                            p.error.clear();
-                        }
-                        let (slot, announce) = (self.pairing.clone(), self.native.clone());
-                        std::thread::spawn(move || {
-                            let result = pairing::redeem(&code, &device, Duration::from_secs(8));
-                            let mut p = slot.lock().unwrap();
-                            match result {
-                                Ok(host) => {
-                                    p.state = "paired".into();
-                                    p.done.push(host);
-                                }
-                                Err(e) => {
-                                    p.state = String::new();
-                                    p.error = e.message;
-                                }
-                            }
-                            drop(p);
-                            announce.changed(TOPIC_NET);
-                        });
-                        Net::reply(true, 0.0, name)
-                    }
+            "reginaPair" => match pairing::host_from_uri(&s(0)?) {
+                // The code is the host: its address, pin and token.
+                Ok(host) => {
+                    let name = host.name.clone();
+                    self.add(host);
+                    Net::reply(true, 0.0, name)
                 }
-            }
+                Err(e) => Net::reply(false, 0.0, e.message),
+            },
             "reginaAddHost" => {
                 let (name, address, tcp, pin, token) = (s(0)?, s(1)?, s(2)?, s(3)?, s(4)?);
                 if regina_wire_pin_ok(&pin) && !address.is_empty() && !token.is_empty() {

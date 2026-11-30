@@ -12,8 +12,7 @@
 //!   (no `regina_echo`, no `terminal_complete`, no `automatic_input`, no
 //!   `ordered_key_datagrams`) works, without the parts it lacks.
 //! - The wire format is herdr-core's own (`core/crates/regina-wire`).
-//! - [`pairing`] reads the core's `pair` codes and trades their one-time
-//!   secret for a device token.
+//! - [`pairing`] reads the core's `pair` codes (address, pin, token).
 
 mod client;
 mod conn;

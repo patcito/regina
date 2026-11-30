@@ -13,14 +13,19 @@ const LONG: Duration = Duration::from_secs(20);
 #[test]
 fn pair_then_run_a_shell_over_quic() {
     let core = Core::start();
+    // What `rgn pair` prints is the core's address, pin and own token.
     let code = core.pairing();
     assert_eq!(code.core_id, core.core_id());
-    assert!(matches!(code.credential, Credential::Secret(_)));
-    let host = pairing::redeem(&code, "Test Phone", Duration::from_secs(5)).unwrap();
-    assert_ne!(host.token, TOKEN, "the device has a token of its own");
-    assert_eq!(core.ok(&["pair", "ls"])["devices"][0]["name"], "Test Phone");
-    // The secret is used up.
-    assert_eq!(pairing::redeem(&code, "again", Duration::from_secs(5)).unwrap_err().kind, ErrorKind::Expired);
+    assert_eq!(code.cert_pin, core.pin());
+    assert_eq!(code.token, TOKEN, "the code carries quic_auth_token itself");
+    assert_eq!(code.quic, [format!("127.0.0.1:{}", core.quic)]);
+    assert_eq!(code.tcp, [format!("127.0.0.1:{}", core.tcp)]);
+    let host = pairing::host(&code);
+    assert_eq!(host.core_id.as_deref(), Some(core.core_id().as_str()));
+    // Making a code changes nothing on the core: no file, nothing to list.
+    let before = core.state_files();
+    core.pairing();
+    assert_eq!(core.state_files(), before, "pair is stateless");
 
     let client = Client::connect(host, quick());
     let features = connected(&client);
@@ -126,13 +131,18 @@ fn the_tcp_fallback_carries_everything_when_udp_does_not_get_through() {
         assert!(std::time::Instant::now() < deadline, "no ACK over TCP");
         screen.pump(&att, Duration::from_millis(100));
     }
-    // After two QUIC failures it starts with TCP; it never got QUIC here.
-    assert!(
-        client
-            .history()
-            .iter()
-            .any(|e| matches!(e.event, Event::State(ConnectionState::Connecting { transport: Transport::Quic, .. })))
-    );
+    // QUIC was tried first, and TCP in that same first attempt: the fallback
+    // does not wait for a backoff.
+    let tried: Vec<(u32, Transport)> = client
+        .history()
+        .iter()
+        .filter_map(|e| match e.event {
+            Event::State(ConnectionState::Connecting { attempt, transport }) => Some((attempt, transport)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tried.first(), Some(&(1, Transport::Quic)), "{tried:?}");
+    assert!(tried.contains(&(1, Transport::TcpTls)), "TCP within the first attempt: {tried:?}");
 }
 
 #[test]
@@ -215,43 +225,37 @@ fn a_wrong_token_or_pin_stops_for_good() {
     });
 }
 
+/// A code edited to name another token, pin or core is refused by the
+/// connection (the code itself carries no signature to check), on QUIC and on
+/// the TCP fallback alike; one with neither address works over TCP alone.
 #[test]
-fn a_pairing_code_only_redeems_and_a_revoked_device_is_cut_off() {
+fn an_edited_pairing_code_does_not_connect() {
     let core = Core::start();
     let code = core.pairing();
-    let Credential::Secret(secret) = &code.credential else { panic!() };
-    // A connection made with the secret itself may say hello, nothing else.
-    let mut as_code = pairing::host(&code, secret.clone());
-    as_code.tcp_address = None;
-    let client = Client::connect(as_code, quick());
-    connected(&client);
-    let refused = client.call("terminal.list", serde_json::json!({})).unwrap_err();
-    assert_eq!(refused.kind, ErrorKind::Rpc("forbidden".into()), "{refused:?}");
-    assert!(client.terminals().is_empty());
-    drop(client);
-
-    // Over TCP too, then the device keeps working until it is removed.
-    let tcp_code = Pairing { quic: vec![], ..code.clone() };
-    let host = pairing::redeem(&tcp_code, "tablet", Duration::from_secs(5)).unwrap();
-    assert!(host.address.ends_with(&core.tcp.to_string()) || host.tcp_address.is_some());
-    let mut host = host;
-    host.address = format!("127.0.0.1:{}", core.quic);
-    let device = Client::connect(host, quick());
-    connected(&device);
-    assert!(device.call("terminal.list", serde_json::json!({})).is_ok());
-    core.ok(&["pair", "rm", "tablet"]);
-    let st = wait_for(&device, "revocation", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
-    assert!(matches!(&st, ConnectionState::Failed { error } if error.kind == ErrorKind::AuthRejected), "{st:?}");
-
-    // A code past its time is refused by the core, not only by the parser.
-    let begun = core.ok(&["call", "pair.begin", r#"{"ttl_s": 1}"#]);
-    let short = Pairing {
-        credential: Credential::Secret(begun["secret"].as_str().unwrap().into()),
-        expires_at: pairing::now_secs() + 600,
-        ..code
+    let refused = |edit: &dyn Fn(&mut Pairing), tcp_only: bool| {
+        let mut p = code.clone();
+        edit(&mut p);
+        if tcp_only {
+            p.quic = vec![format!("127.0.0.1:{}", free_port())];
+        }
+        let host = pairing::host_from_uri(&p.to_uri()).unwrap();
+        let client = Client::connect(host, quick());
+        match wait_for(&client, "refusal", LONG, |s| matches!(s, ConnectionState::Failed { .. })) {
+            ConnectionState::Failed { error } => error.kind,
+            _ => unreachable!(),
+        }
     };
-    std::thread::sleep(Duration::from_millis(1600));
-    assert_eq!(pairing::redeem(&short, "late", Duration::from_secs(5)).unwrap_err().kind, ErrorKind::Expired);
+    for tcp_only in [false, true] {
+        assert_eq!(refused(&|p| p.token = "not-the-token-0123456789".into(), tcp_only), ErrorKind::AuthRejected);
+        assert_eq!(refused(&|p| p.cert_pin = "00".repeat(32), tcp_only), ErrorKind::CertMismatch);
+        assert_eq!(refused(&|p| p.core_id = "someone-else".into(), tcp_only), ErrorKind::WrongCore);
+    }
+    // TCP only, as `pair` writes it for a core without quic_listen.
+    let tcp = Pairing { quic: vec![], ..code.clone() };
+    let client = Client::connect(pairing::host_from_uri(&tcp.to_uri()).unwrap(), quick());
+    connected(&client);
+    assert_eq!(transport(&client), Transport::TcpTls);
+    assert!(client.call("terminal.list", serde_json::json!({})).is_ok());
 }
 
 #[test]
@@ -277,15 +281,28 @@ fn the_polled_port_carries_a_session_without_blocking_its_caller() {
         })
     };
     wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
-    let create = net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, cols: 80, rows: 24 }).unwrap();
-    let PortEvent::Reply { result: Ok(address), .. } = wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == create)) else {
+    let create =
+        net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, cols: 80, rows: 24 }).unwrap();
+    let PortEvent::Reply { result: Ok(address), .. } =
+        wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == create))
+    else {
         panic!("create failed")
     };
-    wait("listed", &|e| matches!(e, PortEvent::Topology { workspaces } if workspaces.iter().any(|w| w.sessions.iter().any(|s| s.address == address))));
-    let attach = net.request(conn, Request::Attach { terminal: address.clone(), cols: 80, rows: 24, history: 0 }).unwrap();
-    let PortEvent::Reply { result, .. } = wait("attached", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == attach)) else { unreachable!() };
+    wait(
+        "listed",
+        &|e| matches!(e, PortEvent::Topology { workspaces } if workspaces.iter().any(|w| w.sessions.iter().any(|s| s.address == address))),
+    );
+    let attach =
+        net.request(conn, Request::Attach { terminal: address.clone(), cols: 80, rows: 24, history: 0 }).unwrap();
+    let PortEvent::Reply { result, .. } =
+        wait("attached", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == attach))
+    else {
+        unreachable!()
+    };
     result.unwrap();
-    let seq = net.request(conn, Request::Input { terminal: address.clone(), bytes: b"echo port-$((2*21))\r".to_vec() }).unwrap();
+    let seq = net
+        .request(conn, Request::Input { terminal: address.clone(), bytes: b"echo port-$((2*21))\r".to_vec() })
+        .unwrap();
     assert_eq!(seq, 1);
     let mut text = String::new();
     until("output", LONG, || {
@@ -318,3 +335,4 @@ fn the_polled_port_carries_a_session_without_blocking_its_caller() {
     net.hang_up(conn);
     assert!(net.state(conn).is_none());
 }
+

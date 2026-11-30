@@ -121,14 +121,8 @@ enum Cmd {
         /// Where it goes; ending in `/`, a folder that keeps its name.
         to: String,
     },
-    /// Pair a device (the phone app) with this core: a QR code and link it scans (ls, rm: paired devices).
-    #[command(args_conflicts_with_subcommands = true)]
-    Pair {
-        #[command(subcommand)]
-        action: Option<PairCmd>,
-        #[command(flatten)]
-        new: PairNew,
-    },
+    /// Pair the phone app: a QR code and link holding this core's address, certificate pin and quic_auth_token.
+    Pair(PairArgs),
     /// Reach a port on a machine from here (add, ls, rm).
     Forward {
         #[command(subcommand)]
@@ -806,7 +800,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Forward { action } => forwards(action, call)?,
-        Cmd::Pair { action, new } => pair(action, new, call)?,
+        Cmd::Pair(args) => pair(args, &paths, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -1048,13 +1042,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("forward add", "forward.add"),
     ("forward ls", "forward.list"),
     ("forward rm", "forward.rm"),
-    ("pair", "pair.begin"),
-    ("pair ls", "pair.list"),
-    ("pair rm", "pair.revoke"),
+    ("pair", "server.status"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores, the desktop app's completion prefetch, and
-/// the device's side of pairing.
+/// pieces of a put between cores, and the desktop app's completion prefetch.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -1066,7 +1057,6 @@ pub const API_ONLY: &[&str] = &[
     "file.write_bytes",
     "tunnel.open",
     "terminal.complete",
-    "pair.redeem",
 ];
 
 #[cfg(test)]

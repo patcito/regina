@@ -43,7 +43,7 @@ pub const READ_ONLY_METHODS: &[&str] = &[
 
 /// Whether `conn` authenticated with a read-only key.
 pub(crate) fn read_only(conn: &crate::wire::Conn) -> bool {
-    conn.client.get().is_some_and(|c| c.read_only) || conn.pairing.get().is_some()
+    conn.client.get().is_some_and(|c| c.read_only)
 }
 
 /// A call from a read-only client, made safe, or refused. A call that is not
@@ -78,40 +78,12 @@ pub(crate) fn read_only_call(request: &mut serde_json::Value) -> Result<(), crat
     Ok(())
 }
 
-/// A call on a connection made with a pairing code: `hello` (never as a
-/// core) and `pair.redeem`, nothing else.
-pub(crate) fn pairing_call(request: &serde_json::Value) -> Result<(), crate::rpc::RpcError> {
-    let Some(method) = request["method"].as_str() else {
-        return Err(crate::rpc::RpcError::new("forbidden", "a pairing connection only redeems its code", ""));
-    };
-    if method == "hello" && !request["params"]["core"].is_null() {
-        return Err(crate::rpc::RpcError::new("forbidden", "a pairing code cannot dial in as a core", ""));
-    }
-    if !crate::pairing::PAIRING_METHODS.contains(&method) {
-        return Err(crate::rpc::RpcError::new(
-            "forbidden",
-            format!("{method}: this connection only redeems its pairing code"),
-            "call pair.redeem, then connect again with the token it returns",
-        ));
-    }
-    Ok(())
-}
-
 /// A read-only connection's call as it may be made (None: unchanged), or the
 /// reply refusing it (`Err(None)`: a refused notification, no reply).
-/// A pairing connection's calls are limited the same way.
 pub(crate) fn guard_call(
     conn: &crate::wire::Conn,
     payload: &[u8],
 ) -> Result<Option<Vec<u8>>, Option<serde_json::Value>> {
-    if conn.pairing.get().is_some() {
-        // Not JSON or not a request: refused too, with nothing to answer.
-        let request = serde_json::from_slice::<serde_json::Value>(payload).unwrap_or_default();
-        return match pairing_call(&request) {
-            Ok(()) => Ok(None),
-            Err(e) => Err(request.get("id").map(|id| crate::rpc::response(id.clone(), Err(e)))),
-        };
-    }
     if !read_only(conn) {
         return Ok(None);
     }
