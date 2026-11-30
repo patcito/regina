@@ -153,6 +153,12 @@ fn terminal_source(source: &str, args: &[Value]) -> Option<Result<Value, DataErr
             let (k, n) = (text(args, 0, source)?, text(args, 1, source)?);
             terminal::accessory(&k, &n).map(|v| term_frame(v, None)).map_err(unavailable)
         })(),
+        "terminalKey" => (|| {
+            let (k, code, name) = (text(args, 0, source)?, text(args, 1, source)?, text(args, 2, source)?);
+            let flag = |i: usize, bit: u16| if args.get(i).and_then(Value::as_bool).unwrap_or(false) { bit } else { 0 };
+            let mods = flag(3, 1) | flag(4, 2) | flag(5, 4) | flag(6, 8);
+            terminal::key(&k, &code, &name, mods).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
         "terminalPaste" => (|| {
             let (k, t) = (text(args, 0, source)?, text(args, 1, source)?);
             terminal::paste(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)

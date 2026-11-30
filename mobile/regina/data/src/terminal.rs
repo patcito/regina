@@ -275,6 +275,15 @@ pub fn accessory(key: &str, name: &str) -> Result<View, String> {
     .map(|(_, v)| v)
 }
 
+
+/// A key the input field heard (a hardware keyboard, or a soft keyboard's
+/// named key): by `KeyboardEvent.code` and `.key`, with its modifiers.
+pub fn key(key: &str, code: &str, name: &str, mods: u16) -> Result<View, String> {
+    with(key, |s, now| {
+        s.key(code, name, mods, regina_terminal::regina_frame::msg::KeyAction::Down, now);
+    })
+    .map(|(_, v)| v)
+}
 /// The clipboard's text pasted into `key`.
 pub fn paste(key: &str, text: &str) -> Result<View, String> {
     with(key, |s, now| {
@@ -311,6 +320,11 @@ mod tests {
         assert!(accessory(key, "ctrl").unwrap().ctrl);
         assert!(!field(key, &format!("{z}c"), false).unwrap().ctrl);
         assert!(accessory(key, "nope").is_err());
+        // A chord from the field: Ctrl+C reaches the preview as ^C.
+        let v = self::key(key, "KeyC", "c", 2).unwrap();
+        let f = regina_terminal::regina_frame::Frame::decode(&v.frame).unwrap();
+        // (the latched Ctrl + c above was one too)
+        assert_eq!((0..f.rows).filter(|r| f.row_text(*r).ends_with("$ ^C")).count(), 2, "{:?}", (0..f.rows).map(|r| f.row_text(r)).collect::<Vec<_>>());
         assert!(message(key, "garbage").is_err());
         let (_, open) = message(key, "open https%3A%2F%2Fexample.com").unwrap();
         assert_eq!(open.as_deref(), Some("https://example.com"));
