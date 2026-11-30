@@ -1,0 +1,151 @@
+// Regina mobile, phase 0. The navigation is the one mobile/DESIGN.md specifies:
+//   home       "/"               sessions grouped by workspace, the bottom toolbar
+//   connect    dialog "connect"  the Connect to Remote Host sheet (content-sized)
+//   terminal   "/terminal/:id"   a full-bleed terminal, pushed from a session row
+//   settings   "/settings"       a modal sheet with the inset grouped list
+//   switcher   "/switcher"       full-screen grid of live terminals
+// Phase 0 fills the terminal with the proof-of-life grid: data/src/lib.rs runs a
+// fixed VT string through libghostty-vt and answers its cells as runs. The
+// sessions are a fixed sample until phase 1 talks to herdr-core.
+
+routes nav
+  home "/"
+    terminal "/terminal/:id"
+    settings "/settings"
+    switcher "/switcher"
+
+shape Span
+  col: number
+  text: string
+  fg: string
+  bg: string
+  bold: bool
+  underline: bool
+
+shape Line
+  row: number
+  spans: Span[]
+
+shape Screen
+  engine: string
+  cols: number
+  rows: number
+  background: string
+  cursorCol: number
+  cursorRow: number
+  lines: Line[]
+
+shape Session
+  id: string
+  title: string
+  cwd: string
+  status: string
+  ago: string
+
+shape Workspace
+  name: string
+  sessions: Session[]
+
+shape Host
+  name: string
+  workspaces: Workspace[]
+
+fn sessionTitle(h: Host, id: string): string = match first(h.workspaces.map(w => w.sessions).flat().filter(s => s.id == id)) { case some(s) => s.title, case none => "Terminal" }
+
+component Regina
+  resource host = sampleHost() as shape Host
+  resource screen = proofOfLife(48, 12) as shape Screen
+
+  action back
+    nav = back(nav)
+  action follow(url: string)
+    nav = go(nav, url)
+  action openSettings
+    nav = push(nav, "/settings")
+  action openSwitcher
+    nav = push(nav, "/switcher")
+  action openConnect
+    showModal("connect")
+
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="app" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column"
+            header display="flex" align-items="center" gap=8 padding="8px 16px"
+              text host.name role="heading" aria-level=1 flex=1 testId="host-name"
+              button press=openConnect aria-label="Connect to Remote Host" testId="open-connect"
+                image "symbol:add"
+            list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              for w in host.workspaces key=w.name
+                section
+                  header
+                    text w.name
+                  for s in w.sessions key=s.id
+                    link href=path("terminal", s.id) testId=`session-${s.id}`
+                      column flex=1 min-width=0
+                        text s.title font-weight=600
+                        text s.cwd line-clamp=1 font="-exact-footnote" color="-exact-secondary-label"
+                      text s.status font="-exact-caption1" color="-exact-secondary-label"
+                      text s.ago font="-exact-caption1" color="-exact-secondary-label"
+                      image "symbol:forward-chevron"
+            footer display="flex" align-items="center" gap=16 padding="8px 16px"
+              button press=openSettings aria-label="Settings" testId="open-settings"
+                image "symbol:settings"
+              column flex=1
+              button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" testId="open-switcher"
+                image "symbol:layers"
+        if e.name == "terminal"
+          column navigationKey=`${e.id}` navigationScroll="grid" position="absolute" inset=0 display="flex" flex-direction="column" background-color=screen.background
+            header display="flex" align-items="center" padding="8px 16px"
+              text sessionTitle(host, e.params.id) role="heading" aria-level=2 testId="terminal-title"
+            scroll id="grid" flex=1 min-height=0 padding=8 testId="grid"
+              for l in screen.lines key=l.row
+                row
+                  for sp in l.spans key=sp.col
+                    text sp.text font-family="ui-monospace, monospace" font-size=13 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
+              text `${screen.engine} ${screen.cols}x${screen.rows}, cursor ${screen.cursorCol},${screen.cursorRow}` font="-exact-caption2" color="#8e8e93" padding-top=8 testId="engine"
+        if e.name == "settings"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0
+            header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+              text "Settings" role="heading"
+              button id="back" press=back aria-label="Close" testId="settings-close"
+                image "symbol:close"
+            list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              // The five groups of mobile/DESIGN.md, section 4.
+              section
+                row
+                  text "General"
+                row
+                  text "Remote Hosts"
+              section
+                row
+                  text "Interface"
+                row
+                  text "Themes"
+              section
+                row
+                  text "Terminal"
+                row
+                  text "Keyboard"
+              section
+                row
+                  text "Developer"
+              section
+                row
+                  text "About"
+        if e.name == "switcher"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" position="absolute" inset=0 display="flex" flex-direction="column" background-color="#000000"
+            header display="flex" align-items="center" padding="8px 16px"
+              button id="back" press=back aria-label="Close" testId="switcher-close"
+                image "symbol:close"
+            text "Live terminal thumbnails arrive in phase 1." color="#8e8e93" padding=16 testId="switcher-empty"
+      dialog id="connect" aria-label="Connect to Remote Host" width="100%" box-sizing="border-box"
+        column gap=12 padding=16
+          text "Connect to Remote Host" role="heading" aria-level=2
+          text "Enter your Regina server's address or scan its pairing code." color="-exact-secondary-label"
+          button commandfor="connect" command="close" testId="connect-manual"
+            text "Set Up Manually"
+          button commandfor="connect" command="close" buttonStyle="filled" testId="connect-qr"
+            image "symbol:camera"
+            text "Pair via QR Code"

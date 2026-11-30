@@ -1,0 +1,13 @@
+test "home lists the sample sessions"
+  expect tree has "app"
+  expect text "host-name" == "Sample host"
+  expect tree has "session-1"
+
+test "the connect sheet opens"
+  tap "open-connect"
+  expect tree has "connect-qr"
+
+test "a session row opens its terminal with the libghostty-vt grid"
+  tap "session-1"
+  expect text "terminal-title" == "shell"
+  expect text "engine" == "libghostty-vt 48x12, cursor 9,5"

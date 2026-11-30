@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Builds the Regina mobile apps with Exact into mobile/dist/ (gitignored).
+#
+#   scripts/mobile/build-native android            # release APK (debug-key signed
+#                                                  # unless the EXACT_KEY* vars are set)
+#   scripts/mobile/build-native android --bundle   # Play .aab, needs the upload key
+#   scripts/mobile/build-native ios                # unsigned device .ipa for sign-ios
+#   scripts/mobile/build-native <p> --variant dev  # com.patcito.regina.dev, "Regina Dev"
+#   scripts/mobile/build-native <p> --dry-run      # preflight and print the commands
+#
+# Options: --abis arm64-v8a,x86_64 (Android; default arm64-v8a), --skip-preflight,
+# --skip-libs (do not build missing libghostty-vt libraries first).
+#
+# Environment:
+#   EXACT_VERSION, EXACT_BUILD_NUMBER      versionName/CFBundleShortVersionString and
+#                                          versionCode/CFBundleVersion (0.1.0 and 1)
+#   ANDROID_HOME, JAVA_HOME                Android SDK (with the platform Exact pins) and JDK 17+
+#   REGINA_ANDROID_HOME                    wins over ANDROID_HOME (for machines whose profile forces it)
+#   EXACT_KEYSTORE, EXACT_KEYSTORE_PASSWORD,
+#   EXACT_KEY_ALIAS, EXACT_KEY_PASSWORD    Android upload key: all four or none
+#                                          (--bundle requires them)
+#   EXACT_APPLE_SDK                        iOS on Linux: a darwin.artifactbundle
+#   RCODESIGN                              rcodesign for Exact's ad-hoc signature
+#                                          (default: PATH, then ~/.local/bin)
+#
+# Every build takes /tmp/exact-rust-build.lock (REGINA_BUILD_LOCK) so two Exact
+# Rust builds never run at once on a shared machine, and refuses to start with
+# less than REGINA_MIN_FREE_GB (25) GB free. Output, per build:
+#   mobile/dist/<platform>/regina[-dev]-<version>-<build>-<git sha>.{apk,aab,ipa}
+#   ... .ipa also gets <name>.receipt.json (the entitlements Exact requested)
+#   mobile/dist/<platform>/SHA256SUMS
+set -euo pipefail
+# shellcheck source=scripts/mobile/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+PLATFORM="${1:-}"
+case "$PLATFORM" in
+  android|ios) shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; die "name the platform: android or ios" ;;
+esac
+
+VARIANT=""
+BUNDLE=0
+DRY_RUN=0
+PREFLIGHT=1
+LIBS=1
+ABIS=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --variant) [ "$#" -ge 2 ] || die "--variant needs a name"; VARIANT="$2"; shift 2 ;;
+    --variant=*) VARIANT="${1#*=}"; shift ;;
+    --bundle) BUNDLE=1; shift ;;
+    --abis) [ "$#" -ge 2 ] || die "--abis needs a list"; ABIS="$2"; shift 2 ;;
+    --abis=*) ABIS="${1#*=}"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --skip-preflight) PREFLIGHT=0; shift ;;
+    --skip-libs) LIBS=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+case "$VARIANT" in ""|dev) ;; *) die "unknown variant: $VARIANT (app.json declares: dev)" ;; esac
+[ "$BUNDLE" = 0 ] || [ "$PLATFORM" = android ] || die "--bundle is Android's (an .aab)"
+[ -z "$ABIS" ] || [ "$PLATFORM" = android ] || die "--abis is Android's"
+
+# Android signing: all four or none, and --bundle needs them.
+key_vars=(EXACT_KEYSTORE EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD)
+set_keys=0
+for v in "${key_vars[@]}"; do [ -n "${!v:-}" ] && set_keys=$((set_keys + 1)); done
+if [ "$PLATFORM" = android ]; then
+  if [ "$set_keys" -ne 0 ] && [ "$set_keys" -ne 4 ]; then need_env "${key_vars[@]}"; fi
+  if [ "$BUNDLE" = 1 ]; then need_env "${key_vars[@]}"; fi
+  if [ "$set_keys" = 4 ]; then
+    need_file EXACT_KEYSTORE
+    EXACT_KEYSTORE="$(cd "$(dirname "$EXACT_KEYSTORE")" && pwd)/$(basename "$EXACT_KEYSTORE")"
+    # safewrap shows the build only mobile/: a keystore elsewhere would be
+    # missing inside it, so say so now rather than deep in Gradle.
+    if use_safewrap && [ "${EXACT_KEYSTORE#"$MOBILE"/}" = "$EXACT_KEYSTORE" ]; then
+      die "EXACT_KEYSTORE must be under $MOBILE (e.g. mobile/.build/, gitignored) when building under safewrap, or set REGINA_NO_SAFEWRAP=1"
+    fi
+  fi
+fi
+# The same holds for an Android SDK of your own.
+if [ "$PLATFORM" = android ] && [ -n "${REGINA_ANDROID_HOME:-}" ] && use_safewrap; then
+  case "$(cd "$REGINA_ANDROID_HOME" 2>/dev/null && pwd)" in
+    "$MOBILE"/*) ;;
+    *) die "REGINA_ANDROID_HOME must be under $MOBILE (e.g. mobile/.build/android-sdk) when building under safewrap" ;;
+  esac
+fi
+
+lib_targets=(host)
+case "$PLATFORM" in
+  android)
+    lib_targets+=(android-arm64)
+    case ",$ABIS," in *,x86_64,*) lib_targets+=(android-x86_64) ;; esac
+    ;;
+  ios) lib_targets+=(ios-arm64) ;;
+esac
+libs_csv="$(IFS=,; echo "${lib_targets[*]}")"
+
+name="regina${VARIANT:+-$VARIANT}-$(app_version)-$(build_number)-$(git_short)"
+out_dir="$DIST/$PLATFORM"
+
+exact_args=()
+case "$PLATFORM" in
+  android)
+    exact_args=(android --no-install --json)
+    if [ "$BUNDLE" = 1 ]; then exact_args=(android --bundle --json); else exact_args+=(--release); fi
+    [ -n "$ABIS" ] && exact_args+=(--abis "$ABIS")
+    ext=$([ "$BUNDLE" = 1 ] && echo aab || echo apk)
+    ;;
+  ios)
+    # The archive path is relative to the working directory, which is mobile/.
+    exact_args=(ios --device --release --unsigned --archive "dist/ios/$name.ipa" --json)
+    ext=ipa
+    ;;
+esac
+[ -n "$VARIANT" ] && exact_args+=(--variant "$VARIANT")
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "dry-run: lock $BUILD_LOCK, need ${MIN_FREE_GB} GB free"
+  [ "$LIBS" = 1 ] && echo "dry-run: scripts/build-mobile-libs.sh --target $libs_csv (when not built)"
+  echo "dry-run: (cd mobile && bun regina/exact.mjs ${exact_args[*]})"
+  echo "dry-run: -> $out_dir/$name.$ext"
+  exit 0
+fi
+
+gb="$(free_gb "$ROOT")"
+[ "$gb" -ge "$MIN_FREE_GB" ] || die "only ${gb} GB free, need ${MIN_FREE_GB} (REGINA_MIN_FREE_GB)"
+
+exec 9>"$BUILD_LOCK"
+note "waiting for $BUILD_LOCK"
+flock -w 3600 9 || die "could not take $BUILD_LOCK within an hour"
+
+# The libraries are the one prerequisite this script makes itself; everything
+# else preflight reports, and a failed preflight stops the build.
+if [ "$LIBS" = 1 ] && ! "$ROOT/scripts/build-mobile-libs.sh" --verify-only --target "$libs_csv" >/dev/null 2>&1; then
+  note "building libghostty-vt for $libs_csv"
+  if [ "$PLATFORM" = ios ] && [ -n "${EXACT_APPLE_SDK:-}" ]; then
+    GHOSTTY_APPLE_SDK="$EXACT_APPLE_SDK" "$ROOT/scripts/build-mobile-libs.sh" --stage-sdk-only --target ios-arm64
+  fi
+  in_mobile ZIG ANDROID_HOME ANDROID_NDK_HOME -- ../scripts/build-mobile-libs.sh --target "$libs_csv"
+fi
+if [ "$PREFLIGHT" = 1 ]; then
+  REGINA_LOCK_HELD=1 "$ROOT/scripts/mobile/preflight" --platform "$PLATFORM" || die "preflight failed (above); nothing was built"
+fi
+
+# A sandbox that sees only mobile/ cannot read an SDK elsewhere: link it in
+# (hard links cost no space on the same filesystem, else it is copied once).
+if [ "$PLATFORM" = ios ] && [ -n "${EXACT_APPLE_SDK:-}" ] && [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
+  staged="$MOBILE/.build/darwin.artifactbundle"
+  if [ ! -d "$staged" ]; then
+    note "staging $EXACT_APPLE_SDK into $staged"
+    mkdir -p "$MOBILE/.build"
+    cp -al "$EXACT_APPLE_SDK" "$staged" 2>/dev/null || { rm -rf -- "$staged"; cp -a "$EXACT_APPLE_SDK" "$staged"; }
+  fi
+  EXACT_APPLE_SDK="$staged"
+fi
+# Exact signs the device build ad hoc with rcodesign (EXACT_APPLE_CODESIGN).
+if [ "$PLATFORM" = ios ]; then
+  signer="${RCODESIGN:-$(command -v rcodesign || true)}"
+  [ -n "$signer" ] || [ ! -x "$HOME/.local/bin/rcodesign" ] || signer="$HOME/.local/bin/rcodesign"
+  [ -n "$signer" ] || die "rcodesign not found: set RCODESIGN or put it on PATH"
+  if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1 && [ "${signer#"$MOBILE"/}" = "$signer" ]; then
+    mkdir -p "$MOBILE/.build/bin"
+    cp -f "$signer" "$MOBILE/.build/bin/rcodesign"
+    signer="$MOBILE/.build/bin/rcodesign"
+  fi
+  export EXACT_APPLE_CODESIGN="$signer"
+fi
+
+mkdir -p "$out_dir"
+export EXACT_FEEDBACK=0
+[ "$PLATFORM" = android ] && [ "$BUNDLE" = 0 ] && export EXACT_UPDATE_TRUST=production
+log="$out_dir/$name.log"
+note "bun regina/exact.mjs ${exact_args[*]} (log: $log)"
+set +e
+in_mobile EXACT_FEEDBACK EXACT_UPDATE_TRUST EXACT_VERSION EXACT_BUILD_NUMBER \
+  ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME JAVA_HOME \
+  EXACT_KEYSTORE EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD \
+  EXACT_APPLE_SDK EXACT_APPLE_CODESIGN -- \
+  bun --no-env-file regina/exact.mjs "${exact_args[@]}" >"$log.json" 2>"$log"
+status=$?
+set -e
+result="$(tail -n 1 "$log.json" 2>/dev/null || true)"
+[ "$status" = 0 ] || die "exact ${exact_args[0]} failed ($status): ${result:-no JSON}; see $log"
+
+artifact="$(printf '%s' "$result" | bun -e 'const r = JSON.parse(await Bun.stdin.text()); if (!r.path) { console.error(r.error ?? "no path"); process.exit(1) } console.log(r.path)')" \
+  || die "exact printed no artifact path: $result"
+case "$artifact" in /*) ;; *) artifact="$MOBILE/$artifact" ;; esac
+[ -f "$artifact" ] || die "exact reported $artifact, which does not exist"
+
+dest="$out_dir/$name.$ext"
+[ "$artifact" = "$dest" ] || cp -f "$artifact" "$dest"
+receipt="${artifact%.ipa}.receipt.json"
+[ "$PLATFORM" = ios ] && [ -f "$receipt" ] && [ "$receipt" != "$out_dir/$name.receipt.json" ] && cp -f "$receipt" "$out_dir/$name.receipt.json"
+(cd "$out_dir" && sha256sum -- *.apk *.aab *.ipa 2>/dev/null >SHA256SUMS || true)
+rm -f "$log.json"
+
+echo "$dest"

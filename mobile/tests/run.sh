@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Runs every mobile check that works without a device, a signing identity or
+# an EAS account. Needs mobile/libs/host (scripts/build-mobile-libs.sh
+# --target host); the library checks also cover any other targets present.
+#
+#   mobile/tests/run.sh            # everything
+#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, contract
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ONLY="${1:-}"
+pass=0
+fail=0
+mkdir -p "$ROOT/mobile/.build"
+T="$(mktemp -d "$ROOT/mobile/.build/tests.XXXXXX")"
+trap 'rm -rf -- "$T"' EXIT
+
+group() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
+ok() { echo "PASS  $*"; pass=$((pass + 1)); }
+no() { echo "FAIL  $*"; fail=$((fail + 1)); }
+# expect <name> <0|nonzero> <grep pattern or ''> -- cmd...
+expect() {
+  local name="$1" want="$2" pattern="$3"; shift 4
+  local out status
+  out="$("$@" 2>&1)"; status=$?
+  if { [ "$want" = 0 ] && [ "$status" = 0 ]; } || { [ "$want" != 0 ] && [ "$status" != 0 ]; }; then
+    if [ -z "$pattern" ] || grep -qE -- "$pattern" <<<"$out"; then ok "$name"; return; fi
+    no "$name: output lacks /$pattern/"; sed 's/^/      /' <<<"$out" | tail -8; return
+  fi
+  no "$name: exit $status, wanted $want"; sed 's/^/      /' <<<"$out" | tail -8
+}
+
+wrap() { # safewrap from mobile/ when present, so cargo sees libs and crates
+  if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
+    (cd "$ROOT/mobile" && safewrap "$@")
+  else
+    (cd "$ROOT/mobile" && "$@")
+  fi
+}
+
+if group vt; then
+  expect "regina-vt: the FFI mirror matches the linked library's type manifest" 0 "test result: ok. 3 passed" -- \
+    wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --lib
+  expect "regina-vt: VT feeding through the real libghostty-vt" 0 "test result: ok. 6 passed" -- \
+    wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test proof_of_life
+  expect "regina-vt: malformed input, attributes, cursor, threads" 0 "test result: ok. 6 passed" -- \
+    wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test robustness
+fi
+
+if group libs; then
+  B="$ROOT/scripts/build-mobile-libs.sh"
+  expect "build-mobile-libs --list" 0 "^ios-sim-arm64$" -- "$B" --list
+  expect "build-mobile-libs --help" 0 "verify-only" -- "$B" --help
+  expect "build-mobile-libs rejects an unknown target" 1 "unknown target" -- "$B" --target ios-x86_64 --dry-run
+  expect "build-mobile-libs --dry-run names the zig targets" 0 "aarch64-linux-android\.29" -- \
+    env ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android-sdk}" "$B" --dry-run --target android-arm64,android-x86_64
+  expect "build-mobile-libs --dry-run creates nothing" 0 "" -- bash -c \
+    "ANDROID_HOME='${ANDROID_HOME:-/usr/local/lib/android-sdk}' OUT_DIR='$T/dry-out' WORK_DIR='$T/dry-work' '$B' --dry-run --target android-arm64 >/dev/null && [ ! -e '$T/dry-out' ] && [ ! -e '$T/dry-work' ]"
+  # build-native runs --stage-sdk-only outside the sandbox: it must stop there
+  # whatever it finds, never go on to build.
+  expect "build-mobile-libs --stage-sdk-only stops without an SDK" 1 "nothing to stage" -- \
+    env -u GHOSTTY_APPLE_SDK -u EXACT_APPLE_SDK PATH=/usr/bin:/bin WORK_DIR="$T/stage-work" "$B" --stage-sdk-only
+  expect "the iOS patch applies to the pinned ghostty" 0 "" -- \
+    patch -p1 --dry-run --batch --forward -d "$ROOT/app/vendor/ghostty" -i "$ROOT/mobile/patches/0001-ios-cross-sdk.patch"
+  expect "app/vendor/ghostty is untouched" 0 "" -- \
+    bash -c "[ -z \"\$(git -C '$ROOT/app/vendor/ghostty' status --porcelain)\" ]"
+  for t in host android-arm64 android-x86_64 ios-arm64 ios-sim-arm64; do
+    if [ -f "$ROOT/mobile/libs/$t/lib/libghostty-vt.a" ]; then
+      expect "libghostty-vt $t: every object has the right architecture" 0 "all '" -- "$B" --verify-only --target "$t"
+    else
+      echo "SKIP  libghostty-vt $t: not built"
+    fi
+  done
+  # A host archive dressed up as an Android one must be refused.
+  if [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
+    mkdir -p "$T/libs/android-arm64/lib"
+    cp "$ROOT/mobile/libs/host/lib/libghostty-vt.a" "$T/libs/android-arm64/lib/"
+    expect "verify refuses an x86-64 archive as android-arm64" 1 "expected 'ELF 64-bit LSB relocatable, ARM aarch64'" -- \
+      env OUT_DIR="$T/libs" "$B" --verify-only --target android-arm64
+  fi
+  if [ -f "$ROOT/mobile/libs/ios-arm64/lib/libghostty-vt.a" ]; then
+    mkdir -p "$T/libs/ios-sim-arm64/lib"
+    cp "$ROOT/mobile/libs/ios-arm64/lib/libghostty-vt.a" "$T/libs/ios-sim-arm64/lib/"
+    expect "verify refuses a device archive as the simulator's" 1 "expected 'iossimulator'" -- \
+      env OUT_DIR="$T/libs" "$B" --verify-only --target ios-sim-arm64
+  fi
+  # An unweakened iOS archive (compiler_rt and ghostty both defining memset
+  # strongly) must be refused: it fails the app's link with a duplicate symbol.
+  if [ -f "$ROOT/mobile/libs/ios-arm64/lib/libghostty-vt.a" ]; then
+    mkdir -p "$T/dup/ios-arm64/lib" "$T/x"
+    cp "$ROOT/mobile/libs/ios-arm64/lib/libghostty-vt.a" "$T/dup/ios-arm64/lib/"
+    (cd "$T/x" && llvm-ar x "$T/dup/ios-arm64/lib/libghostty-vt.a" libghostty-vt-static_zcu.o \
+      && cp libghostty-vt-static_zcu.o compiler_rt.o && llvm-ar r "$T/dup/ios-arm64/lib/libghostty-vt.a" compiler_rt.o)
+    expect "verify refuses an iOS archive with a symbol defined twice" 1 "defined strongly by two members" -- \
+      env OUT_DIR="$T/dup" "$B" --verify-only --target ios-arm64
+  fi
+  X="$ROOT/mobile/libs/libghostty-vt.xcframework"
+  if [ -d "$X" ]; then
+    expect "xcframework has the xcodebuild layout" 0 "" -- bash -c \
+      "for s in ios-arm64 ios-arm64-simulator; do [ -f '$X'/\$s/libghostty-vt.a ] && [ -f '$X'/\$s/Headers/ghostty/vt.h ] || exit 1; done; grep -q '<string>simulator</string>' '$X/Info.plist'"
+  fi
+fi
+
+if group scripts; then
+  S="$ROOT/scripts/mobile"
+  if command -v shellcheck >/dev/null 2>&1; then SC=(shellcheck); else SC=(uv tool run --from shellcheck-py shellcheck); fi
+  expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
+  expect "fetch-exact --print-pin is the pin file" 0 "^[0-9a-f]{40}$" -- "$S/fetch-exact" --print-pin
+  expect "build-native needs a platform" 1 "android or ios" -- "$S/build-native"
+  expect "build-native refuses --bundle for iOS" 1 "Android's" -- "$S/build-native" ios --bundle --dry-run --skip-preflight
+  expect "build-native refuses half an upload key" 1 "missing environment: EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD" -- \
+    env EXACT_KEYSTORE=/nonexistent "$S/build-native" android --dry-run --skip-preflight
+  expect "build-native --bundle needs the upload key" 1 "missing environment: EXACT_KEYSTORE" -- \
+    env -u EXACT_KEYSTORE "$S/build-native" android --bundle --dry-run --skip-preflight
+  expect "build-native android --dry-run" 0 "regina/exact.mjs android --no-install --json --release" -- \
+    "$S/build-native" android --dry-run --skip-preflight
+  expect "build-native ios --variant dev --dry-run" 0 "ios --device --release --unsigned --archive dist/ios/regina-dev-" -- \
+    "$S/build-native" ios --variant dev --dry-run --skip-preflight
+  # A stand-in safewrap that records its command line and clears the
+  # environment like the real one: a password must reach the command, never
+  # the command line (the process list is world-readable). BASH_ENV is unset
+  # so a login profile cannot put the real safewrap back first on PATH, and
+  # the recorded command line must exist, or the check proves nothing.
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/safewrap" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$@" >"$FAKE_ARGV"
+exec env -i PATH=/usr/bin:/bin "$@"
+FAKE
+  chmod +x "$T/fakebin/safewrap"
+  expect "in_mobile passes variables to the sandbox, not on its command line" 0 "^seen=hunter2-secret$" -- \
+    env -u BASH_ENV PATH="$T/fakebin:$PATH" FAKE_ARGV="$T/argv" EXACT_KEY_PASSWORD=hunter2-secret bash -c \
+    ". '$S/lib.sh' && in_mobile EXACT_KEY_PASSWORD -- sh -c 'echo seen=\$EXACT_KEY_PASSWORD' && [ -s '$T/argv' ] && ! grep -q hunter2 '$T/argv' && [ -z \"\$(ls '$ROOT/mobile/.build'/env.* 2>/dev/null)\" ]"
+  keystore="$(mktemp)"
+  expect "build-native refuses a keystore safewrap cannot see" 1 "must be under" -- \
+    env -u BASH_ENV PATH="$T/fakebin:$PATH" EXACT_KEYSTORE="$keystore" EXACT_KEYSTORE_PASSWORD=x EXACT_KEY_ALIAS=x EXACT_KEY_PASSWORD=x \
+    "$S/build-native" android --dry-run --skip-preflight
+  rm -f -- "$keystore"
+  echo fake >"$T/unsigned.ipa"
+  expect "sign-ios names every missing variable" 1 "missing environment: REGINA_IOS_P12" -- \
+    env -u REGINA_IOS_P12 RCODESIGN=/bin/true "$S/sign-ios" "$T/unsigned.ipa"
+  echo x >"$T/cert.p12"; echo x >"$T/pass.txt"; echo x >"$T/app.mobileprovision"
+  expect "sign-ios --dry-run with inputs present" 0 "rcodesign|true sign --config-file /dev/null" -- \
+    env RCODESIGN=/bin/true REGINA_IOS_P12="$T/cert.p12" REGINA_IOS_P12_PASSWORD_FILE="$T/pass.txt" REGINA_IOS_PROFILE="$T/app.mobileprovision" \
+    "$S/sign-ios" "$T/unsigned.ipa" --dry-run
+  expect "sign-ios makes a relative --out absolute (zip runs in a scratch dir)" 0 "zip -qry -X $T/rel-signed.ipa Payload" -- \
+    bash -c "cd '$T' && RCODESIGN=/bin/true REGINA_IOS_P12='$T/cert.p12' REGINA_IOS_P12_PASSWORD_FILE='$T/pass.txt' REGINA_IOS_PROFILE='$T/app.mobileprovision' '$S/sign-ios' unsigned.ipa --out rel-signed.ipa --dry-run"
+  expect "upload names every missing variable" 1 "missing environment: EXPO_TOKEN REGINA_EAS_PROJECT_ID REGINA_EAS_OWNER" -- \
+    env -u EXPO_TOKEN -u REGINA_EAS_PROJECT_ID -u REGINA_EAS_OWNER "$S/upload" ios "$T/unsigned.ipa"
+  expect "upload refuses an unsigned ipa for TestFlight" 1 "signed .ipa" -- \
+    env EXPO_TOKEN=x REGINA_EAS_PROJECT_ID=x REGINA_EAS_OWNER=x "$S/upload" ios "$T/unsigned.ipa" --submit --dry-run
+  expect "upload --dry-run targets the regina project" 0 "project someone/regina" -- \
+    env EXPO_TOKEN=x REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/unsigned.ipa" --dry-run
+  echo fake >"$T/regina-dev-0.1.0-1-abc.ipa"
+  expect "upload names the dev variant's own bundle id" 0 "app com\.patcito\.regina\.dev$" -- \
+    env EXPO_TOKEN=x REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/regina-dev-0.1.0-1-abc.ipa" --dry-run
+  expect "upload never prints the token" 0 "EXPO_TOKEN=\*\*\*" -- \
+    env EXPO_TOKEN=secret-value REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/unsigned.ipa" --dry-run
+  if env EXPO_TOKEN=secret-value REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/unsigned.ipa" --dry-run 2>&1 | grep -q secret-value; then
+    no "upload --dry-run printed the token"
+  else
+    ok "upload --dry-run keeps the token out of its output"
+  fi
+fi
+
+if group contract; then
+  if [ -x "$ROOT/mobile/regina/exact.mjs" ]; then
+    expect "app.contract compiles" 0 "resources" -- bash -c \
+      "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
+  else
+    echo "SKIP  app.contract: run scripts/mobile/fetch-exact first"
+  fi
+fi
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

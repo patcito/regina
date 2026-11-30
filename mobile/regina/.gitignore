@@ -1,0 +1,16 @@
+# Exact writes these; none is source.
+/.vendor/
+/.exact/
+/target/
+/dist/
+/node_modules/
+/app.contract.d.ts
+/rust-toolchain.toml
+/.cargo/config.toml
+/.env.local
+/exact.mjs
+# `exact new --update` (scripts/mobile/fetch-exact) writes the app's CLI shim and
+# agent notes from the pinned SDK; they hold machine paths, so they stay local.
+/AGENTS.md
+/CLAUDE.md
+/.vscode/
