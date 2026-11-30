@@ -5,6 +5,9 @@ use std::process::Command;
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    if std::env::var_os("CARGO_FEATURE_PREBUILT").is_some() {
+        return prebuilt(&manifest);
+    }
     let src = manifest
         .join("../../vendor/ghostty")
         .canonicalize()
@@ -75,6 +78,50 @@ fn main() {
     std::fs::copy(out.join("zig-out/lib").join(name), lib.join(name)).unwrap();
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static={}", if windows { "ghostty-vt-static" } else { "ghostty-vt" });
+}
+
+/// The `prebuilt` feature: link mobile/libs/<target>/lib/libghostty-vt.a, which
+/// scripts/build-mobile-libs.sh cross-compiles from app/vendor/ghostty, and
+/// compile nothing. GHOSTTY_VT_LIB_DIR names another directory holding the
+/// archive. The version is the one in that tree's build.zig.zon.
+fn prebuilt(manifest: &std::path::Path) {
+    println!("cargo:rerun-if-env-changed=GHOSTTY_VT_LIB_DIR");
+    let target = std::env::var("TARGET").unwrap();
+    let mobile = manifest.join("../../../mobile");
+    let dir = match std::env::var_os("GHOSTTY_VT_LIB_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let name = match target.as_str() {
+                "aarch64-linux-android" => "android-arm64",
+                "x86_64-linux-android" => "android-x86_64",
+                "aarch64-apple-ios" => "ios-arm64",
+                "aarch64-apple-ios-sim" => "ios-sim-arm64",
+                "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => "host",
+                other => panic!("ghostty-vt (prebuilt): no mobile/libs directory for {other}; set GHOSTTY_VT_LIB_DIR"),
+            };
+            mobile.join("libs").join(name).join("lib")
+        }
+    };
+    let archive = dir.join("libghostty-vt.a");
+    println!("cargo:rerun-if-changed={}", archive.display());
+    assert!(
+        archive.is_file(),
+        "ghostty-vt (prebuilt): {} is missing; build it with scripts/build-mobile-libs.sh (mobile/README.md)",
+        archive.display()
+    );
+    let zon = manifest.join("../../../app/vendor/ghostty/build.zig.zon");
+    let version = std::fs::read_to_string(&zon)
+        .ok()
+        .and_then(|zon| {
+            zon.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == ".version").then(|| value.trim().trim_matches(|c| c == '"' || c == ',').to_string())
+            })
+        })
+        .unwrap_or_else(|| "prebuilt".into());
+    println!("cargo:rustc-env=GHOSTTY_VERSION={version}");
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static=ghostty-vt");
 }
 
 /// Cargo's target triple as Zig names it: `x86_64-unknown-linux-musl` ->

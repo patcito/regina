@@ -7,5 +7,12 @@ license.workspace = true
 publish.workspace = true
 links = "ghostty-vt"
 
+[features]
+# Link the static libghostty-vt that scripts/build-mobile-libs.sh cross-compiles
+# into mobile/libs/<target>/lib (or GHOSTTY_VT_LIB_DIR) instead of building
+# vendor/ghostty with Zig. The Regina mobile crates use it: the phone toolchains
+# only link a `.a`, and the app and its tests share this one binding.
+prebuilt = []
+
 [lints]
 workspace = true
