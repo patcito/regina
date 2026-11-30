@@ -125,20 +125,27 @@ connect or disconnect, the pinned fingerprint and how it was pinned, remove.
   characters take two cells. Scrolls into scrollback with one finger;
   selection by long press, extended with handles; two fingers scroll the
   program (mouse reporting) when it asks for the mouse.
-- **Input:** a bordered single-line field at the bottom showing the live
-  input line, with echo prediction (the desktop's `echo_predict`) so typing
-  feels local on a slow link.
+- **Input:** there is **no visible input field**: text goes straight into
+  the grid, as in the desktop app and every native terminal. The soft
+  keyboard is captured by an invisible field (Exact hands Android keys only
+  to a focused field): 1x1, `opacity=0`, no placeholder, no layout row. A tap
+  on the grid focuses it and shows the keyboard, and the accessory bar's
+  keyboard button shows and hides the keyboard (drawn latched while it is
+  up). Echo prediction (the desktop's `echo_predict`) draws what is typed
+  before the host answers, so typing feels local on a slow link.
 - **Accessory bar:** a compact floating pill above the keyboard with the keys
-  a phone keyboard lacks: Esc, Tab, Ctrl (sticky), the four arrows, and a `+`
-  that opens more (function keys, `|`, `~`, paste, custom snippets).
+  a phone keyboard lacks: the keyboard toggle, Esc, Tab, Ctrl (sticky), the
+  four arrows, and a `+` that opens more (function keys, `|`, `~`, paste,
+  custom snippets).
 
 **Built:** the screen around the grid: the header (back, icon tile, title
 and cwd, workspace and host under them, `…` with Rename, Copy All, Share,
-Larger and Smaller Text, Close Session), the input field and the accessory
-bar (its keys and their order are Settings › Keyboard's; Ctrl and Alt arm
-for the next key; `+` holds Home, End, PgUp, PgDn, `|`, `~`, `/`, `-`
-and F1 to F12). Paste is the field's own. The field is at the bottom with the
-keys pill centred under it: the app is portrait only, so there is no
+Larger and Smaller Text, Close Session), the invisible input field and the
+accessory bar (its keys and their order are Settings › Keyboard's; Ctrl and
+Alt arm for the next key; `+` holds Home, End, PgUp, PgDn, `|`, `~`, `/`, `-`
+and F1 to F12). Paste is the field's own. The grid reaches the bar: the field
+takes no row at all, and the keys pill sits under the grid, centred, with the
+keyboard button leading it; the app is portrait only, so there is no
 side-by-side arrangement for a landscape window. The grid itself is Lane B's
 canvas: until it lands, `regina/terminal.contract` draws the screen's
 styled lines as text with the same props.

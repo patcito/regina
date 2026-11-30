@@ -457,22 +457,38 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   on an iPad, and a rotation on an iPad (a phone stays portrait).
 - **Keys** (`regina-terminal::keys`): every key goes through libghostty's
   key encoder (application cursor keys, keypad mode, modifyOtherKeys, the
-  Kitty keyboard protocol with event reporting). The soft keyboard types
-  into a field holding a zero-width sentinel (`field.rs`): each edit becomes
-  keys (Backspace always has something to delete), an input method's
-  composition shows at the cursor and is sent whole on commit. Each edit is
-  diffed against what the field holds, not against the sentinel: Exact
-  drops the view's write-back when the next key arrives first, so the field
-  can still hold typed text. The view writes back the sentinel each answer
-  asks for (`TermFrame.reset`), alternating between U+200B and U+2060, so a
-  value says whether the last write-back landed. The accessory bar's
-  buttons keep the field focused (`retainFocus`). Keys the
+  Kitty keyboard protocol with event reporting). **The terminal has no
+  visible input field**: text typed on the soft keyboard goes straight into
+  the terminal, as in the desktop app and every native terminal. Exact hands
+  Android keys only to a focused field, so one exists — invisible (1x1,
+  `opacity=0`, no placeholder, taking no layout row) and focused by a tap on
+  the grid or by the keyboard button (below). It holds a **stock of
+  zero-width sentinels** between edits (`field.rs`, `STOCK`: U+200B or
+  U+2060), so Backspace always has something to delete and is always heard;
+  each edit becomes keys, and an input method's composition shows at the
+  cursor and is sent whole on commit. Each edit is diffed against what the
+  field holds, not against the sentinel: Exact drops the view's write-back
+  when the next key arrives first (and on Android it can drop it for the
+  whole life of a focus), so the field can still hold typed text. The view
+  writes back the stock each answer asks for (`TermFrame.reset`),
+  alternating between U+200B and U+2060, so a value says whether the last
+  write-back landed; and when the field holds **no** sentinel at all — a
+  Backspace deleted the last one — the answer's `restock` has the view write
+  the stock back with `setRangeText`, a command, which lands where the value
+  write-back does not. Without it an empty field gives the keyboard nothing
+  to delete, so it sends no edit and every later Backspace is lost (the
+  owner's Pixel: one Backspace worked, then none; the stock is four so a
+  burst arriving before the restock still has something to delete). The
+  accessory bar's buttons keep the field focused (`retainFocus`). Keys the
   field hears with no text of their own (Enter, arrows, a chord) and a
   hardware keyboard's keys on the canvas are sent as keys. The accessory
-  bar (Esc, Tab, sticky Ctrl and Alt: one tap for the next key, two to
-  lock; the arrows; `|` `/` `~` `-`; a `+` panel with Home/End/PgUp/PgDn,
-  Ins/Del, F1 to F12 and more symbols). Paste goes through libghostty's
-  paste encoder: bracketed when the program asked, control bytes made safe.
+  bar (a keyboard button that shows and hides the soft keyboard, drawn
+  latched — `AccentColor`, `aria-pressed` — while the keyboard is up from
+  `exactViewport().keyboardHeight`; Esc, Tab, sticky Ctrl and Alt: one tap
+  for the next key, two to lock; the arrows; `|` `/` `~` `-`; a `+` panel
+  with Home/End/PgUp/PgDn, Ins/Del, F1 to F12 and more symbols). Paste goes
+  through libghostty's paste encoder: bracketed when the program asked,
+  control bytes made safe.
 - **Themes**: the desktop's presets (graphite, ink, moss, paper) and its
   shipped atom-one-dark, checked against `app/src/settings.rs` and
   `app/defaults/themes` by a test; graphite for a dark appearance and paper
@@ -517,6 +533,10 @@ no device): measure it on a phone with Exact's `exactCanvasPerformance`.
   through a whole `TerminalSession`: every key pressed as the phone presses
   it sends exactly the recorded bytes, and every key drawn early is exactly
   what bash then drew;
+- the field's sentinels: a typed line and deleted back one Backspace at a
+  time is one DEL per character, ten Backspaces on a field whose value
+  write-back never lands (the owner's Pixel) are ten DELs, an emptied field
+  asks for the restock and the restock itself is no edit;
 - prediction safety: a password prompt (`ICANON` without `ECHO`) never
   shows a key, a wrong prediction rolls back to what the remote drew,
   unacknowledged keys are dropped at their deadline, a lost line drops
@@ -695,6 +715,7 @@ the grid and tell the core.
 | navigation, sheets | `routes`, `push`/`back`/`replace`, `navigationPresentation="modal"`/`"fullscreen"`, `navigationDetent`, `navigationSplit`, `navigationBar="none"` (terminal, switcher), `dialog` (the alerts) | |
 | gestures | long-form swipe actions (`swipeContent`, `swipeTrailing`), `contextmenu` + `contextPopover` menus, `refresh=` pull to refresh, `swipe-follow` on switcher cards | drag to reorder: Exact has no drag-and-drop reordering of rows or cards; reordering is Move Earlier/Later (switcher) and Move Up/Down (hosts, accessory keys) |
 | forms, settings | `persist` states, `input` (search, text, password, number), `textarea`, `select`, `input type="range"`, `input type="checkbox" switch`, `radiogroup` segmented controls | |
+| the soft keyboard, invisibly | `input` with `opacity=0`, `position="absolute"`, 1x1, no placeholder; `focus(id)`/`blur(id)`; `setRangeText(id, text, start, end, "end")` for the restock; `exactViewport().keyboardHeight` for the keyboard button's latch; `aria-pressed` as the Ctrl latch draws it; the app's own `app.forma` icon `icon.set-keyboard` (SF `keyboard`, its SVG elsewhere) | Exact's symbol roles (`contract vocab symbol`): none is a keyboard, so `symbol:sf/keyboard` would be blank on Android; `canvas`/`wants_input` raw keys (they need the canvas focused, which does not raise the soft keyboard) |
 | QR, camera | `@exact/media-capture` (`getUserMedia`, `stopTrack`, `cameraStatus`), `@exact/camera` (`exact-camera` viewfinder), `@exact/barcode-detection` (`getSupportedFormats`, `detectedBarcodes`) | `takePhoto` + `detectBarcodes` on a still (live scanning is there) |
 | secure storage | the data source's `Store` under `secret.keep regina-hosts` | `@exact/local-auth` (a Face ID gate on the tokens: not asked for) |
 | app storage | `exact_data::storage` (`fs.readFile`, `fs.atomicWriteFile`, `fs.writeFile`) | SQLite (a list of a few hosts) |
