@@ -209,7 +209,11 @@ fi
 if group netem; then
   # The same integration tests on a loopback with 40 +-10 ms delay and 8%
   # loss (tc netem in an unprivileged network namespace: no root needed).
-  core_tests="$(ls -t "$ROOT"/mobile/crates/regina-client/target/debug/deps/core-* 2>/dev/null | grep -v '\.d$' | head -1)"
+  core_tests=""
+  for f in "$ROOT"/mobile/crates/regina-client/target/debug/deps/core-*; do
+    case "$f" in *.d) continue ;; esac
+    if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
+  done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
     expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 8 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
