@@ -256,7 +256,7 @@ mod window_icon_tests {
     fn window_icon_decodes_the_128px_regina_icon() {
         let icon = super::window_icon().expect("the bundled window icon decodes");
         assert_eq!((icon.width(), icon.height()), (128, 128));
-        // The icon's dark background (#11151d) at its centre-left, not a blank image.
+        // The dark background (#11151d) near the top edge, not a blank image.
         assert_eq!(icon.get_pixel(64, 4).0, [0x11, 0x15, 0x1d, 0xff]);
     }
 }
