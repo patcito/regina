@@ -141,6 +141,21 @@ impl Terminal {
         }
     }
 
+    /// Answers queries as a viewer of a core's terminal does, the way the
+    /// desktop app's own terminal (app/src/vt.rs) answers them: with
+    /// libghostty's built-in replies (no device-attributes, XTVERSION or
+    /// colour-scheme callbacks; the core's own terminal has those, with the
+    /// facts the viewer tells it). The viewer sends what it answers as
+    /// `AUTOMATIC_INPUT`, and the core decides which of a viewer's replies
+    /// reach the program (`viewers::ordered_replies`).
+    pub fn viewer_mode(&mut self) {
+        unsafe {
+            for opt in [ffi::OPT_DEVICE_ATTRIBUTES, ffi::OPT_XTVERSION, ffi::OPT_COLOR_SCHEME] {
+                ffi::ghostty_terminal_set(self.raw, opt, ptr::null());
+            }
+        }
+    }
+
     /// Resizes to `cols` x `rows` cells of `cell` pixels; later size reports
     /// and pixel mouse positions use that cell.
     pub fn resize_cells(&mut self, cols: u16, rows: u16, cell: (u32, u32)) {
@@ -179,6 +194,19 @@ mod tests {
         assert_eq!(t.scrollbar().offset, 1);
         t.scroll_viewport(ScrollTo::Bottom);
         assert_eq!(t.scrollbar().from_bottom(), 0);
+    }
+
+    #[test]
+    fn a_viewer_answers_with_libghosttys_built_in_replies() {
+        let mut t = Terminal::new(10, 3, 0);
+        t.set_xtversion("rgn 9");
+        t.write(b"\x1b[>q");
+        assert_eq!(t.take_responses(), b"\x1bP>|rgn 9\x1b\\", "the core's terminal names the core");
+        t.viewer_mode();
+        t.write(b"\x1b[c\x1b[>q\x1b[?996n");
+        assert_eq!(t.take_responses(), b"\x1b[?62;22c\x1bP>|libghostty\x1b\\", "as the desktop's terminal answers");
+        t.write(b"\x1b[18t");
+        assert_eq!(t.take_responses(), b"\x1b[8;3;10t", "size reports stay");
     }
 
     #[test]
