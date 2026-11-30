@@ -396,3 +396,98 @@ fn long_gone_owner_missing_cwd_missing_executable_and_kill() {
         }
     });
 }
+
+/// A stand-in for Claude Code: it runs scripts/agent-resume/agent-resume-hook the way
+/// Claude Code runs a SessionStart hook (JSON on stdin, in a new session with no
+/// controlling terminal), and records how it was started again.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+hook() {
+    printf '{"session_id":"%s","hook_event_name":"%s","source":"%s"}' "$1" "$2" "$3" > "$HOME/hook-input"
+    if command -v setsid >/dev/null; then
+        setsid "$AGENT_HOOK" claude < "$HOME/hook-input"
+    else
+        "$AGENT_HOOK" claude < "$HOME/hook-input"
+    fi
+}
+resumed=
+prev=
+for arg in "$@"; do
+    if [ "$prev" = --resume ]; then resumed=$arg; fi
+    prev=$arg
+done
+if [ -n "$resumed" ]; then
+    printf '%s\0' "$(pwd -P)" "$@" > "$HOME/agent-resumed"
+    hook "$resumed" SessionStart resume
+    echo AGENT_RESUMED
+else
+    # A new session is not saved yet: the report starts a fresh agent until the first prompt.
+    hook sess-0001 SessionStart startup
+    hook sess-0001 UserPromptSubmit
+    echo AGENT_STARTED
+fi
+read -r line || :
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_agent_hook_resumes_claude_with_its_session_after_core_restarts_and_holder_loss() {
+    if !can_resume() {
+        return;
+    }
+    let mut f = Fixture::new(bash());
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/agent-resume/agent-resume-hook");
+    let hook = fs::canonicalize(hook).unwrap();
+    f.session.env.push(("AGENT_HOOK".into(), hook.to_str().unwrap().into()));
+    let claude = f.session.root.join("bin/claude");
+    fs::write(&claude, FAKE_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let s = &f.session;
+    let shell = "\"$@\"; echo CHILD_FINISHED; exec /bin/sh -i";
+    let start = [
+        "--keep",
+        "--cwd",
+        f.cwd.to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        shell,
+        "sh",
+        claude.to_str().unwrap(),
+        "--dangerously-skip-permissions",
+        "--model",
+        "opus",
+        "--continue",
+        "fix the bug",
+    ];
+    let t = run(s, &start);
+    wait_until("the agent started", || text(s, &t).contains("AGENT_STARTED"));
+    wait_until("the hook's report was saved", || f.has_word(&t));
+
+    // A core restart and a core crash leave the program running: nothing to resume.
+    let pid = get(s, &t)["pid"].clone();
+    s.json(&["server", "restart"]);
+    assert_eq!(get(s, &t)["pid"], pid);
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    assert_eq!(unsafe { libc::kill(core as i32, libc::SIGKILL) }, 0);
+    wait_until("core gone", || !s.connect_ok());
+    assert_eq!(get(s, &t)["pid"], pid);
+    assert!(f.has_word(&t), "the report survives both");
+    assert!(!s.root.join("agent-resumed").exists());
+
+    // Losing the program (reboot, holder loss) starts the agent again on its session.
+    f.holder_loss(&t);
+    wait_until("the agent resumed", || text(s, &t).contains("AGENT_RESUMED"));
+    let proof = fs::read(s.root.join("agent-resumed")).unwrap();
+    let parts: Vec<_> = proof.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+    let physical_cwd = fs::canonicalize(&f.cwd).unwrap();
+    assert_eq!(parts[0], physical_cwd.as_os_str().as_encoded_bytes());
+    // Only known flags come back: no first prompt, no --continue, nothing added.
+    assert_eq!(
+        &parts[1..],
+        [b"--dangerously-skip-permissions".as_slice(), b"--model", b"opus", b"--resume", b"sess-0001"]
+    );
+    assert_eq!(get(s, &t)["cwd"], f.cwd.to_str().unwrap());
+    wait_until("the resumed agent reported again", || f.has_word(&t));
+    s.json(&["keys", &t, "enter"]);
+    f.verify_shell(&t);
+}

@@ -1,0 +1,252 @@
+#!/bin/sh
+# agent-resume-hook: tell the terminal how to resume a Claude Code or Codex
+# session after the terminal loses it (OSC 7577, Program Resume Protocol:
+# https://www.superlogical.com/rex/docs/build/program-resume).
+#
+# Usage, as a SessionStart and UserPromptSubmit hook (JSON arrives on stdin):
+#   agent-resume-hook claude    reports: claude [kept flags] --resume <session_id>
+#   agent-resume-hook codex     reports: codex resume [kept flags] <session_id>
+#
+# A session the agent has not saved yet cannot be resumed: until the first
+# prompt (or while the transcript file does not exist) the report is the same
+# command without the resume part, so a fresh agent starts in the same folder.
+# The UserPromptSubmit hook switches it to the resume command.
+#
+# It prints nothing, always exits 0, and does nothing at all unless the
+# terminal set OSC7577_TOKEN (Regina, Rex and other OSC 7577 terminals do).
+#
+# The agent runs hooks in a new session with no controlling terminal, so the
+# report goes to the agent's own terminal: the pts on the agent process's
+# stdin/stdout/stderr. The report names the agent's pid, so the terminal
+# keeps it only while that process lives and forgets it when it exits.
+#
+# Flags: only flags from a fixed list are copied from the agent's own command
+# line, so a resume never runs with more permissions than the original. The
+# first prompt, -p/--print, exec, --resume/--continue and anything unknown are
+# dropped. Set AGENT_RESUME_FLAGS=0 to report the bare resume command.
+#
+# Testing: AGENT_RESUME_TTY=<path> writes the report there instead, and
+# AGENT_RESUME_PID=<pid> names the agent process instead of searching for it,
+# and AGENT_RESUME_CMDLINE=<file> reads its NUL-separated arguments from a file.
+
+agent=${1:-}
+# Read the whole hook input first, so the agent never blocks on a full pipe.
+input=$(cat 2>/dev/null)
+token=${OSC7577_TOKEN:-}
+# Nothing this script starts may see the token.
+unset OSC7577_TOKEN
+[ -n "$token" ] || exit 0
+case $agent in claude | codex) ;; *) exit 0 ;; esac
+case $token in *[!A-Za-z0-9_-]*) exit 0 ;; esac
+[ "${#token}" -ge 22 ] && [ "${#token}" -le 64 ] || exit 0
+
+# The session id must be a plain word: it becomes an argument.
+sid=$(printf '%s' "$input" | tr -d '\n' |
+    sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]*\)".*/\1/p')
+case $sid in '' | -* | *[!A-Za-z0-9._-]*) exit 0 ;; esac
+[ "${#sid}" -le 128 ] || exit 0
+
+field() {
+    printf "%s" "$input" | tr -d "\n" |
+        sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"\\\\]*\)\".*/\1/p"
+}
+# Resume once the session exists: after a prompt, on resume and compact, or once its transcript is there.
+resume=0
+case $(field hook_event_name) in
+UserPromptSubmit) resume=1 ;;
+*)
+    case $(field source) in resume | compact) resume=1 ;; esac
+    transcript=$(field transcript_path)
+    case $transcript in /*) [ -s "$transcript" ] && resume=1 ;; esac
+    ;;
+esac
+
+parent_of() {
+    if [ -r "/proc/$1/stat" ]; then
+        # The second field can hold spaces and parentheses: skip to its last ')'.
+        stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+        set -- ${stat##*) }
+        echo "$2"
+    else
+        ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '
+    fi
+}
+
+name_of() {
+    if [ -r "/proc/$1/comm" ]; then cat "/proc/$1/comm"; else ps -o comm= -p "$1" | sed 's|.*/||'; fi
+} 2>/dev/null
+
+# Claude Code installed from npm runs as node with the package's cli on its command line.
+is_agent() {
+    n=$(name_of "$1")
+    [ "$n" = "$agent" ] && return 0
+    [ "$agent" = claude ] && [ "$n" = node ] && [ -r "/proc/$1/cmdline" ] &&
+        tr '\0' '\n' <"/proc/$1/cmdline" | grep -q 'claude-code'
+}
+
+owner=${AGENT_RESUME_PID:-}
+if [ -z "$owner" ]; then
+    p=$PPID
+    hops=0
+    while [ "$hops" -lt 8 ] && [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+        if is_agent "$p"; then
+            owner=$p
+            break
+        fi
+        p=$(parent_of "$p")
+        hops=$((hops + 1))
+    done
+fi
+case $owner in '' | *[!0-9]* | 0*) exit 0 ;; esac
+
+# The agent's terminal: a pts on one of its standard streams, else ours.
+tty=${AGENT_RESUME_TTY:-}
+if [ -z "$tty" ]; then
+    for fd in 0 1 2; do
+        t=$(readlink "/proc/$owner/fd/$fd" 2>/dev/null) || continue
+        case $t in /dev/pts/[0-9]*)
+            tty=$t
+            break
+            ;;
+        esac
+    done
+fi
+if [ -z "$tty" ] && [ ! -d /proc ]; then
+    t=$(ps -o tty= -p "$owner" 2>/dev/null | tr -d ' ')
+    case $t in ttys[0-9]* | pts/[0-9]*) tty=/dev/$t ;; esac
+fi
+if [ -z "$tty" ] && (: >/dev/tty) 2>/dev/null; then tty=/dev/tty; fi
+[ -n "$tty" ] && [ -w "$tty" ] || exit 0
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+args=
+add() { args="${args:+$args,}$(b64 "$1")"; }
+
+# The agent's own arguments, one per line (Linux only: ps cannot split them).
+# An argument holding a newline cannot be split back out: copy no flags then.
+original=
+cmdline=${AGENT_RESUME_CMDLINE:-/proc/$owner/cmdline}
+if [ "${AGENT_RESUME_FLAGS:-1}" != 0 ] && [ -r "$cmdline" ]; then
+    nuls=$(tr -cd '\0' <"$cmdline" | wc -c)
+    original=$(tr '\0' '\n' <"$cmdline")
+    lines=$(printf '%s\n' "$original" | wc -l)
+    [ "$nuls" -eq "$lines" ] || original=
+fi
+
+# Program: an absolute path to the agent itself is kept, anything else is the bare name.
+program=$agent
+first=$(printf '%s\n' "$original" | sed -n 1p)
+case $first in /*/"$agent") program=$first ;; esac
+add "$program"
+[ "$agent" = codex ] && [ "$resume" = 1 ] && add resume
+
+# The kept flags. "value" takes the next argument, "list" takes arguments up to the next flag.
+claude_flag() {
+    case $1 in
+    --dangerously-skip-permissions | --allow-dangerously-skip-permissions | --verbose | \
+        --strict-mcp-config | --ide | --chrome | --no-chrome) echo flag ;;
+    --model | --permission-mode | --settings | --setting-sources | --fallback-model | --agent | \
+        --append-system-prompt | --system-prompt) echo value ;;
+    --add-dir | --mcp-config | --allowedTools | --allowed-tools | --disallowedTools | \
+        --disallowed-tools | --plugin-dir | --tools) echo list ;;
+    --model=* | --permission-mode=* | --settings=* | --setting-sources=* | --fallback-model=* | \
+        --agent=* | --append-system-prompt=* | --system-prompt=* | --add-dir=* | --mcp-config=* | \
+        --allowedTools=* | --allowed-tools=* | --disallowedTools=* | --disallowed-tools=* | \
+        --plugin-dir=* | --tools=*) echo flag ;;
+    -p | --print) echo stop ;;
+    esac
+}
+
+codex_flag() {
+    case $1 in
+    --dangerously-bypass-approvals-and-sandbox | --search | --oss | --no-alt-screen | \
+        --strict-config | --dangerously-bypass-hook-trust) echo flag ;;
+    -c | --config | -m | --model | -p | --profile | -s | --sandbox | -a | --ask-for-approval | \
+        --add-dir | --enable | --disable | --local-provider | -C | --cd) echo value ;;
+    --config=* | --model=* | --profile=* | --sandbox=* | --ask-for-approval=* | --add-dir=* | \
+        --enable=* | --disable=* | --local-provider=* | --cd=*) echo flag ;;
+    # Spelled out so they mean on resume exactly what they meant at the start.
+    --yolo) echo yolo ;;
+    --full-auto) echo full-auto ;;
+    esac
+}
+
+# The first word that is not a flag picks a codex subcommand: only the
+# interactive ones (none, resume, fork) are resumable.
+mode=
+positional=0
+if [ -n "$original" ]; then
+    skip=1
+    [ "$agent" = claude ] && [ "$(name_of "$owner")" = node ] && skip=2
+    while IFS= read -r arg; do
+        if [ "$skip" -gt 0 ]; then
+            skip=$((skip - 1))
+            continue
+        fi
+        case $mode in
+        value)
+            add "$arg"
+            mode=
+            continue
+            ;;
+        list)
+            case $arg in
+            -*) mode= ;;
+            *)
+                add "$arg"
+                continue
+                ;;
+            esac
+            ;;
+        end) continue ;;
+        esac
+        [ "$arg" = -- ] && mode=end && continue
+        kind=$("${agent}_flag" "$arg")
+        case $kind in
+        flag) add "$arg" ;;
+        value | list)
+            add "$arg"
+            mode=$kind
+            ;;
+        yolo) add --dangerously-bypass-approvals-and-sandbox ;;
+        full-auto)
+            add --sandbox
+            add workspace-write
+            add --ask-for-approval
+            add on-request
+            ;;
+        stop) exit 0 ;;
+        '')
+            case $arg in -*) ;; *)
+                positional=$((positional + 1))
+                if [ "$agent" = codex ] && [ "$positional" = 1 ]; then
+                    case $arg in resume | fork) ;; exec | e | review | mcp | mcp-server | app-server | \
+                        login | logout | apply | cloud | sandbox | debug | completion | help | features) exit 0 ;;
+                    esac
+                fi
+                ;;
+            esac
+            ;;
+        esac
+    done <<EOF
+$original
+EOF
+fi
+
+if [ "$resume" = 1 ]; then
+    if [ "$agent" = claude ]; then add --resume; fi
+    add "$sid"
+fi
+
+cwd=$(readlink "/proc/$owner/cwd" 2>/dev/null)
+case $cwd in /*) cwd=":cwd=$(b64 "$cwd")" ;; *) cwd= ;; esac
+
+body="pid=$owner:time=$(date +%s):argv=$args$cwd"
+# printf is a builtin, so the token never shows up in the process list.
+mac=$(printf '%s:%s' "$body" "$token" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+case $mac in *[!0-9a-f]* | '') exit 0 ;; esac
+[ "${#mac}" -eq 64 ] || exit 0
+# The protocol's floor is 2048 bytes per report: a longer one is not sent.
+[ $((${#body} + ${#mac} + 16)) -le 2048 ] || exit 0
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" >>"$tty" 2>/dev/null
+exit 0
