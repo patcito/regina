@@ -9,6 +9,8 @@ emulator or a simulator**: what they show on a device is unverified.
 mobile/
   regina/            the Exact app (app.json, app.contract, data/ crate, assets/)
   crates/regina-vt/  safe Rust wrapper over libghostty-vt: VT bytes in, a grid out
+  crates/regina-client/  the herdr-core client (QUIC, TCP fallback, pairing, the polled port)
+  regina/net.contract    the network's shapes (hosts, workspaces, sessions, replies)
   patches/           the patch that lets ghostty's build target iOS from Linux
   EXACT_SDK_PIN      the expo/exact commit every build uses
   DESIGN.md          the UI spec for phase 1 on
@@ -19,8 +21,11 @@ scripts/build-mobile-libs.sh   cross-compiles libghostty-vt per target
 scripts/mobile/                fetch-exact, preflight, build-native, sign-ios, upload
 ```
 
-Nothing under `app/` or `core/` changed for this: the desktop app and the
-daemon build exactly as before.
+Phase 0 changed nothing under `app/` or `core/`. Phase 1's transport adds to
+core: the shared wire-format crate `core/crates/regina-wire` (herdr-core
+re-exports it, the protocol is unchanged), the `pair` command and its four
+`pair.*` methods, and a QUIC close when the core stops. The desktop app is
+untouched.
 
 ## Architecture
 
@@ -129,49 +134,153 @@ jniLibs hook" is true of `ExactModule` calls, but it is not the path: Android
 native code reaches the app as Rust (the data crate, a GPU module, a Rust
 hatch), all statically linked into the host library Exact builds.
 
-### Talking to herdr-core (phase 1)
+### Talking to herdr-core: regina-client
 
-herdr-core serves remote clients over QUIC (`core/crates/herdr-core/src/quic`,
-`remote.rs`), with a pinned Ed25519 certificate and `quic_auth_token`, and
-already has a pinned TLS-over-TCP fallback with the same ALPN (`regina/1`,
-`quic/tcp.rs`) that it migrates to when QUIC degrades.
+`crates/regina-client` is the app's client for herdr-core. It speaks the
+core's own wire format, which lives in one shared crate,
+`core/crates/regina-wire`: frames and their payloads, key and echo-sync
+datagrams, the `REGINA-AUTH` preamble, certificate pinning (SHA-256 of the
+core's Ed25519 certificate, no CA), the QUIC settings, the direct `hello`
+offer, key retransmission, and the pairing code. herdr-core re-exports each of
+these from where they were (`wire`, `quic::proto`, `quic::cert`,
+`quic::client`), so the core and the phone run the same code and the wire
+protocol did not change.
 
-- A shared client crate (working name `regina-client`) is extracted from
-  herdr-core's client side: wire format, handshake, certificate pinning,
-  attach/detach, input with sequence numbers and ACKs. herdr-core and the
-  mobile data crate both depend on it, so the protocol has one
-  implementation.
-- **Open risk:** Exact's sanctioned network I/O for a Rust source is the host's
-  (`Answer::Later` requests: HTTP and WebSocket, `docs/reference.md` "A two-way
-  socket"). There is no QUIC or UDP request kind. Options, to be decided at the
-  start of phase 1:
-  1. the data crate runs its own QUIC client thread (quinn over the OS UDP
-     socket, which iOS and Android allow) and pushes grid changes to the view
-     through a native watch;
-  2. herdr-core also listens on a WebSocket (TLS, same pinning and token) that
-     Exact's socket request can use as is;
-  3. ask upstream Exact for a datagram/QUIC request kind.
-  Option 1 keeps the server untouched (and can reuse the TCP-TLS fallback,
-  which a phone network that drops UDP will need); option 2 is the most
-  "Exact-native" but is a new server surface to secure.
-- Pairing: the connect sheet's QR code carries the address, the certificate
-  fingerprint and the token; the token goes to the keychain/keystore through
-  a small native module. Nothing in herdr-core prints such a code yet: phase 1
-  needs a core command for it (`rc`, with the `hc` alias the CLI rename kept),
-  and should prefer a short-lived pairing secret over the long-lived
-  `quic_auth_token` in a code that can be photographed.
-- Compatibility: the phone will meet cores of several ages. Version lines are
-  `rc X` or `hc X` since the CLI rename (both must parse); upstream herdr and
-  older cores lack the `regina_echo` feature and never send `PTY_STATE`, so
-  the client must work, without prediction, on plain DATA.
-- Attach and input need more of libghostty-vt than `regina-vt` wraps today:
-  the core sends terminal snapshots (ghostty's snapshot format) and expects
-  keys encoded the way the terminal's modes ask (Kitty keyboard, application
-  cursor keys), which is what the accessory bar's Ctrl/Esc/arrows must go
-  through. `core/crates/ghostty-vt` already binds the snapshot decoder and
-  the key and mouse encoders; phase 1 should share one binding (that crate
-  with a prebuilt-library option, or `regina-vt` grown) rather than add a
-  third copy of the FFI next to it and `app/crates/ghostty-sys`.
+What the client does:
+
+- **One thread per connection**, running one current-thread tokio runtime
+  (no multi-thread scheduler on the phone). Calls are non-blocking or bounded
+  by a timeout; blocking ones refuse to run on the client's own thread.
+- **QUIC first**, the pinned TLS-over-TCP fallback (`tcp_listen`, ALPN
+  `regina/1`) when UDP does not get through. After two QUIC failures in a row
+  it starts with TCP; on TCP it probes QUIC every two minutes and moves back
+  after two good probes; a QUIC path with severe loss or RTT for three
+  seconds (the core's own thresholds, `quic/tcp.rs`) moves to TCP. The phone
+  uses a 3 s keepalive and a 12 s idle timeout, so a dead path is noticed
+  fast; the core now closes its QUIC endpoint when it stops, so a restart is
+  noticed at once.
+- **Reconnects** with exponential backoff and jitter (0.5 s up to 30 s). A
+  wrong pin, a refused token (QUIC says `unauthorized`; TCP twice in a row),
+  another protocol generation or another core id at the address stop it for
+  good (`Failed`) until `reconnect()`.
+- **Attachments resume** after a reconnect: each is attached again with
+  `resumed: true` and its last size. The stream says `Suspended`, then
+  `Resumed` (reset the screen, a fresh first paint follows); input numbers
+  restart at 1, as the protocol numbers each attachment on its own.
+- **Feature-gated** on `hello.features`. With `regina_echo`, typed input is
+  `INPUT_SEQ` and `PTY_STATE` reports termios and the ACK watermark; with
+  `ordered_key_datagrams` confirmed on QUIC, keystrokes go as datagrams
+  (retransmitted every 75 ms, at most 8 times, then sent on the stream with
+  the same number), a paste too big for a datagram goes on the stream in
+  the same numbering; automatic replies use kind 6 only where the attach
+  confirmed `automatic_input`; `terminal.complete` only with
+  `terminal_complete`; deferred history with `deferred_history`. An older
+  core gets plain DATA and works without the rest. Version lines are read
+  whatever the CLI calls itself (`0.1.26`, `hc 0.1.26`, `rgn 0.1.27`).
+- **Flow control**: the core's 256 KiB window per stream; the app gives the
+  bytes back as it takes each event (`recv_timeout`/`try_recv`), so a slow
+  screen slows the stream rather than growing memory.
+- **Lists**: `events.subscribe` keeps the terminal records current (the
+  desktop app's own event rules); workspaces are the desktop's spaces (the
+  `herdr-app` layout document, terminals labelled `herdr.space`), then one per
+  remaining start folder. Liveness comes from the events heartbeat (15 s):
+  45 s of silence drops the line.
+- **API** (`regina_client::Remote`, implemented by `Client`): `connect(host)`,
+  `state()`, `set_listener`, `terminals()`, `workspaces()`, `history()`,
+  `attach(terminal) -> Attachment` (`recv_timeout`, `send_input -> seq`,
+  `send_automatic`, `resize`, `focus`, `detach`), `create_terminal`,
+  `close_terminal`, `complete`, `call` (any method), `reconnect`,
+  `disconnect`. `regina_client::port::Network` is the polled front an app's
+  UI loop binds to: many hosts, numbered requests answered as events,
+  attach streams pumped off the UI thread, and a wake-up hint (topology or
+  terminal) when events are waiting.
+
+### Pairing: `rgn pair`
+
+`pair` (in the core's CLI, whatever it is called: `rgn pair`, `hc pair`)
+prints a QR code and a `regina://pair?...` link:
+
+```text
+regina://pair?v=1&n=<core name>&id=<core id>&q=<quic host:port>...&t=<tcp host:port>...
+             &pin=<certificate sha256>&s=<one-time secret>&exp=<unix seconds>&mac=<tag>
+```
+
+- The addresses are the listeners' (`quic_listen`, `tcp_listen`); for a
+  listener bound to `0.0.0.0` or `::` the machine's own, tailnet first, then
+  the LAN, at most three each; `--host` names them instead.
+- `s` is a **single-use secret, good for 10 minutes** (`--minutes`, at most
+  60), kept in the core's memory only. A direct connection made with it may
+  only say `hello` and call `pair.redeem`, which uses it up and returns the
+  device's **own long-lived token**; the core keeps only that token's SHA-256
+  (`devices.json` in its state directory), and the device keeps the token in
+  the platform keychain/keystore. `pair ls` lists devices; `pair rm <name>`
+  revokes one and ends its open connections. `pair.begin`, `pair.list` and
+  `pair.revoke` are refused over direct connections.
+- `mac` is HMAC-SHA256 keyed by the secret over every other field: an edited
+  code (another address or pin) is refused before anything is dialed. The
+  connection then proves the pin and the core id on top.
+- A link can also carry `tok=` (a long-lived token, `exp=0`) for a core
+  without device pairing; the app takes either.
+- The QR code is drawn for a dark terminal theme (`--light` for a light one);
+  both were checked to decode (zbarimg) to the printed link.
+
+The trade-off, for Pat: the shared `quic_auth_token` in a QR code would work
+with no core change, but a photo of the screen would be full access for as
+long as that token lives, and revoking one phone would mean changing it
+everywhere. The one-time secret costs a small core addition (`pairing.rs`,
+four API methods, a state file) and gives each device its own revocable
+token. A listener still needs `quic_auth_token` or `quic_clients` in
+config.toml to bind the first time; once a device is paired, its key alone
+is enough.
+
+### The Exact data crate's network module
+
+`regina/data/src/net.rs` puts regina-client in the app. Exact's own network
+requests are HTTP and WebSocket only, so the data crate runs the client's
+threads itself (UDP and TCP sockets, which iOS and Android allow) and tells
+the view about changes with Exact topics announced from those threads
+(`Native::changed`; `store.observe_topic` in the answers that read them):
+
+- `reginaNet()` → `NetState` (net.contract): every paired host with its
+  state (`connecting`, `connected`, `reconnecting`, `failed`, ...),
+  transport, version, echo support, RTT and its workspaces and sessions
+  (title, cwd, foreground program, status, message, last activity, size).
+  Watches `regina.net`.
+- `reginaScreen(id, cols, rows)` → `Screen`: a live terminal; the first ask
+  attaches, a new size resizes, output is fed to libghostty-vt (regina-vt)
+  and drawn as styled runs. Watches `regina.screen`.
+- Mutations (`NetReply`): `reginaPair(uri, device)` (parses, redeems on a
+  thread, keeps the host), `reginaAddHost`, `reginaForget`,
+  `reginaReconnect`, `reginaInput(id, text)` (value: the input sequence),
+  `reginaKeys(id, bytes)`, `reginaResize`, `reginaCreate(host, workspace)`,
+  `reginaClose`, `reginaRename`.
+- Paired hosts (tokens included) are one secret, `regina.hosts`
+  (`secret.keep`: Keychain on iOS, Keystore-wrapped files on Android).
+- The bake runs on the build machine with no host and no secret store, so
+  these sources answer `DeferredAtBake` there: nothing network-shaped is
+  compiled into the plan, and the device asks at boot.
+  `REGINA_NET_ON_HOST=1` lets a desktop development run answer them.
+
+For the screens (Lane C): `app.contract` uses net.contract's shapes and
+declares `resource net = reginaNet()` and `mutation netReply`; a screen reads
+`net.hosts` and sends `send netReply = reginaInput(id, text)`. The app state
+crate's `ClientPort` maps one to one onto `regina_client::port::Network`
+(dial, hang_up, request, drain), and its `Dial` carries a `Host`'s address,
+pin and token (add the TCP fallback address to it).
+
+Verified here (`mobile/tests/run.sh client`, `netem`): against a real
+herdr-core built from this checkout and started with scratch state, pairing
+and redeem, a shell over QUIC (sequenced input, ACKs, resize, lists,
+workspaces, completion, a 3 KB paste in order with keys), the TCP fallback
+when UDP gets nothing, resume after a core restart (the shell's variables
+survive), wrong token, wrong pin and wrong core id refused on both
+transports, pairing-only connections, revocation cutting a live device off,
+an expired code refused by the core, an older core (a relay that hides the
+newer features and drops PTY_STATE: no INPUT_SEQ or kind 6 is ever sent),
+typing over a UDP path with 15% loss and 40 ms delay each way (every key
+exactly once, in order), and the whole suite again under tc netem (40 ±10 ms,
+8% loss) in an unprivileged network namespace. Not verified: a real phone
+network (cellular handover, NAT rebinding), and anything on a device.
 
 ### Echo prediction
 
@@ -198,7 +307,9 @@ shared binding above).
 ### Open risks
 
 - **Rendering cost** of the Contract-element grid (phase 1 moves to a GPU module).
-- **QUIC from an Exact app** (above).
+- **QUIC from an Exact app**: the data crate owns its sockets (above); a
+  phone that suspends the app also suspends them, and the client reconnects
+  and resumes when it runs again. Background keepalive is not attempted.
 - **Keyboard:** the accessory bar and modifier keys need Exact's key events
   to carry Ctrl/Esc/arrows from a soft keyboard; unproven on device.
 - **Exact is pre-1.0** and changes daily; every bump of `EXACT_SDK_PIN` needs a
