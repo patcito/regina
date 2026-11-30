@@ -4,7 +4,7 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, contract
+#   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, app, libs, scripts, contract
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -45,6 +45,45 @@ if group vt; then
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test proof_of_life
   expect "regina-vt: malformed input, attributes, cursor, threads" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test robustness
+fi
+
+if group terminal; then
+  expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
+    wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 27 passed" -- \
+    wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
+  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 17 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
+  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 10 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 19 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
+fi
+
+if group render; then
+  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 15 passed" -- \
+    wrap cargo test --manifest-path crates/regina-render/Cargo.toml --lib
+  expect "regina-render: golden images" 0 "test result: ok. 6 passed" -- \
+    wrap cargo test --manifest-path crates/regina-render/Cargo.toml --test golden
+fi
+
+if group echo && command -v mise >/dev/null 2>&1; then
+  # The desktop's prediction tests, in the crate the app and the phone share.
+  expect "regina-echo: the desktop's echo prediction tests" 0 "test result: ok. 68 passed" -- \
+    wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../app/Cargo.toml -p regina-echo
+fi
+
+if group app; then
+  # The data crate and the GPU module live in Exact's generated workspaces:
+  # `bun exact.mjs lock` (or any build) writes them first.
+  if [ -d "$ROOT/mobile/regina/.exact/shells" ] && [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
+    expect "regina-data: the terminal sources through a whole session" 0 "test result: ok. 2 passed" -- \
+      wrap bash -c 'cd regina/data && cargo test'
+    expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 3 passed" -- \
+      wrap bash -c 'cd regina/gpu && cargo test'
+  else
+    echo "SKIP  app: run 'bun exact.mjs lock' in mobile/regina first"
+  fi
 fi
 
 if group libs; then

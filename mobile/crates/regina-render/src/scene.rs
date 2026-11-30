@@ -388,3 +388,24 @@ mod tests {
         assert_eq!(cursor(&out), 1);
     }
 }
+
+#[cfg(test)]
+mod lines_tests {
+    use super::*;
+    use crate::fonts::Fonts;
+
+    #[test]
+    fn strike_and_overline_are_drawn_across_the_cell() {
+        let mut f = Frame::blank(3, 1, Rgb::new(200, 200, 200), Rgb::new(10, 10, 10));
+        f.cells[0].text = "o".into();
+        f.cells[0].attrs.set(Attrs::OVERLINE | Attrs::STRIKE, true);
+        let mut g = Glyphs::new(Box::leak(Box::new(Fonts::bundled())), 26.0);
+        let m = g.metrics();
+        let mut out = Vec::new();
+        let v = View { width: 100, height: 60, origin: (0, 0), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, scale: 2.0 };
+        build(&f, &mut g, &v, &mut out);
+        let solid_at = |y: i32| out.iter().any(|q| q.kind == Kind::Solid && q.rect[1] == y as f32 && q.rect[2] == m.cell_w as f32);
+        assert!(solid_at(0), "overline at the cell's top");
+        assert!(solid_at(m.strike_y), "strikethrough");
+    }
+}
