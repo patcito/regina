@@ -587,3 +587,21 @@ fn keys_typed_inside_a_synchronized_update_are_never_drawn_early() {
     s.text("g", t0);
     assert!(s.predictor().is_showing(), "prediction is back after the hold");
 }
+
+#[test]
+fn an_animating_program_shows_each_finished_redraw() {
+    // One chunk ends a redraw and begins the next, as a program animating at
+    // the line's pace sends them: the frame is the redraw just finished, and
+    // each new hold gets its own MAX_HOLD.
+    let mut s = session(20, 3);
+    let t0 = Instant::now();
+    data(&mut s, b"\x1b[?2026h\x1b[2J\x1b[Hone", t0);
+    for (i, word) in ["two", "three", "four"].iter().enumerate() {
+        let at = t0 + Duration::from_millis(400 * (i as u64 + 1));
+        let chunk = format!("\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[H{word}\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[Hhalf-");
+        data(&mut s, chunk.as_bytes(), at);
+        assert_eq!(s.frame().row_text(0), *word, "the newest finished redraw");
+        assert_eq!(s.next_deadline(), Some(at + MAX_HOLD), "a new hold, a new deadline");
+        assert!(!s.tick(at + Duration::from_millis(399)).frame);
+    }
+}

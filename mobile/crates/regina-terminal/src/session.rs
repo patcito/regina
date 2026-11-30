@@ -355,22 +355,38 @@ impl<L: Link> TerminalSession<L> {
     /// Writes the core's output to the terminal, keeping the frame from before a
     /// synchronized redraw until the redraw is done (the desktop captures its
     /// render state when the hold begins, `on_render_hold`).
+    ///
+    /// A chunk may end one redraw and begin the next (an animating program):
+    /// the frame kept is the newest finished one. It is taken where a hold
+    /// begins, at the chunk's first and at its last `ESC [ ? 2026 h` (at most
+    /// two frames a chunk, however many redraws it holds).
     fn write_output(&mut self, bytes: &[u8], now: Instant) {
-        let start = if self.held_since.is_none() {
-            bytes.windows(SYNC_OUTPUT_ON.len()).position(|w| w == SYNC_OUTPUT_ON)
-        } else {
-            None
+        let n = SYNC_OUTPUT_ON.len();
+        let first = bytes.windows(n).position(|w| w == SYNC_OUTPUT_ON);
+        let last = bytes.windows(n).rposition(|w| w == SYNC_OUTPUT_ON);
+        let points = match (first, last) {
+            (Some(f), Some(l)) if l > f => vec![f, l],
+            (Some(f), _) => vec![f],
+            _ => Vec::new(),
         };
-        match start {
-            Some(at) => {
-                self.term.write(&bytes[..at]);
+        let mut written = 0;
+        let mut began = false;
+        for at in points {
+            self.term.write(&bytes[written..at]);
+            written = at;
+            if !self.term.vt().dec_mode(SYNC_OUTPUT) {
+                // Nothing held here: the screen is a finished one.
                 self.held_frame = Some(self.live_frame(false));
-                self.term.write(&bytes[at..]);
+                began = true;
             }
-            None => self.term.write(bytes),
         }
+        self.term.write(&bytes[written..]);
         if self.term.vt().dec_mode(SYNC_OUTPUT) {
-            self.held_since.get_or_insert(now);
+            if began {
+                self.held_since = Some(now);
+            } else {
+                self.held_since.get_or_insert(now);
+            }
         } else {
             self.end_hold();
         }
