@@ -454,6 +454,11 @@ impl<L: Link> TerminalSession<L> {
             self.term.scroll(ScrollTo::Bottom);
             changed = self.bump();
         }
+        // What the link refused earlier goes first, in the order it was typed.
+        if self.send_backlog().is_err() {
+            self.input.buffer(bytes);
+            return changed;
+        }
         let seq = match self.link.send_input(bytes) {
             Ok(seq) => seq,
             Err(LinkDown) => {
@@ -479,6 +484,43 @@ impl<L: Link> TerminalSession<L> {
             changed = changed.or(self.bump());
         }
         changed
+    }
+
+    /// Keys the link refused while it was attached (an attach whose answer
+    /// had not come yet: the stream is not there to take them), sent now,
+    /// unpredicted. `Err` when the link still refuses them (they are kept).
+    fn send_backlog(&mut self) -> Result<(), LinkDown> {
+        let backlog = match self.input.take_buffer() {
+            Ok(b) => b,
+            Err(()) => {
+                self.notice = Some("Input typed while offline was too long and was not sent.".into());
+                return Ok(());
+            }
+        };
+        if backlog.is_empty() {
+            return Ok(());
+        }
+        match self.link.send_input(&backlog) {
+            Ok(seq) => {
+                if seq > 0 {
+                    self.predictor.on_unpredicted_input(seq, &backlog);
+                }
+                Ok(())
+            }
+            Err(LinkDown) => {
+                self.input.buffer(&backlog);
+                Err(LinkDown)
+            }
+        }
+    }
+
+    /// Sends what the link refused before it was up, once it takes input: the
+    /// view calls it on every frame, so keys typed while "Attaching…" arrive
+    /// as soon as the attachment does, not at the next reconnect.
+    pub fn flush_input(&mut self) {
+        if self.attached && self.ended.is_none() {
+            _ = self.send_backlog();
+        }
     }
 
     /// Input that is not a person typing at the line (mouse reports, wheel):
@@ -595,6 +637,12 @@ impl<L: Link> TerminalSession<L> {
             });
         }
         changed
+    }
+
+    /// What the view writes back into the input field after an answer (the
+    /// sentinel [`crate::field`] asks for), or `None` while it composes.
+    pub fn field_reset(&self) -> Option<String> {
+        self.field.reset()
     }
 
     /// An accessory bar key by name (`esc`, `ctrl`, `up`, `|`...; [`keys::BAR`]).
