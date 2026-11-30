@@ -237,7 +237,8 @@ test "a terminal opens from its row, takes typing and keys, and closes"
   clock data
   clock +1000
   clock data
-  expect state field == "\u{200B}"
+  // The field holds the sentinel the answer asked for: the other one after an edit.
+  expect state field == "\u{2060}"
   expect text "line-demoair~2-3" == "hello"
   tap "key-ctrl"
   clock data

@@ -203,7 +203,7 @@ struct HostSecret {
 /// A paired host as a build before the integration stored it (one secret,
 /// full records: the transport's own store). Read once, at load, so an
 /// upgrade keeps every pairing; written nowhere.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct LegacyHost {
     pub name: String,
     /// `host:port`.
@@ -212,6 +212,20 @@ pub struct LegacyHost {
     pub cert_pin: String,
     pub token: String,
     pub core_id: Option<String>,
+}
+
+// Never the token, as `HostConfig` and `ClientHost` print it.
+impl std::fmt::Debug for LegacyHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyHost")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("tcp_address", &self.tcp_address)
+            .field("cert_pin", &self.cert_pin)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("core_id", &self.core_id)
+            .finish()
+    }
 }
 
 /// `host:port`, with an IPv6 literal in brackets, split into its parts.

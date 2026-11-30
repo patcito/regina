@@ -463,3 +463,20 @@ fn a_terminal_keeps_its_screen_while_the_host_is_away() {
     app.tick(T0 + 5_000.0);
     assert!(!app.terminal(&key).exists, "a closed terminal came back as disconnected");
 }
+
+#[test]
+fn a_host_from_the_old_store_never_prints_its_token() {
+    let old = regina_app::LegacyHost {
+        name: "Old".into(),
+        address: "studio.local:4433".into(),
+        cert_pin: MOCK_CERT.into(),
+        token: TOKEN.into(),
+        ..Default::default()
+    };
+    let shown = format!("{old:?}");
+    assert!(!shown.contains(TOKEN) && shown.contains("bytes"), "{shown}");
+    let mut app = AppCore::default();
+    app.load(None, None);
+    assert_eq!(app.import_legacy(&[old]), 1);
+    assert!(!app.diagnostics_report("").contains(TOKEN));
+}
