@@ -7,9 +7,13 @@
 //! terminal's input) whose value is never the input line itself: between edits
 //! it holds a stock of sentinels ([`STOCK`] invisible, deletable characters),
 //! so Backspace on it always has something to delete and is always heard.
-//! While an input method composes (`isComposing`), nothing is sent: the
-//! composing text is shown at the cursor ([`Field::preedit`]) and sent whole
-//! when it is committed.
+//! While an input method composes (`isComposing`), what it composes is sent
+//! as it is typed: a phone keyboard composes every Latin word (it ignores
+//! `TYPE_TEXT_FLAG_NO_SUGGESTIONS`), and holding it back would put each word
+//! on the wire a space late, so an ASCII composition goes key by key through
+//! the same path as typed keys. Anything else (a CJK word, an accented letter)
+//! is held: it is shown at the cursor ([`Field::preedit`]) and sent when it is
+//! committed, as the difference from what went live.
 //!
 //! **The view's reset is not always applied.** Exact replaces a field's text
 //! with the app's value only when that value answers the field's newest edit:
@@ -86,11 +90,15 @@ pub struct Field {
     /// The field's value while it composes (what a commit with no edit of
     /// its own leaves in it: [`Field::commit_held`]).
     composed: String,
+    /// An input method is composing: the view writes nothing back into the
+    /// field until it is done (a write restarts the keyboard and drops it).
+    /// A composition of ASCII is still sent as it is typed.
+    ime: bool,
 }
 
 impl Default for Field {
     fn default() -> Self {
-        Field { preedit: String::new(), target: A, landed: true, last: stock(A), composed: String::new() }
+        Field { preedit: String::new(), target: A, landed: true, last: stock(A), composed: String::new(), ime: false }
     }
 }
 
@@ -111,9 +119,10 @@ impl Field {
     }
 
     /// What the view writes into the field now (after every answer), or
-    /// `None` while an input method composes (the composition is the field's).
+    /// `None` while an input method composes (the composition is the field's,
+    /// and a write would restart the keyboard and drop it).
     pub fn reset(&self) -> Option<String> {
-        (!self.composing()).then(|| stock(self.target))
+        (!self.composing() && !self.ime).then(|| stock(self.target))
     }
 
     /// What the view must write into the field with a command (`setRangeText`)
@@ -123,13 +132,14 @@ impl Field {
     /// is lost. `None` when the field holds something (the value write-back
     /// above is enough), or while an input method composes.
     pub fn restock(&self) -> Option<String> {
-        (!self.composing() && self.last.is_empty()).then(|| stock(self.target))
+        (!self.composing() && !self.ime && self.last.is_empty()).then(|| stock(self.target))
     }
 
     /// The field's value changed to `value`; `composing` is the input event's
     /// `isComposing`. Returns the edits to send, in order. The view then
     /// writes [`Field::reset`] back into the field.
     pub fn input(&mut self, value: &str, composing: bool) -> Vec<Edit> {
+        self.ime = composing;
         let other = if self.target == A { B } else { A };
         let grown_from = if value.contains(self.target) {
             Some(self.target)
@@ -152,9 +162,13 @@ impl Field {
             // The other sentinel although the last reset was seen to land: the
             // view holds a field this tracker did not ask for (a new session
             // behind an old field). Take the view's word for it, with the one
-            // sentinel it shows: nothing here says a stock was written.
+            // sentinel it shows: nothing here says a stock was written. Not
+            // while an input method composes: that bookkeeping waits for the
+            // composition to end, as a view write would drop it.
             Some(c) => {
-                self.target = c;
+                if !composing {
+                    self.target = c;
+                }
                 if self.last.contains(c) { self.last.clone() } else { c.to_string() }
             }
             // No sentinel at all: they were all deleted, and the field held
@@ -167,19 +181,23 @@ impl Field {
             self.landed = true;
         }
         let (backspaces, added) = diff(&prior, value);
-        if composing {
-            // Nothing is sent: what composes is shown, and the base stays.
+        if composing && !(self.preedit.is_empty() && is_live_text(&added)) {
+            // Not live-safe (a CJK word, an accented letter), or a composition
+            // already on hold: nothing is sent, what composes is shown, and the
+            // base stays — what went live before is already in `last`.
             self.last = prior;
             self.preedit = added;
             self.composed = value.to_string();
             return Vec::new();
         }
+        // A plain edit, or an ASCII composition: it goes as it is typed.
         self.preedit.clear();
         self.composed.clear();
         self.last = value.to_string();
         // Ask for a fresh reset when the field holds more than the stock it
-        // was asked for: the other one, once this one was seen to land.
-        if self.landed && value != stock(self.target) {
+        // was asked for: the other one, once this one was seen to land. Not
+        // while an input method composes: a write would drop the composition.
+        if !self.ime && self.landed && value != stock(self.target) {
             self.target = if self.target == A { B } else { A };
             self.landed = false;
         }
@@ -209,6 +227,7 @@ impl Field {
     pub fn cancel(&mut self) {
         self.preedit.clear();
         self.composed.clear();
+        self.ime = false;
     }
 
     /// The field stopped composing without an edit of its own (an input
@@ -217,6 +236,9 @@ impl Field {
     /// [`Field::input`] would for that value; none when nothing composes.
     pub fn commit_held(&mut self) -> Vec<Edit> {
         if !self.composing() {
+            // A live composition was sent as it was typed: nothing is held,
+            // and the key that ends it lets the view write the field again.
+            self.ime = false;
             return Vec::new();
         }
         let value = std::mem::take(&mut self.composed);
@@ -224,15 +246,28 @@ impl Field {
     }
 }
 
+/// Whether what a composition adds can go out as it is typed: printable
+/// ASCII (a space included — every key is one the terminal shows as it is,
+/// with no commit to wait for). Nothing added (a deletion) is live too.
+fn is_live_text(text: &str) -> bool {
+    text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+}
+
 /// What turns `prior` into `value` at the end of a line: Backspaces for what
-/// was deleted (a sentinel deleted is a Backspace past the field's own text,
-/// so one in the terminal too), then the text added. Sentinels are never text.
+/// was deleted, then the text added. Sentinels are never text: deleting them
+/// is a Backspace past the field's own text, and one edit that deletes only
+/// sentinels is ONE Backspace however many went. Gboard deletes a run of
+/// zero-width characters as one: a single Backspace after a committed word
+/// took three sentinels out of the stock at once, and counting each one sent
+/// three DELs (the owner's "backspace eats the word", measured on the
+/// emulator: `AAA` -> `` in one edit).
 fn diff(prior: &str, value: &str) -> (usize, String) {
     let p: Vec<char> = prior.chars().filter(|c| !is_sentinel(*c)).collect();
     let v: Vec<char> = value.chars().filter(|c| !is_sentinel(*c)).collect();
     let common = p.iter().zip(&v).take_while(|(a, b)| a == b).count();
     let sentinels = |s: &str| s.chars().filter(|c| is_sentinel(*c)).count();
-    let backspaces = (p.len() - common) + sentinels(prior).saturating_sub(sentinels(value));
+    let text = p.len() - common;
+    let backspaces = if text > 0 { text } else { sentinels(prior).saturating_sub(sentinels(value)).min(1) };
     (backspaces, v[common..].iter().collect())
 }
 
@@ -414,6 +449,118 @@ mod tests {
         assert_eq!(f.preedit(), "");
         let r = f.reset().unwrap();
         assert_eq!(f.input(&r, false), vec![]);
+    }
+
+    /// Gboard composes every Latin word (it ignores
+    /// `TYPE_TEXT_FLAG_NO_SUGGESTIONS`). The composition is sent as it is
+    /// typed, so a word is on the wire key by key and never waits for its
+    /// space. This test used to assert the opposite: an ASCII composition
+    /// sent nothing until it was committed.
+    #[test]
+    fn gboard_composing_a_word_sends_each_letter_as_it_composes() {
+        let mut f = Field::new();
+        let z = f.reset().unwrap();
+        assert_eq!(f.input(&format!("{z}t"), true), vec![Edit::Text("t".into())]);
+        assert_eq!(f.input(&format!("{z}th"), true), vec![Edit::Text("h".into())]);
+        assert_eq!(f.input(&format!("{z}the"), true), vec![Edit::Text("e".into())]);
+        assert_eq!(f.preedit(), "", "a live composition is not a mark");
+        assert!(!f.composing());
+        assert_eq!(f.reset(), None, "the view leaves a composing field alone");
+        assert_eq!(f.restock(), None);
+        // Its commit is the difference from what went live: the space.
+        assert_eq!(f.input(&format!("{z}the "), false), vec![Edit::Text(" ".into())]);
+        assert!(f.reset().is_some(), "and the view writes the field again");
+    }
+
+    /// Autocorrect: the word went live, and the commit takes back only what
+    /// differs. Gboard re-marking the word it just sent, same text, is no
+    /// edit at all.
+    #[test]
+    fn a_live_composition_is_reconciled_when_autocorrect_commits() {
+        let mut f = Field::new();
+        let z = f.reset().unwrap();
+        for step in ["t", "te", "teh"] {
+            f.input(&format!("{z}{step}"), true);
+        }
+        assert_eq!(f.input(&format!("{z}the "), false), vec![Edit::Backspace(2), Edit::Text("he ".into())]);
+        assert_eq!(f.input(&format!("{z}the "), true), vec![], "the same word marked again is no edit");
+        assert!(!f.composing());
+    }
+
+    /// A deletion inside a live composition is heard at once, as typed.
+    #[test]
+    fn a_backspace_inside_a_live_composition_is_sent_at_once() {
+        let mut f = Field::new();
+        let z = f.reset().unwrap();
+        assert_eq!(f.input(&format!("{z}hel"), true), vec![Edit::Text("hel".into())]);
+        assert_eq!(f.input(&format!("{z}he"), true), vec![Edit::Backspace(1)]);
+        assert_eq!(f.reset(), None);
+    }
+
+    /// ASCII goes live until the composition turns non-ASCII: from there it
+    /// is held (preedit shown, nothing sent), and the commit takes back what
+    /// went live and sends the composed text.
+    #[test]
+    fn a_composition_that_turns_non_ascii_is_held_from_there() {
+        let mut f = Field::new();
+        let z = f.reset().unwrap();
+        assert_eq!(f.input(&format!("{z}n"), true), vec![Edit::Text("n".into())]);
+        assert_eq!(f.input(&format!("{z}ni"), true), vec![Edit::Text("i".into())]);
+        assert_eq!(f.input(&format!("{z}に"), true), vec![], "non-ASCII is held");
+        assert_eq!(f.preedit(), "に");
+        assert_eq!(f.reset(), None);
+        assert_eq!(f.input(&format!("{z}に"), false), vec![Edit::Backspace(2), Edit::Text("に".into())]);
+        assert!(!f.composing());
+    }
+
+    /// The per-key work of a composition does not grow with the line: on the
+    /// owner's Pixel the view's resets never land for the life of a focus, so
+    /// the value handed back holds everything typed. 5000 composing keys are
+    /// each one character on the wire, and the last of them still costs well
+    /// under a millisecond.
+    #[test]
+    fn per_key_work_does_not_depend_on_the_length_of_the_line() {
+        let mut f = Field::new();
+        let mut p = Phone::new(&f);
+        p.lands = false;
+        let line: String = "abcdefghij".chars().cycle().take(5000).collect();
+        let mut last_100: Vec<std::time::Duration> = Vec::new();
+        for (i, ch) in line.chars().enumerate() {
+            let s = ch.to_string();
+            let started = std::time::Instant::now();
+            let edits = p.type_text(&mut f, &s, true);
+            let took = started.elapsed();
+            if i + 100 >= line.chars().count() {
+                last_100.push(took);
+            }
+            assert_eq!(edits, vec![Edit::Text(s)], "key {i} is one character, whatever came before");
+        }
+        assert_eq!(p.native.chars().count(), STOCK + 5000, "the field kept every key");
+        last_100.sort();
+        let median = last_100[last_100.len() / 2];
+        assert!(median < std::time::Duration::from_millis(1), "the 5000th key took {median:?}");
+    }
+
+    /// Gboard's Backspace on a field of zero-width sentinels can take several
+    /// at once (recorded on the emulator: `this is`, four Backspaces, the
+    /// third one turned `AAA` into `` and sent three DELs, so the line lost
+    /// `is ` and the `s` of `this`). One edit that deletes only sentinels is
+    /// one Backspace; text deleted is still one per character.
+    #[test]
+    fn one_backspace_that_takes_several_sentinels_is_one_del() {
+        let mut f = Field::new();
+        // The recorded values, A for U+200B.
+        let z = |n: usize| SENTINEL.repeat(n);
+        assert_eq!(f.input(&format!("{}s", z(4)), true), vec![Edit::Text("s".into())]);
+        assert_eq!(f.input(&z(4), false), vec![Edit::Backspace(1)]);
+        assert_eq!(f.input(&z(3), false), vec![Edit::Backspace(1)]);
+        assert_eq!(f.input("", false), vec![Edit::Backspace(1)], "three sentinels in one edit");
+        assert_eq!(f.restock(), Some(stock(f.target)));
+        assert_eq!(f.input(&z(4), false), vec![], "the restock landing is no edit");
+        // Text deleted in one edit is still a Backspace per character.
+        let r = f.reset().unwrap();
+        f.input(&format!("{r}abc"), false);
+        assert_eq!(f.input(&r, false), vec![Edit::Backspace(3)]);
     }
 
     /// A new session behind a field that holds the other sentinel follows it.

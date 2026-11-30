@@ -185,7 +185,8 @@ fn the_cursor_blinks_and_the_input_method_composes_at_it() {
     assert_ne!(on, off, "the blink's two phases differ");
     assert_eq!(on, draw(&f, 0, 1100.0), "and come back");
     let z = regina_terminal::field::SENTINEL;
-    s.field_input(&format!("{z}ka"), true, now);
+    // A held composition (not ASCII: an ASCII one goes out as it is typed).
+    s.field_input(&format!("{z}kà"), true, now);
     check("preedit", &draw(&s.frame(), 0, 100.0));
 }
 
