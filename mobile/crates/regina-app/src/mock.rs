@@ -1,0 +1,876 @@
+//! A full-featured simulated backend: several hosts, workspaces and terminals
+//! whose status changes over time, a shell that answers a few commands, and
+//! connections that fail, fall back to TCP or drop and come back, all decided
+//! by the host's address so a test or a demo can ask for each case. It is
+//! deterministic: everything follows from the `now_ms` the caller passes.
+//!
+//! | address contains | what the connection does |
+//! |---|---|
+//! | `unreachable`, `.invalid` | fails after 1.5 s: "No route to host" |
+//! | `badtoken` | fails after 0.6 s: the core refuses the token |
+//! | `badpin` | fails: the certificate does not match the pin |
+//! | `udp-blocked` | connects over TCP+TLS, saying why |
+//! | `flaky` | connects, drops every 45 s, reconnects 3 s later |
+//! | anything else | connects over QUIC in 0.6 s |
+
+use std::collections::BTreeMap;
+
+use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo};
+use crate::model::{ConnectionState, HostConfig, HostId, Status, Terminal, TerminalKey, Transport, Workspace};
+use crate::screen::{Run, Screen};
+
+const CONNECT_MS: f64 = 600.0;
+const FAIL_MS: f64 = 1_500.0;
+const FLAKY_UP_MS: f64 = 45_000.0;
+const FLAKY_DOWN_MS: f64 = 3_000.0;
+const COLS: u16 = 80;
+const ROWS: u16 = 24;
+/// The fingerprint every simulated core presents.
+pub const MOCK_CERT: &str = "5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060";
+
+/// The built-in hosts demo mode shows, beside any the person pairs.
+pub fn demo_hosts() -> Vec<HostConfig> {
+    let host = |id: &str, name: &str, address: &str| HostConfig {
+        id: id.into(),
+        name: name.into(),
+        address: address.into(),
+        port: 4433,
+        cert_sha256: MOCK_CERT.into(),
+        token: "demo".into(),
+    };
+    vec![
+        host("demostudio", "Studio", "studio.local"),
+        host("demoair", "MacBook Air", "air.local"),
+        host("demostaging", "staging-1", "staging-1.flaky.example"),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behavior {
+    Healthy,
+    Unreachable,
+    BadToken,
+    BadPin,
+    UdpBlocked,
+    Flaky,
+}
+
+impl Behavior {
+    fn of(address: &str) -> Self {
+        let a = address.to_ascii_lowercase();
+        if a.contains("unreachable") || a.ends_with(".invalid") {
+            Behavior::Unreachable
+        } else if a.contains("badtoken") {
+            Behavior::BadToken
+        } else if a.contains("badpin") {
+            Behavior::BadPin
+        } else if a.contains("udp-blocked") {
+            Behavior::UdpBlocked
+        } else if a.contains("flaky") {
+            Behavior::Flaky
+        } else {
+            Behavior::Healthy
+        }
+    }
+}
+
+/// A terminal's status over time: `(milliseconds, status)` steps repeated from its start.
+#[derive(Clone, Debug)]
+struct Script {
+    steps: Vec<(f64, Status)>,
+    /// Stays at the last step instead of repeating.
+    once: bool,
+}
+
+impl Script {
+    fn fixed(s: Status) -> Self {
+        Script { steps: vec![(1.0, s)], once: true }
+    }
+
+    fn at(&self, elapsed: f64) -> Status {
+        let total: f64 = self.steps.iter().map(|(d, _)| d).sum();
+        let mut t = if self.once { elapsed.min(total - 0.5) } else { elapsed.rem_euclid(total) };
+        for (d, s) in &self.steps {
+            if t < *d {
+                return *s;
+            }
+            t -= d;
+        }
+        self.steps.last().map(|(_, s)| *s).unwrap_or(Status::Idle)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MockTerminal {
+    term: Terminal,
+    script: Script,
+    started: f64,
+    screen: Screen,
+    /// What the person has typed on the shell's prompt line.
+    input: String,
+    shell: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MockHost {
+    config: HostConfig,
+    behavior: Behavior,
+    state: ConnectionState,
+    /// When the current dial or connection started.
+    since: f64,
+    workspaces: Vec<(String, String, String)>, // id, name, cwd
+    terminals: Vec<(String, MockTerminal)>,    // workspace id, terminal
+    built: bool,
+    attached: Vec<String>,
+    seq: u64,
+    acked: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    last_error: String,
+}
+
+pub struct MockBackend {
+    hosts: BTreeMap<HostId, MockHost>,
+    events: Vec<BackendEvent>,
+    now: f64,
+    next_id: u64,
+}
+
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const HOME: &str = "/home/dev";
+
+fn line(runs: Vec<Run>) -> Vec<Run> {
+    runs
+}
+
+fn prompt(cwd: &str) -> Vec<Run> {
+    let short = crate::model::short_cwd(cwd, HOME);
+    vec![Run::fg(short, 4).bold(), Run::plain(" "), Run::fg("❯ ", 5)]
+}
+
+fn screen_for(program: &str, cwd: &str, title: &str) -> Screen {
+    let short = crate::model::short_cwd(cwd, HOME);
+    let lines: Vec<Vec<Run>> = match program {
+        "claude" => vec![
+            line(vec![Run::fg("╭─────────────────────────────────────────╮", 8)]),
+            line(vec![
+                Run::fg("│ ", 8),
+                Run::fg("✻ ", 3),
+                Run::plain("Welcome to the agent").bold(),
+                Run::fg("              │", 8),
+            ]),
+            line(vec![Run::fg("│   ", 8), Run::plain(format!("cwd: {short}")).dim(), Run::fg("", 8)]),
+            line(vec![Run::fg("╰─────────────────────────────────────────╯", 8)]),
+            line(vec![]),
+            line(vec![Run::fg("> ", 8), Run::plain(title).dim()]),
+            line(vec![]),
+            line(vec![Run::fg("● ", 7), Run::plain("I'll add the button above the card form, shown only")]),
+            line(vec![Run::plain("  when the device can make payments.")]),
+            line(vec![]),
+            line(vec![Run::fg("● ", 2), Run::plain("Search").bold(), Run::plain("(\"paymentRequest\")")]),
+            line(vec![Run::plain("  ⎿  Found 3 files").dim()]),
+            line(vec![Run::fg("● ", 2), Run::plain("Read").bold(), Run::plain("(src/checkout/Sheet.tsx)")]),
+            line(vec![Run::plain("  ⎿  Read 214 lines").dim()]),
+            line(vec![Run::fg("● ", 2), Run::plain("Update").bold(), Run::plain("(src/checkout/Sheet.tsx)")]),
+            line(vec![Run::plain("  ⎿  Updated with 18 additions and 3 removals").dim()]),
+            line(vec![Run::fg("     42 ", 8), Run::fg("+  <PayButton onPay={confirm} />", 2).on(0)]),
+            line(vec![Run::fg("     43 ", 8), Run::fg("-  <CardForm onSubmit={pay} />", 1).on(0)]),
+            line(vec![Run::fg("● ", 2), Run::plain("Bash").bold(), Run::plain("(pnpm vitest run checkout)")]),
+            line(vec![Run::plain("  ⎿  12 passed (1.30s)").dim()]),
+            line(vec![]),
+            line(vec![Run::fg("✶ ", 3), Run::fg("Wiring up the payment intent… (1m 12s)", 3)]),
+            line(vec![Run::fg("╭──────────────────────────────────────────", 8)]),
+            line(vec![Run::fg("│ > ", 8)]),
+        ],
+        "codex" => vec![
+            line(vec![Run::fg(">_ ", 6).bold(), Run::plain("codex").bold(), Run::plain(format!("  {short}")).dim()]),
+            line(vec![]),
+            line(vec![Run::fg("user", 6).bold()]),
+            line(vec![Run::plain("migrate the orders table and rerun the seed")]),
+            line(vec![]),
+            line(vec![Run::fg("thinking", 5).bold()]),
+            line(vec![Run::plain("The schema change needs the migration to run first.").dim()]),
+            line(vec![]),
+            line(vec![Run::fg("exec", 3).bold(), Run::plain(" pnpm db:migrate")]),
+            line(vec![]),
+            line(vec![Run::fg("Allow command?", 3).bold(), Run::plain("  pnpm db:migrate")]),
+            line(vec![Run::fg("  ▶ Yes", 2), Run::plain("   Always   ").dim(), Run::fg("No", 1)]),
+        ],
+        "gemini" => vec![
+            line(vec![Run::fg("✦ ", 4), Run::plain("Gemini").bold(), Run::plain(format!("  {short}")).dim()]),
+            line(vec![]),
+            line(vec![Run::fg("> ", 4), Run::plain(title)]),
+            line(vec![]),
+            line(vec![Run::fg("✓ ", 2), Run::plain("ReadFile").bold(), Run::plain(" pages/pricing.mdx")]),
+            line(vec![Run::fg("✓ ", 2), Run::plain("WriteFile").bold(), Run::plain(" pages/fr/pricing.mdx")]),
+            line(vec![Run::fg("⠼ ", 4), Run::plain("Translating the plan table…").dim()]),
+        ],
+        "lazygit" | "git" => vec![
+            line(vec![Run::fg("On branch ", 7), Run::fg("feature/checkout", 2).bold()]),
+            line(vec![Run::plain("Changes not staged for commit:")]),
+            line(vec![Run::fg("\tmodified:   src/checkout/Sheet.tsx", 1)]),
+            line(vec![Run::fg("\tmodified:   src/checkout/usePayment.ts", 1)]),
+            line(vec![]),
+            line(vec![Run::plain("Untracked files:")]),
+            line(vec![Run::fg("\tsrc/checkout/PayButton.tsx", 1)]),
+            line(vec![]),
+            line(vec![Run::fg("a1c3e9f ", 3), Run::plain("Show the card form as a fallback")]),
+            line(vec![Run::fg("7d02b44 ", 3), Run::plain("Extract the payment hook")]),
+        ],
+        "nvim" => vec![
+            line(vec![
+                Run::fg("  1 ", 8),
+                Run::fg("import", 5),
+                Run::plain(" { useState } "),
+                Run::fg("from", 5),
+                Run::fg(" 'react'", 2),
+            ]),
+            line(vec![Run::fg("  2 ", 8)]),
+            line(vec![
+                Run::fg("  3 ", 8),
+                Run::fg("export function", 5),
+                Run::fg(" usePayment", 4),
+                Run::plain("() {"),
+            ]),
+            line(vec![
+                Run::fg("  4 ", 8),
+                Run::plain("  "),
+                Run::fg("const", 5),
+                Run::plain(" [state, setState] = useState("),
+                Run::fg("'idle'", 2),
+                Run::plain(")"),
+            ]),
+            line(vec![Run::fg("  5 ", 8), Run::plain("  "), Run::fg("return", 5), Run::plain(" { state, setState }")]),
+            line(vec![Run::fg("  6 ", 8), Run::plain("}")]),
+            line(vec![Run::fg("~", 4)]),
+            line(vec![Run::fg("~", 4)]),
+            line(vec![
+                Run::plain(" NORMAL ").bold().on(4),
+                Run::plain(" usePayment.ts ").on(8),
+                Run::plain("  6:1  All").dim(),
+            ]),
+        ],
+        "pnpm" => vec![
+            line(vec![Run::fg("• turbo ", 5).bold(), Run::plain("2.3.0")]),
+            line(vec![Run::plain("• Packages in scope: ui, tokens, docs").dim()]),
+            line(vec![Run::fg("ui:build: ", 6), Run::plain("cache miss, executing")]),
+            line(vec![Run::fg("tokens:build: ", 3), Run::plain("cache hit, replaying logs")]),
+            line(vec![Run::fg("docs:build: ", 4), Run::plain("✓ built in 3.2s")]),
+            line(vec![]),
+            line(vec![Run::plain(" Tasks:    ").bold(), Run::fg("3 successful", 2), Run::plain(", 3 total")]),
+        ],
+        _ => vec![line(vec![Run::plain("Last login: Sat Nov 29 09:12 on ttys002").dim()]), line(vec![]), prompt(cwd)],
+    };
+    let cursor = Some((
+        lines.last().map(|l| l.iter().map(|r| r.text.chars().count()).sum::<usize>()).unwrap_or(0) as u16,
+        (lines.len().max(1) - 1) as u16,
+    ));
+    Screen { cols: COLS, rows: ROWS, lines, cursor }
+}
+
+impl MockBackend {
+    pub fn new() -> Self {
+        Self { hosts: BTreeMap::new(), events: Vec::new(), now: 0.0, next_id: 100 }
+    }
+
+    fn log(&mut self, host: &str, line: impl Into<String>) {
+        self.events.push(BackendEvent::Log { host: host.into(), line: line.into() });
+    }
+
+    fn set_state(&mut self, host: &str, state: ConnectionState) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            if h.state != state {
+                h.state = state.clone();
+                h.since = self.now;
+                if let ConnectionState::Failed { reason } = &state {
+                    h.last_error = reason.clone();
+                }
+                self.events.push(BackendEvent::State { host: host.into(), state: state.clone() });
+                let label = state.label();
+                self.log(host, label);
+            }
+        }
+    }
+
+    fn build(h: &mut MockHost, now: f64) {
+        if h.built {
+            return;
+        }
+        h.built = true;
+        let term = |id: &str, program: &str, title: &str, cwd: &str, script: Script, age_ms: f64| MockTerminal {
+            term: Terminal {
+                id: id.into(),
+                title: title.into(),
+                custom_title: String::new(),
+                cwd: cwd.into(),
+                program: program.into(),
+                status: script.at(0.0),
+                last_activity_ms: now - age_ms,
+                cols: COLS,
+                rows: ROWS,
+            },
+            screen: screen_for(program, cwd, title),
+            script,
+            started: now,
+            input: String::new(),
+            shell: !matches!(program, "claude" | "codex" | "gemini" | "lazygit" | "git" | "nvim" | "pnpm"),
+        };
+        use Status::*;
+        let cycle = |steps: &[(f64, Status)]| Script { steps: steps.to_vec(), once: false };
+        let once = |steps: &[(f64, Status)]| Script { steps: steps.to_vec(), once: true };
+        let code = |p: &str| format!("{HOME}/code/{p}");
+        let (ws, ts): (Vec<(&str, &str, String)>, Vec<(&str, MockTerminal)>) = match h.config.id.as_str() {
+            "demostudio" => (
+                vec![
+                    ("storefront", "storefront", code("storefront")),
+                    ("design-system", "design-system", code("design-system")),
+                ],
+                vec![
+                    (
+                        "storefront",
+                        term(
+                            "1",
+                            "claude",
+                            "Adding Apple Pay to checkout",
+                            &code("storefront"),
+                            cycle(&[(40_000.0, Running), (30_000.0, Done)]),
+                            60_000.0,
+                        ),
+                    ),
+                    (
+                        "storefront",
+                        term(
+                            "2",
+                            "codex",
+                            "Allow pnpm db:migrate?",
+                            &code("storefront"),
+                            cycle(&[(25_000.0, Blocked), (20_000.0, Running)]),
+                            120_000.0,
+                        ),
+                    ),
+                    (
+                        "storefront",
+                        term("3", "lazygit", "Git Changes", &code("storefront"), Script::fixed(Idle), 300_000.0),
+                    ),
+                    (
+                        "storefront",
+                        term("4", "nvim", "usePayment.ts", &code("storefront"), Script::fixed(Idle), 900_000.0),
+                    ),
+                    (
+                        "design-system",
+                        term(
+                            "5",
+                            "claude",
+                            "Tokens for the dark palette",
+                            &code("design-system"),
+                            Script::fixed(Done),
+                            360_000.0,
+                        ),
+                    ),
+                    (
+                        "design-system",
+                        term(
+                            "6",
+                            "pnpm",
+                            "Turborepo",
+                            &code("design-system"),
+                            once(&[(20_000.0, Running), (1.0, Done)]),
+                            30_000.0,
+                        ),
+                    ),
+                ],
+            ),
+            "demoair" => (
+                vec![("marketing-site", "marketing-site", code("marketing"))],
+                vec![
+                    (
+                        "marketing-site",
+                        term(
+                            "1",
+                            "gemini",
+                            "Translating the pricing page",
+                            &code("marketing"),
+                            cycle(&[(50_000.0, Running), (15_000.0, Blocked)]),
+                            180_000.0,
+                        ),
+                    ),
+                    ("marketing-site", term("2", "zsh", "", &code("marketing"), Script::fixed(Idle), 7_200_000.0)),
+                ],
+            ),
+            "demostaging" => (
+                vec![("api", "api", format!("{HOME}/infra")), ("deploys", "deploys", format!("{HOME}/deploys"))],
+                vec![
+                    (
+                        "api",
+                        term(
+                            "1",
+                            "claude",
+                            "Rotate the TLS certificates",
+                            &format!("{HOME}/infra"),
+                            Script::fixed(Done),
+                            840_000.0,
+                        ),
+                    ),
+                    ("deploys", term("2", "bash", "", &format!("{HOME}/deploys"), Script::fixed(Idle), 2_400_000.0)),
+                ],
+            ),
+            _ => (
+                vec![("home", "home", HOME.to_string())],
+                vec![
+                    ("home", term("1", "zsh", "", HOME, Script::fixed(Idle), 30_000.0)),
+                    ("home", term("2", "nvim", "notes.md", HOME, Script::fixed(Idle), 600_000.0)),
+                ],
+            ),
+        };
+        h.workspaces = ws.into_iter().map(|(i, n, c)| (i.to_string(), n.to_string(), c)).collect();
+        h.terminals = ts.into_iter().map(|(w, t)| (w.to_string(), t)).collect();
+    }
+
+    fn terminal_mut(&mut self, key: &TerminalKey) -> Result<&mut MockTerminal, BackendError> {
+        let h = self.hosts.get_mut(&key.host).ok_or_else(|| BackendError::NotConnected(key.host.clone()))?;
+        if !h.state.is_connected() {
+            return Err(BackendError::NotConnected(key.host.clone()));
+        }
+        h.terminals
+            .iter_mut()
+            .map(|(_, t)| t)
+            .find(|t| t.term.id == key.terminal)
+            .ok_or_else(|| BackendError::NotFound(format!("terminal {}", key.terminal)))
+    }
+
+    /// The shell's answer to one command line.
+    fn run_command(cwd: &str, cmd: &str) -> Vec<Vec<Run>> {
+        let cmd = cmd.trim();
+        let (name, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
+        match name {
+            "" => vec![],
+            "ls" => vec![vec![
+                Run::fg("README.md  ", 7),
+                Run::fg("src/  ", 4).bold(),
+                Run::fg("package.json  ", 7),
+                Run::fg("node_modules/", 4).bold(),
+            ]],
+            "pwd" => vec![vec![Run::plain(cwd)]],
+            "whoami" => vec![vec![Run::plain("dev")]],
+            "echo" => vec![vec![Run::plain(rest)]],
+            "date" => vec![vec![Run::plain("Sat Nov 29 09:42:00 UTC 2026")]],
+            _ => vec![vec![Run::plain(format!("zsh: command not found: {name}"))]],
+        }
+    }
+
+    fn type_into(t: &mut MockTerminal, bytes: &[u8]) -> bool {
+        // Answers whether the shell asked to close (`exit`).
+        let text = String::from_utf8_lossy(bytes).to_string();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' | '\n' => {
+                    let cmd = std::mem::take(&mut t.input);
+                    if cmd.trim() == "exit" {
+                        return true;
+                    }
+                    if cmd.trim() == "clear" {
+                        t.screen.lines.clear();
+                    } else {
+                        let out = Self::run_command(&t.term.cwd, &cmd);
+                        t.screen.lines.extend(out);
+                    }
+                    t.screen.lines.push(prompt(&t.term.cwd));
+                }
+                '\x7f' | '\x08' => {
+                    t.input.pop();
+                    if let Some(last) = t.screen.lines.last_mut() {
+                        if last.len() > 3 {
+                            if let Some(r) = last.last_mut() {
+                                r.text.pop();
+                                if r.text.is_empty() {
+                                    last.pop();
+                                }
+                            }
+                        }
+                    }
+                }
+                '\x03' => {
+                    t.input.clear();
+                    if let Some(last) = t.screen.lines.last_mut() {
+                        last.push(Run::plain("^C"));
+                    }
+                    t.screen.lines.push(prompt(&t.term.cwd));
+                }
+                '\x1b' => {
+                    // A key sequence (arrows, Alt): CSI or SS3, consumed, nothing drawn.
+                    if let Some(&n) = chars.peek() {
+                        if n == '[' || n == 'O' {
+                            chars.next();
+                            while let Some(&d) = chars.peek() {
+                                chars.next();
+                                if d.is_ascii_alphabetic() || d == '~' {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                '\t' => {}
+                c if (c as u32) < 0x20 => {}
+                c => {
+                    t.input.push(c);
+                    if let Some(last) = t.screen.lines.last_mut() {
+                        last.push(Run::plain(c.to_string()));
+                    }
+                }
+            }
+        }
+        let max = ROWS as usize * 4;
+        if t.screen.lines.len() > max {
+            let drop = t.screen.lines.len() - max;
+            t.screen.lines.drain(..drop);
+        }
+        let last_len =
+            t.screen.lines.last().map(|l| l.iter().map(|r| r.text.chars().count()).sum::<usize>()).unwrap_or(0);
+        t.screen.cursor = Some((last_len as u16, t.screen.lines.len().saturating_sub(1) as u16));
+        false
+    }
+}
+
+impl Backend for MockBackend {
+    fn connect(&mut self, host: &HostConfig, now_ms: f64) {
+        self.now = self.now.max(now_ms);
+        let now = self.now;
+        let behavior = Behavior::of(&host.address);
+        let entry = self.hosts.entry(host.id.clone()).or_insert_with(|| MockHost {
+            config: host.clone(),
+            behavior,
+            state: ConnectionState::Disconnected,
+            since: now,
+            workspaces: vec![],
+            terminals: vec![],
+            built: false,
+            attached: vec![],
+            seq: 0,
+            acked: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            last_error: String::new(),
+        });
+        entry.config = host.clone();
+        entry.behavior = behavior;
+        if matches!(entry.state, ConnectionState::Connected { .. } | ConnectionState::Connecting) {
+            return;
+        }
+        let id = host.id.clone();
+        self.log(&id, format!("dialling {} (QUIC)", host.endpoint()));
+        self.set_state(&id, ConnectionState::Connecting);
+    }
+
+    fn disconnect(&mut self, host: &str) {
+        self.set_state(host, ConnectionState::Disconnected);
+    }
+
+    fn forget(&mut self, host: &str) {
+        self.hosts.remove(host);
+    }
+
+    fn state(&self, host: &str) -> ConnectionState {
+        self.hosts.get(host).map(|h| h.state.clone()).unwrap_or(ConnectionState::Disconnected)
+    }
+
+    fn workspaces(&self, host: &str) -> Vec<Workspace> {
+        let Some(h) = self.hosts.get(host) else { return vec![] };
+        if !h.state.is_connected() {
+            return vec![];
+        }
+        h.workspaces
+            .iter()
+            .map(|(id, name, cwd)| Workspace {
+                id: id.clone(),
+                name: name.clone(),
+                cwd: cwd.clone(),
+                terminals: h.terminals.iter().filter(|(w, _)| w == id).map(|(_, t)| t.term.clone()).collect(),
+            })
+            .collect()
+    }
+
+    fn server_info(&self, host: &str) -> Option<ServerInfo> {
+        let h = self.hosts.get(host)?;
+        h.state.is_connected().then(|| ServerInfo {
+            version: "rgn 0.1.26".into(),
+            features: vec!["regina_echo".into(), "pty_state".into(), "input_ack".into()],
+            machine: h.config.name.clone(),
+            home: HOME.into(),
+            cert_sha256: MOCK_CERT.into(),
+        })
+    }
+
+    fn diagnostics(&self, host: &str) -> Diagnostics {
+        let Some(h) = self.hosts.get(host) else { return Diagnostics::default() };
+        let transport = match &h.state {
+            ConnectionState::Connected { transport } => Some(*transport),
+            _ => None,
+        };
+        Diagnostics {
+            transport,
+            rtt_ms: transport.map(|t| if t == Transport::Quic { 38.0 } else { 52.0 }),
+            bytes_in: h.bytes_in,
+            bytes_out: h.bytes_out,
+            fallback_reason: if transport == Some(Transport::Tcp) {
+                "UDP to the host is blocked on this network; using the pinned TCP+TLS fallback".into()
+            } else {
+                String::new()
+            },
+            server: self.server_info(host).unwrap_or_default(),
+            last_error: h.last_error.clone(),
+        }
+    }
+
+    fn attach(&mut self, key: &TerminalKey, cols: u16, rows: u16) -> Result<Attached, BackendError> {
+        let t = self.terminal_mut(key)?;
+        t.term.cols = cols.max(2);
+        t.term.rows = rows.max(2);
+        let h = self.hosts.get_mut(&key.host).expect("terminal_mut checked the host");
+        if !h.attached.contains(&key.terminal) {
+            h.attached.push(key.terminal.clone());
+        }
+        Ok(Attached { key: key.clone(), cols: cols.max(2), rows: rows.max(2), echo_channel: true })
+    }
+
+    fn detach(&mut self, key: &TerminalKey) {
+        if let Some(h) = self.hosts.get_mut(&key.host) {
+            h.attached.retain(|t| t != &key.terminal);
+        }
+    }
+
+    fn send_input(&mut self, key: &TerminalKey, bytes: &[u8], now_ms: f64) -> Result<u64, BackendError> {
+        let t = self.terminal_mut(key)?;
+        t.term.last_activity_ms = now_ms;
+        let closes = if t.shell { Self::type_into(t, bytes) } else { false };
+        let h = self.hosts.get_mut(&key.host).expect("checked");
+        h.seq += 1;
+        h.bytes_out += bytes.len() as u64;
+        h.bytes_in += bytes.len() as u64;
+        let seq = h.seq;
+        if closes {
+            self.close_terminal(key)?;
+        }
+        Ok(seq)
+    }
+
+    fn resize(&mut self, key: &TerminalKey, cols: u16, rows: u16) -> Result<(), BackendError> {
+        if cols == 0 || rows == 0 {
+            return Err(BackendError::Refused("a terminal needs at least one row and column".into()));
+        }
+        let t = self.terminal_mut(key)?;
+        t.term.cols = cols;
+        t.term.rows = rows;
+        t.screen.cols = cols;
+        t.screen.rows = rows;
+        Ok(())
+    }
+
+    fn create_terminal(&mut self, host: &str, workspace: &str, now_ms: f64) -> Result<TerminalKey, BackendError> {
+        let id = self.next_id;
+        let h = self.hosts.get_mut(host).ok_or_else(|| BackendError::NotConnected(host.into()))?;
+        if !h.state.is_connected() {
+            return Err(BackendError::NotConnected(host.into()));
+        }
+        let cwd = h
+            .workspaces
+            .iter()
+            .find(|(w, _, _)| w == workspace)
+            .map(|(_, _, c)| c.clone())
+            .ok_or_else(|| BackendError::NotFound(format!("workspace {workspace}")))?;
+        self.next_id += 1;
+        let tid = id.to_string();
+        h.terminals.push((
+            workspace.to_string(),
+            MockTerminal {
+                term: Terminal {
+                    id: tid.clone(),
+                    title: String::new(),
+                    custom_title: String::new(),
+                    cwd: cwd.clone(),
+                    program: "zsh".into(),
+                    status: Status::Idle,
+                    last_activity_ms: now_ms,
+                    cols: COLS,
+                    rows: ROWS,
+                },
+                script: Script::fixed(Status::Idle),
+                started: now_ms,
+                screen: screen_for("zsh", &cwd, ""),
+                input: String::new(),
+                shell: true,
+            },
+        ));
+        self.events.push(BackendEvent::Topology { host: host.into() });
+        Ok(TerminalKey::new(host, tid))
+    }
+
+    fn close_terminal(&mut self, key: &TerminalKey) -> Result<(), BackendError> {
+        self.terminal_mut(key)?;
+        let h = self.hosts.get_mut(&key.host).expect("checked");
+        h.terminals.retain(|(_, t)| t.term.id != key.terminal);
+        h.attached.retain(|t| t != &key.terminal);
+        self.events.push(BackendEvent::Topology { host: key.host.clone() });
+        Ok(())
+    }
+
+    fn rename_terminal(&mut self, key: &TerminalKey, title: &str) -> Result<(), BackendError> {
+        let t = self.terminal_mut(key)?;
+        t.term.custom_title = title.trim().chars().take(80).collect();
+        self.events.push(BackendEvent::Topology { host: key.host.clone() });
+        Ok(())
+    }
+
+    fn screen(&self, key: &TerminalKey) -> Option<Screen> {
+        let h = self.hosts.get(&key.host)?;
+        h.terminals.iter().find(|(_, t)| t.term.id == key.terminal).map(|(_, t)| t.screen.clone())
+    }
+
+    fn poll(&mut self, now_ms: f64) -> Vec<BackendEvent> {
+        self.now = self.now.max(now_ms);
+        let now = self.now;
+        let ids: Vec<HostId> = self.hosts.keys().cloned().collect();
+        for id in ids {
+            let (behavior, state, since, pin) = {
+                let h = &self.hosts[&id];
+                (h.behavior, h.state.clone(), h.since, h.config.cert_sha256.clone())
+            };
+            let elapsed = now - since;
+            match state {
+                ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => match behavior {
+                    Behavior::Unreachable if elapsed >= FAIL_MS => {
+                        self.set_state(&id, ConnectionState::Failed { reason: "No route to host".into() })
+                    }
+                    Behavior::BadToken if elapsed >= CONNECT_MS => self.set_state(
+                        &id,
+                        ConnectionState::Failed { reason: "The host refused this device's token".into() },
+                    ),
+                    Behavior::BadPin if elapsed >= CONNECT_MS => self.set_state(
+                        &id,
+                        ConnectionState::Failed {
+                            reason: "The host's certificate does not match the pinned fingerprint".into(),
+                        },
+                    ),
+                    Behavior::Healthy | Behavior::Flaky if elapsed >= CONNECT_MS => {
+                        if !pin.is_empty() && pin != MOCK_CERT {
+                            self.set_state(
+                                &id,
+                                ConnectionState::Failed {
+                                    reason: "The host's certificate does not match the pinned fingerprint".into(),
+                                },
+                            );
+                        } else {
+                            let h = self.hosts.get_mut(&id).expect("listed");
+                            Self::build(h, now);
+                            self.set_state(&id, ConnectionState::Connected { transport: Transport::Quic });
+                            self.events.push(BackendEvent::Topology { host: id.clone() });
+                        }
+                    }
+                    Behavior::UdpBlocked if elapsed >= CONNECT_MS * 3.0 => {
+                        self.log(&id, "QUIC handshake timed out; trying TCP+TLS");
+                        let h = self.hosts.get_mut(&id).expect("listed");
+                        Self::build(h, now);
+                        self.set_state(&id, ConnectionState::Connected { transport: Transport::Tcp });
+                        self.events.push(BackendEvent::Topology { host: id.clone() });
+                    }
+                    _ => {}
+                },
+                ConnectionState::Connected { .. } if behavior == Behavior::Flaky && elapsed >= FLAKY_UP_MS => {
+                    self.log(&id, "connection lost: idle timeout");
+                    self.set_state(&id, ConnectionState::Reconnecting { attempt: 1 });
+                }
+                _ => {}
+            }
+            // A flaky host comes back after a short gap.
+            if let ConnectionState::Reconnecting { .. } = self.hosts[&id].state {
+                if behavior == Behavior::Flaky && now - self.hosts[&id].since >= FLAKY_DOWN_MS {
+                    self.set_state(&id, ConnectionState::Connected { transport: Transport::Quic });
+                    self.log(&id, "resumed: terminals reattached");
+                }
+            }
+            // Status scripts, only while connected (a disconnected host reports nothing new).
+            if self.hosts[&id].state.is_connected() {
+                let mut changes = vec![];
+                let h = self.hosts.get_mut(&id).expect("listed");
+                for (_, t) in h.terminals.iter_mut() {
+                    let next = t.script.at(now - t.started);
+                    if next != t.term.status {
+                        changes.push((t.term.id.clone(), t.term.status, next));
+                        t.term.status = next;
+                        t.term.last_activity_ms = now;
+                    } else if next == Status::Running {
+                        t.term.last_activity_ms = now;
+                    }
+                }
+                if h.seq > h.acked {
+                    let seq = h.seq;
+                    h.acked = seq;
+                    for a in h.attached.clone() {
+                        self.events.push(BackendEvent::InputAck { key: TerminalKey::new(id.clone(), a), seq });
+                    }
+                }
+                for (tid, from, to) in changes {
+                    self.events.push(BackendEvent::StatusChanged { key: TerminalKey::new(id.clone(), tid), from, to });
+                }
+            }
+        }
+        std::mem::take(&mut self.events)
+    }
+
+    fn kind(&self) -> &'static str {
+        "mock"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_cycle_or_stop() {
+        let s = Script { steps: vec![(10.0, Status::Running), (5.0, Status::Done)], once: false };
+        assert_eq!(s.at(0.0), Status::Running);
+        assert_eq!(s.at(9.9), Status::Running);
+        assert_eq!(s.at(10.0), Status::Done);
+        assert_eq!(s.at(15.0), Status::Running);
+        let once = Script { steps: vec![(10.0, Status::Running), (1.0, Status::Done)], once: true };
+        assert_eq!(once.at(1e9), Status::Done);
+    }
+
+    #[test]
+    fn the_shell_answers_and_edits() {
+        let mut t = MockTerminal {
+            term: Terminal {
+                id: "1".into(),
+                title: String::new(),
+                custom_title: String::new(),
+                cwd: "/home/dev/x".into(),
+                program: "zsh".into(),
+                status: Status::Idle,
+                last_activity_ms: 0.0,
+                cols: 80,
+                rows: 24,
+            },
+            script: Script::fixed(Status::Idle),
+            started: 0.0,
+            screen: screen_for("zsh", "/home/dev/x", ""),
+            input: String::new(),
+            shell: true,
+        };
+        assert!(!MockBackend::type_into(&mut t, b"echo hix\x7f\r"));
+        let text = t.screen.text();
+        assert!(text.contains("echo hi\n"), "{text}");
+        assert!(text.ends_with("hi\n~/x ❯ "), "{text}");
+        assert!(!MockBackend::type_into(&mut t, b"\x1b[Apwd\r"));
+        assert!(t.screen.text().contains("/home/dev/x"));
+        MockBackend::type_into(&mut t, b"clear\r");
+        assert_eq!(t.screen.text(), "~/x ❯ ");
+        assert!(MockBackend::type_into(&mut t, b"exit\r"));
+    }
+}

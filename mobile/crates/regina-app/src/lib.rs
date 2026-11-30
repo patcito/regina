@@ -1,0 +1,18 @@
+//! Regina mobile's app state, independent of the UI toolkit: the `Backend`
+//! seam that mirrors regina-client, a mock backend, the real-client adapter,
+//! pairing and validation, settings, terminal themes, and [`core::AppCore`],
+//! which the Exact data crate (mobile/regina/data) answers the screens from.
+
+pub mod backend;
+pub mod core;
+pub mod mock;
+pub mod model;
+pub mod pairing;
+pub mod real;
+pub mod screen;
+pub mod settings;
+pub mod themes;
+
+pub use backend::{Backend, BackendError, BackendEvent};
+pub use core::AppCore;
+pub use model::{AppKind, ConnectionState, HostConfig, Status, TerminalKey};
