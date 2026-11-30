@@ -602,18 +602,23 @@ fn keys_the_link_refused_before_it_was_up_go_first_once_it_is() {
 
 /// An input method that commits without an edit of its own (the action key
 /// commits what composes, then submits; a keyboard keeps its last word
-/// marked): the held text goes before the key, never dropped.
+/// marked): the text goes before the key, never dropped, and never twice.
+/// An ASCII composition is sent as it composes (it used to be held until the
+/// key; this test asserted nothing was sent while it composed).
 #[test]
 fn a_composition_the_field_committed_in_place_goes_before_the_next_key() {
     let mut s = session(40, 4);
     let now = Instant::now();
     let z = s.field_reset().unwrap();
     s.field_input(&format!("{z}echo tapped"), true, now);
-    assert!(s.link().input().is_empty(), "nothing while it composes");
+    assert_eq!(s.link().input(), b"echo tapped", "every letter of an ASCII composition goes as it composes");
     s.key("Enter", "Enter", 0, KeyAction::Down, now);
-    assert_eq!(s.link().input(), b"echo tapped\r");
-    // Then the view writes its reset back, and typing goes on from there.
+    assert_eq!(s.link().input(), b"echo tapped\r", "the Enter alone, nothing sent twice");
+    // The keyboard ends the composition on the same text: no edit.
     s.link_mut().take();
+    s.field_input(&format!("{z}echo tapped"), false, now);
+    assert!(s.link().input().is_empty(), "the same text is no edit");
+    // Then the view writes its reset back, and typing goes on from there.
     let z = s.field_reset().expect("nothing composes any more");
     s.field_input(&format!("{z}ls"), false, now);
     assert_eq!(s.link().input(), b"ls");
@@ -659,6 +664,40 @@ fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
     s.field_input(&format!("{z}é"), false, now);
     assert_eq!(s.link().input(), "é".as_bytes(), "the commit alone, no Backspace before it");
     assert!(predicted(&s.frame()).is_empty(), "a commit is not predicted");
+}
+
+#[test]
+fn composed_keys_are_predicted_at_once_at_a_proven_prompt() {
+    // At a prompt with 350 ms RTT, a composition used to sit in the field
+    // until its space: the host saw a word's keys one word late, and nothing
+    // was drawn (the field is invisible). A composing key is a typed key now:
+    // it is on the wire at once, and drawn at once, with no echo needed.
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    data(&mut s, b"$ ", now);
+    pty(&mut s, RAW, 0, now);
+    // Prove the line: two keys echoed.
+    for (i, k) in ["a", "b"].iter().enumerate() {
+        s.text(k, now);
+        data(&mut s, k.as_bytes(), now);
+        pty(&mut s, RAW, i as u64 + 1, now);
+    }
+    s.link_mut().take();
+    // Gboard composes "cde": each composing value is one key, and no echo of
+    // it ever arrives here.
+    let mut native = s.field_reset().expect("nothing composes");
+    for (i, k) in ["c", "d", "e"].iter().enumerate() {
+        native.push_str(k);
+        s.field_input(&native, true, now);
+        assert_eq!(s.link().input(), k.as_bytes(), "key {k}: sent as it composes");
+        s.link_mut().take();
+        let col = 4 + i as u16;
+        let f = s.frame();
+        assert_eq!(f.cell(col, 0).unwrap().text, *k, "key {k}: in the frame before any echo");
+        let shown: Vec<(u16, u16, String)> =
+            (0..=i as u16).map(|n| (4 + n, 0, ["c", "d", "e"][n as usize].to_string())).collect();
+        assert_eq!(predicted(&f), shown, "key {k}: every composing key since is drawn");
+    }
 }
 
 #[test]

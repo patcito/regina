@@ -626,8 +626,9 @@ impl<L: Link> TerminalSession<L> {
         let was = self.field.preedit().to_string();
         let edits = self.field.input(value, composing);
         let mut changed = if was != self.field.preedit() { self.bump() } else { Changed::default() };
-        if composing && self.predictor.is_showing() {
-            // IME composition ends prediction, as on the desktop.
+        if self.field.composing() && self.predictor.is_showing() {
+            // A HELD composition ends prediction, as on the desktop. A live one
+            // went through `text` as typed keys, and predicts as they do.
             self.predictor.invalidate();
             changed = changed.or(self.bump());
         }
