@@ -94,7 +94,8 @@ impl Link for Loopback {
 
 enum Conn {
     Preview,
-    Remote,
+    /// A connection's attachment; the tag names the connection (0: any).
+    Remote(u64),
     /// The screens' backend (regina-app's AppCore): see [`mirror`].
     Core { sent: std::sync::Arc<Mutex<Vec<ToCore>>>, painted: Vec<u8> },
     /// A paired host's terminal, before the canvas reported its size (the
@@ -183,11 +184,16 @@ fn loopback(lb: &Mutex<Loopback>) -> std::sync::MutexGuard<'_, Loopback> {
 
 /// Attaches `key` to a connection: the session the canvas draws from now on.
 pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), String> {
+    attach_on(key, cols, rows, link, 0)
+}
+
+/// [`attach`], on the connection `tag` names ([`connection`] answers it later).
+pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> Result<(), String> {
     let mut r = registry();
     let settings = r.settings.clone();
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote, size: (cols, rows), reported: true });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true });
     Ok(())
 }
 
@@ -285,6 +291,9 @@ pub struct View {
     pub preview: bool,
     /// Bumps with every change.
     pub generation: f64,
+    /// What the view writes back into the input field (regina-terminal's
+    /// `field`): a sentinel, or "" while an input method composes.
+    pub reset: String,
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
@@ -302,6 +311,9 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
     let now = Instant::now();
+    // Keys typed before the attachment was up (its answer was on its way) go
+    // out as soon as it takes them, ahead of anything typed now.
+    entry.session.flush_input();
     let out = f(&mut entry.session, now);
     // The preview's echo, drawn at once.
     if let Some(lb) = preview {
@@ -328,6 +340,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         predicting: frame.mode(modes::PREDICTING),
         preview: matches!(entry.conn, Conn::Preview),
         generation: s.generation() as f64,
+        reset: s.field_reset().unwrap_or_default(),
     };
     Ok((out, view))
 }
@@ -376,6 +389,33 @@ pub fn is_local(key: &str) -> bool {
         None => true,
         Some(e) => matches!(e.conn, Conn::Preview | Conn::Waiting),
     }
+}
+
+/// The connection `key`'s session is attached on ([`attach_on`]'s tag), or
+/// `None` when it is not attached to one.
+pub fn connection(key: &str) -> Option<u64> {
+    match registry().sessions.get(key)?.conn {
+        Conn::Remote(tag) => Some(tag),
+        _ => None,
+    }
+}
+
+/// The text rows of `key`'s screen down to its last written one, for the
+/// switcher's thumbnail: only a session attached to a connection, never a
+/// preview made up for a key nothing attached. A paired host's screen is the
+/// VT engine's, here, and nowhere in the screens' backend.
+pub fn screen_rows(key: &str) -> Option<Vec<String>> {
+    let mut r = registry();
+    let e = r.sessions.get_mut(key)?;
+    if !matches!(e.conn, Conn::Remote(_)) {
+        return None;
+    }
+    let f = e.session.frame();
+    let mut rows: Vec<String> = (0..f.rows).map(|row| f.row_text(row).trim_end().to_string()).collect();
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    Some(rows)
 }
 
 /// The frame of `key`.
@@ -484,6 +524,13 @@ pub fn paste(key: &str, text: &str) -> Result<View, String> {
 mod tests {
     use super::*;
 
+    /// Text typed into the field as the view has it: on top of the sentinel
+    /// the last answer asked the view to write back.
+    fn typed(key: &str, text: &str) -> Result<View, String> {
+        let z = frame(key)?.reset;
+        field(key, &format!("{z}{text}"), false)
+    }
+
     #[test]
     fn the_preview_echoes_typing_through_the_whole_path() {
         let key = "test-preview";
@@ -493,20 +540,19 @@ mod tests {
         assert!(f.row_text(0).starts_with("Regina local preview"));
         // The canvas sizes the grid; the field types; the bar sends Enter.
         message(key, "size 40 10 20 40").unwrap();
-        let z = regina_terminal::field::SENTINEL;
-        field(key, &format!("{z}ls"), false).unwrap();
+        typed(key, "ls").unwrap();
         let v = accessory(key, "tab").unwrap();
         let f = regina_terminal::regina_frame::Frame::decode(&v.frame).unwrap();
         assert_eq!((f.cols, f.rows), (40, 10));
         let rows: Vec<String> = (0..f.rows).map(|r| f.row_text(r)).collect();
         let at = rows.iter().position(|r| r.ends_with("$ ls")).unwrap_or_else(|| panic!("{rows:?}"));
-        field(key, &format!("{z}\n"), false).unwrap();
+        typed(key, "\n").unwrap();
         let v = frame(key).unwrap();
         let f = regina_terminal::regina_frame::Frame::decode(&v.frame).unwrap();
         assert_eq!(f.row_text(at as u16 + 1), "ls: not connected to a host");
         // Ctrl from the bar latches, then lets go.
         assert!(accessory(key, "ctrl").unwrap().ctrl);
-        assert!(!field(key, &format!("{z}c"), false).unwrap().ctrl);
+        assert!(!typed(key, "c").unwrap().ctrl);
         assert!(accessory(key, "nope").is_err());
         // A chord from the field: Ctrl+C reaches the preview as ^C.
         let v = self::key(key, "KeyC", "c", 2).unwrap();
@@ -522,16 +568,15 @@ mod tests {
     #[test]
     fn ctrl_follows_the_screens_release_setting() {
         let key = "test-modifier";
-        let z = regina_terminal::field::SENTINEL;
         // Releases after one key.
         assert!(modifier(key, "ctrl", false).unwrap().ctrl);
-        assert!(!field(key, &format!("{z}c"), false).unwrap().ctrl);
+        assert!(!typed(key, "c").unwrap().ctrl);
         // A tap on a latched Ctrl lets it go.
         assert!(modifier(key, "ctrl", false).unwrap().ctrl);
         assert!(!modifier(key, "ctrl", false).unwrap().ctrl);
         // Kept until tapped again.
         assert!(modifier(key, "ctrl", true).unwrap().ctrl);
-        assert!(field(key, &format!("{z}c"), false).unwrap().ctrl);
+        assert!(typed(key, "c").unwrap().ctrl);
         assert!(!modifier(key, "ctrl", true).unwrap().ctrl);
         // Alt, and an ordinary key.
         assert!(modifier(key, "alt", false).unwrap().alt);

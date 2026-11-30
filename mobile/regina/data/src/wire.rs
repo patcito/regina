@@ -151,11 +151,11 @@ impl ClientPort for Wire {
     fn history(&self, conn: Connection) -> Vec<String> {
         self.with(|net| net.client(conn))
             .map(|c| {
-                c.history()
-                    .into_iter()
-                    .map(|e| format!("{} {:?}", e.at_ms, e.event))
-                    .take(200)
-                    .collect()
+                // The newest 200: the backend logs what follows the last line
+                // it logged, so the oldest ones would freeze the log.
+                let all = c.history();
+                let from = all.len().saturating_sub(200);
+                all[from..].iter().map(|e| format!("{} {:?}", e.at_ms, e.event)).collect()
             })
             .unwrap_or_default()
     }

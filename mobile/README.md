@@ -411,7 +411,13 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   Kitty keyboard protocol with event reporting). The soft keyboard types
   into a field holding a zero-width sentinel (`field.rs`): each edit becomes
   keys (Backspace always has something to delete), an input method's
-  composition shows at the cursor and is sent whole on commit. Keys the
+  composition shows at the cursor and is sent whole on commit. Each edit is
+  diffed against what the field holds, not against the sentinel: Exact
+  drops the view's write-back when the next key arrives first, so the field
+  can still hold typed text. The view writes back the sentinel each answer
+  asks for (`TermFrame.reset`), alternating between U+200B and U+2060, so a
+  value says whether the last write-back landed. The accessory bar's
+  buttons keep the field focused (`retainFocus`). Keys the
   field hears with no text of their own (Enter, arrows, a chord) and a
   hardware keyboard's keys on the canvas are sent as keys. The accessory
   bar (Esc, Tab, sticky Ctrl and Alt: one tap for the next key, two to
@@ -668,7 +674,7 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
 
 `mobile/tests/run.sh app` runs regina-app's unit and scenario tests (plain
 `cargo test`); `contract` compiles the view and runs the data crate's tests
-(the screens', the terminal canvas's and net.rs's); `gpu` the GPU module's;
+(the screens' and the terminal canvas's); `gpu` the GPU module's;
 `screens` builds the Linux host, runs `app.test.contract` on it headless
 (every screen and flow, Demo Mode) and writes 34 screenshots (17 screens,
 light and dark) to `regina/.exact/shots` with `regina/tools/screenshots.sh`.

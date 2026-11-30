@@ -350,6 +350,7 @@ fn placeholder(source: &str) -> Option<Value> {
             alert_title: String::new(),
             alert_body: String::new(),
             alert_url: String::new(),
+            created: String::new(),
         }
         .to_value(),
         "hosts" | "diagnostics" | "logs" => Value::list(vec![]),
@@ -380,9 +381,20 @@ fn placeholder(source: &str) -> Option<Value> {
 }
 
 impl Regina {
+    /// Answers a live source or a mutation once the hosts are loaded, then
+    /// hands the attached terminals' streams to their sessions: a tick on any
+    /// screen (home, the switcher) drains the network, and what it drained
+    /// is drawn into the canvas's sessions at once, whether or not the
+    /// terminal screen is open, so no output waits or is lost.
+    fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        let answer = self.live_source(store, source, args);
+        self.pump_terminals();
+        answer
+    }
+
     /// Answers a live source or a mutation once the hosts are loaded. `now`
     /// is the request's clock where it has one.
-    fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+    fn live_source(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let core = &mut self.core;
         let value = match source {
             "home" => {
@@ -456,6 +468,7 @@ impl Regina {
                     alert_title: alert.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
                     alert_body: alert.as_ref().map(|a| a.body.clone()).unwrap_or_default(),
                     alert_url: alert.map(|a| a.url).unwrap_or_default(),
+                    created: core.created().to_string(),
                 }
                 .to_value()
             }
@@ -497,6 +510,18 @@ impl Regina {
                 let mut cards: Vec<_> = v.cards;
                 // The person's order first (Move Earlier/Later), new terminals after, as the core lists them.
                 cards.sort_by_key(|c| order.iter().position(|k| k == &c.key).unwrap_or(usize::MAX));
+                // A paired host's terminal has no screen in the backend (the
+                // mock's do): its card shows the canvas session's rows.
+                for c in cards.iter_mut().filter(|c| c.screen.lines.is_empty()) {
+                    if let Some(rows) = terminal::screen_rows(&c.key) {
+                        c.screen = Screen {
+                            cols: rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as u16,
+                            rows: rows.len() as u16,
+                            lines: rows.into_iter().map(|t| vec![regina_app::screen::Run::plain(t)]).collect(),
+                            cursor: None,
+                        };
+                    }
+                }
                 Switcher {
                     host: v.host,
                     host_name: v.host_name,
@@ -740,6 +765,7 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         preview: v.preview,
         generation: v.generation,
         open: open.unwrap_or_default(),
+        reset: v.reset,
     }
     .to_value()
 }
@@ -874,15 +900,24 @@ impl Regina {
             if !view.connected {
                 return;
             }
-            if !terminal::is_local(key) {
-                return;
+            let Some(conn) = self.wire.connection(&tk.host) else { return };
+            match terminal::connection(key) {
+                // Attached on the connection the host runs on now: its stream
+                // (and the client's own resume after a loss) carries it.
+                Some(on) if on == conn => return,
+                // Attached on a connection that was hung up (the person's
+                // Disconnect then Connect, Demo Mode on and off): the link
+                // would write to nothing for good. Attach again, on this one.
+                Some(_) => {}
+                None if !terminal::is_local(key) => return,
+                None => {}
             }
             // A paired host's terminal: the session waits for the canvas's
             // size, then attaches at it (never at a guessed one).
             match terminal::size(key) {
                 Some((cols, rows)) => {
                     if let Some(link) = self.wire.link(&tk.host, &tk.terminal) {
-                        if terminal::attach(key, cols, rows, Box::new(link)).is_ok() {
+                        if terminal::attach_on(key, cols, rows, Box::new(link), conn).is_ok() {
                             _ = self.core.attach(key, cols, rows);
                         }
                     }
@@ -1024,9 +1059,11 @@ impl DataSource for Regina {
             // the transport's own secret moves here, then the old one goes.
             if !self.migrated {
                 self.migrated = true;
-                if let Some(legacy) = store.get(LEGACY_SECRET) {
-                    let hosts: Vec<LegacyHost> = serde_json::from_str::<Vec<regina_client::Host>>(legacy)
-                        .unwrap_or_default()
+                // An unreadable one is left as it is (never written, never
+                // read again): nothing in it could be moved.
+                let parsed = store.get(LEGACY_SECRET).and_then(|s| serde_json::from_str::<Vec<regina_client::Host>>(s).ok());
+                if let Some(legacy) = parsed {
+                    let hosts: Vec<LegacyHost> = legacy
                         .into_iter()
                         .map(|h| LegacyHost {
                             name: h.name,
@@ -1037,11 +1074,13 @@ impl DataSource for Regina {
                             core_id: h.core_id,
                         })
                         .collect();
-                    if self.core.import_legacy(&hosts) > 0 {
-                        // The old secret goes once the new one holds the hosts
-                        // (persist); a failed write keeps it for the next launch.
-                        self.legacy_forget = true;
-                    }
+                    self.core.import_legacy(&hosts);
+                    // The old secret goes once the one store is written
+                    // (persist), even when every host in it was already
+                    // paired here: its tokens must not outlive the move. A
+                    // failed write keeps it for the next launch.
+                    self.legacy_forget = true;
+                    self.core.secrets_dirty = true;
                 }
             }
         }

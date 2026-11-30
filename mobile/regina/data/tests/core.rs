@@ -126,6 +126,9 @@ struct App {
     store: Store,
     /// Storage operations completed, in order.
     writes: Vec<String>,
+    /// What the view would hold in the terminal's input field: the sentinel
+    /// the last terminal answer asked it to write back (`TermFrame.reset`).
+    field: String,
 }
 
 impl App {
@@ -133,7 +136,7 @@ impl App {
         // A desktop development run: the canvas's frame answers here too.
         std::env::set_var("REGINA_NET_ON_HOST", "1");
         let grants = Regina::default().grants().to_string();
-        App { r: Regina::default(), store: Store::new(&grants, seed), writes: Vec::new() }
+        App { r: Regina::default(), store: Store::new(&grants, seed), writes: Vec::new(), field: SENTINEL.to_string() }
     }
 
     /// A first launch: no hosts file, no secrets.
@@ -145,7 +148,16 @@ impl App {
         let mut answer = self.r.answer(&mut self.store, source, args).unwrap();
         for _ in 0..8 {
             match answer {
-                Answer::Now(v) => return v,
+                Answer::Now(v) => {
+                    if source.starts_with("terminal") && source != "terminal" {
+                        if let Value::Record(items) = &v {
+                            if let Some(r) = items.get(10).and_then(Value::as_str).filter(|r| !r.is_empty()) {
+                                self.field = r.to_string();
+                            }
+                        }
+                    }
+                    return v;
+                }
                 Answer::Later(_) => {
                     // The file does not exist on a first launch; every write lands.
                     let outcome = if source == "home" || source == "hosts" || source == "diagnostics" {
@@ -163,6 +175,12 @@ impl App {
             }
         }
         panic!("{source} kept answering later");
+    }
+
+    /// Text typed into the terminal's input field, on top of what the view holds.
+    fn type_text(&mut self, key: &str, text: &str) -> Value {
+        let value = format!("{}{text}", self.field);
+        self.ask("terminalField", &[s(key), s(&value), Value::Bool(false)])
     }
 
     fn home(&mut self, now: f64) -> Value {
@@ -258,26 +276,78 @@ fn pair_connect_create_a_terminal_type_and_see_the_output() {
     assert_eq!(text(field(&after, 11)), "", "nothing pending once attached");
 
     // Typing reaches the core's shell, and what it prints is on the canvas.
-    app.ask("terminalField", &[s(&key), s(&format!("{SENTINEL}echo core-$((6*7))")), Value::Bool(false)]);
+    app.type_text(&key, "echo core-$((6*7))");
     app.ask("terminalKey", &[s(&key), s("Enter"), s("Enter"), Value::Bool(false), Value::Bool(false), Value::Bool(false), Value::Bool(false)]);
     until("the shell's output", || {
         let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
         frame_rows(&frame).iter().any(|l| l.trim_end() == "core-42").then_some(())
     });
 
+    // The switcher's card shows that screen too (BUG-08: it was empty for a
+    // paired host's terminal).
+    let sw = app.ask("switcher", &[s(&host), Value::Number(now()), Value::Bool(false), s("graphite"), Value::list(vec![])]);
+    let card_text: Vec<String> = list(field(&sw, 3))
+        .into_iter()
+        .filter(|c| text(field(c, 0)) == key)
+        .flat_map(|c| list(field(&c, 8)))
+        .map(|line| list(field(&line, 1)).iter().map(|span| text(field(span, 1))).collect::<String>())
+        .collect();
+    assert!(card_text.iter().any(|l| l.trim_end() == "core-42"), "the card shows the screen: {card_text:?}");
+
     // The canvas's resize is the PTY's size, and the core agrees.
     app.ask("terminalMessage", &[s(&key), s("size 60 20 8 16")]);
-    app.ask("terminalField", &[s(&key), s(&format!("{SENTINEL}stty size\n")), Value::Bool(false)]);
+    app.type_text(&key, "stty size\n");
     until("the resized shell", || {
         let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
         frame_rows(&frame).iter().any(|l| l.trim_end() == "20 60").then_some(())
     });
 
+    // A word typed in two edits, the view writing back the sentinel each
+    // answer asks for (the other one each time): one line, nothing erased.
+    let before = app.field.clone();
+    app.type_text(&key, "echo par");
+    assert_ne!(app.field, before, "the answer asks for the other sentinel");
+    app.type_text(&key, "tial\n");
+    until("a word typed in two edits", || {
+        let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        frame_rows(&frame).iter().any(|l| l.trim_end() == "partial").then_some(())
+    });
+
+    // A fast keyboard: the view's resets never land between the keys, so the
+    // field holds the whole word each time (BUG-02). The shell gets it once.
+    let base = app.field.clone();
+    let mut word = String::new();
+    for ch in "echo $((40+2))fast".chars() {
+        word.push(ch);
+        app.ask("terminalField", &[s(&key), s(&format!("{base}{word}")), Value::Bool(false)]);
+    }
+    app.ask("terminalKey", &[s(&key), s("Enter"), s("Enter"), Value::Bool(false), Value::Bool(false), Value::Bool(false), Value::Bool(false)]);
+    until("each key once", || {
+        let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        frame_rows(&frame).iter().any(|l| l.trim_end() == "42fast").then_some(())
+    });
+
     // A full-screen program and colours come through as the VT engine draws them.
-    app.ask("terminalField", &[s(&key), s(&format!("{SENTINEL}printf '\\033[31mred\\033[0m\\n'\n")), Value::Bool(false)]);
+    app.type_text(&key, "printf '\\033[31mred\\033[0m\\n'\n");
     until("coloured output", || {
         let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
         frame_rows(&frame).iter().any(|l| l.trim_end() == "red").then_some(())
+    });
+
+    // Disconnect and connect again: a new connection, and the open terminal
+    // attaches on it (its old link wrote to a connection that was hung up).
+    app.ask("disconnectHost", &[s(&host), Value::Bool(false)]);
+    until("offline", || (App::host_state(&app.home(now())) != "online").then_some(()));
+    app.ask("connectHost", &[s(&host), Value::Bool(false)]);
+    until("online again", || (App::host_state(&app.home(now())) == "online").then_some(()));
+    until("attached again", || {
+        app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        app.r.core().terminal(&key).echo_channel.then_some(())
+    });
+    app.type_text(&key, "echo again-$((3*3))\n");
+    until("typing after the reconnect", || {
+        let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        frame_rows(&frame).iter().any(|l| l.trim_end() == "again-9").then_some(())
     });
 
     // Close it: the list no longer has it.
@@ -347,4 +417,34 @@ fn the_old_secret_is_folded_into_the_one_store() {
     assert!(app.store.get("regina.hosts").is_none(), "the old secret is gone");
     // The one store's list is what `home` shows.
     assert_eq!(App::host_id(&home), text(field(&hosts[0], 0)));
+}
+
+#[test]
+fn an_old_secret_with_nothing_left_to_move_still_goes() {
+    // Every host in the old store is unusable here (no pin: the client never
+    // dials one) or already paired: nothing is added, and its tokens must not
+    // stay behind in the old secret anyway.
+    let host = regina_client::Host {
+        name: "No pin".into(),
+        address: "127.0.0.1:4443".into(),
+        tcp_address: None,
+        cert_pin: String::new(),
+        token: "a-token-whose-host-has-no-pin".into(),
+        core_id: None,
+    };
+    let legacy = serde_json::to_vec(&vec![host]).unwrap();
+    let mut app = App::new(vec![("regina.hosts".to_string(), legacy)]);
+    app.home(now());
+    assert!(app.store.get("regina.hosts").is_none(), "the old secret is gone");
+    let secrets = app.store.get("regina-hosts").unwrap_or_default().to_string();
+    assert!(!secrets.contains("a-token-whose-host-has-no-pin"), "{secrets}");
+    let rows = app.ask("hosts", &[Value::Number(now()), Value::Bool(false)]);
+    assert!(list(&rows).is_empty(), "a host without its pin is not kept: {rows:?}");
+}
+
+#[test]
+fn an_unreadable_old_secret_is_left_alone() {
+    let mut app = App::new(vec![("regina.hosts".to_string(), b"not json".to_vec())]);
+    app.home(now());
+    assert_eq!(app.store.get("regina.hosts"), Some("not json"));
 }
