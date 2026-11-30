@@ -1,5 +1,13 @@
 # Herdr changelog
 
+## [0.1.29] - 2026-11-30
+
+### Changed
+- **Regina has its new logo as the app icon.** On Arch and Omarchy the app now installs as regina.desktop with the regina icon, so launchers, the dock and alt-tab show one Regina entry that matches the window. The old herdr-app entry and icons are removed.
+
+### New
+- **Claude Code and Codex come back where you left them.** A small hook in scripts/agent-resume lets a kept terminal reopen a lost claude or codex session with its resume command, in the same folder. See scripts/agent-resume/README.md to install it.
+
 ## [0.1.28] - 2026-11-30
 
 ### New
