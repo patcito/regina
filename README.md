@@ -35,6 +35,7 @@
   - Active PTYs stream on a dedicated fast-path reader thread; after 2s idle, the PTY fd parks in a single shared `PtyIdleReactor` (`epoll` on Linux, `kqueue` on macOS/BSD) freeing the OS thread until bytes arrive. Failed handoffs preserve `PtyIo` ownership and fall back cleanly to active streaming reads.
 - **Opt-in OSC 7577 resume ruleset (`core/crates/herdr-core/src/{config.rs,kept.rs,terminals.rs}`)**:
   - Configurable `[[resume_rules]]` in `config.toml` matching `program`, `path`, `cwd_prefix`, and `args_contains` (preserving the last foreground argv on terminal loss). First matching rule wins; unmatched authenticated OSC 7577 records retain legacy allow behavior unless you append a final `{ allow = false }` catch-all rule.
+  - Claude Code and Codex resume on their session after a lost terminal through `scripts/agent-resume` (a SessionStart and UserPromptSubmit hook that sends OSC 7577 with `claude --resume <id>` or `codex resume <id>`, keeping only known flags). See [scripts/agent-resume/README.md](scripts/agent-resume/README.md).
 
 ## Repository Layout
 

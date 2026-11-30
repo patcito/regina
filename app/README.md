@@ -60,6 +60,7 @@ The window arranges terminals. The core runs them.
 Closing the window leaves them running; closing a pane or tab ends its terminals.
 After a reboot or core crash, kept panes come back in their last folders.
 A program that tells the terminal how to resume it ([OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume), pi does) starts again there; other panes get a fresh shell.
+Claude Code and Codex come back on their session once [their hook](../scripts/agent-resume/README.md) is installed.
 
 ## Work on another machine
 
