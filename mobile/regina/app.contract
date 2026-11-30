@@ -39,6 +39,12 @@ shape Time
   epochAtZero: number
   utcOffset: number
 
+// The device fact that says whether the software keyboard is up: the IME's
+// inset (data none; exactViewport answers it). 0 with no keyboard, so the
+// terminal's keyboard button reads it to draw its latch.
+shape Viewport
+  keyboardHeight: number
+
 shape Row
   key: string
   title: string
@@ -324,6 +330,10 @@ component Regina
   derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
   derive openLink = match termSent { case some(r) => r.open, case none => "" }
   derive fieldReset = match termSent { case some(r) => r.reset, case none => "" }
+  derive fieldRestock = match termSent { case some(r) => r.restock, case none => "" }
+  // The software keyboard is up when the device says it covers part of the
+  // screen: the terminal's keyboard button draws its latch from this.
+  derive keyboardUp = keypad.keyboardHeight >= 120
   // The accessory bar's latches: the frame's on a phone, the last reply's where
   // no frame is drawn (the headless Linux host).
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
@@ -602,9 +612,14 @@ component Regina
   action onCanvas(t: string)
     if t.startsWith("font ")
       fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
+    // The terminal has no visible field to tap: a tap on the grid focuses the
+    // invisible one, which is what brings the soft keyboard up (Exact hands
+    // Android keys only to a focused field).
+    if t.startsWith("tap ")
+      focus("term-input")
     send termSent = terminalMessage(termKey, t)
   // The field is written back after each answer (`afterTerm`), with the
-  // sentinel the session asks for: Exact drops a value that does not answer
+  // sentinels the session asks for: Exact drops a value that does not answer
   // the field's newest edit, and the session tells which one the field holds
   // by the sentinel in it (regina-terminal's field.rs). A composition stays.
   action fieldEdited(v: string, e: InputEvent)
@@ -633,8 +648,25 @@ component Regina
   action afterTerm
     if fieldReset != ""
       field = fieldReset
+    // A phone can leave the field with no sentinel at all — a Backspace
+    // deletes the last one and the value above never lands on Android — and an
+    // empty field gives the soft keyboard nothing to delete, so every later
+    // Backspace is lost (regina-terminal's field.rs, `restock`). A command
+    // lands where a value does not: `setRangeText` writes the stock back.
+    if fieldRestock != "" and fieldRestock != restocked
+      restocked = fieldRestock
+      setRangeText("term-input", fieldRestock, 0, 1000000, "end")
+    if fieldRestock == ""
+      restocked = ""
     if openLink != ""
       openURL(openLink)
+  // The keyboard button: down it puts the soft keyboard away, up it brings it
+  // back by focusing the invisible field (which is the only way to ask).
+  action toggleKeyboard
+    if keyboardUp
+      blur("term-input")
+    else
+      focus("term-input")
   action copySelection
     copyText(tframe.selection)
     toast = "Copied"
@@ -856,11 +888,17 @@ component Regina
                     text "Retry"
               if term.pending != ""
                 text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
-              // The app is portrait only (app.json `orientation`): the field
-              // and, under it, the keys stack below the canvas.
-              column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
-                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
+              // The app is portrait only (app.json `orientation`): the keys
+              // pill sits under the canvas, and the keyboard button beside it.
+              // The input field is invisible and takes no row at all: text goes
+              // straight into the terminal, as in a desktop terminal (the field
+              // exists only to hold the soft keyboard, which Exact hands no raw
+              // keys; data/src/terminal.rs, regina-terminal's field.rs).
+              column position="relative" padding="0 12px 8px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
+                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) position="absolute" left=0 bottom=0 width=1 height=1 opacity=0 caret-color="transparent" color="transparent" background-color="transparent" border-width=0 padding=0 font-size=1 testId="terminal-input"
                 row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                  button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
+                    image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
                   for k in accessoryKeys key=k
                     if keySymbol(k) != ""
                       button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
