@@ -1,0 +1,55 @@
+// The terminal canvas slot. Lane B (branch mobile/p1-terminal) supplies the
+// real canvas: libghostty-vt's grid drawn on the GPU, selection, scrollback,
+// the input encoder and the echo-prediction overlay. Until it lands this
+// component draws the same props as rows of styled text, which is what the
+// terminal screen, the theme preview and the tests use. Its props are the
+// interface: keep them when replacing the body.
+//
+//   terminalKey   `host~terminal`, the session the canvas attaches to ("preview": none)
+//   lines         rows of styled runs (colours already resolved against the theme)
+//   background, foreground, cursor     the theme's colours
+//   cursorCol, cursorRow               the cursor's cell (-1: hidden)
+//   fontFamily, fontSize, lineHeight   Settings › Terminal
+//   cursorShape   "block" | "bar" | "underline"; cursorBlink
+//   echoPrediction, predictionUnderline  Settings › Terminal (only when the host has regina_echo)
+//   scrollbackLines   lines of history to keep (Settings › Terminal; 0: none, the theme preview)
+//   bellHaptic        a BEL in the output plays a haptic
+
+shape Span
+  col: number
+  text: string
+  fg: string
+  bg: string
+  bold: bool
+  underline: bool
+
+shape Line
+  row: number
+  spans: Span[]
+
+component TerminalCanvas
+  props
+    terminalKey: string
+    lines: Line[]
+    background: string
+    foreground: string
+    cursor: string
+    cursorCol: number
+    cursorRow: number
+    fontFamily: string
+    fontSize: number
+    lineHeight: number
+    cursorShape: string
+    cursorBlink: bool
+    echoPrediction: bool
+    predictionUnderline: bool
+    scrollbackLines: number
+    bellHaptic: bool
+  view
+    scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+      for l in lines key=l.row
+        row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
+          for sp in l.spans key=sp.col
+            text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
+          if l.row == cursorRow
+            view width=(cursorShape == "bar" ? 2 : fontSize * 0.6) height=(cursorShape == "underline" ? 2 : fontSize * lineHeight) align-self=(cursorShape == "underline" ? "flex-end" : "auto") background-color=cursor opacity=0.8 aria-hidden=true testId=`cursor-${terminalKey}`
