@@ -212,3 +212,37 @@ impl Link for RecordingLink {
         self.next_seq = 1;
     }
 }
+
+/// A boxed link (`Box<dyn Link + Send>`, the data crate's), as the link it holds.
+impl<L: Link + ?Sized> Link for Box<L> {
+    fn supports_echo(&self) -> bool {
+        (**self).supports_echo()
+    }
+    fn send_input(&mut self, bytes: &[u8]) -> Result<u64, LinkDown> {
+        (**self).send_input(bytes)
+    }
+    fn send_automatic(&mut self, bytes: &[u8]) {
+        (**self).send_automatic(bytes)
+    }
+    fn resize(&mut self, cols: u16, rows: u16) {
+        (**self).resize(cols, rows)
+    }
+    fn focus(&mut self, focused: bool) {
+        (**self).focus(focused)
+    }
+    fn supports_complete(&self) -> bool {
+        (**self).supports_complete()
+    }
+    fn facts(&mut self, facts: &serde_json::Value) {
+        (**self).facts(facts)
+    }
+    fn credit(&mut self, bytes: usize) {
+        (**self).credit(bytes)
+    }
+    fn request_listing(&mut self, dir: &str, generation: u64) {
+        (**self).request_listing(dir, generation)
+    }
+    fn new_attachment(&mut self) {
+        (**self).new_attachment()
+    }
+}
