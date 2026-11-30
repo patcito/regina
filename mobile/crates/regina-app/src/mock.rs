@@ -37,6 +37,7 @@ pub fn demo_hosts() -> Vec<HostConfig> {
         port: 4433,
         cert_sha256: MOCK_CERT.into(),
         token: "demo".into(),
+        tcp_address: String::new(),
     };
     vec![
         host("demostudio", "Studio", "studio.local"),

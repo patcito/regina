@@ -254,3 +254,22 @@ mod tests {
         assert_eq!(t.resolve(Color::Rgb(0x0a0b0c), true), "#0a0b0c");
     }
 }
+
+/// What the Themes page previews: a short session using every ANSI colour.
+pub fn preview_screen() -> crate::screen::Screen {
+    use crate::screen::Run;
+    let lines = vec![
+        vec![Run::fg("~/regina ", 4).bold(), Run::fg("main ", 5), Run::fg("❯ ", 2), Run::plain("git diff --stat")],
+        vec![Run::plain(" core/src/quic/client.rs | "), Run::plain("12 "), Run::fg("++++++++", 2), Run::fg("----", 1)],
+        vec![Run::plain(" mobile/DESIGN.md        |  4 "), Run::fg("+++", 2), Run::fg("-", 1)],
+        vec![Run::plain(" 2 files changed").dim()],
+        vec![Run::fg("~/regina ", 4).bold(), Run::fg("main ", 5), Run::fg("❯ ", 2), Run::plain("cargo test")],
+        vec![Run::fg("   Compiling ", 2).bold(), Run::plain("regina-app v0.0.0")],
+        vec![Run::plain("test result: "), Run::fg("ok", 2), Run::plain(". 33 passed; "), Run::fg("0 failed", 1)],
+        vec![Run::fg("warning", 3).bold(), Run::plain(": unused variable "), Run::fg("`tick`", 6)],
+        (0..8).map(|i| Run::plain("  ").on(i)).collect(),
+        (8..16).map(|i| Run::plain("  ").on(i)).collect(),
+        vec![Run::fg("~/regina ", 4).bold(), Run::fg("main ", 5), Run::fg("❯ ", 2)],
+    ];
+    crate::screen::Screen { cols: 48, rows: lines.len() as u16, cursor: Some((17, 10)), lines }
+}

@@ -51,6 +51,9 @@ pub struct HostConfig {
     pub cert_sha256: String,
     /// The bearer token (`quic_auth_token` or a per-client key).
     pub token: String,
+    /// The pinned TLS-over-TCP fallback `host:port`, when the core has one.
+    #[serde(default)]
+    pub tcp_address: String,
 }
 
 impl HostConfig {
@@ -512,6 +515,7 @@ mod tests {
             port: 4433,
             cert_sha256: String::new(),
             token: String::new(),
+            tcp_address: String::new(),
         };
         assert_eq!(c.endpoint(), "studio.local:4433");
         c.address = "fe80::1".into();

@@ -1,18 +1,22 @@
 //! Pairing: the `regina://pair` payload a core shows as a QR code (and opens
 //! as a deep link), and the manual form's validation.
 //!
-//! The payload is a URL whose query carries the dial:
+//! The payload is a URL whose query carries the dial. regina-client (Lane A)
+//! owns the format and its parser, `regina_client::pairing::parse`, which also
+//! checks the code's `mac` (HMAC-SHA256 over the other fields) and its
+//! expiry; [`PayloadParser`] is the seam that parser plugs into. Until it is
+//! linked, [`QueryParser`] reads the same fields without the HMAC check:
 //!
 //! ```text
-//! regina://pair?v=1&host=studio.local&port=4433&fp=<sha256 hex>&token=<token>&name=Studio
+//! regina://pair?v=1&n=<name>&id=<core id>&q=<host:port>&t=<host:port>
+//!              &pin=<sha256 hex>&s=<one-time secret>&exp=<unix seconds>&mac=<tag>
 //! ```
 //!
-//! `addr=host:port` may replace `host` and `port`; `fp` may be written
-//! `sha256:<hex>` or with colons, as herdr-core's `parse_fingerprint` takes it;
-//! `secret` in place of `token` is a short-lived pairing secret the core trades
-//! for a per-device token on first connection. Lane A's `regina-client` owns the
-//! payload format; [`PayloadParser`] is the seam its parser plugs into, and
-//! [`QueryParser`] reads the format above until then.
+//! `q` (QUIC) and `t` (TLS over TCP) may repeat, best first: the first of each
+//! is kept. `tok` replaces `s` for a long-lived token. Spelled-out names are
+//! accepted too (`name`, `addr` or `host` with `port`, `fp`, `token`,
+//! `secret`), for a code typed or linked by hand; `pin` and `fp` take
+//! `sha256:<hex>` or colons, as herdr-core's `parse_fingerprint` does.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +31,12 @@ pub struct PairingInfo {
     pub name: String,
     /// The token is a short-lived pairing secret rather than a long-lived key.
     pub one_time: bool,
+    /// The TLS-over-TCP fallback `host:port`, when the code names one.
+    pub tcp_address: String,
+    /// The core's permanent id, when the code names it.
+    pub core_id: String,
+    /// Unix seconds after which a one-time secret is refused (0: never).
+    pub expires_at: u64,
 }
 
 /// Turns a scanned or linked payload into a pairing.
@@ -88,7 +98,11 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
             "v" => version = v,
             "host" => info.address = v,
             "port" => port_text = v,
-            "addr" => {
+            "q" if !info.address.is_empty() => {} // a later QUIC candidate
+            "t" if info.tcp_address.is_empty() => info.tcp_address = v,
+            "id" => info.core_id = v,
+            "exp" => info.expires_at = v.parse().map_err(|_| "The pairing code's expiry is not a number.")?,
+            "addr" | "q" => {
                 let (h, port) = split_host_port(&v)?;
                 info.address = h;
                 if let Some(port) = port {
@@ -96,12 +110,12 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
                 }
             }
             "fp" | "pin" | "cert" => info.cert_sha256 = v,
-            "token" => info.token = v,
-            "secret" => {
+            "token" | "tok" => info.token = v,
+            "secret" | "s" => {
                 info.token = v;
                 info.one_time = true;
             }
-            "name" => info.name = v,
+            "name" | "n" => info.name = v,
             _ => {} // a newer core's extra field: ignored
         }
     }
@@ -122,6 +136,9 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
     match checked.result {
         Some(mut ok) => {
             ok.one_time = info.one_time;
+            ok.tcp_address = info.tcp_address;
+            ok.core_id = info.core_id;
+            ok.expires_at = info.expires_at;
             if ok.cert_sha256.is_empty() {
                 return Err("The pairing code has no certificate fingerprint.".into());
             }
@@ -312,7 +329,7 @@ pub fn validate(form: &ManualForm) -> Checked {
             cert_sha256: fp,
             token: token.to_string(),
             name: if name.is_empty() { address.trim().to_string() } else { name.to_string() },
-            one_time: false,
+            ..Default::default()
         });
     }
     c
@@ -348,6 +365,20 @@ mod tests {
         assert!(parse_payload(&format!("/pair?host=10.0.0.2&port=1&fp={FP}&token=t")).is_ok());
         // An unknown field from a newer core is ignored.
         assert!(parse_payload(&format!("regina://pair?host=a&port=1&fp={FP}&token=t&extra=1")).is_ok());
+    }
+
+    #[test]
+    fn regina_client_codes_parse() {
+        let code = format!("regina://pair?v=1&n=Studio&id=c0ffee&q=10.0.0.2%3A4433&q=studio.local%3A4433&t=10.0.0.2%3A4434&pin={FP}&s=one-time&exp=1900000000&mac=abc");
+        let p = parse_payload(&code).unwrap();
+        assert_eq!((p.address.as_str(), p.port), ("10.0.0.2", 4433), "the first QUIC candidate");
+        assert_eq!(p.tcp_address, "10.0.0.2:4434");
+        assert_eq!((p.name.as_str(), p.core_id.as_str(), p.expires_at), ("Studio", "c0ffee", 1_900_000_000));
+        assert!(p.one_time);
+        assert_eq!(p.token, "one-time");
+        let long = parse_payload(&format!("regina://pair?v=1&q=%5B%3A%3A1%5D%3A9&pin={FP}&tok=keep&exp=0")).unwrap();
+        assert_eq!((long.address.as_str(), long.port, long.one_time), ("::1", 9, false));
+        assert!(parse_payload(&format!("regina://pair?q=a%3A1&pin={FP}&s=x&exp=soon")).unwrap_err().contains("expiry"));
     }
 
     #[test]

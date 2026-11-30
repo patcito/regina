@@ -181,6 +181,8 @@ struct HostEntry {
     name: String,
     address: String,
     port: u16,
+    #[serde(default)]
+    tcp_address: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -284,6 +286,7 @@ impl AppCore {
                     port: h.port,
                     cert_sha256: s.cert,
                     token: s.token,
+                    tcp_address: h.tcp_address,
                 }
             })
             .collect();
@@ -300,7 +303,13 @@ impl AppCore {
             hosts: self
                 .hosts
                 .iter()
-                .map(|h| HostEntry { id: h.id.clone(), name: h.name.clone(), address: h.address.clone(), port: h.port })
+                .map(|h| HostEntry {
+                    id: h.id.clone(),
+                    name: h.name.clone(),
+                    address: h.address.clone(),
+                    port: h.port,
+                    tcp_address: h.tcp_address.clone(),
+                })
                 .collect(),
         };
         serde_json::to_string(&file).expect("serializable")
@@ -380,6 +389,10 @@ impl AppCore {
         if info.address.trim().is_empty() || info.token.trim().is_empty() || info.port == 0 {
             return Err(PairError::Invalid("The pairing is incomplete.".into()));
         }
+        // A one-time code past its expiry would be refused by the core: say so now.
+        if info.one_time && info.expires_at > 0 && self.now > 0.0 && (info.expires_at as f64) * 1000.0 < self.now {
+            return Err(PairError::Invalid("This pairing code has expired. Show a new one on the host (`rgn pair`).".into()));
+        }
         let same =
             self.hosts.iter().position(|h| h.address.eq_ignore_ascii_case(info.address.trim()) && h.port == info.port);
         if let Some(i) = same {
@@ -396,6 +409,9 @@ impl AppCore {
             self.backend_mut().forget(&id);
             let h = &mut self.hosts[i];
             h.name = name;
+            if !info.tcp_address.is_empty() {
+                h.tcp_address = info.tcp_address;
+            }
             h.token = info.token.trim().to_string();
             if !info.cert_sha256.is_empty() {
                 h.cert_sha256 = info.cert_sha256;
@@ -418,6 +434,7 @@ impl AppCore {
             port: info.port,
             cert_sha256: info.cert_sha256,
             token: info.token.trim().to_string(),
+            tcp_address: info.tcp_address,
         };
         self.log(format!("paired {} as {}", config.endpoint(), config.name));
         self.hosts.push(config);

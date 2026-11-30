@@ -369,3 +369,18 @@ fn without_a_transport_hosts_fail_saying_why() {
     app.tick(T0 + 2_000.0);
     assert_eq!(app.home(&HomeQuery::default()).hosts.len(), 1);
 }
+
+#[test]
+fn an_expired_one_time_code_is_refused_before_dialling() {
+    let mut app = AppCore::default();
+    app.load(None, None);
+    app.tick(T0);
+    let fp = "ab".repeat(32);
+    // Expired a minute before T0.
+    let old = pairing::parse_payload(&format!("regina://pair?v=1&q=a.local%3A1&pin={fp}&s=x&exp={}", (T0 / 1000.0) as u64 - 60)).unwrap();
+    assert!(matches!(app.pair(old, false), Err(PairError::Invalid(e)) if e.contains("expired")));
+    let fresh = pairing::parse_payload(&format!("regina://pair?v=1&q=a.local%3A1&t=a.local%3A2&pin={fp}&s=x&exp={}", (T0 / 1000.0) as u64 + 600)).unwrap();
+    assert_eq!(app.pair(fresh, false), Ok(PairOutcome::Added("h1".into())));
+    assert_eq!(app.paired()[0].tcp_address, "a.local:2");
+    assert!(app.hosts_file().contains("a.local:2"), "the fallback address is kept");
+}

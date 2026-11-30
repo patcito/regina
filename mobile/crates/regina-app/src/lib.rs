@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod core;
+pub mod keys;
 pub mod mock;
 pub mod model;
 pub mod pairing;
