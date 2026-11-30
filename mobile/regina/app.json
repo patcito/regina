@@ -23,13 +23,22 @@
       "deviceFamily": [
         "iphone",
         "ipad"
+      ],
+      "urlSchemes": [
+        "regina"
       ]
     },
-    "android": {}
+    "android": {
+      "urlSchemes": [
+        "regina"
+      ]
+    },
+    "linux": {}
   },
   "deploy": {
     "store": {
-      "ios": "0"
+      "ios": "0",
+      "linux": "0"
     }
   },
   "variants": {

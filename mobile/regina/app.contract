@@ -1,151 +1,1394 @@
-// Regina mobile, phase 0. The navigation is the one mobile/DESIGN.md specifies:
-//   home       "/"               sessions grouped by workspace, the bottom toolbar
-//   connect    dialog "connect"  the Connect to Remote Host sheet (content-sized)
-//   terminal   "/terminal/:id"   a full-bleed terminal, pushed from a session row
-//   settings   "/settings"       a modal sheet with the inset grouped list
-//   switcher   "/switcher"       full-screen grid of live terminals
-// Phase 0 fills the terminal with the proof-of-life grid: data/src/lib.rs runs a
-// fixed VT string through libghostty-vt and answers its cells as runs. The
-// sessions are a fixed sample until phase 1 talks to herdr-core.
+// Regina mobile: every screen of mobile/DESIGN.md.
+//
+//   home          "/"                        hosts, their workspaces and sessions; search, filter, the toolbar
+//   connect       dialog "connect"           Connect to Remote Host (content-height sheet)
+//   manual        "/connect/manual"          the manual pairing form (sheet)
+//   scan          "/connect/scan"            the QR scanner (sheet)
+//   pair          "/pair"                    a regina://pair deep link, confirmed before it is kept
+//   terminal      "/terminal/:id"            a terminal, full bleed and always dark
+//   switcher      "/switcher"                live thumbnails of a host's terminals
+//   settings      "/settings"                the settings sheet and its search
+//   page          "/settings/:page"          one settings page
+//   host          "/settings/host/:id"       one paired host: rename, reorder, pin, remove
+//
+// The data is mobile/regina/data (Rust): it answers from regina-app's AppCore,
+// over the mock backend in Demo Mode and the regina-client adapter otherwise.
+// Settings are persisted root states (UserDefaults on iOS); tokens and pins go
+// to the keychain/keystore through the data crate's secret store.
+
+use EmptyState, Badge from "exact:content"
+use getSupportedFormats, detectedBarcodes, BarcodeFormats, BarcodeScan from "@exact/barcode-detection"
+use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, CameraStatus, MediaTrackConstraints from "@exact/media-capture"
+use showNotification, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
+use TerminalCanvas, Span, Line from "./terminal.contract"
 
 routes nav
   home "/"
     terminal "/terminal/:id"
-    settings "/settings"
     switcher "/switcher"
+    manual "/connect/manual"
+    scan "/connect/scan"
+    pair "/pair"
+    settings "/settings"
+    page "/settings/:page"
+    host "/settings/host/:id"
 
-shape Span
-  col: number
-  text: string
-  fg: string
-  bg: string
-  bold: bool
-  underline: bool
+shape Time
+  epochAtZero: number
+  utcOffset: number
 
-shape Line
-  row: number
-  spans: Span[]
+shape Row
+  key: string
+  title: string
+  cwd: string
+  detail: string
+  app: string
+  icon: string
+  tile: string
+  status: string
+  chip: string
+  ago: string
+  workspace: string
+  hostName: string
 
-shape Screen
-  engine: string
-  cols: number
-  rows: number
+shape Section
+  key: string
+  name: string
+  collapsed: bool
+  status: string
+  statusSymbol: string
+  count: number
+  rows: Row[]
+
+shape HostBlock
+  id: string
+  name: string
+  symbol: string
+  stateKind: string
+  stateLabel: string
+  active: bool
+  demo: bool
+  sections: Section[]
+
+shape Home
+  ready: bool
+  hosts: HostBlock[]
+  bannerKind: string
+  bannerText: string
+  bannerHost: string
+  empty: string
+  total: number
+  shown: number
+  activeHost: string
+  activeName: string
+  alertSeq: number
+  alertTag: string
+  alertTitle: string
+  alertBody: string
+  alertUrl: string
+
+shape HostRow
+  id: string
+  name: string
+  endpoint: string
+  fingerprint: string
+  trust: string
+  stateKind: string
+  stateLabel: string
+  demo: bool
+  canMoveUp: bool
+  canMoveDown: bool
+
+shape Term
+  key: string
+  exists: bool
+  title: string
+  cwd: string
+  workspace: string
+  hostName: string
+  icon: string
+  tile: string
+  chip: string
+  connected: bool
+  echo: bool
   background: string
+  foreground: string
+  cursor: string
   cursorCol: number
   cursorRow: number
   lines: Line[]
 
-shape Session
-  id: string
+shape Card
+  key: string
   title: string
   cwd: string
-  status: string
-  ago: string
+  icon: string
+  tile: string
+  chip: string
+  workspace: string
+  background: string
+  lines: Line[]
 
-shape Workspace
+shape Choice
+  id: string
   name: string
-  sessions: Session[]
 
-shape Host
+shape Switcher
+  host: string
+  hostName: string
+  hosts: Choice[]
+  cards: Card[]
+
+shape Diag
+  id: string
   name: string
-  workspaces: Workspace[]
+  endpoint: string
+  state: string
+  transport: string
+  fallback: string
+  rtt: string
+  traffic: string
+  serverVersion: string
+  features: string
+  echo: string
+  lastError: string
 
-fn sessionTitle(h: Host, id: string): string = match first(h.workspaces.map(w => w.sessions).flat().filter(s => s.id == id)) { case some(s) => s.title, case none => "Terminal" }
+shape Theme
+  id: string
+  name: string
+  light: bool
+  background: string
+  foreground: string
+  swatches: string[]
+
+shape Hit
+  id: string
+  title: string
+  page: string
+  pageTitle: string
+
+shape License
+  name: string
+  license: string
+
+shape About
+  version: string
+  engine: string
+  backend: string
+  licenses: License[]
+
+shape Check
+  ok: bool
+  address: string
+  port: string
+  fingerprint: string
+  token: string
+  name: string
+
+shape Pairing
+  ok: bool
+  error: string
+  address: string
+  port: number
+  endpoint: string
+  fingerprint: string
+  name: string
+  oneTime: bool
+
+shape Reply
+  ok: bool
+  error: string
+  code: string
+  id: string
+
+fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
+fn appearanceLabel(a: string): string = a == "light" ? "Light" : a == "dark" ? "Dark" : "Auto"
+fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
+fn keySymbol(k: string): string = k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : k == "down" ? "symbol:icon.key-down" : ""
+fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
+fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
+fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
+fn hasStatus(xs: string[], s: string): bool = xs.includes(s)
+fn toggled(xs: string[], s: string): string[] = xs.includes(s) ? xs.filter(x => x != s) : xs.concat([s])
+fn moved(xs: string[], k: string, d: number): string[] = movedAt(xs, xs.indexOf(k), xs.indexOf(k) + d)
+fn movedAt(xs: string[], i: number, j: number): string[] = i < 0 or j < 0 or j >= xs.length ? xs : xs.map((x, n) => n == i ? xs.at(j) : n == j ? xs.at(i) : some(x)).map(o => match o { case some(v) => v, case none => "" })
 
 component Regina
-  resource host = sampleHost() as shape Host
-  resource screen = proofOfLife(48, 12) as shape Screen
+  // ---- persisted settings (root states, `persist`) ----
+  state demoMode = false persist
+  state activeHost = "" persist
+  state collapsed: string[] = [] persist
+  state appearance = "auto" persist
+  state themeId = "regina-dark" persist
+  state fontFamily = "System Mono" persist
+  state fontSize = 13 persist
+  state lineHeight = 1.2 persist
+  state cursorShape = "block" persist
+  state cursorBlink = true persist
+  state scrollback = 10000 persist
+  state bellHaptic = true persist
+  state echoPrediction = true persist
+  state predictionUnderline = true persist
+  state accessoryKeys: string[] = ["esc", "tab", "ctrl", "left", "up", "down", "right"] persist
+  state ctrlSticky = true persist
+  state optionAsAlt = true persist
+  state keyHaptics = true persist
+  state haptics = true persist
+  state notifyOn = true persist
+  state reconnect = true persist
+  state confirmClose = true persist
+  state cardOrder: string[] = [] persist
 
+  // ---- screen state ----
+  state now = 0
+  state query = ""
+  state searching = false
+  state statusFilter: string[] = []
+  state hostFilter = ""
+  state aimed = ""
+  state aimedTitle = ""
+  state aimedKind = ""
+  state renameDraft = ""
+  state hostDraft = ""
+  state notifiedSeq = 0
+  state inputDraft = ""
+  state ctrlArmed = false
+  state altArmed = false
+  state switcherHost = ""
+  state switcherPage = 0
+  state settingsQuery = ""
+  state mAddress = ""
+  state mPort = ""
+  state mFingerprint = ""
+  state mToken = ""
+  state mName = ""
+  state replacing = false
+  state scanTrack = ""
+  state scanPayload = ""
+  state toast = ""
+
+  resource time = exactTime() as shape Time
+  resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost) as shape Home else empty(ready=false) transient
+  resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
+  resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
+  resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
+  resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
+  resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
+  resource themeList = themes() as shape Theme[] else empty()
+  resource preview = themePreview(themeId) as shape Term else empty(background="#101114", foreground="#e4e4e8")
+  resource hits = settingsSearch(settingsQuery) as shape Hit[] else empty()
+  resource about = about() as shape About else empty()
+  resource engine = engine() when onPage == "about" as shape string else empty()
+  resource check = checkManual(mAddress, mPort, mFingerprint, mToken, mName) as shape Check else empty(ok=false)
+  resource deepPairing = parsePairing(deepPayload) when deepPayload != "" as shape Pairing else empty(ok=false)
+  resource scannedPairing = parsePairing(scanPayload) when scanPayload != "" as shape Pairing else empty(ok=false)
+  resource formats = getSupportedFormats() as shape BarcodeFormats else empty()
+  resource camera = cameraStatus() as shape CameraStatus else empty()
+  resource scan = detectedBarcodes(track=scanTrack, formats=["qr_code"]) when scanTrack != "" as shape BarcodeScan else empty()
+  resource permission = notificationStatus() as shape NotificationStatus else empty()
+
+  mutation paired as shape Reply refreshes home, hostList then afterPair
+  mutation hostEdited as shape Reply queue refreshes home, hostList then afterHostEdit
+  mutation hostRemoved as shape Reply refreshes home, hostList then afterHostRemove
+  mutation connected as shape Reply parallel refreshes home, hostList
+  mutation refreshed as shape Reply refreshes home, hostList
+  mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
+  mutation created as shape Reply refreshes home then afterCreate
+  mutation typed as shape Reply queue refreshes term
+  mutation attached as shape Reply
+  mutation exported as shape Reply then afterExport
+  mutation cleared as shape Reply refreshes logLines
+  mutation asked as shape NotificationStatus refreshes permission
+  mutation opened as shape MediaStream then arm
+  mutation stopped as shape MediaStreamTrack
+
+  derive current = top(nav)
+  derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
+  derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
+  derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
+  derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
+  derive canScan = formats.tracks and formats.formats.includes("qr_code") and camera.available
+  derive scanned = match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }
+  derive filtering = statusFilter.length > 0 or hostFilter != ""
+  derive aimedHost = match first(hostList.filter(h => h.id == aimed)) { case some(h) => h.name, case none => "" }
+  derive backCamera = MediaTrackConstraints(deviceId=none, groupId=none, facingMode=some("environment"), width=none, height=none, aspectRatio=none, frameRate=none, resizeMode=none, zoom=none, torch=none, sampleRate=none, sampleSize=none, channelCount=none, echoCancellation=none, autoGainControl=none, noiseSuppression=none, latency=none)
+  derive pageCount = max(1, ceil(sw.cards.length / 6))
+  derive pageCards = sw.cards.slice(min(switcherPage, pageCount - 1) * 6, min(switcherPage, pageCount - 1) * 6 + 6)
+  derive activeCard = match first(sw.cards.filter(c => c.key == aimed)) { case some(c) => c.title, case none => match first(sw.cards) { case some(c) => c.title, case none => "No terminals" } }
+
+  // ---- time: one tick a second asks the live sources again ----
+  task clock mount
+    every(1000, tick)
+  task first mount
+    after(1, tick)
+  action tick
+    now = time.epochAtZero + performanceNow()
+
+  // ---- a status change raises a notification once ----
+  task notify when notifyOn and home.alertSeq > notifiedSeq key=home.alertSeq
+    after(1, postAlert)
+  action postAlert
+    if home.alertSeq > notifiedSeq and home.alertTitle != ""
+      showNotification(title=home.alertTitle, body=home.alertBody, tag=home.alertTag, silent=false, navigate=home.alertUrl)
+    notifiedSeq = home.alertSeq
+
+  task toastOff when toast != "" key=toast
+    after(2500, hideToast)
+  action hideToast
+    toast = ""
+
+  // ---- navigation ----
   action back
     nav = back(nav)
   action follow(url: string)
     nav = go(nav, url)
   action openSettings
+    settingsQuery = ""
     nav = push(nav, "/settings")
+  action openPage(p: string)
+    nav = push(nav, path("page", p))
   action openSwitcher
+    switcherHost = home.activeHost
+    switcherPage = 0
     nav = push(nav, "/switcher")
   action openConnect
     showModal("connect")
+  action openTerminal(key: string)
+    aimed = key
+    nav = top(nav).name == "switcher" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
+  action buzz
+    if haptics
+      haptic("selection")
+
+  // ---- home ----
+  action search(v: string)
+    query = v
+  action toggleSearch
+    searching = not searching
+    query = ""
+  action toggleStatus(s: string)
+    statusFilter = toggled(statusFilter, s)
+    buzz()
+  action filterHost(h: string)
+    hostFilter = h
+    buzz()
+  action clearFilters
+    statusFilter = []
+    hostFilter = ""
+    query = ""
+  action fold(key: string)
+    collapsed = toggled(collapsed, key)
+    buzz()
+  action chooseHost(id: string)
+    activeHost = id
+    switcherHost = id
+    switcherPage = 0
+    buzz()
+  action pullRefresh
+    send refreshed = refreshHosts(demoMode)
+  action aimHost(id: string, name: string, kind: string)
+    aimed = id
+    aimedTitle = name
+    aimedKind = kind
+  action connectAimed
+    if aimedKind == "online" or aimedKind == "connecting" or aimedKind == "reconnecting"
+      send connected = disconnectHost(aimed, demoMode)
+    else
+      send connected = connectHost(aimed, demoMode)
+  action aim(key: string, title: string)
+    aimed = key
+    aimedTitle = title
+  action askRename(key: string, title: string)
+    aimed = key
+    aimedTitle = title
+    renameDraft = title
+    showModal("rename")
+  action editRename(v: string)
+    renameDraft = v
+  action rename
+    if renameDraft.trim() != ""
+      send sessionEdited = renameSession(aimed, renameDraft.trim(), demoMode)
+  action askClose(key: string, title: string)
+    aimed = key
+    aimedTitle = title
+    if confirmClose
+      showModal("close")
+    else
+      closeKey(key)
+  action closeAimed
+    closeKey(aimed)
+  action closeKey(key: string)
+    send sessionEdited = closeSession(key, demoMode)
+    if top(nav).name == "terminal" and termKey == key
+      nav = back(nav)
+  action afterSessionEdit
+    if reply(sessionEdited) != ""
+      toast = reply(sessionEdited)
+    else if haptics
+      haptic("success")
+  action newSession(host: string, section: string)
+    send created = newSession(host, section, demoMode)
+  action afterCreate
+    if replyId(created) != ""
+      openTerminal(replyId(created))
+    else
+      toast = reply(created)
+  action connectHost(id: string)
+    send connected = connectHost(id, demoMode)
+  action disconnectHost(id: string)
+    send connected = disconnectHost(id, demoMode)
+
+  // ---- connect: manual ----
+  action openManual
+    mAddress = ""
+    mPort = ""
+    mFingerprint = ""
+    mToken = ""
+    mName = ""
+    replacing = false
+    nav = push(nav, "/connect/manual")
+  action editAddress(v: string)
+    mAddress = v
+  action editPort(v: string)
+    mPort = v
+  action editFingerprint(v: string)
+    mFingerprint = v
+  action editToken(v: string)
+    mToken = v
+  action editName(v: string)
+    mName = v
+  action saveManual
+    if check.ok and not pending(paired)
+      send paired = pairManual(mAddress, mPort, mFingerprint, mToken, mName, replacing, demoMode)
+  action afterPair
+    if replyCode(paired) == "pin-changed"
+      showModal("pin-changed")
+    else if reply(paired) == ""
+      activeHost = replyId(paired)
+      scanPayload = ""
+      endTrack()
+      nav = back(nav)
+      if haptics
+        haptic("success")
+  action replacePin
+    replacing = true
+    if top(nav).name == "manual"
+      send paired = pairManual(mAddress, mPort, mFingerprint, mToken, mName, true, demoMode)
+    else if top(nav).name == "pair"
+      send paired = pairPayload(deepPayload, true, demoMode)
+    else
+      send paired = pairPayload(scanPayload, true, demoMode)
+
+  // ---- connect: QR ----
+  action openScan
+    scanPayload = ""
+    send opened = getUserMedia(video=true, videoConstraints=backCamera)
+    nav = push(nav, "/connect/scan")
+  action arm
+    match opened
+      case some(s)
+        let track = match s.tracks.at(0) { case some(t) => t.id, case none => "" }
+        if current.name == "scan"
+          scanTrack = track
+        else if track != ""
+          send stopped = stopTrack(track=track)
+      case none
+        scanTrack = ""
+  action endTrack
+    if scanTrack != ""
+      send stopped = stopTrack(track=scanTrack)
+    scanTrack = ""
+  action endScan
+    endTrack()
+    scanPayload = ""
+    nav = back(nav)
+  task useScan when scanned != "" and scanPayload == "" key=scanned
+    after(1, takeScan)
+  action takeScan
+    scanPayload = scanned
+    if haptics
+      haptic("success")
+  action rescan
+    scanPayload = ""
+  action pairScanned
+    send paired = pairPayload(scanPayload, false, demoMode)
+  action pairLinked
+    send paired = pairPayload(deepPayload, false, demoMode)
+
+  // ---- hosts ----
+  action openHost(id: string)
+    nav = push(nav, path("host", id))
+  action editHostDraft(v: string)
+    hostDraft = v
+  action startHostRename(id: string, name: string)
+    aimed = id
+    hostDraft = name
+    showModal("host-rename")
+  action saveHostName
+    if hostDraft.trim() != ""
+      send hostEdited = renameHost(aimed, hostDraft.trim())
+  action moveHost(id: string, d: number)
+    send hostEdited = moveHost(id, d)
+  action afterHostEdit
+    if reply(hostEdited) != ""
+      toast = reply(hostEdited)
+  action askRemoveHost(id: string)
+    aimed = id
+    showModal("remove-host")
+  action removeHost
+    send hostRemoved = removeHost(aimed)
+  action afterHostRemove
+    if top(nav).name == "host"
+      nav = back(nav)
+    if activeHost == aimed
+      activeHost = ""
+
+  // ---- terminal ----
+  task attach when termKey != "" and term.exists and term.connected key=termKey
+    after(1, attachTerm)
+  action attachTerm
+    send attached = attachTerminal(termKey, 80, 24, demoMode)
+  action editInput(v: string)
+    inputDraft = v
+  action sendLine
+    send typed = sendText(termKey, inputDraft, ctrlArmed, altArmed and optionAsAlt, true, demoMode)
+    inputDraft = ""
+    ctrlArmed = ctrlSticky ? false : ctrlArmed
+    altArmed = false
+  action key(name: string)
+    if name == "ctrl"
+      ctrlArmed = not ctrlArmed
+    else if name == "alt"
+      altArmed = not altArmed
+    else
+      send typed = sendKey(termKey, name, ctrlArmed, altArmed and optionAsAlt, demoMode)
+      ctrlArmed = ctrlSticky ? false : ctrlArmed
+      altArmed = false
+    if keyHaptics
+      haptic("impact-light")
+  action copyScreen
+    copyText(term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
+    toast = "Copied"
+  action shareScreen
+    share(title=term.title, text=term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
+  action fontBigger
+    fontSize = min(28, fontSize + 1)
+  action fontSmaller
+    fontSize = max(8, fontSize - 1)
+
+  // ---- switcher ----
+  action pickSwitcherHost(id: string)
+    switcherHost = id
+    switcherPage = 0
+    activeHost = id
+  action toPage(n: number)
+    switcherPage = n
+  action moveCard(key: string, d: number)
+    let order = sw.cards.map(c => c.key)
+    cardOrder = moved(order, key, d)
+  action closeCard(key: string, title: string)
+    aimed = key
+    aimedTitle = title
+    send sessionEdited = closeSession(key, demoMode)
+
+  // ---- settings ----
+  action searchSettings(v: string)
+    settingsQuery = v
+  action setDemo(on: bool)
+    demoMode = on
+    activeHost = ""
+  action setAppearance(a: string)
+    appearance = a
+    setScheme(a == "auto" ? "system" : a)
+  action setTheme(id: string)
+    themeId = id
+    buzz()
+  action setFontFamily(v: string)
+    fontFamily = v
+  action setFontSize(v: number)
+    fontSize = v
+  action setLineHeight(v: number)
+    lineHeight = round(v * 10) / 10
+  action setCursor(v: string)
+    cursorShape = v
+  action setBlink(on: bool)
+    cursorBlink = on
+  action setScrollback(v: string)
+    scrollback = match parseNumber(v) { case some(n) => max(500, min(100000, round(n))), case none => scrollback }
+  action setBell(on: bool)
+    bellHaptic = on
+  action setPrediction(on: bool)
+    echoPrediction = on
+  action setUnderline(on: bool)
+    predictionUnderline = on
+  action toggleKeyOn(k: string, on: bool)
+    accessoryKeys = on ? (accessoryKeys.includes(k) ? accessoryKeys : accessoryKeys.concat([k])) : accessoryKeys.filter(x => x != k)
+  action toggleKey(k: string)
+    accessoryKeys = toggled(accessoryKeys, k)
+  action moveKey(k: string, d: number)
+    accessoryKeys = moved(accessoryKeys, k, d)
+  action resetKeys
+    accessoryKeys = ["esc", "tab", "ctrl", "left", "up", "down", "right"]
+  action setCtrlSticky(on: bool)
+    ctrlSticky = on
+  action setOptionAsAlt(on: bool)
+    optionAsAlt = on
+  action setKeyHaptics(on: bool)
+    keyHaptics = on
+  action setHaptics(on: bool)
+    haptics = on
+  action setNotify(on: bool)
+    notifyOn = on
+    if on
+      send asked = requestNotificationPermission()
+  action setReconnect(on: bool)
+    reconnect = on
+  action setConfirmClose(on: bool)
+    confirmClose = on
+  action exportDiagnostics
+    send exported = exportDiagnostics(about.version, demoMode)
+  action afterExport
+    if replyId(exported) != ""
+      share(title="regina-diagnostics.txt", files=[replyId(exported)])
+    else
+      toast = reply(exported)
+  action clearLogs
+    send cleared = clearLogs()
 
   view
     main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="app" width="100%" height="100%"
       for e in stack(nav) key=e.id
         if e.name == "home"
-          column navigationKey=`${e.id}` navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column"
-            header display="flex" align-items="center" gap=8 padding="8px 16px"
-              text host.name role="heading" aria-level=1 flex=1 testId="host-name"
-              button press=openConnect aria-label="Connect to Remote Host" testId="open-connect"
-                image "symbol:add"
-            list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
-              for w in host.workspaces key=w.name
-                section
-                  header
-                    text w.name
-                  for s in w.sessions key=s.id
-                    link href=path("terminal", s.id) testId=`session-${s.id}`
-                      column flex=1 min-width=0
-                        text s.title font-weight=600
-                        text s.cwd line-clamp=1 font="-exact-footnote" color="-exact-secondary-label"
-                      text s.status font="-exact-caption1" color="-exact-secondary-label"
-                      text s.ago font="-exact-caption1" color="-exact-secondary-label"
-                      image "symbol:forward-chevron"
+          column navigationKey=`${e.id}` navigationSplit="split" navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
+            header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
+              button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill"
+                image (home.activeName == "" ? "symbol:icon.host-desktop" : "symbol:icon.host-desktop")
+              text (home.activeName == "" ? "Regina" : home.activeName) role="heading" aria-level=2 testId="host-name"
+              button popovertarget="home-menu" aria-label="More" testId="home-more"
+                image "symbol:more"
+              if searching
+                input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
+            if home.bannerKind != ""
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="banner"
+                if home.bannerKind == "connecting" or home.bannerKind == "reconnecting"
+                  progress aria-label="Connecting"
+                else
+                  image "symbol:icon.offline" aria-hidden=true color="-exact-secondary-label"
+                text home.bannerText flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="banner-text"
+                if home.bannerKind == "failed" or home.bannerKind == "offline"
+                  button press=connectHost(home.bannerHost) buttonStyle="bordered" testId="banner-retry"
+                    text "Retry"
+            if home.ready and home.empty == "no-hosts"
+              EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message="Pair with a computer running Regina to see its sessions here.")
+                button press=openConnect buttonStyle="filled" testId="empty-connect"
+                  text "Connect to Remote Host"
+                button press=setDemo(true) testId="empty-demo"
+                  text "Try Demo Mode"
+            else if home.ready and home.empty == "no-match"
+              EmptyState(symbol="symbol:search", title="No Matching Sessions", message="Try another search or clear the filters.")
+                button press=clearFilters testId="clear-filters"
+                  text "Clear Filters"
+            else if not home.ready
+              column flex=1 align-items="center" justify-content="center"
+                progress aria-label="Loading sessions" testId="loading"
+            else
+              list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
+                for h in home.hosts key=h.id
+                  section
+                    header
+                      row gap=8 align-items="center" opacity=(h.stateKind == "online" ? 1 : 0.6) testId=`host-${h.id}`
+                        image h.symbol aria-hidden=true
+                        text h.name font-weight=600 flex=1 min-width=0 color="-exact-label" testId=`host-title-${h.id}`
+                        if h.stateKind != "online"
+                          text h.stateLabel font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`host-state-${h.id}`
+                        button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" padding=4 testId=`host-more-${h.id}`
+                          image "symbol:more" color="-exact-secondary-label"
+                    if h.sections.length == 0
+                      row testId=`host-empty-${h.id}`
+                        text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color="-exact-secondary-label" font="-exact-footnote"
+                  for s in h.sections key=s.key
+                    section
+                      header
+                        row gap=6 align-items="center" testId=`section-${s.key}`
+                          text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color="-exact-secondary-label" testId=`section-name-${s.key}`
+                          image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
+                          button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
+                            image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
+                          button press=fold(s.key) aria-label=(s.collapsed ? `Expand ${s.name}` : `Collapse ${s.name}`) aria-expanded=(not s.collapsed) appearance="none" padding=4 testId=`fold-${s.key}`
+                            image (s.collapsed ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" font="-exact-footnote"
+                      if not s.collapsed
+                        for r in s.rows key=r.key
+                          scroll swipeContent="row" swipeTrailing=`rename-${r.key} close-${r.key}` display="flex" padding-right=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" scroll-snap-type="x mandatory"
+                            link id="row" href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" width="100%" flex-shrink=0 scroll-snap-align="start" box-sizing="border-box" display="flex" align-items="center" gap=10 testId=`row-${r.key}`
+                              SessionIcon(icon=r.icon, tile=r.tile, size=30)
+                              column flex=1 min-width=0
+                                row gap=4 align-items="baseline" min-width=0
+                                  text r.title font-weight=600 flex-shrink=0 testId=`title-${r.key}`
+                                  text r.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId=`cwd-${r.key}`
+                                if r.detail != ""
+                                  text r.detail font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId=`detail-${r.key}`
+                              if r.chip != ""
+                                Badge(label=r.chip, tint=none)
+                              text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
+                              image "symbol:forward-chevron"
+                            button id=`rename-${r.key}` press=askRename(r.key, r.title) aria-label="Rename" accent-color="-exact-system-indigo" flex-shrink=0 scroll-snap-align="start" testId=`swipe-rename-${r.key}`
+                              image "symbol:pencil"
+                              text "Rename"
+                            button id=`close-${r.key}` press=askClose(r.key, r.title) destructive=true aria-label="Close" flex-shrink=0 scroll-snap-align="start" testId=`swipe-close-${r.key}`
+                              image "symbol:close"
+                              text "Close"
             footer display="flex" align-items="center" gap=16 padding="8px 16px"
-              button press=openSettings aria-label="Settings" testId="open-settings"
+              button press=openSettings aria-label="Settings" buttonStyle="bordered" testId="open-settings"
                 image "symbol:settings"
               column flex=1
-              button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" testId="open-switcher"
+              button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching testId="toggle-search"
+                image "symbol:search"
+              button popovertarget="filter-menu" aria-label=(filtering ? "Filters On" : "Filter") testId="open-filter"
+                image (filtering ? "symbol:icon.filter-on" : "symbol:filter")
+              button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher"
                 image "symbol:layers"
         if e.name == "terminal"
-          column navigationKey=`${e.id}` navigationScroll="grid" position="absolute" inset=0 display="flex" flex-direction="column" background-color=screen.background
-            header display="flex" align-items="center" padding="8px 16px"
-              text sessionTitle(host, e.params.id) role="heading" aria-level=2 testId="terminal-title"
-            scroll id="grid" flex=1 min-height=0 padding=8 testId="grid"
-              for l in screen.lines key=l.row
+          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color=term.background testId="route-terminal"
+            header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
+              button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
+                image "symbol:back" color="-exact-label"
+              SessionIcon(icon=term.icon, tile=term.tile, size=26)
+              column flex=1 min-width=0
+                row gap=6 align-items="baseline" min-width=0
+                  text term.title role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
+                  text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
+                text (term.workspace == "" ? term.hostName : `${term.workspace} · ${term.hostName}`) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
+              button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
+                image "symbol:more" color="-exact-label"
+            if not term.exists and not pending(term)
+              EmptyState(symbol="symbol:icon.offline", title="Session Closed", message="This terminal is no longer on the host.")
+                button press=back buttonStyle="filled" testId="terminal-gone-back"
+                  text "Back to Sessions"
+            else
+              TerminalCanvas(terminalKey=termKey, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline)
+              if not term.connected
+                text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
+              column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
+                input value=inputDraft input=editInput submit=sendLine placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
+                row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                  for k in accessoryKeys key=k
+                    if keySymbol(k) != ""
+                      button press=key(k) aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
+                        image keySymbol(k) color="-exact-label"
+                    else
+                      button press=key(k) aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlArmed) or (k == "alt" and altArmed)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlArmed) or (k == "alt" and altArmed) ? "AccentColor" : "transparent") testId=`key-${k}`
+                        text keyLabel(k) color=((k == "ctrl" and ctrlArmed) or (k == "alt" and altArmed) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
+                  button popovertarget="more-keys" aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
+                    image "symbol:add" color="-exact-label"
+        if e.name == "switcher"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="-exact-background" testId="route-switcher"
+            header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
+              button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="switcher-close"
+                image "symbol:close" color="-exact-label"
+              text activeCard role="heading" aria-level=1 flex=1 min-width=0 text-align="center" font="-exact-headline" color="-exact-label" line-clamp=1 testId="switcher-title"
+              button popovertarget="switcher-menu" aria-label="Switcher Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="switcher-more"
+                image "symbol:more" color="-exact-label"
+            scroll flex=1 min-height=0 testId="switcher-grid"
+              if sw.cards.length == 0
+                EmptyState(symbol="symbol:layers", title="No Terminals", message="This host has no terminals open.")
+              row flex-wrap="wrap" gap=12 padding=12 justify-content="center"
+                for c in pageCards key=c.key
+                  column width="calc(50% - 6px)" max-width="16rem" gap=6 testId=`card-${c.key}`
+                    column position="relative"
+                      link href=path("terminal", c.key) contextmenu=aim(c.key, c.title) contextPopover="card-menu" swipe=closeCard(c.key, c.title) swipe-follow="left" aria-label=`Open ${c.title}` appearance="none" display="block" height=180 overflow="hidden" border-radius=14 border-width=2 border-style="solid" border-color=(c.key == aimed ? "-exact-label" : "-exact-separator") background-color=c.background padding=6 testId=`card-open-${c.key}`
+                        for l in c.lines key=l.row
+                          row white-space="pre" overflow="hidden"
+                            for sp in l.spans key=sp.col
+                              text sp.text font-family="ui-monospace, monospace" font-size=5 line-height=1.2 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400)
+                      button press=closeCard(c.key, c.title) aria-label=`Close ${c.title}` appearance="none" position="absolute" top=-6 left=-6 width=24 height=24 border-radius=12 background-color="-exact-secondary-background" display="flex" align-items="center" justify-content="center" testId=`card-close-${c.key}`
+                        image "symbol:close" font-size=11 color="-exact-label"
+                    row gap=6 align-items="center" min-width=0
+                      SessionIcon(icon=c.icon, tile=c.tile, size=18)
+                      text c.title font="-exact-caption1" font-weight=600 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="55%"
+                      text c.cwd font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 min-width=0
+            column align-items="center" gap=6 padding="8px 16px" padding-bottom="calc(12px + var(--exact-safe-area-inset-bottom))"
+              button popovertarget="switcher-hosts" aria-label=`Host: ${sw.hostName}. Switch Host` buttonStyle="bordered" testId="switcher-host"
+                text sw.hostName
+                image "symbol:icon.updown"
+              if pageCount > 1
+                row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
+                  for n in range(pageCount) key=n
+                    button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? "-exact-label" : "-exact-tertiary-label") testId=`page-${n}`
+        if e.name == "manual"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual"
+            header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+              button id="back" press=back aria-label="Cancel" testId="manual-cancel"
+                image "symbol:close"
+              text "Set Up Manually" role="heading"
+              button press=saveManual buttonStyle="bordered-prominent" aria-label="Pair" disabled=(not check.ok or pending(paired)) testId="manual-save"
+                image "symbol:checkmark"
+            list id="manual-form" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              section
+                header
+                  text "Host"
                 row
-                  for sp in l.spans key=sp.col
-                    text sp.text font-family="ui-monospace, monospace" font-size=13 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
-              text `${screen.engine} ${screen.cols}x${screen.rows}, cursor ${screen.cursorCol},${screen.cursorRow}` font="-exact-caption2" color="#8e8e93" padding-top=8 testId="engine"
+                  column flex=1 min-width=0 gap=4
+                    input value=mAddress input=editAddress placeholder="Address (studio.local or 10.0.0.2)" aria-label="Address" autocapitalize="off" autocorrect="off" inputmode="url" autofocus=true aria-invalid=(mAddress != "" and check.address != "") testId="manual-address"
+                    if mAddress != "" and check.address != ""
+                      text check.address font="-exact-footnote" color="-exact-system-red" testId="manual-address-error"
+                row
+                  column flex=1 min-width=0 gap=4
+                    input value=mPort input=editPort placeholder="Port (4433)" aria-label="Port" inputmode="numeric" testId="manual-port"
+                    if check.port != ""
+                      text check.port font="-exact-footnote" color="-exact-system-red" testId="manual-port-error"
+                row
+                  input value=mName input=editName placeholder="Name (optional)" aria-label="Name" testId="manual-name" flex=1 min-width=0
+              section
+                header
+                  text "Security"
+                row
+                  column flex=1 min-width=0 gap=4
+                    input value=mToken input=editToken placeholder="Token" aria-label="Token" type="password" autocapitalize="off" autocorrect="off" testId="manual-token"
+                    if mToken != "" and check.token != ""
+                      text check.token font="-exact-footnote" color="-exact-system-red" testId="manual-token-error"
+                row
+                  column flex=1 min-width=0 gap=4
+                    textarea value=mFingerprint input=editFingerprint placeholder="Certificate fingerprint (SHA-256, optional)" aria-label="Certificate Fingerprint" rows=2 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" testId="manual-fingerprint"
+                    if check.fingerprint != ""
+                      text check.fingerprint font="-exact-footnote" color="-exact-system-red" testId="manual-fingerprint-error"
+                footer
+                  text (mFingerprint.trim() == "" ? "Without a fingerprint, Regina pins the certificate the host presents the first time (trust on first use). Compare it with `rgn pair` on the host." : "The connection is refused unless the host presents this certificate.") testId="manual-hint"
+              if reply(paired) != "" and replyCode(paired) != "pin-changed"
+                section
+                  row
+                    text reply(paired) color="-exact-system-red" testId="manual-error"
+        if e.name == "scan"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-scan"
+            header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+              button id="back" press=endScan aria-label="Cancel" testId="scan-cancel"
+                image "symbol:close"
+              text "Pair via QR Code" role="heading"
+            if not canScan
+              EmptyState(symbol="symbol:camera", title="No Camera Scanner", message="This device can't scan codes. Set the host up manually instead.")
+                button press=openManual buttonStyle="filled" testId="scan-manual"
+                  text "Set Up Manually"
+            else if scanPayload == ""
+              exact-camera srcObject=scanTrack aria-label="Viewfinder" object-fit="cover" flex=1 min-height=0 margin=16 border-radius=16 overflow="hidden" testId="scan-viewfinder"
+              text "Point the camera at the code `rgn pair` shows on the host." text-align="center" padding=16 color="-exact-secondary-label" testId="scan-hint"
+            else
+              PairingSummary(p=scannedPairing, pairing=pending(paired), error=(replyCode(paired) == "pin-changed" ? "" : reply(paired)), confirm=pairScanned, retry=rescan, prefix="scan")
+        if e.name == "pair"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-pair"
+            header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+              button id="back" press=back aria-label="Cancel" testId="pair-cancel"
+                image "symbol:close"
+              text "Pair Host" role="heading"
+            PairingSummary(p=deepPairing, pairing=pending(paired), error=(replyCode(paired) == "pin-changed" ? "" : reply(paired)), confirm=pairLinked, retry=back, prefix="link")
         if e.name == "settings"
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-settings"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
               text "Settings" role="heading"
               button id="back" press=back aria-label="Close" testId="settings-close"
                 image "symbol:close"
-            list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
-              // The five groups of mobile/DESIGN.md, section 4.
-              section
-                row
-                  text "General"
-                row
-                  text "Remote Hosts"
-              section
-                row
-                  text "Interface"
-                row
-                  text "Themes"
-              section
-                row
-                  text "Terminal"
-                row
-                  text "Keyboard"
-              section
-                row
-                  text "Developer"
-              section
-                row
-                  text "About"
-        if e.name == "switcher"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" position="absolute" inset=0 display="flex" flex-direction="column" background-color="#000000"
+            if settingsQuery.trim() != ""
+              list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="settings-hits"
+                section
+                  if hits.length == 0
+                    row
+                      text `No settings match “${settingsQuery.trim()}”.` color="-exact-secondary-label" testId="settings-no-hits"
+                  for h in hits key=h.id
+                    link href=path("page", h.page) testId=`hit-${h.id}`
+                      column flex=1 min-width=0
+                        text h.title
+                        text h.pageTitle font="-exact-footnote" color="-exact-secondary-label"
+                      image "symbol:forward-chevron"
+            else
+              list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="settings-list"
+                section
+                  SettingLink(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", value="")
+                  SettingLink(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", value=`${hostList.length}`)
+                section
+                  SettingLink(page="interface", icon="symbol:icon.set-interface", tile="#0a84ff", label="Interface", value=appearanceLabel(appearance))
+                  SettingLink(page="themes", icon="symbol:icon.set-themes", tile="#ff375f", label="Themes", value=preview.title)
+                section
+                  SettingLink(page="terminal", icon="symbol:icon.set-terminal", tile="#30d158", label="Terminal", value="")
+                  SettingLink(page="keyboard", icon="symbol:icon.set-keyboard", tile="#636366", label="Keyboard", value="")
+                section
+                  SettingLink(page="developer", icon="symbol:icon.set-developer", tile="#5e5ce6", label="Developer", value=(demoMode ? "Demo" : ""))
+                section
+                  SettingLink(page="about", icon="symbol:icon.set-about", tile="#ff9f0a", label="About", value=about.version)
+            row padding="8px 16px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
+              input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
+        if e.name == "page"
+          column navigationKey=`${e.id}` navigationScroll="page-list" position="absolute" inset=0 display="flex" flex-direction="column" testId=`route-page-${e.params.page}`
             header display="flex" align-items="center" padding="8px 16px"
-              button id="back" press=back aria-label="Close" testId="switcher-close"
-                image "symbol:close"
-            text "Live terminal thumbnails arrive in phase 1." color="#8e8e93" padding=16 testId="switcher-empty"
-      dialog id="connect" aria-label="Connect to Remote Host" width="100%" box-sizing="border-box"
-        column gap=12 padding=16
-          text "Connect to Remote Host" role="heading" aria-level=2
-          text "Enter your Regina server's address or scan its pairing code." color="-exact-secondary-label"
-          button commandfor="connect" command="close" testId="connect-manual"
+              text pageTitle(e.params.page) role="heading" aria-level=2 testId="page-title"
+              if e.params.page == "hosts"
+                button press=openConnect aria-label="Add Host" testId="hosts-add"
+                  image "symbol:add"
+            list id="page-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              if e.params.page == "general"
+                section
+                  row
+                    text "Haptics"
+                    input type="checkbox" switch checked=haptics change=setHaptics aria-label="Haptics" testId="set-haptics"
+                  row
+                    text "Notifications"
+                    input type="checkbox" switch checked=notifyOn change=setNotify aria-label="Notifications" testId="set-notify"
+                  footer
+                    text (permission.state == "denied" ? "Notifications are off for Regina in the system settings." : "A notification when a session is blocked waiting for you, or done.") testId="notify-hint"
+                section
+                  row
+                    text "Reconnect Automatically"
+                    input type="checkbox" switch checked=reconnect change=setReconnect aria-label="Reconnect Automatically" testId="set-reconnect"
+                  row
+                    text "Confirm Before Closing"
+                    input type="checkbox" switch checked=confirmClose change=setConfirmClose aria-label="Confirm Before Closing" testId="set-confirm-close"
+              if e.params.page == "hosts"
+                section
+                  if hostList.length == 0
+                    row
+                      text "No hosts paired." color="-exact-secondary-label" testId="hosts-none"
+                  for h in hostList key=h.id
+                    link href=path("host", h.id) testId=`hostrow-${h.id}`
+                      image "symbol:icon.host-desktop" aria-hidden=true
+                      column flex=1 min-width=0
+                        text h.name
+                        text h.endpoint font="-exact-footnote" color="-exact-secondary-label"
+                      text h.stateLabel font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 max-width="40%"
+                      image "symbol:forward-chevron"
+                  footer
+                    text "Pair a host with its QR code (`rgn pair`) or its address, token and certificate fingerprint." color="-exact-secondary-label"
+                section
+                  button press=openConnect testId="hosts-connect"
+                    text "Connect to Remote Host"
+              if e.params.page == "interface"
+                section
+                  header
+                    text "Appearance"
+                  row
+                    row role="radiogroup" aria-label="Appearance" flex=1 testId="appearance"
+                      for a in ["auto", "light", "dark"] key=a
+                        button role="radio" aria-checked=(appearance == a) press=setAppearance(a) flex=1 testId=`appearance-${a}`
+                          text appearanceLabel(a)
+                  footer
+                    text "Auto follows the system. The terminal keeps its own theme." testId="appearance-hint"
+              if e.params.page == "themes"
+                section
+                  row padding=0
+                    TerminalCanvas(terminalKey="preview", lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false)
+                section
+                  header
+                    text "Dark"
+                  for t in themeList.filter(t => not t.light) key=t.id
+                    ThemeRow(t=t, chosen=(themeId == t.id), pick=setTheme(t.id))
+                section
+                  header
+                    text "Light"
+                  for t in themeList.filter(t => t.light) key=t.id
+                    ThemeRow(t=t, chosen=(themeId == t.id), pick=setTheme(t.id))
+              if e.params.page == "terminal"
+                section
+                  header
+                    text "Text"
+                  row
+                    text "Font"
+                    select value=fontFamily change=setFontFamily aria-label="Font" testId="set-font"
+                      for f in ["System Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Menlo"] key=f
+                        option f value=f
+                  row
+                    text `Size ${fontSize} pt` flex-shrink=0 testId="font-size-label"
+                    input type="range" min=8 max=28 step=1 value=fontSize change=setFontSize aria-label="Font Size" flex=1 min-width=0 testId="set-font-size"
+                  row
+                    text `Line Height ${lineHeight.toFixed(1)}` flex-shrink=0 testId="line-height-label"
+                    input type="range" min=1 max=1.6 step=0.1 value=lineHeight change=setLineHeight aria-label="Line Height" flex=1 min-width=0 testId="set-line-height"
+                section
+                  header
+                    text "Cursor"
+                  row
+                    row role="radiogroup" aria-label="Cursor Shape" flex=1
+                      for c in ["block", "bar", "underline"] key=c
+                        button role="radio" aria-checked=(cursorShape == c) press=setCursor(c) flex=1 testId=`cursor-${c}`
+                          text (c == "block" ? "Block" : c == "bar" ? "Bar" : "Underline")
+                  row
+                    text "Blinking Cursor"
+                    input type="checkbox" switch checked=cursorBlink change=setBlink aria-label="Blinking Cursor" testId="set-blink"
+                section
+                  header
+                    text "Behaviour"
+                  row
+                    text "Scrollback Lines"
+                    input type="number" value=`${scrollback}` change=setScrollback min=500 max=100000 step=500 aria-label="Scrollback Lines" testId="set-scrollback"
+                  row
+                    text "Bell Haptic"
+                    input type="checkbox" switch checked=bellHaptic change=setBell aria-label="Bell Haptic" testId="set-bell"
+                section
+                  header
+                    text "Echo Prediction"
+                  row
+                    text "Predict Typing"
+                    input type="checkbox" switch checked=echoPrediction change=setPrediction aria-label="Echo Prediction" testId="set-prediction"
+                  row
+                    text "Underline Predictions"
+                    input type="checkbox" switch checked=predictionUnderline change=setUnderline disabled=(not echoPrediction) aria-label="Underline Predictions" testId="set-underline"
+                  footer
+                    text "Shows what you type at once on a slow link, as the desktop app does. Needs a host with regina_echo; older hosts show typing when it echoes."
+              if e.params.page == "keyboard"
+                section
+                  header
+                    text "Accessory Bar"
+                  for k in ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash"] key=k
+                    row
+                      text keyLabel(k) flex=1
+                      if accessoryKeys.includes(k)
+                        button press=moveKey(k, -1) aria-label=`Move ${keyLabel(k)} Left` disabled=(accessoryKeys.indexOf(k) == 0) testId=`key-up-${k}`
+                          image "symbol:icon.key-up"
+                        button press=moveKey(k, 1) aria-label=`Move ${keyLabel(k)} Right` disabled=(accessoryKeys.indexOf(k) == accessoryKeys.length - 1) testId=`key-down-${k}`
+                          image "symbol:icon.key-down"
+                      input type="checkbox" switch checked=accessoryKeys.includes(k) change=toggleKeyOn(k) aria-label=`Show ${keyLabel(k)}` testId=`key-on-${k}`
+                  button press=resetKeys testId="keys-reset"
+                    text "Reset Keys"
+                section
+                  header
+                    text "Modifiers"
+                  row
+                    text "Ctrl Releases After One Key"
+                    input type="checkbox" switch checked=ctrlSticky change=setCtrlSticky aria-label="Ctrl Releases After One Key" testId="set-ctrl-sticky"
+                  row
+                    text "Option Sends Alt (Esc Prefix)"
+                    input type="checkbox" switch checked=optionAsAlt change=setOptionAsAlt aria-label="Option Sends Alt" testId="set-alt"
+                  row
+                    text "Key Haptics"
+                    input type="checkbox" switch checked=keyHaptics change=setKeyHaptics aria-label="Key Haptics" testId="set-key-haptics"
+              if e.params.page == "developer"
+                section
+                  row
+                    text "Demo Mode"
+                    input type="checkbox" switch checked=demoMode change=setDemo aria-label="Demo Mode" testId="set-demo"
+                  footer
+                    text "Simulated hosts and sessions, for trying Regina without a server."
+                for d in diag key=d.id
+                  section
+                    header
+                      text d.name
+                    DiagRow(label="Endpoint", value=d.endpoint, id=`diag-endpoint-${d.id}`)
+                    DiagRow(label="State", value=d.state, id=`diag-state-${d.id}`)
+                    DiagRow(label="Transport", value=d.transport, id=`diag-transport-${d.id}`)
+                    DiagRow(label="Round Trip", value=d.rtt, id=`diag-rtt-${d.id}`)
+                    DiagRow(label="Traffic", value=d.traffic, id=`diag-traffic-${d.id}`)
+                    DiagRow(label="Core", value=d.serverVersion, id=`diag-core-${d.id}`)
+                    DiagRow(label="Features", value=d.features, id=`diag-features-${d.id}`)
+                    DiagRow(label="Echo Prediction", value=d.echo, id=`diag-echo-${d.id}`)
+                    if d.lastError != ""
+                      DiagRow(label="Last Error", value=d.lastError, id=`diag-error-${d.id}`)
+                    footer
+                      text d.fallback testId=`diag-fallback-${d.id}`
+                section
+                  link href=path("page", "logs") testId="open-logs"
+                    text "Connection Log" flex=1
+                    image "symbol:forward-chevron"
+                  button press=exportDiagnostics disabled=pending(exported) testId="export-diagnostics"
+                    text "Export Diagnostics"
+                  footer
+                    text "The report holds each host's address, state and log. Tokens are never in it."
+              if e.params.page == "logs"
+                section
+                  if logLines.length == 0
+                    row
+                      text "Nothing logged yet." color="-exact-secondary-label" testId="logs-empty"
+                  for l, i in logLines key=`${i}`
+                    row
+                      text l font-family="ui-monospace, monospace" font="-exact-caption1" testId=`log-${i}`
+                section
+                  button press=clearLogs destructive=true testId="logs-clear"
+                    text "Clear Log"
+              if e.params.page == "about"
+                section
+                  DiagRow(label="Version", value=about.version, id="about-version")
+                  DiagRow(label="Terminal Engine", value=(engine == "" ? about.engine : engine), id="about-engine")
+                  DiagRow(label="Backend", value=about.backend, id="about-backend")
+                section
+                  link href=path("page", "licenses") testId="open-licenses"
+                    text "Licenses" flex=1
+                    image "symbol:forward-chevron"
+              if e.params.page == "licenses"
+                section
+                  for l in about.licenses key=l.name
+                    row
+                      text l.name flex=1
+                      text l.license color="-exact-secondary-label"
+        if e.name == "host"
+          column navigationKey=`${e.id}` navigationScroll="host-detail" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-host"
+            for h in hostList.filter(x => x.id == e.params.id) key=h.id
+              header display="flex" align-items="center" padding="8px 16px"
+                text h.name role="heading" aria-level=2 testId="hostdetail-title"
+              list id="host-detail" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+                section
+                  DiagRow(label="Address", value=h.endpoint, id="hostdetail-endpoint")
+                  DiagRow(label="State", value=h.stateLabel, id="hostdetail-state")
+                  if h.stateKind == "online" or h.stateKind == "connecting" or h.stateKind == "reconnecting"
+                    button press=disconnectHost(h.id) testId="hostdetail-disconnect"
+                      text "Disconnect"
+                  else
+                    button press=connectHost(h.id) testId="hostdetail-connect"
+                      text "Connect"
+                section
+                  header
+                    text "Certificate"
+                  row
+                    text (h.fingerprint == "" ? "Not pinned yet: the first connection pins it." : h.fingerprint) font-family="ui-monospace, monospace" font="-exact-footnote" white-space="pre-wrap" flex=1 testId="hostdetail-fingerprint"
+                  footer
+                    text (h.trust == "pinned" ? "Pinned when paired." : h.trust == "learned" ? "Pinned on first use. Check it matches `rgn pair` on the host." : "Unverified until the first connection.") testId="hostdetail-trust"
+                if not h.demo
+                  section
+                    button press=startHostRename(h.id, h.name) testId="hostdetail-rename"
+                      text "Rename"
+                    button press=moveHost(h.id, -1) disabled=(not h.canMoveUp) testId="hostdetail-up"
+                      text "Move Up"
+                    button press=moveHost(h.id, 1) disabled=(not h.canMoveDown) testId="hostdetail-down"
+                      text "Move Down"
+                  section
+                    button press=askRemoveHost(h.id) destructive=true testId="hostdetail-remove"
+                      text "Remove Host"
+                    footer
+                      text "Forgets its token and certificate on this device."
+                else
+                  section
+                    footer
+                      text "A Demo Mode host: turn Demo Mode off in Developer to hide it."
+      if toast != ""
+        text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color="-exact-secondary-background" color="-exact-label" testId="toast"
+
+      // ---- menus ----
+      column id="host-menu" popover="auto" role="menu" aria-label="Hosts"
+        for h in home.hosts key=h.id
+          button role="menuitemradio" aria-checked=h.active press=chooseHost(h.id) popovertarget="host-menu" popovertargetaction="hide" testId=`menu-host-${h.id}`
+            text h.name
+            text h.stateLabel
+        hr
+        button press=openConnect popovertarget="host-menu" popovertargetaction="hide" testId="menu-pair"
+          image "symbol:add"
+          text "Connect to Remote Host"
+      column id="home-menu" popover="auto" role="menu"
+        button press=openConnect popovertarget="home-menu" popovertargetaction="hide" testId="menu-connect"
+          image "symbol:add"
+          text "Connect to Remote Host"
+        button press=pullRefresh popovertarget="home-menu" popovertargetaction="hide" testId="menu-refresh"
+          image "symbol:refresh"
+          text "Reconnect All"
+        button press=openPage("hosts") popovertarget="home-menu" popovertargetaction="hide" testId="menu-hosts"
+          image "symbol:icon.host-desktop"
+          text "Manage Hosts"
+      column id="filter-menu" popover="auto" role="menu" aria-label="Filter"
+        column role="group" aria-label="Status"
+          for s in ["blocked", "done", "running", "idle"] key=s
+            button role="menuitemcheckbox" aria-checked=hasStatus(statusFilter, s) press=toggleStatus(s) keepsMenuPresented=true testId=`filter-${s}`
+              text (s == "blocked" ? "Blocked" : s == "done" ? "Done" : s == "running" ? "Running" : "Idle")
+        column role="group" aria-label="Host"
+          button role="menuitemradio" aria-checked=(hostFilter == "") press=filterHost("") keepsMenuPresented=true testId="filter-host-all"
+            text "All Hosts"
+          for h in hostList key=h.id
+            button role="menuitemradio" aria-checked=(hostFilter == h.id) press=filterHost(h.id) keepsMenuPresented=true testId=`filter-host-${h.id}`
+              text h.name
+        hr
+        button press=clearFilters popovertarget="filter-menu" popovertargetaction="hide" disabled=(not filtering) testId="filter-clear"
+          text "Clear Filters"
+      column id="hostblock-menu" popover="auto" role="menu" aria-label=aimedTitle
+        button press=chooseHost(aimed) popovertarget="hostblock-menu" popovertargetaction="hide" testId="hmenu-first"
+          image "symbol:star"
+          text "Show First"
+        button press=connectAimed popovertarget="hostblock-menu" popovertargetaction="hide" testId="hmenu-connect"
+          image "symbol:refresh"
+          text (aimedKind == "online" or aimedKind == "connecting" or aimedKind == "reconnecting" ? "Disconnect" : "Connect")
+        button press=newSession(aimed, "") popovertarget="hostblock-menu" popovertargetaction="hide" disabled=(aimedKind != "online") testId="hmenu-new"
+          image "symbol:add"
+          text "New Session"
+        button press=openHost(aimed) popovertarget="hostblock-menu" popovertargetaction="hide" testId="hmenu-settings"
+          image "symbol:settings"
+          text "Host Settings"
+      column id="row-menu" popover="auto" role="menu" aria-label=aimedTitle
+        button press=askRename(aimed, aimedTitle) popovertarget="row-menu" popovertargetaction="hide" testId="row-menu-rename"
+          image "symbol:pencil"
+          text "Rename"
+        button press=askClose(aimed, aimedTitle) destructive=true popovertarget="row-menu" popovertargetaction="hide" testId="row-menu-close"
+          image "symbol:close"
+          text "Close Session"
+      column id="terminal-menu" popover="auto" role="menu"
+        button press=askRename(termKey, term.title) popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-rename"
+          image "symbol:pencil"
+          text "Rename"
+        button press=copyScreen popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-copy"
+          image "symbol:copy"
+          text "Copy All"
+        button press=shareScreen popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-share"
+          image "symbol:share"
+          text "Share"
+        button press=fontBigger popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-bigger"
+          image "symbol:add"
+          text "Larger Text"
+        button press=fontSmaller popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-smaller"
+          image "symbol:minus"
+          text "Smaller Text"
+        hr
+        button press=askClose(termKey, term.title) destructive=true popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-close"
+          image "symbol:close"
+          text "Close Session"
+      column id="more-keys" popover="auto" role="menu" aria-label="More Keys"
+        for k in ["home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"] key=k
+          button press=key(k) popovertarget="more-keys" popovertargetaction="hide" testId=`more-${k}`
+            text (k.startsWith("f") and k.length <= 3 ? k.toUpperCase() : keyLabel(k))
+      column id="switcher-menu" popover="auto" role="menu"
+        button press=newSession(sw.host, "") popovertarget="switcher-menu" popovertargetaction="hide" testId="smenu-new"
+          image "symbol:add"
+          text "New Session"
+        button press=back popovertarget="switcher-menu" popovertargetaction="hide" testId="smenu-sessions"
+          image "symbol:list"
+          text "Sessions List"
+      column id="switcher-hosts" popover="auto" role="menu" aria-label="Hosts"
+        for h in sw.hosts key=h.id
+          button role="menuitemradio" aria-checked=(h.id == sw.host) press=pickSwitcherHost(h.id) popovertarget="switcher-hosts" popovertargetaction="hide" testId=`shost-${h.id}`
+            text h.name
+      column id="card-menu" popover="auto" role="menu" aria-label=aimedTitle
+        button press=openTerminal(aimed) popovertarget="card-menu" popovertargetaction="hide" testId="cmenu-open"
+          image "symbol:open-app"
+          text "Open"
+        button press=askRename(aimed, aimedTitle) popovertarget="card-menu" popovertargetaction="hide" testId="cmenu-rename"
+          image "symbol:pencil"
+          text "Rename"
+        button press=moveCard(aimed, -1) popovertarget="card-menu" popovertargetaction="hide" testId="cmenu-earlier"
+          image "symbol:icon.key-left"
+          text "Move Earlier"
+        button press=moveCard(aimed, 1) popovertarget="card-menu" popovertargetaction="hide" testId="cmenu-later"
+          image "symbol:icon.key-right"
+          text "Move Later"
+        button press=closeCard(aimed, aimedTitle) destructive=true popovertarget="card-menu" popovertargetaction="hide" testId="cmenu-close"
+          image "symbol:close"
+          text "Close Session"
+
+      // ---- sheets and alerts ----
+      dialog id="connect" aria-label="Connect to Remote Host" width="100%" box-sizing="border-box" testId="connect-sheet"
+        column gap=12 padding=16 align-items="stretch"
+          text "Connect to Remote Host" role="heading" aria-level=2 text-align="center"
+          text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote"
+          button press=openManual commandfor="connect" command="close" buttonStyle="bordered" testId="connect-manual"
             text "Set Up Manually"
-          button commandfor="connect" command="close" buttonStyle="filled" testId="connect-qr"
-            image "symbol:camera"
+          button press=openScan commandfor="connect" command="close" buttonStyle="filled" testId="connect-qr"
+            image "symbol:icon.qr"
             text "Pair via QR Code"
+      dialog id="rename" role="alertdialog" aria-label="Rename Session"
+        input value=renameDraft input=editRename submit=rename aria-label="Name" autofocus=true testId="rename-field"
+        button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"
+          text "Rename"
+        button commandfor="rename" command="close" testId="rename-cancel"
+          text "Cancel"
+      dialog id="close" role="alertdialog" aria-label=`Close ${aimedTitle}?`
+        text "The program in it is ended on the host." testId="close-message"
+        button press=closeAimed destructive=true commandfor="close" command="close" testId="close-confirm"
+          text "Close"
+        button commandfor="close" command="close" testId="close-cancel"
+          text "Cancel"
+      dialog id="host-rename" role="alertdialog" aria-label="Rename Host"
+        input value=hostDraft input=editHostDraft submit=saveHostName aria-label="Host Name" autofocus=true testId="host-rename-field"
+        button press=saveHostName commandfor="host-rename" command="close" disabled=(hostDraft.trim() == "") testId="host-rename-save"
+          text "Rename"
+        button commandfor="host-rename" command="close" testId="host-rename-cancel"
+          text "Cancel"
+      dialog id="remove-host" role="alertdialog" aria-label=`Remove ${aimedHost}?`
+        text "Its token and pinned certificate are deleted from this device."
+        button press=removeHost destructive=true commandfor="remove-host" command="close" testId="remove-host-confirm"
+          text "Remove"
+        button commandfor="remove-host" command="close" testId="remove-host-cancel"
+          text "Cancel"
+      dialog id="pin-changed" role="alertdialog" aria-label="Certificate Changed"
+        text "This address is paired with another certificate. Replace it only if you reinstalled or re-keyed the host: otherwise someone may be in between." testId="pin-changed-message"
+        button press=replacePin destructive=true commandfor="pin-changed" command="close" testId="pin-replace"
+          text "Replace"
+        button commandfor="pin-changed" command="close" testId="pin-keep"
+          text "Keep the Old One"
+
+
+
+// A session's icon: Regina's own glyph for the program, white on its colour tile.
+component SessionIcon
+  props
+    icon: string
+    tile: string
+    size: number
+  view
+    view width=size height=size border-radius=(size * 0.26) background-color=tile display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+      image icon color="ink.on-tile" font-size=(size * 0.6)
+
+// A settings row: coloured icon, label, grey value, chevron.
+component SettingLink
+  props
+    page: string
+    icon: string
+    tile: string
+    label: string
+    value: string
+  view
+    link href=path("page", page) testId=`settings-${page}`
+      SessionIcon(icon=icon, tile=tile, size=28)
+      text label flex=1
+      if value != ""
+        text value color="-exact-secondary-label" testId=`settings-value-${page}`
+      image "symbol:forward-chevron"
+
+component DiagRow
+  props
+    label: string
+    value: string
+    id: string
+  view
+    row gap=12
+      text label flex-shrink=0
+      text value color="-exact-secondary-label" text-align="end" flex=1 min-width=0 overflow-wrap="anywhere" testId=id
+
+component ThemeRow
+  props
+    t: Theme
+    chosen: bool
+    pick: action
+  view
+    button role="radio" aria-checked=chosen press=pick testId=`theme-${t.id}`
+      row gap=3 padding=4 border-radius=6 background-color=t.background aria-hidden=true
+        for c, i in t.swatches key=`${i}`
+          view width=8 height=16 border-radius=2 background-color=c
+      text t.name flex=1
+      if chosen
+        image "symbol:checkmark"
+
+// The confirmation before a scanned or linked pairing is kept.
+component PairingSummary
+  props
+    p: Pairing
+    pairing: bool
+    error: string
+    confirm: action
+    retry: action
+    prefix: string
+  view
+    list appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+      if not p.ok
+        section
+          row
+            text (p.error == "" ? "Reading the code…" : p.error) color=(p.error == "" ? "-exact-secondary-label" : "-exact-system-red") testId=`${prefix}-invalid`
+          button press=retry testId=`${prefix}-retry`
+            text "Try Again"
+      else
+        section
+          DiagRow(label="Name", value=p.name, id=`${prefix}-name`)
+          DiagRow(label="Address", value=p.endpoint, id=`${prefix}-endpoint`)
+          if p.oneTime
+            DiagRow(label="Token", value="One-time pairing secret", id=`${prefix}-token`)
+          else
+            DiagRow(label="Token", value="Included", id=`${prefix}-token`)
+        section
+          header
+            text "Certificate"
+          row
+            text p.fingerprint font-family="ui-monospace, monospace" font="-exact-footnote" white-space="pre-wrap" testId=`${prefix}-fingerprint`
+          footer
+            text "Check it matches what the host shows."
+        if error != ""
+          section
+            row
+              text error color="-exact-system-red" testId=`${prefix}-error`
+        section
+          button press=confirm disabled=pairing testId=`${prefix}-confirm`
+            text "Pair"

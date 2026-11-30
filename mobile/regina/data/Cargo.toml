@@ -17,6 +17,9 @@ crate-type = ["rlib"]
 
 [dependencies]
 exact-runner.workspace = true
+exact-data.workspace = true
+serde_json = "1"
+regina-app = { path = "../../crates/regina-app" }
 regina-vt = { path = "../../crates/regina-vt" }
 
 # build.rs writes the view's shapes as Rust structs (`contract rust`).
