@@ -74,7 +74,6 @@ struct Live {
 
 pub struct Net {
     network: Network,
-    native: Native,
     hosts: Vec<Paired>,
     /// The secret store was read (it is read once, at the first answer).
     loaded: bool,
@@ -86,14 +85,14 @@ pub struct Net {
 impl Net {
     pub fn new(native: Native) -> Net {
         let network = Network::default();
-        let announce = native.clone();
+        let announce = native;
         network.set_waker(move |kind| {
             announce.changed(match kind {
                 Wake::Topology => TOPIC_NET,
                 Wake::Terminal => TOPIC_SCREEN,
             })
         });
-        Net { network, native, hosts: Vec::new(), loaded: false, dirty: false, live: HashMap::new() }
+        Net { network, hosts: Vec::new(), loaded: false, dirty: false, live: HashMap::new() }
     }
 
     pub fn grants() -> String {
