@@ -1,7 +1,7 @@
 // Regina mobile: every screen of mobile/DESIGN.md.
 //
 //   home          "/"                        hosts, their workspaces and sessions; search, filter, the toolbar
-//   connect       dialog "connect"           Connect to Remote Host (content-height sheet)
+//   connect       "/connect"                Connect to Remote Host (content-height sheet)
 //   manual        "/connect/manual"          the manual pairing form (sheet)
 //   scan          "/connect/scan"            the QR scanner (sheet)
 //   pair          "/pair"                    a regina://pair deep link, confirmed before it is kept
@@ -27,6 +27,7 @@ routes nav
   home "/"
     terminal "/terminal/:id"
     switcher "/switcher"
+    connect "/connect"
     manual "/connect/manual"
     scan "/connect/scan"
     pair "/pair"
@@ -37,6 +38,12 @@ routes nav
 shape Time
   epochAtZero: number
   utcOffset: number
+
+// The device fact that says whether the software keyboard is up: the IME's
+// inset (data none; exactViewport answers it). 0 with no keyboard, so the
+// terminal's keyboard button reads it to draw its latch.
+shape Viewport
+  keyboardHeight: number
 
 shape Row
   key: string
@@ -108,11 +115,14 @@ shape Term
   title: string
   cwd: string
   workspace: string
+  host: string
   hostName: string
   icon: string
   tile: string
   chip: string
   connected: bool
+  // Why the host is not connected ("" while it is): shown with a Retry button.
+  offline: string
   echo: bool
   // A request to the core in flight ("Attaching…") or the last one that failed.
   pending: string
@@ -259,10 +269,12 @@ component Regina
   state notifiedSeq = 0
   // The New Session answer last opened (the core answers a create later).
   state openedCreated = ""
-  // The terminal's input field holds a zero-width sentinel between edits
-  // (data/src/terminal.rs, regina-terminal's field.rs): every key the soft
-  // keyboard types is an edit of it, Backspace included.
-  state field = "\u{200B}"
+  // The terminal's input field holds a stock of zero-width sentinels between
+  // edits (data/src/terminal.rs, regina-terminal's field.rs): every key the
+  // soft keyboard types is an edit of it, Backspace included.
+  state field = "\u{200B}\u{200B}\u{200B}\u{200B}"
+  // The restock the view last wrote with `setRangeText`, so one is written once.
+  state restocked = ""
   state switcherHost = ""
   state switcherPage = 0
   state settingsQuery = ""
@@ -277,11 +289,13 @@ component Regina
   state toast = ""
 
   resource time = exactTime() as shape Time
+  // The device's keyboard inset: the button's latch, and nothing else.
+  resource keypad = exactViewport() as shape Viewport
   resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect) as shape Home else empty(ready=false) transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="") transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="") transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
@@ -301,7 +315,7 @@ component Regina
   mutation paired as shape Reply refreshes home, hostList then afterPair
   mutation hostEdited as shape Reply queue refreshes home, hostList then afterHostEdit
   mutation hostRemoved as shape Reply refreshes home, hostList then afterHostRemove
-  mutation connected as shape Reply parallel refreshes home, hostList
+  mutation connected as shape Reply parallel refreshes home, hostList, term
   mutation refreshed as shape Reply refreshes home, hostList
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
@@ -316,6 +330,10 @@ component Regina
   derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
   derive openLink = match termSent { case some(r) => r.open, case none => "" }
   derive fieldReset = match termSent { case some(r) => r.reset, case none => "" }
+  derive fieldRestock = match termSent { case some(r) => r.restock, case none => "" }
+  // The software keyboard is up when the device says it covers part of the
+  // screen: the terminal's keyboard button draws its latch from this.
+  derive keyboardUp = keypad.keyboardHeight >= 120
   // The accessory bar's latches: the frame's on a phone, the last reply's where
   // no frame is drawn (the headless Linux host).
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
@@ -372,7 +390,7 @@ component Regina
     switcherPage = 0
     nav = push(nav, "/switcher")
   action openConnect
-    showModal("connect")
+    nav = push(nav, "/connect")
   action openTerminal(key: string)
     aimed = key
     nav = top(nav).name == "switcher" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
@@ -465,6 +483,9 @@ component Regina
     send connected = connectHost(id, demoMode)
   action disconnectHost(id: string)
     send connected = disconnectHost(id, demoMode)
+  // The terminal screen's Retry: dial the host again now (also after a Failed).
+  action retryTerminal(host: string)
+    send connected = connectHost(host, demoMode)
 
   // ---- connect: manual ----
   action openManual
@@ -474,7 +495,9 @@ component Regina
     mToken = ""
     mName = ""
     replacing = false
-    nav = push(nav, "/connect/manual")
+    // From the connect sheet the form takes its place, so that closing it
+    // (and a successful pair's Back) returns to the screen the sheet covered.
+    nav = top(nav).name == "connect" ? replace(nav, "/connect/manual") : push(nav, "/connect/manual")
   action editAddress(v: string)
     mAddress = v
   action editPort(v: string)
@@ -517,7 +540,7 @@ component Regina
   action openScan
     scanPayload = ""
     send opened = getUserMedia(video=true, videoConstraints=backCamera)
-    nav = push(nav, "/connect/scan")
+    nav = top(nav).name == "connect" ? replace(nav, "/connect/scan") : push(nav, "/connect/scan")
   action arm
     match opened
       case some(s)
@@ -589,9 +612,14 @@ component Regina
   action onCanvas(t: string)
     if t.startsWith("font ")
       fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
+    // The terminal has no visible field to tap: a tap on the grid focuses the
+    // invisible one, which is what brings the soft keyboard up (Exact hands
+    // Android keys only to a focused field).
+    if t.startsWith("tap ")
+      focus("term-input")
     send termSent = terminalMessage(termKey, t)
   // The field is written back after each answer (`afterTerm`), with the
-  // sentinel the session asks for: Exact drops a value that does not answer
+  // sentinels the session asks for: Exact drops a value that does not answer
   // the field's newest edit, and the session tells which one the field holds
   // by the sentinel in it (regina-terminal's field.rs). A composition stays.
   action fieldEdited(v: string, e: InputEvent)
@@ -620,8 +648,25 @@ component Regina
   action afterTerm
     if fieldReset != ""
       field = fieldReset
+    // A phone can leave the field with no sentinel at all — a Backspace
+    // deletes the last one and the value above never lands on Android — and an
+    // empty field gives the soft keyboard nothing to delete, so every later
+    // Backspace is lost (regina-terminal's field.rs, `restock`). A command
+    // lands where a value does not: `setRangeText` writes the stock back.
+    if fieldRestock != "" and fieldRestock != restocked
+      restocked = fieldRestock
+      setRangeText("term-input", fieldRestock, 0, 1000000, "end")
+    if fieldRestock == ""
+      restocked = ""
     if openLink != ""
       openURL(openLink)
+  // The keyboard button: down it puts the soft keyboard away, up it brings it
+  // back by focusing the invisible field (which is the only way to ask).
+  action toggleKeyboard
+    if keyboardUp
+      blur("term-input")
+    else
+      focus("term-input")
   action copySelection
     copyText(tframe.selection)
     toast = "Copied"
@@ -819,23 +864,41 @@ component Regina
                 text (term.workspace == "" ? term.hostName : `${term.workspace} · ${term.hostName}`) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
               button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                 image "symbol:more" color="-exact-label"
-            if not term.exists and not pending(term)
+            if not term.exists and term.offline != ""
+              column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty"
+                image "symbol:icon.offline" font-size=36 color="-exact-secondary-label"
+                text "Not Connected" role="heading" font="-exact-headline" color="-exact-label"
+                text term.offline role="status" font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
+                button press=retryTerminal(term.host) buttonStyle="filled" testId="terminal-retry"
+                  text "Retry"
+                button press=back buttonStyle="bordered" testId="terminal-offline-back"
+                  text "Back to Sessions"
+            else if not term.exists and not pending(term)
               EmptyState(symbol="symbol:icon.offline", title="Session Closed", message="This terminal is no longer on the host.")
                 button press=back buttonStyle="filled" testId="terminal-gone-back"
                   text "Back to Sessions"
             else
               TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
-              if not term.connected
-                text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
+              // Never "loading for ever": a host that is away says why, with a
+              // Retry that dials it again, over the last screen it showed.
+              if term.offline != ""
+                row role="status" gap=8 align-items="center" padding="4px 12px" testId="terminal-offline"
+                  text term.offline flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
+                  button press=retryTerminal(term.host) buttonStyle="bordered" testId="terminal-retry-screen"
+                    text "Retry"
               if term.pending != ""
                 text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
-              // The field and the keys share one line where the window is wide
-              // (landscape: the keyboard leaves the canvas little height, and
-              // a second line for the keys took the rest), and stack on a phone
-              // held upright. The canvas keeps a few rows whatever happens.
-              row flex-wrap="wrap" align-items="center" justify-content="center" gap=8 padding="6px 12px" padding-bottom="calc(6px + var(--exact-safe-area-inset-bottom))"
-                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" flex="1 1 360px" min-width=0 testId="terminal-input"
-                row role="group" aria-label="Keys" gap=6 flex-shrink=0 padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+              // The app is portrait only (app.json `orientation`): the keys
+              // pill sits under the canvas, and the keyboard button beside it.
+              // The input field is invisible and takes no row at all: text goes
+              // straight into the terminal, as in a desktop terminal (the field
+              // exists only to hold the soft keyboard, which Exact hands no raw
+              // keys; data/src/terminal.rs, regina-terminal's field.rs).
+              column position="relative" padding="0 12px 8px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
+                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) position="absolute" left=0 bottom=0 width=1 height=1 opacity=0 caret-color="transparent" color="transparent" background-color="transparent" border-width=0 padding=0 font-size=1 testId="terminal-input"
+                row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                  button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
+                    image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
                   for k in accessoryKeys key=k
                     if keySymbol(k) != ""
                       button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
@@ -884,6 +947,16 @@ component Regina
                 row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
                   for n in range(pageCount) key=n
                     button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? "-exact-label" : "-exact-tertiary-label") testId=`page-${n}`
+        if e.name == "connect"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect"
+            column gap=12 padding="8px 16px 16px" align-items="stretch" testId="connect-sheet"
+              text "Connect to Remote Host" role="heading" aria-level=2 text-align="center" testId="connect-title"
+              text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote" testId="connect-note"
+              button press=openManual buttonStyle="bordered" testId="connect-manual"
+                text "Set Up Manually"
+              button press=openScan buttonStyle="filled" testId="connect-qr"
+                image "symbol:icon.qr"
+                text "Pair via QR Code"
         if e.name == "manual"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -1334,18 +1407,16 @@ component Regina
           image "symbol:close"
           text "Close Session"
 
-      // ---- sheets and alerts ----
-      dialog id="connect" aria-label="Connect to Remote Host" width="100%" box-sizing="border-box" testId="connect-sheet"
-        column gap=12 padding=16 align-items="stretch"
-          text "Connect to Remote Host" role="heading" aria-level=2 text-align="center"
-          text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote"
-          button press=openManual commandfor="connect" command="close" buttonStyle="bordered" testId="connect-manual"
-            text "Set Up Manually"
-          button press=openScan commandfor="connect" command="close" buttonStyle="filled" testId="connect-qr"
-            image "symbol:icon.qr"
-            text "Pair via QR Code"
-      dialog id="rename" role="alertdialog" aria-label="Rename Session"
-        input value=renameDraft input=editRename aria-label="Name" autofocus=true testId="rename-field"
+      // ---- alerts ----
+      // A dialog Android's painted host presents must be alert-shaped, and its
+      // rows must be text, buttons and the cancel alone: a field is none of
+      // those, so a dialog holding one is presented only as the author's own
+      // box in HTML's top layer (host/android/README.md, "The top layer"; the
+      // `dialog_presentation.awk` check in mobile/tests/run.sh refuses a
+      // showModal'd dialog with a field that is not author-painted). Hence the
+      // surface: `-exact-secondary-background`, padding, corners and width.
+      dialog id="rename" role="alertdialog" aria-label="Rename Session" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+        input value=renameDraft input=editRename aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="rename-field"
         button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"
           text "Rename"
         button commandfor="rename" command="close" testId="rename-cancel"
@@ -1356,8 +1427,8 @@ component Regina
           text "Close"
         button commandfor="close" command="close" testId="close-cancel"
           text "Cancel"
-      dialog id="host-rename" role="alertdialog" aria-label="Rename Host"
-        input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true testId="host-rename-field"
+      dialog id="host-rename" role="alertdialog" aria-label="Rename Host" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+        input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true width="18rem" max-width="100%" testId="host-rename-field"
         button press=saveHostName commandfor="host-rename" command="close" disabled=(hostDraft.trim() == "") testId="host-rename-save"
           text "Rename"
         button commandfor="host-rename" command="close" testId="host-rename-cancel"

@@ -441,20 +441,28 @@ fn deferred_history_goes_above_the_scrollback() {
 fn the_soft_keyboard_field_types_and_composes() {
     let mut s = session(40, 4);
     let now = Instant::now();
-    let z = regina_terminal::field::SENTINEL;
-    s.field_input(&format!("{z}ls"), false, now);
-    s.field_input("", false, now);
-    s.field_input(&format!("{z}\n"), false, now);
-    assert_eq!(s.link().input(), b"ls\x7f\r");
+    // The view holds the stock of sentinels the session asked for; what the
+    // keyboard types and deletes is an edit of that field.
+    let mut native = s.field_reset().expect("nothing composes");
+    native.push_str("ls");
+    s.field_input(&native, false, now);
+    native.pop();
+    s.field_input(&native, false, now);
+    assert_eq!(s.link().input(), b"ls\x7f");
     s.link_mut().take();
-    // The view wrote back the sentinel the session asked for.
-    let z = s.field_reset().expect("nothing composes");
-    s.field_input(&format!("{z}にほ"), true, now);
-    let f = s.frame();
-    assert_eq!(f.preedit, "にほ", "the composition shows at the cursor");
-    assert_eq!(s.field_reset(), None, "a composition is the field's own");
-    assert!(s.link().sent.is_empty(), "nothing sent while composing");
-    s.field_input(&format!("{z}日本"), false, now);
+    native.push('\n');
+    s.field_input(&native, false, now);
+    assert_eq!(s.link().input(), b"\r", "Enter is a key, not text");
+    s.link_mut().take();
+    // An input method composes after what the field holds.
+    let base = native;
+    for step in ["に", "にほ", "にほん"] {
+        s.field_input(&format!("{base}{step}"), true, now);
+        assert_eq!(s.frame().preedit, step, "the composition shows at the cursor");
+        assert_eq!(s.field_reset(), None, "a composition is the field's own");
+        assert!(s.link().sent.is_empty(), "nothing sent while composing");
+    }
+    s.field_input(&format!("{base}日本"), false, now);
     assert_eq!(s.link().input(), "日本".as_bytes());
     assert_eq!(s.frame().preedit, "");
 }
@@ -525,6 +533,47 @@ fn a_fast_keyboard_sends_each_key_once_whether_or_not_the_reset_lands() {
         }
     }
     assert_eq!(s.link().input(), b"\x7f\x7f\x7f");
+}
+
+/// The owner's Pixel: the value write-back never lands (Exact refuses a value
+/// that does not answer the newest edit, and on Android the field keeps what
+/// was typed for the whole life of a focus), so once the field's sentinels are
+/// deleted it is empty, and an empty field gives the keyboard nothing to
+/// delete: no edit is told and every later Backspace is lost. The restock
+/// command (`setRangeText`) is what the view does, and a burst of ten
+/// Backspaces, on an empty field too, is ten DELs.
+#[test]
+fn a_burst_of_backspaces_on_a_field_whose_resets_never_land_is_a_del_each() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    let mut native = s.field_reset().expect("nothing composes");
+    assert!(native.chars().count() > 1, "the field starts with a stock of sentinels");
+    for tap in 1..=10 {
+        native.pop();
+        s.field_input(&native, false, now);
+        // The app's value write-back never lands; the view's restock does.
+        if let Some(restock) = s.field_restock() {
+            assert!(native.is_empty(), "tap {tap}: a restock comes only for an emptied field");
+            native = restock;
+            s.field_input(&native, false, now);
+        }
+    }
+    assert_eq!(s.link().input(), b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
+    // Typed text goes as text, and deleting it back is one DEL per character.
+    s.link_mut().take();
+    native.push_str("hi");
+    s.field_input(&native, false, now);
+    assert_eq!(s.link().input(), b"hi");
+    s.link_mut().take();
+    for _ in 0..2 {
+        native.pop();
+        s.field_input(&native, false, now);
+        if let Some(restock) = s.field_restock() {
+            native = restock;
+            s.field_input(&native, false, now);
+        }
+    }
+    assert_eq!(s.link().input(), b"\x7f\x7f");
 }
 
 /// Keys typed while the link refuses them although the stream did not say it
@@ -599,7 +648,7 @@ fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
         data(&mut s, k.as_bytes(), now);
         pty(&mut s, RAW, i as u64 + 1, now);
     }
-    let z = regina_terminal::field::SENTINEL;
+    let z = s.field_reset().expect("nothing composes");
     s.field_input(&format!("{z}c"), false, now);
     assert!(!predicted(&s.frame()).is_empty(), "a typed key is predicted");
     data(&mut s, b"c", now);

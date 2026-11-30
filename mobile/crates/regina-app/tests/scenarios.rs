@@ -480,3 +480,70 @@ fn a_host_from_the_old_store_never_prints_its_token() {
     assert_eq!(app.import_legacy(&[old]), 1);
     assert!(!app.diagnostics_report("").contains(TOKEN));
 }
+
+/// A pairing code names several addresses (`rgn pair` ranks the tailnet
+/// first, then the LAN): every one is kept, written with the host, and read
+/// back, so a phone that cannot route the first still has the rest. A store a
+/// build before this one wrote (one address per transport) still loads.
+#[test]
+fn a_pairing_code_keeps_every_address_it_names() {
+    let mut app = AppCore::default();
+    app.load(None, None);
+    app.set_demo(true);
+    let code = pairing::parse_payload(&format!(
+        "regina://pair?v=1&n=Box&q=100.64.0.7%3A4433&q=192.168.1.5%3A4433&q=box.tail.ts.net%3A4433\
+         &t=100.64.0.7%3A4434&t=192.168.1.5%3A4434&pin={MOCK_CERT}&tok={TOKEN}"
+    ))
+    .unwrap();
+    let PairOutcome::Added(_id) = app.pair(code, false).unwrap() else { panic!() };
+    let h = &app.paired()[0];
+    assert_eq!(h.quic_candidates(), ["100.64.0.7:4433", "192.168.1.5:4433", "box.tail.ts.net:4433"]);
+    assert_eq!(h.tcp_candidates(), ["100.64.0.7:4434", "192.168.1.5:4434"]);
+    assert!(h.last_good.is_none(), "nothing has connected yet");
+    // Written with the host (no secret in it), and read back whole.
+    let hosts = app.hosts_file();
+    assert!(hosts.contains("box.tail.ts.net:4433") && !hosts.contains(TOKEN));
+    let mut again = AppCore::default();
+    again.load(Some(&hosts), Some(&app.secrets()));
+    assert_eq!(again.paired()[0].quic_candidates(), h.quic_candidates());
+    assert_eq!(again.paired()[0].tcp_candidates(), h.tcp_candidates());
+    // Where the last handshake completed is kept too, and the next dial starts there.
+    let mut file: serde_json::Value = serde_json::from_str(&hosts).unwrap();
+    file["hosts"][0]["last_good"] = serde_json::json!({"address": "192.168.1.5:4434", "transport": "Tcp"});
+    let mut with_good = AppCore::default();
+    with_good.load(Some(&file.to_string()), Some(&app.secrets()));
+    assert_eq!(
+        with_good.paired()[0].last_good,
+        Some(regina_app::model::LastGood { address: "192.168.1.5:4434".into(), transport: regina_app::model::Transport::Tcp })
+    );
+
+    // An older store: one address per transport, no candidate lists, no last-good.
+    let old = r#"{"version":1,"next_id":2,"hosts":[{"id":"h1","name":"Old","address":"10.0.0.2","port":4433,"tcp_address":"10.0.0.2:4434","core_id":""}]}"#;
+    let mut legacy = AppCore::default();
+    legacy.load(Some(old), None);
+    let o = &legacy.paired()[0];
+    assert_eq!(o.quic_candidates(), ["10.0.0.2:4433"], "the one address an older store kept");
+    assert_eq!(o.tcp_candidates(), ["10.0.0.2:4434"]);
+    assert!(o.last_good.is_none());
+}
+
+/// A host that cannot be reached says why in the banner and on the terminal
+/// screen, with Retry, instead of loading for ever.
+#[test]
+fn a_host_that_cannot_be_reached_says_why_on_the_home_and_terminal_screens() {
+    let mut app = AppCore::default();
+    app.load(None, None);
+    let info = manual("box.unreachable.example", TOKEN);
+    let PairOutcome::Added(id) = app.pair(info, false).unwrap() else { panic!() };
+    app.tick(T0);
+    let home = app.home(&HomeQuery { active: id.clone(), ..Default::default() });
+    assert_eq!(home.banner_kind, "failed");
+    assert!(home.banner_text.starts_with("Can’t reach box.unreachable.example: "), "{}", home.banner_text);
+    // The terminal screen: the same reason, no endless "Attaching…", Retry offered.
+    let key = regina_app::model::TerminalKey::new(id.clone(), "t1").encode();
+    let t = app.terminal(&key);
+    assert_eq!(t.host, id);
+    assert!(!t.connected);
+    assert!(t.offline.starts_with("Can’t reach box.unreachable.example: "), "{}", t.offline);
+    assert_eq!(t.pending, "");
+}

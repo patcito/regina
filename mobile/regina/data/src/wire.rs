@@ -114,9 +114,12 @@ impl ClientPort for Wire {
                 name: host.name.clone(),
                 address: host.address.clone(),
                 tcp_address: host.tcp_address.clone(),
+                quic_candidates: host.quic_candidates.clone(),
+                tcp_candidates: host.tcp_candidates.clone(),
                 cert_pin: host.cert_pin.clone(),
                 token: host.token.clone(),
                 core_id: host.core_id.clone(),
+                ..WireHost::default()
             })
         });
         self.hosts
@@ -155,9 +158,14 @@ impl ClientPort for Wire {
                 // it logged, so the oldest ones would freeze the log.
                 let all = c.history();
                 let from = all.len().saturating_sub(200);
-                all[from..].iter().map(|e| format!("{} {:?}", e.at_ms, e.event)).collect()
+                all[from..].iter().map(|e| format!("{} {}", e.at_ms, e.event)).collect()
             })
             .unwrap_or_default()
+    }
+
+    fn last_good(&self, conn: Connection) -> Option<(String, Transport)> {
+        let good = self.with(|net| net.client(conn)).and_then(|c| c.host().last_good);
+        good.map(|g| (g.address, transport_(g.transport)))
     }
 
     fn traffic(&self, conn: Connection) -> (u64, u64) {

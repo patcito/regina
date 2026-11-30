@@ -60,11 +60,11 @@ if group terminal; then
     wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
   expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 29 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 23 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 27 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 10 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
-  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 26 passed" -- \
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 27 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
 fi
 
@@ -149,6 +149,10 @@ fi
 
 if group scripts; then
   S="$ROOT/scripts/mobile"
+  # The phone apps are portrait only (README, "Portrait only"): the manifest's
+  # `orientation` is the whole lock, so it must be there and say portrait.
+  expect "app.json locks the phone apps to portrait" 0 "^portrait$" -- \
+    wrap bun --no-env-file -e 'const m = await Bun.file("regina/app.json").json(); console.log(m.orientation ?? "")'
   if command -v shellcheck >/dev/null 2>&1; then SC=(shellcheck); else SC=(uv tool run --from shellcheck-py shellcheck); fi
   expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
   expect "fetch-exact --print-pin is the pin file" 0 "^[0-9a-f]{40}$" -- "$S/fetch-exact" --print-pin
@@ -210,9 +214,9 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 29 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 31 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
-  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 17 passed" -- \
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
 fi
 
@@ -224,9 +228,9 @@ if group client; then
     wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
   expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
     wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 8 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
-  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure" 0 "test result: ok. 8 passed" -- \
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists" 0 "test result: ok. 10 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
   # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
   old="$ROOT/mobile/.build/old-core/herdr-core"
@@ -255,7 +259,7 @@ if group netem; then
     if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
   done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
-    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 8 passed" -- \
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 10 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
   else
     echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
@@ -268,6 +272,58 @@ if group contract; then
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract --json --errors-only"
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
+    # Every dialog an action opens with showModal is presented by Android's
+    # painted host only when it is an alert-shaped alertdialog (or a dialog
+    # whose author painted its surface); a plain dialog is refused in the
+    # journal and nothing opens (host/android/README.md, "The top layer").
+    # An alert's rows are text, buttons and one cancel: a dialog holding a
+    # field (`input`, `textarea`, `select`) is refused as an alert even with
+    # role="alertdialog", so it must be the author's own painted box (that is
+    # the bug part 2 had with the connect sheet, and part 4 with Rename
+    # Session and Rename Host, which hold a field). A content-height sheet is
+    # a navigationPresentation="modal" route.
+    cat >"$T/dialog_presentation.awk" <<'AWK'
+/^[[:space:]]*dialog id="/ {
+  id = $0; sub(/^[[:space:]]*dialog id="/, "", id); sub(/".*/, "", id)
+  seen[id] = 1
+  at = match($0, /[^ ]/)
+  alert[id] = ($0 ~ /role="alertdialog"/)
+  painted[id] = ($0 ~ /background-color=/ || $0 ~ /background-image=/)
+  open = id
+  next
+}
+open != "" {
+  if ($0 ~ /^[[:space:]]*$/) next
+  indent = match($0, /[^ ]/)
+  if (indent <= at) { open = ""; next }
+  if ($0 ~ /^[[:space:]]*(input|textarea|select)([[:space:]]|$)/) field_of[open] = 1
+}
+/showModal\(/ {
+  line = $0
+  while (match(line, /showModal\("[^"]+"\)/)) {
+    t = substr(line, RSTART, RLENGTH)
+    sub(/^showModal\("/, "", t); sub(/"\)$/, "", t)
+    line = substr(line, RSTART + RLENGTH)
+    wanted[t] = 1
+  }
+}
+END {
+  bad = 0
+  for (t in wanted) {
+    if (!(t in seen)) continue
+    if (field_of[t] && !painted[t]) {
+      print "a dialog holding a field is no alert: paint its surface (background-color) so Android presents it: dialog \"" t "\""
+      bad = 1
+    } else if (!alert[t] && !painted[t]) {
+      print "for Android a plain dialog is refused, present a route instead: showModal(\"" t "\")"
+      bad = 1
+    }
+  }
+  if (!bad) print "ok"
+}
+AWK
+    expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
+      bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
       expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 10 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
@@ -292,7 +348,7 @@ if group screens; then
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
-    expect "app.test.contract: every screen driven headless" 0 "^20 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^21 passed, 0 failed" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
     expect "screenshots of every screen, light and dark" 0 "^34$" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"

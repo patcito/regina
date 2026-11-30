@@ -214,6 +214,12 @@ pub trait Backend {
     /// Forgets a host entirely (it was removed from the app).
     fn forget(&mut self, host: &str);
     fn state(&self, host: &str) -> ConnectionState;
+    /// The address and transport that last completed a handshake for `host`,
+    /// when the backend reports one: kept with the host so the next dial starts
+    /// there. No secret is in it.
+    fn last_good(&self, _host: &str) -> Option<(String, Transport)> {
+        None
+    }
     /// The connected host's workspaces with their terminals, in the core's order.
     fn workspaces(&self, host: &str) -> Vec<Workspace>;
     fn server_info(&self, host: &str) -> Option<ServerInfo>;

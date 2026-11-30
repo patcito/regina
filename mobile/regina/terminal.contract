@@ -46,8 +46,11 @@ shape TermFrame
   generation: number
   open: string
   // What the input field holds after this answer (data/src/terminal.rs, regina-terminal's
-  // field.rs): one of two sentinels, or "" while an input method composes.
+  // field.rs): a stock of sentinels, or "" while an input method composes.
   reset: string
+  // What the view must write back with `setRangeText` because the field holds no
+  // sentinel at all (an empty field hears no Backspace): the stock, or "".
+  restock: string
 
 component TerminalCanvas
   props
@@ -73,7 +76,7 @@ component TerminalCanvas
     onMessage(t)
   view
     if frame != ""
-      canvas surface=terminal(frame=frame, font=fontSize, padding=4, focused=true) message=heard flex=1 min-height=0 padding-left="var(--exact-safe-area-inset-left)" padding-right="var(--exact-safe-area-inset-right)" aria-label="Terminal" testId=`canvas-${terminalKey}`
+      canvas surface=terminal(frame=frame, font=fontSize, padding=4, focused=true) message=heard flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
       scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row

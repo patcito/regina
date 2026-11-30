@@ -36,7 +36,7 @@ use crate::screen::Screen;
 pub type Connection = u64;
 
 /// `regina_client::Host`, plus the app's own id for the paired host.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ClientHost {
     /// The app's id for the host (`h1`), which keys its terminals and its
     /// records; `regina_client::Host` has no id of its own.
@@ -46,6 +46,10 @@ pub struct ClientHost {
     pub address: String,
     /// The pinned TLS-over-TCP `host:port`, when the core listens on one.
     pub tcp_address: Option<String>,
+    /// Every QUIC candidate the pairing code listed, best first (empty: one address).
+    pub quic_candidates: Vec<String>,
+    /// Every TLS-over-TCP candidate.
+    pub tcp_candidates: Vec<String>,
     /// Lowercase hex SHA-256 of the core's certificate.
     pub cert_pin: String,
     pub token: String,
@@ -60,6 +64,8 @@ impl std::fmt::Debug for ClientHost {
             .field("name", &self.name)
             .field("address", &self.address)
             .field("tcp_address", &self.tcp_address)
+            .field("quic_candidates", &self.quic_candidates)
+            .field("tcp_candidates", &self.tcp_candidates)
             .field("cert_pin", &self.cert_pin)
             .field("token", &format_args!("<{} bytes>", self.token.len()))
             .field("core_id", &self.core_id)
@@ -214,6 +220,11 @@ pub trait ClientPort {
     fn workspaces(&self, conn: Connection) -> Vec<Workspace>;
     /// The client's event history, newest last, as log lines.
     fn history(&self, conn: Connection) -> Vec<String>;
+    /// The address and transport that last completed a handshake, when the
+    /// client reports one (Settings › Developer, and the next dial's order).
+    fn last_good(&self, _conn: Connection) -> Option<(String, Transport)> {
+        None
+    }
     fn traffic(&self, conn: Connection) -> (u64, u64);
     /// Sends a request; answers its number. Input, resize and focus act at
     /// once (an input's number is its input sequence); the rest answer with
@@ -300,10 +311,16 @@ pub struct RealBackend<C: ClientPort> {
 fn map_state(s: &PortState) -> ConnectionState {
     match s {
         PortState::Idle | PortState::Disconnected => ConnectionState::Disconnected,
-        PortState::Connecting { attempt, .. } if *attempt > 1 => ConnectionState::Reconnecting { attempt: *attempt },
+        // The reason the last attempt failed with travels with the state: a
+        // bare "Reconnecting (attempt 6)" says nothing about what is wrong.
+        PortState::Connecting { attempt, .. } if *attempt > 1 => {
+            ConnectionState::Reconnecting { attempt: *attempt, reason: String::new() }
+        }
         PortState::Connecting { .. } => ConnectionState::Connecting,
         PortState::Connected { transport, .. } => ConnectionState::Connected { transport: *transport },
-        PortState::Backoff { attempt, .. } => ConnectionState::Reconnecting { attempt: *attempt },
+        PortState::Backoff { attempt, message, .. } => {
+            ConnectionState::Reconnecting { attempt: (*attempt).max(1), reason: message.clone() }
+        }
         PortState::Failed { message } => ConnectionState::Failed { reason: message.clone() },
     }
 }
@@ -358,6 +375,8 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             name: host.name.clone(),
             address: host.endpoint(),
             tcp_address: (!host.tcp_address.is_empty()).then(|| host.tcp_address.clone()),
+            quic_candidates: host.quic_candidates(),
+            tcp_candidates: host.tcp_candidates(),
             cert_pin: host.cert_sha256.clone(),
             token: host.token.clone(),
             core_id: (!host.core_id.is_empty()).then(|| host.core_id.clone()),
@@ -402,6 +421,11 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             Some(l) if l.conn.is_some() && l.state == ConnectionState::Disconnected => ConnectionState::Connecting,
             Some(l) => l.state.clone(),
         }
+    }
+
+    fn last_good(&self, host: &str) -> Option<(String, Transport)> {
+        let conn = self.links.get(host)?.conn?;
+        self.client.last_good(conn)
     }
 
     fn workspaces(&self, host: &str) -> Vec<Workspace> {
@@ -750,6 +774,8 @@ mod tests {
         hung_up: Vec<Connection>,
         reconnects: Vec<Connection>,
         conn: Connection,
+        /// What the client reports as the address and transport that worked.
+        last_good: Option<(String, Transport)>,
     }
 
     struct FakeClient(Rc<RefCell<Shared>>);
@@ -780,6 +806,9 @@ mod tests {
         }
         fn history(&self, _conn: Connection) -> Vec<String> {
             vec![]
+        }
+        fn last_good(&self, _conn: Connection) -> Option<(String, Transport)> {
+            self.0.borrow().last_good.clone()
         }
         fn traffic(&self, _conn: Connection) -> (u64, u64) {
             (10, 20)
@@ -961,7 +990,11 @@ mod tests {
         shared.borrow_mut().state =
             Some(PortState::Backoff { attempt: 2, retry_in_ms: 500, message: "timeout".into() });
         b.poll(9.0);
-        assert_eq!(b.state("h1"), ConnectionState::Reconnecting { attempt: 2 });
+        assert_eq!(
+            b.state("h1"),
+            ConnectionState::Reconnecting { attempt: 2, reason: "timeout".into() },
+            "the reason travels with the attempt count"
+        );
         shared.borrow_mut().state = Some(PortState::Failed { message: "certificate mismatch".into() });
         let events = b.poll(10.0);
         assert!(events.contains(&BackendEvent::State {
@@ -1179,5 +1212,73 @@ mod tests {
         b.poll(1.0);
         assert_eq!(b.state("h1"), ConnectionState::Failed { reason: UNLINKED_REASON.into() });
         assert_eq!(b.kind(), "unlinked");
+    }
+
+    /// The address that reached the core is kept with the host (no secret), so
+    /// the next launch dials it first instead of the link's first candidate.
+    #[test]
+    fn where_a_host_last_connected_is_kept_with_it() {
+        let (mut app, shared, _host) = app_on_fake();
+        assert!(app.paired()[0].last_good.is_none());
+        shared.borrow_mut().last_good = Some(("192.168.1.5:4434".into(), Transport::Tcp));
+        app.tick(3.0);
+        assert_eq!(
+            app.paired()[0].last_good,
+            Some(crate::model::LastGood { address: "192.168.1.5:4434".into(), transport: Transport::Tcp })
+        );
+        let file = app.hosts_file();
+        assert!(file.contains("192.168.1.5:4434"), "{file}");
+        assert!(!file.contains("shared-test-token"), "no token in the hosts file");
+        // A relaunch reads it back: the next dial starts there.
+        let mut again = crate::core::AppCore::default();
+        again.load(Some(&file), Some(&app.secrets()));
+        assert_eq!(again.paired()[0].last_good, app.paired()[0].last_good);
+    }
+
+    /// A host that is away says why (the transport and the address that timed
+    /// out) in the home banner and on the terminal screen, which offers Retry
+    /// instead of "Attaching…" for ever.
+    #[test]
+    fn a_host_that_is_away_says_why_in_the_banner_and_on_the_terminal() {
+        let (mut app, shared, host) = app_on_fake();
+        let key = TerminalKey::new(host.clone(), "t1").encode();
+        shared.borrow_mut().state = Some(PortState::Backoff {
+            attempt: 6,
+            retry_in_ms: 2000,
+            message: "QUIC handshake with 100.64.0.7:4433 timed out".into(),
+        });
+        app.tick(3.0);
+        let home = app.home(&crate::core::HomeQuery { active: host.clone(), ..Default::default() });
+        assert_eq!(home.banner_kind, "reconnecting");
+        assert!(
+            home.banner_text.contains("attempt 6") && home.banner_text.contains("100.64.0.7:4433 timed out"),
+            "{}",
+            home.banner_text
+        );
+        let t = app.terminal(&key);
+        assert_eq!(t.host, host);
+        assert!(!t.connected);
+        assert!(t.offline.contains("timed out"), "{}", t.offline);
+        assert_eq!(t.pending, "", "no endless Attaching… while the host is away");
+        assert!(t.exists, "the last screen is still there to show");
+        // Back up: the reason goes away with the state.
+        shared.borrow_mut().state = Some(connected(&["regina_echo"]));
+        app.tick(4.0);
+        assert!(app.terminal(&key).offline.is_empty());
+
+        // An attach in flight when the line drops never gets its reply: the
+        // screen must not sit on "Attaching…" for ever.
+        let key2 = TerminalKey::new(host.clone(), "t2").encode();
+        app.attach(&key2, 80, 24).unwrap();
+        assert_eq!(app.terminal(&key2).pending, "Attaching…");
+        shared.borrow_mut().state = Some(PortState::Backoff {
+            attempt: 2,
+            retry_in_ms: 500,
+            message: "nothing heard from the core: the line is dead".into(),
+        });
+        app.tick(5.0);
+        let gone = app.terminal(&key2);
+        assert_eq!(gone.pending, "", "the reply will never come: no endless Attaching…");
+        assert!(gone.offline.contains("line is dead"), "{}", gone.offline);
     }
 }

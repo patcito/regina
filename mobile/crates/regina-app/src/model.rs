@@ -38,6 +38,14 @@ impl TerminalKey {
     }
 }
 
+/// The address and transport that last completed a handshake: the next dial
+/// starts there. Kept with the host (no secret in it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastGood {
+    pub address: String,
+    pub transport: Transport,
+}
+
 /// What a paired host needs to be dialled: the pairing record. Its `Debug`
 /// never shows the token.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -56,6 +64,17 @@ pub struct HostConfig {
     /// The pinned TLS-over-TCP fallback `host:port`, when the core has one.
     #[serde(default)]
     pub tcp_address: String,
+    /// Every QUIC candidate `rgn pair` listed, best first. `address`/`port` are
+    /// one of them. Empty for a manually typed host or one paired by an older
+    /// build, which kept one address.
+    #[serde(default)]
+    pub quic_candidates: Vec<String>,
+    /// Every TLS-over-TCP candidate, best first.
+    #[serde(default)]
+    pub tcp_candidates: Vec<String>,
+    /// Where the last handshake completed, tried first next time.
+    #[serde(default)]
+    pub last_good: Option<LastGood>,
     /// The core's permanent id from the pairing code (empty: not named), so a
     /// different core answering at the address is refused.
     #[serde(default)]
@@ -72,6 +91,9 @@ impl std::fmt::Debug for HostConfig {
             .field("cert_sha256", &self.cert_sha256)
             .field("token", &format_args!("<{} bytes>", self.token.len()))
             .field("tcp_address", &self.tcp_address)
+            .field("quic_candidates", &self.quic_candidates)
+            .field("tcp_candidates", &self.tcp_candidates)
+            .field("last_good", &self.last_good)
             .field("core_id", &self.core_id)
             .finish()
     }
@@ -85,6 +107,37 @@ impl HostConfig {
         } else {
             format!("{}:{}", self.address, self.port)
         }
+    }
+
+    /// Every QUIC `host:port` to dial: the candidates the link listed (the
+    /// endpoint among them), or the endpoint alone for an older or manual entry.
+    pub fn quic_candidates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |a: &str| {
+            if !a.is_empty() && !out.iter().any(|x| x == a) {
+                out.push(a.to_string());
+            }
+        };
+        push(&self.endpoint());
+        for a in &self.quic_candidates {
+            push(a);
+        }
+        out
+    }
+
+    /// Every TLS-over-TCP `host:port` to dial, the fallback address first.
+    pub fn tcp_candidates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |a: &str| {
+            if !a.is_empty() && !out.iter().any(|x| x == a) {
+                out.push(a.to_string());
+            }
+        };
+        push(&self.tcp_address);
+        for a in &self.tcp_candidates {
+            push(a);
+        }
+        out
     }
 }
 
@@ -112,9 +165,11 @@ pub enum ConnectionState {
     Connected {
         transport: Transport,
     },
-    /// Lost and being dialled again; `attempt` counts from 1.
+    /// Lost and being dialled again; `attempt` counts from 1, and `reason` is
+    /// what the last attempt failed with (a bare attempt count says nothing).
     Reconnecting {
         attempt: u32,
+        reason: String,
     },
     /// Gave up: the reason is shown as it is.
     Failed {
@@ -133,7 +188,14 @@ impl ConnectionState {
             ConnectionState::Disconnected => "Offline".into(),
             ConnectionState::Connecting => "Connecting…".into(),
             ConnectionState::Connected { transport } => format!("Connected over {}", transport.label()),
-            ConnectionState::Reconnecting { attempt } => format!("Reconnecting (attempt {attempt})…"),
+            ConnectionState::Reconnecting { attempt, reason } if reason.is_empty() => {
+                format!("Reconnecting (attempt {attempt})…")
+            }
+            // The reason, not only a count: "Reconnecting (attempt 6): QUIC
+            // handshake with 100.64.0.7:4433 timed out" says what is wrong.
+            ConnectionState::Reconnecting { attempt, reason } => {
+                format!("Reconnecting (attempt {attempt}): {reason}")
+            }
             ConnectionState::Failed { reason } => reason.clone(),
         }
     }

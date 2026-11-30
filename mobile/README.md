@@ -8,11 +8,14 @@ canvas, input, echo prediction shared with the desktop) and the client that
 pairs with a host and talks to herdr-core. Phase 2 binds the screens' backend
 and the terminal canvas to that client ([The integration](#the-integration-phase-2)),
 keeps one host store, and was run on a real Android 14 emulator (QR-less deep
-link pairing, QUIC and the TCP+TLS fallback, a live shell, rotation,
-reconnect after a core restart, screenshots) and on an EAS iOS simulator
-(the screens, Demo Mode, Settings). What was not verified is listed at the
-end of [The integration](#the-integration-phase-2); the bug reports from
-those runs are in the phase 2 report, not here.
+link pairing, QUIC and the TCP+TLS fallback, a live shell, the grid re-fitting
+after a rotation, reconnect after a core restart, screenshots) and on an EAS
+iOS simulator (the screens, Demo Mode, Settings). What was not verified is
+listed at the end of [The integration](#the-integration-phase-2); the bug
+reports from those runs are in the phase 2 report, not here.
+
+The phone apps are portrait only
+([The screens](#the-screens-phase-1-lane-c), "Portrait only").
 
 ```
 mobile/
@@ -177,18 +180,40 @@ What the client does:
 - **One thread per connection**, running one current-thread tokio runtime
   (no multi-thread scheduler on the phone). Calls are non-blocking or bounded
   by a timeout; blocking ones refuse to run on the client's own thread.
-- **QUIC first**, the pinned TLS-over-TCP fallback (`tcp_listen`, ALPN
-  `regina/1`) when UDP does not get through. After two QUIC failures in a row
-  it starts with TCP; on TCP it probes QUIC every two minutes and moves back
-  after two good probes; a QUIC path with severe loss or RTT for three
-  seconds (the core's own thresholds, `quic/tcp.rs`) moves to TCP. The phone
-  uses a 3 s keepalive and a 12 s idle timeout, so a dead path is noticed
-  fast; the core now closes its QUIC endpoint when it stops, so a restart is
-  noticed at once.
-- **Reconnects** with exponential backoff and jitter (0.5 s up to 30 s). A
-  wrong pin, a refused token (QUIC says `unauthorized`; TCP twice in a row),
-  another protocol generation or another core id at the address stop it for
-  good (`Failed`) until `reconnect()`.
+- **Every address of the pairing link, raced with short budgets.** `rgn pair`
+  writes up to three QUIC and three TCP `host:port` candidates, best first
+  (tailnet, then LAN, then the rest); a phone on LTE behind a VPN cannot route
+  the first one. The client keeps them all (a host store from an older build
+  carries one address per transport and still works) and, per attempt, dials
+  each address on each transport, each with a budget of its own: QUIC 3 s (a
+  carrier or a VPN black-holing UDP answers nothing at all), TCP+TLS 4 s, TCP
+  starting 400 ms behind QUIC and one address 250 ms after the previous one.
+  The first handshake that completes (`hello` included) wins and the rest are
+  dropped; QUIC stays preferred whenever it answers first, and the address and
+  transport that worked last are kept with the host (no secret) and dialled
+  first next time. A dead first address costs its own short budget, never the
+  whole attempt: a link whose first candidate is unreachable and whose UDP is
+  black-holed connects over TCP+TLS in about a second.
+- **The connection log** (Settings › Developer) records every dial attempt —
+  transport, the `ip:port` actually dialled, how long it took, and why it
+  failed (`QUIC handshake with … timed out`, `TCP connect … refused`) — plus
+  the attempt that connected, with the time-to-connect. An attempt still in
+  flight when another wins keeps its own budget and reports when it ends, so a
+  QUIC timeout is logged even though TCP+TLS came up first. No token, ever.
+- **QUIC preferred, the pinned TLS-over-TCP fallback** (`tcp_listen`, ALPN
+  `regina/1`) always in the race. After two QUIC failures in a row it starts
+  with TCP; on TCP it probes QUIC every two minutes and moves back after two
+  good probes; a QUIC path with severe loss or RTT for three seconds (the
+  core's own thresholds, `quic/tcp.rs`) moves to TCP. The phone uses a 3 s
+  keepalive and a 12 s idle timeout, so a dead path is noticed fast; the core
+  closes its QUIC endpoint when it stops, so a restart is noticed at once.
+- **Reconnects** with exponential backoff and jitter (0.5 s up to 30 s). The
+  state carries the last attempt's reason (`Reconnecting (attempt 6): QUIC
+  handshake with 100.64.0.7:4433 timed out`), not only a count: the home
+  banner and the terminal screen show it. A wrong pin, a refused token (QUIC
+  says `unauthorized`; TCP twice in a row), another protocol generation or
+  another core id at the address stop it for good (`Failed`) until
+  `reconnect()`.
 - **Attachments resume** after a reconnect: each is attached again with
   `resumed: true` and its last size. The stream says `Suspended`, then
   `Resumed` (reset the screen, a fresh first paint follows); input numbers
@@ -248,7 +273,10 @@ regina://pair?v=1&n=<core name>&id=<core id>&q=<quic host:port>...&t=<tcp host:p
   there. Readers ignore fields they do not know.
 - The addresses are the listeners' (the bound QUIC listener, `tcp_listen`);
   for a listener bound to `0.0.0.0` or `::` the machine's own, tailnet
-  first, then the LAN, at most three each; `--host` names them instead.
+  first, then the LAN, at most three each; `--host` names them instead. The
+  phone keeps **every** candidate and tries them all (see "Talking to
+  herdr-core: regina-client"): the rank is a hint about which to try first,
+  never a promise that the phone can route it.
 - `pin` is the SHA-256 of the listeners' certificate, `tok` is the core's
   own `quic_auth_token`, `id` its permanent id. The app connects with them
   as any direct client does (pinned TLS 1.3 on QUIC and on the TCP fallback,
@@ -319,8 +347,28 @@ waiting for it, an older core (a relay that hides the
 newer features and drops PTY_STATE: no INPUT_SEQ or kind 6 is ever sent),
 typing over a UDP path with 15% loss and 40 ms delay each way (every key
 exactly once, in order), and the whole suite again under tc netem (40 ±10 ms,
-8% loss) in an unprivileged network namespace. Not verified: a real phone
-network (cellular handover, NAT rebinding), and anything on a device.
+8% loss) in an unprivileged network namespace.
+
+The real-phone failures of phase 2 are tests now: **a link whose first QUIC
+address is a black hole, whose second QUIC address is one too and whose first
+TCP address accepts and never speaks connects over TCP+TLS on the later
+address in under 5 s, and the connection log names the QUIC timeout and the
+winner**; **a link where nothing answers reaches `Backoff` with a
+`timed out` reason (naming the transport) and its waits grow**; a pairing code
+keeps every candidate it names (and a host store written by the older build,
+one address per transport, still loads); the address that worked last is kept
+with the host and read back on the next launch; the home banner and the
+terminal screen say the reason (the regina-app tests assert the text); and an
+attach in flight when the line drops no longer leaves "Attaching…" on the
+screen. Each of those was mutation-checked: with the phase 2 behaviour put
+back (only the first candidate, a full QUIC budget before TCP, the reason
+dropped from the state, a pending attach kept while the host is away) the test
+fails.
+
+Not verified: a real phone network (cellular handover, NAT rebinding), and
+anything on a device. A real Pixel on LTE behind a VPN was the report this
+fixes; the budgets above are the reason it should now connect, not a
+measurement on that phone.
 
 ### Echo prediction
 
@@ -404,26 +452,43 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   with momentum, two fingers pinch the font (7 to 36 pt) or scroll; a
   program that asked for the mouse gets drags, right clicks (long press)
   and wheel notches instead, and a full-screen program without the mouse
-  gets arrow keys (alternate scroll), as on the desktop. Rotation and
-  layout changes re-fit the grid and tell the core.
+  gets arrow keys (alternate scroll), as on the desktop. Layout changes
+  re-fit the grid and tell the core: a pinch, a window resize, the split view
+  on an iPad, and a rotation on an iPad (a phone stays portrait).
 - **Keys** (`regina-terminal::keys`): every key goes through libghostty's
   key encoder (application cursor keys, keypad mode, modifyOtherKeys, the
-  Kitty keyboard protocol with event reporting). The soft keyboard types
-  into a field holding a zero-width sentinel (`field.rs`): each edit becomes
-  keys (Backspace always has something to delete), an input method's
-  composition shows at the cursor and is sent whole on commit. Each edit is
-  diffed against what the field holds, not against the sentinel: Exact
-  drops the view's write-back when the next key arrives first, so the field
-  can still hold typed text. The view writes back the sentinel each answer
-  asks for (`TermFrame.reset`), alternating between U+200B and U+2060, so a
-  value says whether the last write-back landed. The accessory bar's
-  buttons keep the field focused (`retainFocus`). Keys the
+  Kitty keyboard protocol with event reporting). **The terminal has no
+  visible input field**: text typed on the soft keyboard goes straight into
+  the terminal, as in the desktop app and every native terminal. Exact hands
+  Android keys only to a focused field, so one exists — invisible (1x1,
+  `opacity=0`, no placeholder, taking no layout row) and focused by a tap on
+  the grid or by the keyboard button (below). It holds a **stock of
+  zero-width sentinels** between edits (`field.rs`, `STOCK`: U+200B or
+  U+2060), so Backspace always has something to delete and is always heard;
+  each edit becomes keys, and an input method's composition shows at the
+  cursor and is sent whole on commit. Each edit is diffed against what the
+  field holds, not against the sentinel: Exact drops the view's write-back
+  when the next key arrives first (and on Android it can drop it for the
+  whole life of a focus), so the field can still hold typed text. The view
+  writes back the stock each answer asks for (`TermFrame.reset`),
+  alternating between U+200B and U+2060, so a value says whether the last
+  write-back landed; and when the field holds **no** sentinel at all — a
+  Backspace deleted the last one — the answer's `restock` has the view write
+  the stock back with `setRangeText`, a command, which lands where the value
+  write-back does not. Without it an empty field gives the keyboard nothing
+  to delete, so it sends no edit and every later Backspace is lost (the
+  owner's Pixel: one Backspace worked, then none; the stock is four so a
+  burst arriving before the restock still has something to delete). The
+  accessory bar's buttons keep the field focused (`retainFocus`). Keys the
   field hears with no text of their own (Enter, arrows, a chord) and a
   hardware keyboard's keys on the canvas are sent as keys. The accessory
-  bar (Esc, Tab, sticky Ctrl and Alt: one tap for the next key, two to
-  lock; the arrows; `|` `/` `~` `-`; a `+` panel with Home/End/PgUp/PgDn,
-  Ins/Del, F1 to F12 and more symbols). Paste goes through libghostty's
-  paste encoder: bracketed when the program asked, control bytes made safe.
+  bar (a keyboard button that shows and hides the soft keyboard, drawn
+  latched — `AccentColor`, `aria-pressed` — while the keyboard is up from
+  `exactViewport().keyboardHeight`; Esc, Tab, sticky Ctrl and Alt: one tap
+  for the next key, two to lock; the arrows; `|` `/` `~` `-`; a `+` panel
+  with Home/End/PgUp/PgDn, Ins/Del, F1 to F12 and more symbols). Paste goes
+  through libghostty's paste encoder: bracketed when the program asked,
+  control bytes made safe.
 - **Themes**: the desktop's presets (graphite, ink, moss, paper) and its
   shipped atom-one-dark, checked against `app/src/settings.rs` and
   `app/defaults/themes` by a test; graphite for a dark appearance and paper
@@ -468,6 +533,10 @@ no device): measure it on a phone with Exact's `exactCanvasPerformance`.
   through a whole `TerminalSession`: every key pressed as the phone presses
   it sends exactly the recorded bytes, and every key drawn early is exactly
   what bash then drew;
+- the field's sentinels: a typed line and deleted back one Backspace at a
+  time is one DEL per character, ten Backspaces on a field whose value
+  write-back never lands (the owner's Pixel) are ten DELs, an emptied field
+  asks for the restock and the restock itself is no edit;
 - prediction safety: a password prompt (`ICANON` without `ECHO`) never
   shows a key, a wrong prediction rolls back to what the remote drew,
   unacknowledged keys are dropped at their deadline, a lost line drops
@@ -601,15 +670,52 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   white token (`ink.on-tile` in `app.forma`) on colours chosen for contrast.
 - **Tablet.** The home route is a split route (`navigationSplit="split"`): on
   an iPad or a wide window the terminal opens beside the list.
+- **The connect sheet is a route, not a `dialog`.** Android's painted host
+  presents an alert-shaped `alertdialog`, a menu popover and a `dialog` whose
+  author painted its surface, and refuses a plain `dialog` in its journal, so
+  a `showModal("connect")` sheet opened on iOS and did nothing at all on
+  Android (`host/android/README.md`, "The top layer"). The sheet is instead a
+  `navigationPresentation="modal"` route with
+  `navigationDetent="fit-content"` (`/connect`, `route-connect`), as the
+  manual form, the scanner, the pairing link and Settings are: Material's
+  modal bottom sheet on Android, a sheet on iOS. Every way in (the empty
+  state's `empty-connect`, the header menus' `menu-connect` and `menu-pair`,
+  Settings › Remote Hosts' `hosts-add` and `hosts-connect`) and its own two
+  steps are driven headless; `run.sh contract` also refuses any `dialog` only
+  `showModal` would present, the shape Android cannot show.
+
+### Portrait only
+
+The phone apps never turn sideways. The lock is one line in
+`mobile/regina/app.json`, `"orientation": "portrait"`: Exact's manifest key for
+the Web App Manifest's default orientation (`scripts/app.schema.json`;
+`docs/reference.md`, "Lock the screen orientation"). On an iPhone and on an
+Android phone the app keeps the screen's tall shape however the device is
+held. An iPad keeps every orientation, because iPadOS runs the app in
+multitasking and the system, not the app, picks the orientation there, and
+Android 16 ignores the lock on a screen 600 dp wide or wider. The desktop app
+is unaffected.
+
+The manifest is the whole lock, so no screen and no element sets Exact's
+`orientationlock` attribute: that attribute only narrows what the manifest
+allows (an element asking for landscape in a portrait app is refused at bake),
+and nothing in this app narrows it further. Two pieces of code existed only
+for a landscape phone window and went with it: the terminal screen's one-line
+arrangement of the input field and the accessory keys (they stack now, field
+then the keys pill), and the canvas's left and right safe-area insets (they
+are zero outside landscape). Resizing still works: a pinch on the canvas, the
+home screen's split view, an iPad turning or any other layout change re-fit
+the grid and tell the core.
 
 ### Exact modules checked and used
 
 | Need | Used | Checked, not used (why) |
 |---|---|---|
 | lists, rows, sections | `list appearance="auto" listStyle="inset-grouped"`, `link` rows, `EmptyState`, `Badge` (`exact:content`) | `virtualized` (lists are short) |
-| navigation, sheets | `routes`, `push`/`back`/`replace`, `navigationPresentation="modal"`/`"fullscreen"`, `navigationSplit`, `navigationBar="none"` (terminal, switcher), `dialog` (connect sheet, alerts) | |
+| navigation, sheets | `routes`, `push`/`back`/`replace`, `navigationPresentation="modal"`/`"fullscreen"`, `navigationDetent`, `navigationSplit`, `navigationBar="none"` (terminal, switcher), `dialog` (the alerts) | |
 | gestures | long-form swipe actions (`swipeContent`, `swipeTrailing`), `contextmenu` + `contextPopover` menus, `refresh=` pull to refresh, `swipe-follow` on switcher cards | drag to reorder: Exact has no drag-and-drop reordering of rows or cards; reordering is Move Earlier/Later (switcher) and Move Up/Down (hosts, accessory keys) |
 | forms, settings | `persist` states, `input` (search, text, password, number), `textarea`, `select`, `input type="range"`, `input type="checkbox" switch`, `radiogroup` segmented controls | |
+| the soft keyboard, invisibly | `input` with `opacity=0`, `position="absolute"`, 1x1, no placeholder; `focus(id)`/`blur(id)`; `setRangeText(id, text, start, end, "end")` for the restock; `exactViewport().keyboardHeight` for the keyboard button's latch; `aria-pressed` as the Ctrl latch draws it; the app's own `app.forma` icon `icon.set-keyboard` (SF `keyboard`, its SVG elsewhere) | Exact's symbol roles (`contract vocab symbol`): none is a keyboard, so `symbol:sf/keyboard` would be blank on Android; `canvas`/`wants_input` raw keys (they need the canvas focused, which does not raise the soft keyboard) |
 | QR, camera | `@exact/media-capture` (`getUserMedia`, `stopTrack`, `cameraStatus`), `@exact/camera` (`exact-camera` viewfinder), `@exact/barcode-detection` (`getSupportedFormats`, `detectedBarcodes`) | `takePhoto` + `detectBarcodes` on a still (live scanning is there) |
 | secure storage | the data source's `Store` under `secret.keep regina-hosts` | `@exact/local-auth` (a Face ID gate on the tokens: not asked for) |
 | app storage | `exact_data::storage` (`fs.readFile`, `fs.atomicWriteFile`, `fs.writeFile`) | SQLite (a list of a few hosts) |
@@ -624,10 +730,13 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
 ### The integration (phase 2)
 
 - **One host store.** AppCore's: the host list in `app:/data/hosts.json`
-  (names, addresses, order, the TCP fallback, the core id) and tokens and
-  certificate pins in one secret, `regina-hosts` (the iOS Keychain, Android's
-  Keystore-wrapped files). The transport's own `regina.hosts` secret, which a
-  build before the integration kept, is read once at load, folded in
+  (names, every address the pairing code listed, order, the TCP fallback, the
+  core id, and the address and transport that last reached the core — no
+  secret in any of it) and tokens and certificate pins in one secret,
+  `regina-hosts` (the iOS Keychain, Android's Keystore-wrapped files). A file
+  written by a build before this one (one address per transport) still loads.
+  The transport's own `regina.hosts` secret, which a build before the
+  integration kept, is read once at load, folded in
   (`AppCore::import_legacy`) and forgotten; `data/src/net.rs` and
   `net.contract` are gone.
 - **The screens' backend is the real client.** `crates/regina-app/src/real.rs`
@@ -649,8 +758,9 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   at a guess: `data/src/terminal.rs` keeps the session and its link
   (`WireLink`, a `regina-terminal::Link` over the network's requests for that
   attachment), waits for the canvas's first `size` message, and attaches;
-  every later `size` is the PTY's resize (rotation included). The attach
-  stream's `TermEvent`s are the session's `StreamEvent`s (`Output` → `Data`,
+  every later `size` is the PTY's resize (a pinch, a layout change, an
+  iPad's rotation). The attach stream's `TermEvent`s are the session's
+  `StreamEvent`s (`Output` → `Data`,
   `PtyState` through `StreamEvent::pty_state`, `Ready`/`History`/
   `HistoryEnd`, `Resized`, `Suspended` → `Lost`, `Resumed`, `Closed`), so
   echo prediction runs where the core has `regina_echo`, and typing, pastes,
@@ -660,11 +770,23 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   link and the manual form all end in `regina_client::pairing::parse`
   (`WireParser`), the pin is required, and the token and pin go to the one
   secret.
+- **A real phone's network is not the emulator's.** The emulator reached the
+  host first time; a Pixel on LTE behind a VPN did not, because the pairing
+  link listed a tailnet and a LAN candidate before the one the phone could
+  reach and the client dialled only the first. Now every candidate is kept
+  and raced with short per-address, per-transport budgets (see "Talking to
+  herdr-core"), the address that worked last is remembered with the host, and
+  Settings › Developer's connection log says which address was tried, how
+  long it took, why it failed and which one won.
 - **What a host looks like when it is away.** A connection that dropped (a
   lost network, a core restart) keeps the terminal screen's last row and
-  canvas, with "Disconnected: showing the last screen"; only a terminal the
-  core says is gone shows "Session Closed". `AppCore` remembers each
-  terminal's last row for that.
+  canvas, with the reason ("Disconnected: showing the last screen." while it
+  reconnects) and a **Retry** button; a terminal the core says is gone shows
+  "Session Closed". `AppCore` remembers each terminal's last row for that.
+  The screen never sits on "Attaching…" for ever: while the host is not
+  connected there is no attach to wait for, so it shows why and offers Retry
+  (which dials the host again). The home banner shows the same reason
+  (`Can’t reach Studio: QUIC handshake with 100.64.0.7:4433 timed out`).
 - **The terminal canvas's other gaps.** The canvas's theme is still
   regina-terminal's (graphite), not Settings › Themes; the font family,
   cursor shape and blink, and the echo-prediction settings do not reach the

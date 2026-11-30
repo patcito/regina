@@ -3,13 +3,13 @@
 //! A phone keyboard types into a focused text field, not into a canvas (on
 //! Android Exact hands keys only to a focused field), and it sends text,
 //! corrections and input-method compositions rather than key presses. So the
-//! terminal screen keeps a small field focused (mobile/DESIGN.md's input
-//! field above the accessory bar) whose value is never the input line
-//! itself: between edits the view writes a sentinel back into it (one
-//! invisible, deletable character), so Backspace on it always has something
-//! to delete and is always heard. While an input method composes
-//! (`isComposing`), nothing is sent: the composing text is shown at the cursor
-//! ([`Field::preedit`]) and sent whole when it is committed.
+//! terminal screen keeps an invisible field focused (mobile/DESIGN.md, the
+//! terminal's input) whose value is never the input line itself: between edits
+//! it holds a stock of sentinels ([`STOCK`] invisible, deletable characters),
+//! so Backspace on it always has something to delete and is always heard.
+//! While an input method composes (`isComposing`), nothing is sent: the
+//! composing text is shown at the cursor ([`Field::preedit`]) and sent whole
+//! when it is committed.
 //!
 //! **The view's reset is not always applied.** Exact replaces a field's text
 //! with the app's value only when that value answers the field's newest edit:
@@ -23,16 +23,39 @@
 //! value tells which state it grew from: the one the last reset asked for (the
 //! reset landed), or the one before (it did not). The view writes
 //! [`Field::reset`] after every answer, never a constant.
+//!
+//! **A field that ran out of sentinels is refilled with a command.** On a
+//! phone the write-back above can land never, for the whole life of a focus:
+//! the field then keeps the typed text, and when a Backspace deletes the last
+//! sentinel the field is `""` — and an empty field gives the keyboard nothing
+//! to delete, so it sends no edit, and every later Backspace is silently lost
+//! (the owner's Pixel, mobile/README.md "The terminal", the Backspace bug).
+//! Exact hands Android no key event for that (the field's own `EditText`
+//! takes it), so the app cannot hear it either. The fix is to never let the
+//! field stay empty: [`Field::restock`] says what the view must write back
+//! with `setRangeText`, which is a command and lands where a value does not.
+//! The stock is [`STOCK`] sentinels so a burst of Backspaces arriving before
+//! that restock lands still has something to delete each time.
 
-/// What the field holds between edits: one zero-width space, invisible,
-/// deletable, and never part of what is typed. The view starts with it.
+/// What one sentinel is: a zero-width space, invisible, deletable, and never
+/// part of what is typed.
 pub const SENTINEL: &str = "\u{200B}";
 /// The other sentinel (a word joiner, zero-width and a grapheme of its own as
 /// U+200B is): resets alternate between the two.
 pub const SENTINEL_B: &str = "\u{2060}";
+/// How many sentinels the field holds between edits. One would do when the
+/// view's write-back lands; four leave a burst of Backspaces something to
+/// delete while the restock travels.
+pub const STOCK: usize = 4;
 
 const A: char = '\u{200B}';
 const B: char = '\u{2060}';
+
+/// The stock of sentinel `c`: what the field holds between edits, and what a
+/// reset asks for.
+fn stock(c: char) -> String {
+    c.to_string().repeat(STOCK)
+}
 
 fn is_sentinel(c: char) -> bool {
     c == A || c == B
@@ -67,12 +90,12 @@ pub struct Field {
 
 impl Default for Field {
     fn default() -> Self {
-        Field { preedit: String::new(), target: A, landed: true, last: SENTINEL.into(), composed: String::new() }
+        Field { preedit: String::new(), target: A, landed: true, last: stock(A), composed: String::new() }
     }
 }
 
 impl Field {
-    /// Nothing composing; the view holds [`SENTINEL`].
+    /// Nothing composing; the view holds the stock of [`SENTINEL`].
     pub fn new() -> Field {
         Field::default()
     }
@@ -90,7 +113,17 @@ impl Field {
     /// What the view writes into the field now (after every answer), or
     /// `None` while an input method composes (the composition is the field's).
     pub fn reset(&self) -> Option<String> {
-        (!self.composing()).then(|| self.target.to_string())
+        (!self.composing()).then(|| stock(self.target))
+    }
+
+    /// What the view must write into the field with a command (`setRangeText`)
+    /// because the field no longer holds a sentinel at all — a Backspace
+    /// deleted the last one, or the keyboard emptied it. An empty field gives
+    /// the keyboard nothing to delete, so without this every later Backspace
+    /// is lost. `None` when the field holds something (the value write-back
+    /// above is enough), or while an input method composes.
+    pub fn restock(&self) -> Option<String> {
+        (!self.composing() && self.last.is_empty()).then(|| stock(self.target))
     }
 
     /// The field's value changed to `value`; `composing` is the input event's
@@ -109,26 +142,26 @@ impl Field {
             // The reset landed (or had already): the base is what the field
             // held since; on the first value after the reset, the reset itself.
             Some(c) if c == self.target => {
-                if self.landed { self.last.clone() } else { self.target.to_string() }
+                if self.landed { self.last.clone() } else { stock(c) }
             }
             // Grown from the other sentinel while the last reset is waiting:
             // that reset never landed, and the field holds what it held.
             Some(c) if !self.landed => {
-                if self.last.contains(c) { self.last.clone() } else { c.to_string() }
+                if self.last.contains(c) { self.last.clone() } else { stock(c) }
             }
             // The other sentinel although the last reset was seen to land: the
             // view holds a field this tracker did not ask for (a new session
-            // behind an old field). Take the view's word for it.
+            // behind an old field). Take the view's word for it, with the one
+            // sentinel it shows: nothing here says a stock was written.
             Some(c) => {
                 self.target = c;
                 if self.last.contains(c) { self.last.clone() } else { c.to_string() }
             }
-            // No sentinel at all: it was deleted. A field the reset emptied is
-            // the common case (Backspace on the bare sentinel); a reset that
-            // did not land would need several deletions in one edit.
-            None => {
-                if self.landed { self.last.clone() } else { self.target.to_string() }
-            }
+            // No sentinel at all: they were all deleted, and the field held
+            // what this side last saw (`reset` and the restock wrote a stock,
+            // see `restock`). Taking `last` is what makes a Backspace on the
+            // emptied field exactly one deletion, whatever came before.
+            None => self.last.clone(),
         };
         if grown_from == Some(self.target) || grown_from.is_none() {
             self.landed = true;
@@ -144,9 +177,9 @@ impl Field {
         self.preedit.clear();
         self.composed.clear();
         self.last = value.to_string();
-        // Ask for a fresh reset when the field holds more than the sentinel it
+        // Ask for a fresh reset when the field holds more than the stock it
         // was asked for: the other one, once this one was seen to land.
-        if self.landed && value != self.target.to_string() {
+        if self.landed && value != stock(self.target) {
             self.target = if self.target == A { B } else { A };
             self.landed = false;
         }
@@ -207,6 +240,52 @@ fn diff(prior: &str, value: &str) -> (usize, String) {
 mod tests {
     use super::*;
 
+    /// The phone's field as the keyboard leaves it, and what the view does
+    /// with the app's answers. `lands` is whether the value write-back (the
+    /// input's `value=field`) applies at all: on the owner's Pixel it never
+    /// does for the life of one focus, and the field keeps what was typed.
+    struct Phone {
+        native: String,
+        lands: bool,
+    }
+
+    impl Phone {
+        fn new(f: &Field) -> Phone {
+            Phone { native: f.reset().unwrap(), lands: true }
+        }
+
+        /// One key typed at the end of the field.
+        fn type_text(&mut self, f: &mut Field, text: &str, composing: bool) -> Vec<Edit> {
+            self.native.push_str(text);
+            self.edits(f, composing)
+        }
+
+        /// One Backspace: the last grapheme of what the field holds goes.
+        fn backspace(&mut self, f: &mut Field) -> Vec<Edit> {
+            self.native.pop();
+            self.edits(f, false)
+        }
+
+        fn edits(&mut self, f: &mut Field, composing: bool) -> Vec<Edit> {
+            let edits = f.input(&self.native, composing);
+            self.write_back(f);
+            edits
+        }
+
+        /// After an answer: the reset when this phone applies it, then the
+        /// restock command (`setRangeText`), which lands on every phone.
+        fn write_back(&mut self, f: &mut Field) {
+            if self.lands {
+                if let Some(r) = f.reset() {
+                    self.native = r;
+                }
+            }
+            if let Some(r) = f.restock() {
+                self.native = r;
+            }
+        }
+    }
+
     /// A view that writes every reset back before the next key (a slow typist).
     fn slow(f: &mut Field, typed: &str, composing: bool) -> Vec<Edit> {
         let base = f.reset().unwrap_or_default();
@@ -214,13 +293,15 @@ mod tests {
     }
 
     #[test]
-    fn typing_and_backspace_against_the_sentinel() {
+    fn typing_and_backspace_against_the_sentinels() {
         let mut f = Field::new();
-        assert_eq!(slow(&mut f, "a", false), vec![Edit::Text("a".into())]);
-        assert_eq!(f.input("", false), vec![Edit::Backspace(1)], "the sentinel deleted is one Backspace");
+        let mut p = Phone::new(&f);
+        assert_eq!(p.type_text(&mut f, "a", false), vec![Edit::Text("a".into())]);
+        assert_eq!(f.reset(), Some(stock(B)), "the sentinels come back as the other one");
+        assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)], "a sentinel deleted is one Backspace");
         // Autocorrect or a swipe word arrives whole.
-        assert_eq!(slow(&mut f, "hello ", false), vec![Edit::Text("hello ".into())]);
-        // A caret moved before the sentinel still types.
+        assert_eq!(p.type_text(&mut f, "hello ", false), vec![Edit::Text("hello ".into())]);
+        // A caret moved before the sentinels still types.
         let r = f.reset().unwrap();
         assert_eq!(f.input(&format!("x{r}"), false), vec![Edit::Text("x".into())]);
         assert_eq!(slow(&mut f, "ls\n", false), vec![Edit::Text("ls".into()), Edit::Enter]);
@@ -232,11 +313,11 @@ mod tests {
     #[test]
     fn resets_alternate_between_the_two_sentinels() {
         let mut f = Field::new();
-        assert_eq!(f.reset().as_deref(), Some(SENTINEL));
+        assert_eq!(f.reset(), Some(stock(A)));
         slow(&mut f, "a", false);
-        assert_eq!(f.reset().as_deref(), Some(SENTINEL_B));
+        assert_eq!(f.reset(), Some(stock(B)));
         slow(&mut f, "b", false);
-        assert_eq!(f.reset().as_deref(), Some(SENTINEL));
+        assert_eq!(f.reset(), Some(stock(A)));
     }
 
     /// Exact drops a reset that does not answer the newest edit: the field
@@ -245,12 +326,11 @@ mod tests {
     #[test]
     fn a_reset_that_never_landed_sends_each_key_once() {
         let mut f = Field::new();
-        let z = SENTINEL;
+        let mut p = Phone::new(&f);
+        p.lands = false;
         let mut sent = String::new();
-        let mut typed = String::new();
         for ch in "echo hello world".chars() {
-            typed.push(ch);
-            for e in f.input(&format!("{z}{typed}"), false) {
+            for e in p.type_text(&mut f, &ch.to_string(), false) {
                 match e {
                     Edit::Text(t) => sent.push_str(&t),
                     other => panic!("{other:?}"),
@@ -258,22 +338,21 @@ mod tests {
             }
         }
         assert_eq!(sent, "echo hello world");
-        // Backspaces on that field are heard one by one, then the reset lands.
-        assert_eq!(f.input(&format!("{z}echo hello worl"), false), vec![Edit::Backspace(1)]);
+        // Backspaces on that field are heard one by one, until it runs out of
+        // sentinels: the restock brings them back, so that is heard too.
+        assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)]);
+        assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)]);
+        // A reset that lands again after all that is no edit of its own.
+        p.lands = true;
         let r = f.reset().unwrap();
-        assert_eq!(r, SENTINEL_B);
-        assert_eq!(f.input(&format!("{r}d"), false), vec![Edit::Text("d".into())]);
-        // The emptied field's Backspace: the reset landed, then the sentinel went.
-        let r = f.reset().unwrap();
-        f.input(&r, false);
-        assert_eq!(f.input("", false), vec![Edit::Backspace(1)]);
+        assert_eq!(f.input(&r, false), vec![], "{r:?}");
     }
 
     /// Some resets land and some do not, in any order a phone produces.
     #[test]
     fn landed_and_dropped_resets_interleaved() {
         let mut f = Field::new();
-        let mut native = SENTINEL.to_string();
+        let mut native = stock(A);
         let mut sent = String::new();
         let apply = |f: &mut Field, native: &mut String, sent: &mut String| {
             for e in f.input(native, false) {
@@ -308,7 +387,7 @@ mod tests {
     #[test]
     fn a_correction_of_text_the_field_holds_sends_the_difference() {
         let mut f = Field::new();
-        let z = SENTINEL;
+        let z = f.reset().unwrap();
         f.input(&format!("{z}h"), false);
         f.input(&format!("{z}he"), false);
         f.input(&format!("{z}hel"), false);
@@ -319,14 +398,15 @@ mod tests {
     #[test]
     fn a_composition_is_held_then_sent_whole() {
         let mut f = Field::new();
+        let z = f.reset().unwrap();
         for step in ["に", "にほ", "にほん"] {
             // While it composes the view leaves the field as the keyboard has it.
-            assert!(f.input(&format!("{SENTINEL}{step}"), true).is_empty());
+            assert!(f.input(&format!("{z}{step}"), true).is_empty());
             assert_eq!(f.preedit(), step);
             assert!(f.composing());
             assert_eq!(f.reset(), None, "the view leaves a composition alone");
         }
-        assert_eq!(f.input(&format!("{SENTINEL}日本"), false), vec![Edit::Text("日本".into())]);
+        assert_eq!(f.input(&format!("{z}日本"), false), vec![Edit::Text("日本".into())]);
         assert!(!f.composing());
         // An abandoned composition sends nothing.
         slow(&mut f, "한", true);
@@ -343,5 +423,81 @@ mod tests {
         assert_eq!(f.input(&format!("{SENTINEL_B}x"), false), vec![Edit::Text("x".into())]);
         let r = f.reset().unwrap();
         assert_eq!(f.input(&format!("{r}y"), false), vec![Edit::Text("y".into())]);
+    }
+
+    /// The root cause of the owner's Backspace bug: a phone that never applies
+    /// the app's value leaves the field empty once the sentinels are gone, and
+    /// an empty field gives the keyboard nothing to delete, so no edit is told
+    /// and every later Backspace is lost. The restock answers it.
+    #[test]
+    fn an_emptied_field_asks_for_a_restock() {
+        let mut f = Field::new();
+        let mut native = f.reset().unwrap();
+        let mut emptied = false;
+        for _ in 0..STOCK {
+            native.pop();
+            assert_eq!(f.input(&native, false), vec![Edit::Backspace(1)]);
+            match f.restock() {
+                Some(stock) => {
+                    emptied = true;
+                    assert_eq!(native, "", "the restock is asked for an emptied field");
+                    native = stock;
+                    // The view's command is one more input event, and no edit.
+                    assert_eq!(f.input(&native, false), vec![]);
+                    assert_eq!(f.restock(), None, "with the stock back there is nothing to restock");
+                }
+                None => assert!(!native.is_empty()),
+            }
+        }
+        assert!(emptied, "the last sentinel deleted leaves nothing, and the stock comes back");
+        assert_eq!(native.chars().count(), STOCK);
+    }
+
+    /// A burst faster than the restock: three Backspaces arrive before the
+    /// view has written the stock back (a held key repeats faster than a
+    /// command lands). The stock is what makes each of them heard; one
+    /// sentinel would leave the second tap on an empty field, and lost.
+    #[test]
+    fn backspaces_that_arrive_before_the_restock_are_each_heard() {
+        let mut f = Field::new();
+        let mut native = f.reset().unwrap();
+        for tap in 1..=3 {
+            native.pop();
+            assert_eq!(f.input(&native, false), vec![Edit::Backspace(1)], "tap {tap}");
+            assert!(f.restock().is_none(), "tap {tap}: the field still has sentinels to delete");
+        }
+    }
+
+    /// The owner's burst: ten Backspaces on a field whose value write-back
+    /// never lands, some resets late or never, every one exactly one DEL.
+    #[test]
+    fn ten_backspaces_on_a_field_whose_resets_never_land_send_ten_dels() {
+        let mut f = Field::new();
+        let mut p = Phone::new(&f);
+        p.lands = false;
+        for _ in 0..10 {
+            assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)]);
+        }
+        // The same, with the resets landing late or never in between.
+        for (i, land) in [true, false, false, true, false, true, false, false, true, false].into_iter().enumerate() {
+            p.lands = land;
+            assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)], "tap {}", i + 11);
+        }
+    }
+
+    /// Every character of a line typed and then deleted one Backspace at a
+    /// time is one deletion, however the sentinels are refilled.
+    #[test]
+    fn deleting_a_whole_typed_line_is_one_backspace_per_character() {
+        let mut f = Field::new();
+        let mut p = Phone::new(&f);
+        p.lands = false;
+        let line = "this is a test ok";
+        for ch in line.chars() {
+            assert!(matches!(p.type_text(&mut f, &ch.to_string(), false).as_slice(), [Edit::Text(_)]));
+        }
+        for _ in 0..line.chars().count() + STOCK + 6 {
+            assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)]);
+        }
     }
 }

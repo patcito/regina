@@ -673,6 +673,15 @@ impl<L: Link> TerminalSession<L> {
         self.field.reset()
     }
 
+    /// What the view must put back into the input field with a command
+    /// (`setRangeText`) because it holds no sentinel at all: a phone whose
+    /// value write-back never lands leaves it empty after the last Backspace,
+    /// and an empty field gives the keyboard nothing to delete. `None` when
+    /// the field holds something, or while it composes.
+    pub fn field_restock(&self) -> Option<String> {
+        self.field.restock()
+    }
+
     /// An accessory bar key by name (`esc`, `ctrl`, `up`, `|`...; [`keys::BAR`]).
     /// `Paste` asks the view for the clipboard; it answers with [`TerminalSession::paste`].
     pub fn accessory(&mut self, name: &str, now: Instant) -> Changed {

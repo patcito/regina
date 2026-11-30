@@ -28,6 +28,13 @@ screens", has the architecture. Seen only on Exact's headless Linux host
   not colour.
 - **Density.** Rows are compact (one bold title line, one grey detail line),
   so a phone shows two or three workspaces at once.
+- **Portrait only.** An iPhone and an Android phone never turn the app
+  sideways: the manifest's `orientation` is `portrait`
+  (`mobile/regina/app.json`), which Exact applies on both phones. An iPad
+  keeps every orientation, because iPadOS runs it in multitasking where the
+  system picks the orientation, and Android 16 ignores the lock on a screen
+  600 dp wide or wider. No element sets `orientationlock`: the manifest is the
+  whole lock.
 
 ## Hierarchy the screens show
 
@@ -118,19 +125,28 @@ connect or disconnect, the pinned fingerprint and how it was pinned, remove.
   characters take two cells. Scrolls into scrollback with one finger;
   selection by long press, extended with handles; two fingers scroll the
   program (mouse reporting) when it asks for the mouse.
-- **Input:** a bordered single-line field at the bottom showing the live
-  input line, with echo prediction (the desktop's `echo_predict`) so typing
-  feels local on a slow link.
+- **Input:** there is **no visible input field**: text goes straight into
+  the grid, as in the desktop app and every native terminal. The soft
+  keyboard is captured by an invisible field (Exact hands Android keys only
+  to a focused field): 1x1, `opacity=0`, no placeholder, no layout row. A tap
+  on the grid focuses it and shows the keyboard, and the accessory bar's
+  keyboard button shows and hides the keyboard (drawn latched while it is
+  up). Echo prediction (the desktop's `echo_predict`) draws what is typed
+  before the host answers, so typing feels local on a slow link.
 - **Accessory bar:** a compact floating pill above the keyboard with the keys
-  a phone keyboard lacks: Esc, Tab, Ctrl (sticky), the four arrows, and a `+`
-  that opens more (function keys, `|`, `~`, paste, custom snippets).
+  a phone keyboard lacks: the keyboard toggle, Esc, Tab, Ctrl (sticky), the
+  four arrows, and a `+` that opens more (function keys, `|`, `~`, paste,
+  custom snippets).
 
 **Built:** the screen around the grid: the header (back, icon tile, title
 and cwd, workspace and host under them, `…` with Rename, Copy All, Share,
-Larger and Smaller Text, Close Session), the input field and the accessory
-bar (its keys and their order are Settings › Keyboard's; Ctrl and Alt arm
-for the next key; `+` holds Home, End, PgUp, PgDn, `|`, `~`, `/`, `-`
-and F1 to F12). Paste is the field's own. The grid itself is Lane B's
+Larger and Smaller Text, Close Session), the invisible input field and the
+accessory bar (its keys and their order are Settings › Keyboard's; Ctrl and
+Alt arm for the next key; `+` holds Home, End, PgUp, PgDn, `|`, `~`, `/`, `-`
+and F1 to F12). Paste is the field's own. The grid reaches the bar: the field
+takes no row at all, and the keys pill sits under the grid, centred, with the
+keyboard button leading it; the app is portrait only, so there is no
+side-by-side arrangement for a landscape window. The grid itself is Lane B's
 canvas: until it lands, `regina/terminal.contract` draws the screen's
 styled lines as text with the same props.
 
@@ -189,7 +205,7 @@ new session or returns to the list.
 | Screen | Contract | Presentation |
 |---|---|---|
 | Home | route `home` at `/` | root; a split view on an iPad or a wide window |
-| Connect | `dialog id="connect"` | content-height sheet |
+| Connect | route `connect` at `/connect` | content-height sheet (`navigationDetent="fit-content"`) |
 | Manual pairing | route `manual` at `/connect/manual` | modal sheet |
 | QR scanner | route `scan` at `/connect/scan` | modal sheet |
 | Pairing link | route `pair` at `/pair` (`regina://pair?…`) | modal sheet |

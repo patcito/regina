@@ -267,13 +267,13 @@ fn pair_connect_create_a_terminal_type_and_see_the_output() {
     let sized = app.ask("terminalMessage", &[s(&key), s("size 100 30 8 16")]);
     assert!(field(&sized, 0).as_str().is_some_and(|f| !f.is_empty()), "a frame was drawn");
     let pending = app.ask("terminal", &[s(&key), Value::Number(now()), Value::Bool(false), s("graphite")]);
-    assert!(text(field(&pending, 11)).contains("Attaching"), "the request is pending: {pending:?}");
+    assert!(text(field(&pending, 13)).contains("Attaching"), "the request is pending: {pending:?}");
     until("attached", || {
         app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
         app.r.core().terminal(&key).echo_channel.then_some(())
     });
     let after = app.ask("terminal", &[s(&key), Value::Number(now()), Value::Bool(false), s("graphite")]);
-    assert_eq!(text(field(&after, 11)), "", "nothing pending once attached");
+    assert_eq!(text(field(&after, 13)), "", "nothing pending once attached");
 
     // Typing reaches the core's shell, and what it prints is on the canvas.
     app.type_text(&key, "echo core-$((6*7))");
@@ -390,6 +390,20 @@ fn a_manual_host_needs_its_pin_and_a_wrong_token_is_reported() {
     });
     let banner = text(field(&home, 3));
     assert!(banner.to_lowercase().contains("token") || banner.to_lowercase().contains("refused"), "the banner says why: {banner}");
+
+    // The terminal screen never loads for ever: while the host is away it
+    // carries the reason (and the host id, for its Retry) instead of a pending
+    // "Attaching…".
+    let host = App::host_id(&home);
+    let term = app.ask("terminal", &[s(&format!("{host}~gone")), Value::Number(now()), Value::Bool(false), s("graphite")]);
+    assert_eq!(text(field(&term, 5)), host, "the view names its host");
+    assert_eq!(field(&term, 1), &Value::Bool(false), "not in the list: {term:?}");
+    let offline = text(field(&term, 11));
+    assert!(!offline.is_empty() && offline.contains("Can’t reach"), "the screen says why: {offline:?}");
+    assert_eq!(text(field(&term, 13)), "", "no endless Attaching…");
+    // Retry dials the host again (the mutation answers at once).
+    let retried = app.ask("connectHost", &[s(&host), Value::Bool(false)]);
+    assert_eq!(field(&retried, 0), &Value::Bool(true), "{retried:?}");
 }
 
 #[test]
@@ -403,6 +417,7 @@ fn the_old_secret_is_folded_into_the_one_store() {
         cert_pin: "ab".repeat(32),
         token: "a-token-from-the-old-build".into(),
         core_id: Some("c0ffee".into()),
+        ..regina_client::Host::default()
     };
     let legacy = serde_json::to_vec(&vec![host]).unwrap();
     let mut app = App::new(vec![("regina.hosts".to_string(), legacy)]);
@@ -431,6 +446,7 @@ fn an_old_secret_with_nothing_left_to_move_still_goes() {
         cert_pin: String::new(),
         token: "a-token-whose-host-has-no-pin".into(),
         core_id: None,
+        ..regina_client::Host::default()
     };
     let legacy = serde_json::to_vec(&vec![host]).unwrap();
     let mut app = App::new(vec![("regina.hosts".to_string(), legacy)]);

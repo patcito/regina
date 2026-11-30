@@ -3,15 +3,34 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// The address and transport that last completed a handshake, so the next
+/// attempt starts there instead of at whatever the link listed first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastGood {
+    pub address: String,
+    pub transport: Transport,
+}
+
 /// A paired core.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Host {
     /// What the person calls it (defaults to the core's own name).
     pub name: String,
-    /// QUIC (UDP) `host:port`.
+    /// QUIC (UDP) `host:port`: the first candidate of the link (or, for a code
+    /// with no QUIC candidate, its first TCP one).
     pub address: String,
     /// Pinned TLS-over-TCP `host:port`, tried when QUIC cannot get through.
     pub tcp_address: Option<String>,
+    /// Every QUIC candidate the link named, best first (`address` is one of
+    /// them). Empty in a host kept by an older build, which had one address.
+    #[serde(default)]
+    pub quic_candidates: Vec<String>,
+    /// Every TLS-over-TCP candidate the link named (`tcp_address` is one of them).
+    #[serde(default)]
+    pub tcp_candidates: Vec<String>,
+    /// Where the last handshake completed, tried first next time.
+    #[serde(default)]
+    pub last_good: Option<LastGood>,
     /// Lowercase hex SHA-256 of the core's certificate (DER).
     pub cert_pin: String,
     /// The bearer token sent before any call (`REGINA-AUTH`). A secret: the
@@ -22,6 +41,43 @@ pub struct Host {
     pub core_id: Option<String>,
 }
 
+impl Host {
+    /// Every QUIC address to try, the one that worked last first, then the
+    /// link's own order, without repeats.
+    pub fn quic(&self) -> Vec<String> {
+        let last = self.last_good.as_ref().filter(|g| g.transport == Transport::Quic);
+        ordered(Some(self.address.as_str()), &self.quic_candidates, last)
+    }
+
+    /// Every TLS-over-TCP address to try, in the same order.
+    pub fn tcp(&self) -> Vec<String> {
+        let last = self.last_good.as_ref().filter(|g| g.transport == Transport::TcpTls);
+        ordered(self.tcp_address.as_deref(), &self.tcp_candidates, last)
+    }
+}
+
+/// The order candidates are dialled in: the one that worked last first, then
+/// `primary`, then the rest in the order the link listed them, no repeats and
+/// no empty names.
+pub fn ordered(primary: Option<&str>, extra: &[String], last_good: Option<&LastGood>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |a: &str, out: &mut Vec<String>| {
+        if !a.is_empty() && !out.iter().any(|x| x == a) {
+            out.push(a.to_string());
+        }
+    };
+    if let Some(g) = last_good {
+        push(&g.address, &mut out);
+    }
+    if let Some(p) = primary {
+        push(p, &mut out);
+    }
+    for a in extra {
+        push(a, &mut out);
+    }
+    out
+}
+
 /// Everything but the token, which a `{:?}` in a log must never show.
 impl std::fmt::Debug for Host {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -29,6 +85,9 @@ impl std::fmt::Debug for Host {
             .field("name", &self.name)
             .field("address", &self.address)
             .field("tcp_address", &self.tcp_address)
+            .field("quic_candidates", &self.quic_candidates)
+            .field("tcp_candidates", &self.tcp_candidates)
+            .field("last_good", &self.last_good)
             .field("cert_pin", &self.cert_pin)
             .field("token", &format_args!("<{} bytes>", self.token.len()))
             .field("core_id", &self.core_id)
@@ -210,7 +269,72 @@ pub enum Event {
         terminal: Option<String>,
         data: serde_json::Value,
     },
+    /// One dial attempt: which address on which transport, how long it took
+    /// and how it ended. The whole connection log Settings › Developer shows,
+    /// with no token in it.
+    Dial {
+        address: String,
+        transport: Transport,
+        /// This attempt's own dial time.
+        duration_ms: u64,
+        /// Time since the attempt began (its address list, transports and all).
+        elapsed_ms: u64,
+        /// Why it did not connect; empty when it did.
+        error: String,
+    },
 }
+
+/// `QUIC` or `TCP+TLS`, as the log, the state and the banner say it.
+pub fn transport_label(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Quic => "QUIC",
+        Transport::TcpTls => "TCP+TLS",
+    }
+}
+
+impl std::fmt::Display for ConnectionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectionState::Idle => f.write_str("Idle"),
+            ConnectionState::Connecting { attempt, transport } => {
+                write!(f, "Connecting (attempt {attempt}) over {}", transport_label(*transport))
+            }
+            ConnectionState::Connected { transport, rtt_ms, .. } => {
+                write!(f, "Connected over {}", transport_label(*transport))?;
+                if let Some(ms) = rtt_ms {
+                    write!(f, ", {ms} ms")?;
+                }
+                Ok(())
+            }
+            ConnectionState::Backoff { attempt, retry_in_ms, error } => {
+                write!(f, "Waiting {retry_in_ms} ms (attempt {attempt}): {error}")
+            }
+            ConnectionState::Failed { error } => write!(f, "Failed: {error}"),
+            ConnectionState::Disconnected => f.write_str("Disconnected"),
+        }
+    }
+}
+
+impl std::fmt::Display for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Event::State(s) => write!(f, "state: {s}"),
+            Event::Terminals => f.write_str("terminals changed"),
+            Event::Workspaces => f.write_str("workspaces changed"),
+            Event::Core { kind, terminal: Some(t), .. } => write!(f, "{kind}: {t}"),
+            Event::Core { kind, terminal: None, .. } => f.write_str(kind),
+            Event::Dial { address, transport, duration_ms, elapsed_ms, error } => {
+                let what = transport_label(*transport);
+                if error.is_empty() {
+                    write!(f, "dial: {what} {address} connected in {duration_ms} ms ({elapsed_ms} ms into the attempt)")
+                } else {
+                    write!(f, "dial: {what} {address} failed in {duration_ms} ms: {error}")
+                }
+            }
+        }
+    }
+}
+
 
 /// One entry in the client's event history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -340,3 +464,77 @@ pub trait Remote: Send + Sync {
 /// `pair` command): [`crate::pairing::parse`] reads one and
 /// [`crate::pairing::host`] turns it into the [`Host`] to connect to.
 pub use regina_wire::pairing::Pairing;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn good(address: &str, transport: Transport) -> LastGood {
+        LastGood { address: address.into(), transport }
+    }
+
+    /// The link's own order is kept, the address that worked last comes first,
+    /// a host kept by an older build (one address) still lists that one, and
+    /// nothing repeats or is empty.
+    #[test]
+    fn candidates_put_the_last_good_first_and_keep_the_links_order() {
+        let link = ["100.64.0.7:4433".to_string(), "192.168.1.5:4433".into(), "box.tail.ts.net:4433".into()];
+        assert_eq!(
+            ordered(Some("100.64.0.7:4433"), &link, None),
+            ["100.64.0.7:4433", "192.168.1.5:4433", "box.tail.ts.net:4433"]
+        );
+        assert_eq!(
+            ordered(Some("100.64.0.7:4433"), &link, Some(&good("box.tail.ts.net:4433", Transport::Quic))),
+            ["box.tail.ts.net:4433", "100.64.0.7:4433", "192.168.1.5:4433"],
+            "the address that worked last is dialled first"
+        );
+        // An older store: one address, no candidate list.
+        assert_eq!(ordered(Some("10.0.0.2:4433"), &[], None), ["10.0.0.2:4433"]);
+        assert!(ordered(Some(""), &[], None).is_empty());
+        // A last-good address the link no longer names is still tried (it was
+        // reachable once), once.
+        assert_eq!(
+            ordered(Some("a:1"), &["a:1".into()], Some(&good("b:2", Transport::Quic))),
+            ["b:2", "a:1"]
+        );
+    }
+
+    #[test]
+    fn a_host_dials_every_candidate_of_its_transport() {
+        let host = Host {
+            name: "box".into(),
+            address: "100.64.0.7:4433".into(),
+            tcp_address: Some("100.64.0.7:4434".into()),
+            quic_candidates: vec!["100.64.0.7:4433".into(), "192.168.1.5:4433".into()],
+            tcp_candidates: vec!["100.64.0.7:4434".into(), "192.168.1.5:4434".into()],
+            last_good: Some(good("192.168.1.5:4434", Transport::TcpTls)),
+            ..Host::default()
+        };
+        assert_eq!(host.quic(), ["100.64.0.7:4433", "192.168.1.5:4433"]);
+        assert_eq!(host.tcp(), ["192.168.1.5:4434", "100.64.0.7:4434"], "the transport that worked last leads");
+        // A host from a build with one address each.
+        let old = Host { address: "10.0.0.2:4433".into(), tcp_address: None, ..Host::default() };
+        assert_eq!(old.quic(), ["10.0.0.2:4433"]);
+        assert!(old.tcp().is_empty());
+    }
+
+    #[test]
+    fn the_log_line_names_the_transport_the_address_the_time_and_the_reason() {
+        let ok = Event::Dial {
+            address: "192.168.1.5:4434".into(),
+            transport: Transport::TcpTls,
+            duration_ms: 42,
+            elapsed_ms: 512,
+            error: String::new(),
+        };
+        assert_eq!(ok.to_string(), "dial: TCP+TLS 192.168.1.5:4434 connected in 42 ms (512 ms into the attempt)");
+        let bad = Event::Dial {
+            address: "100.64.0.7:4433".into(),
+            transport: Transport::Quic,
+            duration_ms: 3001,
+            elapsed_ms: 3001,
+            error: "QUIC handshake with 100.64.0.7:4433 timed out".into(),
+        };
+        assert_eq!(bad.to_string(), "dial: QUIC 100.64.0.7:4433 failed in 3001 ms: QUIC handshake with 100.64.0.7:4433 timed out");
+    }
+}
