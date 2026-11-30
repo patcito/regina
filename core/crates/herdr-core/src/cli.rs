@@ -229,7 +229,7 @@ pub fn main() -> i32 {
     }
     // Before parsing we can only guess (for how to print a parse error).
     let piped = !std::io::stdout().is_terminal();
-    // `--version` keeps the `rgn` prefix older apps and installers look for, except run as `rgn`.
+    // `--version` keeps the `hc` prefix older apps and installers look for, except run as `rgn`.
     let argv0 = std::env::args_os().next();
     let command = Cli::command().name(crate::version_prefix(argv0.as_deref()));
     let parsed = command

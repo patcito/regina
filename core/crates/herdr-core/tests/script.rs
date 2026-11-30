@@ -65,6 +65,14 @@ fn a_core_error_is_a_lua_error_and_uncaught_it_is_hcs_error() {
 }
 
 #[test]
+fn a_script_written_before_the_rename_still_calls_hc() {
+    let s = Session::new();
+    let out = s.hc(&["script", "-e", "print(hc.run{argv = {'true'}}.address:sub(1, 1), rawequal(hc, rgn))"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "t\ttrue\n");
+}
+
+#[test]
 fn on_sends_calls_that_take_a_machine_to_it() {
     let rohan = Session::new();
     let mut s = Session::new();
