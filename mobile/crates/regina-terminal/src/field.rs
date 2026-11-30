@@ -251,14 +251,20 @@ fn is_live_text(text: &str) -> bool {
 }
 
 /// What turns `prior` into `value` at the end of a line: Backspaces for what
-/// was deleted (a sentinel deleted is a Backspace past the field's own text,
-/// so one in the terminal too), then the text added. Sentinels are never text.
+/// was deleted, then the text added. Sentinels are never text: deleting them
+/// is a Backspace past the field's own text, and one edit that deletes only
+/// sentinels is ONE Backspace however many went. Gboard deletes a run of
+/// zero-width characters as one: a single Backspace after a committed word
+/// took three sentinels out of the stock at once, and counting each one sent
+/// three DELs (the owner's "backspace eats the word", measured on the
+/// emulator: `AAA` -> `` in one edit).
 fn diff(prior: &str, value: &str) -> (usize, String) {
     let p: Vec<char> = prior.chars().filter(|c| !is_sentinel(*c)).collect();
     let v: Vec<char> = value.chars().filter(|c| !is_sentinel(*c)).collect();
     let common = p.iter().zip(&v).take_while(|(a, b)| a == b).count();
     let sentinels = |s: &str| s.chars().filter(|c| is_sentinel(*c)).count();
-    let backspaces = (p.len() - common) + sentinels(prior).saturating_sub(sentinels(value));
+    let text = p.len() - common;
+    let backspaces = if text > 0 { text } else { sentinels(prior).saturating_sub(sentinels(value)).min(1) };
     (backspaces, v[common..].iter().collect())
 }
 
@@ -530,6 +536,28 @@ mod tests {
         last_100.sort();
         let median = last_100[last_100.len() / 2];
         assert!(median < std::time::Duration::from_millis(1), "the 5000th key took {median:?}");
+    }
+
+    /// Gboard's Backspace on a field of zero-width sentinels can take several
+    /// at once (recorded on the emulator: `this is`, four Backspaces, the
+    /// third one turned `AAA` into `` and sent three DELs, so the line lost
+    /// `is ` and the `s` of `this`). One edit that deletes only sentinels is
+    /// one Backspace; text deleted is still one per character.
+    #[test]
+    fn one_backspace_that_takes_several_sentinels_is_one_del() {
+        let mut f = Field::new();
+        // The recorded values, A for U+200B.
+        let z = |n: usize| SENTINEL.repeat(n);
+        assert_eq!(f.input(&format!("{}s", z(4)), true), vec![Edit::Text("s".into())]);
+        assert_eq!(f.input(&z(4), false), vec![Edit::Backspace(1)]);
+        assert_eq!(f.input(&z(3), false), vec![Edit::Backspace(1)]);
+        assert_eq!(f.input("", false), vec![Edit::Backspace(1)], "three sentinels in one edit");
+        assert_eq!(f.restock(), Some(stock(f.target)));
+        assert_eq!(f.input(&z(4), false), vec![], "the restock landing is no edit");
+        // Text deleted in one edit is still a Backspace per character.
+        let r = f.reset().unwrap();
+        f.input(&format!("{r}abc"), false);
+        assert_eq!(f.input(&r, false), vec![Edit::Backspace(3)]);
     }
 
     /// A new session behind a field that holds the other sentinel follows it.
