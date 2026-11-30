@@ -13,6 +13,8 @@ pub use predict::*;
 
 pub mod input;
 
+pub mod recorded;
+
 /// The tests' terminal: libghostty-vt through the desktop's `ghostty-sys`.
 #[cfg(test)]
 mod vt;
