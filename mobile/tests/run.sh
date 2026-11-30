@@ -149,6 +149,10 @@ fi
 
 if group scripts; then
   S="$ROOT/scripts/mobile"
+  # The phone apps are portrait only (README, "Portrait only"): the manifest's
+  # `orientation` is the whole lock, so it must be there and say portrait.
+  expect "app.json locks the phone apps to portrait" 0 "^portrait$" -- \
+    wrap bun --no-env-file -e 'const m = await Bun.file("regina/app.json").json(); console.log(m.orientation ?? "")'
   if command -v shellcheck >/dev/null 2>&1; then SC=(shellcheck); else SC=(uv tool run --from shellcheck-py shellcheck); fi
   expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
   expect "fetch-exact --print-pin is the pin file" 0 "^[0-9a-f]{40}$" -- "$S/fetch-exact" --print-pin
