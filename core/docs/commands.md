@@ -62,6 +62,8 @@ More
   update [--version X|--from <file>]   latest release, at least X, or a build
   machine add|ls|login|update|rename|rm   other machines, over ssh or a command
                               (--via 'fly ssh console -a x --pty=false -C')
+  pair [--host h]             pair the phone app: a QR code holding the address, pin and
+                              quic_auth_token (treat it like a password)
   whoami [--on m]             who you are, the core you reach, and how
   connect                     the API over stdin/stdout (ssh box rgn connect)
   schema                      the API as JSON Schema, for app builders
@@ -587,6 +589,21 @@ Options:
       --button <BUTTON>  left (default), right or middle; for scroll: up, down (default), left or right
       --mods <MODS>      Held modifiers: shift, ctrl, alt (comma separated)
   -h, --help             Print help
+```
+
+## rgn pair
+
+```text
+Pair the phone app: a QR code and link holding this core's address, certificate pin and quic_auth_token
+
+Usage: rgn pair [OPTIONS]
+
+Options:
+      --host <HOST>  The host or IP address the device should dial, instead of this machine's own addresses (repeat for more; best first)
+      --json         JSON output even in a terminal
+      --no-qr        Print the link only, no QR code
+      --light        Dark modules on a light background (a terminal with a light theme)
+  -h, --help         Print help
 ```
 
 ## rgn ports

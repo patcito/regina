@@ -48,6 +48,8 @@ pub struct Core {
     registry_writer: RegistryWriter,
     /// Configured QUIC listen address and cert SHA-256 fingerprint, if QUIC is enabled.
     pub quic_info: Mutex<Option<(String, String)>>,
+    /// The QUIC listener, closed (with a CONNECTION_CLOSE to every client) when the core stops.
+    pub quic_endpoint: Mutex<Option<quinn::Endpoint>>,
     /// Local ports carried to machines (`forward.rs`).
     pub forwards: crate::forward::Forwards,
 }
@@ -226,6 +228,7 @@ impl Core {
             save_due: Notify::new(),
             image_due: Notify::new(),
             quic_info: Mutex::new(None),
+            quic_endpoint: Mutex::new(None),
             forwards: Default::default(),
         });
         core.attach_all()?;

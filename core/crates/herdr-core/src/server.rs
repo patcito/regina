@@ -154,6 +154,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
                         let advertised = server.local_addr().to_string();
                         let sha = server.cert_sha256().to_string();
                         *core.quic_info.lock().unwrap_or_else(|p| p.into_inner()) = Some((advertised, sha));
+                        *core.quic_endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(server.endpoint().clone());
                         tokio::spawn(server.run(core.clone()));
                     }
                     Err(e) => {
@@ -198,6 +199,13 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
+    // Tell QUIC clients the core is going, so they reconnect now instead of
+    // after the idle timeout (a new process cannot answer the old connections).
+    let endpoint = core.quic_endpoint.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0u32.into(), b"core stopping");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), endpoint.wait_idle()).await;
+    }
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         core.handover().await?;
     }

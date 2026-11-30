@@ -16,6 +16,7 @@ mod file;
 mod forward;
 mod machine;
 mod output;
+mod pair;
 mod run;
 #[cfg(feature = "script")]
 mod script;
@@ -25,6 +26,7 @@ use file::*;
 use forward::*;
 use machine::*;
 use output::*;
+use pair::*;
 use run::*;
 use server::*;
 use update::*;
@@ -119,6 +121,8 @@ enum Cmd {
         /// Where it goes; ending in `/`, a folder that keeps its name.
         to: String,
     },
+    /// Pair the phone app: a QR code and link holding this core's address, certificate pin and quic_auth_token.
+    Pair(PairArgs),
     /// Reach a port on a machine from here (add, ls, rm).
     Forward {
         #[command(subcommand)]
@@ -796,6 +800,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Forward { action } => forwards(action, call)?,
+        Cmd::Pair(args) => pair(args, &paths, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -1037,6 +1042,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("forward add", "forward.add"),
     ("forward ls", "forward.list"),
     ("forward rm", "forward.rm"),
+    ("pair", "server.status"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores, and the desktop app's completion prefetch.
