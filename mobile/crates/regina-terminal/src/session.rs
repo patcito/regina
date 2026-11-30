@@ -643,6 +643,8 @@ impl<L: Link> TerminalSession<L> {
     /// first, as typed, then the key: it was dropped before.
     fn commit_held_composition(&mut self, now: Instant) -> Changed {
         if !self.field.composing() {
+            // A live composition went as it was typed: only its end is told.
+            self.field.commit_held();
             return Changed::default();
         }
         let edits = self.field.commit_held();

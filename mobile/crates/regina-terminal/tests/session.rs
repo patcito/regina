@@ -614,6 +614,7 @@ fn a_composition_the_field_committed_in_place_goes_before_the_next_key() {
     assert_eq!(s.link().input(), b"echo tapped", "every letter of an ASCII composition goes as it composes");
     s.key("Enter", "Enter", 0, KeyAction::Down, now);
     assert_eq!(s.link().input(), b"echo tapped\r", "the Enter alone, nothing sent twice");
+    assert!(s.field_reset().is_some(), "the key ended the live composition: the view may write the field");
     // The keyboard ends the composition on the same text: no edit.
     s.link_mut().take();
     s.field_input(&format!("{z}echo tapped"), false, now);

@@ -236,6 +236,9 @@ impl Field {
     /// [`Field::input`] would for that value; none when nothing composes.
     pub fn commit_held(&mut self) -> Vec<Edit> {
         if !self.composing() {
+            // A live composition was sent as it was typed: nothing is held,
+            // and the key that ends it lets the view write the field again.
+            self.ime = false;
             return Vec::new();
         }
         let value = std::mem::take(&mut self.composed);
