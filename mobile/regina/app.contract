@@ -1408,8 +1408,15 @@ component Regina
           text "Close Session"
 
       // ---- alerts ----
-      dialog id="rename" role="alertdialog" aria-label="Rename Session"
-        input value=renameDraft input=editRename aria-label="Name" autofocus=true testId="rename-field"
+      // A dialog Android's painted host presents must be alert-shaped, and its
+      // rows must be text, buttons and the cancel alone: a field is none of
+      // those, so a dialog holding one is presented only as the author's own
+      // box in HTML's top layer (host/android/README.md, "The top layer"; the
+      // `dialog_presentation.awk` check in mobile/tests/run.sh refuses a
+      // showModal'd dialog with a field that is not author-painted). Hence the
+      // surface: `-exact-secondary-background`, padding, corners and width.
+      dialog id="rename" role="alertdialog" aria-label="Rename Session" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+        input value=renameDraft input=editRename aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="rename-field"
         button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"
           text "Rename"
         button commandfor="rename" command="close" testId="rename-cancel"
@@ -1420,8 +1427,8 @@ component Regina
           text "Close"
         button commandfor="close" command="close" testId="close-cancel"
           text "Cancel"
-      dialog id="host-rename" role="alertdialog" aria-label="Rename Host"
-        input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true testId="host-rename-field"
+      dialog id="host-rename" role="alertdialog" aria-label="Rename Host" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+        input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true width="18rem" max-width="100%" testId="host-rename-field"
         button press=saveHostName commandfor="host-rename" command="close" disabled=(hostDraft.trim() == "") testId="host-rename-save"
           text "Rename"
         button commandfor="host-rename" command="close" testId="host-rename-cancel"

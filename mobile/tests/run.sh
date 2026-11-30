@@ -276,12 +276,27 @@ if group contract; then
     # painted host only when it is an alert-shaped alertdialog (or a dialog
     # whose author painted its surface); a plain dialog is refused in the
     # journal and nothing opens (host/android/README.md, "The top layer").
-    # A content-height sheet is a navigationPresentation="modal" route.
+    # An alert's rows are text, buttons and one cancel: a dialog holding a
+    # field (`input`, `textarea`, `select`) is refused as an alert even with
+    # role="alertdialog", so it must be the author's own painted box (that is
+    # the bug part 2 had with the connect sheet, and part 4 with Rename
+    # Session and Rename Host, which hold a field). A content-height sheet is
+    # a navigationPresentation="modal" route.
     cat >"$T/dialog_presentation.awk" <<'AWK'
 /^[[:space:]]*dialog id="/ {
   id = $0; sub(/^[[:space:]]*dialog id="/, "", id); sub(/".*/, "", id)
   seen[id] = 1
-  ok[id] = ($0 ~ /role="alertdialog"/ || $0 ~ /background-color=/ || $0 ~ /background-image=/)
+  at = match($0, /[^ ]/)
+  alert[id] = ($0 ~ /role="alertdialog"/)
+  painted[id] = ($0 ~ /background-color=/ || $0 ~ /background-image=/)
+  open = id
+  next
+}
+open != "" {
+  if ($0 ~ /^[[:space:]]*$/) next
+  indent = match($0, /[^ ]/)
+  if (indent <= at) { open = ""; next }
+  if ($0 ~ /^[[:space:]]*(input|textarea|select)([[:space:]]|$)/) field_of[open] = 1
 }
 /showModal\(/ {
   line = $0
@@ -294,14 +309,20 @@ if group contract; then
 }
 END {
   bad = 0
-  for (t in wanted) if ((t in seen) && !ok[t]) {
-    print "for Android a plain dialog is refused, present a route instead: showModal(\"" t "\")"
-    bad = 1
+  for (t in wanted) {
+    if (!(t in seen)) continue
+    if (field_of[t] && !painted[t]) {
+      print "a dialog holding a field is no alert: paint its surface (background-color) so Android presents it: dialog \"" t "\""
+      bad = 1
+    } else if (!alert[t] && !painted[t]) {
+      print "for Android a plain dialog is refused, present a route instead: showModal(\"" t "\")"
+      bad = 1
+    }
   }
   if (!bad) print "ok"
 }
 AWK
-    expect "every dialog showModal opens is one Android's painted host presents" 0 "^ok$" -- \
+    expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
       expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 10 passed" -- \
