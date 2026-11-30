@@ -212,7 +212,7 @@ fi
 if group app; then
   expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 26 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
-  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 15 passed" -- \
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
 fi
 

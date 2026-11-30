@@ -431,3 +431,28 @@ fn a_host_the_person_disconnected_stays_down_on_pull_to_refresh() {
     app.tick(T0 + 6_000.0);
     assert_eq!(state(&app, "demoair"), "online");
 }
+
+#[test]
+fn a_terminal_keeps_its_screen_while_the_host_is_away() {
+    let mut app = demo();
+    app.tick(T0 + 1_000.0);
+    let key = app.terminal_keys("demoair").into_iter().next().expect("a demo terminal");
+    let open = app.terminal(&key);
+    assert!(open.exists && open.connected, "{open:?}");
+    let title = open.title.clone();
+    // The host goes away (a lost network, a core restart): the list empties,
+    // but the screen keeps the terminal and says it is disconnected, instead
+    // of claiming the session is gone.
+    app.disconnect("demoair");
+    app.tick(T0 + 2_000.0);
+    let away = app.terminal(&key);
+    assert!(away.exists, "the terminal disappeared with the connection: {away:?}");
+    assert!(!away.connected);
+    assert_eq!(away.title, title);
+    // A terminal the core really closed, while connected, is gone.
+    app.connect("demoair");
+    app.tick(T0 + 3_000.0);
+    app.close_terminal(&key).unwrap();
+    app.tick(T0 + 4_000.0);
+    assert!(!app.terminal(&key).exists);
+}

@@ -277,6 +277,10 @@ pub struct AppCore {
     /// The attached terminals' streams, in order, for the canvas's sessions
     /// (`take_stream`).
     stream: Vec<(String, TermStream)>,
+    /// The last row seen for a terminal key: what the terminal screen keeps
+    /// showing while the host is away (a reconnect, a lost network), instead
+    /// of claiming the session closed.
+    last_rows: BTreeMap<String, SessionRow>,
     /// The last terminal a create made (`host~terminal`), once its answer came.
     created: String,
     now: f64,
@@ -315,6 +319,7 @@ impl AppCore {
             pending_rename: BTreeSet::new(),
             failed: BTreeMap::new(),
             stream: Vec::new(),
+            last_rows: BTreeMap::new(),
             created: String::new(),
             now: 0.0,
             hosts_dirty: false,
@@ -708,6 +713,19 @@ impl AppCore {
             let cut = self.stream.len() - 512;
             self.stream.drain(..cut);
         }
+        // What each terminal last looked like, for the screen to keep while a
+        // host is away.
+        for h in self.all_configs() {
+            if !self.backend().state(&h.id).is_connected() {
+                continue;
+            }
+            for w in self.backend().workspaces(&h.id) {
+                for t in &w.terminals {
+                    let row = self.row(&h, &w.name, t, now);
+                    self.last_rows.insert(row.key.clone(), row);
+                }
+            }
+        }
     }
 
     /// The attached terminals' stream since the last call, in order. The data
@@ -939,6 +957,28 @@ impl AppCore {
                 pending,
             },
             None => {
+                // Not in the list. A host that is away (reconnecting, a lost
+                // network) has no list at all: keep showing what it last said,
+                // as the contract's "Disconnected: showing the last screen"
+                // does, rather than claiming the session closed.
+                if !connected {
+                    if let Some(row) = self.last_rows.get(key_text) {
+                        return TerminalView {
+                            key: key_text.to_string(),
+                            exists: true,
+                            title: row.title.clone(),
+                            cwd: row.cwd.clone(),
+                            workspace: row.workspace.clone(),
+                            host_name: row.host_name.clone(),
+                            app: row.app,
+                            status: row.status,
+                            connected,
+                            screen: self.backend().screen(&key).unwrap_or_default(),
+                            echo_channel: *self.attached.get(key_text).unwrap_or(&false),
+                            pending,
+                        };
+                    }
+                }
                 let mut v = missing(key_text);
                 v.connected = connected;
                 v.host_name = self.config(&key.host).map(|h| h.name).unwrap_or_default();
