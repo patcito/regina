@@ -462,7 +462,7 @@ fn a_child_on_another_machine_reports_back_to_its_parent() {
 
     touch(&s, "go");
     wait_until("the exit note", || {
-        text(&s, &parent).contains(&format!("<hc>{child} exited (exit 3). Read: hc read {child}</hc>"))
+        text(&s, &parent).contains(&format!("<hc>{child} exited (exit 3). Read: rgn read {child}</hc>"))
     });
 }
 

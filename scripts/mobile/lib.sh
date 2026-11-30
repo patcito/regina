@@ -62,7 +62,9 @@ in_mobile() {
     envfile="$(mktemp "$MOBILE/.build/env.XXXXXX")"
     for v in "${keep[@]}"; do printf 'export %s=%q\n' "$v" "${!v}"; done >"$envfile"
     status=0
-    (cd "$ROOT" && safewrap bash -c '. "$1" && rm -f -- "$1" && cd "$2" && shift 2 && exec "$@"' bash "$envfile" "$MOBILE" "$@") || status=$?
+    # The sandbox sees the whole repository (the mobile crates build on
+    # core/crates/regina-wire) and the command runs in mobile/.
+    (cd "$ROOT" && safewrap bash -c 'cd "$1" && . "$2" && rm -f -- "$2" && shift 2 && exec "$@"' bash "$MOBILE" "$envfile" "$@") || status=$?
     rm -f -- "$envfile"
     return "$status"
   else

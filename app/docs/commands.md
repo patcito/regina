@@ -19,7 +19,7 @@ Mods can add their own actions, which are not listed here.
 
 ## `space.new`
 
-Make a space: its name (default: none, so it's called after where its first terminal is), the folder its terminals start in (default: the focused terminal's), its first tab's name (default: none, so it's called by its number), optionally an agent (argv) and its first message (task), and the machine it lives on (`hc machine ls`; default the focused space's machine for keys and clicks, this computer for scripts; empty string: this computer; its terminals start in that machine's home unless folder). It is shown at once; focus false keeps the shown space and tab (with no space shown, the new space is shown).
+Make a space: its name (default: none, so it's called after where its first terminal is), the folder its terminals start in (default: the focused terminal's), its first tab's name (default: none, so it's called by its number), optionally an agent (argv) and its first message (task), and the machine it lives on (`rgn machine ls`; default the focused space's machine for keys and clicks, this computer for scripts; empty string: this computer; its terminals start in that machine's home unless folder). It is shown at once; focus false keeps the shown space and tab (with no space shown, the new space is shown).
 
 | Argument | Required |
 |---|---|
@@ -131,6 +131,25 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 | `folder` | no |
 | `place` | no |
 | `name` | no |
+
+## `terminal.go_to_folder`
+
+Open a new terminal in a folder on a space's machine (default: the shown space; the person's prompt passes the space it listed): as a new tab in that space (place "tab", default), or "right"/"down" of the focused pane, which must be in that space. Without folder, asks the person for one, listing that machine's folders as they type (remote ones too).
+
+| Argument | Required |
+|---|---|
+| `folder` | no |
+| `place` | no |
+| `space` | no |
+
+## `terminal.download`
+
+Save a file from a terminal's machine (default: the focused terminal's) into this computer's Downloads folder; a relative path starts at that terminal's folder. Without path, asks the person, offering the selected text when it is a path. A toast says where it landed.
+
+| Argument | Required |
+|---|---|
+| `path` | no |
+| `terminal` | no |
 
 ## `terminal.keep`
 

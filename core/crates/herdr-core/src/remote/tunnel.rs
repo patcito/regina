@@ -1,5 +1,5 @@
 //! A local TCP connection carried over a machine's line to a port there
-//! (`hc forward`). Bytes go both ways as DATA on a channel this side picks
+//! (`rgn forward`). Bytes go both ways as DATA on a channel this side picks
 //! (`forward::TUNNEL` set, so it never meets the channels the core there
 //! hands out); each side sends only what the other granted with CREDIT. The
 //! end of what this side writes is an empty DATA, of what the far side
@@ -73,8 +73,8 @@ fn check_loopback_host(machine: &str, line: &Line) -> Result<(), RpcError> {
     } else {
         Err(RpcError::new(
             "needs_update",
-            format!("{machine}'s hc cannot select a forward loopback address"),
-            format!("hc machine update {machine}"),
+            format!("{machine}'s rgn cannot select a forward loopback address"),
+            format!("rgn machine update {machine}"),
         ))
     }
 }
@@ -112,8 +112,8 @@ pub async fn carry(
         Err(e) if e.kind == "unknown_method" => {
             return Err(RpcError::new(
                 "needs_update",
-                format!("{}'s hc cannot forward ports", m.name),
-                format!("hc machine update {}", m.name),
+                format!("{}'s rgn cannot forward ports", m.name),
+                format!("rgn machine update {}", m.name),
             ));
         }
         Err(e) => return Err(e),

@@ -1,4 +1,4 @@
-//! `hc server …`: starting, stopping and restarting the core; `hc whoami`.
+//! `rgn server …`: starting, stopping and restarting the core; `rgn whoami`.
 
 use super::*;
 
@@ -18,7 +18,7 @@ pub(super) enum ServerCmd {
 pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
     if fresh && std::env::var_os("HC_TERMINAL_ID").is_some() {
         eprintln!(
-            "hc: this shell carries Herdr's environment; run --fresh from a terminal outside Herdr or unset unwanted variables first"
+            "rgn: this shell carries Herdr's environment; run --fresh from a terminal outside Herdr or unset unwanted variables first"
         );
     }
     let environment: std::collections::BTreeMap<_, _> =
@@ -26,7 +26,7 @@ pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
     let Some(stream) = client::connect_existing(paths) else {
         if fresh {
             crate::restart::prepare_start(paths, environment).map_err(|e| {
-                RpcError::new("unavailable", e.to_string(), "retry hc server restart --fresh once the core is running")
+                RpcError::new("unavailable", e.to_string(), "retry rgn server restart --fresh once the core is running")
             })?;
         }
         return Ok(());
@@ -37,7 +37,7 @@ pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
             return Err(RpcError::new(
                 "refused",
                 "--fresh needs a newer running core",
-                "run hc update, then retry hc server restart --fresh",
+                "run rgn update, then retry rgn server restart --fresh",
             ));
         }
         json!({"environment": environment})
@@ -66,7 +66,7 @@ pub(super) fn wait_closed(stream: &crate::platform::Stream) {
     let _ = (&*stream).read_to_end(&mut Vec::new());
 }
 
-/// `hc whoami`: the core's answer, with who runs this hc and from where.
+/// `rgn whoami`: the core's answer, with who runs this rgn and from where.
 pub(super) fn whoami(mut r: Value) -> Out {
     let (name, uid) = crate::platform::user();
     let mut client = json!({"user": {"name": name, "uid": uid}, "host": crate::platform::hostname()});
@@ -117,7 +117,7 @@ pub(super) fn whoami(mut r: Value) -> Out {
     if let Some(pid) = r["pid"].as_u64() {
         core.push_str(&format!(", pid {pid}"));
     }
-    core.push_str(&format!(", hc {}", r["version"].as_str().unwrap_or("?")));
+    core.push_str(&format!(", {} {}", crate::CLI, r["version"].as_str().unwrap_or("?")));
     if let Some(session) = r["session"].as_str() {
         core.push_str(&format!(", session {session}"));
     }

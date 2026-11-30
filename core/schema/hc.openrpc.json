@@ -97,7 +97,7 @@
             "type": "integer"
           },
           "transport": {
-            "description": "`local` (this machine's socket, also `ssh box hc connect`), `quic` or `tcp`.",
+            "description": "`local` (this machine's socket, also `ssh box rgn connect`), `quic` or `tcp`.",
             "type": "string"
           },
           "viewers": {
@@ -120,7 +120,7 @@
       "ClientsResult": {
         "properties": {
           "clients": {
-            "description": "Every connected client, oldest first: framed connections (the app,\n`hc attach`, other cores) and plain event subscribers (`hc events`).",
+            "description": "Every connected client, oldest first: framed connections (the app,\n`rgn attach`, other cores) and plain event subscribers (`rgn events`).",
             "items": {
               "$ref": "#/components/schemas/ClientView"
             },
@@ -442,14 +442,14 @@
         "description": "A file here or on a machine.",
         "properties": {
           "cwd": {
-            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
             "type": [
               "string",
               "null"
             ]
           },
           "on": {
-            "description": "On another machine (see `hc machine ls`).",
+            "description": "On another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -909,7 +909,7 @@
             ]
           },
           "session": {
-            "description": "The hc session asked for there (null: its default).",
+            "description": "The rgn session asked for there (null: its default).",
             "type": [
               "string",
               "null"
@@ -1182,7 +1182,7 @@
             ]
           },
           "session": {
-            "description": "The hc session there (null: its default).",
+            "description": "The rgn session there (null: its default).",
             "type": [
               "string",
               "null"
@@ -1194,11 +1194,11 @@
           },
           "temporary": {
             "default": false,
-            "description": "Short-lived (a sandbox for a task): clients may show it apart from the\nmachines that stay. hc treats it like any other.",
+            "description": "Short-lived (a sandbox for a task): clients may show it apart from the\nmachines that stay. rgn treats it like any other.",
             "type": "boolean"
           },
           "version": {
-            "description": "Its hc version when last seen.",
+            "description": "Its rgn version when last seen.",
             "type": "string"
           },
           "via": {
@@ -1276,7 +1276,7 @@
             ]
           },
           "session": {
-            "description": "The hc session there (null: its default).",
+            "description": "The rgn session there (null: its default).",
             "type": [
               "string",
               "null"
@@ -1301,11 +1301,11 @@
           },
           "temporary": {
             "default": false,
-            "description": "Short-lived (a sandbox for a task): clients may show it apart from the\nmachines that stay. hc treats it like any other.",
+            "description": "Short-lived (a sandbox for a task): clients may show it apart from the\nmachines that stay. rgn treats it like any other.",
             "type": "boolean"
           },
           "version": {
-            "description": "Its hc version when last seen.",
+            "description": "Its rgn version when last seen.",
             "type": "string"
           },
           "via": {
@@ -1922,7 +1922,7 @@
             "type": "array"
           },
           "installed_by": {
-            "description": "The package manager this hc came from (homebrew, nix, mise, or\nsystem package manager): it updates hc, `hc update` won't.\nNull for a replaceable plain install.",
+            "description": "The package manager this rgn came from (homebrew, nix, mise, or\nsystem package manager): it updates rgn, `rgn update` won't.\nNull for a replaceable plain install.",
             "type": [
               "string",
               "null"
@@ -2643,7 +2643,7 @@
             "type": "string"
           },
           "owns_size": {
-            "description": "Its size is the terminal's: the most recently active typing viewer. Null for\na terminal on another machine: that machine decides (`hc get` there).",
+            "description": "Its size is the terminal's: the most recently active typing viewer. Null for\na terminal on another machine: that machine decides (`rgn get` there).",
             "type": [
               "boolean",
               "null"
@@ -2782,7 +2782,7 @@
             "type": "array"
           },
           "session": {
-            "description": "Its hc session (`HC_SESSION`, else `default`).",
+            "description": "Its rgn session (`HC_SESSION`, else `default`).",
             "type": [
               "string",
               "null"
@@ -2807,12 +2807,12 @@
     }
   },
   "info": {
-    "description": "Terminal runtime for coding agents. JSON-RPC 2.0, one message per line on the hc socket (or framed after `hello`). Protocol generation 1. Errors carry a stable `data.kind`.",
+    "description": "Terminal runtime for coding agents. JSON-RPC 2.0, one message per line on the rgn socket (or framed after `hello`). Protocol generation 1. Errors carry a stable `data.kind`.",
     "license": {
       "name": "Apache-2.0"
     },
     "title": "herdr-core",
-    "version": "0.1.26"
+    "version": "0.1.27"
   },
   "methods": [
     {
@@ -2949,11 +2949,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Ask a machine's core instead (see `hc machine ls`): who it runs as, and\nthe line this core reached it on.",
+          "description": "Ask a machine's core instead (see `rgn machine ls`): who it runs as, and\nthe line this core reached it on.",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "Ask a machine's core instead (see `hc machine ls`): who it runs as, and\nthe line this core reached it on.",
+            "description": "Ask a machine's core instead (see `rgn machine ls`): who it runs as, and\nthe line this core reached it on.",
             "type": [
               "string",
               "null"
@@ -3129,11 +3129,11 @@
           }
         },
         {
-          "description": "Working directory (default: where hc runs; through the API, the core's;\nwith --on, that machine's home).",
+          "description": "Working directory (default: where rgn runs; through the API, the core's;\nwith --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Working directory (default: where hc runs; through the API, the core's;\nwith --on, that machine's home).",
+            "description": "Working directory (default: where rgn runs; through the API, the core's;\nwith --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -3247,11 +3247,11 @@
           }
         },
         {
-          "description": "Run it on another machine (see `hc machine ls`); its address is `machine/t7`.",
+          "description": "Run it on another machine (see `rgn machine ls`); its address is `machine/t7`.",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "Run it on another machine (see `hc machine ls`); its address is `machine/t7`.",
+            "description": "Run it on another machine (see `rgn machine ls`); its address is `machine/t7`.",
             "type": [
               "string",
               "null"
@@ -5178,11 +5178,11 @@
           }
         },
         {
-          "description": "Working directory (default: where hc runs; through the API, the core's;\nwith --on, that machine's home).",
+          "description": "Working directory (default: where rgn runs; through the API, the core's;\nwith --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Working directory (default: where hc runs; through the API, the core's;\nwith --on, that machine's home).",
+            "description": "Working directory (default: where rgn runs; through the API, the core's;\nwith --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -5227,11 +5227,11 @@
           }
         },
         {
-          "description": "Run it on another machine (see `hc machine ls`).",
+          "description": "Run it on another machine (see `rgn machine ls`).",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "Run it on another machine (see `hc machine ls`).",
+            "description": "Run it on another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -5316,11 +5316,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -5356,11 +5356,11 @@
           }
         },
         {
-          "description": "On another machine (see `hc machine ls`).",
+          "description": "On another machine (see `rgn machine ls`).",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "On another machine (see `hc machine ls`).",
+            "description": "On another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -5434,11 +5434,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -5472,11 +5472,11 @@
           }
         },
         {
-          "description": "On another machine (see `hc machine ls`).",
+          "description": "On another machine (see `rgn machine ls`).",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "On another machine (see `hc machine ls`).",
+            "description": "On another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -5553,11 +5553,11 @@
           }
         },
         {
-          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -5597,11 +5597,11 @@
           }
         },
         {
-          "description": "On another machine (see `hc machine ls`).",
+          "description": "On another machine (see `rgn machine ls`).",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "On another machine (see `hc machine ls`).",
+            "description": "On another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -5766,11 +5766,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -5787,11 +5787,11 @@
           }
         },
         {
-          "description": "On another machine (see `hc machine ls`).",
+          "description": "On another machine (see `rgn machine ls`).",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "On another machine (see `hc machine ls`).",
+            "description": "On another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -5879,11 +5879,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+          "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
           "name": "cwd",
           "required": false,
           "schema": {
-            "description": "Where a relative path starts (default: where hc runs; through the API,\nthe core's; with --on, that machine's home).",
+            "description": "Where a relative path starts (default: where rgn runs; through the API,\nthe core's; with --on, that machine's home).",
             "type": [
               "string",
               "null"
@@ -5903,11 +5903,11 @@
           }
         },
         {
-          "description": "On another machine (see `hc machine ls`).",
+          "description": "On another machine (see `rgn machine ls`).",
           "name": "on",
           "required": false,
           "schema": {
-            "description": "On another machine (see `hc machine ls`).",
+            "description": "On another machine (see `rgn machine ls`).",
             "type": [
               "string",
               "null"
@@ -6168,7 +6168,7 @@
       }
     },
     {
-      "description": "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
+      "description": "Add another machine: dial it over ssh, check that rgn answers there, and keep it under a name.",
       "errors": [
         {
           "code": -32602,
@@ -6253,11 +6253,11 @@
           }
         },
         {
-          "description": "The hc session on that machine (default: its default).",
+          "description": "The rgn session on that machine (default: its default).",
           "name": "session",
           "required": false,
           "schema": {
-            "description": "The hc session on that machine (default: its default).",
+            "description": "The rgn session on that machine (default: its default).",
             "type": [
               "string",
               "null"
@@ -6277,12 +6277,12 @@
           }
         },
         {
-          "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. hc treats it like any other; remove it with\n`hc machine rm`.",
+          "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. rgn treats it like any other; remove it with\n`rgn machine rm`.",
           "name": "temporary",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. hc treats it like any other; remove it with\n`hc machine rm`.",
+            "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. rgn treats it like any other; remove it with\n`rgn machine rm`.",
             "type": "boolean"
           }
         },
@@ -6505,11 +6505,11 @@
           }
         },
         {
-          "description": "The machine whose port it is (see `hc machine ls`).",
+          "description": "The machine whose port it is (see `rgn machine ls`).",
           "name": "on",
           "required": true,
           "schema": {
-            "description": "The machine whose port it is (see `hc machine ls`).",
+            "description": "The machine whose port it is (see `rgn machine ls`).",
             "type": "string"
           }
         },
@@ -6568,11 +6568,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "The local port of the forward (see `hc forward ls`).",
+          "description": "The local port of the forward (see `rgn forward ls`).",
           "name": "local",
           "required": true,
           "schema": {
-            "description": "The local port of the forward (see `hc forward ls`).",
+            "description": "The local port of the forward (see `rgn forward ls`).",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,

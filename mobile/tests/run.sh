@@ -4,7 +4,7 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, app, libs, scripts, contract
+#   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, app, libs, scripts, client, netem, contract
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -30,7 +30,9 @@ expect() {
   no "$name: exit $status, wanted $want"; sed 's/^/      /' <<<"$out" | tail -8
 }
 
-wrap() { # from mobile/, sandboxed at the repository root (the mobile crates use core/ and app/ crates)
+wrap() { # in mobile/, under safewrap when present; the sandbox is started at the
+  # repository root and sees the whole checkout (the mobile crates build on
+  # core/crates/regina-wire and app/crates/regina-echo)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
     (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
@@ -77,8 +79,10 @@ if group app; then
   # The data crate and the GPU module live in Exact's generated workspaces:
   # `bun exact.mjs lock` (or any build) writes them first.
   if [ -d "$ROOT/mobile/regina/.exact/shells" ] && [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
-    expect "regina-data: the terminal sources through a whole session" 0 "test result: ok. 2 passed" -- \
-      wrap bash -c 'cd regina/data && cargo test'
+    # --lib: the terminal sources and the network module's own units (the
+    # network sources against a real herdr-core run in the client group).
+    expect "regina-data: the terminal sources through a whole session" 0 "test result: ok. 4 passed" -- \
+      wrap bash -c 'cd regina/data && cargo test --lib'
     expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 3 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test'
   else
@@ -199,6 +203,50 @@ FAKE
     no "upload --dry-run printed the token"
   else
     ok "upload --dry-run keeps the token out of its output"
+  fi
+fi
+
+if group client; then
+  # regina-wire (the shared wire format) and regina-client, the client's
+  # integration tests against a real herdr-core built from this checkout.
+  zig="${ZIG:-$(mise where zig@0.16.0 2>/dev/null)/zig}"
+  expect "herdr-core builds (the integration tests start it)" 0 "" -- \
+    wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
+  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
+    wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
+  expect "regina-client: unit tests" 0 "test result: ok. 8 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure" 0 "test result: ok. 8 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
+  # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
+  old="$ROOT/mobile/.build/old-core/herdr-core"
+  if [ ! -x "$old" ]; then
+    mkdir -p "$ROOT/mobile/.build/old-core"
+    curl -fsSL https://github.com/patcito/regina/releases/download/v0.1.22/herdr-core-linux-x86_64.tar.gz 2>/dev/null \
+      | tar xz -C "$ROOT/mobile/.build/old-core" herdr-core 2>/dev/null || rm -f "$old"
+  fi
+  [ -x "$old" ] && oldenv=(REGINA_OLD_CORE_BIN="$old") || { oldenv=(); echo "SKIP  the released v0.1.22 core: cannot download it"; }
+  expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
+    wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
+  if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
+    expect "regina-data: the view's network sources against a real herdr-core" 0 "test result: ok. 1 passed" -- \
+      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test net 2>&1'
+  else
+    echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"
+  fi
+fi
+
+if group netem; then
+  # The same integration tests on a loopback with 40 +-10 ms delay and 8%
+  # loss (tc netem in an unprivileged network namespace: no root needed).
+  # The newest client integration-test binary (core); `-printf` keeps it to one
+  # process per file so shellcheck does not see an `ls | grep`.
+  core_tests="$(find "$ROOT/mobile/crates/regina-client/target/debug/deps" -maxdepth 1 -type f -name 'core-*' ! -name '*.d' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
+  if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 8 passed" -- \
+      unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
+  else
+    echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
   fi
 fi
 

@@ -19,7 +19,7 @@ pub struct Relayed {
     pub params: Value,
     pub active_at: Instant,
     pub size_pending: bool,
-    /// When it attached, ms since the epoch (`hc clients`).
+    /// When it attached, ms since the epoch (`rgn clients`).
     pub since_ms: u64,
 }
 

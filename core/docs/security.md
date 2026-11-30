@@ -69,7 +69,7 @@ The default session is named default.
 Setting `HC_SESSION` selects a separate core, terminals, and state directory:
 
 ```sh
-HC_SESSION=scratch hc ls
+HC_SESSION=scratch rgn ls
 ```
 
 Sessions are useful for tests and separate sets of work.
@@ -83,7 +83,7 @@ SSH handles login, host keys, and encryption. Core carries its protocol through 
 A custom connection command must provide its own trust and transport guarantees.
 Core does not add another encryption layer or authenticate a remote user itself.
 
-Adding a machine gives local clients access to its hc account's commands, files, and terminals.
+Adding a machine gives local clients access to its rgn account's commands, files, and terminals.
 Trust the destination, the SSH target, and any custom connection command.
 Machine installation or update copies executable code there and restarts that session's core.
 Forgetting a machine removes the connection here, not its remote programs or state.
@@ -116,8 +116,8 @@ State is not encrypted by core. Removing state is destructive, not a way to stop
 ## Updates and signing
 
 ```sh
-hc update
-hc update --version 0.1.5
+rgn update
+rgn update --version 0.1.5
 ```
 
 The version form means at least that version, not an exact downgrade.
@@ -134,11 +134,11 @@ When the signing profile is configured, the workflow signs and verifies the exec
 If the profile is unset, it publishes unsigned builds. Windows may block those builds.
 Do not assume every downloaded build is signed.
 
-`hc update --from /path/to/herdr-core` installs a local build instead of downloading one.
+`rgn update --from /path/to/herdr-core` installs a local build instead of downloading one.
 Only use a build you trust. The updater's compatibility checks are not a review of its code.
 
-On macOS, a release that ships `Herdr Core.app` installs as that bundle when hc is installed under your home folder and not as root.
-With the default release service, the installer and `hc update` refuse the bundle unless `codesign` finds it signed by Herdr's Apple team (`2W9652Q7QR`) with identifier `dev.herdr.core`.
-Once hc runs from the bundle, an update will not replace it with a bare executable.
+On macOS, a release that ships `Herdr Core.app` installs as that bundle when rgn is installed under your home folder and not as root.
+With the default release service, the installer and `rgn update` refuse the bundle unless `codesign` finds it signed by Herdr's Apple team (`2W9652Q7QR`) with identifier `dev.herdr.core`.
+Once rgn runs from the bundle, an update will not replace it with a bare executable.
 As root or outside your home folder, they install the plain `herdr-core` executable, checked only by its SHA-256.
-With another `HERDR_RELEASES_URL`, or `hc update --from` a bundle, an ad-hoc signature with that identifier is enough, so that service or file is trusted as it is.
+With another `HERDR_RELEASES_URL`, or `rgn update --from` a bundle, an ad-hoc signature with that identifier is enough, so that service or file is trusted as it is.
