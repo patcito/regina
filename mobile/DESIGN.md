@@ -28,6 +28,13 @@ screens", has the architecture. Seen only on Exact's headless Linux host
   not colour.
 - **Density.** Rows are compact (one bold title line, one grey detail line),
   so a phone shows two or three workspaces at once.
+- **Portrait only.** An iPhone and an Android phone never turn the app
+  sideways: the manifest's `orientation` is `portrait`
+  (`mobile/regina/app.json`), which Exact applies on both phones. An iPad
+  keeps every orientation, because iPadOS runs it in multitasking where the
+  system picks the orientation, and Android 16 ignores the lock on a screen
+  600 dp wide or wider. No element sets `orientationlock`: the manifest is the
+  whole lock.
 
 ## Hierarchy the screens show
 
@@ -130,7 +137,9 @@ and cwd, workspace and host under them, `…` with Rename, Copy All, Share,
 Larger and Smaller Text, Close Session), the input field and the accessory
 bar (its keys and their order are Settings › Keyboard's; Ctrl and Alt arm
 for the next key; `+` holds Home, End, PgUp, PgDn, `|`, `~`, `/`, `-`
-and F1 to F12). Paste is the field's own. The grid itself is Lane B's
+and F1 to F12). Paste is the field's own. The field is at the bottom with the
+keys pill centred under it: the app is portrait only, so there is no
+side-by-side arrangement for a landscape window. The grid itself is Lane B's
 canvas: until it lands, `regina/terminal.contract` draws the screen's
 styled lines as text with the same props.
 

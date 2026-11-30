@@ -8,11 +8,14 @@ canvas, input, echo prediction shared with the desktop) and the client that
 pairs with a host and talks to herdr-core. Phase 2 binds the screens' backend
 and the terminal canvas to that client ([The integration](#the-integration-phase-2)),
 keeps one host store, and was run on a real Android 14 emulator (QR-less deep
-link pairing, QUIC and the TCP+TLS fallback, a live shell, rotation,
-reconnect after a core restart, screenshots) and on an EAS iOS simulator
-(the screens, Demo Mode, Settings). What was not verified is listed at the
-end of [The integration](#the-integration-phase-2); the bug reports from
-those runs are in the phase 2 report, not here.
+link pairing, QUIC and the TCP+TLS fallback, a live shell, the grid re-fitting
+after a rotation, reconnect after a core restart, screenshots) and on an EAS
+iOS simulator (the screens, Demo Mode, Settings). What was not verified is
+listed at the end of [The integration](#the-integration-phase-2); the bug
+reports from those runs are in the phase 2 report, not here.
+
+The phone apps are portrait only
+([The screens](#the-screens-phase-1-lane-c), "Portrait only").
 
 ```
 mobile/
@@ -404,8 +407,9 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   with momentum, two fingers pinch the font (7 to 36 pt) or scroll; a
   program that asked for the mouse gets drags, right clicks (long press)
   and wheel notches instead, and a full-screen program without the mouse
-  gets arrow keys (alternate scroll), as on the desktop. Rotation and
-  layout changes re-fit the grid and tell the core.
+  gets arrow keys (alternate scroll), as on the desktop. Layout changes
+  re-fit the grid and tell the core: a pinch, a window resize, the split view
+  on an iPad, and a rotation on an iPad (a phone stays portrait).
 - **Keys** (`regina-terminal::keys`): every key goes through libghostty's
   key encoder (application cursor keys, keypad mode, modifyOtherKeys, the
   Kitty keyboard protocol with event reporting). The soft keyboard types
@@ -602,6 +606,29 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
 - **Tablet.** The home route is a split route (`navigationSplit="split"`): on
   an iPad or a wide window the terminal opens beside the list.
 
+### Portrait only
+
+The phone apps never turn sideways. The lock is one line in
+`mobile/regina/app.json`, `"orientation": "portrait"`: Exact's manifest key for
+the Web App Manifest's default orientation (`scripts/app.schema.json`;
+`docs/reference.md`, "Lock the screen orientation"). On an iPhone and on an
+Android phone the app keeps the screen's tall shape however the device is
+held. An iPad keeps every orientation, because iPadOS runs the app in
+multitasking and the system, not the app, picks the orientation there, and
+Android 16 ignores the lock on a screen 600 dp wide or wider. The desktop app
+is unaffected.
+
+The manifest is the whole lock, so no screen and no element sets Exact's
+`orientationlock` attribute: that attribute only narrows what the manifest
+allows (an element asking for landscape in a portrait app is refused at bake),
+and nothing in this app narrows it further. Two pieces of code existed only
+for a landscape phone window and went with it: the terminal screen's one-line
+arrangement of the input field and the accessory keys (they stack now, field
+then the keys pill), and the canvas's left and right safe-area insets (they
+are zero outside landscape). Resizing still works: a pinch on the canvas, the
+home screen's split view, an iPad turning or any other layout change re-fit
+the grid and tell the core.
+
 ### Exact modules checked and used
 
 | Need | Used | Checked, not used (why) |
@@ -649,8 +676,9 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   at a guess: `data/src/terminal.rs` keeps the session and its link
   (`WireLink`, a `regina-terminal::Link` over the network's requests for that
   attachment), waits for the canvas's first `size` message, and attaches;
-  every later `size` is the PTY's resize (rotation included). The attach
-  stream's `TermEvent`s are the session's `StreamEvent`s (`Output` → `Data`,
+  every later `size` is the PTY's resize (a pinch, a layout change, an
+  iPad's rotation). The attach stream's `TermEvent`s are the session's
+  `StreamEvent`s (`Output` → `Data`,
   `PtyState` through `StreamEvent::pty_state`, `Ready`/`History`/
   `HistoryEnd`, `Resized`, `Suspended` → `Lost`, `Resumed`, `Closed`), so
   echo prediction runs where the core has `regina_echo`, and typing, pastes,
