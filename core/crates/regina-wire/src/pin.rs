@@ -31,6 +31,12 @@ pub fn parse_sha256_hex(input: &str) -> Result<[u8; 32], String> {
     if cleaned.len() != 64 {
         return Err(format!("invalid SHA-256 fingerprint length: expected 64 hex chars, got {}", cleaned.len()));
     }
+    // Hex digits only, checked before slicing: 64 bytes of multi-byte
+    // characters would otherwise split one and panic, and from_str_radix
+    // would take a leading '+'. A pin can come from a scanned code.
+    if let Some(at) = cleaned.bytes().position(|b| !b.is_ascii_hexdigit()) {
+        return Err(format!("invalid hex in SHA-256 fingerprint at byte {}", at / 2));
+    }
     let mut out = [0u8; 32];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16)
@@ -130,6 +136,11 @@ mod tests {
         assert_eq!(parse_sha256_hex(&format!("  {h}\n")).unwrap(), want);
         assert!(parse_sha256_hex(&h[..62]).is_err());
         assert!(parse_sha256_hex(&format!("{}zz", &h[..62])).is_err());
+        // 64 bytes that are not 64 hex digits: refused, never a panic.
+        assert!(parse_sha256_hex(&"é".repeat(32)).is_err());
+        assert!(parse_sha256_hex(&format!("a{}", "é".repeat(31) + "b")).is_err());
+        assert!(parse_sha256_hex(&"+f".repeat(32)).is_err());
+        assert!(parse_sha256_hex(&format!("{}+f", &h[..62])).is_err());
         assert!(tls_client_config("nope").is_err());
         assert_eq!(tls_client_config(&h).unwrap().alpn_protocols, vec![crate::ALPN.to_vec()]);
     }
