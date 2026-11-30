@@ -1,19 +1,4 @@
-//! Regina mobile's client for herdr-core.
-//!
-//! SKELETON: the public surface the other mobile lanes build against (the UI's
-//! `Backend` trait mirrors [`Remote`], the terminal crate consumes
-//! [`TermEvent`]). The implementation lands behind it in later commits of the
-//! same branch without changing these names.
-//!
-//! - One [`Host`] is one paired core: its QUIC address, an optional TLS-over-TCP
-//!   fallback address, the pinned SHA-256 of its Ed25519 certificate and the
-//!   device token it authenticates with.
-//! - A connection runs on its own thread (a current-thread tokio runtime) and
-//!   reconnects with backoff; every call here is non-blocking or bounded by a
-//!   timeout, so a UI thread can call it.
-//! - Everything is feature-gated on the core's `hello.features`: an old core
-//!   (no `regina_echo`, no `terminal_complete`, no `automatic_input`) works,
-//!   without the parts it lacks.
+//! The client's public types (the skeleton the other mobile lanes build on).
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -86,6 +71,10 @@ pub enum ErrorKind {
     NotConnected,
     /// No reply in time.
     Timeout,
+    /// A pairing code that is malformed or was altered.
+    BadPairing,
+    /// A pairing code past its expiry (or already used).
+    Expired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,18 +83,58 @@ pub struct Error {
     pub message: String,
 }
 
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Error {
+        Error { kind, message: message.into() }
+    }
+
+    /// Whether reconnecting can fix it (a wrong pin, token or core cannot).
+    pub fn retryable(&self) -> bool {
+        !matches!(
+            self.kind,
+            ErrorKind::CertMismatch
+                | ErrorKind::AuthRejected
+                | ErrorKind::Incompatible
+                | ErrorKind::WrongCore
+                | ErrorKind::BadPairing
+                | ErrorKind::Expired
+        )
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The connection's state, as the UI shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionState {
     Idle,
-    Connecting { attempt: u32, transport: Transport },
-    Connected { transport: Transport, features: Features, rtt_ms: Option<u32> },
+    Connecting {
+        attempt: u32,
+        transport: Transport,
+    },
+    Connected {
+        transport: Transport,
+        features: Features,
+        rtt_ms: Option<u32>,
+    },
     /// Waiting before the next attempt.
-    Backoff { attempt: u32, retry_in_ms: u64, error: Error },
+    Backoff {
+        attempt: u32,
+        retry_in_ms: u64,
+        error: Error,
+    },
     /// Stopped for good until `reconnect()` (wrong pin, token, core).
-    Failed { error: Error },
+    Failed {
+        error: Error,
+    },
     Disconnected,
 }
 
@@ -165,7 +194,11 @@ pub enum Event {
     /// The workspace layout changed (the desktop's `herdr-app` document).
     Workspaces,
     /// A core event as it came (`created`, `status`, `finished`, ...).
-    Core { kind: String, terminal: Option<String>, data: serde_json::Value },
+    Core {
+        kind: String,
+        terminal: Option<String>,
+        data: serde_json::Value,
+    },
 }
 
 /// One entry in the client's event history.
@@ -192,21 +225,41 @@ pub enum TermEvent {
     /// VT bytes: the first paint, then live output.
     Output(Vec<u8>),
     /// The remote PTY's termios (only with `regina_echo`) and the input watermark.
-    PtyState { echo: bool, icanon: bool, ack_seq: u64 },
+    PtyState {
+        echo: bool,
+        icanon: bool,
+        ack_seq: u64,
+    },
     /// Deferred history: the screen is in; `lines` of history follow.
-    Ready { cols: u16, rows: u16, lines: u32 },
+    Ready {
+        cols: u16,
+        rows: u16,
+        lines: u32,
+    },
     /// Deferred history: rows above everything sent, oldest first, `cols` wide.
-    History { lines: u32, cols: u16, vt: Vec<u8> },
-    HistoryEnd { lines: u32 },
+    History {
+        lines: u32,
+        cols: u16,
+        vt: Vec<u8>,
+    },
+    HistoryEnd {
+        lines: u32,
+    },
     /// The terminal's grid changed (observers with resize notifications).
-    Resized { cols: u16, rows: u16 },
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
     /// The connection dropped; the attachment resumes when it is back.
     Suspended,
     /// Attached again after a reconnect: a fresh first paint follows, so reset
     /// the screen. Input sequence numbers restart at 1.
     Resumed,
     /// The stream is over (the program ended, or detached).
-    Closed { reason: String, exit_code: Option<i32> },
+    Closed {
+        reason: String,
+        exit_code: Option<i32>,
+    },
 }
 
 /// A new terminal.

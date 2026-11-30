@@ -1,0 +1,26 @@
+//! Regina mobile's client for herdr-core.
+//!
+//! - One [`Host`] is one paired core: its QUIC address, an optional
+//!   TLS-over-TCP fallback address, the pinned SHA-256 of its Ed25519
+//!   certificate and the device token it authenticates with.
+//! - [`Client::connect`] runs the connection on a thread of its own (one
+//!   current-thread tokio runtime): QUIC first, the pinned TLS-over-TCP
+//!   fallback when UDP does not get through or degrades, reconnection with
+//!   backoff, attachments resumed after a reconnect. Every call is
+//!   non-blocking or bounded by a timeout, so a UI thread can make it.
+//! - Everything is feature-gated on the core's `hello.features`: an old core
+//!   (no `regina_echo`, no `terminal_complete`, no `automatic_input`, no
+//!   `ordered_key_datagrams`) works, without the parts it lacks.
+//! - The wire format is herdr-core's own (`core/crates/regina-wire`).
+//! - [`pairing`] reads the core's `pair` codes and trades their one-time
+//!   secret for a device token.
+
+mod client;
+mod conn;
+mod model;
+pub mod pairing;
+mod types;
+
+pub use client::{Attached, Client, Options};
+pub use model::{LAYOUT_DOC, info as terminal_info, workspaces as group_workspaces};
+pub use types::*;

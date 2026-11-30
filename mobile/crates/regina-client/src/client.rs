@@ -1,0 +1,1358 @@
+//! The client: a thread of its own running one current-thread tokio runtime,
+//! which keeps one connection to the core up (reconnecting with backoff,
+//! resuming attachments), and the handles the app calls from any thread.
+
+use crate::conn::{self, Dial, Link};
+use crate::model::{self, Terminals};
+use crate::types::*;
+use regina_wire::datagram::{Datagram, KeyDatagram, MAX_DATAGRAM_BYTES};
+use regina_wire::frame::{self, Decoder};
+use regina_wire::retransmit::{RETRANSMIT_INTERVAL, RetransmitQueue};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc as tmpsc;
+
+/// How the client behaves; the defaults suit a phone.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// What `hello` says is connecting (`server.clients`, viewers).
+    pub client_name: String,
+    /// Offer QUIC key datagrams (they need `ordered_key_datagrams` on the core).
+    pub key_datagrams: bool,
+    /// One dial's handshake budget.
+    pub connect_timeout: Duration,
+    /// First and largest wait between attempts.
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+    /// Nothing heard for this long: the line is dead (the core's event
+    /// heartbeat comes every 15 s).
+    pub liveness: Duration,
+    /// While on the TCP fallback, try QUIC again this often.
+    pub quic_probe_every: Duration,
+    /// Events kept for `history()`.
+    pub history_len: usize,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            client_name: "regina-mobile".into(),
+            key_datagrams: true,
+            connect_timeout: Duration::from_secs(6),
+            backoff_initial: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(30),
+            liveness: Duration::from_secs(45),
+            quic_probe_every: Duration::from_secs(120),
+            history_len: 500,
+        }
+    }
+}
+
+type Listener = Box<dyn Fn(&Event) + Send + Sync>;
+
+struct Inner {
+    state: ConnectionState,
+    terminals: Vec<TerminalInfo>,
+    layout: Value,
+    history: VecDeque<LoggedEvent>,
+}
+
+/// One attachment's bookkeeping, shared by its handle and the client thread.
+struct Slot {
+    terminal: String,
+    options: AttachOptions,
+    tx: mpsc::Sender<TermEvent>,
+    /// The channel on the current connection, while attached there.
+    channel: Option<u32>,
+    /// Bumped at every (re)attach: input, frames and credit of an older one are dropped.
+    epoch: u64,
+    next_seq: u64,
+    regina_echo: bool,
+    automatic_input: bool,
+    closed: bool,
+}
+
+struct Shared {
+    host: Mutex<Host>,
+    options: Options,
+    inner: Mutex<Inner>,
+    listener: RwLock<Option<Listener>>,
+    slots: Mutex<HashMap<u64, Slot>>,
+    next_slot: AtomicU64,
+    io_thread: OnceLock<ThreadId>,
+}
+
+impl Shared {
+    fn emit(&self, event: Event) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.history.len() >= self.options.history_len.max(1) {
+                inner.history.pop_front();
+            }
+            inner.history.push_back(LoggedEvent { at_ms: model::now_ms(), event: event.clone() });
+        }
+        if let Some(listener) = self.listener.read().unwrap().as_ref() {
+            listener(&event);
+        }
+    }
+
+    fn set_state(&self, state: ConnectionState) {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            let changed = inner.state != state;
+            inner.state = state.clone();
+            changed
+        };
+        if changed {
+            self.emit(Event::State(state));
+        }
+    }
+
+    fn connected(&self) -> bool {
+        matches!(self.inner.lock().unwrap().state, ConnectionState::Connected { .. })
+    }
+
+    fn features(&self) -> Option<Features> {
+        match &self.inner.lock().unwrap().state {
+            ConnectionState::Connected { features, .. } => Some(features.clone()),
+            _ => None,
+        }
+    }
+
+    fn on_io_thread(&self) -> bool {
+        self.io_thread.get() == Some(&std::thread::current().id())
+    }
+}
+
+enum Cmd {
+    Call { method: String, params: Value, reply: mpsc::Sender<Result<Value>> },
+    Attach { id: u64, reply: mpsc::Sender<Result<()>> },
+    Input { id: u64, epoch: u64, seq: u64, bytes: Vec<u8>, automatic: bool },
+    Frame { id: u64, epoch: u64, kind: u8, payload: Vec<u8> },
+    Credit { id: u64, epoch: u64, n: usize },
+    Detach { id: u64 },
+    Reconnect,
+    Disconnect,
+    Shutdown,
+}
+
+/// A connection to one core. Cheap calls, safe from any thread; blocking
+/// ones (`call`, `attach`, ...) wait at most their timeout and refuse to run
+/// on the client's own thread (inside a listener), where they would deadlock.
+pub struct Client {
+    shared: Arc<Shared>,
+    cmd: tmpsc::UnboundedSender<Cmd>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Client {
+    /// Starts connecting to `host` at once, on a thread of its own.
+    pub fn connect(host: Host, options: Options) -> Client {
+        let shared = Arc::new(Shared {
+            host: Mutex::new(host),
+            options,
+            inner: Mutex::new(Inner {
+                state: ConnectionState::Idle,
+                terminals: Vec::new(),
+                layout: Value::Null,
+                history: VecDeque::new(),
+            }),
+            listener: RwLock::new(None),
+            slots: Mutex::new(HashMap::new()),
+            next_slot: AtomicU64::new(1),
+            io_thread: OnceLock::new(),
+        });
+        let (cmd, rx) = tmpsc::unbounded_channel();
+        let worker = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("regina-client".into())
+            .spawn(move || {
+                let _ = worker.io_thread.set(std::thread::current().id());
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                match runtime {
+                    Ok(rt) => rt.block_on(supervise(worker, rx)),
+                    Err(e) => worker.set_state(ConnectionState::Failed {
+                        error: Error::new(ErrorKind::Unreachable, format!("cannot start the network runtime: {e}")),
+                    }),
+                }
+            })
+            .expect("spawn the client thread");
+        Client { shared, cmd, thread: Mutex::new(Some(thread)) }
+    }
+
+    fn blocking<T>(&self, timeout: Duration, make: impl FnOnce(mpsc::Sender<Result<T>>) -> Cmd) -> Result<T> {
+        if self.shared.on_io_thread() {
+            return Err(Error::new(ErrorKind::Timeout, "blocking call made from the client's own thread"));
+        }
+        let (tx, rx) = mpsc::channel();
+        if self.cmd.send(make(tx)).is_err() {
+            return Err(Error::new(ErrorKind::NotConnected, "the client has stopped"));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(Error::new(ErrorKind::Timeout, "no reply from the core in time"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(Error::new(ErrorKind::NotConnected, "the connection dropped"))
+            }
+        }
+    }
+
+    /// A call with its own timeout.
+    pub fn call_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let method = method.to_string();
+        self.blocking(timeout, |reply| Cmd::Call { method, params, reply })
+    }
+
+    /// What the core said in `hello` on this connection, while connected.
+    pub fn features(&self) -> Option<Features> {
+        self.shared.features()
+    }
+
+    /// Replaces the host (e.g. a renamed one, or a rotated token); takes
+    /// effect on the next connection. Call `reconnect` to apply it now.
+    pub fn set_host(&self, host: Host) {
+        *self.shared.host.lock().unwrap() = host;
+    }
+
+    /// Attaches and returns the concrete handle (the trait method boxes it).
+    pub fn attach_terminal(&self, terminal: &str, options: AttachOptions) -> Result<Attached> {
+        if !self.shared.connected() {
+            return Err(Error::new(ErrorKind::NotConnected, "not connected to the core"));
+        }
+        let id = self.shared.next_slot.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.shared.slots.lock().unwrap().insert(
+            id,
+            Slot {
+                terminal: terminal.to_string(),
+                options,
+                tx,
+                channel: None,
+                epoch: 0,
+                next_seq: 1,
+                regina_echo: false,
+                automatic_input: false,
+                closed: false,
+            },
+        );
+        match self.blocking(CALL_TIMEOUT, |reply| Cmd::Attach { id, reply }) {
+            Ok(()) => Ok(Attached {
+                id,
+                terminal: terminal.to_string(),
+                rx,
+                shared: self.shared.clone(),
+                cmd: self.cmd.clone(),
+            }),
+            Err(e) => {
+                self.shared.slots.lock().unwrap().remove(&id);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.cmd.send(Cmd::Shutdown);
+        if let Some(thread) = self.thread.lock().unwrap().take()
+            && !self.shared.on_io_thread()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Remote for Client {
+    fn host(&self) -> Host {
+        self.shared.host.lock().unwrap().clone()
+    }
+
+    fn state(&self) -> ConnectionState {
+        self.shared.inner.lock().unwrap().state.clone()
+    }
+
+    fn set_listener(&self, listener: Box<dyn Fn(&Event) + Send + Sync>) {
+        *self.shared.listener.write().unwrap() = Some(listener);
+    }
+
+    fn terminals(&self) -> Vec<TerminalInfo> {
+        self.shared.inner.lock().unwrap().terminals.clone()
+    }
+
+    fn workspaces(&self) -> Vec<Workspace> {
+        let inner = self.shared.inner.lock().unwrap();
+        model::workspaces(&inner.layout, &inner.terminals)
+    }
+
+    fn history(&self) -> Vec<LoggedEvent> {
+        self.shared.inner.lock().unwrap().history.iter().cloned().collect()
+    }
+
+    fn attach(&self, terminal: &str, options: AttachOptions) -> Result<Box<dyn Attachment>> {
+        Ok(Box::new(self.attach_terminal(terminal, options)?))
+    }
+
+    fn create_terminal(&self, spec: NewTerminal) -> Result<String> {
+        let mut params = json!({"argv": spec.argv, "auto_name": true, "keep": true});
+        if let Some(cwd) = spec.cwd {
+            params["cwd"] = cwd.into();
+        }
+        if spec.cols > 0 && spec.rows > 0 {
+            params["size"] = json!({"cols": spec.cols, "rows": spec.rows});
+        }
+        if let Some(space) = spec.space {
+            params["labels"] = json!({"herdr.space": space});
+        }
+        let r = self.call("terminal.run", params)?;
+        r["address"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::Rpc("bad_reply".into()), "terminal.run returned no address"))
+    }
+
+    fn close_terminal(&self, terminal: &str) -> Result<()> {
+        self.call("terminal.kill", json!({"terminal": terminal})).map(|_| ())
+    }
+
+    fn complete(&self, terminal: &str, word: &str) -> Result<Completion> {
+        if !self.features().is_some_and(|f| f.terminal_complete) {
+            return Err(Error::new(
+                ErrorKind::Unsupported("terminal_complete".into()),
+                "this core has no terminal.complete",
+            ));
+        }
+        let r = self.call("terminal.complete", json!({"terminal": terminal, "word": word}))?;
+        Ok(Completion {
+            cwd: r["cwd"].as_str().unwrap_or_default().into(),
+            shell: r["shell"].as_str().unwrap_or_default().into(),
+            dir: r["dir"].as_str().unwrap_or_default().into(),
+            entries: r["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| (e["name"].as_str().unwrap_or_default().into(), e["kind"].as_str().unwrap_or_default().into()))
+                .collect(),
+            truncated: r["truncated"] == true,
+        })
+    }
+
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_timeout(method, params, CALL_TIMEOUT)
+    }
+
+    fn reconnect(&self) {
+        let _ = self.cmd.send(Cmd::Reconnect);
+    }
+
+    fn disconnect(&self) {
+        let _ = self.cmd.send(Cmd::Disconnect);
+    }
+}
+
+/// One attachment. Dropping it detaches.
+pub struct Attached {
+    id: u64,
+    terminal: String,
+    rx: mpsc::Receiver<TermEvent>,
+    shared: Arc<Shared>,
+    cmd: tmpsc::UnboundedSender<Cmd>,
+}
+
+impl Attached {
+    fn took(&self, event: TermEvent) -> TermEvent {
+        let n = match &event {
+            TermEvent::Output(b) => b.len(),
+            // HISTORY credit covers the whole payload, header included.
+            TermEvent::History { vt, .. } => vt.len() + 6,
+            _ => 0,
+        };
+        if n > 0 {
+            let epoch = self.shared.slots.lock().unwrap().get(&self.id).map_or(0, |s| s.epoch);
+            let _ = self.cmd.send(Cmd::Credit { id: self.id, epoch, n });
+        }
+        event
+    }
+
+    /// The slot, if it can take input now: (epoch, channel known).
+    fn live<T>(&self, f: impl FnOnce(&mut Slot) -> Result<T>) -> Result<T> {
+        let mut slots = self.shared.slots.lock().unwrap();
+        let Some(slot) = slots.get_mut(&self.id) else {
+            return Err(Error::new(ErrorKind::NotConnected, "detached"));
+        };
+        if slot.closed {
+            return Err(Error::new(ErrorKind::NotConnected, "the terminal stream has ended"));
+        }
+        if slot.channel.is_none() {
+            return Err(Error::new(ErrorKind::NotConnected, "reconnecting to the core"));
+        }
+        f(slot)
+    }
+
+    fn frame(&self, kind: u8, payload: Vec<u8>) -> Result<()> {
+        let epoch = self.live(|s| {
+            if s.options.observe && kind != frame::FOCUS {
+                return Err(Error::new(ErrorKind::Rpc("forbidden".into()), "an observer cannot change the terminal"));
+            }
+            Ok(s.epoch)
+        })?;
+        self.cmd
+            .send(Cmd::Frame { id: self.id, epoch, kind, payload })
+            .map_err(|_| Error::new(ErrorKind::NotConnected, "the client has stopped"))
+    }
+
+    fn input(&self, bytes: &[u8], automatic: bool) -> Result<u64> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let (epoch, seq) = self.live(|s| {
+            if s.options.observe {
+                return Err(Error::new(ErrorKind::Rpc("forbidden".into()), "an observer cannot type"));
+            }
+            let seq = if !automatic && s.regina_echo {
+                let seq = s.next_seq;
+                s.next_seq += 1;
+                seq
+            } else {
+                0
+            };
+            Ok((s.epoch, seq))
+        })?;
+        self.cmd
+            .send(Cmd::Input { id: self.id, epoch, seq, bytes: bytes.to_vec(), automatic })
+            .map_err(|_| Error::new(ErrorKind::NotConnected, "the client has stopped"))?;
+        Ok(seq)
+    }
+}
+
+impl Attachment for Attached {
+    fn terminal(&self) -> &str {
+        &self.terminal
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Option<TermEvent> {
+        self.rx.recv_timeout(timeout).ok().map(|e| self.took(e))
+    }
+
+    fn try_recv(&self) -> Option<TermEvent> {
+        self.rx.try_recv().ok().map(|e| self.took(e))
+    }
+
+    fn send_input(&self, bytes: &[u8]) -> Result<u64> {
+        self.input(bytes, false)
+    }
+
+    fn send_automatic(&self, bytes: &[u8]) -> Result<()> {
+        self.input(bytes, true).map(|_| ())
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        if cols == 0 || rows == 0 {
+            return Err(Error::new(ErrorKind::Rpc("invalid_params".into()), "a terminal needs at least one cell"));
+        }
+        self.frame(frame::RESIZE, frame::encode_resize(cols, rows).to_vec())?;
+        if let Some(slot) = self.shared.slots.lock().unwrap().get_mut(&self.id) {
+            slot.options.cols = cols;
+            slot.options.rows = rows;
+        }
+        Ok(())
+    }
+
+    fn focus(&self, focused: bool) -> Result<()> {
+        self.frame(frame::FOCUS, vec![u8::from(focused)])
+    }
+
+    fn detach(&self) {
+        let _ = self.cmd.send(Cmd::Detach { id: self.id });
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = self.cmd.send(Cmd::Detach { id: self.id });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client thread.
+
+/// Why a session ended.
+enum End {
+    Lost(Error),
+    /// Reconnect now, over this transport.
+    Migrate(Transport),
+    Reconnect,
+    Disconnect,
+    Shutdown,
+}
+
+/// Transport preference, with the fallback's memory.
+struct Choice {
+    quic_failures: u32,
+    on_tcp_since: Option<Instant>,
+}
+
+impl Choice {
+    fn order(&self, host: &Host, forced: Option<Transport>) -> Vec<Transport> {
+        let tcp = host.tcp_address.is_some();
+        match forced {
+            Some(Transport::TcpTls) if tcp => vec![Transport::TcpTls, Transport::Quic],
+            Some(_) | None if !tcp => vec![Transport::Quic],
+            Some(_) => vec![Transport::Quic, Transport::TcpTls],
+            // After QUIC failed twice in a row (UDP blocked), start with TCP.
+            None if self.quic_failures >= 2 => vec![Transport::TcpTls, Transport::Quic],
+            None => vec![Transport::Quic, Transport::TcpTls],
+        }
+    }
+}
+
+fn backoff(options: &Options, attempt: u32) -> Duration {
+    let base = options.backoff_initial.as_millis() as u64;
+    let exp = base.saturating_mul(1u64 << attempt.saturating_sub(1).min(16));
+    let capped = exp.min(options.backoff_max.as_millis() as u64);
+    // +-20% jitter from the clock, so a fleet of phones does not reconnect in step.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let jitter = (u64::from(nanos) % 401) as i64 - 200; // per mille
+    Duration::from_millis((capped as i64 + capped as i64 * jitter / 1000).max(50) as u64)
+}
+
+fn features_of(hello: &Value, mixed: bool) -> Features {
+    let all: Vec<String> =
+        hello["features"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let has = |f: &str| all.iter().any(|x| x == f);
+    Features {
+        version: hello["version"].as_str().unwrap_or_default().to_string(),
+        core_id: hello["core"]["id"].as_str().unwrap_or_default().to_string(),
+        core_name: hello["core"]["name"].as_str().unwrap_or_default().to_string(),
+        regina_echo: has("regina_echo"),
+        key_datagrams: mixed,
+        terminal_complete: has("terminal_complete"),
+        automatic_input: has("automatic_input"),
+        deferred_history: has("deferred_history"),
+        resize_notifications: has("resize_notifications"),
+        all,
+    }
+}
+
+/// Answers what arrives while there is no connection.
+fn refuse_while_down(shared: &Shared, cmd: Cmd) -> Option<End> {
+    let down = || Error::new(ErrorKind::NotConnected, "not connected to the core");
+    match cmd {
+        Cmd::Call { reply, .. } => {
+            let _ = reply.send(Err(down()));
+        }
+        Cmd::Attach { reply, .. } => {
+            let _ = reply.send(Err(down()));
+        }
+        Cmd::Detach { id } => {
+            shared.slots.lock().unwrap().remove(&id);
+        }
+        Cmd::Input { .. } | Cmd::Frame { .. } | Cmd::Credit { .. } => {}
+        Cmd::Reconnect => return Some(End::Reconnect),
+        Cmd::Disconnect => return Some(End::Disconnect),
+        Cmd::Shutdown => return Some(End::Shutdown),
+    }
+    None
+}
+
+fn suspend_all(shared: &Shared) {
+    let mut slots = shared.slots.lock().unwrap();
+    for slot in slots.values_mut() {
+        if slot.channel.take().is_some() && !slot.closed {
+            let _ = slot.tx.send(TermEvent::Suspended);
+        }
+    }
+}
+
+async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
+    let mut attempt = 0u32;
+    let mut auth_strikes = 0u32;
+    let mut choice = Choice { quic_failures: 0, on_tcp_since: None };
+    let mut forced: Option<Transport> = None;
+    let mut stopped = false;
+    loop {
+        if stopped {
+            shared.set_state(ConnectionState::Disconnected);
+            suspend_all(&shared);
+            loop {
+                match rx.recv().await {
+                    None | Some(Cmd::Shutdown) => return,
+                    Some(Cmd::Reconnect) => break,
+                    Some(other) => {
+                        let _ = refuse_while_down(&shared, other);
+                    }
+                }
+            }
+            stopped = false;
+            attempt = 0;
+        }
+        attempt += 1;
+        let host = shared.host.lock().unwrap().clone();
+        let order = choice.order(&host, forced.take());
+        let mut last_error = Error::new(ErrorKind::Unreachable, "no address to dial");
+        let mut last_transport = Transport::Quic;
+        let mut link = None;
+        for transport in order {
+            let addr = match transport {
+                Transport::Quic => host.address.clone(),
+                Transport::TcpTls => match &host.tcp_address {
+                    Some(a) => a.clone(),
+                    None => continue,
+                },
+            };
+            shared.set_state(ConnectionState::Connecting { attempt, transport });
+            let dial = Dial {
+                addr: &addr,
+                pin: &host.cert_pin,
+                token: &host.token,
+                client: &shared.options.client_name,
+                datagrams: shared.options.key_datagrams,
+                timeout: shared.options.connect_timeout,
+            };
+            match conn::dial(transport, &dial).await {
+                Ok(l) => {
+                    link = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    last_transport = transport;
+                    if transport == Transport::Quic && e.kind == ErrorKind::Unreachable {
+                        choice.quic_failures += 1;
+                    }
+                    let fatal = !e.retryable();
+                    last_error = e;
+                    if fatal {
+                        break;
+                    }
+                }
+            }
+        }
+        let outcome = match link {
+            Some(link) => {
+                if let Some(want) = host.core_id.as_deref().filter(|id| !id.is_empty())
+                    && link.hello["core"]["id"].as_str() != Some(want)
+                {
+                    Err(Error::new(ErrorKind::WrongCore, "a different core answered at this address"))
+                } else {
+                    Ok(link)
+                }
+            }
+            None => Err(last_error),
+        };
+        match outcome {
+            Ok(link) => {
+                attempt = 0;
+                auth_strikes = 0;
+                if link.transport == Transport::Quic {
+                    choice.quic_failures = 0;
+                    choice.on_tcp_since = None;
+                } else if choice.on_tcp_since.is_none() {
+                    choice.on_tcp_since = Some(Instant::now());
+                }
+                let end = Session::run(&shared, link, &mut rx, &host).await;
+                suspend_all(&shared);
+                match end {
+                    End::Shutdown => return,
+                    End::Disconnect => stopped = true,
+                    End::Reconnect => {}
+                    End::Migrate(t) => forced = Some(t),
+                    End::Lost(e) => {
+                        shared.set_state(ConnectionState::Backoff { attempt: 0, retry_in_ms: 0, error: e });
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                // QUIC says "unauthorized" in its close. TCP cannot tell a
+                // refused token from a dropped line: refuse for good only
+                // when it happens twice in a row.
+                let fatal = match e.kind {
+                    ErrorKind::AuthRejected if last_transport == Transport::TcpTls => {
+                        auth_strikes += 1;
+                        auth_strikes >= 2
+                    }
+                    _ => !e.retryable(),
+                };
+                if fatal {
+                    shared.set_state(ConnectionState::Failed { error: e });
+                    loop {
+                        match rx.recv().await {
+                            None | Some(Cmd::Shutdown) => return,
+                            Some(Cmd::Reconnect) => break,
+                            Some(Cmd::Disconnect) => {
+                                stopped = true;
+                                break;
+                            }
+                            Some(other) => {
+                                let _ = refuse_while_down(&shared, other);
+                            }
+                        }
+                    }
+                    attempt = 0;
+                    auth_strikes = 0;
+                    continue;
+                }
+                let wait = if e.kind == ErrorKind::AuthRejected {
+                    Duration::from_millis(300)
+                } else {
+                    backoff(&shared.options, attempt)
+                };
+                shared.set_state(ConnectionState::Backoff { attempt, retry_in_ms: wait.as_millis() as u64, error: e });
+                let sleep = tokio::time::sleep(wait);
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        _ = &mut sleep => break,
+                        cmd = rx.recv() => match cmd {
+                            None => return,
+                            Some(cmd) => match refuse_while_down(&shared, cmd) {
+                                Some(End::Shutdown) => return,
+                                Some(End::Disconnect) => { stopped = true; break }
+                                Some(_) => { attempt = 0; break }
+                                None => {}
+                            },
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Pending {
+    External(mpsc::Sender<Result<Value>>),
+    Subscribe,
+    Layout,
+    Attach { id: u64, epoch: u64, resumed: bool, reply: Option<mpsc::Sender<Result<()>>> },
+}
+
+fn rpc_error(e: &Value) -> Error {
+    let kind = e["data"]["kind"].as_str().unwrap_or("error").to_string();
+    let mut message = e["message"].as_str().unwrap_or("the core refused the call").to_string();
+    if let Some(hint) = e["data"]["hint"].as_str().filter(|h| !h.is_empty()) {
+        message = format!("{message} ({hint})");
+    }
+    Error::new(ErrorKind::Rpc(kind), message)
+}
+
+struct Session<'a> {
+    shared: &'a Arc<Shared>,
+    write: tmpsc::UnboundedSender<Vec<u8>>,
+    quic: Option<quinn::Connection>,
+    features: Features,
+    transport: Transport,
+    pending: HashMap<u64, Pending>,
+    next_id: u64,
+    events_channel: Option<u32>,
+    terminals: Terminals,
+    channels: HashMap<u32, u64>,
+    retransmit: RetransmitQueue,
+    last_rx: Instant,
+    last_pty: HashMap<u32, (u8, u64)>,
+    has_tcp: bool,
+    severe: u32,
+    stats: (u64, u64),
+    probe_ok: u32,
+}
+
+impl<'a> Session<'a> {
+    async fn run(shared: &'a Arc<Shared>, link: Link, rx: &mut tmpsc::UnboundedReceiver<Cmd>, host: &Host) -> End {
+        let Link { transport, mut reader, mut writer, leftover, hello, quic, _endpoint, mixed } = link;
+        let features = features_of(&hello, mixed);
+
+        // Writer: frames go out in order; a stalled socket never blocks the session.
+        let (write, mut outgoing) = tmpsc::unbounded_channel::<Vec<u8>>();
+        let writer_task = tokio::spawn(async move {
+            while let Some(first) = outgoing.recv().await {
+                let mut batch = first;
+                while batch.len() < 64 * 1024 {
+                    match outgoing.try_recv() {
+                        Ok(more) => batch.extend(more),
+                        Err(_) => break,
+                    }
+                }
+                if writer.write_all(&batch).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown().await;
+        });
+        // Reader: whole frames, in order.
+        let (frames_tx, mut frames) = tmpsc::unbounded_channel::<std::result::Result<frame::Frame, String>>();
+        let reader_task = tokio::spawn(async move {
+            let mut decoder = Decoder::default();
+            decoder.push(&leftover);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                loop {
+                    match decoder.next_frame() {
+                        Ok(Some(f)) => {
+                            if frames_tx.send(Ok(f)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = frames_tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                match reader.read(&mut buf).await {
+                    Ok(0) => return,
+                    Ok(n) => decoder.push(&buf[..n]),
+                    Err(e) => {
+                        let _ = frames_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        });
+        // Datagrams (QUIC only): echo-sync ACKs for keys sent as datagrams.
+        let (dg_tx, mut datagrams) = tmpsc::unbounded_channel::<Vec<u8>>();
+        let dg_task = quic.clone().map(|c| {
+            tokio::spawn(async move {
+                while let Ok(raw) = c.read_datagram().await {
+                    if dg_tx.send(raw.to_vec()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+
+        let mut s = Session {
+            shared,
+            write,
+            quic,
+            features: features.clone(),
+            transport,
+            pending: HashMap::new(),
+            next_id: 2,
+            events_channel: None,
+            terminals: Terminals::default(),
+            channels: HashMap::new(),
+            retransmit: RetransmitQueue::default(),
+            last_rx: Instant::now(),
+            last_pty: HashMap::new(),
+            has_tcp: host.tcp_address.is_some(),
+            severe: 0,
+            stats: (0, 0),
+            probe_ok: 0,
+        };
+        if let Some(c) = &s.quic {
+            let st = c.stats();
+            s.stats = (st.path.sent_packets, st.path.lost_packets);
+        }
+        shared.set_state(ConnectionState::Connected { transport, features, rtt_ms: s.rtt() });
+        s.request("events.subscribe", json!({}), Pending::Subscribe);
+        s.request("doc.get", json!({"name": model::LAYOUT_DOC}), Pending::Layout);
+        s.resume_all();
+
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut retransmit_tick = tokio::time::interval(RETRANSMIT_INTERVAL);
+        retransmit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut last_probe = Instant::now();
+        let end = loop {
+            tokio::select! {
+                f = frames.recv() => match f {
+                    Some(Ok(f)) => { s.last_rx = Instant::now(); s.frame(f); }
+                    Some(Err(e)) => break End::Lost(Error::new(ErrorKind::Lost, format!("the connection broke: {e}"))),
+                    None => break End::Lost(Error::new(ErrorKind::Lost, "the core closed the connection")),
+                },
+                cmd = rx.recv() => match cmd {
+                    None => break End::Shutdown,
+                    Some(cmd) => if let Some(end) = s.command(cmd) { break end },
+                },
+                Some(raw) = datagrams.recv() => { s.last_rx = Instant::now(); s.datagram(&raw); }
+                _ = retransmit_tick.tick(), if s.features.key_datagrams => s.retransmit_due(),
+                _ = tick.tick() => {
+                    if s.last_rx.elapsed() > shared.options.liveness {
+                        break End::Lost(Error::new(ErrorKind::Lost, "nothing heard from the core: the line is dead"));
+                    }
+                    if let Some(end) = s.health() { break end }
+                    // On the TCP fallback, see now and then whether QUIC gets through again.
+                    if s.transport == Transport::TcpTls && last_probe.elapsed() >= shared.options.quic_probe_every && probe.is_none() {
+                        last_probe = Instant::now();
+                        let host = host.clone();
+                        let options = shared.options.clone();
+                        probe = Some(tokio::spawn(async move {
+                            let dial = Dial { addr: &host.address, pin: &host.cert_pin, token: &host.token, client: &options.client_name, datagrams: false, timeout: options.connect_timeout };
+                            conn::dial(Transport::Quic, &dial).await.is_ok()
+                        }));
+                    }
+                    if probe.as_ref().is_some_and(|p| p.is_finished()) {
+                        let ok = probe.take().unwrap().await.unwrap_or(false);
+                        s.probe_ok = if ok { s.probe_ok + 1 } else { 0 };
+                        if s.probe_ok >= 2 {
+                            break End::Migrate(Transport::Quic);
+                        }
+                        if ok {
+                            last_probe = Instant::now() - shared.options.quic_probe_every + Duration::from_secs(5);
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(p) = probe {
+            p.abort();
+        }
+        // Calls still waiting will not get their reply.
+        for (_, p) in s.pending.drain() {
+            match p {
+                Pending::External(tx) => {
+                    let _ = tx.send(Err(Error::new(ErrorKind::NotConnected, "the connection dropped")));
+                }
+                Pending::Attach { reply: Some(tx), .. } => {
+                    let _ = tx.send(Err(Error::new(ErrorKind::NotConnected, "the connection dropped")));
+                }
+                _ => {}
+            }
+        }
+        if let Some(c) = &s.quic {
+            c.close(0u32.into(), b"bye");
+        }
+        drop(s);
+        reader_task.abort();
+        if let Some(t) = dg_task {
+            t.abort();
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;
+        end
+    }
+
+    fn rtt(&self) -> Option<u32> {
+        self.quic.as_ref().map(|c| c.rtt().as_millis().min(u128::from(u32::MAX)) as u32)
+    }
+
+    fn send(&self, channel: u32, kind: u8, payload: &[u8]) {
+        let _ = self.write.send(frame::encode(channel, kind, payload));
+    }
+
+    fn request(&mut self, method: &str, params: Value, pending: Pending) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, pending);
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send(0, frame::DATA, req.to_string().as_bytes());
+    }
+
+    fn attach_params(&self, slot: &Slot, resumed: bool) -> Value {
+        let o = &slot.options;
+        let mut p = json!({"terminal": slot.terminal, "cols": o.cols, "rows": o.rows, "history": o.history, "focused": !o.observe});
+        if o.observe {
+            p["observe"] = true.into();
+            if self.features.resize_notifications {
+                p["resize_notifications"] = true.into();
+            }
+        }
+        if self.features.deferred_history {
+            p["deferred_history"] = true.into();
+        }
+        if resumed {
+            p["resumed"] = true.into();
+        }
+        p
+    }
+
+    fn attach(&mut self, id: u64, resumed: bool, reply: Option<mpsc::Sender<Result<()>>>) {
+        let (params, epoch) = {
+            let mut slots = self.shared.slots.lock().unwrap();
+            let Some(slot) = slots.get_mut(&id) else {
+                if let Some(tx) = reply {
+                    let _ = tx.send(Err(Error::new(ErrorKind::NotConnected, "detached")));
+                }
+                return;
+            };
+            slot.epoch += 1;
+            slot.channel = None;
+            (self.attach_params(slot, resumed), slot.epoch)
+        };
+        self.request("terminal.attach", params, Pending::Attach { id, epoch, resumed, reply });
+    }
+
+    fn resume_all(&mut self) {
+        let ids: Vec<u64> = {
+            let slots = self.shared.slots.lock().unwrap();
+            let mut live: Vec<(u64, u64)> =
+                slots.iter().filter(|(_, s)| !s.closed).map(|(id, s)| (*id, s.epoch)).collect();
+            live.sort();
+            live.into_iter().map(|(id, _)| id).collect()
+        };
+        for id in ids {
+            self.attach(id, true, None);
+        }
+    }
+
+    fn command(&mut self, cmd: Cmd) -> Option<End> {
+        match cmd {
+            Cmd::Call { method, params, reply } => self.request(&method, params, Pending::External(reply)),
+            Cmd::Attach { id, reply } => self.attach(id, false, Some(reply)),
+            Cmd::Input { id, epoch, seq, bytes, automatic } => self.input(id, epoch, seq, bytes, automatic),
+            Cmd::Frame { id, epoch, kind, payload } => {
+                if let Some(ch) = self.channel_of(id, epoch) {
+                    self.send(ch, kind, &payload);
+                }
+            }
+            Cmd::Credit { id, epoch, n } => {
+                if let Some(ch) = self.channel_of(id, epoch) {
+                    self.send(ch, frame::CREDIT, &(n.min(u32::MAX as usize) as u32).to_le_bytes());
+                }
+            }
+            Cmd::Detach { id } => {
+                let slot = self.shared.slots.lock().unwrap().remove(&id);
+                if let Some(ch) = slot.and_then(|s| s.channel) {
+                    self.channels.remove(&ch);
+                    self.retransmit.forget(ch);
+                    self.send(ch, frame::CLOSE, &[]);
+                }
+            }
+            Cmd::Reconnect => return Some(End::Reconnect),
+            Cmd::Disconnect => return Some(End::Disconnect),
+            Cmd::Shutdown => return Some(End::Shutdown),
+        }
+        None
+    }
+
+    fn channel_of(&self, id: u64, epoch: u64) -> Option<u32> {
+        let slots = self.shared.slots.lock().unwrap();
+        slots.get(&id).filter(|s| s.epoch == epoch && !s.closed).and_then(|s| s.channel)
+    }
+
+    fn input(&mut self, id: u64, epoch: u64, seq: u64, bytes: Vec<u8>, automatic: bool) {
+        let (ch, automatic_ok) = {
+            let slots = self.shared.slots.lock().unwrap();
+            match slots.get(&id).filter(|s| s.epoch == epoch && !s.closed) {
+                Some(s) => match s.channel {
+                    Some(ch) => (ch, s.automatic_input),
+                    None => return,
+                },
+                None => return,
+            }
+        };
+        if automatic {
+            let kind = if automatic_ok { frame::AUTOMATIC_INPUT } else { frame::DATA };
+            self.send(ch, kind, &bytes);
+            return;
+        }
+        if seq == 0 {
+            self.send(ch, frame::DATA, &bytes);
+            return;
+        }
+        if self.features.key_datagrams
+            && let Some(c) = &self.quic
+        {
+            let dg = KeyDatagram { channel: ch, seq, bytes };
+            if let Ok(encoded) = dg.encode()
+                && encoded.len() <= MAX_DATAGRAM_BYTES
+                && c.send_datagram(encoded.into()).is_ok()
+            {
+                self.retransmit.push(dg, Instant::now());
+                return;
+            }
+            // Too big for a datagram (a paste), or datagrams unavailable: the stream, same number.
+            self.send(ch, frame::INPUT_SEQ, &frame::encode_input_seq(seq, &dg.bytes));
+            return;
+        }
+        self.send(ch, frame::INPUT_SEQ, &frame::encode_input_seq(seq, &bytes));
+    }
+
+    fn retransmit_due(&mut self) {
+        let Some(c) = self.quic.clone() else { return };
+        for dg in self.retransmit.due(Instant::now(), RETRANSMIT_INTERVAL) {
+            if let Ok(encoded) = dg.encode() {
+                let _ = c.send_datagram(encoded.into());
+            }
+        }
+        // Keys whose datagram never got an ACK go on the reliable stream with
+        // the same number; the core's ledger delivers each number once.
+        for ch in self.retransmit.exhausted_channels() {
+            for dg in self.retransmit.take_exhausted(ch) {
+                if self.channels.contains_key(&ch) {
+                    self.send(ch, frame::INPUT_SEQ, &frame::encode_input_seq(dg.seq, &dg.bytes));
+                }
+            }
+        }
+    }
+
+    fn datagram(&mut self, raw: &[u8]) {
+        if let Ok(Datagram::EchoSync(ack)) = Datagram::decode(raw) {
+            self.retransmit.ack(ack.channel, ack.ack_seq);
+            self.pty_state(ack.channel, ack.flags, ack.ack_seq);
+        }
+    }
+
+    fn pty_state(&mut self, ch: u32, flags: u8, ack_seq: u64) {
+        let Some(&id) = self.channels.get(&ch) else { return };
+        // The stream and the datagram ACK report the same watermark: pass each change on once.
+        let last = self.last_pty.get(&ch).copied();
+        if last.is_some_and(|(f, a)| f == flags && a >= ack_seq) {
+            return;
+        }
+        let ack = last.map_or(ack_seq, |(_, a)| a.max(ack_seq));
+        self.last_pty.insert(ch, (flags, ack));
+        self.to_slot(
+            id,
+            TermEvent::PtyState {
+                echo: flags & frame::PTY_ECHO != 0,
+                icanon: flags & frame::PTY_ICANON != 0,
+                ack_seq: ack,
+            },
+        );
+    }
+
+    fn to_slot(&self, id: u64, event: TermEvent) {
+        if let Some(slot) = self.shared.slots.lock().unwrap().get(&id) {
+            let _ = slot.tx.send(event);
+        }
+    }
+
+    fn health(&mut self) -> Option<End> {
+        let c = self.quic.clone()?;
+        let st = c.stats();
+        let (sent, lost) = (st.path.sent_packets, st.path.lost_packets);
+        let (ds, dl) = (sent.saturating_sub(self.stats.0), lost.saturating_sub(self.stats.1));
+        self.stats = (sent, lost);
+        let loss_bps = (dl * 10_000).checked_div(ds).map_or(0, |v| v.min(10_000) as u32);
+        let rtt = self.rtt().unwrap_or(0);
+        // The core's thresholds (quic/tcp.rs TransportSelector): severe loss, or a
+        // slow and lossy path, three seconds running.
+        let severe = loss_bps >= 500 || (rtt >= 250 && loss_bps >= 200);
+        self.severe = if severe { self.severe + 1 } else { 0 };
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            if let ConnectionState::Connected { rtt_ms, .. } = &mut inner.state {
+                *rtt_ms = Some(rtt);
+            }
+        }
+        if self.severe >= 3 && self.has_tcp {
+            return Some(End::Migrate(Transport::TcpTls));
+        }
+        None
+    }
+
+    fn frame(&mut self, f: frame::Frame) {
+        if f.channel == 0 {
+            if f.kind == frame::DATA {
+                self.reply(&f.payload);
+            }
+            return;
+        }
+        if Some(f.channel) == self.events_channel {
+            if f.kind == frame::DATA {
+                self.send(f.channel, frame::CREDIT, &(f.payload.len() as u32).to_le_bytes());
+                self.events(&f.payload);
+            }
+            return;
+        }
+        let Some(&id) = self.channels.get(&f.channel) else { return };
+        let event = match f.kind {
+            frame::DATA => TermEvent::Output(f.payload),
+            frame::PTY_STATE => {
+                let (flags, ack) = frame::decode_pty_state(&f.payload).unwrap_or((0, 0));
+                self.retransmit.ack(f.channel, ack);
+                self.pty_state(f.channel, flags, ack);
+                return;
+            }
+            frame::READY => match frame::decode_ready(&f.payload) {
+                Some((cols, rows, lines)) => TermEvent::Ready { cols, rows, lines },
+                None => return,
+            },
+            frame::HISTORY => match frame::decode_history(&f.payload) {
+                Some((lines, cols, vt)) => TermEvent::History { lines, cols, vt: vt.to_vec() },
+                None => return,
+            },
+            frame::HISTORY_END => match f.payload.get(..4) {
+                Some(b) => TermEvent::HistoryEnd { lines: u32::from_le_bytes(b.try_into().unwrap()) },
+                None => return,
+            },
+            frame::RESIZE => match frame::decode_resize(&f.payload) {
+                Some((cols, rows)) => TermEvent::Resized { cols, rows },
+                None => return,
+            },
+            frame::CLOSE => {
+                let why: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                self.channels.remove(&f.channel);
+                self.retransmit.forget(f.channel);
+                self.last_pty.remove(&f.channel);
+                let mut slots = self.shared.slots.lock().unwrap();
+                if let Some(slot) = slots.get_mut(&id) {
+                    slot.closed = true;
+                    slot.channel = None;
+                    let _ = slot.tx.send(TermEvent::Closed {
+                        reason: why["reason"].as_str().unwrap_or("closed").to_string(),
+                        exit_code: why["exit_code"].as_i64().map(|c| c as i32),
+                    });
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.to_slot(id, event);
+    }
+
+    fn reply(&mut self, payload: &[u8]) {
+        let Ok(msg) = serde_json::from_slice::<Value>(payload) else { return };
+        let Some(id) = msg["id"].as_u64() else { return };
+        let Some(pending) = self.pending.remove(&id) else { return };
+        let result = match msg.get("error") {
+            Some(e) => Err(rpc_error(e)),
+            None => Ok(msg["result"].clone()),
+        };
+        match pending {
+            Pending::External(tx) => {
+                let _ = tx.send(result);
+            }
+            Pending::Subscribe => match result {
+                Ok(r) => {
+                    self.events_channel = r["channel"].as_u64().map(|c| c as u32);
+                    self.terminals = Terminals::from_snapshot(&r);
+                    if let Some(ch) = self.events_channel {
+                        self.send(ch, frame::CREDIT, &(1u32 << 20).to_le_bytes());
+                    }
+                    self.publish_terminals();
+                }
+                Err(e) => self.shared.emit(Event::Core {
+                    kind: "subscribe_failed".into(),
+                    terminal: None,
+                    data: json!(e.message),
+                }),
+            },
+            Pending::Layout => {
+                // A core without doc.get, or no layout written: no desktop spaces.
+                let layout = result.ok().map(|r| r["value"].clone()).unwrap_or(Value::Null);
+                self.shared.inner.lock().unwrap().layout = layout;
+                self.shared.emit(Event::Workspaces);
+            }
+            Pending::Attach { id, epoch, resumed, reply } => {
+                let mut slots = self.shared.slots.lock().unwrap();
+                let Some(slot) = slots.get_mut(&id).filter(|s| s.epoch == epoch) else {
+                    // Detached meanwhile: close the stream we just got.
+                    drop(slots);
+                    if let Ok(r) = &result
+                        && let Some(ch) = r["channel"].as_u64()
+                    {
+                        self.send(ch as u32, frame::CLOSE, &[]);
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(Error::new(ErrorKind::NotConnected, "detached")));
+                    }
+                    return;
+                };
+                match result {
+                    Ok(r) => {
+                        let Some(ch) = r["channel"].as_u64().map(|c| c as u32) else {
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Err(Error::new(
+                                    ErrorKind::Rpc("bad_reply".into()),
+                                    "attach returned no channel",
+                                )));
+                            }
+                            return;
+                        };
+                        slot.channel = Some(ch);
+                        slot.next_seq = 1;
+                        slot.regina_echo = self.features.regina_echo;
+                        slot.automatic_input = self.features.automatic_input && r["automatic_input"] == true;
+                        if resumed {
+                            let _ = slot.tx.send(TermEvent::Resumed);
+                        }
+                        drop(slots);
+                        self.channels.insert(ch, id);
+                        self.last_pty.remove(&ch);
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    Err(e) => {
+                        if resumed {
+                            slot.closed = true;
+                            let reason = match &e.kind {
+                                ErrorKind::Rpc(k) => k.clone(),
+                                _ => "gone".into(),
+                            };
+                            let _ = slot.tx.send(TermEvent::Closed { reason, exit_code: None });
+                        }
+                        drop(slots);
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn publish_terminals(&self) {
+        let live = self.terminals.live();
+        self.shared.inner.lock().unwrap().terminals = live;
+        self.shared.emit(Event::Terminals);
+        self.shared.emit(Event::Workspaces);
+    }
+
+    fn events(&mut self, bytes: &[u8]) {
+        let pushed = self.terminals.push(bytes);
+        for (kind, terminal, data) in pushed.events {
+            self.shared.emit(Event::Core { kind, terminal, data });
+        }
+        if pushed.terminals {
+            self.publish_terminals();
+        }
+        if pushed.layout {
+            self.request("doc.get", json!({"name": model::LAYOUT_DOC}), Pending::Layout);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_to_its_cap_with_jitter() {
+        let o = Options::default();
+        let first = backoff(&o, 1).as_millis();
+        assert!((400..=600).contains(&first), "{first}");
+        let tenth = backoff(&o, 10).as_millis();
+        assert!((24_000..=36_000).contains(&tenth), "{tenth}");
+        assert!(backoff(&o, 200).as_millis() <= 36_000);
+    }
+
+    #[test]
+    fn transport_order_falls_back_and_remembers() {
+        let mut host = Host {
+            name: "h".into(),
+            address: "a:1".into(),
+            tcp_address: Some("a:2".into()),
+            cert_pin: String::new(),
+            token: String::new(),
+            core_id: None,
+        };
+        let mut c = Choice { quic_failures: 0, on_tcp_since: None };
+        assert_eq!(c.order(&host, None), [Transport::Quic, Transport::TcpTls]);
+        c.quic_failures = 2;
+        assert_eq!(c.order(&host, None), [Transport::TcpTls, Transport::Quic]);
+        assert_eq!(c.order(&host, Some(Transport::Quic)), [Transport::Quic, Transport::TcpTls]);
+        host.tcp_address = None;
+        assert_eq!(c.order(&host, Some(Transport::TcpTls)), [Transport::Quic]);
+        assert_eq!(c.order(&host, None), [Transport::Quic]);
+    }
+
+    #[test]
+    fn features_read_from_hello_and_old_cores_lack_them() {
+        let new = json!({"version": "rgn 0.1.27", "core": {"id": "c1", "name": "box"}, "features": ["regina_echo", "terminal_complete", "automatic_input", "deferred_history"]});
+        let f = features_of(&new, true);
+        assert!(f.regina_echo && f.terminal_complete && f.automatic_input && f.deferred_history && f.key_datagrams);
+        assert_eq!(regina_wire::hello::version(&f.version), (0, 1, 27));
+        let old = json!({"version": "0.1.19", "core": {"id": "c1", "name": "box"}, "features": ["framed", "attach"]});
+        let f = features_of(&old, false);
+        assert!(!f.regina_echo && !f.terminal_complete && !f.automatic_input && !f.key_datagrams);
+    }
+}
