@@ -237,7 +237,10 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   replayed; deferred history put above the scrollback by rebuilding the
   terminal; viewer replies sent as `AUTOMATIC_INPUT` (the viewer answers as
   the desktop's terminal does, `ghostty_vt::Terminal::viewer_mode`); a
-  resize tells the core (`RESIZE`, `FACTS` with the cell size).
+  resize tells the core (`RESIZE`, `FACTS` with the cell size); a
+  synchronized redraw (mode 2026) holds the frame from before it and
+  predicts nothing until it ends or 1 s passes, as the desktop's render
+  hold does.
 - **Frame** (`regina-frame`): every colour final (16, 256 and true colour,
   the theme's palette, inverse, faint, concealed, selection, an optional
   minimum contrast), every attribute (bold, italic, five underline styles
@@ -250,7 +253,8 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
 - **Canvas** (`mobile/regina/gpu`, `regina-render`): JetBrains Mono (the
   desktop's bundled font; bold is its weight axis, italic its own face),
   the Nerd Font symbols, then the phone's colour emoji and CJK fonts, each
-  cluster rasterized once with swash into one RGBA atlas; box drawing and
+  cluster rasterized once with swash into one RGBA atlas (growing to the
+  device's largest texture, at most 4096 x 4096, then starting over); box drawing and
   block elements drawn as rectangles that fill the cell. One instanced draw
   per frame; the atlas uploads only the rows that changed. It draws only
   while something moves (a fling, a pinch, the scroll indicator fading, a
