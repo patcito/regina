@@ -1,7 +1,7 @@
 // Regina mobile: every screen of mobile/DESIGN.md.
 //
 //   home          "/"                        hosts, their workspaces and sessions; search, filter, the toolbar
-//   connect       dialog "connect"           Connect to Remote Host (content-height sheet)
+//   connect       "/connect"                Connect to Remote Host (content-height sheet)
 //   manual        "/connect/manual"          the manual pairing form (sheet)
 //   scan          "/connect/scan"            the QR scanner (sheet)
 //   pair          "/pair"                    a regina://pair deep link, confirmed before it is kept
@@ -27,6 +27,7 @@ routes nav
   home "/"
     terminal "/terminal/:id"
     switcher "/switcher"
+    connect "/connect"
     manual "/connect/manual"
     scan "/connect/scan"
     pair "/pair"
@@ -372,7 +373,7 @@ component Regina
     switcherPage = 0
     nav = push(nav, "/switcher")
   action openConnect
-    showModal("connect")
+    nav = push(nav, "/connect")
   action openTerminal(key: string)
     aimed = key
     nav = top(nav).name == "switcher" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
@@ -474,7 +475,9 @@ component Regina
     mToken = ""
     mName = ""
     replacing = false
-    nav = push(nav, "/connect/manual")
+    // From the connect sheet the form takes its place, so that closing it
+    // (and a successful pair's Back) returns to the screen the sheet covered.
+    nav = top(nav).name == "connect" ? replace(nav, "/connect/manual") : push(nav, "/connect/manual")
   action editAddress(v: string)
     mAddress = v
   action editPort(v: string)
@@ -517,7 +520,7 @@ component Regina
   action openScan
     scanPayload = ""
     send opened = getUserMedia(video=true, videoConstraints=backCamera)
-    nav = push(nav, "/connect/scan")
+    nav = top(nav).name == "connect" ? replace(nav, "/connect/scan") : push(nav, "/connect/scan")
   action arm
     match opened
       case some(s)
@@ -882,6 +885,16 @@ component Regina
                 row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
                   for n in range(pageCount) key=n
                     button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? "-exact-label" : "-exact-tertiary-label") testId=`page-${n}`
+        if e.name == "connect"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect"
+            column gap=12 padding="8px 16px 16px" align-items="stretch" testId="connect-sheet"
+              text "Connect to Remote Host" role="heading" aria-level=2 text-align="center" testId="connect-title"
+              text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote" testId="connect-note"
+              button press=openManual buttonStyle="bordered" testId="connect-manual"
+                text "Set Up Manually"
+              button press=openScan buttonStyle="filled" testId="connect-qr"
+                image "symbol:icon.qr"
+                text "Pair via QR Code"
         if e.name == "manual"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -1332,16 +1345,7 @@ component Regina
           image "symbol:close"
           text "Close Session"
 
-      // ---- sheets and alerts ----
-      dialog id="connect" aria-label="Connect to Remote Host" width="100%" box-sizing="border-box" testId="connect-sheet"
-        column gap=12 padding=16 align-items="stretch"
-          text "Connect to Remote Host" role="heading" aria-level=2 text-align="center"
-          text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote"
-          button press=openManual commandfor="connect" command="close" buttonStyle="bordered" testId="connect-manual"
-            text "Set Up Manually"
-          button press=openScan commandfor="connect" command="close" buttonStyle="filled" testId="connect-qr"
-            image "symbol:icon.qr"
-            text "Pair via QR Code"
+      // ---- alerts ----
       dialog id="rename" role="alertdialog" aria-label="Rename Session"
         input value=renameDraft input=editRename aria-label="Name" autofocus=true testId="rename-field"
         button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"

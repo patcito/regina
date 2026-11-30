@@ -605,6 +605,19 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   white token (`ink.on-tile` in `app.forma`) on colours chosen for contrast.
 - **Tablet.** The home route is a split route (`navigationSplit="split"`): on
   an iPad or a wide window the terminal opens beside the list.
+- **The connect sheet is a route, not a `dialog`.** Android's painted host
+  presents an alert-shaped `alertdialog`, a menu popover and a `dialog` whose
+  author painted its surface, and refuses a plain `dialog` in its journal, so
+  a `showModal("connect")` sheet opened on iOS and did nothing at all on
+  Android (`host/android/README.md`, "The top layer"). The sheet is instead a
+  `navigationPresentation="modal"` route with
+  `navigationDetent="fit-content"` (`/connect`, `route-connect`), as the
+  manual form, the scanner, the pairing link and Settings are: Material's
+  modal bottom sheet on Android, a sheet on iOS. Every way in (the empty
+  state's `empty-connect`, the header menus' `menu-connect` and `menu-pair`,
+  Settings › Remote Hosts' `hosts-add` and `hosts-connect`) and its own two
+  steps are driven headless; `run.sh contract` also refuses any `dialog` only
+  `showModal` would present, the shape Android cannot show.
 
 ### Portrait only
 
@@ -634,7 +647,7 @@ the grid and tell the core.
 | Need | Used | Checked, not used (why) |
 |---|---|---|
 | lists, rows, sections | `list appearance="auto" listStyle="inset-grouped"`, `link` rows, `EmptyState`, `Badge` (`exact:content`) | `virtualized` (lists are short) |
-| navigation, sheets | `routes`, `push`/`back`/`replace`, `navigationPresentation="modal"`/`"fullscreen"`, `navigationSplit`, `navigationBar="none"` (terminal, switcher), `dialog` (connect sheet, alerts) | |
+| navigation, sheets | `routes`, `push`/`back`/`replace`, `navigationPresentation="modal"`/`"fullscreen"`, `navigationDetent`, `navigationSplit`, `navigationBar="none"` (terminal, switcher), `dialog` (the alerts) | |
 | gestures | long-form swipe actions (`swipeContent`, `swipeTrailing`), `contextmenu` + `contextPopover` menus, `refresh=` pull to refresh, `swipe-follow` on switcher cards | drag to reorder: Exact has no drag-and-drop reordering of rows or cards; reordering is Move Earlier/Later (switcher) and Move Up/Down (hosts, accessory keys) |
 | forms, settings | `persist` states, `input` (search, text, password, number), `textarea`, `select`, `input type="range"`, `input type="checkbox" switch`, `radiogroup` segmented controls | |
 | QR, camera | `@exact/media-capture` (`getUserMedia`, `stopTrack`, `cameraStatus`), `@exact/camera` (`exact-camera` viewfinder), `@exact/barcode-detection` (`getSupportedFormats`, `detectedBarcodes`) | `takePhoto` + `detectBarcodes` on a still (live scanning is there) |

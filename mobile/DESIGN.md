@@ -198,7 +198,7 @@ new session or returns to the list.
 | Screen | Contract | Presentation |
 |---|---|---|
 | Home | route `home` at `/` | root; a split view on an iPad or a wide window |
-| Connect | `dialog id="connect"` | content-height sheet |
+| Connect | route `connect` at `/connect` | content-height sheet (`navigationDetent="fit-content"`) |
 | Manual pairing | route `manual` at `/connect/manual` | modal sheet |
 | QR scanner | route `scan` at `/connect/scan` | modal sheet |
 | Pairing link | route `pair` at `/pair` (`regina://pair?…`) | modal sheet |
