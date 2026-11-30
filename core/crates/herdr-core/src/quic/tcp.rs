@@ -1,7 +1,7 @@
 //! Zero-extra-dependency pinned-TLS direct TCP fallback transport (`TcpTlsServer`
 //! and `dial_tcp_tls`), plus `TransportSelector` for QUIC <-> TCP-TLS migration.
 
-use super::cert::{self, Identity, PinnedCertVerifier};
+use super::cert::{self, Identity};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
 use crate::wire::Conn;
@@ -244,16 +244,7 @@ pub fn server_tls_config(id: &Identity) -> io::Result<Arc<rustls::ServerConfig>>
 
 /// Builds a `rustls::ClientConfig` pinned to `expected_sha256` for direct TLS 1.3 over TCP.
 pub fn client_tls_config(expected_sha256: &str) -> io::Result<Arc<rustls::ClientConfig>> {
-    let verifier = PinnedCertVerifier::new(expected_sha256).map_err(io::Error::other)?;
-    let provider = Arc::new(ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| io::Error::other(format!("rustls tcp client versions: {e}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![super::ALPN.to_vec()];
-    Ok(Arc::new(tls))
+    Ok(Arc::new(regina_wire::pin::tls_client_config(expected_sha256)?))
 }
 
 async fn accept_tls_stream(tcp: TcpStream, server_config: Arc<rustls::ServerConfig>) -> io::Result<TcpTlsStream> {

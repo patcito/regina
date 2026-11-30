@@ -334,6 +334,7 @@ dependencies = [
  "mlua",
  "quinn",
  "rcgen",
+ "regina-wire",
  "ring",
  "rustls",
  "schemars",
@@ -691,6 +692,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "regina-wire"
+version = "0.0.0"
+dependencies = [
+ "quinn",
+ "ring",
+ "rustls",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const GENERATION: u32 = 1;
+pub const GENERATION: u32 = regina_wire::GENERATION;
 pub const FEATURES: &[&str] = &[
     "framed",
     "attach",
