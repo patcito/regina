@@ -296,7 +296,7 @@ if group screens; then
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
-    expect "app.test.contract: every screen driven headless" 0 "^20 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^21 passed, 0 failed" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
     expect "screenshots of every screen, light and dark" 0 "^34$" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"

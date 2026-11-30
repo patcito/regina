@@ -23,6 +23,48 @@ test "a fresh install asks to pair, and Demo Mode fills it"
   expect tree has "host-demoair"
   expect tree has "host-demostaging"
 
+// The sheet is a route presented modally (`navigationPresentation="modal"`,
+// `navigationDetent="fit-content"`), not a `dialog`: Android's painted host
+// presents an alert-shaped alertdialog, a menu popover and an author-painted
+// dialog, and refuses a plain dialog, so a dialog sheet opens on iOS and
+// nothing happens on Android (`host/android/README.md`, "The top layer";
+// run.sh's contract group refuses a `dialog` only `showModal` would present).
+test "the connect sheet opens from the empty state, the More menu and Settings › Hosts"
+  clock +1000
+  clock data
+  tap "empty-connect"
+  clock settle
+  expect tree has "route-connect"
+  expect text "connect-title" == "Connect to Remote Host"
+  expect tree has "connect-manual"
+  expect tree has "connect-qr"
+  tap "connect-manual"
+  clock settle
+  expect tree has "route-manual"
+  expect tree missing "route-connect"
+  tap "manual-cancel"
+  clock settle
+  expect tree has "route-home"
+  tap "home-more"
+  tap "menu-connect"
+  clock settle
+  expect tree has "route-connect"
+  back
+  clock settle
+  expect tree has "route-home"
+  tap "open-settings"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  clock +1000
+  clock data
+  tap "hosts-add"
+  clock settle
+  expect tree has "route-connect"
+  tap "connect-qr"
+  clock settle
+  expect tree has "route-scan"
+
 test "home groups sessions by workspace, with icons, chips and ages"
   stored demoMode true
   clock +1000
