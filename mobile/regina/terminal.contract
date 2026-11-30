@@ -45,6 +45,9 @@ shape TermFrame
   preview: bool
   generation: number
   open: string
+  // What the input field holds after this answer (data/src/terminal.rs, regina-terminal's
+  // field.rs): one of two sentinels, or "" while an input method composes.
+  reset: string
 
 component TerminalCanvas
   props

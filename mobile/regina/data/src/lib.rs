@@ -6,28 +6,37 @@
 //!   advance the backend to it. At `now == 0`, the state before the first tick
 //!   and the one the build bakes, they answer a "not ready" placeholder and
 //!   touch no storage, so nothing machine-specific is baked into the plan.
-//! - **Persistence.** The host list (names, addresses, order) is a JSON file in
-//!   app storage, `app:/data/hosts.json`; tokens and certificate pins are a
-//!   secret (`secret.keep regina-hosts`: the iOS Keychain, an Android
+//! - **One host store.** The host list (names, addresses, order) is a JSON
+//!   file in app storage, `app:/data/hosts.json`; tokens and certificate pins
+//!   are one secret (`secret.keep regina-hosts`: the iOS Keychain, an Android
 //!   Keystore-wrapped file), never in app storage. Both load on the first live
-//!   request; a change is written by the request that made it.
+//!   request; a change is written by the request that made it. A build before
+//!   the integration also kept the transport's own `regina.hosts` secret: it is
+//!   read once and folded into this store (`AppCore::import_legacy`), then
+//!   dropped.
+//! - **The network** is `regina_client::port::Network` (`wire.rs`), one
+//!   connection per paired host: the screens' `ClientPort`, and the canvas's
+//!   links to one attached terminal each.
 //! - **Demo Mode** is the view's persisted switch; every request carries it and
 //!   the core hands the hosts to the mock or the real backend accordingly.
 //! - **The terminal canvas** (`terminalFrame` and its mutations, terminal.rs):
 //!   one regina-terminal session per open terminal, drawn by the GPU module.
-//!   A terminal AppCore knows is mirrored into its session (`sync_terminal`):
-//!   what the canvas, the field and the accessory bar send goes to AppCore,
-//!   and AppCore's screen is painted back. Any other key is the local preview.
+//!   A paired host's terminal is attached through the network at the size the
+//!   canvas reports, and its stream runs through the session; a Demo Mode
+//!   terminal is mirrored from AppCore (`sync_terminal`), and any other key is
+//!   the local preview.
 
 use exact_data::storage;
 use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
-use regina_app::core::{AppCore, HomeQuery, PairError, PairOutcome};
+
+use regina_app::core::{AppCore, HomeQuery, LegacyHost, PairError, PairOutcome};
 use regina_app::pairing::{self, ManualForm, PairingInfo, PayloadParser};
+use regina_app::real::RealBackend;
 use regina_app::screen::{paint_line, Screen};
 use regina_app::{keys, settings, themes, AppKind, Status};
 use serde_json::json;
 
-pub mod net;
+pub mod wire;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
@@ -72,48 +81,39 @@ impl PayloadParser for WireParser {
     }
 }
 
-/// A libghostty-vt grid as net.contract's `Screen` record (net.rs's live terminals).
-pub fn grid_screen(grid: &regina_vt::Grid, engine: &str) -> shapes::Screen {
-    let lines = (0..grid.rows)
-        .map(|row| Line {
-            row: row as f64,
-            spans: grid
-                .runs(row)
-                .into_iter()
-                .map(|r| Span { col: r.col as f64, text: r.text, fg: r.fg.hex(), bg: r.bg.hex(), bold: r.bold, underline: r.underline })
-                .collect(),
-        })
-        .collect();
-    let (cursor_col, cursor_row) = grid.cursor.map_or((-1.0, -1.0), |(c, r)| (c as f64, r as f64));
-    shapes::Screen {
-        engine: engine.into(),
-        cols: grid.cols as f64,
-        rows: grid.rows as f64,
-        background: grid.bg.hex(),
-        cursor_col,
-        cursor_row,
-        lines,
-    }
-}
+/// A libghostty-vt grid as a terminal's styled runs (the placeholder canvas).
 
 const HOSTS_FILE: &str = "app:/data/hosts.json";
 const REPORT_FILE: &str = "app:/cache/regina-diagnostics.txt";
 const SECRET: &str = "regina-hosts";
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (phase 1)");
+/// The store a build before the integration kept (the transport's own): read
+/// once, folded into [`SECRET`] and the hosts file, then forgotten.
+const LEGACY_SECRET: &str = "regina.hosts";
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (phase 2)");
 
 /// The app's data source.
-#[derive(Default)]
 pub struct Regina {
     core: AppCore,
-    /// The waker regina-client's network module (`net`) uses to ask the view again.
+    /// The waker regina-client's network uses to ask the view again.
     native: Native,
-    /// Lane A's network module (net.rs, net.contract): its own paired hosts and
-    /// live sources, started on the device at its first answer. The screens
-    /// use AppCore; joining the two host stores is the integration step.
-    net: Option<net::Net>,
+    /// The network: one connection per paired host, and the canvas's links.
+    wire: wire::Wire,
+    /// The legacy store was looked for (once, with the hosts file).
+    migrated: bool,
+    /// The legacy secret is to be forgotten once the new one is written.
+    legacy_forget: bool,
     /// Replies held while the hosts file their request changed is written,
     /// by the request they answer (two writes may be out at once).
     pending: Vec<(String, Value)>,
+}
+
+impl Default for Regina {
+    fn default() -> Self {
+        let native = Native::default();
+        let wire = wire::Wire::new(native.clone());
+        let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new() }
+    }
 }
 
 // ---- arguments --------------------------------------------------------------
@@ -188,6 +188,7 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         cursor_col,
         cursor_row,
         lines: lines(&v.screen, theme, shown),
+        pending: v.pending,
     }
 }
 
@@ -246,6 +247,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 cursor_col: c as f64,
                 cursor_row: r as f64,
                 lines: lines(&screen, &theme, screen.lines.len()),
+                pending: String::new(),
             }
             .to_value()
         }
@@ -348,6 +350,7 @@ fn placeholder(source: &str) -> Option<Value> {
             alert_title: String::new(),
             alert_body: String::new(),
             alert_url: String::new(),
+            created: String::new(),
         }
         .to_value(),
         "hosts" | "diagnostics" | "logs" => Value::list(vec![]),
@@ -369,6 +372,7 @@ fn placeholder(source: &str) -> Option<Value> {
             cursor_col: -1.0,
             cursor_row: -1.0,
             lines: vec![],
+            pending: String::new(),
         }
         .to_value(),
         "switcher" => Switcher { host: String::new(), host_name: String::new(), hosts: vec![], cards: vec![] }.to_value(),
@@ -377,9 +381,20 @@ fn placeholder(source: &str) -> Option<Value> {
 }
 
 impl Regina {
+    /// Answers a live source or a mutation once the hosts are loaded, then
+    /// hands the attached terminals' streams to their sessions: a tick on any
+    /// screen (home, the switcher) drains the network, and what it drained
+    /// is drawn into the canvas's sessions at once, whether or not the
+    /// terminal screen is open, so no output waits or is lost.
+    fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        let answer = self.live_source(store, source, args);
+        self.pump_terminals();
+        answer
+    }
+
     /// Answers a live source or a mutation once the hosts are loaded. `now`
     /// is the request's clock where it has one.
-    fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+    fn live_source(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let core = &mut self.core;
         let value = match source {
             "home" => {
@@ -453,6 +468,7 @@ impl Regina {
                     alert_title: alert.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
                     alert_body: alert.as_ref().map(|a| a.body.clone()).unwrap_or_default(),
                     alert_url: alert.map(|a| a.url).unwrap_or_default(),
+                    created: core.created().to_string(),
                 }
                 .to_value()
             }
@@ -494,6 +510,18 @@ impl Regina {
                 let mut cards: Vec<_> = v.cards;
                 // The person's order first (Move Earlier/Later), new terminals after, as the core lists them.
                 cards.sort_by_key(|c| order.iter().position(|k| k == &c.key).unwrap_or(usize::MAX));
+                // A paired host's terminal has no screen in the backend (the
+                // mock's do): its card shows the canvas session's rows.
+                for c in cards.iter_mut().filter(|c| c.screen.lines.is_empty()) {
+                    if let Some(rows) = terminal::screen_rows(&c.key) {
+                        c.screen = Screen {
+                            cols: rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as u16,
+                            rows: rows.len() as u16,
+                            lines: rows.into_iter().map(|t| vec![regina_app::screen::Run::plain(t)]).collect(),
+                            cursor: None,
+                        };
+                    }
+                }
                 Switcher {
                     host: v.host,
                     host_name: v.host_name,
@@ -617,23 +645,21 @@ impl Regina {
             }
             "closeSession" => {
                 core.set_demo(flag(args, 1));
-                match core.close_terminal(&text(args, 0)) {
-                    Ok(()) => ok(text(args, 0)),
+                let key = text(args, 0);
+                match core.close_terminal(&key) {
+                    Ok(()) => {
+                        terminal::detach(&key);
+                        ok(key)
+                    }
                     Err(e) => refused(e),
                 }
             }
             "newSession" => {
                 core.set_demo(flag(args, 2));
                 match core.new_terminal(&text(args, 0), &text(args, 1)) {
-                    Ok(key) => ok(key),
-                    Err(e) => refused(e),
-                }
-            }
-            "attachTerminal" => {
-                core.set_demo(flag(args, 3));
-                let (cols, rows) = (number(args, 1).clamp(2.0, 500.0) as u16, number(args, 2).clamp(2.0, 500.0) as u16);
-                match core.attach(&text(args, 0), cols, rows) {
-                    Ok(()) => ok(text(args, 0)),
+                    // The key comes with the core's answer (`AppCore::created`),
+                    // as an event: the shell appears in the list a moment later.
+                    Ok(()) => ok(""),
                     Err(e) => refused(e),
                 }
             }
@@ -682,6 +708,11 @@ impl Regina {
             // A store that refuses (a drive with no secret store) keeps the flag, to try again.
             if store.set(SECRET, &self.core.secrets()).is_ok() {
                 self.core.secrets_dirty = false;
+                if self.legacy_forget {
+                    // The hosts are in the one store now: the older secret goes.
+                    _ = store.forget(LEGACY_SECRET);
+                    self.legacy_forget = false;
+                }
             }
         }
         if self.core.hosts_dirty {
@@ -709,8 +740,8 @@ pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest 
 
 /// Only a phone binary answers a terminal's frame: the bake (on the build
 /// machine) would otherwise compile one into the plan, and the headless
-/// Linux host draws `TerminalCanvas`'s text rows instead.
-const ANSWERS_ON_THIS_TARGET: bool = cfg!(any(target_os = "android", target_os = "ios"));
+/// Linux host draws `TerminalCanvas`'s text rows instead. A desktop
+/// development run with `REGINA_NET_ON_HOST=1` answers it too (`answers_here`).
 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
@@ -734,6 +765,7 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         preview: v.preview,
         generation: v.generation,
         open: open.unwrap_or_default(),
+        reset: v.reset,
     }
     .to_value()
 }
@@ -743,7 +775,7 @@ fn terminal_source(source: &str, args: &[Value]) -> Option<Result<Value, DataErr
     let unavailable = |e: String| DataError::Unavailable(e);
     Some(match source {
         "terminalFrame" => {
-            if !ANSWERS_ON_THIS_TARGET {
+            if !answers_here() {
                 return Some(Err(DataError::DeferredAtBake {
                     message: "a terminal's frame is answered on the device, never baked".into(),
                     warning: false,
@@ -835,15 +867,66 @@ fn screen_vt(screen: &Screen) -> Vec<u8> {
 }
 
 impl Regina {
-    /// Joins the canvas's session for `key` to the screens' backend: a
-    /// terminal AppCore knows (Demo Mode's, or a paired host's once the
-    /// client is bound) is mirrored, its input handed to AppCore and its
-    /// screen painted into the session. A key AppCore does not know keeps the
-    /// local preview. Runs before and after every terminal source.
+    /// The app's own state, for a test or a development run that drives the
+    /// sources itself (the view only ever asks them).
+    pub fn core(&self) -> &AppCore {
+        &self.core
+    }
+
+    /// Joins the canvas's session for `key` to the screens' backend.
+    ///
+    /// - A paired host's terminal gets a **link to its connection** at the size
+    ///   the canvas reported: the session's stream is the attach stream (output,
+    ///   PTY_STATE, history, resize notifications, loss and resume), and what
+    ///   the canvas sends goes to the core through the link. The attach is a
+    ///   request; `AppCore` tracks it and shows "Attaching…" until it answers.
+    /// - A Demo Mode terminal is **mirrored**: its input is handed to AppCore
+    ///   and AppCore's screen is painted into the session as VT.
+    /// - A key AppCore does not know keeps the local preview.
+    ///
+    /// Runs before and after every terminal source.
     fn sync_terminal(&mut self, key: &str) {
-        if !self.core.loaded || !self.core.terminal(key).exists {
+        self.pump_terminals();
+        if !self.core.loaded {
             return;
         }
+        let Some(tk) = regina_app::TerminalKey::decode(key) else { return };
+        let view = self.core.terminal(key);
+        if !view.exists {
+            return;
+        }
+        let real = self.core.is_paired(&tk.host) && !self.core.demo();
+        if real {
+            if !view.connected {
+                return;
+            }
+            let Some(conn) = self.wire.connection(&tk.host) else { return };
+            match terminal::connection(key) {
+                // Attached on the connection the host runs on now: its stream
+                // (and the client's own resume after a loss) carries it.
+                Some(on) if on == conn => return,
+                // Attached on a connection that was hung up (the person's
+                // Disconnect then Connect, Demo Mode on and off): the link
+                // would write to nothing for good. Attach again, on this one.
+                Some(_) => {}
+                None if !terminal::is_local(key) => return,
+                None => {}
+            }
+            // A paired host's terminal: the session waits for the canvas's
+            // size, then attaches at it (never at a guessed one).
+            match terminal::size(key) {
+                Some((cols, rows)) => {
+                    if let Some(link) = self.wire.link(&tk.host, &tk.terminal) {
+                        if terminal::attach_on(key, cols, rows, Box::new(link), conn).is_ok() {
+                            _ = self.core.attach(key, cols, rows);
+                        }
+                    }
+                }
+                None => _ = terminal::waiting(key),
+            }
+            return;
+        }
+        // Demo Mode (and any other backend that draws its own screen).
         if terminal::mirror(key, 80, 24).is_err() {
             return;
         }
@@ -857,8 +940,27 @@ impl Regina {
         terminal::paint(key, &screen_vt(&self.core.terminal(key).screen));
     }
 
-    fn terminal_answer(&mut self, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+    /// Feeds what the connections gathered to the canvas's sessions: one frame
+    /// of an attached terminal's stream each, in the order the core sent them.
+    fn pump_terminals(&mut self) {
+        for (key, event) in self.core.take_stream() {
+            if let Some(event) = wire::stream_event(event) {
+                terminal::ingest(&key, event);
+            }
+        }
+    }
+
+    fn terminal_answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let key = arg_text(args, 0, source)?;
+        if source == "terminalFrame" {
+            // The frame is asked on every tick and on the network's wake-up:
+            // advance the clock so a request's answer, or output, is in it.
+            store.observe_topic(wire::TOPIC_SCREEN);
+            store.observe_topic(wire::TOPIC_NET);
+            if let Some(now) = args.get(1).and_then(Value::as_number) {
+                self.core.tick(now);
+            }
+        }
         self.sync_terminal(&key);
         let answer = terminal_source(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())));
         self.sync_terminal(&key);
@@ -876,17 +978,18 @@ fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     }
 }
 
-/// Network answers are the device's: the bake (on the build machine, with no
-/// paired host and no secret store) must not compile them into the plan.
-/// `REGINA_NET_ON_HOST=1` lets a desktop development run answer them too.
-fn net_answers_here() -> bool {
+/// The terminal canvas's frame is a phone's (or a desktop development run's,
+/// with `REGINA_NET_ON_HOST=1`): the bake must not compile one into the plan.
+fn answers_here() -> bool {
     cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("REGINA_NET_ON_HOST").is_some_and(|v| v == "1")
 }
 
 impl DataSource for Regina {
     fn grants(&self) -> &str {
         static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        GRANTS.get_or_init(|| format!("{}\n{}", "fs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications", net::Net::grants()))
+        GRANTS.get_or_init(|| {
+            "fs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
+        })
     }
 
     fn native(&self) -> Option<Native> {
@@ -894,12 +997,6 @@ impl DataSource for Regina {
     }
 
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
-        if net::SOURCES.contains(&source) {
-            return Err(DataError::DeferredAtBake {
-                message: format!("{source} is the network's, answered on the device"),
-                warning: false,
-            });
-        }
         if let Some(answer) = terminal_source(source, args) {
             return answer;
         }
@@ -914,15 +1011,8 @@ impl DataSource for Regina {
     }
 
     fn answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
-        if net::SOURCES.contains(&source) {
-            if !net_answers_here() {
-                return self.query(source, args).map(Answer::Now);
-            }
-            let native = self.native.clone();
-            return self.net.get_or_insert_with(|| net::Net::new(native)).answer(store, source, args);
-        }
         if TERMINAL_SOURCES.contains(&source) {
-            return self.terminal_answer(source, args);
+            return self.terminal_answer(store, source, args);
         }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);
@@ -965,6 +1055,34 @@ impl DataSource for Regina {
             });
             let secrets = store.get(SECRET).map(str::to_string);
             self.core.load(hosts.as_deref(), secrets.as_deref());
+            // One host store now: what a build before the integration kept in
+            // the transport's own secret moves here, then the old one goes.
+            if !self.migrated {
+                self.migrated = true;
+                // An unreadable one is left as it is (never written, never
+                // read again): nothing in it could be moved.
+                let parsed = store.get(LEGACY_SECRET).and_then(|s| serde_json::from_str::<Vec<regina_client::Host>>(s).ok());
+                if let Some(legacy) = parsed {
+                    let hosts: Vec<LegacyHost> = legacy
+                        .into_iter()
+                        .map(|h| LegacyHost {
+                            name: h.name,
+                            address: h.address,
+                            tcp_address: h.tcp_address,
+                            cert_pin: h.cert_pin,
+                            token: h.token,
+                            core_id: h.core_id,
+                        })
+                        .collect();
+                    self.core.import_legacy(&hosts);
+                    // The old secret goes once the one store is written
+                    // (persist), even when every host in it was already
+                    // paired here: its tokens must not outlive the move. A
+                    // failed write keeps it for the next launch.
+                    self.legacy_forget = true;
+                    self.core.secrets_dirty = true;
+                }
+            }
         }
         self.live(store, source, args)
     }
@@ -1090,16 +1208,12 @@ mod tests {
         (0..f.rows).map(|r| f.row_text(r)).collect()
     }
 
-    /// The three lanes' sources reach their own module through `query`, the
-    /// only way the bake (on the build machine) asks them.
+    /// The lanes' sources reach their own module through `query`, the only
+    /// way the bake (on the build machine) asks them.
     #[test]
     fn every_source_reaches_its_own_module() {
         let mut r = Regina::default();
-        // Off a phone the device's sources defer, never bake: the network's...
-        for &s in net::SOURCES {
-            assert!(deferred(r.query(s, &[])), "{s}");
-        }
-        // ...and the terminal canvas's frame...
+        // Off a phone the canvas's frame defers, never bakes...
         assert!(deferred(r.query("terminalFrame", &[Value::str("lib-test"), Value::Number(1.0)])));
         // ...while its mutations answer anywhere (a key nothing knows: the preview).
         let sent = r.query("terminalField", &[Value::str("lib-test"), Value::str("\u{200B}x"), Value::Bool(false)]).unwrap();
@@ -1109,31 +1223,30 @@ mod tests {
         // The screens' own sources still answer as before.
         assert!(matches!(r.query("themes", &[]), Ok(Value::List(_))));
         assert!(matches!(r.query("nothing", &[]), Err(DataError::Unavailable(_))));
-        // No name is claimed by two lanes.
+        // No name is claimed by two lanes, and the network module has none of
+        // its own any more: the one host store and the client are AppCore's.
         for &s in TERMINAL_SOURCES {
-            assert!(!net::SOURCES.contains(&s) && pure(s, &[]).is_none() && placeholder(s).is_none(), "{s}");
+            assert!(pure(s, &[]).is_none() && placeholder(s).is_none(), "{s}");
             assert!(terminal_source(s, &[]).is_some(), "{s}");
         }
-        for &s in net::SOURCES {
-            assert!(terminal_source(s, &[]).is_none() && pure(s, &[]).is_none() && placeholder(s).is_none(), "{s}");
+        for s in ["reginaNet", "reginaPair", "reginaInput", "reginaAddHost"] {
+            assert!(
+                terminal_source(s, &[]).is_none() && pure(s, &[]).is_none() && placeholder(s).is_none(),
+                "{s} is still a source"
+            );
         }
     }
 
-    /// The network is started only where it answers: a bake gets the
-    /// deferral, and no client thread.
+    /// The client is linked: a paired host dials the real network, and the
+    /// framed terminal asks the canvas's session, not a stub.
     #[test]
-    fn the_bake_starts_no_network() {
-        if net_answers_here() {
-            return; // REGINA_NET_ON_HOST=1: a development run that answers them
-        }
-        let mut r = Regina::default();
-        let mut store = Store::new(r.grants(), Vec::new());
-        assert!(deferred(match r.answer(&mut store, "reginaNet", &[]) {
-            Ok(Answer::Now(v)) => Ok(v),
-            Ok(_) => panic!("answered later"),
-            Err(e) => Err(e),
-        }));
-        assert!(r.net.is_none());
+    fn the_app_links_the_real_client() {
+        let r = Regina::default();
+        assert_eq!(r.core.kind(), "regina-client");
+        let grants = r.grants();
+        assert!(grants.contains("secret.keep regina-hosts"), "{grants}");
+        // The old store is readable once, to move its hosts, and never written.
+        assert!(grants.contains("secret.keep regina.hosts"), "{grants}");
     }
 
     /// A Demo Mode terminal on the canvas: the field's typing reaches the

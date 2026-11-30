@@ -5,7 +5,7 @@
 //! The UI thread never blocks here: requests that wait for the core (attach,
 //! create, close, rename, complete) run on a worker thread of the network,
 //! and each attachment's stream is pumped by a thread of its own. This is
-//! what the Exact data crate binds to (mobile/regina/data/src/net.rs), and
+//! what the Exact data crate binds to (mobile/regina/data/src/wire.rs), and
 //! what the app state's `ClientPort` seam maps onto one to one.
 
 use crate::client::{Attached, Client, Options};

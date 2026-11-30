@@ -447,9 +447,12 @@ fn the_soft_keyboard_field_types_and_composes() {
     s.field_input(&format!("{z}\n"), false, now);
     assert_eq!(s.link().input(), b"ls\x7f\r");
     s.link_mut().take();
+    // The view wrote back the sentinel the session asked for.
+    let z = s.field_reset().expect("nothing composes");
     s.field_input(&format!("{z}にほ"), true, now);
     let f = s.frame();
     assert_eq!(f.preedit, "にほ", "the composition shows at the cursor");
+    assert_eq!(s.field_reset(), None, "a composition is the field's own");
     assert!(s.link().sent.is_empty(), "nothing sent while composing");
     s.field_input(&format!("{z}日本"), false, now);
     assert_eq!(s.link().input(), "日本".as_bytes());
@@ -491,6 +494,98 @@ fn the_program_ending_is_shown_and_takes_no_input() {
     assert_eq!(s.title(), "vim notes");
 }
 
+/// BUG-02: Exact drops the view's reset when the next key arrives first, so
+/// the field keeps what was typed. Every key still reaches the core once, and
+/// Backspaces on that field are each heard.
+#[test]
+fn a_fast_keyboard_sends_each_key_once_whether_or_not_the_reset_lands() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    let mut native = s.field_reset().unwrap();
+    for (i, ch) in "echo hello world".chars().enumerate() {
+        native.push(ch);
+        s.field_input(&native, false, now);
+        // Every third reset lands; the others are dropped.
+        if i % 3 == 2 {
+            native = s.field_reset().unwrap();
+        }
+    }
+    assert_eq!(s.link().input(), b"echo hello world");
+    s.link_mut().take();
+    // Three Backspaces in a row on whatever the field holds.
+    for _ in 0..3 {
+        if native.chars().count() == 1 {
+            // The bare sentinel: its deletion empties the field.
+            native.clear();
+            s.field_input(&native, false, now);
+            native = s.field_reset().unwrap();
+        } else {
+            native.pop();
+            s.field_input(&native, false, now);
+        }
+    }
+    assert_eq!(s.link().input(), b"\x7f\x7f\x7f");
+}
+
+/// Keys typed while the link refuses them although the stream did not say it
+/// was lost (the attach's answer still on its way) are sent once it takes
+/// input, before anything typed later, and not only at the next reconnect.
+#[test]
+fn keys_the_link_refused_before_it_was_up_go_first_once_it_is() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    s.link_mut().down = true;
+    s.text("l", now);
+    assert!(s.link().input().is_empty());
+    s.link_mut().down = false;
+    s.text("s", now);
+    assert_eq!(s.link().input(), b"ls", "in the order typed");
+    // Refused again, then the view's next frame flushes them.
+    s.link_mut().take();
+    s.link_mut().down = true;
+    s.text("x", now);
+    s.link_mut().down = false;
+    s.flush_input();
+    assert_eq!(s.link().input(), b"x");
+    s.flush_input();
+    assert_eq!(s.link().input(), b"x", "once");
+}
+
+/// An input method that commits without an edit of its own (the action key
+/// commits what composes, then submits; a keyboard keeps its last word
+/// marked): the held text goes before the key, never dropped.
+#[test]
+fn a_composition_the_field_committed_in_place_goes_before_the_next_key() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}echo tapped"), true, now);
+    assert!(s.link().input().is_empty(), "nothing while it composes");
+    s.key("Enter", "Enter", 0, KeyAction::Down, now);
+    assert_eq!(s.link().input(), b"echo tapped\r");
+    // Then the view writes its reset back, and typing goes on from there.
+    s.link_mut().take();
+    let z = s.field_reset().expect("nothing composes any more");
+    s.field_input(&format!("{z}ls"), false, now);
+    assert_eq!(s.link().input(), b"ls");
+}
+
+/// Ctrl latched on the bar, then a letter the keyboard starts composing:
+/// the chord goes at once (it waited for a space, then Ctrl took that key).
+#[test]
+fn a_latched_ctrl_and_a_composing_letter_is_the_chord_at_once() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    s.accessory("ctrl", now);
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}c"), true, now);
+    assert_eq!(s.link().input(), b"\x03");
+    assert!(!s.sticky().ctrl.held(), "the latch let go");
+    // The keyboard then ends its composition of that letter: nothing more.
+    s.field_input(&format!("{z}c"), false, now);
+    assert_eq!(s.link().input(), b"\x03");
+}
+
 #[test]
 fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
     // The desktop sends an input method's commit with prediction off
@@ -509,9 +604,11 @@ fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
     assert!(!predicted(&s.frame()).is_empty(), "a typed key is predicted");
     data(&mut s, b"c", now);
     pty(&mut s, RAW, 3, now);
+    let z = s.field_reset().expect("nothing composes");
+    s.link_mut().take();
     s.field_input(&format!("{z}é"), true, now);
     s.field_input(&format!("{z}é"), false, now);
-    assert!(s.link().input().ends_with("é".as_bytes()));
+    assert_eq!(s.link().input(), "é".as_bytes(), "the commit alone, no Backspace before it");
     assert!(predicted(&s.frame()).is_empty(), "a commit is not predicted");
 }
 

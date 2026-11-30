@@ -279,6 +279,8 @@ fn a_changed_certificate_fails_the_connection() {
     let lab = app.home(&HomeQuery { active: id, ..Default::default() });
     assert_eq!(lab.banner_kind, "failed");
     assert!(lab.banner_text.contains("does not match the pinned fingerprint"));
+    // In Demo Mode a paired host meets the simulated core: the reason says so.
+    assert!(lab.banner_text.contains("Turn Demo Mode off"), "{}", lab.banner_text);
 }
 
 #[test]
@@ -317,8 +319,11 @@ fn terminals_type_rename_close_and_create() {
     app.rename_terminal(key, "deploy shell").unwrap();
     assert_eq!(app.terminal(key).title, "deploy shell");
     assert!(app.rename_terminal(key, &"x".repeat(81)).is_err());
-    // A new shell lands in the workspace asked for and opens by its key.
-    let new_key = app.new_terminal("demoair", "demoair~marketing-site").unwrap();
+    // A new shell lands in the workspace asked for and appears by its key.
+    app.new_terminal("demoair", "demoair~marketing-site").unwrap();
+    app.tick(app.now());
+    let new_key = app.created().to_string();
+    assert!(!new_key.is_empty(), "the create answered no key");
     assert!(app.terminal(&new_key).exists);
     assert_eq!(app.terminal_keys("demoair").len(), 3);
     app.close_terminal(&new_key).unwrap();
@@ -359,14 +364,16 @@ fn the_diagnostics_report_never_holds_a_token() {
 }
 
 #[test]
-fn without_a_transport_hosts_fail_saying_why() {
+fn without_a_linked_client_hosts_fail_saying_why() {
+    // AppCore::default() has no network linked (the app's data source always
+    // links regina-client); the screens still say why a dial fails.
     let mut app = AppCore::default();
     app.load(None, None);
     app.pair(manual("studio.local", TOKEN), false).unwrap();
     app.tick(T0);
     let home = app.home(&HomeQuery::default());
     assert_eq!(home.banner_kind, "failed");
-    assert!(home.banner_text.contains("no network transport yet"), "{}", home.banner_text);
+    assert!(home.banner_text.contains("no network transport linked"), "{}", home.banner_text);
     // Turning demo mode on and off hands hosts between the backends cleanly.
     app.set_demo(true);
     app.tick(T0 + 1.0);
@@ -425,4 +432,51 @@ fn a_host_the_person_disconnected_stays_down_on_pull_to_refresh() {
     app.connect("demoair");
     app.tick(T0 + 6_000.0);
     assert_eq!(state(&app, "demoair"), "online");
+}
+
+#[test]
+fn a_terminal_keeps_its_screen_while_the_host_is_away() {
+    let mut app = demo();
+    app.tick(T0 + 1_000.0);
+    let key = app.terminal_keys("demoair").into_iter().next().expect("a demo terminal");
+    let open = app.terminal(&key);
+    assert!(open.exists && open.connected, "{open:?}");
+    let title = open.title.clone();
+    // The host goes away (a lost network, a core restart): the list empties,
+    // but the screen keeps the terminal and says it is disconnected, instead
+    // of claiming the session is gone.
+    app.disconnect("demoair");
+    app.tick(T0 + 2_000.0);
+    let away = app.terminal(&key);
+    assert!(away.exists, "the terminal disappeared with the connection: {away:?}");
+    assert!(!away.connected);
+    assert_eq!(away.title, title);
+    // A terminal the core really closed, while connected, is gone.
+    app.connect("demoair");
+    app.tick(T0 + 3_000.0);
+    app.close_terminal(&key).unwrap();
+    app.tick(T0 + 4_000.0);
+    assert!(!app.terminal(&key).exists);
+    // ...and stays gone when the host is away later: its last row is not
+    // kept for a terminal the host stopped listing.
+    app.disconnect("demoair");
+    app.tick(T0 + 5_000.0);
+    assert!(!app.terminal(&key).exists, "a closed terminal came back as disconnected");
+}
+
+#[test]
+fn a_host_from_the_old_store_never_prints_its_token() {
+    let old = regina_app::LegacyHost {
+        name: "Old".into(),
+        address: "studio.local:4433".into(),
+        cert_pin: MOCK_CERT.into(),
+        token: TOKEN.into(),
+        ..Default::default()
+    };
+    let shown = format!("{old:?}");
+    assert!(!shown.contains(TOKEN) && shown.contains("bytes"), "{shown}");
+    let mut app = AppCore::default();
+    app.load(None, None);
+    assert_eq!(app.import_legacy(&[old]), 1);
+    assert!(!app.diagnostics_report("").contains(TOKEN));
 }

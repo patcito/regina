@@ -8,16 +8,20 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, BackendError, BackendEvent};
+use crate::backend::{Backend, BackendError, BackendEvent, Op, TermStream};
 use crate::mock::{self, MockBackend};
 use crate::model::{
     AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, relative_time, short_cwd,
 };
 use crate::pairing::{self, PairingInfo};
-use crate::real::{RealBackend, UnboundClient};
+use crate::real::{RealBackend, UnlinkedClient};
 use crate::screen::Screen;
 
 const LOG_LINES: usize = 400;
+/// Attached terminals' frames held for a caller that has not taken them
+/// (`take_stream`). The app takes them after every tick; this only bounds a
+/// caller that never does.
+pub const MAX_STREAM: usize = 65_536;
 
 /// What the home screen shows.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -128,6 +132,9 @@ pub struct TerminalView {
     pub connected: bool,
     pub screen: Screen,
     pub echo_channel: bool,
+    /// A request to the core is in flight: `Attaching…`, `Closing…`, `Renaming…`,
+    /// or a failure's reason (the terminal screen shows it under the header).
+    pub pending: String,
 }
 
 /// One card of the switcher.
@@ -193,6 +200,49 @@ struct HostSecret {
     cert: String,
 }
 
+/// A paired host as a build before the integration stored it (one secret,
+/// full records: the transport's own store). Read once, at load, so an
+/// upgrade keeps every pairing; written nowhere.
+#[derive(Clone, PartialEq, Default)]
+pub struct LegacyHost {
+    pub name: String,
+    /// `host:port`.
+    pub address: String,
+    pub tcp_address: Option<String>,
+    pub cert_pin: String,
+    pub token: String,
+    pub core_id: Option<String>,
+}
+
+// Never the token, as `HostConfig` and `ClientHost` print it.
+impl std::fmt::Debug for LegacyHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyHost")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("tcp_address", &self.tcp_address)
+            .field("cert_pin", &self.cert_pin)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("core_id", &self.core_id)
+            .finish()
+    }
+}
+
+/// `host:port`, with an IPv6 literal in brackets, split into its parts.
+fn split_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    let e = endpoint.trim();
+    let (host, port) = if let Some(rest) = e.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        (host, rest.strip_prefix(':')?)
+    } else {
+        e.rsplit_once(':')?
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
 /// A pairing's outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairOutcome {
@@ -223,6 +273,8 @@ pub struct AppCore {
     /// Hosts the person disconnected: not dialled again until asked
     /// (Connect, Retry); a pull to refresh leaves them alone.
     held: BTreeSet<HostId>,
+    /// Shells being opened, by workspace id.
+    pending_create: BTreeSet<String>,
     /// Hosts whose connection dropped while Reconnect Automatically was off:
     /// held down too, but a pull to refresh dials them again.
     dropped: BTreeSet<HostId>,
@@ -234,6 +286,21 @@ pub struct AppCore {
     alert: Option<Alert>,
     alert_seq: u64,
     attached: BTreeMap<String, bool>,
+    /// Requests sent to the core and not answered yet, by terminal key.
+    pending_attach: BTreeSet<String>,
+    pending_close: BTreeSet<String>,
+    pending_rename: BTreeSet<String>,
+    /// A request's failure, by terminal key, until the next successful one.
+    failed: BTreeMap<String, String>,
+    /// The attached terminals' streams, in order, for the canvas's sessions
+    /// (`take_stream`).
+    stream: Vec<(String, TermStream)>,
+    /// The last row seen for a terminal key: what the terminal screen keeps
+    /// showing while the host is away (a reconnect, a lost network), instead
+    /// of claiming the session closed.
+    last_rows: BTreeMap<String, SessionRow>,
+    /// The last terminal a create made (`host~terminal`), once its answer came.
+    created: String,
     now: f64,
     /// The hosts file or the secrets changed and must be written.
     pub hosts_dirty: bool,
@@ -242,7 +309,7 @@ pub struct AppCore {
 
 impl Default for AppCore {
     fn default() -> Self {
-        Self::new(Box::new(RealBackend::new(UnboundClient)))
+        Self::new(Box::new(RealBackend::new(UnlinkedClient)))
     }
 }
 
@@ -257,6 +324,7 @@ impl AppCore {
             mock: MockBackend::new(),
             real,
             held: BTreeSet::new(),
+            pending_create: BTreeSet::new(),
             dropped: BTreeSet::new(),
             dialled: BTreeSet::new(),
             auto_reconnect: true,
@@ -264,6 +332,13 @@ impl AppCore {
             alert: None,
             alert_seq: 0,
             attached: BTreeMap::new(),
+            pending_attach: BTreeSet::new(),
+            pending_close: BTreeSet::new(),
+            pending_rename: BTreeSet::new(),
+            failed: BTreeMap::new(),
+            stream: Vec::new(),
+            last_rows: BTreeMap::new(),
+            created: String::new(),
             now: 0.0,
             hosts_dirty: false,
             secrets_dirty: false,
@@ -322,6 +397,44 @@ impl AppCore {
         serde_json::to_string(&file).expect("serializable")
     }
 
+    /// Takes hosts from the one store a build before the integration kept
+    /// (the transport's own `regina.hosts` secret, full `Host` records).
+    /// A host already paired by its address and port is left alone; every
+    /// other one is added, so an upgrade keeps what the person paired.
+    /// Answers how many were added.
+    pub fn import_legacy(&mut self, hosts: &[LegacyHost]) -> usize {
+        let mut added = 0;
+        for h in hosts {
+            let Some((address, port)) = split_endpoint(&h.address) else { continue };
+            if address.is_empty() || h.cert_pin.is_empty() || h.token.is_empty() {
+                continue;
+            }
+            if self.hosts.iter().any(|o| o.address.eq_ignore_ascii_case(&address) && o.port == port) {
+                continue;
+            }
+            let id = format!("h{}", self.next_id);
+            self.next_id += 1;
+            let name = if h.name.trim().is_empty() { address.clone() } else { h.name.trim().to_string() };
+            self.hosts.push(HostConfig {
+                id,
+                name,
+                address,
+                port,
+                cert_sha256: h.cert_pin.to_ascii_lowercase(),
+                token: h.token.clone(),
+                tcp_address: h.tcp_address.clone().unwrap_or_default(),
+                core_id: h.core_id.clone().unwrap_or_default(),
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.hosts_dirty = true;
+            self.secrets_dirty = true;
+            self.log(format!("kept {added} host(s) from the previous version"));
+        }
+        added
+    }
+
     /// Tokens and pins, for the platform's secret store.
     pub fn secrets(&self) -> String {
         let map: BTreeMap<&str, HostSecret> = self
@@ -336,6 +449,11 @@ impl AppCore {
 
     pub fn demo(&self) -> bool {
         self.demo
+    }
+
+    /// The backend in use: `mock` in Demo Mode, else the client's name.
+    pub fn kind(&self) -> &'static str {
+        self.backend().kind()
     }
 
     /// Switches between the mock and the real backend, hanging up the other.
@@ -558,11 +676,96 @@ impl AppCore {
                         self.backend_mut().disconnect(&host);
                         self.dropped.insert(host);
                     }
+                    if !state.is_connected() {
+                        // Attachments resume when the connection does.
+                        self.attached.clear();
+                    }
+                }
+                BackendEvent::Attached { key, echo_channel } => {
+                    let text = key.encode();
+                    self.pending_attach.remove(&text);
+                    self.failed.remove(&text);
+                    self.attached.insert(text, echo_channel);
+                }
+                BackendEvent::Created { key, workspace, .. } => {
+                    self.pending_create.remove(&workspace);
+                    self.created = key.encode();
+                    self.log(format!("opened {} in {workspace}", self.created));
+                }
+                BackendEvent::Failed { key, op, error } => {
+                    if let Some(key) = key {
+                        let text = key.encode();
+                        match op {
+                            Op::Attach => {
+                                self.pending_attach.remove(&text);
+                            }
+                            Op::Close => {
+                                self.pending_close.remove(&text);
+                            }
+                            Op::Rename => {
+                                self.pending_rename.remove(&text);
+                            }
+                            Op::Create => {}
+                        }
+                        self.log(format!("{} failed for {text}: {error}", op.word()));
+                        self.failed.insert(text, format!("Could not {}: {error}", op.word()));
+                    } else {
+                        self.pending_create.clear();
+                        self.log(format!("{} failed: {error}", op.word()));
+                    }
+                }
+                BackendEvent::Term { key, event } => {
+                    let text = key.encode();
+                    if matches!(event, TermStream::Closed { .. } | TermStream::Suspended) {
+                        self.attached.insert(text.clone(), false);
+                    }
+                    self.stream.push((text, event));
                 }
                 BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),
                 _ => {}
             }
         }
+        // Every frame is kept until `take_stream`: a dropped `Output` is a
+        // screen the VT engine never draws right again, and a dropped
+        // `PtyState` an acknowledgement echo prediction waits for. The data
+        // crate takes them after every tick (and the network stops crediting
+        // the core past MAX_QUEUED_OUTPUT while nothing drains it); the cap is
+        // a guard for a caller that never takes them, not flow control.
+        if self.stream.len() > MAX_STREAM {
+            let cut = self.stream.len() - MAX_STREAM;
+            self.stream.drain(..cut);
+            self.log(format!("dropped {cut} terminal frames nobody took"));
+        }
+        // What each terminal last looked like, for the screen to keep while a
+        // host is away. A connected host's list is the truth: a terminal it
+        // no longer lists is gone, and must not come back as "disconnected"
+        // the next time the host is away.
+        for h in self.all_configs() {
+            if !self.backend().state(&h.id).is_connected() {
+                continue;
+            }
+            let prefix = TerminalKey::new(h.id.clone(), "").encode();
+            let mut seen = BTreeSet::new();
+            for w in self.backend().workspaces(&h.id) {
+                for t in &w.terminals {
+                    let row = self.row(&h, &w.name, t, now);
+                    seen.insert(row.key.clone());
+                    self.last_rows.insert(row.key.clone(), row);
+                }
+            }
+            self.last_rows.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
+        }
+    }
+
+    /// The attached terminals' stream since the last call, in order. The data
+    /// crate feeds these to the canvas's sessions (`data/src/terminal.rs`).
+    pub fn take_stream(&mut self) -> Vec<(String, TermStream)> {
+        std::mem::take(&mut self.stream)
+    }
+
+    /// The terminal a create made, once its answer came (`host~terminal`).
+    pub fn created(&self) -> &str {
+        &self.created
     }
 
     fn raise(&mut self, key: &TerminalKey, to: Status) {
@@ -762,9 +965,11 @@ impl AppCore {
             connected: false,
             screen: Screen::default(),
             echo_channel: false,
+            pending: String::new(),
         };
         let Some(key) = TerminalKey::decode(key_text) else { return missing(key_text) };
         let connected = self.backend().state(&key.host).is_connected();
+        let pending = self.pending_of(key_text);
         match self.find_row(&key) {
             Some((row, _)) => TerminalView {
                 key: key_text.to_string(),
@@ -778,14 +983,62 @@ impl AppCore {
                 connected,
                 screen: self.backend().screen(&key).unwrap_or_default(),
                 echo_channel: *self.attached.get(key_text).unwrap_or(&false),
+                pending,
             },
             None => {
+                // Not in the list. A host that is away (reconnecting, a lost
+                // network) has no list at all: keep showing what it last said,
+                // as the contract's "Disconnected: showing the last screen"
+                // does, rather than claiming the session closed.
+                if !connected {
+                    if let Some(row) = self.last_rows.get(key_text) {
+                        return TerminalView {
+                            key: key_text.to_string(),
+                            exists: true,
+                            title: row.title.clone(),
+                            cwd: row.cwd.clone(),
+                            workspace: row.workspace.clone(),
+                            host_name: row.host_name.clone(),
+                            app: row.app,
+                            status: row.status,
+                            connected,
+                            screen: self.backend().screen(&key).unwrap_or_default(),
+                            echo_channel: *self.attached.get(key_text).unwrap_or(&false),
+                            pending,
+                        };
+                    }
+                }
                 let mut v = missing(key_text);
                 v.connected = connected;
                 v.host_name = self.config(&key.host).map(|h| h.name).unwrap_or_default();
+                v.pending = pending;
                 v
             }
         }
+    }
+
+    /// What the terminal screen says about a request in flight, or the last
+    /// one that failed.
+    fn pending_of(&self, key_text: &str) -> String {
+        if self.pending_attach.contains(key_text) {
+            "Attaching…".into()
+        } else if self.pending_close.contains(key_text) {
+            "Closing…".into()
+        } else if self.pending_rename.contains(key_text) {
+            "Renaming…".into()
+        } else {
+            self.failed.get(key_text).cloned().unwrap_or_default()
+        }
+    }
+
+    /// Whether `id` names a host the person paired (not one of Demo Mode's).
+    pub fn is_paired(&self, id: &str) -> bool {
+        self.hosts.iter().any(|h| h.id == id)
+    }
+
+    /// The number of shells being opened right now.
+    pub fn creating(&self) -> usize {
+        self.pending_create.len()
     }
 
     pub fn switcher(&self, host: &str) -> SwitcherView {
@@ -892,7 +1145,13 @@ impl AppCore {
     pub fn attach(&mut self, key_text: &str, cols: u16, rows: u16) -> Result<(), BackendError> {
         let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
         let a = self.backend_mut().attach(&key, cols, rows)?;
-        self.attached.insert(key_text.to_string(), a.echo_channel);
+        self.failed.remove(key_text);
+        if a.pending {
+            self.pending_attach.insert(key_text.to_string());
+        } else {
+            self.pending_attach.remove(key_text);
+            self.attached.insert(key_text.to_string(), a.echo_channel);
+        }
         Ok(())
     }
 
@@ -901,6 +1160,7 @@ impl AppCore {
             self.backend_mut().detach(&key);
         }
         self.attached.remove(key_text);
+        self.pending_attach.remove(key_text);
     }
 
     pub fn send_input(&mut self, key_text: &str, bytes: &[u8]) -> Result<u64, BackendError> {
@@ -919,28 +1179,36 @@ impl AppCore {
         if title.chars().count() > 80 {
             return Err(BackendError::Refused("Keep the name under 80 characters.".into()));
         }
-        self.backend_mut().rename_terminal(&key, title)
+        self.backend_mut().rename_terminal(&key, title)?;
+        self.pending_rename.insert(key_text.to_string());
+        Ok(())
     }
 
     pub fn close_terminal(&mut self, key_text: &str) -> Result<(), BackendError> {
         let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
         self.detach(key_text);
-        self.backend_mut().close_terminal(&key)
+        self.backend_mut().close_terminal(&key)?;
+        self.pending_close.insert(key_text.to_string());
+        Ok(())
     }
 
-    /// Opens a shell in `workspace_key` (`host~workspace`), or in the host's first workspace.
-    pub fn new_terminal(&mut self, host: &str, workspace_key: &str) -> Result<String, BackendError> {
+    /// Requests that a shell be opened in `workspace_key` (`host~workspace`),
+    /// or in the host's first workspace; the new terminal's key arrives as
+    /// [`AppCore::created`] once the core answers.
+    pub fn new_terminal(&mut self, host: &str, workspace_key: &str) -> Result<(), BackendError> {
+        // A workspace named by a section, else the host's first, else none at
+        // all (the core opens a shell in its default folder).
         let ws = match TerminalKey::decode(workspace_key) {
             Some(k) if k.host == host => k.terminal,
-            _ => self
-                .backend()
-                .workspaces(host)
-                .first()
-                .map(|w| w.id.clone())
-                .ok_or_else(|| BackendError::NotFound("a workspace on this host".into()))?,
+            _ => self.backend().workspaces(host).first().map(|w| w.id.clone()).unwrap_or_default(),
         };
         let now = self.now;
-        self.backend_mut().create_terminal(host, &ws, now).map(|k| k.encode())
+        if self.pending_create.contains(&ws) {
+            return Ok(());
+        }
+        self.backend_mut().create_terminal(host, &ws, now)?;
+        self.pending_create.insert(ws);
+        Ok(())
     }
 
     /// Every terminal key on a host, in order (the switcher's pages).

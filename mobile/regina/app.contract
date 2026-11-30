@@ -23,19 +23,6 @@ use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, Camera
 use showNotification, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
 use TerminalCanvas, Span, Line, TermFrame from "./terminal.contract"
 
-use NetState, NetHost, NetWorkspace, NetSession, NetReply from "./net.contract"
-
-// net.rs's live terminal record (reginaScreen): Lane A's network module stays
-// compiled and answerable beside AppCore until the integration step joins them.
-shape Screen
-  engine: string
-  cols: number
-  rows: number
-  background: string
-  cursorCol: number
-  cursorRow: number
-  lines: Line[]
-
 routes nav
   home "/"
     terminal "/terminal/:id"
@@ -100,6 +87,8 @@ shape Home
   alertTitle: string
   alertBody: string
   alertUrl: string
+  // The last terminal a New Session made (`host~terminal`), once the core answered.
+  created: string
 
 shape HostRow
   id: string
@@ -125,6 +114,8 @@ shape Term
   chip: string
   connected: bool
   echo: bool
+  // A request to the core in flight ("Attaching…") or the last one that failed.
+  pending: string
   background: string
   foreground: string
   cursor: string
@@ -266,6 +257,8 @@ component Regina
   state renameDraft = ""
   state hostDraft = ""
   state notifiedSeq = 0
+  // The New Session answer last opened (the core answers a create later).
+  state openedCreated = ""
   // The terminal's input field holds a zero-width sentinel between edits
   // (data/src/terminal.rs, regina-terminal's field.rs): every key the soft
   // keyboard types is an edit of it, Backspace included.
@@ -288,7 +281,7 @@ component Regina
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="") transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="") transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
@@ -313,7 +306,6 @@ component Regina
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
-  mutation attached as shape Reply
   mutation exported as shape Reply then afterExport
   mutation cleared as shape Reply refreshes logLines
   mutation asked as shape NotificationStatus refreshes permission
@@ -323,6 +315,7 @@ component Regina
   derive current = top(nav)
   derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
   derive openLink = match termSent { case some(r) => r.open, case none => "" }
+  derive fieldReset = match termSent { case some(r) => r.reset, case none => "" }
   // The accessory bar's latches: the frame's on a phone, the last reply's where
   // no frame is drawn (the headless Linux host).
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
@@ -458,8 +451,16 @@ component Regina
   action afterCreate
     if replyId(created) != ""
       openTerminal(replyId(created))
-    else
+    else if reply(created) != ""
       toast = reply(created)
+  // The core answers a create later (the request is asynchronous): the new
+  // shell opens when its key arrives, as it did when the answer was at once.
+  task openNew when home.created != "" and home.created != openedCreated key=home.created
+    after(1, openCreated)
+  action openCreated
+    if home.created != openedCreated
+      openedCreated = home.created
+      openTerminal(home.created)
   action connectHost(id: string)
     send connected = connectHost(id, demoMode)
   action disconnectHost(id: string)
@@ -580,10 +581,8 @@ component Regina
       activeHost = ""
 
   // ---- terminal ----
-  task attach when termKey != "" and term.exists and term.connected key=termKey
-    after(1, attachTerm)
-  action attachTerm
-    send attached = attachTerminal(termKey, 80, 24, demoMode)
+  // The attachment is the data crate's (data/src/terminal.rs): the canvas
+  // reports its size in its first message, and the session attaches at it.
   // The canvas, the field and the accessory bar all go to the terminal's
   // session (data/src/terminal.rs), which encodes keys for the terminal's
   // modes and hands them to AppCore; each send answers the new frame.
@@ -591,8 +590,13 @@ component Regina
     if t.startsWith("font ")
       fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
     send termSent = terminalMessage(termKey, t)
+  // The field is written back after each answer (`afterTerm`), with the
+  // sentinel the session asks for: Exact drops a value that does not answer
+  // the field's newest edit, and the session tells which one the field holds
+  // by the sentinel in it (regina-terminal's field.rs). A composition stays.
   action fieldEdited(v: string, e: InputEvent)
-    field = e.isComposing ? v : "\u{200B}"
+    if e.isComposing
+      field = v
     send termSent = terminalField(termKey, v, e.isComposing)
   action fieldKey(k: string, e: KeyboardEvent)
     // Keys that type no text of their own (Enter, Backspace, arrows, Escape,
@@ -603,7 +607,6 @@ component Regina
       preventDefault()
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
   action submitted
-    field = "\u{200B}"
     send termSent = terminalKey(termKey, "Enter", "Enter", false, false, false, false)
   action pasted(e: ClipboardEvent)
     preventDefault()
@@ -615,6 +618,8 @@ component Regina
     if keyHaptics
       haptic("impact-light")
   action afterTerm
+    if fieldReset != ""
+      field = fieldReset
     if openLink != ""
       openURL(openLink)
   action copySelection
@@ -822,17 +827,23 @@ component Regina
               TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
               if not term.connected
                 text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
-              column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
-                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
-                row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+              if term.pending != ""
+                text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
+              // The field and the keys share one line where the window is wide
+              // (landscape: the keyboard leaves the canvas little height, and
+              // a second line for the keys took the rest), and stack on a phone
+              // held upright. The canvas keeps a few rows whatever happens.
+              row flex-wrap="wrap" align-items="center" justify-content="center" gap=8 padding="6px 12px" padding-bottom="calc(6px + var(--exact-safe-area-inset-bottom))"
+                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" flex="1 1 360px" min-width=0 testId="terminal-input"
+                row role="group" aria-label="Keys" gap=6 flex-shrink=0 padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
                   for k in accessoryKeys key=k
                     if keySymbol(k) != ""
-                      button press=key(k) aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
+                      button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
                         image keySymbol(k) color="-exact-label"
                     else
-                      button press=key(k) aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
+                      button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
                         text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
-                  button popovertarget="more-keys" aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
+                  button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
                     image "symbol:add" color="-exact-label"
         if e.name == "switcher"
           column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="-exact-background" testId="route-switcher"
@@ -1293,7 +1304,7 @@ component Regina
           text "Close Session"
       column id="more-keys" popover="auto" role="menu" aria-label="More Keys"
         for k in ["home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"] key=k
-          button press=key(k) popovertarget="more-keys" popovertargetaction="hide" testId=`more-${k}`
+          button press=key(k) retainFocus=true popovertarget="more-keys" popovertargetaction="hide" testId=`more-${k}`
             text (k.startsWith("f") and k.length <= 3 ? k.toUpperCase() : keyLabel(k))
       column id="switcher-menu" popover="auto" role="menu"
         button press=newSession(sw.host, "") popovertarget="switcher-menu" popovertargetaction="hide" testId="smenu-new"

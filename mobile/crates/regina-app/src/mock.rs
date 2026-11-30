@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo};
+use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo, TermStream};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, Terminal, TerminalKey, Transport, Workspace};
 use crate::screen::{Run, Screen};
 
@@ -604,6 +604,7 @@ impl Backend for MockBackend {
             version: "rgn 0.1.26".into(),
             features: vec!["regina_echo".into(), "pty_state".into(), "input_ack".into()],
             machine: h.config.name.clone(),
+            core_id: "c0ffee".into(),
             home: HOME.into(),
             cert_sha256: MOCK_CERT.into(),
         })
@@ -638,7 +639,7 @@ impl Backend for MockBackend {
         if !h.attached.contains(&key.terminal) {
             h.attached.push(key.terminal.clone());
         }
-        Ok(Attached { key: key.clone(), cols: cols.max(2), rows: rows.max(2), echo_channel: true })
+        Ok(Attached::ready(key.clone(), cols.max(2), rows.max(2), true))
     }
 
     fn detach(&mut self, key: &TerminalKey) {
@@ -674,7 +675,7 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    fn create_terminal(&mut self, host: &str, workspace: &str, now_ms: f64) -> Result<TerminalKey, BackendError> {
+    fn create_terminal(&mut self, host: &str, workspace: &str, now_ms: f64) -> Result<(), BackendError> {
         let id = self.next_id;
         let h = self.hosts.get_mut(host).ok_or_else(|| BackendError::NotConnected(host.into()))?;
         if !h.state.is_connected() {
@@ -710,7 +711,8 @@ impl Backend for MockBackend {
             },
         ));
         self.events.push(BackendEvent::Topology { host: host.into() });
-        Ok(TerminalKey::new(host, tid))
+        self.events.push(BackendEvent::Created { host: host.into(), workspace: workspace.into(), key: TerminalKey::new(host, tid) });
+        Ok(())
     }
 
     fn close_terminal(&mut self, key: &TerminalKey) -> Result<(), BackendError> {
@@ -761,10 +763,12 @@ impl Backend for MockBackend {
                     ),
                     Behavior::Healthy | Behavior::Flaky if elapsed >= CONNECT_MS => {
                         if !pin.is_empty() && pin != MOCK_CERT {
+                            // A host the person paired, seen through Demo
+                            // Mode's simulated core (BUG-04): say why.
                             self.set_state(
                                 &id,
                                 ConnectionState::Failed {
-                                    reason: "The host's certificate does not match the pinned fingerprint".into(),
+                                    reason: "Demo Mode: the simulated host's certificate does not match the pinned fingerprint. Turn Demo Mode off to connect to this host.".into(),
                                 },
                             );
                         } else {
@@ -811,10 +815,13 @@ impl Backend for MockBackend {
                     }
                 }
                 if h.seq > h.acked {
-                    let seq = h.seq;
-                    h.acked = seq;
+                    let acked = h.seq;
+                    h.acked = acked;
                     for a in h.attached.clone() {
-                        self.events.push(BackendEvent::InputAck { key: TerminalKey::new(id.clone(), a), seq });
+                        self.events.push(BackendEvent::Term {
+                            key: TerminalKey::new(id.clone(), a),
+                            event: TermStream::PtyState { echo: true, icanon: true, ack_seq: acked },
+                        });
                     }
                 }
                 for (tid, from, to) in changes {
