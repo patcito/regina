@@ -1,6 +1,6 @@
 # Maintainer: Patrick Aljord <patcito@gmail.com>
 pkgname=regina-app
-pkgver=0.1.27
+pkgver=0.1.28
 pkgrel=1
 pkgdesc="Regina desktop terminal and coding-agent workspace (herdr-app)"
 arch=('x86_64')
