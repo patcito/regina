@@ -1,19 +1,18 @@
 # Regina mobile (iOS and Android)
 
-Status: **phase 1 in progress.** Phase 0 laid the foundation (libghostty-vt
-for the phones, the Exact app scaffold, the release pipeline). In phase 1
-every screen of `DESIGN.md` is built (Lane C, [The screens](#the-screens-phase-1-lane-c))
-and driven by tests on Exact's headless Linux host, over a mock backend (Demo
-Mode); the terminal lane (Lane B) adds the terminal itself: the model, the GPU
-canvas, input and echo prediction shared with the desktop
-([The terminal](#the-terminal)); the transport lane (Lane A) adds the client
-that pairs with a host and talks to herdr-core
-([Talking to herdr-core](#talking-to-herdr-core-regina-client)). The
-screens' backend is not bound to that client yet
-([Integration points](#integration-points)).
-**Neither app has been launched on a phone, an emulator or a simulator**:
-what they show on a device is unverified; everything below that says
-"tested" ran on the build machine.
+Status: **phase 2 in progress (integration, and first runs on an Android
+emulator and an iOS simulator).** Phase 0 laid the foundation
+(libghostty-vt for the phones, the Exact app scaffold, the release pipeline)
+and phase 1 built every screen of `DESIGN.md`, the terminal (model, GPU
+canvas, input, echo prediction shared with the desktop) and the client that
+pairs with a host and talks to herdr-core. Phase 2 binds the screens' backend
+and the terminal canvas to that client ([The integration](#the-integration-phase-2)),
+keeps one host store, and was run on a real Android 14 emulator (QR-less deep
+link pairing, QUIC and the TCP+TLS fallback, a live shell, rotation,
+reconnect after a core restart, screenshots) and on an EAS iOS simulator
+(the screens, Demo Mode, Settings). What was not verified is listed at the
+end of [The integration](#the-integration-phase-2); the bug reports from
+those runs are in the phase 2 report, not here.
 
 ```
 mobile/
@@ -24,7 +23,7 @@ mobile/
     tools/             make-icons.mjs, screenshots.sh
   crates/regina-app/ the app's state: the Backend seam, the mock, the regina-client
                      adapter, pairing, settings, themes (no UI, plain cargo test)
-  regina/net.contract    the network's shapes (hosts, workspaces, sessions, replies)
+  regina/data/src/wire.rs   the screens' client and the canvas's links over regina-client
   crates/regina-vt/  libghostty-vt's render state over the shared ghostty-vt binding: VT bytes in, a grid out
   crates/regina-frame/     the frame the canvas draws, its codec, canvas messages, themes, gestures (no libghostty)
   crates/regina-terminal/  one attached terminal: stream in, frame out, keys/touches/pastes back, echo prediction
@@ -277,40 +276,35 @@ camera, and if it was seen, set a new `quic_auth_token` in config.toml,
 needs the new code). There is no per-device revocation: all devices share the
 one token.
 
-### The Exact data crate's network module
+### The Exact data crate and the network
 
-`regina/data/src/net.rs` puts regina-client in the app. Exact's own network
-requests are HTTP and WebSocket only, so the data crate runs the client's
-threads itself (UDP and TCP sockets, which iOS and Android allow) and tells
-the view about changes with Exact topics announced from those threads
-(`Native::changed`; `store.observe_topic` in the answers that read them):
+`regina/data` puts regina-client in the app. Exact's own network requests are
+HTTP and WebSocket only, so the data crate runs the client's threads itself
+(UDP and TCP sockets, which iOS and Android allow) and tells the view about
+changes with Exact topics announced from those threads (`Native::changed`);
+the answers that read them observe the topic (`store.observe_topic`), so
+output and connection changes repaint at once, not only on the one-second
+tick:
 
-- `reginaNet()` → `NetState` (net.contract): every paired host with its
-  state (`connecting`, `connected`, `reconnecting`, `failed`, ...),
-  transport, version, echo support, RTT and its workspaces and sessions
-  (title, cwd, foreground program, status, message, last activity, size).
-  Watches `regina.net`.
-- `reginaScreen(id, cols, rows)` → `Screen`: a live terminal; the first ask
-  attaches, a new size resizes, output is fed to libghostty-vt (regina-vt)
-  and drawn as styled runs. Watches `regina.screen`.
-- Mutations (`NetReply`): `reginaPair(uri)` (reads the code, keeps the
-  host, connects), `reginaAddHost`, `reginaForget`,
-  `reginaReconnect`, `reginaInput(id, text)` (value: the input sequence),
-  `reginaKeys(id, bytes)`, `reginaResize`, `reginaCreate(host, workspace)`,
-  `reginaClose`, `reginaRename`.
-- Paired hosts (tokens included) are one secret, `regina.hosts`
-  (`secret.keep`: Keychain on iOS, Keystore-wrapped files on Android).
-- The bake runs on the build machine with no host and no secret store, so
-  these sources answer `DeferredAtBake` there: nothing network-shaped is
-  compiled into the plan, and the device asks at boot.
-  `REGINA_NET_ON_HOST=1` lets a desktop development run answer them.
+- `data/src/wire.rs` is the screens' `ClientPort` over
+  `regina_client::port::Network` (dial, hang up, request, drain) and the
+  canvas's `WireLink`s, one per attached terminal; it maps the client's
+  records into `regina_app::model`.
+- The screens' own sources (`home`, `hosts`, `terminal`, `switcher`,
+  `diagnostics`, `logs`, and the mutations `pairPayload`/`pairManual`,
+  `newSession`, `closeSession`, `renameSession`, ...) answer from AppCore, so
+  a paired host's workspaces, sessions, statuses and metadata come from the
+  real client, and Demo Mode from the mock.
+- The terminal canvas asks `terminalFrame(key, now)` (topic
+  `regina.screen`), which also advances the clock: what the connections
+  gathered since the last ask is fed to the sessions and the new frame is
+  drawn.
+- The bake runs on the build machine with no host and no secret store, so the
+  frame answers `DeferredAtBake` there and nothing network-shaped is
+  compiled into the plan; the device asks at boot. `REGINA_NET_ON_HOST=1`
+  lets a desktop development run answer it (the real-core integration test
+  runs that way).
 
-For the screens (Lane C): `app.contract` uses net.contract's shapes and
-declares `resource net = reginaNet()` and `mutation netReply`; a screen reads
-`net.hosts` and sends `send netReply = reginaInput(id, text)`. The app state
-crate's `ClientPort` maps one to one onto `regina_client::port::Network`
-(dial, hang_up, request, drain), and its `Dial` carries a `Host`'s address,
-pin and token (add the TCP fallback address to it).
 
 Verified here (`mobile/tests/run.sh client`, `netem`): against a real
 herdr-core built from this checkout and started with scratch state, the
@@ -621,46 +615,54 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
 | copy, permissions | `strings/en.json` purpose strings for `device.camera`, `device.notifications` | |
 | terminal drawing | `terminal.contract`: the GPU module (`gpu/`, Lane B's canvas) on a phone, text rows where no frame is drawn | Contract text runs alone (no selection, scrollback or prediction overlay) |
 
-### Integration points
+### The integration (phase 2)
 
-- **regina-client (Lane A).** `crates/regina-app/src/real.rs` reaches the
-  client only through `ClientPort` (`open(ClientHost) -> RemotePort`),
-  `RemotePort` and `AttachPort`, which mirror `regina_client::Remote`,
-  `Attachment`, `Host`, `ConnectionState` and `TermEvent`. Binding it:
-  add the crate to `regina/data/Cargo.toml`, write one `impl ClientPort` that
-  opens a `Remote` per host and maps `TerminalInfo` (`foreground` → program,
-  `status`: `Working` → Running, `Blocked`, `Done`/`Error` → Done, else
-  Idle) and `Workspace` into `regina_app::model`, and pass it to
-  `AppCore::new` in `Regina::default`. Until then the app links
-  `UnboundClient`: a real host fails with "This build has no network
-  transport yet", and Demo Mode works. Every `ClientHost` has a `cert_pin`
-  and, when the code names one, the `core_id`.
-  Not bound in this PR, on purpose: `RemotePort` answers attach, create,
-  close and rename synchronously, while `regina_client::port::Network` (what
-  the data crate is meant to bind, so the UI thread never waits on the core)
-  answers them as numbered replies drained later; and the data crate now
-  holds two host stores, AppCore's (`app:/data/hosts.json` plus the
-  `regina-hosts` secret) and Lane A's `net.rs` (the `regina.hosts` secret,
-  its `regina*` sources, kept compiled and answerable). The integration step
-  makes `RemotePort` request/reply over `Network`, keeps one host store, and
-  drops the other. `Remote` (`regina_client::Client`) does map field for
-  field, but its calls block for up to their timeout.
-- **The terminal canvas (Lane B).** `regina/terminal.contract`'s
-  `TerminalCanvas` keeps the props the terminal screen and the theme preview
-  use (terminal key, styled lines, colours, cursor, font family, size, line
-  height, cursor shape and blink, echo prediction and its underline) and
-  adds `frame` and `onMessage`: with a frame (`terminalFrame(termKey, now)`,
-  answered on a phone and asked again on every tick) it is the GPU canvas,
-  without one (the theme preview, the headless Linux host, the bake) the
-  text rows. The input field, the accessory bar, Paste and Copy (the
-  selection) go to `terminalField`, `terminalKey`, `terminalAccessory`,
-  `terminalPaste`; Ctrl follows "Ctrl Releases After One Key" and the
-  field's Alt "Option Sends Alt". The data crate's `sendText` and `sendKey`
-  (through `regina_app::keys`) still answer, and no screen sends them. Not
-  joined yet: the canvas's theme is regina-terminal's (graphite by default),
-  not Settings › Themes; the font family, cursor shape and blink, and the
-  echo prediction settings do not reach the session (`terminal::set_settings`
-  is there for them).
+- **One host store.** AppCore's: the host list in `app:/data/hosts.json`
+  (names, addresses, order, the TCP fallback, the core id) and tokens and
+  certificate pins in one secret, `regina-hosts` (the iOS Keychain, Android's
+  Keystore-wrapped files). The transport's own `regina.hosts` secret, which a
+  build before the integration kept, is read once at load, folded in
+  (`AppCore::import_legacy`) and forgotten; `data/src/net.rs` and
+  `net.contract` are gone.
+- **The screens' backend is the real client.** `crates/regina-app/src/real.rs`
+  reaches the network through `ClientPort`, whose shape is
+  `regina_client::port::Network` exactly: `dial`/`hang_up`/`reconnect`,
+  `state`, `workspaces`, `request` (numbered), and `take` (one drain of
+  state, lists, replies and every attachment's stream). `data/src/wire.rs`
+  implements it over `Network`, maps `Workspace`/`TerminalInfo` into
+  `regina_app::model` (`foreground` → program, `Working` → Running,
+  `Blocked`/`Done`/`Error` → Blocked/Done/Idle) and builds the canvas's links.
+  The UI thread never waits for the core: attach, create, close and rename
+  are requests whose outcome arrives as `BackendEvent::Attached`,
+  `Created` or `Failed`, and the terminal screen shows "Attaching…" until it
+  does. A dial that has not reached the hello is reported as connecting, not
+  offline (reporting it offline made the app dial again and restart the
+  connection it was waiting on).
+- **The terminal canvas is the stream's one consumer.**
+  `TerminalCanvas`'s session attaches at the size the canvas reports, never
+  at a guess: `data/src/terminal.rs` keeps the session and its link
+  (`WireLink`, a `regina-terminal::Link` over the network's requests for that
+  attachment), waits for the canvas's first `size` message, and attaches;
+  every later `size` is the PTY's resize (rotation included). The attach
+  stream's `TermEvent`s are the session's `StreamEvent`s (`Output` → `Data`,
+  `PtyState` through `StreamEvent::pty_state`, `Ready`/`History`/
+  `HistoryEnd`, `Resized`, `Suspended` → `Lost`, `Resumed`, `Closed`), so
+  echo prediction runs where the core has `regina_echo`, and typing, pastes,
+  accessory keys, touches and the viewer's automatic replies go back through
+  the same attachment. A Demo Mode terminal is still mirrored from AppCore.
+- **Pairing** is the code `rgn pair` prints: the QR scanner, a `regina://pair`
+  link and the manual form all end in `regina_client::pairing::parse`
+  (`WireParser`), the pin is required, and the token and pin go to the one
+  secret.
+- **What a host looks like when it is away.** A connection that dropped (a
+  lost network, a core restart) keeps the terminal screen's last row and
+  canvas, with "Disconnected: showing the last screen"; only a terminal the
+  core says is gone shows "Session Closed". `AppCore` remembers each
+  terminal's last row for that.
+- **The terminal canvas's other gaps.** The canvas's theme is still
+  regina-terminal's (graphite), not Settings › Themes; the font family,
+  cursor shape and blink, and the echo-prediction settings do not reach the
+  session (`terminal::set_settings` is there for them).
 
 ### Tests and screenshots
 
