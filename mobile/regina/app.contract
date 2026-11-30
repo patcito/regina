@@ -829,13 +829,11 @@ component Regina
                 text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
               if term.pending != ""
                 text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
-              // The field and the keys share one line where the window is wide
-              // (landscape: the keyboard leaves the canvas little height, and
-              // a second line for the keys took the rest), and stack on a phone
-              // held upright. The canvas keeps a few rows whatever happens.
-              row flex-wrap="wrap" align-items="center" justify-content="center" gap=8 padding="6px 12px" padding-bottom="calc(6px + var(--exact-safe-area-inset-bottom))"
-                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" flex="1 1 360px" min-width=0 testId="terminal-input"
-                row role="group" aria-label="Keys" gap=6 flex-shrink=0 padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+              // The app is portrait only (app.json `orientation`): the field
+              // and, under it, the keys stack below the canvas.
+              column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
+                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
+                row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
                   for k in accessoryKeys key=k
                     if keySymbol(k) != ""
                       button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
