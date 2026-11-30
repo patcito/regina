@@ -167,6 +167,8 @@ pub struct Conn {
     pub(crate) peer_addr: std::sync::OnceLock<std::net::SocketAddr>,
     /// The client a direct (QUIC/TCP) connection authenticated as with its own key.
     pub(crate) client: std::sync::OnceLock<crate::api::DirectClient>,
+    /// It authenticated with a pairing secret (its digest): it may only redeem it.
+    pub(crate) pairing: std::sync::OnceLock<[u8; 32]>,
     /// Forwarded TCP connections on it, by channel (`forward.rs`).
     pub tunnels: std::sync::Mutex<std::collections::HashMap<u32, crate::forward::Tunnel>>,
 }

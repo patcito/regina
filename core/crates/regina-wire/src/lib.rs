@@ -10,6 +10,7 @@ pub mod auth;
 pub mod datagram;
 pub mod frame;
 pub mod hello;
+pub mod pairing;
 pub mod pin;
 pub mod quic;
 pub mod retransmit;

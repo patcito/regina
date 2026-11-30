@@ -325,7 +325,7 @@ impl TcpTlsServer {
                     tokio::spawn(async move {
                         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
                             let mut stream = accept_tls_stream(tcp, cfg).await?;
-                            match cert::read_and_verify_auth_preamble(&mut stream, &auth).await {
+                            match cert::read_and_check_auth_preamble(&mut stream, &auth).await {
                                 Ok(client) => Ok((stream, client)),
                                 Err(e) => {
                                     let _ = stream.shutdown().await;
@@ -340,12 +340,14 @@ impl TcpTlsServer {
                                 let wire_conn = Arc::new(Conn::default());
                                 let _ = wire_conn.arrived.set(("tls".into(), peer.to_string()));
                                 let _ = wire_conn.peer_addr.set(peer);
-                                if let Some(client) = client {
-                                    let name = &client.name;
+                                if let crate::pairing::Verified::Client(c) | crate::pairing::Verified::Device(c) =
+                                    &client
+                                {
+                                    let name = &c.name;
                                     let _ =
                                         writeln!(io::stderr(), "core: tcp-tls client {name:?} connected from {peer}");
-                                    let _ = wire_conn.client.set(client);
                                 }
+                                auth.admit(client, &wire_conn);
                                 if let Err(e) =
                                     crate::server::serve_framed_io(core, wire_conn, read, write, false).await
                                 {

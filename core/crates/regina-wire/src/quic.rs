@@ -7,12 +7,18 @@ use std::time::Duration;
 /// Tailscale-friendly QUIC transport configuration (1200B MTU, no PMTU probing,
 /// 5s keepalive, 30s idle timeout, 64 KiB datagram receive buffer).
 pub fn transport_config() -> Arc<quinn::TransportConfig> {
+    transport_config_with(Duration::from_secs(5), Duration::from_secs(30))
+}
+
+/// The same with another keepalive and idle timeout (a phone notices a dead
+/// path sooner). The idle timeout in effect is the smaller of both ends'.
+pub fn transport_config_with(keep_alive: Duration, idle: Duration) -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.initial_mtu(1200);
     cfg.min_mtu(1200);
     cfg.mtu_discovery_config(None);
-    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
-    cfg.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("valid idle timeout")));
+    cfg.keep_alive_interval(Some(keep_alive));
+    cfg.max_idle_timeout(Some(idle.try_into().expect("valid idle timeout")));
     cfg.datagram_receive_buffer_size(Some(65536));
     Arc::new(cfg)
 }

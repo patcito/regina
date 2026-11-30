@@ -135,7 +135,11 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
                 for warning in warnings {
                     let _ = writeln!(io::stderr(), "core: {warning}");
                 }
-                Some(Arc::new(auth))
+                Some(Arc::new(auth.with_devices(core.devices.clone())))
+            }
+            // Paired devices are keys too: enough to listen for them alone.
+            Err(_) if !core.devices.is_empty() => {
+                Some(Arc::new(crate::quic::cert::Auth::devices_only(core.devices.clone())))
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "core: refusing to bind remote listeners: {e}");
@@ -154,6 +158,7 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
                         let advertised = server.local_addr().to_string();
                         let sha = server.cert_sha256().to_string();
                         *core.quic_info.lock().unwrap_or_else(|p| p.into_inner()) = Some((advertised, sha));
+                        *core.quic_endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(server.endpoint().clone());
                         tokio::spawn(server.run(core.clone()));
                     }
                     Err(e) => {
@@ -177,6 +182,8 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
             match listen.parse::<std::net::SocketAddr>() {
                 Ok(addr) => match crate::quic::tcp::TcpTlsServer::bind(addr, &core.paths.state, token.clone()).await {
                     Ok(server) => {
+                        let bound = (server.local_addr().to_string(), server.cert_sha256().to_string());
+                        *core.tcp_info.lock().unwrap_or_else(|p| p.into_inner()) = Some(bound);
                         tokio::spawn(server.run(core.clone()));
                     }
                     Err(e) => {
@@ -198,6 +205,13 @@ async fn bind_remote_listeners(core: &Arc<Core>, settings: &crate::config::Confi
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
+    // Tell QUIC clients the core is going, so they reconnect now instead of
+    // after the idle timeout (a new process cannot answer the old connections).
+    let endpoint = core.quic_endpoint.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0u32.into(), b"core stopping");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), endpoint.wait_idle()).await;
+    }
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         core.handover().await?;
     }

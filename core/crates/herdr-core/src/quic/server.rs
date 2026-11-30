@@ -94,7 +94,7 @@ async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection, keys: A
         let accept_and_auth = async {
             let (send, mut recv) =
                 quic_conn.accept_bi().await.map_err(|e| io::Error::other(format!("quic accept_bi: {e}")))?;
-            let client = cert::read_and_verify_auth_preamble(&mut recv, &keys).await?;
+            let client = cert::read_and_check_auth_preamble(&mut recv, &keys).await?;
             Ok::<_, io::Error>((send, recv, client))
         };
         tokio::pin!(accept_and_auth);
@@ -127,11 +127,10 @@ async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection, keys: A
     let wire_conn = Arc::new(Conn::default());
     let _ = wire_conn.arrived.set(("quic".into(), quic_conn.remote_address().to_string()));
     let _ = wire_conn.peer_addr.set(quic_conn.remote_address());
-    if let Some(client) = client {
-        let _ =
-            writeln!(io::stderr(), "core: quic client {:?} connected from {}", client.name, quic_conn.remote_address());
-        let _ = wire_conn.client.set(client);
+    if let crate::pairing::Verified::Client(c) | crate::pairing::Verified::Device(c) = &client {
+        let _ = writeln!(io::stderr(), "core: quic client {:?} connected from {}", c.name, quic_conn.remote_address());
     }
+    keys.admit(client, &wire_conn);
 
     // Spawn datagram loop for low-latency KeyDatagram -> EchoSyncDatagram using the shared contiguous ledger.
     let dg_core = core.clone();

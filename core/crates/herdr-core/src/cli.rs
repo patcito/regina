@@ -16,6 +16,7 @@ mod file;
 mod forward;
 mod machine;
 mod output;
+mod pair;
 mod run;
 #[cfg(feature = "script")]
 mod script;
@@ -25,6 +26,7 @@ use file::*;
 use forward::*;
 use machine::*;
 use output::*;
+use pair::*;
 use run::*;
 use server::*;
 use update::*;
@@ -118,6 +120,14 @@ enum Cmd {
         from: String,
         /// Where it goes; ending in `/`, a folder that keeps its name.
         to: String,
+    },
+    /// Pair a device (the phone app) with this core: a QR code and link it scans (ls, rm: paired devices).
+    #[command(args_conflicts_with_subcommands = true)]
+    Pair {
+        #[command(subcommand)]
+        action: Option<PairCmd>,
+        #[command(flatten)]
+        new: PairNew,
     },
     /// Reach a port on a machine from here (add, ls, rm).
     Forward {
@@ -796,6 +806,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Forward { action } => forwards(action, call)?,
+        Cmd::Pair { action, new } => pair(action, new, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -1037,9 +1048,13 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("forward add", "forward.add"),
     ("forward ls", "forward.list"),
     ("forward rm", "forward.rm"),
+    ("pair", "pair.begin"),
+    ("pair ls", "pair.list"),
+    ("pair rm", "pair.revoke"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores, and the desktop app's completion prefetch.
+/// pieces of a put between cores, the desktop app's completion prefetch, and
+/// the device's side of pairing.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -1051,6 +1066,7 @@ pub const API_ONLY: &[&str] = &[
     "file.write_bytes",
     "tunnel.open",
     "terminal.complete",
+    "pair.redeem",
 ];
 
 #[cfg(test)]

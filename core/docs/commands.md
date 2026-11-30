@@ -62,6 +62,8 @@ More
   update [--version X|--from <file>]   latest release, at least X, or a build
   machine add|ls|login|update|rename|rm   other machines, over ssh or a command
                               (--via 'fly ssh console -a x --pty=false -C')
+  pair [ls|rm <name>]         pair the phone app: a QR code it scans (one use, --minutes 10);
+                              ls: paired devices, rm: forget one and end its connections
   whoami [--on m]             who you are, the core you reach, and how
   connect                     the API over stdin/stdout (ssh box rgn connect)
   schema                      the API as JSON Schema, for app builders
@@ -587,6 +589,55 @@ Options:
       --button <BUTTON>  left (default), right or middle; for scroll: up, down (default), left or right
       --mods <MODS>      Held modifiers: shift, ctrl, alt (comma separated)
   -h, --help             Print help
+```
+
+## rgn pair
+
+```text
+Pair a device (the phone app) with this core: a QR code and link it scans (ls, rm: paired devices)
+
+Usage: rgn pair [OPTIONS]
+       herdr-core pair <COMMAND>
+
+Commands:
+  ls    Paired devices
+  rm    Forget a paired device: its token stops working and its open connections end
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --json               JSON output even in a terminal
+      --minutes <MINUTES>  Minutes the code works (it also stops working once used) [default: 10]
+      --host <HOST>        The host or IP address the device should dial, instead of this machine's own addresses (repeat for more; best first)
+      --no-qr              Print the link only, no QR code
+      --light              Dark modules on a light background (a terminal with a light theme)
+  -h, --help               Print help
+```
+
+## rgn pair ls
+
+```text
+Paired devices
+
+Usage: rgn pair ls [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## rgn pair rm
+
+```text
+Forget a paired device: its token stops working and its open connections end
+
+Usage: rgn pair rm [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Its name, as `pair ls` shows it
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## rgn ports

@@ -74,7 +74,8 @@ mod tests {
         assert!(!mixed_confirmed(offer, &json!({"framed": true, "features": []})));
         assert!(!mixed_confirmed(false, &json!({"framed": true, "features": [ORDERED_KEY_DATAGRAMS]})));
         // A core dialing in never offers mixed input.
-        let (p, offer) = direct_params(&json!({"framed": true, "core": {"id": "x"}, "features": [ORDERED_KEY_DATAGRAMS]}));
+        let (p, offer) =
+            direct_params(&json!({"framed": true, "core": {"id": "x"}, "features": [ORDERED_KEY_DATAGRAMS]}));
         assert!(!offer);
         assert!(!has_feature(&p, STREAM_INPUT_ONLY));
     }
