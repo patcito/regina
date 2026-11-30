@@ -261,7 +261,7 @@ fn the_polled_port_carries_a_session_without_blocking_its_caller() {
     let net = Network::new(quick());
     let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let w = woken.clone();
-    net.set_waker(move || {
+    net.set_waker(move |_| {
         w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
     let conn = net.dial(core.host());

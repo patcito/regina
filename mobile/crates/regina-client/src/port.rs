@@ -50,7 +50,16 @@ pub enum PortEvent {
     Reply { request: u64, result: std::result::Result<String, Error> },
 }
 
-type Waker = Arc<dyn Fn() + Send + Sync>;
+/// What kind of event is waiting, for a UI that refreshes them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// A connection's state, its lists, a reply.
+    Topology,
+    /// An attachment's stream.
+    Terminal,
+}
+
+type Waker = Arc<dyn Fn(Wake) + Send + Sync>;
 
 struct Conn {
     client: Arc<Client>,
@@ -65,9 +74,13 @@ struct Shared {
 impl Shared {
     fn push(&self, conn: ConnId, event: PortEvent) {
         self.events.lock().unwrap().push((conn, event));
+        self.wake(Wake::Topology);
+    }
+
+    fn wake(&self, kind: Wake) {
         let waker = self.waker.lock().unwrap().clone();
         if let Some(w) = waker {
-            w();
+            w(kind);
         }
     }
 }
@@ -114,7 +127,7 @@ impl Network {
     }
 
     /// Called (from a network thread) whenever events are waiting.
-    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+    pub fn set_waker(&self, waker: impl Fn(Wake) + Send + Sync + 'static) {
         *self.shared.waker.lock().unwrap() = Some(Arc::new(waker));
     }
 
@@ -285,10 +298,7 @@ fn pump(shared: Arc<Shared>, conn: ConnId, terminal: String, a: Arc<Attached>, s
                     events.push((conn, PortEvent::Term { terminal: terminal.clone(), event }));
                 }
             }
-            let waker = shared.waker.lock().unwrap().clone();
-            if let Some(w) = waker {
-                w();
-            }
+            shared.wake(Wake::Terminal);
             if closed {
                 break;
             }
