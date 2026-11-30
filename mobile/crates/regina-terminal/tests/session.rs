@@ -9,7 +9,7 @@ use regina_echo::{FLAG_ECHO, FLAG_ICANON};
 use regina_frame::frame::modes;
 use regina_frame::msg::{KeyAction, Msg, SelectUnit, mods};
 use regina_frame::{Attrs, CursorShape, Frame, Rgb};
-use regina_terminal::{RecordingLink, Sent, Settings, StreamEvent, TerminalSession};
+use regina_terminal::{MAX_HOLD, RecordingLink, Sent, Settings, StreamEvent, TerminalSession};
 
 /// What bash's line editor leaves the PTY in while it reads a line.
 const RAW: u8 = 0;
@@ -521,4 +521,69 @@ fn a_colour_scheme_query_is_left_to_the_core() {
     s.link_mut().take();
     data(&mut s, b"\x1b[?996n", Instant::now());
     assert!(!s.link().sent.iter().any(|x| matches!(x, Sent::Automatic(_))), "{:?}", s.link().sent);
+}
+
+#[test]
+fn a_synchronized_redraw_is_shown_whole_and_never_predicted_over() {
+    // Synchronized output (mode 2026), as the desktop's render hold: the frame
+    // from before the redraw stays until it ends, and nothing is predicted.
+    let mut s = session(40, 6);
+    let t0 = Instant::now();
+    data(&mut s, b"$ ", t0);
+    pty(&mut s, RAW, 0, t0);
+    for (i, k) in ["a", "b"].iter().enumerate() {
+        s.text(k, t0);
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 1, t0);
+    }
+    s.text("c", t0);
+    assert_eq!(predicted(&s.frame()), vec![(4, 0, "c".into())]);
+    // The echo, then half of a synchronized redraw, in one chunk.
+    data(&mut s, b"c\x1b[?2026h\x1b[2J\x1b[Hhalf", t0);
+    pty(&mut s, RAW, 3, t0);
+    let f = s.frame();
+    assert_eq!(f.row_text(0), "$ abc", "the frame from just before the redraw");
+    assert_eq!(f.cursor.map(|c| (c.col, c.row)), Some((5, 0)));
+    assert!(predicted(&f).is_empty() && !f.mode(modes::PREDICTING));
+    // The accessory bar still answers during the hold.
+    s.accessory("ctrl", t0);
+    assert!(s.frame().mode(modes::CTRL), "the latch shows over a held frame");
+    s.accessory("ctrl", t0);
+    s.accessory("ctrl", t0);
+    // The redraw ends: all of it shows at once.
+    data(&mut s, b" done\x1b[?2026l", t0);
+    assert_eq!(s.frame().row_text(0), "half done");
+    // A redraw that never ends is drawn when the hold runs out.
+    data(&mut s, b"\x1b[?2026h\x1b[2J\x1b[Hstuck", t0);
+    assert_eq!(s.frame().row_text(0), "half done");
+    assert_eq!(s.next_deadline(), Some(t0 + MAX_HOLD));
+    assert!(!s.tick(t0 + MAX_HOLD - Duration::from_millis(1)).frame);
+    assert!(s.tick(t0 + MAX_HOLD).frame);
+    assert_eq!(s.frame().row_text(0), "stuck");
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn keys_typed_inside_a_synchronized_update_are_never_drawn_early() {
+    // The desktop's predict_context: no prediction while the program holds the
+    // screen, even where every key is echoed as typed.
+    let mut s = session(40, 6);
+    let t0 = Instant::now();
+    data(&mut s, b"$ \x1b[?2026h", t0);
+    pty(&mut s, RAW, 0, t0);
+    for (i, k) in ["a", "b", "c", "d"].iter().enumerate() {
+        s.text(k, t0);
+        assert!(!s.predictor().is_showing(), "key {k}: predicted during a hold");
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 1, t0);
+    }
+    // Once the hold ends the same line predicts again.
+    data(&mut s, b"\x1b[?2026l", t0);
+    for (i, k) in ["e", "f"].iter().enumerate() {
+        s.text(k, t0);
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 5, t0);
+    }
+    s.text("g", t0);
+    assert!(s.predictor().is_showing(), "prediction is back after the hold");
 }

@@ -7,7 +7,7 @@
 //! phone and on the desk: what is sequenced and predicted, when prediction
 //! is invalidated, how deferred history is put in, what a viewer answers.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use regina_echo::input::TerminalInput;
 use regina_echo::{Overlay, PredictContext, Predictor};
@@ -26,6 +26,17 @@ use crate::urls;
 
 /// The most selected text a frame carries for the Copy button.
 pub const MAX_SELECTION_TEXT: usize = 64 << 10;
+
+/// Synchronized output (DEC mode 2026): a program brackets a redraw with it so
+/// the half-drawn screen is never shown.
+const SYNC_OUTPUT: u16 = 2026;
+const SYNC_OUTPUT_ON: &[u8] = b"\x1b[?2026h";
+/// The frame's [`modes`] bits [`TerminalSession::chrome_modes`] answers.
+const CHROME_MODES: u32 =
+    modes::CTRL | modes::CTRL_LOCKED | modes::ALT | modes::ALT_LOCKED | modes::ENDED | modes::HISTORY_LOADING;
+/// The longest a program holds the screen before it is drawn anyway (the
+/// desktop's `MAX_HOLD`, app/src/vt.rs).
+pub const MAX_HOLD: Duration = Duration::from_millis(1000);
 
 /// What a session is told by the app's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +109,12 @@ pub struct TerminalSession<L: Link> {
     cell_px: (u32, u32),
     generation: u64,
     title: String,
+    /// Since when the program holds the screen (synchronized output), as the
+    /// desktop's render hold: nothing is predicted and the frame stays the
+    /// one from before the hold until it ends or [`MAX_HOLD`] passes.
+    held_since: Option<Instant>,
+    /// The frame from just before the hold began.
+    held_frame: Option<Frame>,
 }
 
 impl<L: Link> TerminalSession<L> {
@@ -122,6 +139,8 @@ impl<L: Link> TerminalSession<L> {
             cell_px: (10, 20),
             generation: 1,
             title: String::new(),
+            held_since: None,
+            held_frame: None,
         };
         s.start_attachment();
         Ok(s)
@@ -236,7 +255,9 @@ impl<L: Link> TerminalSession<L> {
             kitty_keyboard_flags: vt.kitty_flags(),
             scrolled: sb.from_bottom() > 0,
             marked: self.field.composing(),
-            cursor_visible: vt.cursor_visible(),
+            // As the desktop: a program in the middle of a synchronized redraw has
+            // its cursor anywhere, so nothing is predicted until it is done.
+            cursor_visible: vt.cursor_visible() && self.held_since.is_none(),
             at_ground: vt.at_ground(),
             cursor: vt.cursor_xy(),
             cols,
@@ -256,7 +277,7 @@ impl<L: Link> TerminalSession<L> {
                 }
             }
             StreamEvent::Data(bytes) => {
-                self.term.write(&bytes);
+                self.write_output(&bytes, now);
                 if self.predictor.is_enabled() {
                     let ctx = self.predict_context();
                     let TerminalSession { predictor, term, .. } = self;
@@ -287,10 +308,12 @@ impl<L: Link> TerminalSession<L> {
                 self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
                 self.predictor.invalidate();
                 self.selection = None;
+                self.end_hold();
                 changed = self.bump();
             }
             StreamEvent::Closed(reason) => {
                 self.attached = false;
+                self.end_hold();
                 self.predictor.line_lost();
                 self.ended = Some(if reason.is_empty() { "ended".into() } else { reason });
                 changed = self.bump();
@@ -298,6 +321,7 @@ impl<L: Link> TerminalSession<L> {
             }
             StreamEvent::Lost => {
                 self.attached = false;
+                self.end_hold();
                 self.predictor.line_lost();
                 changed = self.bump();
                 changed.ended = true;
@@ -310,6 +334,7 @@ impl<L: Link> TerminalSession<L> {
                     let _ = term.vt_mut().take_responses();
                     self.term = term;
                 }
+                self.end_hold();
                 self.attached = true;
                 self.history = None;
                 self.selection = None;
@@ -327,6 +352,35 @@ impl<L: Link> TerminalSession<L> {
         changed.or(self.put_in_history())
     }
 
+    /// Writes the core's output to the terminal, keeping the frame from before a
+    /// synchronized redraw until the redraw is done (the desktop captures its
+    /// render state when the hold begins, `on_render_hold`).
+    fn write_output(&mut self, bytes: &[u8], now: Instant) {
+        let start = if self.held_since.is_none() {
+            bytes.windows(SYNC_OUTPUT_ON.len()).position(|w| w == SYNC_OUTPUT_ON)
+        } else {
+            None
+        };
+        match start {
+            Some(at) => {
+                self.term.write(&bytes[..at]);
+                self.held_frame = Some(self.live_frame(false));
+                self.term.write(&bytes[at..]);
+            }
+            None => self.term.write(bytes),
+        }
+        if self.term.vt().dec_mode(SYNC_OUTPUT) {
+            self.held_since.get_or_insert(now);
+        } else {
+            self.end_hold();
+        }
+    }
+
+    fn end_hold(&mut self) {
+        self.held_since = None;
+        self.held_frame = None;
+    }
+
     /// Puts waiting history chunks above the scrollback when the terminal can take them.
     fn put_in_history(&mut self) -> Changed {
         let Some(load) = self.history.as_mut() else { return Changed::default() };
@@ -334,6 +388,7 @@ impl<L: Link> TerminalSession<L> {
         let vt = self.term.vt();
         if load.has_pending()
             && !self.selection.as_ref().is_some_and(|s| s.placing)
+            && self.held_since.is_none()
             && !vt.alt_screen()
             && vt.at_ground()
             && let Some(older) = load.take_older()
@@ -569,6 +624,8 @@ impl<L: Link> TerminalSession<L> {
         self.term.vt_mut().resize_cells(cols, rows, cell_px);
         self.predictor.invalidate();
         self.selection = None;
+        // A frame of the old size is no use to the canvas: draw what there is.
+        self.held_frame = None;
         if self.attached {
             self.link.resize(cols, rows);
             self.link.facts(&self.facts());
@@ -576,14 +633,29 @@ impl<L: Link> TerminalSession<L> {
         self.bump()
     }
 
-    /// The display clock: prediction past its deadline is dropped.
+    /// The display clock: prediction past its deadline is dropped, and a
+    /// synchronized redraw that never ended is drawn anyway.
     pub fn tick(&mut self, now: Instant) -> Changed {
-        if self.predictor.expire(now) { self.bump() } else { Changed::default() }
+        let mut changed = Changed::default();
+        if self.held_since.is_some_and(|since| now.saturating_duration_since(since) >= MAX_HOLD) {
+            // The desktop turns the mode off in its own terminal (app/src/vt.rs `frame`).
+            self.term.write(b"\x1b[?2026l");
+            self.end_hold();
+            changed = self.bump().or(self.put_in_history());
+        }
+        if self.predictor.expire(now) {
+            changed = changed.or(self.bump());
+        }
+        changed
     }
 
     /// When [`TerminalSession::tick`] next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.predictor.next_deadline()
+        let hold = self.held_since.map(|since| since + MAX_HOLD);
+        match (self.predictor.next_deadline(), hold) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// A Tab listing came back (`terminal.complete`); `None` when it failed.
@@ -754,8 +826,38 @@ impl<L: Link> TerminalSession<L> {
         self.term.vt().plain_text()
     }
 
-    /// The viewport, ready to draw.
+    /// The viewport, ready to draw. While the program holds the screen
+    /// (synchronized output) it is the one from before the hold, with the
+    /// accessory bar's latches, the composition and the line's state as they
+    /// are now.
     pub fn frame(&mut self) -> Frame {
+        if self.held_since.is_some()
+            && let Some(held) = self.held_frame.as_ref()
+        {
+            let mut f = held.clone();
+            f.generation = self.generation;
+            f.preedit = self.field.preedit().to_string();
+            f.modes = (f.modes & !CHROME_MODES) | self.chrome_modes();
+            return f;
+        }
+        self.live_frame(true)
+    }
+
+    /// The [`modes`] bits that are this view's own, not the terminal's.
+    fn chrome_modes(&self) -> u32 {
+        let bit = |on: bool, b: u32| if on { b } else { 0 };
+        bit(self.sticky.ctrl.held(), modes::CTRL)
+            | bit(self.sticky.ctrl == keys::Latch::Locked, modes::CTRL_LOCKED)
+            | bit(self.sticky.alt.held(), modes::ALT)
+            | bit(self.sticky.alt == keys::Latch::Locked, modes::ALT_LOCKED)
+            | bit(!self.attached, modes::ENDED)
+            | bit(self.history.is_some(), modes::HISTORY_LOADING)
+    }
+
+    /// The viewport as the terminal has it now, with the predicted keys over
+    /// it when `predictions` (not in the frame kept for a hold: the desktop
+    /// draws its overlay live, and nothing is predicted during one).
+    fn live_frame(&mut self, predictions: bool) -> Frame {
         let theme = self.settings.theme.clone();
         let grid = match self.term.snapshot() {
             Ok(g) => g,
@@ -819,7 +921,7 @@ impl<L: Link> TerminalSession<L> {
             });
         }
         // Predicted keys, drawn over the remote's cells until its echo replaces them.
-        if let Some(overlay) = self.prediction(frame.cursor.is_some()) {
+        if let Some(overlay) = self.prediction(predictions && frame.cursor.is_some()) {
             if overlay.scroll && rows > 0 {
                 let w = cols as usize;
                 frame.cells.drain(..w);
@@ -874,13 +976,8 @@ impl<L: Link> TerminalSession<L> {
             | bit(vt.alt_screen(), modes::ALT_SCREEN)
             | bit(vt.dec_mode(2004), modes::BRACKETED_PASTE)
             | bit(sb.from_bottom() > 0, modes::SCROLLED)
-            | bit(self.sticky.ctrl.held(), modes::CTRL)
-            | bit(self.sticky.ctrl == keys::Latch::Locked, modes::CTRL_LOCKED)
-            | bit(self.sticky.alt.held(), modes::ALT)
-            | bit(self.sticky.alt == keys::Latch::Locked, modes::ALT_LOCKED)
-            | bit(!self.attached, modes::ENDED)
-            | bit(self.history.is_some(), modes::HISTORY_LOADING)
-            | bit(vt.kitty_flags() != 0, modes::KITTY_KEYBOARD);
+            | bit(vt.kitty_flags() != 0, modes::KITTY_KEYBOARD)
+            | self.chrome_modes();
         frame
     }
 
