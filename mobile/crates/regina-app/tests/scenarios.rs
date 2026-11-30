@@ -317,8 +317,11 @@ fn terminals_type_rename_close_and_create() {
     app.rename_terminal(key, "deploy shell").unwrap();
     assert_eq!(app.terminal(key).title, "deploy shell");
     assert!(app.rename_terminal(key, &"x".repeat(81)).is_err());
-    // A new shell lands in the workspace asked for and opens by its key.
-    let new_key = app.new_terminal("demoair", "demoair~marketing-site").unwrap();
+    // A new shell lands in the workspace asked for and appears by its key.
+    app.new_terminal("demoair", "demoair~marketing-site").unwrap();
+    app.tick(app.now());
+    let new_key = app.created().to_string();
+    assert!(!new_key.is_empty(), "the create answered no key");
     assert!(app.terminal(&new_key).exists);
     assert_eq!(app.terminal_keys("demoair").len(), 3);
     app.close_terminal(&new_key).unwrap();
@@ -359,14 +362,16 @@ fn the_diagnostics_report_never_holds_a_token() {
 }
 
 #[test]
-fn without_a_transport_hosts_fail_saying_why() {
+fn without_a_linked_client_hosts_fail_saying_why() {
+    // AppCore::default() has no network linked (the app's data source always
+    // links regina-client); the screens still say why a dial fails.
     let mut app = AppCore::default();
     app.load(None, None);
     app.pair(manual("studio.local", TOKEN), false).unwrap();
     app.tick(T0);
     let home = app.home(&HomeQuery::default());
     assert_eq!(home.banner_kind, "failed");
-    assert!(home.banner_text.contains("no network transport yet"), "{}", home.banner_text);
+    assert!(home.banner_text.contains("no network transport linked"), "{}", home.banner_text);
     // Turning demo mode on and off hands hosts between the backends cleanly.
     app.set_demo(true);
     app.tick(T0 + 1.0);

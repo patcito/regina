@@ -1,14 +1,19 @@
 //! The `Backend` seam: everything the screens ask of a remote core. It mirrors
-//! regina-client's surface (Lane A, `mobile/crates/regina-client`): connect a
-//! paired host and follow its state, list its workspaces and terminals with
-//! their metadata, attach a terminal and send it input, resize, create, rename
-//! and close terminals, disconnect. [`crate::mock::MockBackend`] implements it
-//! for development and the tests; [`crate::real::RealBackend`] adapts the real
-//! client through one trait, [`crate::real::ClientPort`].
+//! regina-client's polled front, `regina_client::port::Network` (one connection
+//! per host, numbered requests answered as events): connect a paired host and
+//! follow its state, list its workspaces and terminals with their metadata,
+//! attach a terminal and send it input, resize, create, rename and close
+//! terminals, disconnect. [`crate::mock::MockBackend`] implements it for
+//! development and the tests; [`crate::real::RealBackend`] adapts the real
+//! client through the [`crate::real::ClientPort`] seam, which the data crate
+//! implements over `Network`.
 //!
 //! The trait is polled, not callback-driven: the view asks again on a timer
-//! (the data crate's `tick`), the backend answers from what its network thread
-//! has gathered by then. `poll` drains what happened since the last call.
+//! (and on the network's wake-up topic), the backend answers from what its
+//! connection thread has gathered by then. `poll` drains what happened since
+//! the last call. Requests that wait for the core (attach, create, close,
+//! rename) are sent at once and answered later, as events: the UI thread never
+//! blocks on a round trip, and the screens show the pending state meanwhile.
 
 use crate::model::{ConnectionState, HostConfig, HostId, Status, TerminalKey, Transport, Workspace};
 use crate::screen::Screen;
@@ -47,7 +52,10 @@ pub struct ServerInfo {
     pub features: Vec<String>,
     /// The machine's name as the core knows it.
     pub machine: String,
-    /// The core user's home directory, to shorten cwds.
+    /// The core's permanent id.
+    pub core_id: String,
+    /// The core user's home directory, to shorten cwds (empty when the core
+    /// does not report one; cwds then show in full).
     pub home: String,
     /// The certificate fingerprint the connection verified (lowercase hex).
     pub cert_sha256: String,
@@ -75,6 +83,83 @@ pub struct Attached {
     /// Whether the core sends the echo side channel (`regina_echo`: PTY_STATE,
     /// input ACKs), which echo prediction needs.
     pub echo_channel: bool,
+    /// The request went to the core and its answer comes later, as
+    /// [`BackendEvent::Attached`] (the real client) or [`BackendEvent::Failed`].
+    pub pending: bool,
+}
+
+impl Attached {
+    /// Answered at once (the mock).
+    pub fn ready(key: TerminalKey, cols: u16, rows: u16, echo_channel: bool) -> Self {
+        Attached { key, cols, rows, echo_channel, pending: false }
+    }
+    /// Sent to the core; [`BackendEvent::Attached`] follows.
+    pub fn pending(key: TerminalKey, cols: u16, rows: u16) -> Self {
+        Attached { key, cols, rows, echo_channel: false, pending: true }
+    }
+}
+
+/// Which request a [`BackendEvent::Failed`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Attach,
+    Create,
+    Close,
+    Rename,
+}
+
+impl Op {
+    pub fn word(self) -> &'static str {
+        match self {
+            Op::Attach => "attach",
+            Op::Create => "create",
+            Op::Close => "close",
+            Op::Rename => "rename",
+        }
+    }
+}
+
+/// One frame of an attached terminal's stream, ready for the canvas's session
+/// (regina-terminal's `StreamEvent`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermStream {
+    /// VT bytes: the first paint, then live output.
+    Output(Vec<u8>),
+    /// The remote PTY's termios and the input watermark (a core with `regina_echo`).
+    PtyState {
+        echo: bool,
+        icanon: bool,
+        ack_seq: u64,
+    },
+    /// Deferred history: the screen is in, `lines` of history follow.
+    Ready {
+        cols: u16,
+        rows: u16,
+        lines: u32,
+    },
+    /// Deferred history rows, oldest first, `cols` wide.
+    History {
+        lines: u32,
+        cols: u16,
+        vt: Vec<u8>,
+    },
+    HistoryEnd {
+        lines: u32,
+    },
+    /// The terminal's grid changed (another viewer resized it).
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
+    /// The connection dropped; the attachment resumes when it is back.
+    Suspended,
+    /// Attached again after a reconnect: a fresh first paint follows.
+    Resumed,
+    /// The stream is over (the program ended, or it was killed).
+    Closed {
+        reason: String,
+        exit_code: Option<i32>,
+    },
 }
 
 /// Something that happened since the last [`Backend::poll`].
@@ -93,15 +178,27 @@ pub enum BackendEvent {
         from: Status,
         to: Status,
     },
-    /// Output for an attached terminal, as VT bytes.
-    Output {
+    /// A terminal's attach request was answered: its stream runs from now on.
+    Attached {
         key: TerminalKey,
-        bytes: Vec<u8>,
+        echo_channel: bool,
     },
-    /// The core acknowledged input up to this sequence number.
-    InputAck {
+    /// A create was answered: the new terminal's address.
+    Created {
+        host: HostId,
+        workspace: String,
         key: TerminalKey,
-        seq: u64,
+    },
+    /// A request failed (the terminal went away, the core refused, ...).
+    Failed {
+        key: Option<TerminalKey>,
+        op: Op,
+        error: String,
+    },
+    /// One frame of an attached terminal's stream (the canvas's input).
+    Term {
+        key: TerminalKey,
+        event: TermStream,
     },
     /// A line for the connection log.
     Log {
@@ -121,13 +218,17 @@ pub trait Backend {
     fn workspaces(&self, host: &str) -> Vec<Workspace>;
     fn server_info(&self, host: &str) -> Option<ServerInfo>;
     fn diagnostics(&self, host: &str) -> Diagnostics;
+    /// Asks the core to attach `key` at `cols` x `rows`. With a real client
+    /// the answer arrives later ([`BackendEvent::Attached`]); `attached.pending`
+    /// says which.
     fn attach(&mut self, key: &TerminalKey, cols: u16, rows: u16) -> Result<Attached, BackendError>;
     fn detach(&mut self, key: &TerminalKey);
     /// Sends input bytes; answers the input sequence number the core will ACK.
     fn send_input(&mut self, key: &TerminalKey, bytes: &[u8], now_ms: f64) -> Result<u64, BackendError>;
     fn resize(&mut self, key: &TerminalKey, cols: u16, rows: u16) -> Result<(), BackendError>;
-    /// Opens a new shell in a workspace; answers its key.
-    fn create_terminal(&mut self, host: &str, workspace: &str, now_ms: f64) -> Result<TerminalKey, BackendError>;
+    /// Opens a new shell in a workspace; its key arrives as
+    /// [`BackendEvent::Created`].
+    fn create_terminal(&mut self, host: &str, workspace: &str, now_ms: f64) -> Result<(), BackendError>;
     fn close_terminal(&mut self, key: &TerminalKey) -> Result<(), BackendError>;
     fn rename_terminal(&mut self, key: &TerminalKey, title: &str) -> Result<(), BackendError>;
     /// The terminal's screen as styled runs (thumbnails, the placeholder canvas).

@@ -14,6 +14,6 @@ pub mod screen;
 pub mod settings;
 pub mod themes;
 
-pub use backend::{Backend, BackendError, BackendEvent};
-pub use core::AppCore;
+pub use backend::{Attached, Backend, BackendError, BackendEvent, Op, ServerInfo, TermStream};
+pub use core::{AppCore, LegacyHost};
 pub use model::{AppKind, ConnectionState, HostConfig, Status, TerminalKey};

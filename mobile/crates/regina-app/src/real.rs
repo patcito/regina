@@ -1,33 +1,46 @@
 //! The real backend: [`RealBackend`] runs the screens' calls against one
 //! remote connection per paired host and reports what changed.
 //!
-//! The network client is reached through ONE seam, [`ClientPort`], whose
-//! traits mirror `regina-client`'s public API (Lane A, branch
-//! mobile/p1-transport, `mobile/crates/regina-client/src/lib.rs`):
+//! The network client is reached through ONE seam, [`ClientPort`], which is
+//! `regina_client::port::Network`'s shape (Lane A, `mobile/crates/regina-client`):
 //!
 //! | here | regina-client |
 //! |---|---|
 //! | [`ClientHost`] | `Host` |
-//! | [`RemotePort`] | `Remote` (state, workspaces, attach, create/close, call, reconnect, disconnect, history) |
-//! | [`AttachPort`] | `Attachment` (try_recv, send_input, resize, detach) |
+//! | [`Connection`] | `ConnId` (one host, one connection) |
+//! | [`PortRequest`] | `port::Request` |
+//! | [`PortEvent`] | `port::PortEvent` |
+//! | [`PortTermEvent`] | `TermEvent` |
 //! | [`PortState`] | `ConnectionState` |
-//! | [`PortTermEvent`] | `TermEvent` (the parts the screens use) |
 //!
-//! Binding the client is one adapter, `impl ClientPort for` a wrapper that
-//! opens `regina_client::Remote`s and maps their records field for field
-//! (mobile/README.md, "Binding regina-client"). Until it is linked, the app
-//! uses [`UnboundClient`], whose connections fail saying this build has no
-//! transport.
+//! `Network` is the polled front the data crate binds (`mobile/regina/data`,
+//! `wire.rs`): it runs the connections and each attachment's stream on its own
+//! threads, and answers attach, create, close and rename as numbered replies
+//! drained later. So a screen's action never waits for the core: the request
+//! goes out, the screens show "Attaching…" or nothing at all, and the outcome
+//! arrives as a [`BackendEvent`] on the next [`Backend::poll`].
+//!
+//! Attached terminals' streams are passed through as [`BackendEvent::Term`];
+//! the data crate feeds them to the terminal canvas's session, which is the
+//! one consumer (the screens' list is fed by the same poll).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo};
+use crate::backend::{
+    Attached, Backend, BackendError, BackendEvent, Diagnostics, Op, ServerInfo, TermStream,
+};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, TerminalKey, Transport, Workspace};
 use crate::screen::Screen;
 
-/// `regina_client::Host`. Its `Debug` never shows the token.
+/// One connection (`regina_client::port::ConnId`).
+pub type Connection = u64;
+
+/// `regina_client::Host`, plus the app's own id for the paired host.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientHost {
+    /// The app's id for the host (`h1`), which keys its terminals and its
+    /// records; `regina_client::Host` has no id of its own.
+    pub id: String,
     pub name: String,
     /// QUIC `host:port`.
     pub address: String,
@@ -43,6 +56,7 @@ pub struct ClientHost {
 impl std::fmt::Debug for ClientHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientHost")
+            .field("id", &self.id)
             .field("name", &self.name)
             .field("address", &self.address)
             .field("tcp_address", &self.tcp_address)
@@ -63,10 +77,11 @@ pub enum PortState {
     },
     Connected {
         transport: Transport,
-        /// The hello: version line, feature strings, the core's name, its user's home.
+        /// The hello: version line, feature strings, the core's name and id.
         version: String,
         features: Vec<String>,
         core_name: String,
+        core_id: String,
         home: String,
         /// The certificate the connection verified.
         cert_sha256: String,
@@ -85,100 +100,193 @@ pub enum PortState {
     Disconnected,
 }
 
-/// `regina_client::TermEvent`, the parts the screens use.
-#[derive(Clone, Debug, PartialEq)]
+/// `regina_client::TermEvent`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortTermEvent {
     Output(Vec<u8>),
-    PtyState { echo: bool, icanon: bool, ack_seq: u64 },
+    PtyState {
+        echo: bool,
+        icanon: bool,
+        ack_seq: u64,
+    },
+    Ready {
+        cols: u16,
+        rows: u16,
+        lines: u32,
+    },
+    History {
+        lines: u32,
+        cols: u16,
+        vt: Vec<u8>,
+    },
+    HistoryEnd {
+        lines: u32,
+    },
+    Resized {
+        cols: u16,
+        rows: u16,
+    },
     Suspended,
     Resumed,
-    Closed { reason: String },
+    Closed {
+        reason: String,
+        exit_code: Option<i32>,
+    },
 }
 
-/// `regina_client::Attachment`.
-pub trait AttachPort {
-    fn try_recv(&self) -> Option<PortTermEvent>;
-    fn send_input(&self, bytes: &[u8]) -> Result<u64, String>;
-    fn resize(&self, cols: u16, rows: u16) -> Result<(), String>;
-    fn detach(&self);
+/// `regina_client::port::Request`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortRequest {
+    Attach {
+        terminal: String,
+        cols: u16,
+        rows: u16,
+        history: u32,
+    },
+    Detach {
+        terminal: String,
+    },
+    Input {
+        terminal: String,
+        bytes: Vec<u8>,
+    },
+    Automatic {
+        terminal: String,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        terminal: String,
+        cols: u16,
+        rows: u16,
+    },
+    Focus {
+        terminal: String,
+        focused: bool,
+    },
+    Create {
+        cwd: Option<String>,
+        space: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    Close {
+        terminal: String,
+    },
+    Rename {
+        terminal: String,
+        name: String,
+    },
 }
 
-/// `regina_client::Remote`: one paired core, its connection on the client's thread.
-pub trait RemotePort {
-    fn state(&self) -> PortState;
-    /// The workspaces with their terminals, already in the app's model.
-    fn workspaces(&self) -> Vec<Workspace>;
-    fn attach(&self, terminal: &str, cols: u16, rows: u16) -> Result<Box<dyn AttachPort>, String>;
-    /// A login shell in the workspace's folder; answers its terminal id.
-    fn create_terminal(&self, workspace: &Workspace) -> Result<String, String>;
-    fn close_terminal(&self, terminal: &str) -> Result<(), String>;
-    fn rename_terminal(&self, terminal: &str, name: &str) -> Result<(), String>;
-    /// The client's event history, newest last, as log lines.
-    fn history(&self) -> Vec<String>;
-    fn traffic(&self) -> (u64, u64);
-    fn reconnect(&self);
-    fn disconnect(&self);
+/// `regina_client::port::PortEvent`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PortEvent {
+    State(PortState),
+    /// The terminal list or the workspaces changed.
+    Topology,
+    /// A core event as it came (status, title, finished, ...).
+    Core {
+        kind: String,
+        terminal: Option<String>,
+    },
+    /// An attachment's stream.
+    Term {
+        terminal: String,
+        event: PortTermEvent,
+    },
+    /// A request's outcome: a created terminal's address, or empty.
+    Reply {
+        request: u64,
+        result: Result<String, String>,
+    },
 }
 
-/// Opens connections: the one seam to the network client.
+/// The network, as the app needs it: `regina_client::port::Network`, one
+/// connection per host, requests answered as events.
 pub trait ClientPort {
-    fn open(&mut self, host: &ClientHost) -> Box<dyn RemotePort>;
+    /// Starts a connection; its events follow.
+    fn dial(&mut self, host: &ClientHost) -> Connection;
+    fn hang_up(&mut self, conn: Connection);
+    /// Tries again now (also after a `Failed` state).
+    fn reconnect(&mut self, conn: Connection);
+    fn state(&self, conn: Connection) -> PortState;
+    /// The workspaces with their terminals, already in the app's model.
+    fn workspaces(&self, conn: Connection) -> Vec<Workspace>;
+    /// The client's event history, newest last, as log lines.
+    fn history(&self, conn: Connection) -> Vec<String>;
+    fn traffic(&self, conn: Connection) -> (u64, u64);
+    /// Sends a request; answers its number. Input, resize and focus act at
+    /// once (an input's number is its input sequence); the rest answer with
+    /// a [`PortEvent::Reply`] carrying the same number.
+    fn request(&mut self, conn: Connection, request: PortRequest) -> Result<u64, String>;
+    /// What happened since the last call.
+    fn take(&mut self) -> Vec<(Connection, PortEvent)>;
+    /// A short name for Settings › Developer: `regina-client`.
     fn name(&self) -> &'static str;
 }
 
-pub const UNBOUND_REASON: &str = "This build has no network transport yet (regina-client is not linked). Turn on Demo Mode in Settings › Developer to try the app.";
+pub const UNLINKED_REASON: &str = "This build has no network transport linked. Turn on Demo Mode in Settings › Developer to try the app.";
 
-/// The client this build links until regina-client is bound.
+/// The client `AppCore::default()` uses, for tests and for the mock-only
+/// paths: every dial fails saying the transport is not linked. The app's data
+/// source always builds the real one (`mobile/regina/data`, `wire.rs`).
 #[derive(Default)]
-pub struct UnboundClient;
+pub struct UnlinkedClient;
 
-struct UnboundRemote;
-
-impl RemotePort for UnboundRemote {
-    fn state(&self) -> PortState {
-        PortState::Failed { message: UNBOUND_REASON.into() }
+impl ClientPort for UnlinkedClient {
+    fn dial(&mut self, _host: &ClientHost) -> Connection {
+        1
     }
-    fn workspaces(&self) -> Vec<Workspace> {
+    fn hang_up(&mut self, _conn: Connection) {}
+    fn reconnect(&mut self, _conn: Connection) {}
+    fn state(&self, _conn: Connection) -> PortState {
+        PortState::Failed { message: UNLINKED_REASON.into() }
+    }
+    fn workspaces(&self, _conn: Connection) -> Vec<Workspace> {
         vec![]
     }
-    fn attach(&self, _: &str, _: u16, _: u16) -> Result<Box<dyn AttachPort>, String> {
-        Err(UNBOUND_REASON.into())
-    }
-    fn create_terminal(&self, _: &Workspace) -> Result<String, String> {
-        Err(UNBOUND_REASON.into())
-    }
-    fn close_terminal(&self, _: &str) -> Result<(), String> {
-        Err(UNBOUND_REASON.into())
-    }
-    fn rename_terminal(&self, _: &str, _: &str) -> Result<(), String> {
-        Err(UNBOUND_REASON.into())
-    }
-    fn history(&self) -> Vec<String> {
+    fn history(&self, _conn: Connection) -> Vec<String> {
         vec![]
     }
-    fn traffic(&self) -> (u64, u64) {
+    fn traffic(&self, _conn: Connection) -> (u64, u64) {
         (0, 0)
     }
-    fn reconnect(&self) {}
-    fn disconnect(&self) {}
-}
-
-impl ClientPort for UnboundClient {
-    fn open(&mut self, _host: &ClientHost) -> Box<dyn RemotePort> {
-        Box::new(UnboundRemote)
+    fn request(&mut self, _conn: Connection, _request: PortRequest) -> Result<u64, String> {
+        Err(UNLINKED_REASON.into())
+    }
+    fn take(&mut self) -> Vec<(Connection, PortEvent)> {
+        vec![]
     }
     fn name(&self) -> &'static str {
-        "unbound"
+        "unlinked"
     }
+}
+
+/// A request of ours that the core has not answered yet.
+#[derive(Clone, Debug, PartialEq)]
+enum PendingOp {
+    Attach(TerminalKey),
+    Create {
+        host: HostId,
+        workspace: String,
+    },
+    Close(TerminalKey),
+    Rename(TerminalKey),
 }
 
 struct Link {
-    remote: Box<dyn RemotePort>,
+    /// `None` after the person disconnected: the next connect dials anew.
+    conn: Option<Connection>,
     state: ConnectionState,
     statuses: BTreeMap<String, Status>,
-    attachments: BTreeMap<String, (Box<dyn AttachPort>, bool)>,
+    /// Terminals whose attach reply landed.
+    attached: BTreeSet<String>,
+    /// Our numbered requests in flight.
+    pending: BTreeMap<u64, PendingOp>,
     logged: usize,
     last_error: String,
+    /// Why the connection is on TCP, when the client said.
+    fallback_reason: String,
 }
 
 pub struct RealBackend<C: ClientPort> {
@@ -207,46 +315,73 @@ impl<C: ClientPort> RealBackend<C> {
         &self.client
     }
 
-    fn link(&self, host: &str) -> Result<&Link, BackendError> {
-        let l = self.links.get(host).ok_or_else(|| BackendError::NotConnected(host.into()))?;
-        if l.state.is_connected() { Ok(l) } else { Err(BackendError::NotConnected(host.into())) }
+    /// The connection and whether the host speaks `regina_echo`.
+    fn link_mut(&mut self, host: &str) -> Result<(Connection, bool), BackendError> {
+        let l = self.links.get_mut(host).ok_or_else(|| BackendError::NotConnected(host.into()))?;
+        if !l.state.is_connected() {
+            return Err(BackendError::NotConnected(host.into()));
+        }
+        let conn = l.conn.ok_or_else(|| BackendError::NotConnected(host.into()))?;
+        Ok((conn, false))
+    }
+
+    fn echo(&self, host: &str) -> bool {
+        match self.links.get(host).and_then(|l| l.conn.map(|c| (c, l.conn.is_some()))) {
+            Some((conn, true)) => matches!(
+                self.client.state(conn),
+                PortState::Connected { ref features, .. } if features.iter().any(|f| f == "regina_echo")
+            ),
+            _ => false,
+        }
+    }
+
+    fn host_of(&self, conn: Connection) -> Option<HostId> {
+        self.links.iter().find(|(_, l)| l.conn == Some(conn)).map(|(h, _)| h.clone())
     }
 }
 
 impl<C: ClientPort> Backend for RealBackend<C> {
     fn connect(&mut self, host: &HostConfig, _now_ms: f64) {
-        if let Some(l) = self.links.get(&host.id) {
-            l.remote.reconnect();
-            return;
+        if let Some(l) = self.links.get_mut(&host.id) {
+            match l.conn {
+                Some(conn) => {
+                    self.client.reconnect(conn);
+                    return;
+                }
+                None => {}
+            }
         }
-        let remote = self.client.open(&ClientHost {
+        let client_host = ClientHost {
+            id: host.id.clone(),
             name: host.name.clone(),
             address: host.endpoint(),
             tcp_address: (!host.tcp_address.is_empty()).then(|| host.tcp_address.clone()),
             cert_pin: host.cert_sha256.clone(),
             token: host.token.clone(),
             core_id: (!host.core_id.is_empty()).then(|| host.core_id.clone()),
-        });
-        self.links.insert(
-            host.id.clone(),
-            Link {
-                remote,
-                state: ConnectionState::Connecting,
-                statuses: BTreeMap::new(),
-                attachments: BTreeMap::new(),
-                logged: 0,
-                last_error: String::new(),
-            },
-        );
+        };
+        let conn = self.client.dial(&client_host);
+        let link = Link {
+            conn: Some(conn),
+            state: ConnectionState::Connecting,
+            statuses: BTreeMap::new(),
+            attached: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            logged: 0,
+            last_error: String::new(),
+            fallback_reason: String::new(),
+        };
+        self.links.insert(host.id.clone(), link);
         self.events.push(BackendEvent::State { host: host.id.clone(), state: ConnectionState::Connecting });
     }
 
     fn disconnect(&mut self, host: &str) {
         if let Some(l) = self.links.get_mut(host) {
-            l.remote.disconnect();
-            for (_, (a, _)) in std::mem::take(&mut l.attachments) {
-                a.detach();
+            if let Some(conn) = l.conn.take() {
+                self.client.hang_up(conn);
             }
+            l.attached.clear();
+            l.pending.clear();
             l.state = ConnectionState::Disconnected;
             self.events.push(BackendEvent::State { host: host.into(), state: ConnectionState::Disconnected });
         }
@@ -258,17 +393,28 @@ impl<C: ClientPort> Backend for RealBackend<C> {
     }
 
     fn state(&self, host: &str) -> ConnectionState {
-        self.links.get(host).map(|l| l.state.clone()).unwrap_or(ConnectionState::Disconnected)
+        match self.links.get(host) {
+            None => ConnectionState::Disconnected,
+            // A dial that has not reached the handshake yet is not "offline":
+            // reporting it so would make the app dial (and restart it) again.
+            Some(l) if l.conn.is_some() && l.state == ConnectionState::Disconnected => ConnectionState::Connecting,
+            Some(l) => l.state.clone(),
+        }
     }
 
     fn workspaces(&self, host: &str) -> Vec<Workspace> {
-        self.link(host).map(|l| l.remote.workspaces()).unwrap_or_default()
+        match self.links.get(host) {
+            Some(l) if l.state.is_connected() => l.conn.map(|c| self.client.workspaces(c)).unwrap_or_default(),
+            _ => vec![],
+        }
     }
 
     fn server_info(&self, host: &str) -> Option<ServerInfo> {
-        match self.links.get(host)?.remote.state() {
-            PortState::Connected { version, features, core_name, home, cert_sha256, .. } => {
-                Some(ServerInfo { version, features, machine: core_name, home, cert_sha256 })
+        let l = self.links.get(host)?;
+        let conn = l.conn?;
+        match self.client.state(conn) {
+            PortState::Connected { version, features, core_name, core_id, home, cert_sha256, .. } => {
+                Some(ServerInfo { version, features, machine: core_name, core_id, home, cert_sha256 })
             }
             _ => None,
         }
@@ -276,100 +422,243 @@ impl<C: ClientPort> Backend for RealBackend<C> {
 
     fn diagnostics(&self, host: &str) -> Diagnostics {
         let Some(l) = self.links.get(host) else { return Diagnostics::default() };
-        let (bytes_in, bytes_out) = l.remote.traffic();
-        let mut d = Diagnostics { bytes_in, bytes_out, last_error: l.last_error.clone(), ..Default::default() };
-        if let PortState::Connected { transport, rtt_ms, fallback_reason, .. } = l.remote.state() {
-            d.transport = Some(transport);
-            d.rtt_ms = rtt_ms.map(f64::from);
-            d.fallback_reason = fallback_reason;
+        let (bytes_in, bytes_out) = l.conn.map(|c| self.client.traffic(c)).unwrap_or((0, 0));
+        let mut d = Diagnostics {
+            bytes_in,
+            bytes_out,
+            last_error: l.last_error.clone(),
+            fallback_reason: l.fallback_reason.clone(),
+            ..Default::default()
+        };
+        if let Some(conn) = l.conn {
+            if let PortState::Connected { transport, rtt_ms, ref fallback_reason, .. } = self.client.state(conn) {
+                d.transport = Some(transport);
+                d.rtt_ms = rtt_ms.map(f64::from);
+                if !fallback_reason.is_empty() {
+                    d.fallback_reason = fallback_reason.clone();
+                }
+            }
         }
         d.server = self.server_info(host).unwrap_or_default();
         d
     }
 
     fn attach(&mut self, key: &TerminalKey, cols: u16, rows: u16) -> Result<Attached, BackendError> {
-        let echo = self.server_info(&key.host).map(|s| s.features.iter().any(|f| f == "regina_echo")).unwrap_or(false);
-        let link = self.links.get_mut(&key.host).ok_or_else(|| BackendError::NotConnected(key.host.clone()))?;
-        if !link.state.is_connected() {
-            return Err(BackendError::NotConnected(key.host.clone()));
+        let (conn, _) = self.link_mut(&key.host)?;
+        let echo = self.echo(&key.host);
+        let Link { attached, pending, .. } = self.links.get_mut(&key.host).expect("link_mut found it");
+        if attached.contains(&key.terminal) {
+            // Already attached: the canvas's size is a resize.
+            self.client
+                .request(conn, PortRequest::Resize { terminal: key.terminal.clone(), cols, rows })
+                .map_err(BackendError::Refused)?;
+            return Ok(Attached::ready(key.clone(), cols, rows, echo));
         }
-        if !link.attachments.contains_key(&key.terminal) {
-            let a = link.remote.attach(&key.terminal, cols, rows).map_err(BackendError::Refused)?;
-            link.attachments.insert(key.terminal.clone(), (a, echo));
-        } else if let Some((a, _)) = link.attachments.get(&key.terminal) {
-            a.resize(cols, rows).map_err(BackendError::Refused)?;
+        let in_flight = pending
+            .values()
+            .any(|op| matches!(op, PendingOp::Attach(k) if k == key));
+        if in_flight {
+            return Ok(Attached::pending(key.clone(), cols, rows));
         }
-        Ok(Attached { key: key.clone(), cols, rows, echo_channel: echo })
+        let n = self
+            .client
+            .request(
+                conn,
+                PortRequest::Attach { terminal: key.terminal.clone(), cols, rows, history: 1000 },
+            )
+            .map_err(BackendError::Refused)?;
+        self.links
+            .get_mut(&key.host)
+            .expect("link_mut found it")
+            .pending
+            .insert(n, PendingOp::Attach(key.clone()));
+        Ok(Attached::pending(key.clone(), cols, rows))
     }
 
     fn detach(&mut self, key: &TerminalKey) {
-        if let Some((a, _)) = self.links.get_mut(&key.host).and_then(|l| l.attachments.remove(&key.terminal)) {
-            a.detach();
-        }
+        let Some(l) = self.links.get_mut(&key.host) else { return };
+        let Some(conn) = l.conn else { return };
+        l.attached.remove(&key.terminal);
+        _ = self
+            .client
+            .request(conn, PortRequest::Detach { terminal: key.terminal.clone() });
     }
 
     fn send_input(&mut self, key: &TerminalKey, bytes: &[u8], now_ms: f64) -> Result<u64, BackendError> {
-        if !self.links.get(&key.host).is_some_and(|l| l.attachments.contains_key(&key.terminal)) {
-            self.attach(key, 80, 24)?;
-        }
         let _ = now_ms;
-        let link = self.link(&key.host)?;
-        let (a, _) = link.attachments.get(&key.terminal).ok_or_else(|| BackendError::NotFound(key.terminal.clone()))?;
-        a.send_input(bytes).map_err(BackendError::Refused)
+        let (conn, _) = self.link_mut(&key.host)?;
+        let attached = self
+            .links
+            .get(&key.host)
+            .is_some_and(|l| l.attached.contains(&key.terminal));
+        if !attached {
+            // The attachment is not up yet: attach at a default size and let
+            // the canvas resize once its size is known.
+            self.attach(key, 80, 24)?;
+            return Ok(0);
+        }
+        self.client
+            .request(conn, PortRequest::Input { terminal: key.terminal.clone(), bytes: bytes.to_vec() })
+            .map_err(BackendError::Refused)
     }
 
     fn resize(&mut self, key: &TerminalKey, cols: u16, rows: u16) -> Result<(), BackendError> {
-        let link = self.link(&key.host)?;
-        let (a, _) = link.attachments.get(&key.terminal).ok_or_else(|| BackendError::NotFound(key.terminal.clone()))?;
-        a.resize(cols, rows).map_err(BackendError::Refused)
+        let (conn, _) = self.link_mut(&key.host)?;
+        self.client
+            .request(conn, PortRequest::Resize { terminal: key.terminal.clone(), cols, rows })
+            .map(|_| ())
+            .map_err(BackendError::Refused)
     }
 
-    fn create_terminal(&mut self, host: &str, workspace: &str, _now_ms: f64) -> Result<TerminalKey, BackendError> {
-        let link = self.link(host)?;
-        let ws = link
-            .remote
-            .workspaces()
-            .into_iter()
-            .find(|w| w.id == workspace)
-            .ok_or_else(|| BackendError::NotFound(format!("workspace {workspace}")))?;
-        let id = link.remote.create_terminal(&ws).map_err(BackendError::Refused)?;
-        self.events.push(BackendEvent::Topology { host: host.into() });
-        Ok(TerminalKey::new(host, id))
+    fn create_terminal(&mut self, host: &str, workspace: &str, _now_ms: f64) -> Result<(), BackendError> {
+        let (conn, _) = self.link_mut(host)?;
+        let w = self.client.workspaces(conn).into_iter().find(|w| w.id == workspace);
+        let (cwd, space) = match &w {
+            Some(w) if w.id.starts_with("dir:") => (Some(w.cwd.clone()), None),
+            Some(w) => (Some(w.cwd.clone()).filter(|f| !f.is_empty()), Some(w.id.clone())),
+            None => (None, None),
+        };
+        let n = self
+            .client
+            .request(conn, PortRequest::Create { cwd, space, cols: 80, rows: 24 })
+            .map_err(BackendError::Refused)?;
+        self.links
+            .get_mut(host)
+            .expect("link_mut found it")
+            .pending
+            .insert(n, PendingOp::Create { host: host.into(), workspace: workspace.into() });
+        Ok(())
     }
 
     fn close_terminal(&mut self, key: &TerminalKey) -> Result<(), BackendError> {
         self.detach(key);
-        self.link(&key.host)?.remote.close_terminal(&key.terminal).map_err(BackendError::Refused)?;
-        self.events.push(BackendEvent::Topology { host: key.host.clone() });
+        let (conn, _) = self.link_mut(&key.host)?;
+        let n = self
+            .client
+            .request(conn, PortRequest::Close { terminal: key.terminal.clone() })
+            .map_err(BackendError::Refused)?;
+        self.links
+            .get_mut(&key.host)
+            .expect("link_mut found it")
+            .pending
+            .insert(n, PendingOp::Close(key.clone()));
         Ok(())
     }
 
     fn rename_terminal(&mut self, key: &TerminalKey, title: &str) -> Result<(), BackendError> {
-        self.link(&key.host)?.remote.rename_terminal(&key.terminal, title).map_err(BackendError::Refused)
+        let (conn, _) = self.link_mut(&key.host)?;
+        let n = self
+            .client
+            .request(conn, PortRequest::Rename { terminal: key.terminal.clone(), name: title.into() })
+            .map_err(BackendError::Refused)?;
+        self.links
+            .get_mut(&key.host)
+            .expect("link_mut found it")
+            .pending
+            .insert(n, PendingOp::Rename(key.clone()));
+        Ok(())
     }
 
     fn screen(&self, _key: &TerminalKey) -> Option<Screen> {
         // A real terminal's screen is the VT engine's (Lane B's canvas over
-        // regina-vt), fed by the Output events; styled runs here are the mock's.
+        // regina-vt), fed by the Term events; styled runs here are the mock's.
         None
     }
 
     fn poll(&mut self, _now_ms: f64) -> Vec<BackendEvent> {
-        for (host, link) in self.links.iter_mut() {
-            let port = link.remote.state();
-            let state = if link.state == ConnectionState::Disconnected && matches!(port, PortState::Idle) {
-                ConnectionState::Disconnected
-            } else {
-                map_state(&port)
-            };
-            if let PortState::Failed { message } | PortState::Backoff { message, .. } = &port {
-                link.last_error = message.clone();
+        for (conn, event) in self.client.take() {
+            let Some(host) = self.host_of(conn) else { continue };
+            match event {
+                PortEvent::State(port) => {
+                    if let PortState::Failed { message } | PortState::Backoff { message, .. } = &port {
+                        if let Some(l) = self.links.get_mut(&host) {
+                            l.last_error = message.clone();
+                        }
+                    }
+                    if let PortState::Connected { fallback_reason, .. } = &port {
+                        if let Some(l) = self.links.get_mut(&host) {
+                            l.fallback_reason = fallback_reason.clone();
+                        }
+                    }
+                }
+                PortEvent::Topology => {
+                    if self.links.get(&host).is_some_and(|l| l.state.is_connected()) {
+                        self.events.push(BackendEvent::Topology { host: host.clone() });
+                    }
+                }
+                PortEvent::Core { kind, terminal } => {
+                    let line = match terminal {
+                        Some(t) => format!("{kind}: {t}"),
+                        None => kind,
+                    };
+                    self.events.push(BackendEvent::Log { host: host.clone(), line });
+                }
+                PortEvent::Term { terminal, event } => {
+                    self.events.push(BackendEvent::Term {
+                        key: TerminalKey::new(host.clone(), terminal),
+                        event: map_term(event),
+                    });
+                }
+                PortEvent::Reply { request, result } => {
+                    let op = self.links.get_mut(&host).and_then(|l| l.pending.remove(&request));
+                    match (op, result) {
+                        (Some(PendingOp::Attach(key)), Ok(_)) => {
+                            let echo = self.echo(&key.host);
+                            if let Some(l) = self.links.get_mut(&host) {
+                                l.attached.insert(key.terminal.clone());
+                            }
+                            self.events.push(BackendEvent::Attached { key, echo_channel: echo });
+                        }
+                        (Some(PendingOp::Create { host, workspace }), Ok(id)) => {
+                            self.events.push(BackendEvent::Created {
+                                key: TerminalKey::new(host.clone(), id),
+                                host,
+                                workspace,
+                            });
+                        }
+                        (Some(PendingOp::Attach(key)), Err(error)) => {
+                            self.events.push(BackendEvent::Failed { key: Some(key), op: Op::Attach, error })
+                        }
+                        (Some(PendingOp::Close(key)), Err(error)) => {
+                            self.events.push(BackendEvent::Failed { key: Some(key), op: Op::Close, error })
+                        }
+                        (Some(PendingOp::Rename(key)), Err(error)) => {
+                            self.events.push(BackendEvent::Failed { key: Some(key), op: Op::Rename, error })
+                        }
+                        (Some(PendingOp::Create { .. }), Err(error)) => {
+                            self.events.push(BackendEvent::Failed { key: None, op: Op::Create, error })
+                        }
+                        (Some(PendingOp::Close(_) | PendingOp::Rename(_)), Ok(_)) => {}
+                        (None, _) => {}
+                    }
+                }
             }
+        }
+        // What the lists show: each connection's state, its statuses
+        // (notifications) and terminals that appeared or went away.
+        for (host, link) in self.links.iter_mut() {
+            let Some(conn) = link.conn else { continue };
+            let port = self.client.state(conn);
+            match &port {
+                PortState::Failed { message } | PortState::Backoff { message, .. } => link.last_error = message.clone(),
+                PortState::Connected { fallback_reason, .. } if !fallback_reason.is_empty() => {
+                    link.fallback_reason = fallback_reason.clone();
+                }
+                _ => {}
+            }
+            let state = match map_state(&port) {
+                // A connection object exists and is dialling: not offline yet.
+                ConnectionState::Disconnected if link.conn.is_some() => ConnectionState::Connecting,
+                s => s,
+            };
             if state != link.state {
+                if !state.is_connected() {
+                    link.attached.clear();
+                }
                 link.state = state.clone();
                 self.events.push(BackendEvent::State { host: host.clone(), state });
             }
-            let history = link.remote.history();
+            let history = self.client.history(conn);
             for line in history.iter().skip(link.logged) {
                 self.events.push(BackendEvent::Log { host: host.clone(), line: line.clone() });
             }
@@ -378,7 +667,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 continue;
             }
             let mut now: BTreeMap<String, Status> = BTreeMap::new();
-            for t in link.remote.workspaces().iter().flat_map(|w| w.terminals.iter()) {
+            for t in self.client.workspaces(conn).iter().flat_map(|w| w.terminals.iter()) {
                 if let Some(&from) = link.statuses.get(&t.id) {
                     if from != t.status {
                         self.events.push(BackendEvent::StatusChanged {
@@ -394,24 +683,6 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 self.events.push(BackendEvent::Topology { host: host.clone() });
             }
             link.statuses = now;
-            let mut closed = vec![];
-            for (term, (a, _)) in &link.attachments {
-                while let Some(e) = a.try_recv() {
-                    let key = TerminalKey::new(host.clone(), term.clone());
-                    match e {
-                        PortTermEvent::Output(bytes) => self.events.push(BackendEvent::Output { key, bytes }),
-                        PortTermEvent::PtyState { ack_seq, .. } => {
-                            self.events.push(BackendEvent::InputAck { key, seq: ack_seq })
-                        }
-                        PortTermEvent::Closed { .. } => closed.push(term.clone()),
-                        PortTermEvent::Suspended | PortTermEvent::Resumed => {}
-                    }
-                }
-            }
-            for term in closed {
-                link.attachments.remove(&term);
-                self.events.push(BackendEvent::Topology { host: host.clone() });
-            }
         }
         std::mem::take(&mut self.events)
     }
@@ -421,11 +692,27 @@ impl<C: ClientPort> Backend for RealBackend<C> {
     }
 }
 
+fn map_term(event: PortTermEvent) -> TermStream {
+    match event {
+        PortTermEvent::Output(bytes) => TermStream::Output(bytes),
+        PortTermEvent::PtyState { echo, icanon, ack_seq } => TermStream::PtyState { echo, icanon, ack_seq },
+        PortTermEvent::Ready { cols, rows, lines } => TermStream::Ready { cols, rows, lines },
+        PortTermEvent::History { lines, cols, vt } => TermStream::History { lines, cols, vt },
+        PortTermEvent::HistoryEnd { lines } => TermStream::HistoryEnd { lines },
+        PortTermEvent::Resized { cols, rows } => TermStream::Resized { cols, rows },
+        PortTermEvent::Suspended => TermStream::Suspended,
+        PortTermEvent::Resumed => TermStream::Resumed,
+        PortTermEvent::Closed { reason, exit_code } => TermStream::Closed { reason, exit_code },
+    }
+}
+
+#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Terminal;
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::rc::Rc;
 
     #[derive(Default)]
@@ -433,69 +720,70 @@ mod tests {
         state: Option<PortState>,
         workspaces: Vec<Workspace>,
         inputs: Vec<Vec<u8>>,
-        output: Vec<PortTermEvent>,
-        renamed: Vec<(String, String)>,
-        opened: Vec<ClientHost>,
-        history: Vec<String>,
-    }
-
-    struct FakeRemote(Rc<RefCell<Shared>>);
-    struct FakeAttach(Rc<RefCell<Shared>>);
-
-    impl AttachPort for FakeAttach {
-        fn try_recv(&self) -> Option<PortTermEvent> {
-            let mut s = self.0.borrow_mut();
-            if s.output.is_empty() { None } else { Some(s.output.remove(0)) }
-        }
-        fn send_input(&self, bytes: &[u8]) -> Result<u64, String> {
-            let mut s = self.0.borrow_mut();
-            s.inputs.push(bytes.to_vec());
-            Ok(s.inputs.len() as u64)
-        }
-        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
-            Ok(())
-        }
-        fn detach(&self) {}
-    }
-
-    impl RemotePort for FakeRemote {
-        fn state(&self) -> PortState {
-            self.0.borrow().state.clone().unwrap_or(PortState::Connecting { attempt: 1, transport: Transport::Quic })
-        }
-        fn workspaces(&self) -> Vec<Workspace> {
-            self.0.borrow().workspaces.clone()
-        }
-        fn attach(&self, _: &str, _: u16, _: u16) -> Result<Box<dyn AttachPort>, String> {
-            Ok(Box::new(FakeAttach(self.0.clone())))
-        }
-        fn create_terminal(&self, _: &Workspace) -> Result<String, String> {
-            Ok("t9".into())
-        }
-        fn close_terminal(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn rename_terminal(&self, t: &str, n: &str) -> Result<(), String> {
-            self.0.borrow_mut().renamed.push((t.into(), n.into()));
-            Ok(())
-        }
-        fn history(&self) -> Vec<String> {
-            self.0.borrow().history.clone()
-        }
-        fn traffic(&self) -> (u64, u64) {
-            (10, 20)
-        }
-        fn reconnect(&self) {}
-        fn disconnect(&self) {
-            self.0.borrow_mut().state = Some(PortState::Disconnected);
-        }
+        events: Vec<(Connection, PortEvent)>,
+        requests: Vec<PortRequest>,
+        /// Answers the fake gives the next request that waits for one.
+        replies: VecDeque<Result<String, String>>,
+        dialled: Vec<ClientHost>,
+        next_request: u64,
+        hung_up: Vec<Connection>,
+        reconnects: Vec<Connection>,
+        conn: Connection,
     }
 
     struct FakeClient(Rc<RefCell<Shared>>);
 
+    impl Default for FakeClient {
+        fn default() -> Self {
+            FakeClient(Rc::new(RefCell::new(Shared { conn: 1, ..Shared::default() })))
+        }
+    }
+
     impl ClientPort for FakeClient {
-        fn open(&mut self, host: &ClientHost) -> Box<dyn RemotePort> {
-            self.0.borrow_mut().opened.push(host.clone());
-            Box::new(FakeRemote(self.0.clone()))
+        fn dial(&mut self, host: &ClientHost) -> Connection {
+            let mut s = self.0.borrow_mut();
+            s.dialled.push(host.clone());
+            s.conn
+        }
+        fn hang_up(&mut self, conn: Connection) {
+            self.0.borrow_mut().hung_up.push(conn);
+        }
+        fn reconnect(&mut self, conn: Connection) {
+            self.0.borrow_mut().reconnects.push(conn);
+        }
+        fn state(&self, _conn: Connection) -> PortState {
+            self.0.borrow().state.clone().unwrap_or(PortState::Idle)
+        }
+        fn workspaces(&self, _conn: Connection) -> Vec<Workspace> {
+            self.0.borrow().workspaces.clone()
+        }
+        fn history(&self, _conn: Connection) -> Vec<String> {
+            vec![]
+        }
+        fn traffic(&self, _conn: Connection) -> (u64, u64) {
+            (10, 20)
+        }
+        fn request(&mut self, conn: Connection, request: PortRequest) -> Result<u64, String> {
+            let mut s = self.0.borrow_mut();
+            s.requests.push(request.clone());
+            match request {
+                PortRequest::Input { bytes, .. } => {
+                    s.inputs.push(bytes);
+                    Ok(s.inputs.len() as u64)
+                }
+                PortRequest::Resize { .. } | PortRequest::Focus { .. } | PortRequest::Detach { .. } => Ok(0),
+                _ => {
+                    s.next_request += 1;
+                    let n = s.next_request;
+                    if let Some(result) = s.replies.pop_front() {
+                        s.events.push((conn, PortEvent::Reply { request: n, result }));
+                    }
+                    Ok(n)
+                }
+            }
+        }
+        fn take(&mut self) -> Vec<(Connection, PortEvent)> {
+            std::mem::take(&mut self.0.borrow_mut().events)
         }
         fn name(&self) -> &'static str {
             "fake"
@@ -531,9 +819,10 @@ mod tests {
     fn connected(features: &[&str]) -> PortState {
         PortState::Connected {
             transport: Transport::Tcp,
-            version: "hc 0.1.19".into(),
+            version: "rgn 0.1.27".into(),
             features: features.iter().map(|s| s.to_string()).collect(),
             core_name: "studio".into(),
+            core_id: "c0ffee".into(),
             home: "/home/a".into(),
             cert_sha256: "ab".repeat(32),
             rtt_ms: Some(40),
@@ -541,13 +830,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_remote_becomes_state_workspaces_and_events() {
-        let shared = Rc::new(RefCell::new(Shared::default()));
-        let mut b = RealBackend::new(FakeClient(shared.clone()));
+    /// A connected backend whose client is the fake.
+    fn up() -> (RealBackend<FakeClient>, Rc<RefCell<Shared>>) {
+        let client = FakeClient::default();
+        let shared = client.0.clone();
+        let mut b = RealBackend::new(client);
         b.connect(&host(), 0.0);
-        assert_eq!(shared.borrow().opened[0].address, "10.0.0.2:4433");
-        assert_eq!(shared.borrow().opened[0].cert_pin, "ab".repeat(32));
+        shared.borrow_mut().state = Some(connected(&["regina_echo"]));
+        b.poll(1.0);
+        (b, shared)
+    }
+
+    #[test]
+    fn a_dial_becomes_state_lists_and_numbered_replies() {
+        let client = FakeClient::default();
+        let shared = client.0.clone();
+        let mut b = RealBackend::new(client);
+        b.connect(&host(), 0.0);
+        assert_eq!(shared.borrow().dialled[0].address, "10.0.0.2:4433");
+        assert_eq!(shared.borrow().dialled[0].cert_pin, "ab".repeat(32));
         assert_eq!(b.state("h1"), ConnectionState::Connecting);
         let key = TerminalKey::new("h1", "t1");
         assert!(matches!(b.send_input(&key, b"x", 0.0), Err(BackendError::NotConnected(_))));
@@ -560,70 +861,150 @@ mod tests {
                 cwd: "/".into(),
                 terminals: vec![term("t1", Status::Running)],
             }];
-            s.history = vec!["connected over TCP".into()];
         }
         let events = b.poll(1.0);
         assert!(events.contains(&BackendEvent::State {
             host: "h1".into(),
             state: ConnectionState::Connected { transport: Transport::Tcp }
         }));
-        assert!(events.contains(&BackendEvent::Log { host: "h1".into(), line: "connected over TCP".into() }));
         assert_eq!(b.workspaces("h1")[0].terminals.len(), 1);
+        let info = b.server_info("h1").unwrap();
+        assert_eq!((info.home.as_str(), info.core_id.as_str(), info.machine.as_str()), ("/home/a", "c0ffee", "studio"));
         let d = b.diagnostics("h1");
         assert_eq!((d.fallback_reason.as_str(), d.rtt_ms, d.bytes_in), ("udp blocked", Some(40.0), 10));
-        assert_eq!(b.server_info("h1").unwrap().home, "/home/a");
-        let attached = b.attach(&key, 100, 30).unwrap();
-        assert!(!attached.echo_channel, "an old core without regina_echo: no prediction");
-        assert_eq!(b.send_input(&key, b"ls\r", 2.0).unwrap(), 1);
-        shared.borrow_mut().output = vec![
-            PortTermEvent::Output(b"hi".to_vec()),
-            PortTermEvent::PtyState { echo: true, icanon: true, ack_seq: 1 },
-        ];
+
+        // The attach is a request; its answer is the event.
+        let a = b.attach(&key, 100, 30).unwrap();
+        assert!(a.pending && !a.echo_channel);
+        assert!(matches!(shared.borrow().requests.last(), Some(PortRequest::Attach { cols: 100, rows: 30, .. })));
+        // A second attach before the reply is not a second request.
+        let n = shared.borrow().requests.len();
+        assert!(b.attach(&key, 100, 30).unwrap().pending);
+        assert_eq!(shared.borrow().requests.len(), n);
+        // The reply makes it attached, with the echo channel the hello has.
+        shared.borrow_mut().state = Some(connected(&["regina_echo"]));
+        shared.borrow_mut().events.push((1, PortEvent::Reply { request: 1, result: Ok(String::new()) }));
+        let events = b.poll(2.0);
+        assert!(events.contains(&BackendEvent::Attached { key: key.clone(), echo_channel: true }), "{events:?}");
+        // Attached now: the canvas's size is a resize, input goes to the core in order.
+        assert!(!b.attach(&key, 90, 25).unwrap().pending);
+        assert!(matches!(shared.borrow().requests.last(), Some(PortRequest::Resize { cols: 90, rows: 25, .. })));
+        assert_eq!(b.send_input(&key, b"ls\r", 3.0).unwrap(), 1);
+        assert_eq!(b.send_input(&key, b"x", 3.1).unwrap(), 2);
+        assert_eq!(shared.borrow().inputs, vec![b"ls\r".to_vec(), b"x".to_vec()]);
+
+        // Term stream events pass through, keyed by host and terminal.
+        shared.borrow_mut().events.push((
+            1,
+            PortEvent::Term { terminal: "t1".into(), event: PortTermEvent::Output(b"hi".to_vec()) },
+        ));
+        shared.borrow_mut().events.push((1, PortEvent::Term { terminal: "t1".into(), event: PortTermEvent::Suspended }));
+        let events = b.poll(4.0);
+        assert!(events.contains(&BackendEvent::Term { key: key.clone(), event: TermStream::Output(b"hi".to_vec()) }));
+        assert!(events.contains(&BackendEvent::Term { key: key.clone(), event: TermStream::Suspended }));
+
+        // A status change is an event; a terminal appearing is a topology change.
         shared.borrow_mut().workspaces[0].terminals[0].status = Status::Blocked;
-        let events = b.poll(3.0);
-        assert!(events.contains(&BackendEvent::Output { key: key.clone(), bytes: b"hi".to_vec() }));
-        assert!(events.contains(&BackendEvent::InputAck { key: key.clone(), seq: 1 }));
+        let events = b.poll(5.0);
         assert!(events.contains(&BackendEvent::StatusChanged {
             key: key.clone(),
             from: Status::Running,
             to: Status::Blocked
         }));
+        shared.borrow_mut().workspaces[0].terminals.push(term("t2", Status::Idle));
+        let events = b.poll(6.0);
+        assert!(events.contains(&BackendEvent::Topology { host: "h1".into() }));
+
+        // Create answers a key; a failed rename is reported.
+        shared.borrow_mut().replies.push_back(Ok("t9".into()));
+        b.create_terminal("h1", "w", 7.0).unwrap();
+        let events = b.poll(7.5);
+        assert!(
+            events.contains(&BackendEvent::Created {
+                host: "h1".into(),
+                workspace: "w".into(),
+                key: TerminalKey::new("h1", "t9")
+            }),
+            "{events:?}"
+        );
+        shared.borrow_mut().replies.push_back(Err("no such terminal".into()));
         b.rename_terminal(&key, "x").unwrap();
-        assert_eq!(shared.borrow().renamed, vec![("t1".into(), "x".into())]);
-        assert_eq!(b.create_terminal("h1", "w", 4.0).unwrap(), TerminalKey::new("h1", "t9"));
-        // Backoff is a reconnect; a failure keeps its reason for diagnostics.
+        let events = b.poll(8.0);
+        assert!(events.contains(&BackendEvent::Failed {
+            key: Some(key.clone()),
+            op: Op::Rename,
+            error: "no such terminal".into()
+        }));
+
+        // Backoff is a reconnect; a failure keeps its reason.
         shared.borrow_mut().state =
             Some(PortState::Backoff { attempt: 2, retry_in_ms: 500, message: "timeout".into() });
-        b.poll(5.0);
+        b.poll(9.0);
         assert_eq!(b.state("h1"), ConnectionState::Reconnecting { attempt: 2 });
         shared.borrow_mut().state = Some(PortState::Failed { message: "certificate mismatch".into() });
-        b.poll(6.0);
-        assert_eq!(b.state("h1"), ConnectionState::Failed { reason: "certificate mismatch".into() });
+        let events = b.poll(10.0);
+        assert!(events.contains(&BackendEvent::State {
+            host: "h1".into(),
+            state: ConnectionState::Failed { reason: "certificate mismatch".into() }
+        }));
         assert!(b.workspaces("h1").is_empty());
         assert_eq!(b.diagnostics("h1").last_error, "certificate mismatch");
+
+        // A person's disconnect hangs up; the next connect dials anew.
+        b.disconnect("h1");
+        assert_eq!(shared.borrow().hung_up, vec![1]);
+        b.connect(&host(), 11.0);
+        assert_eq!(shared.borrow().dialled.len(), 2);
+        // A connect while connected reconnects the same connection.
+        b.connect(&host(), 12.0);
+        assert_eq!(shared.borrow().reconnects, vec![1]);
+    }
+
+    #[test]
+    fn a_failed_attach_says_so_and_a_new_attach_tries_again() {
+        let (mut b, shared) = up();
+        let key = TerminalKey::new("h1", "t1");
+        shared.borrow_mut().replies.push_back(Err("no such terminal".into()));
+        assert!(b.attach(&key, 80, 24).unwrap().pending);
+        let events = b.poll(2.0);
+        assert!(events.contains(&BackendEvent::Failed {
+            key: Some(key.clone()),
+            op: Op::Attach,
+            error: "no such terminal".into()
+        }));
+        // Not attached: the next attach sends a new request.
+        let before = shared.borrow().requests.len();
+        assert!(b.attach(&key, 80, 24).unwrap().pending);
+        assert_eq!(shared.borrow().requests.len(), before + 1);
+        // Input before an attach attaches first (the canvas is not there yet).
+        shared.borrow_mut().replies.push_back(Ok(String::new()));
+        b.send_input(&key, b"x", 3.0).unwrap();
+        assert!(matches!(shared.borrow().requests.last(), Some(PortRequest::Attach { .. })));
     }
 
     #[test]
     fn the_client_gets_the_core_id_and_never_a_printable_token() {
-        let shared = Rc::new(RefCell::new(Shared::default()));
-        let mut b = RealBackend::new(FakeClient(shared.clone()));
+        let client = FakeClient::default();
+        let shared = client.0.clone();
+        let mut b = RealBackend::new(client);
         let h = HostConfig { core_id: "c0ffee".into(), token: "long-lived-token-0123".into(), ..host() };
         b.connect(&h, 0.0);
-        let opened = shared.borrow().opened[0].clone();
+        let opened = shared.borrow().dialled[0].clone();
         assert_eq!((opened.token.as_str(), opened.core_id.as_deref()), ("long-lived-token-0123", Some("c0ffee")));
         let shown = format!("{opened:?}");
         assert!(!shown.contains("long-lived-token-0123") && shown.contains("<21 bytes>"), "{shown}");
-        let shared2 = Rc::new(RefCell::new(Shared::default()));
-        RealBackend::new(FakeClient(shared2.clone())).connect(&host(), 0.0);
-        assert_eq!(shared2.borrow().opened[0].core_id, None, "no id named: none sent");
+        let client2 = FakeClient::default();
+        let shared2 = client2.0.clone();
+        RealBackend::new(client2).connect(&host(), 0.0);
+        assert_eq!(shared2.borrow().dialled[0].core_id, None, "no id named: none sent");
     }
 
     #[test]
-    fn the_unbound_client_fails_every_dial_saying_why() {
-        let mut b = RealBackend::new(UnboundClient);
+    fn the_unlinked_client_fails_every_dial_saying_why() {
+        let mut b = RealBackend::new(UnlinkedClient);
         b.connect(&host(), 0.0);
         b.poll(1.0);
-        assert_eq!(b.state("h1"), ConnectionState::Failed { reason: UNBOUND_REASON.into() });
-        assert_eq!(b.kind(), "unbound");
+        assert_eq!(b.state("h1"), ConnectionState::Failed { reason: UNLINKED_REASON.into() });
+        assert_eq!(b.kind(), "unlinked");
     }
 }
