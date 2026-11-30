@@ -95,6 +95,45 @@ impl Link for Loopback {
 enum Conn {
     Preview,
     Remote,
+    /// The screens' backend (regina-app's AppCore): see [`mirror`].
+    Core { sent: std::sync::Arc<Mutex<Vec<ToCore>>>, painted: Vec<u8> },
+}
+
+/// What a mirrored session sends the screens' backend, taken with [`take`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToCore {
+    /// Typed input, keys and pastes, encoded by libghostty for the terminal's modes.
+    Input(Vec<u8>),
+    /// The canvas's grid changed size.
+    Resize(u16, u16),
+}
+
+/// The link of a mirrored session: everything it sends is queued for the
+/// backend. No `PTY_STATE` comes through AppCore yet, so echo prediction
+/// does not run on it (`supports_echo` is false), and the viewer's automatic
+/// replies (cursor reports, device attributes) are not passed on: a backend
+/// that draws its own screen runs no program that asked for them.
+struct CoreLink(std::sync::Arc<Mutex<Vec<ToCore>>>);
+
+impl CoreLink {
+    fn push(&self, op: ToCore) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(op);
+    }
+}
+
+impl Link for CoreLink {
+    fn supports_echo(&self) -> bool {
+        false
+    }
+    fn send_input(&mut self, bytes: &[u8]) -> Result<u64, LinkDown> {
+        self.push(ToCore::Input(bytes.to_vec()));
+        Ok(0)
+    }
+    fn send_automatic(&mut self, _bytes: &[u8]) {}
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.push(ToCore::Resize(cols, rows));
+    }
+    fn focus(&mut self, _focused: bool) {}
 }
 
 struct Entry {
@@ -143,6 +182,47 @@ pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), St
     r.previews.remove(key);
     r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote });
     Ok(())
+}
+
+/// Puts `key` on the screens' backend (AppCore, Demo Mode's mock or a paired
+/// host): its session draws what [`paint`] gives it, and what it sends waits
+/// in [`take`]. A key already mirrored, or attached to a connection, is left
+/// as it is; a preview is replaced.
+pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
+    let mut r = registry();
+    if r.sessions.get(key).is_some_and(|e| !matches!(e.conn, Conn::Preview)) {
+        return Ok(());
+    }
+    let settings = r.settings.clone();
+    let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let link: BoxedLink = Box::new(CoreLink(sent.clone()));
+    let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
+    r.previews.remove(key);
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() } });
+    Ok(())
+}
+
+/// Repaints a mirrored `key` with `vt` (the backend's screen as VT, from
+/// scratch) when it differs from the last paint. Answers whether it did.
+pub fn paint(key: &str, vt: &[u8]) -> bool {
+    let mut r = registry();
+    let Some(e) = r.sessions.get_mut(key) else { return false };
+    let Conn::Core { painted, .. } = &mut e.conn else { return false };
+    if painted.as_slice() == vt {
+        return false;
+    }
+    *painted = vt.to_vec();
+    e.session.ingest(StreamEvent::Data(vt.to_vec()), Instant::now());
+    true
+}
+
+/// What a mirrored `key`'s session sent since the last call, in order.
+pub fn take(key: &str) -> Vec<ToCore> {
+    let r = registry();
+    match r.sessions.get(key).map(|e| &e.conn) {
+        Some(Conn::Core { sent, .. }) => std::mem::take(&mut *sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+        _ => Vec::new(),
+    }
 }
 
 /// One frame of `key`'s attach stream.
@@ -274,6 +354,7 @@ pub fn field(key: &str, value: &str, composing: bool) -> Result<View, String> {
 }
 
 /// An accessory bar key for `key`.
+#[allow(dead_code)] // the preview's tests; the view sends [`modifier`]
 pub fn accessory(key: &str, name: &str) -> Result<View, String> {
     if regina_terminal::keys::accessory(name).is_none() {
         return Err(format!("no accessory key {name:?}"));
@@ -284,6 +365,43 @@ pub fn accessory(key: &str, name: &str) -> Result<View, String> {
     .map(|(_, v)| v)
 }
 
+
+/// The bar's Ctrl or Alt as the screens' setting has it: a tap latches it for
+/// the next key, or until it is tapped again when `lock` (Settings › Keyboard,
+/// "Ctrl Releases After One Key" off); a tap on a latched one lets it go.
+/// Any other name is an ordinary accessory key.
+pub fn modifier(key: &str, name: &str, lock: bool) -> Result<View, String> {
+    use regina_terminal::keys::Latch;
+    let latch = |s: &TerminalSession<BoxedLink>| match name {
+        "ctrl" => Some(s.sticky().ctrl),
+        "alt" => Some(s.sticky().alt),
+        _ => None,
+    };
+    if regina_terminal::keys::accessory(name).is_none() {
+        return Err(format!("no accessory key {name:?}"));
+    }
+    with(key, |s, now| match latch(s) {
+        None => {
+            s.accessory(name, now);
+        }
+        Some(Latch::Off) => {
+            s.accessory(name, now);
+            if lock {
+                s.accessory(name, now);
+            }
+        }
+        Some(_) => {
+            // Once, then locked, then off: at most two taps.
+            for _ in 0..2 {
+                if latch(s) == Some(Latch::Off) {
+                    break;
+                }
+                s.accessory(name, now);
+            }
+        }
+    })
+    .map(|(_, v)| v)
+}
 
 /// A key the input field heard (a hardware keyboard, or a soft keyboard's
 /// named key): by `KeyboardEvent.code` and `.key`, with its modifiers.
@@ -337,6 +455,27 @@ mod tests {
         assert!(message(key, "garbage").is_err());
         let (_, open) = message(key, "open https%3A%2F%2Fexample.com").unwrap();
         assert_eq!(open.as_deref(), Some("https://example.com"));
+        detach(key);
+    }
+
+    #[test]
+    fn ctrl_follows_the_screens_release_setting() {
+        let key = "test-modifier";
+        let z = regina_terminal::field::SENTINEL;
+        // Releases after one key.
+        assert!(modifier(key, "ctrl", false).unwrap().ctrl);
+        assert!(!field(key, &format!("{z}c"), false).unwrap().ctrl);
+        // A tap on a latched Ctrl lets it go.
+        assert!(modifier(key, "ctrl", false).unwrap().ctrl);
+        assert!(!modifier(key, "ctrl", false).unwrap().ctrl);
+        // Kept until tapped again.
+        assert!(modifier(key, "ctrl", true).unwrap().ctrl);
+        assert!(field(key, &format!("{z}c"), false).unwrap().ctrl);
+        assert!(!modifier(key, "ctrl", true).unwrap().ctrl);
+        // Alt, and an ordinary key.
+        assert!(modifier(key, "alt", false).unwrap().alt);
+        assert!(!modifier(key, "alt", false).unwrap().alt);
+        assert!(modifier(key, "tab", false).is_ok() && modifier(key, "nope", false).is_err());
         detach(key);
     }
 

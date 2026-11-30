@@ -1,0 +1,43 @@
+// Regina's design: the icon set (assets/icons, drawn by tools/make-icons.mjs).
+// Colours stay the platform's roles; the one accent is the system's.
+// Apple draws the SF Symbol where one names the same thing; every other host,
+// and every session icon everywhere, draws Regina's own SVG.
+forma regina
+
+icons
+  icon.app-claude = icon(svg "icons/app-claude.svg")
+  icon.app-codex = icon(svg "icons/app-codex.svg")
+  icon.app-gemini = icon(svg "icons/app-gemini.svg")
+  icon.app-git = icon(svg "icons/app-git.svg")
+  icon.app-neovim = icon(svg "icons/app-neovim.svg")
+  icon.app-shell = icon(svg "icons/app-shell.svg")
+  icon.app-generic = icon(svg "icons/app-generic.svg")
+  icon.host-desktop = icon(sf "desktopcomputer", svg "icons/host-desktop.svg")
+  icon.host-laptop = icon(sf "laptopcomputer", svg "icons/host-laptop.svg")
+  icon.host-server = icon(sf "server.rack", svg "icons/host-server.svg")
+  icon.offline = icon(sf "wifi.slash", svg "icons/offline.svg")
+  icon.chevron-right = icon(sf "chevron.right", svg "icons/chevron-right.svg")
+  icon.chevron-down = icon(sf "chevron.down", svg "icons/chevron-down.svg")
+  icon.updown = icon(sf "chevron.up.chevron.down", svg "icons/updown.svg")
+  icon.filter-on = icon(sf "line.3.horizontal.decrease.circle.fill", svg "icons/filter-on.svg")
+  icon.qr = icon(sf "qrcode", svg "icons/qr.svg")
+  icon.key-left = icon(sf "arrow.left", svg "icons/key-left.svg")
+  icon.key-right = icon(sf "arrow.right", svg "icons/key-right.svg")
+  icon.key-up = icon(sf "arrow.up", svg "icons/key-up.svg")
+  icon.key-down = icon(sf "arrow.down", svg "icons/key-down.svg")
+  icon.set-general = icon(sf "slider.horizontal.3", svg "icons/set-general.svg")
+  icon.set-hosts = icon(sf "display.2", svg "icons/set-hosts.svg")
+  icon.set-interface = icon(sf "circle.lefthalf.filled", svg "icons/set-interface.svg")
+  icon.set-themes = icon(sf "paintpalette", svg "icons/set-themes.svg")
+  icon.set-terminal = icon(sf "apple.terminal", svg "icons/set-terminal.svg")
+  icon.set-keyboard = icon(sf "keyboard", svg "icons/set-keyboard.svg")
+  icon.set-developer = icon(sf "curlybraces", svg "icons/set-developer.svg")
+  icon.set-about = icon(sf "info.circle", svg "icons/set-about.svg")
+  icon.status-blocked = icon(sf "exclamationmark.circle", svg "icons/status-blocked.svg")
+  icon.status-done = icon(sf "checkmark.circle", svg "icons/status-done.svg")
+  icon.status-running = icon(sf "smallcircle.filled.circle", svg "icons/status-running.svg")
+  icon.status-idle = icon(sf "minus.circle", svg "icons/status-idle.svg")
+
+theme
+  // The glyph on a session's or a setting's colour tile, and on the armed key's accent fill.
+  ink.on-tile = #ffffff  scheme=fixed

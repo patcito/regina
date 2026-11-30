@@ -1,11 +1,16 @@
 # Regina mobile (iOS and Android)
 
 Status: **phase 1 in progress.** Phase 0 laid the foundation (libghostty-vt
-for the phones, the Exact app scaffold, the release pipeline). Phase 1's
-terminal lane adds the terminal itself: the model, the GPU canvas, input and
-echo prediction shared with the desktop ([The terminal](#the-terminal)); its
-transport lane adds the client that pairs with a host and talks to herdr-core
-([Talking to herdr-core](#talking-to-herdr-core-regina-client)).
+for the phones, the Exact app scaffold, the release pipeline). In phase 1
+every screen of `DESIGN.md` is built (Lane C, [The screens](#the-screens-phase-1-lane-c))
+and driven by tests on Exact's headless Linux host, over a mock backend (Demo
+Mode); the terminal lane (Lane B) adds the terminal itself: the model, the GPU
+canvas, input and echo prediction shared with the desktop
+([The terminal](#the-terminal)); the transport lane (Lane A) adds the client
+that pairs with a host and talks to herdr-core
+([Talking to herdr-core](#talking-to-herdr-core-regina-client)). The
+screens' backend is not bound to that client yet
+([Integration points](#integration-points)).
 **Neither app has been launched on a phone, an emulator or a simulator**:
 what they show on a device is unverified; everything below that says
 "tested" ran on the build machine.
@@ -13,6 +18,12 @@ what they show on a device is unverified; everything below that says
 ```
 mobile/
   regina/            the Exact app (app.json, app.contract, data/ crate, gpu/ module, assets/)
+    app.contract       every screen; terminal.contract the terminal canvas
+    app.forma          Regina's icon set (assets/icons, drawn by tools/make-icons.mjs)
+    app.test.contract  the screens' tests, run headless on the Linux host
+    tools/             make-icons.mjs, screenshots.sh
+  crates/regina-app/ the app's state: the Backend seam, the mock, the regina-client
+                     adapter, pairing, settings, themes (no UI, plain cargo test)
   regina/net.contract    the network's shapes (hosts, workspaces, sessions, replies)
   crates/regina-vt/  libghostty-vt's render state over the shared ghostty-vt binding: VT bytes in, a grid out
   crates/regina-frame/     the frame the canvas draws, its codec, canvas messages, themes, gestures (no libghostty)
@@ -57,16 +68,15 @@ hardware-accelerated Material canvas on Android, from one source:
   sheets, buttons. It is laid out for the five screens in `DESIGN.md` (home,
   connect sheet, terminal, settings, switcher).
 - `regina/data/` is a **Rust data crate** (`app.json` `rust.data`): it answers
-  the view's sources (`proofOfLife`, `sampleHost`). Exact compiles it into
-  every host binary (the iOS app and the Android app's native library) and
-  also boots it on the build machine to bake first-frame answers into the
-  plan; a baked answer is not asked again on the device. Only `sampleHost`
-  is baked. A baked `proofOfLife` would be the build machine's grid
-  (`libs/host`), drawn by a phone that never calls its own libghostty-vt, so
-  off Android and iOS the source answers `DeferredAtBake` and the bake
-  compiles nothing for it; on the phone it runs the library linked into that
-  binary at boot. If that library fails there, the app refuses to boot,
-  which is the point of a proof of life.
+  the view's sources from `crates/regina-app` ("The screens" below). Exact
+  compiles it into every host binary (the iOS app and the Android app's
+  native library) and also boots it on the build machine to bake first-frame
+  answers into the plan; a baked answer is not asked again on the device. So
+  every live source answers a "not ready" placeholder at the clock's zero
+  (the bake's and the first frame's arguments) and reads nothing, and the
+  `engine` source (libghostty-vt's proof of life, shown in Settings › About)
+  answers `DeferredAtBake` off Android and iOS, so the phone runs the
+  library linked into its own binary.
 - There is no `app.ts`, so no JavaScript engine ships in the app.
 
 ### How the terminal engine gets into the app
@@ -418,18 +428,23 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   shipped atom-one-dark, checked against `app/src/settings.rs` and
   `app/defaults/themes` by a test; graphite for a dark appearance and paper
   for a light one, as the desktop picks.
-- **Until a host attaches a terminal** (`data/src/terminal.rs` `attach`),
-  the screen opens a local preview that echoes what is typed, so the whole
-  path (field, keys, canvas) works before pairing. Nothing calls `attach`
-  yet: the network module (`net.rs`) draws its own `reginaScreen` from a
-  regina-vt grid, and the terminal route opens from `sampleHost`'s list, so
-  today the canvas always shows the preview. Joining them is one adapter:
-  regina-client's `TermEvent` maps onto `StreamEvent` one for one
-  (`Output` to `Data`, `PtyState` through `StreamEvent::pty_state`,
-  `Suspended` to `Lost`, `Closed` to `Closed`, the rest by name), its
-  `Attachment` has `Link`'s required calls (input with its sequence,
-  automatic replies, resize, focus), and echo support is the hello's
-  `regina_echo` feature.
+- **Which session a terminal is.** A terminal the screens' AppCore knows
+  (Demo Mode's, or a paired host's once the client is bound) is mirrored
+  (`data/src/lib.rs` `sync_terminal`, `terminal.rs` `mirror`): what the
+  canvas, the field and the accessory bar send is handed to AppCore
+  (`send_input`, `resize`), and AppCore's screen is painted back into the
+  session as VT (`screen_vt`: palette colours kept, control characters
+  dropped), before and after every terminal source. AppCore carries no
+  `PTY_STATE` yet, so echo prediction does not run on a mirrored terminal,
+  and the viewer's automatic replies are not passed on. Any other key opens
+  a local preview that echoes what is typed. A connection can still take a
+  key over with `attach`; nothing calls it yet. Joining regina-client's
+  attach stream to it is one adapter: `TermEvent` maps onto `StreamEvent`
+  one for one (`Output` to `Data`, `PtyState` through
+  `StreamEvent::pty_state`, `Suspended` to `Lost`, `Closed` to `Closed`, the
+  rest by name), its `Attachment` has `Link`'s required calls (input with
+  its sequence, automatic replies, resize, focus), and echo support is the
+  hello's `regina_echo` feature.
 
 **Performance** (`cargo bench --manifest-path mobile/crates/regina-render/Cargo.toml`,
 this build machine, a full-screen redraw of a screen with every cell
@@ -447,7 +462,7 @@ call; a mid phone's cores are a few times slower, which leaves a 16 ms frame
 well clear. The GPU's own time was not measured (no GPU on this machine,
 no device): measure it on a phone with Exact's `exactCanvasPerformance`.
 
-**Tests** (`mobile/tests/run.sh terminal render echo app`):
+**Tests** (`mobile/tests/run.sh terminal render echo gpu contract`):
 
 - recorded bash sessions (the desktop's, `regina_echo::recorded`) replayed
   through a whole `TerminalSession`: every key pressed as the phone presses
@@ -525,19 +540,158 @@ documents).
   The iOS link and the APK are proven by their contents (symbols, the native
   library), not by running them.
 
+## The screens (phase 1, Lane C)
+
+Every screen of `DESIGN.md` is in `regina/app.contract`; `DESIGN.md` marks
+what each section does. They are drawn by Exact's own controls (grouped lists,
+sheets, menus, switches, the bar's search) and Regina's own icon set, light
+and dark, and are driven end to end by `regina/app.test.contract`.
+
+```
+app.contract (view, persisted settings)
+   │  sources: home, hosts, terminal, switcher, diagnostics, logs, themes, ...
+   ▼
+regina/data (DataSource)  ── app storage: app:/data/hosts.json
+   │                      ── secret store: regina-hosts (tokens, pins)
+   ▼
+crates/regina-app AppCore (hosts, alerts, the screens' models)
+   │  Backend trait
+   ├── MockBackend            Demo Mode: simulated hosts, statuses, a shell
+   └── RealBackend<ClientPort>  regina-client, through one adapter
+```
+
+- **The clock.** A task ticks once a second (`now`, epoch ms from
+  `exactTime()`), and every live source takes it as an argument, so the
+  backend advances and the screens redraw from what it gathered. At `now ==
+  0`, the bake's and the first frame's state, a live source answers a "not
+  ready" placeholder and reads no storage.
+- **Persistence.** Settings are root `state … persist` values (UserDefaults on
+  iOS, the app's store on Android). The host list (names, addresses, order,
+  the TCP fallback address) is `app:/data/hosts.json`; each host's token and
+  certificate pin are one secret, `regina-hosts` (`secret.keep`: the iOS
+  Keychain, Android Keystore-wrapped files). No token is ever in app storage,
+  a log line or the diagnostics report.
+- **Pairing.** The connect sheet's two ways: "Set Up Manually" (address,
+  port, name, token, fingerprint, each validated as typed; the fingerprint
+  is required, as herdr-core and regina-client have no trust on first
+  use) and "Pair via QR Code" (the back camera through
+  `@exact/media-capture` and the `exact-camera` view,
+  `@exact/barcode-detection`'s live `detectedBarcodes`). A `regina://pair?…`
+  link (`host.ios.urlSchemes`, `host.android.urlSchemes`) opens the same
+  confirmation. Re-pairing an address with another certificate asks first.
+  The code is `rgn pair`'s (`v`, `n`, `id`, `q`, `t`, `pin`, `tok`: the
+  core's long-lived `quic_auth_token`, kept only in the secret store). The
+  data crate reads it with `regina_client::pairing::parse` (its
+  `WireParser` in the `PayloadParser` seam); `regina_app::pairing::QueryParser`
+  applies the same rules without that dependency, for regina-app's tests.
+- **Demo Mode** (Settings › Developer, or the empty home's "Try Demo Mode")
+  swaps the backend for the mock: Studio, MacBook Air and a flaky staging-1,
+  with agents that block and finish on a schedule. A paired address chooses a
+  simulated behaviour (`unreachable`, `badtoken`, `badpin`, `udp-blocked`,
+  `flaky`; `crates/regina-app/src/mock.rs`).
+- **Notifications.** A terminal turning Blocked or Done raises one local
+  notification (`@exact/notifications`, tagged by terminal, tapping opens it)
+  while the app runs; Settings › General turns them off and asks permission
+  when turned on. Notifications while the app is in the background need a
+  push from the core (`@exact/push`) and are not built.
+- **Accessibility.** Every symbol button has a label; status glyphs carry
+  their status as their label; text uses the platform's text styles, so it
+  follows Dynamic Type; colours are roles (`-exact-label`,
+  `-exact-secondary-label`) except the session tiles, whose glyph is a fixed
+  white token (`ink.on-tile` in `app.forma`) on colours chosen for contrast.
+- **Tablet.** The home route is a split route (`navigationSplit="split"`): on
+  an iPad or a wide window the terminal opens beside the list.
+
+### Exact modules checked and used
+
+| Need | Used | Checked, not used (why) |
+|---|---|---|
+| lists, rows, sections | `list appearance="auto" listStyle="inset-grouped"`, `link` rows, `EmptyState`, `Badge` (`exact:content`) | `virtualized` (lists are short) |
+| navigation, sheets | `routes`, `push`/`back`/`replace`, `navigationPresentation="modal"`/`"fullscreen"`, `navigationSplit`, `navigationBar="none"` (terminal, switcher), `dialog` (connect sheet, alerts) | |
+| gestures | long-form swipe actions (`swipeContent`, `swipeTrailing`), `contextmenu` + `contextPopover` menus, `refresh=` pull to refresh, `swipe-follow` on switcher cards | drag to reorder: Exact has no drag-and-drop reordering of rows or cards; reordering is Move Earlier/Later (switcher) and Move Up/Down (hosts, accessory keys) |
+| forms, settings | `persist` states, `input` (search, text, password, number), `textarea`, `select`, `input type="range"`, `input type="checkbox" switch`, `radiogroup` segmented controls | |
+| QR, camera | `@exact/media-capture` (`getUserMedia`, `stopTrack`, `cameraStatus`), `@exact/camera` (`exact-camera` viewfinder), `@exact/barcode-detection` (`getSupportedFormats`, `detectedBarcodes`) | `takePhoto` + `detectBarcodes` on a still (live scanning is there) |
+| secure storage | the data source's `Store` under `secret.keep regina-hosts` | `@exact/local-auth` (a Face ID gate on the tokens: not asked for) |
+| app storage | `exact_data::storage` (`fs.readFile`, `fs.atomicWriteFile`, `fs.writeFile`) | SQLite (a list of a few hosts) |
+| haptics | `haptic("selection" \| "success" \| "impact-light")`, each behind its setting | `-exact-press-haptic` |
+| theming | `setScheme` (Interface: Auto, Light, Dark), `app.forma` icons and one token, `color-scheme="dark"` on the terminal and switcher | forma axes (no app-defined modes) |
+| notifications | `@exact/notifications` (`showNotification`, `requestNotificationPermission`, `notificationStatus`) | `@exact/push` (needs the core to send pushes), `setAppBadge` |
+| clipboard, share | `copyText` (Copy All, the canvas's selection), `share` (screen text, the diagnostics file) | `@exact/clipboard`'s `writeText`/`readText`: data code only (`app.ts`), and this app has none; paste is the field's own |
+| deep links | `host.*.urlSchemes: ["regina"]`, a `/pair` route | `protocol_handlers` (needs an `/open` route) |
+| copy, permissions | `strings/en.json` purpose strings for `device.camera`, `device.notifications` | |
+| terminal drawing | `terminal.contract`: the GPU module (`gpu/`, Lane B's canvas) on a phone, text rows where no frame is drawn | Contract text runs alone (no selection, scrollback or prediction overlay) |
+
+### Integration points
+
+- **regina-client (Lane A).** `crates/regina-app/src/real.rs` reaches the
+  client only through `ClientPort` (`open(ClientHost) -> RemotePort`),
+  `RemotePort` and `AttachPort`, which mirror `regina_client::Remote`,
+  `Attachment`, `Host`, `ConnectionState` and `TermEvent`. Binding it:
+  add the crate to `regina/data/Cargo.toml`, write one `impl ClientPort` that
+  opens a `Remote` per host and maps `TerminalInfo` (`foreground` → program,
+  `status`: `Working` → Running, `Blocked`, `Done`/`Error` → Done, else
+  Idle) and `Workspace` into `regina_app::model`, and pass it to
+  `AppCore::new` in `Regina::default`. Until then the app links
+  `UnboundClient`: a real host fails with "This build has no network
+  transport yet", and Demo Mode works. Every `ClientHost` has a `cert_pin`
+  and, when the code names one, the `core_id`.
+  Not bound in this PR, on purpose: `RemotePort` answers attach, create,
+  close and rename synchronously, while `regina_client::port::Network` (what
+  the data crate is meant to bind, so the UI thread never waits on the core)
+  answers them as numbered replies drained later; and the data crate now
+  holds two host stores, AppCore's (`app:/data/hosts.json` plus the
+  `regina-hosts` secret) and Lane A's `net.rs` (the `regina.hosts` secret,
+  its `regina*` sources, kept compiled and answerable). The integration step
+  makes `RemotePort` request/reply over `Network`, keeps one host store, and
+  drops the other. `Remote` (`regina_client::Client`) does map field for
+  field, but its calls block for up to their timeout.
+- **The terminal canvas (Lane B).** `regina/terminal.contract`'s
+  `TerminalCanvas` keeps the props the terminal screen and the theme preview
+  use (terminal key, styled lines, colours, cursor, font family, size, line
+  height, cursor shape and blink, echo prediction and its underline) and
+  adds `frame` and `onMessage`: with a frame (`terminalFrame(termKey, now)`,
+  answered on a phone and asked again on every tick) it is the GPU canvas,
+  without one (the theme preview, the headless Linux host, the bake) the
+  text rows. The input field, the accessory bar, Paste and Copy (the
+  selection) go to `terminalField`, `terminalKey`, `terminalAccessory`,
+  `terminalPaste`; Ctrl follows "Ctrl Releases After One Key" and the
+  field's Alt "Option Sends Alt". The data crate's `sendText` and `sendKey`
+  (through `regina_app::keys`) still answer, and no screen sends them. Not
+  joined yet: the canvas's theme is regina-terminal's (graphite by default),
+  not Settings › Themes; the font family, cursor shape and blink, and the
+  echo prediction settings do not reach the session (`terminal::set_settings`
+  is there for them).
+
+### Tests and screenshots
+
+`mobile/tests/run.sh app` runs regina-app's unit and scenario tests (plain
+`cargo test`); `contract` compiles the view and runs the data crate's tests
+(the screens', the terminal canvas's and net.rs's); `gpu` the GPU module's;
+`screens` builds the Linux host, runs `app.test.contract` on it headless
+(every screen and flow, Demo Mode) and writes 34 screenshots (17 screens,
+light and dark) to `regina/.exact/shots` with `regina/tools/screenshots.sh`.
+The Linux host is in `app.json` for this only; it is not a shipped target.
+
+Not verified here: anything on a device or a simulator (the camera scanner,
+notifications, the keychain and keystore, haptics, UIKit's and Material's
+own drawing of these controls); the iOS and Android builds are checked by
+building them and reading their contents.
+
 ## Phase plan
 
-- **Phase 0 (this):** libghostty-vt for Android and iOS from Linux, verified;
+- **Phase 0 (done):** libghostty-vt for Android and iOS from Linux, verified;
   `regina-vt` with tests against the real library; the Exact app scaffold
   with the five screens' navigation and a proof-of-life terminal; the release
   pipeline (build, sign, upload) without credentials; `DESIGN.md`.
 - **Phase 1:** the shared client crate and the transport decision; pairing by
   QR; the terminal as a GPU canvas with live output, scrollback and selection;
   keyboard input and the accessory bar; echo prediction shared with the
-  desktop; first TestFlight and Play internal builds.
-- **Phase 2:** the home screen and switcher to spec (live thumbnails),
-  settings, themes, several hosts, notifications for blocked or finished
-  sessions, store release.
+  desktop; first TestFlight and Play internal builds. Pat moved the rest of
+  the UI here too: the home screen and switcher to spec (thumbnails of each
+  terminal's screen), settings, themes, several hosts, notifications for
+  blocked or finished sessions (built: "The screens").
+- **Phase 2:** background notifications through push from the core, store
+  release.
 
 ## Building
 

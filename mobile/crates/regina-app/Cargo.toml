@@ -1,0 +1,18 @@
+[package]
+name = "regina-app"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Regina mobile: the app's state and its Backend seam (hosts, connections, workspaces, terminals), a mock backend, pairing and settings, with no UI or Exact dependency"
+
+# Standalone so `cargo test` runs here; as a path dependency of the Exact data
+# crate this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_app"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

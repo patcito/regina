@@ -3787,6 +3787,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "regina-app"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "regina-apple"
 version = "0.1.0"
 dependencies = [
@@ -3817,7 +3825,9 @@ name = "regina-data"
 version = "0.1.0"
 dependencies = [
  "contract",
+ "exact-data",
  "exact-runner",
+ "regina-app",
  "regina-client",
  "regina-terminal",
  "regina-vt",

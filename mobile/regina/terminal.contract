@@ -1,0 +1,81 @@
+// The terminal canvas. With a frame (a phone: data/src/terminal.rs's session
+// for the terminal, encoded by regina-frame) it is the GPU canvas of gpu/
+// (regina-render: libghostty-vt's grid as quads over a glyph atlas, with the
+// selection, scrollback, the cursor and the echo-prediction overlay); the
+// canvas's taps, drags, pinches and size go back through `onMessage`. Without
+// one (the theme preview, the headless Linux host the screens' tests run on,
+// the bake) it draws `lines` as rows of styled text. Its props are the
+// interface the terminal screen and the theme preview use.
+//
+//   terminalKey   `host~terminal`, the session the canvas attaches to ("preview": none)
+//   frame         the encoded frame (terminalFrame's `frame`), "" for the text rows
+//   onMessage     the canvas's messages (regina-frame's `Msg`): send them to terminalMessage
+//   lines         rows of styled runs (colours already resolved against the theme)
+//   background, foreground, cursor     the theme's colours
+//   cursorCol, cursorRow               the cursor's cell (-1: hidden)
+//   fontFamily, fontSize, lineHeight   Settings › Terminal (the canvas uses the size)
+//   cursorShape   "block" | "bar" | "underline"; cursorBlink
+//   echoPrediction, predictionUnderline  Settings › Terminal (only when the host has regina_echo)
+//   scrollbackLines   lines of history to keep (Settings › Terminal; 0: none, the theme preview)
+//   bellHaptic        a BEL in the output plays a haptic
+
+shape Span
+  col: number
+  text: string
+  fg: string
+  bg: string
+  bold: bool
+  underline: bool
+
+shape Line
+  row: number
+  spans: Span[]
+
+// The terminal screen (data/src/terminal.rs): the frame the GPU canvas draws
+// (gpu/, regina-frame's codec), the program's title, the selected text, the
+// accessory bar's latches, and a link a tap opened.
+shape TermFrame
+  frame: string
+  title: string
+  selection: string
+  ended: string
+  ctrl: bool
+  alt: bool
+  predicting: bool
+  preview: bool
+  generation: number
+  open: string
+
+component TerminalCanvas
+  props
+    terminalKey: string
+    frame: string
+    onMessage: action
+    lines: Line[]
+    background: string
+    foreground: string
+    cursor: string
+    cursorCol: number
+    cursorRow: number
+    fontFamily: string
+    fontSize: number
+    lineHeight: number
+    cursorShape: string
+    cursorBlink: bool
+    echoPrediction: bool
+    predictionUnderline: bool
+    scrollbackLines: number
+    bellHaptic: bool
+  action heard(t: string)
+    onMessage(t)
+  view
+    if frame != ""
+      canvas surface=terminal(frame=frame, font=fontSize, padding=4, focused=true) message=heard flex=1 min-height=0 padding-left="var(--exact-safe-area-inset-left)" padding-right="var(--exact-safe-area-inset-right)" aria-label="Terminal" testId=`canvas-${terminalKey}`
+    else
+      scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+        for l in lines key=l.row
+          row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
+            for sp in l.spans key=sp.col
+              text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
+            if l.row == cursorRow
+              view width=(cursorShape == "bar" ? 2 : fontSize * 0.6) height=(cursorShape == "underline" ? 2 : fontSize * lineHeight) align-self=(cursorShape == "underline" ? "flex-end" : "auto") background-color=cursor opacity=0.8 aria-hidden=true testId=`cursor-${terminalKey}`

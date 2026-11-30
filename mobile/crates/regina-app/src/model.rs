@@ -1,0 +1,546 @@
+//! What the screens show: paired hosts, their connection, and the workspaces
+//! and terminals a core reports. These mirror regina-client's records (the
+//! brief in mobile/README.md, "Talking to herdr-core") so the real client maps
+//! onto them field for field.
+
+use serde::{Deserialize, Serialize};
+
+/// A paired host's id: app-generated, `[a-z0-9]`, never containing [`KEY_SEP`].
+pub type HostId = String;
+
+/// Separates a host id from a terminal id in a [`TerminalKey`] as text.
+pub const KEY_SEP: char = '~';
+
+/// A terminal anywhere: the host it lives on and the core's id for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TerminalKey {
+    pub host: HostId,
+    pub terminal: String,
+}
+
+impl TerminalKey {
+    pub fn new(host: impl Into<String>, terminal: impl Into<String>) -> Self {
+        Self { host: host.into(), terminal: terminal.into() }
+    }
+
+    /// `host~terminal`: the route parameter and the view's row id.
+    pub fn encode(&self) -> String {
+        format!("{}{KEY_SEP}{}", self.host, self.terminal)
+    }
+
+    /// The inverse of [`TerminalKey::encode`]; the host part never holds the separator.
+    pub fn decode(text: &str) -> Option<Self> {
+        let (host, terminal) = text.split_once(KEY_SEP)?;
+        if host.is_empty() || terminal.is_empty() {
+            return None;
+        }
+        Some(Self::new(host, terminal))
+    }
+}
+
+/// What a paired host needs to be dialled: the pairing record. Its `Debug`
+/// never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HostConfig {
+    pub id: HostId,
+    pub name: String,
+    /// Host name or IP literal, without brackets or port.
+    pub address: String,
+    pub port: u16,
+    /// Lowercase hex SHA-256 of the core's certificate. Always set: herdr-core
+    /// and regina-client pin the certificate on every dial (no trust on first use).
+    pub cert_sha256: String,
+    /// The bearer token: the core's `quic_auth_token`, as `rgn pair`'s code
+    /// (`tok=`) carries it or as typed. Kept only in the secret store.
+    pub token: String,
+    /// The pinned TLS-over-TCP fallback `host:port`, when the core has one.
+    #[serde(default)]
+    pub tcp_address: String,
+    /// The core's permanent id from the pairing code (empty: not named), so a
+    /// different core answering at the address is refused.
+    #[serde(default)]
+    pub core_id: String,
+}
+
+impl std::fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("cert_sha256", &self.cert_sha256)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("tcp_address", &self.tcp_address)
+            .field("core_id", &self.core_id)
+            .finish()
+    }
+}
+
+impl HostConfig {
+    /// `host:port`, bracketing an IPv6 literal.
+    pub fn endpoint(&self) -> String {
+        if self.address.contains(':') {
+            format!("[{}]:{}", self.address, self.port)
+        } else {
+            format!("{}:{}", self.address, self.port)
+        }
+    }
+}
+
+/// Which wire a connection runs on (herdr-core's QUIC, or its pinned TLS-over-TCP fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transport {
+    Quic,
+    Tcp,
+}
+
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Transport::Quic => "QUIC",
+            Transport::Tcp => "TCP+TLS",
+        }
+    }
+}
+
+/// A host's connection, as the backend reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected {
+        transport: Transport,
+    },
+    /// Lost and being dialled again; `attempt` counts from 1.
+    Reconnecting {
+        attempt: u32,
+    },
+    /// Gave up: the reason is shown as it is.
+    Failed {
+        reason: String,
+    },
+}
+
+impl ConnectionState {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, ConnectionState::Connected { .. })
+    }
+
+    /// A short word for the host's header and the banner.
+    pub fn label(&self) -> String {
+        match self {
+            ConnectionState::Disconnected => "Offline".into(),
+            ConnectionState::Connecting => "Connecting…".into(),
+            ConnectionState::Connected { transport } => format!("Connected over {}", transport.label()),
+            ConnectionState::Reconnecting { attempt } => format!("Reconnecting (attempt {attempt})…"),
+            ConnectionState::Failed { reason } => reason.clone(),
+        }
+    }
+
+    /// `offline`, `connecting`, `online`, `reconnecting`, `failed`: what the view branches on.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ConnectionState::Disconnected => "offline",
+            ConnectionState::Connecting => "connecting",
+            ConnectionState::Connected { .. } => "online",
+            ConnectionState::Reconnecting { .. } => "reconnecting",
+            ConnectionState::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// What a terminal is doing, in the words the status chip uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Status {
+    /// Waiting for the person (an agent asking for approval, a prompt).
+    Blocked,
+    /// The program finished, or an agent finished its turn.
+    Done,
+    /// Printing, working.
+    Running,
+    /// Nothing happening.
+    Idle,
+}
+
+impl Status {
+    pub const ALL: [Status; 4] = [Status::Blocked, Status::Done, Status::Running, Status::Idle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Blocked => "Blocked",
+            Status::Done => "Done",
+            Status::Running => "Running",
+            Status::Idle => "Idle",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Status::Blocked => "blocked",
+            Status::Done => "done",
+            Status::Running => "running",
+            Status::Idle => "idle",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Status> {
+        Status::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// Whether the change into this status is worth a notification.
+    pub fn notifies(self) -> bool {
+        matches!(self, Status::Blocked | Status::Done)
+    }
+}
+
+/// What runs in a terminal, for its icon tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppKind {
+    ClaudeCode,
+    Codex,
+    Gemini,
+    Git,
+    Neovim,
+    Shell,
+    Generic,
+}
+
+impl AppKind {
+    pub const ALL: [AppKind; 7] = [
+        AppKind::ClaudeCode,
+        AppKind::Codex,
+        AppKind::Gemini,
+        AppKind::Git,
+        AppKind::Neovim,
+        AppKind::Shell,
+        AppKind::Generic,
+    ];
+
+    /// The icon's name in app.forma (`symbol:icon.app-<id>`) and the row's tile.
+    pub fn id(self) -> &'static str {
+        match self {
+            AppKind::ClaudeCode => "claude",
+            AppKind::Codex => "codex",
+            AppKind::Gemini => "gemini",
+            AppKind::Git => "git",
+            AppKind::Neovim => "neovim",
+            AppKind::Shell => "shell",
+            AppKind::Generic => "generic",
+        }
+    }
+
+    /// The program's name as a row's title shows it when the terminal has no title of its own.
+    pub fn display(self) -> &'static str {
+        match self {
+            AppKind::ClaudeCode => "Claude Code",
+            AppKind::Codex => "Codex",
+            AppKind::Gemini => "Gemini",
+            AppKind::Git => "Git",
+            AppKind::Neovim => "Neovim",
+            AppKind::Shell => "Shell",
+            AppKind::Generic => "Terminal",
+        }
+    }
+
+    /// The tile's colour (a fixed brand-neutral hue per kind; the glyph is white).
+    pub fn tile(self) -> &'static str {
+        match self {
+            AppKind::ClaudeCode => "#d9663f",
+            AppKind::Codex => "#2b2b2f",
+            AppKind::Gemini => "#5b6ee8",
+            AppKind::Git => "#2f9e5b",
+            AppKind::Neovim => "#3f7fbf",
+            AppKind::Shell => "#4a4a50",
+            AppKind::Generic => "#7a7a82",
+        }
+    }
+
+    /// Which program a terminal runs, from its foreground process (argv0 or a
+    /// path to it, a login shell's leading `-`) and, failing that, its title.
+    pub fn detect(program: &str, title: &str) -> AppKind {
+        let base = program.trim().rsplit('/').next().unwrap_or("").trim_start_matches('-').to_ascii_lowercase();
+        let by_program = match base.as_str() {
+            "claude" | "claude-code" => Some(AppKind::ClaudeCode),
+            "codex" => Some(AppKind::Codex),
+            "gemini" | "gemini-cli" => Some(AppKind::Gemini),
+            "git" | "lazygit" | "tig" | "gitui" | "gh" => Some(AppKind::Git),
+            "nvim" | "vim" | "vi" | "neovim" => Some(AppKind::Neovim),
+            "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh" | "elvish" | "xonsh"
+            | "login" => Some(AppKind::Shell),
+            _ => None,
+        };
+        if let Some(kind) = by_program {
+            return kind;
+        }
+        // An agent run through node or python shows itself in its title.
+        let t = title.to_ascii_lowercase();
+        if t.contains("claude") {
+            AppKind::ClaudeCode
+        } else if t.contains("codex") {
+            AppKind::Codex
+        } else if t.contains("gemini") {
+            AppKind::Gemini
+        } else if base.is_empty() {
+            AppKind::Shell
+        } else {
+            AppKind::Generic
+        }
+    }
+}
+
+/// One terminal, as a core reports it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Terminal {
+    pub id: String,
+    /// The title the program set (OSC 0/2), or empty.
+    pub title: String,
+    /// A title the person gave it, which wins over `title`.
+    pub custom_title: String,
+    pub cwd: String,
+    /// The foreground process (argv0).
+    pub program: String,
+    pub status: Status,
+    /// Epoch milliseconds of the last output or input.
+    pub last_activity_ms: f64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Terminal {
+    pub fn app(&self) -> AppKind {
+        AppKind::detect(&self.program, &self.title)
+    }
+
+    /// The row's bold title: the person's name for it, else the program's display name.
+    pub fn display_title(&self) -> String {
+        if !self.custom_title.trim().is_empty() {
+            return self.custom_title.trim().to_string();
+        }
+        let app = self.app();
+        match app {
+            // An unknown program goes by the title it set, else by its name.
+            AppKind::Generic if !self.title.trim().is_empty() => self.title.trim().to_string(),
+            AppKind::Generic if !self.program.is_empty() => self.program.rsplit('/').next().unwrap_or("").to_string(),
+            _ => app.display().to_string(),
+        }
+    }
+
+    /// The second grey line: what the program says it is doing (its own title),
+    /// when that says more than the program's name.
+    pub fn detail(&self) -> String {
+        let t = self.title.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case(&self.display_title()) || t.eq_ignore_ascii_case(&self.program) {
+            String::new()
+        } else {
+            t.to_string()
+        }
+    }
+}
+
+/// A project directory with its terminals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub cwd: String,
+    pub terminals: Vec<Terminal>,
+}
+
+impl Workspace {
+    /// The most urgent status among its terminals, for the section header's glyph.
+    pub fn status(&self) -> Status {
+        for s in [Status::Blocked, Status::Running, Status::Done] {
+            if self.terminals.iter().any(|t| t.status == s) {
+                return s;
+            }
+        }
+        Status::Idle
+    }
+}
+
+/// `~` for the home directory, so a cwd fits a phone's row.
+pub fn short_cwd(cwd: &str, home: &str) -> String {
+    if !home.is_empty() && home != "/" {
+        if cwd == home {
+            return "~".into();
+        }
+        if let Some(rest) = cwd.strip_prefix(home) {
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    cwd.to_string()
+}
+
+/// A compact age: `now`, `45s` is still `now`, then `1m`, `12m`, `3h`, `2d`, `5w`.
+pub fn relative_time(now_ms: f64, then_ms: f64) -> String {
+    if !now_ms.is_finite() || !then_ms.is_finite() || then_ms <= 0.0 {
+        return String::new();
+    }
+    let secs = ((now_ms - then_ms) / 1000.0).max(0.0) as u64;
+    match secs {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        86_400..=604_799 => format!("{}d", secs / 86_400),
+        _ => format!("{}w", secs / 604_800),
+    }
+}
+
+/// What a host machine is, for the header's glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MachineKind {
+    Desktop,
+    Laptop,
+    Server,
+}
+
+impl MachineKind {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            MachineKind::Desktop => "symbol:icon.host-desktop",
+            MachineKind::Laptop => "symbol:icon.host-laptop",
+            MachineKind::Server => "symbol:icon.host-server",
+        }
+    }
+
+    /// A guess from the name the person or the core gave the machine.
+    pub fn guess(name: &str) -> MachineKind {
+        let n = name.to_ascii_lowercase();
+        if n.contains("book") || n.contains("laptop") || n.contains("air") || n.contains("thinkpad") {
+            MachineKind::Laptop
+        } else if n.contains("server")
+            || n.contains("staging")
+            || n.contains("prod")
+            || n.contains("vm")
+            || n.contains("box")
+            || n.contains("node")
+        {
+            MachineKind::Server
+        } else {
+            MachineKind::Desktop
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_round_trip_and_refuse_halves() {
+        let k = TerminalKey::new("h1", "7");
+        assert_eq!(k.encode(), "h1~7");
+        assert_eq!(TerminalKey::decode("h1~7"), Some(k));
+        // A terminal id may itself hold the separator: only the first one splits.
+        assert_eq!(TerminalKey::decode("h1~a~b"), Some(TerminalKey::new("h1", "a~b")));
+        assert_eq!(TerminalKey::decode("h1"), None);
+        assert_eq!(TerminalKey::decode("~7"), None);
+        assert_eq!(TerminalKey::decode("h1~"), None);
+    }
+
+    #[test]
+    fn app_detection_by_program_then_title() {
+        assert_eq!(AppKind::detect("/usr/bin/zsh", ""), AppKind::Shell);
+        assert_eq!(AppKind::detect("-bash", ""), AppKind::Shell);
+        assert_eq!(AppKind::detect("nvim", "README.md"), AppKind::Neovim);
+        assert_eq!(AppKind::detect("vim", ""), AppKind::Neovim);
+        assert_eq!(AppKind::detect("lazygit", ""), AppKind::Git);
+        assert_eq!(AppKind::detect("git", "git log"), AppKind::Git);
+        assert_eq!(AppKind::detect("claude", ""), AppKind::ClaudeCode);
+        assert_eq!(AppKind::detect("node", "✳ Claude Code"), AppKind::ClaudeCode);
+        assert_eq!(AppKind::detect("codex", ""), AppKind::Codex);
+        assert_eq!(AppKind::detect("node", "codex: fixing tests"), AppKind::Codex);
+        assert_eq!(AppKind::detect("gemini", ""), AppKind::Gemini);
+        assert_eq!(AppKind::detect("htop", ""), AppKind::Generic);
+        assert_eq!(AppKind::detect("", ""), AppKind::Shell);
+    }
+
+    #[test]
+    fn titles_prefer_the_persons_name_then_the_program() {
+        let mut t = Terminal {
+            id: "1".into(),
+            title: "Adding Apple Pay to checkout".into(),
+            custom_title: String::new(),
+            cwd: "/home/a/code".into(),
+            program: "claude".into(),
+            status: Status::Running,
+            last_activity_ms: 0.0,
+            cols: 80,
+            rows: 24,
+        };
+        assert_eq!(t.display_title(), "Claude Code");
+        assert_eq!(t.detail(), "Adding Apple Pay to checkout");
+        t.custom_title = "  checkout  ".into();
+        assert_eq!(t.display_title(), "checkout");
+        t.custom_title.clear();
+        t.program = "htop".into();
+        t.title = "htop".into();
+        assert_eq!(t.display_title(), "htop");
+        assert_eq!(t.detail(), "");
+    }
+
+    #[test]
+    fn relative_times() {
+        let now = 10_000_000_000.0;
+        assert_eq!(relative_time(now, now), "now");
+        assert_eq!(relative_time(now, now - 59_000.0), "now");
+        assert_eq!(relative_time(now, now - 60_000.0), "1m");
+        assert_eq!(relative_time(now, now - 12.0 * 60_000.0), "12m");
+        assert_eq!(relative_time(now, now - 3.0 * 3_600_000.0), "3h");
+        assert_eq!(relative_time(now, now - 2.0 * 86_400_000.0), "2d");
+        assert_eq!(relative_time(now, now - 15.0 * 86_400_000.0), "2w");
+        // A clock behind the core's: never a negative age.
+        assert_eq!(relative_time(now, now + 5_000.0), "now");
+        assert_eq!(relative_time(now, 0.0), "");
+        assert_eq!(relative_time(f64::NAN, now), "");
+    }
+
+    #[test]
+    fn short_cwds() {
+        assert_eq!(short_cwd("/home/a/code/storefront", "/home/a"), "~/code/storefront");
+        assert_eq!(short_cwd("/home/a", "/home/a"), "~");
+        assert_eq!(short_cwd("/home/ab/x", "/home/a"), "/home/ab/x");
+        assert_eq!(short_cwd("/etc", ""), "/etc");
+    }
+
+    #[test]
+    fn workspace_status_is_the_most_urgent() {
+        let term = |s| Terminal {
+            id: "x".into(),
+            title: String::new(),
+            custom_title: String::new(),
+            cwd: String::new(),
+            program: "zsh".into(),
+            status: s,
+            last_activity_ms: 0.0,
+            cols: 80,
+            rows: 24,
+        };
+        let mut w = Workspace { id: "w".into(), name: "w".into(), cwd: "/".into(), terminals: vec![] };
+        assert_eq!(w.status(), Status::Idle);
+        w.terminals = vec![term(Status::Done), term(Status::Running)];
+        assert_eq!(w.status(), Status::Running);
+        w.terminals.push(term(Status::Blocked));
+        assert_eq!(w.status(), Status::Blocked);
+    }
+
+    #[test]
+    fn endpoints_bracket_ipv6() {
+        let mut c = HostConfig {
+            id: "h".into(),
+            name: "n".into(),
+            address: "studio.local".into(),
+            port: 4433,
+            ..Default::default()
+        };
+        assert_eq!(c.endpoint(), "studio.local:4433");
+        c.address = "fe80::1".into();
+        assert_eq!(c.endpoint(), "[fe80::1]:4433");
+        c.token = "a-secret-token-value".into();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("a-secret-token-value") && shown.contains("<20 bytes>"), "{shown}");
+    }
+}

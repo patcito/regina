@@ -4,7 +4,13 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, app, libs, scripts, client, netem, contract
+#   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, gpu, libs, scripts, app,
+#                                  #   client, netem, contract, screens
+#
+# The screens group builds the Linux host (bun exact.mjs linux, under
+# /tmp/exact-rust-build.lock), runs app.test.contract on it headless and
+# takes every screen's screenshot, light and dark, into
+# mobile/regina/.exact/shots (tools/screenshots.sh).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -75,18 +81,15 @@ if group echo && command -v mise >/dev/null 2>&1; then
     wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../app/Cargo.toml -p regina-echo
 fi
 
-if group app; then
-  # The data crate and the GPU module live in Exact's generated workspaces:
-  # `bun exact.mjs lock` (or any build) writes them first.
-  if [ -d "$ROOT/mobile/regina/.exact/shells" ] && [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
-    # --lib: the terminal sources and the network module's own units (the
-    # network sources against a real herdr-core run in the client group).
-    expect "regina-data: both lanes' sources, the terminal through a whole session, the network's units" 0 "test result: ok. 6 passed" -- \
-      wrap bash -c 'cd regina/data && cargo test --lib'
+if group gpu; then
+  # The GPU module (the terminal canvas) lives in Exact's generated workspace:
+  # `bun exact.mjs lock` (or any build) writes it first. The data crate's
+  # tests, the terminal sources among them, run in the contract group.
+  if [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
     expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 3 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test'
   else
-    echo "SKIP  app: run 'bun exact.mjs lock' in mobile/regina first"
+    echo "SKIP  gpu: run 'bun exact.mjs lock' in mobile/regina first"
   fi
 fi
 
@@ -206,6 +209,13 @@ FAKE
   fi
 fi
 
+if group app; then
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 25 passed" -- \
+    wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 15 passed" -- \
+    wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
+fi
+
 if group client; then
   # regina-wire (the shared wire format) and regina-client, the client's
   # integration tests against a real herdr-core built from this checkout.
@@ -239,9 +249,11 @@ fi
 if group netem; then
   # The same integration tests on a loopback with 40 +-10 ms delay and 8%
   # loss (tc netem in an unprivileged network namespace: no root needed).
-  # The newest client integration-test binary (core); `-printf` keeps it to one
-  # process per file so shellcheck does not see an `ls | grep`.
-  core_tests="$(find "$ROOT/mobile/crates/regina-client/target/debug/deps" -maxdepth 1 -type f -name 'core-*' ! -name '*.d' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
+  core_tests=""
+  for f in "$ROOT"/mobile/crates/regina-client/target/debug/deps/core-*; do
+    case "$f" in *.d) continue ;; esac
+    if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
+  done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
     expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 8 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
@@ -252,10 +264,36 @@ fi
 
 if group contract; then
   if [ -x "$ROOT/mobile/regina/exact.mjs" ]; then
+    expect "app.contract compiles with no error" 0 "^\[\]$" -- bash -c \
+      "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract --json --errors-only"
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
+    if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's and net.rs's)" 0 "test result: ok. 12 passed" -- \
+        wrap bash -c "cd regina/data && cargo test --lib"
+    else
+      echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
+    fi
   else
     echo "SKIP  app.contract: run scripts/mobile/fetch-exact first"
+  fi
+fi
+
+if group screens; then
+  if [ -x "$ROOT/mobile/regina/exact.mjs" ] && [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
+    # Exact's Rust builds share one lock with the other agents' and builds.
+    build_linux() {
+      ( flock -w 3600 9 || exit 1
+        wrap bash -c 'cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux'
+      ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
+    }
+    expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
+    expect "app.test.contract: every screen driven headless" 0 "^20 passed, 0 failed" -- \
+      wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
+    expect "screenshots of every screen, light and dark" 0 "^34$" -- \
+      wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"
+  else
+    echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"
   fi
 fi
 

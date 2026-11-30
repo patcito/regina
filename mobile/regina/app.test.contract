@@ -1,13 +1,493 @@
-test "home lists the sample sessions"
-  expect tree has "app"
-  expect text "host-name" == "Sample host"
-  expect tree has "session-1"
+// Regina's screens, driven headless (`bun exact.mjs test linux` after
+// `bun exact.mjs linux`; mobile/tests/run.sh runs them). Demo Mode's mock
+// hosts stand in for herdr-core: Studio (healthy), MacBook Air (healthy),
+// staging-1 (drops every 45 s); a paired address picks a behaviour
+// (regina-app's mock.rs: `unreachable`, `udp-blocked`, `badpin`, ...).
+// The view ticks once a second; each `clock +1000` is one tick.
 
-test "the connect sheet opens"
-  tap "open-connect"
-  expect tree has "connect-qr"
+epoch "2027-01-15T10:00:00Z"
 
-test "a session row opens its terminal with the libghostty-vt grid"
-  tap "session-1"
-  expect text "terminal-title" == "shell"
-  expect text "engine" == "libghostty-vt 48x12, cursor 9,5"
+test "a fresh install asks to pair, and Demo Mode fills it"
+  clock +1000
+  clock data
+  expect tree has "empty-connect"
+  expect text "host-name" == "Regina"
+  tap "empty-demo"
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state demoMode == true
+  expect text "host-title-demostudio" == "Studio"
+  expect text "title-demostudio~1" == "Claude Code"
+  expect tree has "host-demoair"
+  expect tree has "host-demostaging"
+
+test "home groups sessions by workspace, with icons, chips and ages"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  expect text "host-name" == "Studio"
+  expect text "cwd-demostudio~1" == "~/code/storefront"
+  expect text "detail-demostudio~1" == "Adding Apple Pay to checkout"
+  expect text "title-demostudio~2" == "Codex"
+  expect text "detail-demostudio~2" == "Allow pnpm db:migrate?"
+  expect text "title-demostudio~3" == "Git"
+  expect text "title-demostudio~4" == "Neovim"
+  expect text "ago-demostudio~4" == "15m"
+  expect text "title-demostudio~6" == "Turborepo"
+  expect tree has "section-demostudio~storefront"
+  expect tree has "section-demostudio~design-system"
+
+test "sections fold, and the fold is kept"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "fold-demostudio~storefront"
+  clock data
+  expect tree missing "row-demostudio~1"
+  expect tree has "row-demostudio~5"
+  expect state collapsed == ["demostudio~storefront"]
+  reload
+  clock +1000
+  clock +1000
+  clock data
+  expect tree missing "row-demostudio~1"
+  tap "fold-demostudio~storefront"
+  clock data
+  expect tree has "row-demostudio~1"
+
+test "search and filters narrow the list, and say when nothing matches"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "toggle-search"
+  type "search" "pricing"
+  clock data
+  expect tree has "row-demoair~1"
+  expect tree missing "row-demostudio~1"
+  type "search" "nothing like this"
+  clock data
+  expect tree has "clear-filters"
+  tap "clear-filters"
+  clock data
+  expect tree has "row-demostudio~1"
+  tap "open-filter"
+  tap "filter-blocked"
+  clock data
+  expect tree has "row-demostudio~2"
+  expect tree missing "row-demostudio~1"
+  expect state statusFilter == ["blocked"]
+  // Linux and Android close a menu at each pick (iOS keeps it open): open it again.
+  tap "open-filter"
+  tap "filter-blocked"
+  clock data
+  expect state statusFilter == []
+  tap "open-filter"
+  tap "filter-host-demoair"
+  clock data
+  expect tree has "row-demoair~2"
+  expect tree missing "row-demostudio~2"
+
+test "status changes over time and raise one notification each"
+  stored demoMode true
+  prefer permission.notifications granted
+  clock +1000
+  clock +1000
+  clock data
+  expect state notifiedSeq == 0
+  clock +20000
+  clock data
+  clock +1000
+  expect state notifiedSeq >= 1
+  expect state home.alertTitle == "Turborepo is done"
+  expect state home.alertUrl == "/terminal/demostudio~6"
+
+test "the host menu puts another host first, and remembers it"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "host-pill"
+  tap "menu-host-demoair"
+  clock +1000
+  clock data
+  expect text "host-name" == "MacBook Air"
+  expect state activeHost == "demoair"
+  reload
+  clock +1000
+  clock data
+  expect text "host-name" == "MacBook Air"
+
+test "manual pairing validates each field, then connects the host"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "home-more"
+  tap "menu-connect"
+  tap "connect-manual"
+  clock settle
+  expect tree has "route-manual"
+  expect disabled "manual-save"
+  type "manual-address" "bad host"
+  type "manual-token" "test-token-0123456789"
+  clock data
+  expect text "manual-address-error" == "Use a host name (letters, digits, dots, hyphens) or an IP address."
+  expect disabled "manual-save"
+  type "manual-address" "lab.local"
+  type "manual-fingerprint" "abc"
+  clock data
+  expect text "manual-fingerprint-error" == "A SHA-256 fingerprint has 64 hex digits; this has 3."
+  type "manual-fingerprint" ""
+  clock data
+  expect disabled "manual-save"
+  expect tree missing "manual-fingerprint-error"
+  type "manual-fingerprint" "SHA256:5C1B7F0E2A9D4C3B8E6F1A0D9C8B7A6F5E4D3C2B1A09F8E7D6C5B4A392817060"
+  clock data
+  expect enabled "manual-save"
+  tap "manual-save"
+  clock data
+  clock settle
+  expect tree has "route-home"
+  expect state activeHost == "h1"
+  expect state mToken == ""
+  clock +1000
+  clock +1000
+  clock data
+  expect text "host-title-h1" == "lab.local"
+  expect text "title-h1~1" == "Shell"
+
+test "a host that cannot be reached says so in the banner, and Retry dials again"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "home-more"
+  tap "menu-connect"
+  tap "connect-manual"
+  clock settle
+  type "manual-address" "box.unreachable.example"
+  type "manual-token" "test-token-0123456789"
+  type "manual-fingerprint" "5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060"
+  clock data
+  tap "manual-save"
+  clock data
+  clock settle
+  clock +1000
+  clock +1000
+  clock data
+  expect text "banner-text" == "Can’t reach box.unreachable.example: No route to host"
+  tap "banner-retry"
+  clock data
+  clock +1000
+  clock data
+  expect text "banner-text" == "box.unreachable.example: Connecting…"
+
+test "a host paired again with another certificate asks before replacing it"
+  stored demoMode true
+  at "/pair?v=1&n=Lab&q=lab.local%3A4433&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tok=first-token-0123456789"
+  clock +1000
+  clock data
+  expect text "link-name" == "Lab"
+  expect text "link-endpoint" == "lab.local:4433"
+  tap "link-confirm"
+  clock data
+  clock settle
+  expect tree has "route-home"
+  tap "home-more"
+  tap "menu-connect"
+  tap "connect-manual"
+  clock settle
+  type "manual-address" "lab.local"
+  type "manual-token" "second-token-0123456789"
+  type "manual-fingerprint" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  clock data
+  tap "manual-save"
+  clock data
+  expect tree has "pin-replace"
+  tap "pin-replace"
+  clock data
+  clock settle
+  expect tree has "route-home"
+
+test "a broken pairing link says why"
+  stored demoMode true
+  at "/pair?v=1&q=lab.local%3A4433&tok=first-token-0123456789"
+  clock +1000
+  clock data
+  expect text "link-invalid" == "This pairing code is refused: no certificate pin."
+
+test "a terminal opens from its row, takes typing and keys, and closes"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-terminal"
+  expect text "terminal-title" == "Shell"
+  expect text "terminal-cwd" == "~/code/marketing"
+  expect text "terminal-workspace" == "marketing-site · MacBook Air"
+  type "terminal-input" "echo hello"
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect state field == "\u{200B}"
+  expect text "line-demoair~2-3" == "hello"
+  tap "key-ctrl"
+  clock data
+  expect state ctrlOn == true
+  tap "key-up"
+  clock data
+  expect state ctrlOn == false
+  tap "terminal-more"
+  tap "tmenu-rename"
+  type "rename-field" "deploy shell"
+  tap "rename-save"
+  clock data
+  clock +1000
+  clock data
+  expect text "terminal-title" == "deploy shell"
+  tap "terminal-more"
+  tap "tmenu-close"
+  tap "close-confirm"
+  clock data
+  clock settle
+  expect tree has "route-home"
+  clock +1000
+  clock data
+  expect tree missing "row-demoair~2"
+
+test "a row swipes to rename and to close"
+  stored demoMode true
+  stored confirmClose false
+  clock +1000
+  clock +1000
+  clock data
+  tap "swipe-rename-demostudio~4"
+  type "rename-field" "payments hook"
+  tap "rename-save"
+  clock data
+  clock +1000
+  clock data
+  expect text "title-demostudio~4" == "payments hook"
+  tap "swipe-close-demostudio~3"
+  clock data
+  clock +1000
+  clock data
+  expect tree missing "row-demostudio~3"
+
+test "the switcher shows every terminal, switches host and closes a card"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "open-switcher"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-switcher"
+  expect text "switcher-host" == "Studio"
+  expect text "switcher-workspace" == "storefront"
+  expect tree has "card-demostudio~1"
+  expect tree has "card-demostudio~6"
+  tap "switcher-host"
+  tap "shost-demoair"
+  clock +1000
+  clock data
+  expect tree has "card-demoair~1"
+  expect tree missing "card-demostudio~1"
+  tap "card-close-demoair~2"
+  clock data
+  clock +1000
+  clock data
+  expect tree missing "card-demoair~2"
+  tap "card-open-demoair~1"
+  clock settle
+  clock data
+  expect text "terminal-title" == "Gemini"
+
+test "settings search finds a setting and opens its page"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  clock +1000
+  clock data
+  expect text "settings-value-hosts" == "3"
+  expect text "settings-value-interface" == "Auto"
+  type "settings-search" "quic"
+  clock data
+  expect tree has "hit-diagnostics"
+  expect tree missing "settings-general"
+  tap "hit-diagnostics"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-page-developer"
+  expect text "diag-transport-demostudio" == "QUIC"
+  expect text "diag-echo-demostudio" == "Available (regina_echo)"
+
+test "interface, theme, terminal and keyboard settings are kept"
+  clock +1000
+  tap "open-settings"
+  clock settle
+  tap "settings-interface"
+  clock settle
+  tap "appearance-dark"
+  expect state appearance == "dark"
+  back
+  clock settle
+  tap "settings-themes"
+  clock settle
+  tap "theme-nord"
+  expect state themeId == "nord"
+  back
+  clock settle
+  tap "settings-terminal"
+  clock settle
+  tap "cursor-bar"
+  type "set-scrollback" "250000"
+  tap "set-prediction"
+  back
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  tap "key-on-alt"
+  tap "key-down-esc"
+  reload
+  clock +1000
+  expect state appearance == "dark"
+  expect state themeId == "nord"
+  expect state cursorShape == "bar"
+  expect state scrollback == 100000
+  expect state echoPrediction == false
+  expect state accessoryKeys == ["tab", "esc", "ctrl", "left", "up", "down", "right", "alt"]
+
+test "paired hosts are kept across launches and managed in settings"
+  stored demoMode true
+  at "/pair?v=1&n=Lab&q=lab.local%3A4433&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tok=first-token-0123456789"
+  clock +1000
+  clock data
+  tap "link-confirm"
+  clock data
+  clock settle
+  reload
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "hostrow-h1"
+  tap "hostrow-h1"
+  clock settle
+  clock data
+  expect text "hostdetail-title" == "Lab"
+  expect text "hostdetail-trust" == "Pinned when paired: a host presenting any other certificate is refused."
+  tap "hostdetail-rename"
+  type "host-rename-field" "Lab Mini"
+  tap "host-rename-save"
+  clock data
+  clock +1000
+  clock data
+  expect text "hostdetail-title" == "Lab Mini"
+  tap "hostdetail-remove"
+  tap "remove-host-confirm"
+  clock data
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "hostrow-h1"
+
+test "diagnostics export and the log"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-developer"
+  clock settle
+  tap "open-logs"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "log-0"
+  tap "logs-clear"
+  clock data
+  clock +1000
+  clock data
+  expect tree has "logs-empty"
+
+test "about names the version and the licenses"
+  clock +1000
+  tap "open-settings"
+  clock settle
+  tap "settings-about"
+  clock settle
+  clock data
+  expect tree has "about-version"
+  expect text "about-backend" == "regina-client over QUIC, pinned TCP+TLS fallback"
+  tap "open-licenses"
+  clock settle
+  expect tree has "route-page-licenses"
+
+test "an rgn pair code opens, names its host and connects"
+  stored demoMode true
+  at "/pair?v=1&n=Studio%20Mini&id=c0ffee&q=mini.local%3A4433&q=10.0.0.9%3A4433&t=mini.local%3A4434&pin=5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060&tok=core-quic-auth-token-0123456789&later=1"
+  clock +1000
+  clock data
+  expect text "link-name" == "Studio Mini"
+  expect text "link-endpoint" == "mini.local:4433"
+  expect text "link-token" == "Included, kept in the secret store"
+  tap "link-confirm"
+  clock data
+  clock settle
+  clock +1000
+  clock +1000
+  clock data
+  expect text "host-title-h1" == "Studio Mini"
+  expect text "title-h1~1" == "Shell"
+  // The code's token and pin are kept (the secret store): a relaunch dials the host again.
+  tap "open-settings"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  clock +1000
+  clock data
+  tap "hostrow-h1"
+  clock settle
+  clock data
+  expect text "hostdetail-trust" == "Pinned when paired: a host presenting any other certificate is refused."
+  reload
+  clock +1000
+  clock +1000
+  clock data
+  expect text "title-h1~1" == "Shell"
+
+test "a manual pairing needs the certificate fingerprint"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "home-more"
+  tap "menu-connect"
+  tap "connect-manual"
+  clock settle
+  type "manual-address" "lab.local"
+  type "manual-token" "test-token-0123456789"
+  clock data
+  expect disabled "manual-save"
+  expect text "manual-hint" == "Required. The connection is refused unless the host presents this certificate; the link `rgn pair` prints carries it as pin=."
+  type "manual-fingerprint" "abc"
+  clock data
+  expect text "manual-fingerprint-error" == "A SHA-256 fingerprint has 64 hex digits; this has 3."
+  expect disabled "manual-save"
