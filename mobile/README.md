@@ -22,6 +22,9 @@ mobile/
   regina/            the Exact app (app.json, app.contract, data/ crate, gpu/ module, assets/)
     app.contract       every screen; terminal.contract the terminal canvas
     app.forma          Regina's icon set (assets/icons, drawn by tools/make-icons.mjs)
+    assets/icon.png    the app icon, iOS (app.json "icons", "any"); icon-adaptive.png is
+                       Android's adaptive and themed icon ("maskable monochrome"); both
+                       made by ../scripts/gen-icons.sh from the logo, see app/assets/icons
     app.test.contract  the screens' tests, run headless on the Linux host
     tools/             make-icons.mjs, screenshots.sh
   crates/regina-app/ the app's state: the Backend seam, the mock, the regina-client

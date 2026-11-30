@@ -12,6 +12,12 @@
       "sizes": "1024x1024",
       "type": "image/png",
       "purpose": "any"
+    },
+    {
+      "src": "assets/icon-adaptive.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "maskable monochrome"
     }
   ],
   "app": {

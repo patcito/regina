@@ -78,6 +78,7 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("Regina".into()), ..Default::default() }),
         app_id: Some("regina".into()),
+        icon: crate::window_icon(),
         ..Default::default()
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));

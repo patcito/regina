@@ -87,21 +87,26 @@ if [ "$os" = linux ]; then
   rm -rf "$home"
   mv "$home.new" "$home"
   ln -sfn "$home/herdr-app" "$bin/herdr-app"
+  # The icon theme name is `regina`, the window's Wayland app_id and X11
+  # WM_CLASS, so launchers, docks and alt-tab find the entry and its icon.
+  # Up to 0.1.28 both were named herdr-app; drop those so there is one entry.
+  rm -f "$data/applications/herdr-app.desktop" "$data/icons/hicolor/scalable/apps/herdr-app.svg"
+  for s in 16 32 48 64 128 256 512; do rm -f "$data/icons/hicolor/${s}x${s}/apps/herdr-app.png"; done
   mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
-  cp "$home/herdr-app.svg" "$data/icons/hicolor/scalable/apps/herdr-app.svg"
+  cp "$home/herdr-app.svg" "$data/icons/hicolor/scalable/apps/regina.svg"
   for s in 16 32 48 64 128 256 512; do
     if [ -f "$home/icons/${s}x${s}/herdr-app.png" ]; then
       mkdir -p "$data/icons/hicolor/${s}x${s}/apps"
-      cp "$home/icons/${s}x${s}/herdr-app.png" "$data/icons/hicolor/${s}x${s}/apps/herdr-app.png"
+      cp "$home/icons/${s}x${s}/herdr-app.png" "$data/icons/hicolor/${s}x${s}/apps/regina.png"
     fi
   done
-  cat > "$data/applications/herdr-app.desktop" <<EOF
+  cat > "$data/applications/regina.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Regina
 Comment=Terminals and coding agents that keep running
 Exec=$bin/herdr-app
-Icon=herdr-app
+Icon=regina
 Terminal=false
 Categories=Development;
 StartupWMClass=regina

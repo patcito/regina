@@ -12,6 +12,17 @@ saying what is implemented and what differs; `mobile/README.md`, "The
 screens", has the architecture. Seen only on Exact's headless Linux host
 (`regina/tools/screenshots.sh`), never on a phone yet.
 
+## App icon
+
+The Regina logo (green slice with its crust and a white bar on `#11151d`), the
+same one the desktop app and the Linux packages use. iOS takes the opaque,
+trimmed 1024 px square `regina/assets/icon.png` (the platform rounds it);
+Android takes `regina/assets/icon-adaptive.png` as an adaptive icon: the mark
+inside the 66 dp safe zone on a `#11151d` background, and the same glyph as
+the themed (monochrome) icon. Both come from `scripts/gen-icons.sh`
+(`app/assets/icons/README.md`); there is no splash picture and About shows no
+logo.
+
 ## Principles
 
 - **Two surfaces.** Everything that is a list (home, settings, the connect

@@ -238,6 +238,29 @@ fn main() {
         });
 }
 
+/// The window icon X11 shows (_NET_WM_ICON) in taskbars and alt-tab. Wayland
+/// has no such property: compositors find the icon through the desktop entry
+/// named after `app_id` (regina.desktop, Icon=regina). Other platforms take it
+/// from the bundle or the exe resource, so this is None there.
+pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    const PNG: &[u8] = include_bytes!("../assets/icons/hicolor/128x128/herdr-app.png");
+    image::load_from_memory_with_format(PNG, image::ImageFormat::Png).ok().map(|icon| std::sync::Arc::new(icon.to_rgba8()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod window_icon_tests {
+    #[test]
+    fn window_icon_decodes_the_128px_regina_icon() {
+        let icon = super::window_icon().expect("the bundled window icon decodes");
+        assert_eq!((icon.width(), icon.height()), (128, 128));
+        // The dark background (#11151d) near the top edge, not a blank image.
+        assert_eq!(icon.get_pixel(64, 4).0, [0x11, 0x15, 0x1d, 0xff]);
+    }
+}
+
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
             let (window_bounds, display_id) = place::initial(cx);
@@ -259,6 +282,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 window_decorations: Some(WindowDecorations::Client),
                 // Herdr Dev and other side-by-side builds get their own dock icon.
                 app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "regina".into())),
+                icon: window_icon(),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))

@@ -49,7 +49,7 @@ jobs:
               pacman -Syu --noconfirm --needed base-devel git openssh shadow curl
 
               VERSION="$(printf "%s" "${TAG#v}" | tr "-" "_")"
-              DESKTOP_SHA256="$(sha256sum /work/packaging/arch/regina-app/herdr-app.desktop | awk "{print \$1}")"
+              DESKTOP_SHA256="$(sha256sum /work/packaging/arch/regina-app/regina.desktop | awk "{print \$1}")"
 
               id -u aurbuilder >/dev/null 2>&1 || useradd -m -U aurbuilder
               install -d -m 700 -o aurbuilder -g aurbuilder /home/aurbuilder/.ssh
@@ -112,7 +112,9 @@ jobs:
                   -e "s|@@DESKTOP_SHA256@@|${DESKTOP_SHA256}|g" \
                   "/work/packaging/arch/${base}/PKGBUILD.src.in" > "/tmp/aur-${base}/PKGBUILD"
                 if [ "$base" = "regina-app" ]; then
-                  cp /work/packaging/arch/regina-app/herdr-app.desktop "/tmp/aur-${base}/herdr-app.desktop"
+                  # Up to 0.1.28 the entry was herdr-app.desktop; drop it from the AUR repo.
+                  rm -f "/tmp/aur-${base}/herdr-app.desktop"
+                  cp /work/packaging/arch/regina-app/regina.desktop "/tmp/aur-${base}/regina.desktop"
                 fi
                 commit_and_push_aur "$base"
               done

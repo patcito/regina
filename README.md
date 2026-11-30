@@ -41,6 +41,7 @@
 
 - `core/` — Regina daemon & CLI (`herdr-core` + `ghostty-vt` + `quic/` transport + `termios` state reporting).
 - `app/` — Regina native desktop app (GPUI + `ghostty-sys` + the `regina-echo` crate in `app/crates/echo-predict`).
+- `app/assets/icons/` — the logo's source SVG and every app icon made from it (desktop, Arch packages, installers, mobile); `scripts/gen-icons.sh` regenerates them all, see its [README](app/assets/icons/README.md). On Linux the app installs as `regina.desktop` with the `regina` icon, matching the window's app id.
 
 ## Quick Start (Tailscale / Headscale)
 
