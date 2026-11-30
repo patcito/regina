@@ -1,5 +1,10 @@
 # Herdr changelog
 
+## [0.1.28] - 2026-11-30
+
+### New
+- **Pair your phone with rgn pair.** It shows a QR code and a regina:// link that the Regina mobile app scans to connect to this machine.
+
 ## [0.1.27] - 2026-11-29
 
 ### Changed
