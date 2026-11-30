@@ -13,8 +13,9 @@
 //!
 //! `q` (QUIC) and `t` (TLS over TCP) repeat, best first: **every one is kept
 //! and tried**, because a phone on LTE behind a VPN cannot route the LAN or
-//! tailnet candidate the core put first (that is what made phase 2 reconnect
-//! forever on a real phone; see `docs/` and the README's "The integration").
+//! tailnet candidate the core put first (that is what made phase 2 sit on
+//! "Reconnecting" for a long time on a real phone; see the README's "The
+//! integration").
 //! `tok` is the core's own long-lived `quic_auth_token`, so the code is a
 //! credential: it is kept only in the secret store. `s` (a one-time secret from
 //! an earlier design no core shipped) is refused; unknown fields from a newer

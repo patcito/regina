@@ -358,8 +358,24 @@ pub(crate) async fn race(
     // What each candidate resolves to, in the plan's order: a name with both
     // families is two attempts, and the plan's delay sends both together.
     let mut attempts: Vec<(usize, Plan, SocketAddr)> = Vec::new();
+    // Every candidate is resolved at once: a name whose lookup hangs costs its
+    // own budget, not every later candidate's (literal addresses answer at once).
+    let mut lookups = JoinSet::new();
     for (at, plan) in plans.into_iter().enumerate() {
-        match resolve(&plan.addr, resolve_timeout).await {
+        lookups.spawn(async move {
+            let found = resolve(&plan.addr, resolve_timeout).await;
+            (at, plan, found)
+        });
+    }
+    let mut resolved = Vec::new();
+    while let Some(joined) = lookups.join_next().await {
+        if let Ok(r) = joined {
+            resolved.push(r);
+        }
+    }
+    resolved.sort_by_key(|r| r.0);
+    for (at, plan, found) in resolved {
+        match found {
             Ok(addrs) => {
                 for addr in addrs {
                     attempts.push((
