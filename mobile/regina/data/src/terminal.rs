@@ -110,7 +110,7 @@ impl Link for Shared {
         false
     }
     fn send_input(&mut self, bytes: &[u8]) -> Result<u64, LinkDown> {
-        self.0.lock().unwrap().send_input(bytes)
+        loopback(&self.0).send_input(bytes)
     }
     fn send_automatic(&mut self, _bytes: &[u8]) {}
     fn resize(&mut self, _cols: u16, _rows: u16) {}
@@ -123,14 +123,21 @@ struct Registry {
     settings: Settings,
 }
 
-fn registry() -> &'static Mutex<Registry> {
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
     static R: std::sync::OnceLock<Mutex<Registry>> = std::sync::OnceLock::new();
-    R.get_or_init(|| Mutex::new(Registry { sessions: HashMap::new(), previews: HashMap::new(), settings: Settings::default() }))
+    let r = R.get_or_init(|| Mutex::new(Registry { sessions: HashMap::new(), previews: HashMap::new(), settings: Settings::default() }));
+    // A panic in one call must not take every terminal down with it.
+    r.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A preview's loopback, locked (it holds only typed text and its echo).
+fn loopback(lb: &Mutex<Loopback>) -> std::sync::MutexGuard<'_, Loopback> {
+    lb.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Attaches `key` to a connection: the session the canvas draws from now on.
 pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), String> {
-    let mut r = registry().lock().unwrap();
+    let mut r = registry();
     let settings = r.settings.clone();
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
@@ -140,7 +147,7 @@ pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), St
 
 /// One frame of `key`'s attach stream.
 pub fn ingest(key: &str, event: StreamEvent) {
-    if let Some(e) = registry().lock().unwrap().sessions.get_mut(key) {
+    if let Some(e) = registry().sessions.get_mut(key) {
         e.session.ingest(event, Instant::now());
     }
 }
@@ -148,14 +155,14 @@ pub fn ingest(key: &str, event: StreamEvent) {
 /// A `terminal.complete` answer for `key`'s Tab prediction.
 #[allow(dead_code)] // for the connection (regina-client), not the view
 pub fn listing(key: &str, dir: String, generation: u64, answer: Option<&regina_terminal::serde_json::Value>) {
-    if let Some(e) = registry().lock().unwrap().sessions.get_mut(key) {
+    if let Some(e) = registry().sessions.get_mut(key) {
         e.session.listing(dir, generation, answer);
     }
 }
 
 /// Closes `key`'s session.
 pub fn detach(key: &str) {
-    let mut r = registry().lock().unwrap();
+    let mut r = registry();
     r.sessions.remove(key);
     r.previews.remove(key);
 }
@@ -163,7 +170,7 @@ pub fn detach(key: &str) {
 /// New settings for every session (theme, prediction).
 #[allow(dead_code)] // for the settings screen
 pub fn set_settings(settings: Settings) {
-    let mut r = registry().lock().unwrap();
+    let mut r = registry();
     for e in r.sessions.values_mut() {
         e.session.set_settings(settings.clone());
     }
@@ -194,7 +201,7 @@ pub struct View {
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
-    let mut r = registry().lock().unwrap();
+    let mut r = registry();
     if !r.sessions.contains_key(key) {
         // Nothing attached this key: the local preview.
         let lb = std::sync::Arc::new(Mutex::new(Loopback::default()));
@@ -211,7 +218,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     let out = f(&mut entry.session, now);
     // The preview's echo, drawn at once.
     if let Some(lb) = preview {
-        let bytes = lb.lock().unwrap().take();
+        let bytes = loopback(&lb).take();
         if !bytes.is_empty() {
             entry.session.ingest(StreamEvent::Data(bytes), now);
         }
@@ -245,7 +252,9 @@ pub fn frame(key: &str) -> Result<View, String> {
 /// A canvas message for `key`; answers the frame after it, and a URI to open
 /// when the message was a tap on a link.
 pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> {
-    let msg = Msg::parse(text).ok_or_else(|| format!("not a canvas message: {text:?}"))?;
+    // Not the text itself: a key message carries what was typed.
+    let msg = Msg::parse(text)
+        .ok_or_else(|| format!("not a canvas message ({:?}...)", text.split(' ').next().unwrap_or_default()))?;
     let open = match &msg {
         Msg::Open(uri) => Some(uri.clone()),
         _ => None,
