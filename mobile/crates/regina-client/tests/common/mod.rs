@@ -141,6 +141,7 @@ impl Core {
             cert_pin: self.pin(),
             token: TOKEN.into(),
             core_id: None,
+            ..Host::default()
         }
     }
 

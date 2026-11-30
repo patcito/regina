@@ -225,6 +225,8 @@ impl Network {
             Event::Core { kind, terminal, data } => {
                 shared.push(id, PortEvent::Core { kind: kind.clone(), terminal: terminal.clone(), data: data.clone() })
             }
+            // A dial attempt: the connection log reads it from `history()`.
+            Event::Dial { .. } => {}
         }));
         self.conns.lock().unwrap().insert(id, Conn { client, attachments: HashMap::new() });
         id

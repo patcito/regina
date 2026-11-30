@@ -158,6 +158,7 @@ fn an_older_core_works_without_the_newer_features() {
         cert_pin: old.pin.clone(),
         token: TOKEN.into(),
         core_id: None,
+        ..Host::default()
     };
     let client = Client::connect(host, quick());
     let f = connected(&client);

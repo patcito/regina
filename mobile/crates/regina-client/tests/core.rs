@@ -132,17 +132,14 @@ fn the_tcp_fallback_carries_everything_when_udp_does_not_get_through() {
         screen.pump(&att, Duration::from_millis(100));
     }
     // QUIC was tried first, and TCP in that same first attempt: the fallback
-    // does not wait for a backoff.
-    let tried: Vec<(u32, Transport)> = client
-        .history()
-        .iter()
-        .filter_map(|e| match e.event {
-            Event::State(ConnectionState::Connecting { attempt, transport }) => Some((attempt, transport)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(tried.first(), Some(&(1, Transport::Quic)), "{tried:?}");
-    assert!(tried.contains(&(1, Transport::TcpTls)), "TCP within the first attempt: {tried:?}");
+    // does not wait for a backoff (no "Waiting" state between them).
+    let log: Vec<String> = client.history().iter().map(|e| e.event.to_string()).collect();
+    assert!(log.iter().any(|l| l == "state: Connecting (attempt 1) over QUIC"), "{log:#?}");
+    assert!(
+        log.iter().any(|l| l.starts_with("dial: TCP+TLS") && l.contains("connected in")),
+        "TCP came up in the first attempt: {log:#?}"
+    );
+    assert!(!log.iter().any(|l| l.starts_with("state: Waiting")), "no backoff between QUIC and TCP: {log:#?}");
 }
 
 #[test]
@@ -396,6 +393,98 @@ fn an_undrained_port_holds_a_bounded_amount_of_output() {
     net.hang_up(conn);
 }
 
+/// A link whose addresses a real phone cannot use, the way LTE behind a VPN
+/// meets a core that ranked its tailnet and LAN candidates first: the first
+/// address of the list drops packets and its UDP port is black-holed, the
+/// first TCP address accepts and never speaks. The connection still comes up
+/// over TCP+TLS on a later address, quickly, and the log says which attempt
+/// timed out and which one won.
+#[test]
+fn a_dead_first_address_and_a_black_holed_udp_path_still_connect_over_tcp() {
+    let core = Core::start();
+    // A UDP socket nobody reads: no reply, no ICMP, the carrier's black hole.
+    let holed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_udp: std::net::SocketAddr = holed.local_addr().unwrap();
+    let dead_udp2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_udp2 = dead_udp2.local_addr().unwrap();
+    // A TCP listener that accepts and never answers the TLS handshake.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap().to_string();
+    let code = Pairing {
+        quic: vec![dead_udp.to_string(), dead_udp2.to_string()],
+        tcp: vec![silent_addr, format!("127.0.0.1:{}", core.tcp)],
+        ..core.pairing()
+    };
+    let host = pairing::host(&code);
+    assert_eq!(host.quic().len(), 2, "every QUIC candidate the link named is kept");
+    let started = std::time::Instant::now();
+    let client = Client::connect(host, Options::default());
+    let features = connected(&client);
+    let elapsed = started.elapsed();
+    assert_eq!(transport(&client), Transport::TcpTls, "QUIC was black-holed, TCP came up");
+    assert!(elapsed < Duration::from_secs(5), "connected in {elapsed:?}, not after a long QUIC wait");
+    assert!(features.regina_echo);
+    // The connection log names each attempt (with its transport and reason)
+    // and the winner, with the time-to-connect. The QUIC attempt that lost the
+    // race reports when its own budget runs out, which is why this waits.
+    let dials = || -> Vec<String> { client.history().iter().map(|e| e.event.to_string()).collect() };
+    until("the QUIC timeout in the log", Duration::from_secs(6), || {
+        dials().into_iter().find(|l| l.starts_with("dial: QUIC") && l.contains(&dead_udp.to_string()) && l.contains("timed out"))
+    });
+    let log = dials();
+    assert!(
+        log.iter().any(|l| l.contains(&format!("TCP+TLS 127.0.0.1:{}", core.tcp)) && l.contains("connected in")),
+        "no winner in the log: {log:#?}"
+    );
+    // And it is a working connection, not only a handshake.
+    let address = shell(&client);
+    assert!(!address.is_empty());
+    // The host remembers where it got through, so the next attempt starts there.
+    assert_eq!(
+        client.host().last_good,
+        Some(LastGood { address: format!("127.0.0.1:{}", core.tcp), transport: Transport::TcpTls })
+    );
+    client.disconnect();
+}
+
+/// Nothing answers on either transport: the state gives the reason (a timeout
+/// naming the transport), and attempts back off instead of spinning, so the
+/// app can say why rather than showing an attempt count for ever.
+#[test]
+fn nothing_answering_says_timed_out_and_backs_off() {
+    let holed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_udp: std::net::SocketAddr = holed.local_addr().unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = Host {
+        name: "silent".into(),
+        address: dead_udp.to_string(),
+        tcp_address: Some(silent.local_addr().unwrap().to_string()),
+        cert_pin: "ab".repeat(32),
+        token: TOKEN.into(),
+        ..Host::default()
+    };
+    let options = Options { connect_timeout: Duration::from_secs(6), ..quick() };
+    let started = std::time::Instant::now();
+    let client = Client::connect(host, options);
+    let st = wait_for(&client, "a backoff", LONG, |s| matches!(s, ConnectionState::Backoff { .. }));
+    assert!(started.elapsed() < Duration::from_secs(10), "gave a reason in {:?}", started.elapsed());
+    let ConnectionState::Backoff { attempt, retry_in_ms, error } = &st else { unreachable!() };
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert!(error.message.contains("timed out"), "{error:?}");
+    assert!(*retry_in_ms > 0, "it waits before trying again");
+    assert!(*attempt >= 1);
+    // A second attempt happens (the loop is alive), and the wait grows.
+    let next = wait_for(&client, "a second attempt", LONG, |s| {
+        matches!(s, ConnectionState::Backoff { attempt, .. } if *attempt > 1)
+    });
+    let ConnectionState::Backoff { retry_in_ms: later, .. } = next else { unreachable!() };
+    assert!(later >= *retry_in_ms, "{later} waits less than {retry_in_ms}");
+    // Nothing is logged as a connection attempt that never went out.
+    let log: Vec<String> = client.history().iter().map(|e| e.event.to_string()).collect();
+    assert!(log.iter().any(|l| l.starts_with("dial: QUIC") && l.contains("timed out")), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("dial: TCP+TLS")), "{log:#?}");
+}
+
 /// Dropping a client (or disconnecting it) while it dials does not wait for
 /// the dial's handshake budget: the UI thread that drops it is never held.
 #[test]
@@ -409,6 +498,7 @@ fn dropping_a_client_mid_dial_returns_at_once() {
         cert_pin: "ab".repeat(32),
         token: TOKEN.into(),
         core_id: None,
+        ..Host::default()
     };
     let options = Options { connect_timeout: Duration::from_secs(8), ..quick() };
     for disconnect_first in [false, true] {

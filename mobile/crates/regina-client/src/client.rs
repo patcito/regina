@@ -2,7 +2,7 @@
 //! which keeps one connection to the core up (reconnecting with backoff,
 //! resuming attachments), and the handles the app calls from any thread.
 
-use crate::conn::{self, Dial, Link};
+use crate::conn::{self, Link};
 use crate::model::{self, Terminals};
 use crate::types::*;
 use regina_wire::datagram::{Datagram, KeyDatagram, MAX_DATAGRAM_BYTES};
@@ -24,8 +24,18 @@ pub struct Options {
     pub client_name: String,
     /// Offer QUIC key datagrams (they need `ordered_key_datagrams` on the core).
     pub key_datagrams: bool,
-    /// One dial's handshake budget.
+    /// One dial's whole budget, cap for the per-transport budgets below.
     pub connect_timeout: Duration,
+    /// QUIC's own budget per address: a UDP path that answers nothing in this
+    /// long is a dead path (a carrier or a VPN dropping it), not a slow one.
+    pub quic_budget: Duration,
+    /// The pinned TLS-over-TCP budget per address.
+    pub tcp_budget: Duration,
+    /// QUIC starts first; TCP joins this long after, if QUIC has not finished
+    /// (happy eyeballs: a black-holed UDP path costs a fraction of a second).
+    pub tcp_head_start: Duration,
+    /// Between one address of the link and the next.
+    pub candidate_stagger: Duration,
     /// First and largest wait between attempts.
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
@@ -44,6 +54,10 @@ impl Default for Options {
             client_name: "regina-mobile".into(),
             key_datagrams: true,
             connect_timeout: Duration::from_secs(6),
+            quic_budget: Duration::from_secs(3),
+            tcp_budget: Duration::from_secs(4),
+            tcp_head_start: Duration::from_millis(400),
+            candidate_stagger: Duration::from_millis(250),
             backoff_initial: Duration::from_millis(500),
             backoff_max: Duration::from_secs(30),
             liveness: Duration::from_secs(45),
@@ -500,17 +514,70 @@ struct Choice {
 }
 
 impl Choice {
-    fn order(&self, host: &Host, forced: Option<Transport>) -> Vec<Transport> {
-        let tcp = host.tcp_address.is_some();
+    /// The transport this attempt prefers: it starts, and the other one gets
+    /// the head start behind it.
+    fn preferred(&self, host: &Host, forced: Option<Transport>) -> Transport {
+        let has_tcp = !host.tcp().is_empty();
         match forced {
-            Some(Transport::TcpTls) if tcp => vec![Transport::TcpTls, Transport::Quic],
-            Some(_) | None if !tcp => vec![Transport::Quic],
-            Some(_) => vec![Transport::Quic, Transport::TcpTls],
+            Some(Transport::TcpTls) if has_tcp => Transport::TcpTls,
+            Some(_) => Transport::Quic,
+            None if !has_tcp => Transport::Quic,
             // After QUIC failed twice in a row (UDP blocked), start with TCP.
-            None if self.quic_failures >= 2 => vec![Transport::TcpTls, Transport::Quic],
-            None => vec![Transport::Quic, Transport::TcpTls],
+            None if self.quic_failures >= 2 => Transport::TcpTls,
+            None => Transport::Quic,
         }
     }
+}
+
+/// The dial schedule of one attempt: every address of the link on every
+/// transport, the preferred transport leading and the other a head start
+/// behind, one address every stagger (so a dead first address costs its own
+/// short budget, not the attempt), and the address that worked last first.
+fn plan(host: &Host, options: &Options, preferred: Transport) -> Vec<conn::Plan> {
+    let quic_budget = options.quic_budget.min(options.connect_timeout);
+    let tcp_budget = options.tcp_budget.min(options.connect_timeout);
+    let (quic, tcp) = (host.quic(), host.tcp());
+    let mut plans: Vec<conn::Plan> = Vec::new();
+    for i in 0..quic.len().max(tcp.len()) {
+        let start = options.candidate_stagger.mul_f64(i as f64);
+        if let Some(addr) = quic.get(i) {
+            let delay = if preferred == Transport::Quic { start } else { start + options.tcp_head_start };
+            plans.push(conn::Plan { delay, transport: Transport::Quic, addr: addr.clone(), timeout: quic_budget });
+        }
+        if let Some(addr) = tcp.get(i) {
+            let delay = if preferred == Transport::TcpTls { start } else { start + options.tcp_head_start };
+            plans.push(conn::Plan { delay, transport: Transport::TcpTls, addr: addr.clone(), timeout: tcp_budget });
+        }
+    }
+    if let Some(good) = &host.last_good {
+        for p in plans.iter_mut() {
+            if p.transport == good.transport && p.addr == good.address {
+                p.delay = Duration::ZERO;
+            }
+        }
+    }
+    plans
+}
+
+/// A duration in whole milliseconds (the log's unit).
+fn ms(d: Duration) -> u64 {
+    d.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// One dial attempt in the connection log (Settings › Developer). An attempt
+/// that never went out (another one connected while it waited its turn) is not
+/// logged: nothing was tried.
+fn log_dial(shared: &Shared, t: &conn::Tried) {
+    if t.outcome == conn::Outcome::Skipped {
+        return;
+    }
+    shared.emit(Event::Dial {
+        address: t.addr.clone(),
+        transport: t.transport,
+        duration_ms: ms(t.duration),
+        elapsed_ms: ms(t.elapsed),
+        error: t.error.as_ref().map(|e| e.message.clone()).unwrap_or_default(),
+    });
 }
 
 fn backoff(options: &Options, attempt: u32) -> Duration {
@@ -595,75 +662,81 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
         }
         attempt += 1;
         let host = shared.host.lock().unwrap().clone();
-        let order = choice.order(&host, forced.take());
-        let mut last_error = Error::new(ErrorKind::Unreachable, "no address to dial");
-        let mut last_transport = Transport::Quic;
-        let mut link = None;
-        for transport in order {
-            let addr = match transport {
-                Transport::Quic => host.address.clone(),
-                Transport::TcpTls => match &host.tcp_address {
-                    Some(a) => a.clone(),
-                    None => continue,
-                },
-            };
-            shared.set_state(ConnectionState::Connecting { attempt, transport });
-            let dial = Dial {
-                addr: &addr,
-                pin: &host.cert_pin,
-                token: &host.token,
-                client: &shared.options.client_name,
-                datagrams: shared.options.key_datagrams,
-                timeout: shared.options.connect_timeout,
-            };
-            // A dial can take a while (DNS, two handshake budgets): the
-            // commands still come first, so dropping the client or
-            // disconnecting never waits for it.
-            let dialed = {
-                let dialing = conn::dial(transport, &dial);
-                tokio::pin!(dialing);
-                loop {
-                    tokio::select! {
-                        r = &mut dialing => break r,
-                        cmd = rx.recv() => match cmd {
-                            None => return,
-                            Some(cmd) => match refuse_while_down(&shared, cmd) {
-                                Some(End::Shutdown) => return,
-                                Some(End::Disconnect) => {
-                                    stopped = true;
-                                    continue 'supervise;
-                                }
-                                // Reconnect: start over now, with the host as it is now.
-                                Some(_) => {
-                                    attempt = 0;
-                                    continue 'supervise;
-                                }
-                                None => {}
-                            },
+        let preferred = choice.preferred(&host, forced.take());
+        let plans = plan(&host, &shared.options, preferred);
+        shared.set_state(ConnectionState::Connecting { attempt, transport: preferred });
+        let resolve_timeout = shared.options.quic_budget.min(shared.options.connect_timeout);
+        let since = Instant::now();
+        // Every address of the link, on every transport, raced: the commands
+        // still come first, so dropping the client or disconnecting never
+        // waits for a dial (and a dead address never eats the whole attempt).
+        let (dialed, tried, strays) = {
+            let dialing = conn::race(
+                plans,
+                &host.cert_pin,
+                &host.token,
+                &shared.options.client_name,
+                shared.options.key_datagrams,
+                resolve_timeout,
+                since,
+            );
+            tokio::pin!(dialing);
+            loop {
+                tokio::select! {
+                    r = &mut dialing => break r,
+                    cmd = rx.recv() => match cmd {
+                        None => return,
+                        Some(cmd) => match refuse_while_down(&shared, cmd) {
+                            Some(End::Shutdown) => return,
+                            Some(End::Disconnect) => {
+                                stopped = true;
+                                continue 'supervise;
+                            }
+                            // Reconnect: start over now, with the host as it is now.
+                            Some(_) => {
+                                attempt = 0;
+                                continue 'supervise;
+                            }
+                            None => {}
                         },
-                    }
-                }
-            };
-            match dialed {
-                Ok(l) => {
-                    link = Some(l);
-                    break;
-                }
-                Err(e) => {
-                    last_transport = transport;
-                    if transport == Transport::Quic && e.kind == ErrorKind::Unreachable {
-                        choice.quic_failures += 1;
-                    }
-                    let fatal = !e.retryable();
-                    last_error = e;
-                    if fatal {
-                        break;
-                    }
+                    },
                 }
             }
+        };
+        // The connection log: each address tried, how long it took, and the one
+        // that won (with the time-to-connect).
+        for t in &tried {
+            log_dial(&shared, t);
         }
-        let outcome = match link {
-            Some(link) => {
+        // An attempt still in flight when another won keeps its own budget and
+        // reports when it ends, so the log names a QUIC timeout even though
+        // TCP+TLS came up first. A late success is closed, not leaked.
+        if !strays.is_empty() {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let mut strays = strays;
+                while let Some(joined) = strays.join_next().await {
+                    let Ok((_, t, r)) = joined else { continue };
+                    if let Ok(link) = r
+                        && let Some(c) = link.quic
+                    {
+                        c.close(0u32.into(), b"bye");
+                    }
+                    log_dial(&shared, &t);
+                }
+            });
+        }
+        // Which transport the reported failure came from (a QUIC failure is
+        // remembered, and a refused token on TCP needs two strikes).
+        let failed_transport = |e: &Error| {
+            tried
+                .iter()
+                .find(|t| t.error.as_ref().is_some_and(|x| x == e))
+                .map(|t| t.transport)
+                .unwrap_or(preferred)
+        };
+        let outcome = match dialed {
+            Ok(link) => {
                 if let Some(want) = host.core_id.as_deref().filter(|id| !id.is_empty())
                     && link.hello["core"]["id"].as_str() != Some(want)
                 {
@@ -672,12 +745,22 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                     Ok(link)
                 }
             }
-            None => Err(last_error),
+            Err(e) => {
+                if failed_transport(&e) == Transport::Quic
+                    && matches!(e.kind, ErrorKind::Unreachable | ErrorKind::Timeout)
+                {
+                    choice.quic_failures += 1;
+                }
+                Err(e)
+            }
         };
         match outcome {
             Ok(link) => {
                 attempt = 0;
                 auth_strikes = 0;
+                // What reached the core, so the next attempt starts there.
+                shared.host.lock().unwrap().last_good =
+                    Some(LastGood { address: link.addr.clone(), transport: link.transport });
                 if link.transport == Transport::Quic {
                     choice.quic_failures = 0;
                     choice.on_tcp_since = None;
@@ -702,7 +785,7 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                 // refused token from a dropped line: refuse for good only
                 // when it happens twice in a row.
                 let fatal = match e.kind {
-                    ErrorKind::AuthRejected if last_transport == Transport::TcpTls => {
+                    ErrorKind::AuthRejected if failed_transport(&e) == Transport::TcpTls => {
                         auth_strikes += 1;
                         auth_strikes >= 2
                     }
@@ -792,7 +875,7 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     async fn run(shared: &'a Arc<Shared>, link: Link, rx: &mut tmpsc::UnboundedReceiver<Cmd>, host: &Host) -> End {
-        let Link { transport, mut reader, mut writer, leftover, hello, quic, _endpoint, mixed } = link;
+        let Link { transport, mut reader, mut writer, leftover, hello, quic, _endpoint, mixed, addr: _ } = link;
         let features = features_of(&hello, mixed);
 
         // Writer: frames go out in order; a stalled socket never blocks the session.
@@ -869,7 +952,7 @@ impl<'a> Session<'a> {
             retransmit: RetransmitQueue::default(),
             last_rx: Instant::now(),
             last_pty: HashMap::new(),
-            has_tcp: host.tcp_address.is_some(),
+            has_tcp: !host.tcp().is_empty(),
             severe: 0,
             stats: (0, 0),
             probe_ok: 0,
@@ -913,8 +996,21 @@ impl<'a> Session<'a> {
                         let host = host.clone();
                         let options = shared.options.clone();
                         probe = Some(tokio::spawn(async move {
-                            let dial = Dial { addr: &host.address, pin: &host.cert_pin, token: &host.token, client: &options.client_name, datagrams: false, timeout: options.connect_timeout };
-                            conn::dial(Transport::Quic, &dial).await.is_ok()
+                            let mut plans = plan(&host, &options, Transport::Quic);
+                            plans.retain(|p| p.transport == Transport::Quic);
+                            let resolve_timeout = options.quic_budget.min(options.connect_timeout);
+                            let (r, _, mut strays) = conn::race(
+                                plans,
+                                &host.cert_pin,
+                                &host.token,
+                                &options.client_name,
+                                options.key_datagrams,
+                                resolve_timeout,
+                                Instant::now(),
+                            )
+                            .await;
+                            strays.abort_all();
+                            r.is_ok()
                         }));
                     }
                     if probe.as_ref().is_some_and(|p| p.is_finished()) {
@@ -1355,23 +1451,66 @@ mod tests {
     }
 
     #[test]
-    fn transport_order_falls_back_and_remembers() {
+    fn transport_preference_falls_back_and_remembers() {
         let mut host = Host {
             name: "h".into(),
             address: "a:1".into(),
             tcp_address: Some("a:2".into()),
-            cert_pin: String::new(),
-            token: String::new(),
-            core_id: None,
+            ..Host::default()
         };
         let mut c = Choice { quic_failures: 0, on_tcp_since: None };
-        assert_eq!(c.order(&host, None), [Transport::Quic, Transport::TcpTls]);
+        assert_eq!(c.preferred(&host, None), Transport::Quic);
         c.quic_failures = 2;
-        assert_eq!(c.order(&host, None), [Transport::TcpTls, Transport::Quic]);
-        assert_eq!(c.order(&host, Some(Transport::Quic)), [Transport::Quic, Transport::TcpTls]);
+        assert_eq!(c.preferred(&host, None), Transport::TcpTls, "two QUIC failures in a row: start with TCP");
+        assert_eq!(c.preferred(&host, Some(Transport::Quic)), Transport::Quic);
         host.tcp_address = None;
-        assert_eq!(c.order(&host, Some(Transport::TcpTls)), [Transport::Quic]);
-        assert_eq!(c.order(&host, None), [Transport::Quic]);
+        assert_eq!(c.preferred(&host, Some(Transport::TcpTls)), Transport::Quic, "nothing to fall back to");
+        assert_eq!(c.preferred(&host, None), Transport::Quic);
+    }
+
+    /// The schedule covers every address on every transport, QUIC leads with
+    /// TCP a head start behind, later addresses start a stagger later (a dead
+    /// first address cannot eat the attempt), and what worked last is first.
+    #[test]
+    fn the_plan_races_every_address_and_transport() {
+        let o = Options::default();
+        let host = Host {
+            name: "h".into(),
+            address: "100.64.0.7:4433".into(),
+            tcp_address: Some("100.64.0.7:4434".into()),
+            quic_candidates: vec!["100.64.0.7:4433".into(), "192.168.1.5:4433".into()],
+            tcp_candidates: vec!["100.64.0.7:4434".into(), "192.168.1.5:4434".into()],
+            ..Host::default()
+        };
+        let p = plan(&host, &o, Transport::Quic);
+        assert_eq!(p.len(), 4, "{:?}", p.iter().map(|p| (&p.addr, p.transport)).collect::<Vec<_>>());
+        assert_eq!((p[0].addr.as_str(), p[0].transport, p[0].delay), ("100.64.0.7:4433", Transport::Quic, Duration::ZERO));
+        assert_eq!(
+            (p[1].addr.as_str(), p[1].transport, p[1].delay),
+            ("100.64.0.7:4434", Transport::TcpTls, o.tcp_head_start),
+            "TCP joins QUIC after the head start"
+        );
+        assert_eq!((p[2].addr.as_str(), p[2].delay), ("192.168.1.5:4433", o.candidate_stagger));
+        assert_eq!((p[3].transport, p[3].delay), (Transport::TcpTls, o.candidate_stagger + o.tcp_head_start));
+        assert_eq!(p[0].timeout, o.quic_budget);
+        assert_eq!(p[1].timeout, o.tcp_budget);
+        // On the TCP fallback TCP leads, QUIC a head start behind.
+        let p = plan(&host, &o, Transport::TcpTls);
+        let first_tcp = p.iter().find(|p| p.transport == Transport::TcpTls && p.addr == "100.64.0.7:4434").unwrap();
+        let first_quic = p.iter().find(|p| p.transport == Transport::Quic && p.addr == "100.64.0.7:4433").unwrap();
+        assert_eq!(first_tcp.delay, Duration::ZERO);
+        assert_eq!(first_quic.delay, o.tcp_head_start);
+        // The address that worked last starts at once, whatever its transport.
+        let mut host = host;
+        host.last_good = Some(LastGood { address: "192.168.1.5:4434".into(), transport: Transport::TcpTls });
+        let p = plan(&host, &o, Transport::Quic);
+        let good = p.iter().find(|p| p.addr == "192.168.1.5:4434").unwrap();
+        assert_eq!(good.delay, Duration::ZERO, "the address known to be reachable is tried first");
+        // A host with one address and no fallback: one attempt, the QUIC one.
+        let old = Host { address: "10.0.0.2:4433".into(), ..Host::default() };
+        let p = plan(&old, &o, Transport::Quic);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].transport, p[0].delay), (Transport::Quic, Duration::ZERO));
     }
 
     #[test]

@@ -29,16 +29,21 @@ pub fn parse(uri: &str) -> Result<Pairing> {
     Ok(Pairing::parse(uri)?)
 }
 
-/// The host a code names: its first QUIC candidate (or, with none, its
-/// first TCP one) and its first TCP candidate as the fallback.
+/// The host a code names: every QUIC and TCP candidate it lists (the first of
+/// each also as the host's `address`/`tcp_address`, for a store written by an
+/// older build), so a phone on a network that cannot reach the first one still
+/// tries the rest.
 pub fn host(pairing: &Pairing) -> Host {
     Host {
         name: if pairing.name.is_empty() { "Server".into() } else { pairing.name.clone() },
         address: pairing.quic.first().or(pairing.tcp.first()).cloned().unwrap_or_default(),
         tcp_address: pairing.tcp.first().cloned(),
+        quic_candidates: pairing.quic.clone(),
+        tcp_candidates: pairing.tcp.clone(),
         cert_pin: pairing.cert_pin.clone(),
         token: pairing.token.clone(),
         core_id: Some(pairing.core_id.clone()).filter(|s| !s.is_empty()),
+        ..Host::default()
     }
 }
 
@@ -65,8 +70,20 @@ mod tests {
         let h = host_from_uri(&p.to_uri()).unwrap();
         assert_eq!(h.address, "100.64.0.7:4433");
         assert_eq!(h.tcp_address.as_deref(), Some("100.64.0.7:4434"));
+        assert_eq!(h.quic(), ["100.64.0.7:4433"]);
+        assert_eq!(h.tcp(), ["100.64.0.7:4434"]);
         assert_eq!(h.core_id.as_deref(), Some("c0ffee"));
         assert_eq!(h.token, p.token);
+        // Every candidate is kept, not only the first: a phone on a network
+        // that cannot route the first one still has the rest to try.
+        let many = Pairing {
+            quic: vec!["100.64.0.7:4433".into(), "192.168.1.5:4433".into(), "box.tail.ts.net:4433".into()],
+            tcp: vec!["100.64.0.7:4434".into(), "192.168.1.5:4434".into()],
+            ..p.clone()
+        };
+        let h = host_from_uri(&many.to_uri()).unwrap();
+        assert_eq!(h.quic(), ["100.64.0.7:4433", "192.168.1.5:4433", "box.tail.ts.net:4433"]);
+        assert_eq!(h.tcp(), ["100.64.0.7:4434", "192.168.1.5:4434"]);
         let shown = format!("{h:?}");
         assert!(!shown.contains("xyzzy") && shown.contains("<29 bytes>"), "{shown}");
         let tcp_only = Pairing { quic: vec![], ..p.clone() };
