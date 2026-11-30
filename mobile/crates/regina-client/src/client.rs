@@ -577,7 +577,7 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
     let mut choice = Choice { quic_failures: 0, on_tcp_since: None };
     let mut forced: Option<Transport> = None;
     let mut stopped = false;
-    loop {
+    'supervise: loop {
         if stopped {
             shared.set_state(ConnectionState::Disconnected);
             suspend_all(&shared);
@@ -616,7 +616,35 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                 datagrams: shared.options.key_datagrams,
                 timeout: shared.options.connect_timeout,
             };
-            match conn::dial(transport, &dial).await {
+            // A dial can take a while (DNS, two handshake budgets): the
+            // commands still come first, so dropping the client or
+            // disconnecting never waits for it.
+            let dialed = {
+                let dialing = conn::dial(transport, &dial);
+                tokio::pin!(dialing);
+                loop {
+                    tokio::select! {
+                        r = &mut dialing => break r,
+                        cmd = rx.recv() => match cmd {
+                            None => return,
+                            Some(cmd) => match refuse_while_down(&shared, cmd) {
+                                Some(End::Shutdown) => return,
+                                Some(End::Disconnect) => {
+                                    stopped = true;
+                                    continue 'supervise;
+                                }
+                                // Reconnect: start over now, with the host as it is now.
+                                Some(_) => {
+                                    attempt = 0;
+                                    continue 'supervise;
+                                }
+                                None => {}
+                            },
+                        },
+                    }
+                }
+            };
+            match dialed {
                 Ok(l) => {
                     link = Some(l);
                     break;

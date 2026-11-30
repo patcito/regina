@@ -170,11 +170,11 @@ if group client; then
   zig="${ZIG:-$(mise where zig@0.16.0 2>/dev/null)/zig}"
   expect "herdr-core builds (the integration tests start it)" 0 "" -- \
     wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
-  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 13 passed" -- \
+  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
     wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 9 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
-  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port" 0 "test result: ok. 6 passed" -- \
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
   # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
   old="$ROOT/mobile/.build/old-core/herdr-core"
@@ -199,7 +199,7 @@ if group netem; then
   # loss (tc netem in an unprivileged network namespace: no root needed).
   core_tests="$(ls -t "$ROOT"/mobile/crates/regina-client/target/debug/deps/core-* 2>/dev/null | grep -v '\.d$' | head -1)"
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
-    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 6 passed" -- \
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 8 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
   else
     echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"

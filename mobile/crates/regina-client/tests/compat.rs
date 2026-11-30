@@ -206,7 +206,7 @@ fn lossy_udp(to: SocketAddr, loss_per_mille: u64, delay: Duration) -> SocketAddr
             state ^= state << 17;
             state % 1000 >= loss_per_mille
         };
-        let mut keep2 = keep.clone();
+        let mut keep2 = keep; // a copy: each direction draws its own losses
         let (f2, b2, c2) = (front.clone(), back.clone(), client.clone());
         let up = async move {
             let mut buf = vec![0u8; 2048];

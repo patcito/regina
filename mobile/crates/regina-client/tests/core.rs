@@ -336,3 +336,91 @@ fn the_polled_port_carries_a_session_without_blocking_its_caller() {
     assert!(net.state(conn).is_none());
 }
 
+/// A UI that stops draining (the app in the background) does not make the
+/// phone buffer a busy terminal's output without end: the port stops taking
+/// from the stream, so the core stops sending. Draining again resumes it.
+#[test]
+fn an_undrained_port_holds_a_bounded_amount_of_output() {
+    use regina_client::port::{MAX_QUEUED_OUTPUT, Network, PortEvent, Request};
+    let core = Core::start();
+    let net = Network::new(quick());
+    let conn = net.dial(core.host());
+    let reply = |number: u64| {
+        until("reply", LONG, || {
+            net.drain().into_iter().find_map(|(_, e)| match e {
+                PortEvent::Reply { request, result } if request == number => Some(result),
+                _ => None,
+            })
+        })
+    };
+    until("connected", LONG, || matches!(net.state(conn), Some(ConnectionState::Connected { .. })).then_some(()));
+    let create = net.request(conn, Request::Create { cwd: Some("/".into()), space: None, cols: 80, rows: 24 }).unwrap();
+    let address = reply(create).unwrap();
+    let attach =
+        net.request(conn, Request::Attach { terminal: address.clone(), cols: 80, rows: 24, history: 0 }).unwrap();
+    reply(attach).unwrap();
+    // About 16 MB of output (past the core's own 4 MiB per viewer), and nobody draining for a while.
+    net.request(
+        conn,
+        Request::Input {
+            terminal: address.clone(),
+            bytes: b"yes 0123456789abcdef | head -c 16000000; echo end-$((6*7))\r".to_vec(),
+        },
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let held: usize = net
+        .drain()
+        .into_iter()
+        .map(|(_, e)| match e {
+            PortEvent::Term { event: TermEvent::Output(b), .. } => b.len(),
+            _ => 0,
+        })
+        .sum();
+    // The limit, plus what one stream window let through before the port stopped.
+    assert!(held > 0, "some output arrived");
+    assert!(held <= MAX_QUEUED_OUTPUT + (1 << 20), "{held} bytes held for a UI that was not draining");
+    // Draining again: the stream goes on to its end.
+    let mut tail = String::new();
+    until("the end of the output", Duration::from_secs(60), || {
+        for (_, e) in net.drain() {
+            if let PortEvent::Term { event: TermEvent::Output(b), .. } = e {
+                tail.push_str(&String::from_utf8_lossy(&b));
+                if tail.len() > 4096 {
+                    tail.drain(..tail.len() - 4096);
+                }
+            }
+        }
+        tail.contains("end-42").then_some(())
+    });
+    net.hang_up(conn);
+}
+
+/// Dropping a client (or disconnecting it) while it dials does not wait for
+/// the dial's handshake budget: the UI thread that drops it is never held.
+#[test]
+fn dropping_a_client_mid_dial_returns_at_once() {
+    // TCP that accepts and never speaks TLS, QUIC that never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = Host {
+        name: "silent".into(),
+        address: format!("127.0.0.1:{}", free_port()),
+        tcp_address: Some(silent.local_addr().unwrap().to_string()),
+        cert_pin: "ab".repeat(32),
+        token: TOKEN.into(),
+        core_id: None,
+    };
+    let options = Options { connect_timeout: Duration::from_secs(8), ..quick() };
+    for disconnect_first in [false, true] {
+        let client = Client::connect(host.clone(), options.clone());
+        wait_for(&client, "dialing", LONG, |s| matches!(s, ConnectionState::Connecting { .. }));
+        std::thread::sleep(Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        if disconnect_first {
+            client.disconnect();
+            wait_for(&client, "disconnected", Duration::from_secs(2), |s| matches!(s, ConnectionState::Disconnected));
+        }
+        drop(client);
+        assert!(t.elapsed() < Duration::from_secs(2), "drop waited {:?} for a dial", t.elapsed());
+    }
+}

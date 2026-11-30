@@ -12,7 +12,7 @@ use crate::client::{Attached, Client, Options};
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 pub type ConnId = u64;
@@ -20,19 +20,52 @@ pub type ConnId = u64;
 /// What the UI asks of one connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    Attach { terminal: String, cols: u16, rows: u16, history: u32 },
-    Detach { terminal: String },
+    Attach {
+        terminal: String,
+        cols: u16,
+        rows: u16,
+        history: u32,
+    },
+    Detach {
+        terminal: String,
+    },
     /// Answered at once with its input sequence number (0 when unsequenced).
-    Input { terminal: String, bytes: Vec<u8> },
+    Input {
+        terminal: String,
+        bytes: Vec<u8>,
+    },
     /// Terminal-generated replies (not typing).
-    Automatic { terminal: String, bytes: Vec<u8> },
-    Resize { terminal: String, cols: u16, rows: u16 },
-    Focus { terminal: String, focused: bool },
+    Automatic {
+        terminal: String,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        terminal: String,
+        cols: u16,
+        rows: u16,
+    },
+    Focus {
+        terminal: String,
+        focused: bool,
+    },
     /// A shell in `cwd`, in the desktop workspace `space` if any.
-    Create { cwd: Option<String>, space: Option<String>, cols: u16, rows: u16 },
-    Close { terminal: String },
-    Rename { terminal: String, name: String },
-    Complete { terminal: String, word: String },
+    Create {
+        cwd: Option<String>,
+        space: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    Close {
+        terminal: String,
+    },
+    Rename {
+        terminal: String,
+        name: String,
+    },
+    Complete {
+        terminal: String,
+        word: String,
+    },
 }
 
 /// What happened, per connection, in order.
@@ -40,14 +73,26 @@ pub enum Request {
 pub enum PortEvent {
     State(ConnectionState),
     /// The terminal list or the workspaces changed: read them again.
-    Topology { workspaces: Vec<Workspace> },
+    Topology {
+        workspaces: Vec<Workspace>,
+    },
     /// A core event as it came (status, title, finished, ...).
-    Core { kind: String, terminal: Option<String>, data: serde_json::Value },
+    Core {
+        kind: String,
+        terminal: Option<String>,
+        data: serde_json::Value,
+    },
     /// An attachment's stream.
-    Term { terminal: String, event: TermEvent },
+    Term {
+        terminal: String,
+        event: TermEvent,
+    },
     /// A request's outcome: a created terminal's address, a completion as
     /// JSON, or empty.
-    Reply { request: u64, result: std::result::Result<String, Error> },
+    Reply {
+        request: u64,
+        result: std::result::Result<String, Error>,
+    },
 }
 
 /// What kind of event is waiting, for a UI that refreshes them apart.
@@ -68,12 +113,40 @@ struct Conn {
 
 struct Shared {
     events: Mutex<Vec<(ConnId, PortEvent)>>,
+    /// Terminal output bytes waiting in `events`; past [`MAX_QUEUED_OUTPUT`]
+    /// the attachments stop taking from their streams until a drain.
+    queued: Mutex<usize>,
+    room: Condvar,
     waker: Mutex<Option<Waker>>,
 }
 
+/// Terminal output held for a UI that is not draining (in the background,
+/// or busy). An attachment takes no more while past it, so it gives the core
+/// no more credit: the core holds the rest and repaints a viewer that fell
+/// far behind (wire.rs MAX_PENDING) instead of the phone buffering without end.
+pub const MAX_QUEUED_OUTPUT: usize = 2 << 20;
+/// Other events held without a drain: the oldest core events go first.
+pub const MAX_QUEUED_EVENTS: usize = 4096;
+
 impl Shared {
     fn push(&self, conn: ConnId, event: PortEvent) {
-        self.events.lock().unwrap().push((conn, event));
+        {
+            let mut events = self.events.lock().unwrap();
+            // Only the latest state and the latest lists of a connection matter.
+            match &event {
+                PortEvent::State(_) => events.retain(|(c, e)| *c != conn || !matches!(e, PortEvent::State(_))),
+                PortEvent::Topology { .. } => {
+                    events.retain(|(c, e)| *c != conn || !matches!(e, PortEvent::Topology { .. }))
+                }
+                _ => {}
+            }
+            if events.len() >= MAX_QUEUED_EVENTS
+                && let Some(at) = events.iter().position(|(_, e)| matches!(e, PortEvent::Core { .. }))
+            {
+                events.remove(at);
+            }
+            events.push((conn, event));
+        }
         self.wake(Wake::Topology);
     }
 
@@ -117,7 +190,12 @@ impl Network {
             })
             .expect("spawn the request worker");
         Network {
-            shared: Arc::new(Shared { events: Mutex::new(Vec::new()), waker: Mutex::new(None) }),
+            shared: Arc::new(Shared {
+                events: Mutex::new(Vec::new()),
+                queued: Mutex::new(0),
+                room: Condvar::new(),
+                waker: Mutex::new(None),
+            }),
             conns: Arc::default(),
             next_conn: AtomicU64::new(1),
             next_request: AtomicU64::new(1),
@@ -178,7 +256,12 @@ impl Network {
 
     /// What happened since the last call.
     pub fn drain(&self) -> Vec<(ConnId, PortEvent)> {
-        std::mem::take(&mut *self.shared.events.lock().unwrap())
+        let mut events = self.shared.events.lock().unwrap();
+        let drained = std::mem::take(&mut *events);
+        *self.shared.queued.lock().unwrap() = 0;
+        drop(events);
+        self.shared.room.notify_all();
+        drained
     }
 
     fn attachment(&self, conn: ConnId, terminal: &str) -> Result<Arc<Attached>> {
@@ -252,7 +335,9 @@ impl Network {
                 let spec = NewTerminal { argv: Vec::new(), cwd, cols, rows, space };
                 reply(client.create_terminal(spec));
             }),
-            Request::Close { terminal } => Box::new(move || reply(client.close_terminal(&terminal).map(|_| String::new()))),
+            Request::Close { terminal } => {
+                Box::new(move || reply(client.close_terminal(&terminal).map(|_| String::new())))
+            }
             Request::Rename { terminal, name } => Box::new(move || {
                 let r = client.call("terminal.rename", serde_json::json!({"terminal": terminal, "name": name}));
                 reply(r.map(|_| String::new()))
@@ -282,6 +367,17 @@ impl Network {
 fn pump(shared: Arc<Shared>, conn: ConnId, terminal: String, a: Arc<Attached>, stop: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new().name("regina-attach".into()).spawn(move || {
         while !stop.load(Ordering::Relaxed) {
+            // Hold off while the UI has not taken what is waiting: what is not
+            // taken here is not credited, so the core stops sending.
+            {
+                let mut queued = shared.queued.lock().unwrap();
+                while *queued >= MAX_QUEUED_OUTPUT && !stop.load(Ordering::Relaxed) {
+                    queued = shared.room.wait_timeout(queued, Duration::from_millis(200)).unwrap().0;
+                }
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let Some(first) = a.recv_timeout(Duration::from_millis(200)) else { continue };
             // Coalesce what is already waiting into one wake-up.
             let mut batch = vec![first];
@@ -292,11 +388,20 @@ fn pump(shared: Arc<Shared>, conn: ConnId, terminal: String, a: Arc<Attached>, s
                 }
             }
             let closed = batch.iter().any(|e| matches!(e, TermEvent::Closed { .. }));
+            let bytes: usize = batch
+                .iter()
+                .map(|e| match e {
+                    TermEvent::Output(b) => b.len(),
+                    TermEvent::History { vt, .. } => vt.len(),
+                    _ => 0,
+                })
+                .sum();
             {
                 let mut events = shared.events.lock().unwrap();
                 for event in batch {
                     events.push((conn, PortEvent::Term { terminal: terminal.clone(), event }));
                 }
+                *shared.queued.lock().unwrap() += bytes;
             }
             shared.wake(Wake::Terminal);
             if closed {
@@ -304,4 +409,40 @@ fn pump(shared: Arc<Shared>, conn: ConnId, terminal: String, a: Arc<Attached>, s
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> Shared {
+        Shared { events: Mutex::new(Vec::new()), queued: Mutex::new(0), room: Condvar::new(), waker: Mutex::new(None) }
+    }
+
+    #[test]
+    fn undrained_events_keep_the_latest_state_and_lists_and_stay_bounded() {
+        let s = shared();
+        for attempt in 0..100 {
+            s.push(1, PortEvent::State(ConnectionState::Connecting { attempt, transport: Transport::Quic }));
+            s.push(2, PortEvent::State(ConnectionState::Idle));
+            s.push(1, PortEvent::Topology { workspaces: Vec::new() });
+        }
+        {
+            let events = s.events.lock().unwrap();
+            assert_eq!(events.len(), 3, "one state per connection and one list: {events:?}");
+            assert!(events.iter().any(
+                |(c, e)| *c == 1 && matches!(e, PortEvent::State(ConnectionState::Connecting { attempt: 99, .. }))
+            ));
+        }
+        for i in 0..(MAX_QUEUED_EVENTS * 2) {
+            s.push(1, PortEvent::Core { kind: "status".into(), terminal: None, data: serde_json::json!(i) });
+        }
+        let events = s.events.lock().unwrap();
+        assert!(events.len() <= MAX_QUEUED_EVENTS, "{}", events.len());
+        // The newest core event is kept, the state is not dropped for it.
+        assert!(
+            matches!(&events.last().unwrap().1, PortEvent::Core { data, .. } if *data == serde_json::json!(MAX_QUEUED_EVENTS * 2 - 1))
+        );
+        assert!(events.iter().any(|(_, e)| matches!(e, PortEvent::State(_))));
+    }
 }
