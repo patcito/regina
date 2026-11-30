@@ -960,7 +960,7 @@ impl<L: Link> TerminalSession<L> {
                 (p.row >= sb.offset && p.row < sb.offset + rows as u64).then(|| (p.col, (p.row - sb.offset) as u16))
             };
             frame.marks = SelectionMarks { start: view(a), end: view(b) };
-            let mut text = sel.text(&self.term);
+            let mut text = sel.text_up_to(&self.term, MAX_SELECTION_TEXT + 1);
             if text.len() > MAX_SELECTION_TEXT {
                 let mut end = MAX_SELECTION_TEXT;
                 while !text.is_char_boundary(end) {

@@ -52,7 +52,7 @@ if group terminal; then
     wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
   expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 29 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 17 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 18 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 10 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input

@@ -102,10 +102,20 @@ impl Selection {
     /// The selected text: rows joined with newlines, except where a row
     /// soft-wraps into the next; each line's trailing blanks dropped.
     pub fn text(&self, rows: &dyn Rows) -> String {
+        self.text_up_to(rows, usize::MAX)
+    }
+
+    /// The same, read only until it holds `max` bytes (it may end a row
+    /// past it): a frame carries a bounded preview of a selection that can
+    /// span the whole scrollback, and reads no more rows than that needs.
+    pub fn text_up_to(&self, rows: &dyn Rows, max: usize) -> String {
         let (a, b) = self.range(rows);
         let mut out = String::new();
         let cols = rows.cols();
         for r in a.row..=b.row {
+            if out.len() >= max {
+                break;
+            }
             let Some((cells, wrapped)) = rows.row(r) else { break };
             let from = if r == a.row { a.col as usize } else { 0 };
             let to = if r == b.row { (b.col as usize + 1).min(cells.len()) } else { cells.len().min(cols as usize) };
@@ -306,5 +316,32 @@ mod tests {
         // Columns: a b ' ' 中 _ 文 _ 字 _ ' ' c d; a press on 文's tail takes the word.
         let s = Selection::start(&t, Point::new(0, 6), SelectUnit::Word);
         assert_eq!(s.text(&t), "中文字");
+    }
+
+    /// Rows that count how many were read.
+    struct Counting(Text, std::cell::Cell<usize>);
+
+    impl Rows for Counting {
+        fn cols(&self) -> u16 {
+            self.0.cols()
+        }
+        fn row(&self, row: u64) -> Option<(Vec<String>, bool)> {
+            self.1.set(self.1.get() + 1);
+            self.0.row(row)
+        }
+    }
+
+    #[test]
+    fn a_bounded_read_of_a_long_selection_stops_early() {
+        let lines: Vec<String> = (0..5000).map(|i| format!("{i:05} {}", "x".repeat(30))).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let t = Counting(Text::new(40, &refs), std::cell::Cell::new(0));
+        let mut s = Selection::start(&t, Point::new(0, 0), SelectUnit::Cell);
+        s.extend(Point::new(4999, 39));
+        t.1.set(0);
+        let some = s.text_up_to(&t, 1000);
+        assert!(some.len() >= 1000 && some.len() < 1100, "{}", some.len());
+        assert!(t.1.get() < 40, "read {} rows for 1000 bytes", t.1.get());
+        assert!(s.text(&t).starts_with(&some), "the same text, cut short");
     }
 }
