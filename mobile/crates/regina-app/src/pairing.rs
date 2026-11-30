@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 pub struct PairingInfo {
     pub address: String,
     pub port: u16,
-    /// Lowercase hex, 64 characters, or empty for trust on first use.
+    /// Lowercase hex, 64 characters (required: no trust on first use).
     pub cert_sha256: String,
     pub token: String,
     pub name: String,
@@ -125,6 +125,16 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
     if port_text.is_empty() {
         return Err("The pairing code has no port.".into());
     }
+    if info.cert_sha256.trim().is_empty() {
+        return Err("The pairing code has no certificate fingerprint.".into());
+    }
+    if !info.tcp_address.is_empty() {
+        // The fallback is dialled with the same token: it must be a real `host:port`.
+        match split_host_port(&info.tcp_address) {
+            Ok((h, Some(_))) if check_address(&h).is_ok() => {}
+            _ => return Err("The pairing code's TCP address is not a host:port.".into()),
+        }
+    }
     let form = ManualForm {
         address: info.address.clone(),
         port: port_text,
@@ -139,9 +149,6 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
             ok.tcp_address = info.tcp_address;
             ok.core_id = info.core_id;
             ok.expires_at = info.expires_at;
-            if ok.cert_sha256.is_empty() {
-                return Err("The pairing code has no certificate fingerprint.".into());
-            }
             Ok(ok)
         }
         None => Err(checked.first_error().unwrap_or("The pairing code is incomplete.").to_string()),
@@ -218,7 +225,8 @@ pub fn check_address(address: &str) -> Result<(), String> {
 }
 
 /// herdr-core's fingerprint rules: 64 hex digits, `sha256:` and colons allowed.
-/// Empty is allowed (trust on first use); answers the canonical lowercase form.
+/// Answers the canonical lowercase form, or `""` for blank input (which
+/// [`validate`] then refuses: a pin is required).
 pub fn normalize_fingerprint(text: &str) -> Result<String, String> {
     let t = text.trim();
     let t = t.strip_prefix("sha256:").or_else(|| t.strip_prefix("SHA256:")).unwrap_or(t);
@@ -279,6 +287,10 @@ impl Checked {
 /// its sample config listens on 4433).
 pub const DEFAULT_PORT: u16 = 4433;
 
+/// The manual form's error for an empty fingerprint.
+pub const FINGERPRINT_NEEDED: &str =
+    "Enter the host's certificate fingerprint: the link `rgn pair` prints carries it as pin=.";
+
 pub fn validate(form: &ManualForm) -> Checked {
     let mut c = Checked::default();
     // An address typed with its port ("studio.local:4433") fills the port too.
@@ -304,6 +316,11 @@ pub fn validate(form: &ManualForm) -> Checked {
         }
     };
     let fp = match normalize_fingerprint(&form.fingerprint) {
+        // herdr-core has no trust on first use: every dial pins the certificate.
+        Ok(f) if f.is_empty() => {
+            c.fingerprint = FINGERPRINT_NEEDED.into();
+            f
+        }
         Ok(f) => f,
         Err(e) => {
             c.fingerprint = e;
@@ -397,6 +414,16 @@ mod tests {
         assert!(e("regina://pair?host=a&port=1&fp=zz&token=t").contains("64 hex digits"));
         assert_eq!(e("regina://pair?host=a%2&port=1"), "a broken %-escape in the pairing code");
         assert!(e(&format!("regina://pair?host=a&port=70000&fp={FP}&token=t")).contains("1 to 65535"));
+        // The TCP fallback is dialled with the same token: it must be a host:port.
+        assert_eq!(
+            e(&format!("regina://pair?q=a%3A1&t=bad%20host%3A2&pin={FP}&tok=t")),
+            "The pairing code's TCP address is not a host:port."
+        );
+        assert_eq!(
+            e(&format!("regina://pair?q=a%3A1&t=b.local&pin={FP}&tok=t")),
+            "The pairing code's TCP address is not a host:port."
+        );
+        assert!(parse_payload(&format!("regina://pair?q=a%3A1&t=%5B%3A%3A1%5D%3A2&pin={FP}&tok=t")).is_ok());
     }
 
     #[test]
@@ -404,16 +431,26 @@ mod tests {
         let ok = validate(&ManualForm {
             address: " studio.local ".into(),
             port: String::new(),
-            fingerprint: String::new(),
+            fingerprint: format!("sha256:{}", FP.to_uppercase()),
             token: "tok".into(),
             name: String::new(),
         });
         let r = ok.result.unwrap();
         assert_eq!(
             (r.address.as_str(), r.port, r.cert_sha256.as_str(), r.name.as_str()),
-            ("studio.local", 4433, "", "studio.local")
+            ("studio.local", 4433, FP, "studio.local")
         );
-        let inline = validate(&ManualForm { address: "10.0.0.2:9000".into(), token: "t".into(), ..Default::default() });
+        // No trust on first use: a blank fingerprint is refused, as herdr-core and regina-client would.
+        let unpinned =
+            validate(&ManualForm { address: "studio.local".into(), token: "t".into(), ..Default::default() });
+        assert!(unpinned.result.is_none());
+        assert_eq!(unpinned.fingerprint, FINGERPRINT_NEEDED);
+        let inline = validate(&ManualForm {
+            address: "10.0.0.2:9000".into(),
+            token: "t".into(),
+            fingerprint: FP.into(),
+            ..Default::default()
+        });
         assert_eq!(inline.result.unwrap().port, 9000);
         let bad = validate(&ManualForm {
             address: "bad host".into(),

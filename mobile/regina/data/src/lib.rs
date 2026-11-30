@@ -234,16 +234,8 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 Ok(p) => Pairing {
                     ok: true,
                     error: String::new(),
-                    endpoint: regina_app::HostConfig {
-                        id: String::new(),
-                        name: String::new(),
-                        address: p.address.clone(),
-                        port: p.port,
-                        cert_sha256: String::new(),
-                        token: String::new(),
-                        tcp_address: String::new(),
-                    }
-                    .endpoint(),
+                    endpoint: regina_app::HostConfig { address: p.address.clone(), port: p.port, ..Default::default() }
+                        .endpoint(),
                     address: p.address,
                     port: p.port as f64,
                     fingerprint: pairing::display_fingerprint(&p.cert_sha256),
@@ -782,10 +774,18 @@ mod tests {
         assert!(themes.len() >= 8);
         let Value::List(hits) = r.query("settingsSearch", &[Value::str("quic")]).unwrap() else { panic!() };
         assert_eq!(hits.len(), 1);
+        let fp = regina_app::mock::MOCK_CERT;
         let check = r
-            .query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(""), Value::str("t"), Value::str("")])
+            .query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(fp), Value::str("t"), Value::str("")])
             .unwrap();
         assert_eq!(Check::from_value(&check).unwrap().ok, true);
+        // No trust on first use: the form wants the fingerprint.
+        let unpinned = Check::from_value(
+            &r.query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(""), Value::str("t"), Value::str("")])
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!unpinned.ok && unpinned.fingerprint == pairing::FINGERPRINT_NEEDED);
         let bad = Pairing::from_value(&r.query("parsePairing", &[Value::str("http://x")]).unwrap()).unwrap();
         assert!(!bad.ok && bad.error.contains("not a Regina pairing code"));
         // At now == 0 (the bake, the first frame) home is a placeholder and reads nothing.

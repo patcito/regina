@@ -39,21 +39,31 @@ impl TerminalKey {
 }
 
 /// What a paired host needs to be dialled: the pairing record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HostConfig {
     pub id: HostId,
     pub name: String,
     /// Host name or IP literal, without brackets or port.
     pub address: String,
     pub port: u16,
-    /// Lowercase hex SHA-256 of the core's certificate; empty until learned
-    /// on first use (trust on first use, see [`crate::core::AppCore`]).
+    /// Lowercase hex SHA-256 of the core's certificate. Always set: herdr-core
+    /// and regina-client pin the certificate on every dial (no trust on first use).
     pub cert_sha256: String,
-    /// The bearer token (`quic_auth_token` or a per-client key).
+    /// The bearer token (`quic_auth_token` or a per-client key), or, while
+    /// [`HostConfig::one_time`], the pairing code's one-time secret.
     pub token: String,
     /// The pinned TLS-over-TCP fallback `host:port`, when the core has one.
     #[serde(default)]
     pub tcp_address: String,
+    /// `token` is a one-time pairing secret (`rgn pair`'s `s=`) that the
+    /// client trades for this device's own token (`pair.redeem`) on its first
+    /// dial; [`crate::backend::BackendEvent::TokenIssued`] replaces it.
+    #[serde(default)]
+    pub one_time: bool,
+    /// The core's permanent id from the pairing code (empty: not named), so a
+    /// different core answering at the address is refused.
+    #[serde(default)]
+    pub core_id: String,
 }
 
 impl HostConfig {
@@ -513,9 +523,7 @@ mod tests {
             name: "n".into(),
             address: "studio.local".into(),
             port: 4433,
-            cert_sha256: String::new(),
-            token: String::new(),
-            tcp_address: String::new(),
+            ..Default::default()
         };
         assert_eq!(c.endpoint(), "studio.local:4433");
         c.address = "fe80::1".into();

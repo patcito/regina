@@ -105,7 +105,8 @@ pub struct HostRow {
     pub name: String,
     pub endpoint: String,
     pub fingerprint: String,
-    /// `pinned` (paired with a fingerprint), `learned` (pinned on first use), `unverified` (no pin yet).
+    /// `pinned` (the device's token is kept), or `redeeming` (the pairing
+    /// code's one-time secret is kept until the client trades it for a token).
     pub trust: String,
     pub state_kind: String,
     pub state_label: String,
@@ -183,15 +184,17 @@ struct HostEntry {
     port: u16,
     #[serde(default)]
     tcp_address: String,
+    #[serde(default)]
+    core_id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct HostSecret {
     token: String,
     cert: String,
-    /// The pin was learned on first use, not given when pairing.
+    /// `token` is still the pairing code's one-time secret.
     #[serde(default)]
-    learned: bool,
+    one_time: bool,
 }
 
 /// A pairing's outcome.
@@ -216,14 +219,17 @@ pub enum PairError {
 
 pub struct AppCore {
     hosts: Vec<HostConfig>,
-    learned: BTreeSet<HostId>,
     next_id: u64,
     pub loaded: bool,
     demo: bool,
     mock: MockBackend,
     real: Box<dyn Backend>,
-    /// Hosts the person disconnected: not dialled again until asked.
+    /// Hosts the person disconnected: not dialled again until asked
+    /// (Connect, Retry); a pull to refresh leaves them alone.
     held: BTreeSet<HostId>,
+    /// Hosts whose connection dropped while Reconnect Automatically was off:
+    /// held down too, but a pull to refresh dials them again.
+    dropped: BTreeSet<HostId>,
     /// Hosts dialled since launch (or since Demo Mode changed).
     dialled: BTreeSet<HostId>,
     /// Settings › General › Reconnect Automatically.
@@ -249,13 +255,13 @@ impl AppCore {
     pub fn new(real: Box<dyn Backend>) -> Self {
         Self {
             hosts: vec![],
-            learned: BTreeSet::new(),
             next_id: 1,
             loaded: false,
             demo: false,
             mock: MockBackend::new(),
             real,
             held: BTreeSet::new(),
+            dropped: BTreeSet::new(),
             dialled: BTreeSet::new(),
             auto_reconnect: true,
             logs: VecDeque::new(),
@@ -282,9 +288,6 @@ impl AppCore {
             .filter(|h| !h.id.is_empty() && !h.id.contains(crate::model::KEY_SEP))
             .map(|h| {
                 let s = secrets.get(&h.id).cloned().unwrap_or_default();
-                if s.learned {
-                    self.learned.insert(h.id.clone());
-                }
                 HostConfig {
                     id: h.id,
                     name: h.name,
@@ -293,6 +296,8 @@ impl AppCore {
                     cert_sha256: s.cert,
                     token: s.token,
                     tcp_address: h.tcp_address,
+                    one_time: s.one_time,
+                    core_id: h.core_id,
                 }
             })
             .collect();
@@ -315,6 +320,7 @@ impl AppCore {
                     address: h.address.clone(),
                     port: h.port,
                     tcp_address: h.tcp_address.clone(),
+                    core_id: h.core_id.clone(),
                 })
                 .collect(),
         };
@@ -329,11 +335,7 @@ impl AppCore {
             .map(|h| {
                 (
                     h.id.as_str(),
-                    HostSecret {
-                        token: h.token.clone(),
-                        cert: h.cert_sha256.clone(),
-                        learned: self.learned.contains(&h.id),
-                    },
+                    HostSecret { token: h.token.clone(), cert: h.cert_sha256.clone(), one_time: h.one_time },
                 )
             })
             .collect();
@@ -357,6 +359,7 @@ impl AppCore {
         }
         self.demo = on;
         self.held.clear();
+        self.dropped.clear();
         self.dialled.clear();
         self.attached.clear();
         self.log(if on { "demo mode on: hosts are simulated" } else { "demo mode off" });
@@ -396,6 +399,12 @@ impl AppCore {
         if info.address.trim().is_empty() || info.token.trim().is_empty() || info.port == 0 {
             return Err(PairError::Invalid("The pairing is incomplete.".into()));
         }
+        // herdr-core has no trust on first use and regina-client dials only a
+        // pinned certificate: a host without a pin could never connect, and
+        // its token would go to whoever answered first.
+        if pairing::normalize_fingerprint(&info.cert_sha256).map_or(true, |f| f.is_empty() || f != info.cert_sha256) {
+            return Err(PairError::Invalid("The pairing has no valid certificate fingerprint.".into()));
+        }
         // A one-time code past its expiry would be refused by the core: say so now.
         if info.one_time && info.expires_at > 0 && self.now > 0.0 && (info.expires_at as f64) * 1000.0 < self.now {
             return Err(PairError::Invalid(
@@ -406,11 +415,7 @@ impl AppCore {
             self.hosts.iter().position(|h| h.address.eq_ignore_ascii_case(info.address.trim()) && h.port == info.port);
         if let Some(i) = same {
             let h = &self.hosts[i];
-            if !h.cert_sha256.is_empty()
-                && !info.cert_sha256.is_empty()
-                && h.cert_sha256 != info.cert_sha256
-                && !replace
-            {
+            if h.cert_sha256 != info.cert_sha256 && !replace {
                 return Err(PairError::PinChanged { host: h.id.clone(), name: h.name.clone() });
             }
             let id = h.id.clone();
@@ -422,11 +427,13 @@ impl AppCore {
                 h.tcp_address = info.tcp_address;
             }
             h.token = info.token.trim().to_string();
-            if !info.cert_sha256.is_empty() {
-                h.cert_sha256 = info.cert_sha256;
-                self.learned.remove(&id);
+            h.one_time = info.one_time;
+            if !info.core_id.is_empty() {
+                h.core_id = info.core_id;
             }
+            h.cert_sha256 = info.cert_sha256;
             self.held.remove(&id);
+            self.dropped.remove(&id);
             self.hosts_dirty = true;
             self.secrets_dirty = true;
             self.log(format!("re-paired {}", self.hosts[i].endpoint()));
@@ -444,6 +451,8 @@ impl AppCore {
             cert_sha256: info.cert_sha256,
             token: info.token.trim().to_string(),
             tcp_address: info.tcp_address,
+            one_time: info.one_time,
+            core_id: info.core_id,
         };
         self.log(format!("paired {} as {}", config.endpoint(), config.name));
         self.hosts.push(config);
@@ -475,8 +484,8 @@ impl AppCore {
         self.backend_mut().forget(id);
         self.mock.forget(id);
         self.real.forget(id);
-        self.learned.remove(id);
         self.held.remove(id);
+        self.dropped.remove(id);
         self.hosts_dirty = true;
         self.secrets_dirty = true;
         self.log(format!("removed host {id}"));
@@ -497,6 +506,7 @@ impl AppCore {
 
     pub fn connect(&mut self, id: &str) {
         self.held.remove(id);
+        self.dropped.remove(id);
         self.dialled.insert(id.to_string());
         if let Some(c) = self.config(id) {
             let now = self.now;
@@ -510,15 +520,16 @@ impl AppCore {
 
     pub fn disconnect(&mut self, id: &str) {
         self.held.insert(id.to_string());
+        self.dropped.remove(id);
         self.backend_mut().disconnect(id);
     }
 
-    /// Pull to refresh: dial again every host that is not connected or held.
+    /// Pull to refresh: dial again every host that is not connected, except
+    /// the ones the person disconnected (a connection that dropped while
+    /// Reconnect Automatically was off is dialled again).
     pub fn refresh(&mut self) {
-        let lost: Vec<HostId> = self.held.iter().filter(|h| !self.backend().state(h).is_connected()).cloned().collect();
         for c in self.all_configs() {
-            let dropped = !self.auto_reconnect && lost.contains(&c.id);
-            if !self.backend().state(&c.id).is_connected() && (!self.held.contains(&c.id) || dropped) {
+            if !self.backend().state(&c.id).is_connected() && !self.held.contains(&c.id) {
                 self.connect(&c.id);
             }
         }
@@ -527,6 +538,10 @@ impl AppCore {
     /// With it off, a host whose connection drops stays down until Retry,
     /// Connect or a pull to refresh; every host is still dialled once at launch.
     pub fn set_auto_reconnect(&mut self, on: bool) {
+        if on && !self.auto_reconnect {
+            // Turned back on: what dropped meanwhile is dialled again.
+            self.dropped.clear();
+        }
         self.auto_reconnect = on;
     }
 
@@ -543,6 +558,7 @@ impl AppCore {
             let first = !self.dialled.contains(&c.id);
             if self.backend().state(&c.id) == ConnectionState::Disconnected
                 && !self.held.contains(&c.id)
+                && !self.dropped.contains(&c.id)
                 && (first || self.auto_reconnect)
             {
                 self.dialled.insert(c.id.clone());
@@ -554,31 +570,30 @@ impl AppCore {
             match e {
                 BackendEvent::Log { host, line } => self.log(format!("{host}: {line}")),
                 BackendEvent::State { host, state } => {
-                    if state.is_connected() {
-                        self.learn_pin(&host);
-                    } else if matches!(state, ConnectionState::Reconnecting { .. }) && !self.auto_reconnect {
+                    if matches!(state, ConnectionState::Reconnecting { .. }) && !self.auto_reconnect {
                         // The client would retry on its own: hang up instead, as asked.
                         self.log(format!("{host}: connection lost; not reconnecting (Reconnect Automatically is off)"));
                         self.backend_mut().disconnect(&host);
-                        self.held.insert(host);
+                        self.dropped.insert(host);
                     }
                 }
                 BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),
+                BackendEvent::TokenIssued { host, token } => self.keep_device_token(&host, token.0),
                 _ => {}
             }
         }
     }
 
-    fn learn_pin(&mut self, host: &str) {
-        let Some(seen) = self.backend().server_info(host).map(|s| s.cert_sha256) else { return };
-        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host) {
-            if h.cert_sha256.is_empty() && !seen.is_empty() {
-                h.cert_sha256 = seen.clone();
-                self.learned.insert(host.to_string());
-                self.secrets_dirty = true;
-                self.log(format!("{host}: pinned the certificate on first use ({})", &seen[..16.min(seen.len())]));
-            }
+    /// The one-time secret was redeemed: keep the device's token in its place.
+    fn keep_device_token(&mut self, host: &str, token: String) {
+        let Some(h) = self.hosts.iter_mut().find(|h| h.id == host) else { return };
+        if token.trim().is_empty() {
+            return;
         }
+        h.token = token;
+        h.one_time = false;
+        self.secrets_dirty = true;
+        self.log(format!("{host}: paired; this device's own token replaces the one-time secret"));
     }
 
     fn raise(&mut self, key: &TerminalKey, to: Status) {
@@ -754,13 +769,7 @@ impl AppCore {
                     name: h.name.clone(),
                     endpoint: h.endpoint(),
                     fingerprint: pairing::display_fingerprint(&h.cert_sha256),
-                    trust: if h.cert_sha256.is_empty() {
-                        "unverified".into()
-                    } else if self.learned.contains(&h.id) {
-                        "learned".into()
-                    } else {
-                        "pinned".into()
-                    },
+                    trust: if h.one_time { "redeeming".into() } else { "pinned".into() },
                     state_kind: state.kind().into(),
                     state_label: state.label(),
                     demo,

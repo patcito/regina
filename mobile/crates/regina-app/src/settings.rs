@@ -38,7 +38,7 @@ impl Default for TerminalSettings {
             scrollback_lines: 10_000,
             bell_haptic: true,
             echo_prediction: true,
-            prediction_underline: true,
+            prediction_underline: false,
             theme: crate::themes::DEFAULT.into(),
         }
     }

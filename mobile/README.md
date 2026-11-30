@@ -249,10 +249,10 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   Keychain, Android Keystore-wrapped files). No token is ever in app storage,
   a log line or the diagnostics report.
 - **Pairing.** The connect sheet's two ways: "Set Up Manually" (address,
-  port, name, token, fingerprint, each validated as typed; an empty
-  fingerprint pins the certificate the host presents first, trust on first
-  use, shown in the host's settings) and "Pair via QR Code" (the back camera
-  through `@exact/media-capture` and the `exact-camera` view,
+  port, name, token, fingerprint, each validated as typed; the fingerprint
+  is required, as herdr-core and regina-client have no trust on first
+  use) and "Pair via QR Code" (the back camera through
+  `@exact/media-capture` and the `exact-camera` view,
   `@exact/barcode-detection`'s live `detectedBarcodes`). A `regina://pair?…`
   link (`host.ios.urlSchemes`, `host.android.urlSchemes`) opens the same
   confirmation. Re-pairing an address with another certificate asks first.
@@ -310,6 +310,12 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   `AppCore::new` in `Regina::default`. Until then the app links
   `UnboundClient`: a real host fails with "This build has no network
   transport yet", and Demo Mode works.
+  A `ClientHost` with `one_time` carries a pairing code's one-time
+  secret (`rgn pair`'s `s=`), never a bearer token: the adapter redeems it
+  first (`regina_client::pairing::redeem`, which also checks `core_id`) and
+  answers the device token from `RemotePort::issued_token`; the app then
+  keeps that token in place of the secret (`BackendEvent::TokenIssued`).
+  Every `ClientHost` has a `cert_pin`.
 - **The terminal canvas (Lane B).** `regina/terminal.contract`'s
   `TerminalCanvas` is the slot: its props (terminal key, styled lines,
   colours, cursor, font family, size, line height, cursor shape and blink,

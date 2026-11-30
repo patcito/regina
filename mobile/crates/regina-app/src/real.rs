@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo};
+use crate::backend::{Attached, Backend, BackendError, BackendEvent, DeviceToken, Diagnostics, ServerInfo};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, TerminalKey, Transport, Workspace};
 use crate::screen::Screen;
 
@@ -36,6 +36,13 @@ pub struct ClientHost {
     /// Lowercase hex SHA-256 of the core's certificate.
     pub cert_pin: String,
     pub token: String,
+    /// `token` is a pairing code's one-time secret (`Credential::Secret`):
+    /// the adapter redeems it (`regina_client::pairing::redeem`) before the
+    /// first dial and reports the device token through
+    /// [`RemotePort::issued_token`]. Never dial with it as a bearer token.
+    pub one_time: bool,
+    /// `Host::core_id`: a different core at the address is refused.
+    pub core_id: Option<String>,
 }
 
 /// `regina_client::ConnectionState`, flattened.
@@ -103,6 +110,12 @@ pub trait RemotePort {
     fn traffic(&self) -> (u64, u64);
     fn reconnect(&self);
     fn disconnect(&self);
+    /// The device token the core issued for a [`ClientHost::one_time`]
+    /// secret (`pair.redeem`), once it has; the remote dials with it from
+    /// then on. The app keeps it in place of the secret.
+    fn issued_token(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Opens connections: the one seam to the network client.
@@ -164,6 +177,8 @@ struct Link {
     attachments: BTreeMap<String, (Box<dyn AttachPort>, bool)>,
     logged: usize,
     last_error: String,
+    /// The issued device token was reported (once per link).
+    token_reported: bool,
 }
 
 pub struct RealBackend<C: ClientPort> {
@@ -210,6 +225,8 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             tcp_address: (!host.tcp_address.is_empty()).then(|| host.tcp_address.clone()),
             cert_pin: host.cert_sha256.clone(),
             token: host.token.clone(),
+            one_time: host.one_time,
+            core_id: (!host.core_id.is_empty()).then(|| host.core_id.clone()),
         });
         self.links.insert(
             host.id.clone(),
@@ -220,6 +237,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 attachments: BTreeMap::new(),
                 logged: 0,
                 last_error: String::new(),
+                token_reported: false,
             },
         );
         self.events.push(BackendEvent::State { host: host.id.clone(), state: ConnectionState::Connecting });
@@ -358,6 +376,12 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 self.events.push(BackendEvent::Log { host: host.clone(), line: line.clone() });
             }
             link.logged = history.len();
+            if !link.token_reported {
+                if let Some(token) = link.remote.issued_token().filter(|t| !t.is_empty()) {
+                    link.token_reported = true;
+                    self.events.push(BackendEvent::TokenIssued { host: host.clone(), token: DeviceToken(token) });
+                }
+            }
             if !link.state.is_connected() {
                 continue;
             }
@@ -421,6 +445,7 @@ mod tests {
         renamed: Vec<(String, String)>,
         opened: Vec<ClientHost>,
         history: Vec<String>,
+        issued: Option<String>,
     }
 
     struct FakeRemote(Rc<RefCell<Shared>>);
@@ -472,6 +497,9 @@ mod tests {
         fn disconnect(&self) {
             self.0.borrow_mut().state = Some(PortState::Disconnected);
         }
+        fn issued_token(&self) -> Option<String> {
+            self.0.borrow().issued.clone()
+        }
     }
 
     struct FakeClient(Rc<RefCell<Shared>>);
@@ -494,7 +522,7 @@ mod tests {
             port: 4433,
             cert_sha256: "ab".repeat(32),
             token: "t".into(),
-            tcp_address: String::new(),
+            ..Default::default()
         }
     }
 
@@ -585,6 +613,37 @@ mod tests {
         assert_eq!(b.state("h1"), ConnectionState::Failed { reason: "certificate mismatch".into() });
         assert!(b.workspaces("h1").is_empty());
         assert_eq!(b.diagnostics("h1").last_error, "certificate mismatch");
+    }
+
+    #[test]
+    fn a_one_time_secret_goes_to_the_client_as_such_and_its_device_token_comes_back_once() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let mut b = RealBackend::new(FakeClient(shared.clone()));
+        let h = HostConfig { one_time: true, core_id: "c0ffee".into(), token: "secret-s".into(), ..host() };
+        b.connect(&h, 0.0);
+        {
+            let s = shared.borrow();
+            let opened = &s.opened[0];
+            assert!(opened.one_time, "the adapter must redeem, not dial with the secret");
+            assert_eq!((opened.token.as_str(), opened.core_id.as_deref()), ("secret-s", Some("c0ffee")));
+        }
+        assert!(!b.poll(1.0).iter().any(|e| matches!(e, BackendEvent::TokenIssued { .. })));
+        shared.borrow_mut().issued = Some("device-token-1".into());
+        let events = b.poll(2.0);
+        assert!(
+            events.contains(&BackendEvent::TokenIssued {
+                host: "h1".into(),
+                token: DeviceToken("device-token-1".into())
+            })
+        );
+        assert!(!format!("{events:?}").contains("device-token-1"), "a printed event never shows the token");
+        assert!(!b.poll(3.0).iter().any(|e| matches!(e, BackendEvent::TokenIssued { .. })), "reported once");
+        // A host paired with a long-lived token names no core and is not redeemed.
+        let shared2 = Rc::new(RefCell::new(Shared::default()));
+        let mut b2 = RealBackend::new(FakeClient(shared2.clone()));
+        b2.connect(&host(), 0.0);
+        assert!(!shared2.borrow().opened[0].one_time);
+        assert_eq!(shared2.borrow().opened[0].core_id, None);
     }
 
     #[test]

@@ -97,9 +97,9 @@ in the platform keychain/keystore, never in plain app storage.
 
 **Built:** the sheet, the manual form (address, port, name, token,
 fingerprint; each field says what is wrong as it is typed; Pair is disabled
-until the form is valid; an empty fingerprint is trust on first use) and the
-scanner (the back camera in a rounded viewfinder; a scanned code shows its
-name, address and fingerprint to confirm before it is kept). A
+until the form is valid; the fingerprint is required: no trust on first
+use) and the scanner (the back camera in a rounded viewfinder; a scanned
+code shows its name, address and fingerprint to confirm before it is kept). A
 `regina://pair?…` link opens the same confirmation. Pairing an address
 again with another certificate asks before replacing it. The code is
 regina-client's format (also a short-lived secret in place of the token).

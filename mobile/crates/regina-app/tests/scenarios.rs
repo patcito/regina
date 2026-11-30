@@ -18,6 +18,18 @@ fn demo() -> AppCore {
     app
 }
 
+/// A manual pairing as the form makes it, pinned to the mock cores' certificate.
+fn manual(address: &str, token: &str) -> pairing::PairingInfo {
+    pairing::validate(&ManualForm {
+        address: address.into(),
+        token: token.into(),
+        fingerprint: MOCK_CERT.into(),
+        ..Default::default()
+    })
+    .result
+    .unwrap()
+}
+
 fn titles(app: &AppCore, q: &HomeQuery) -> Vec<String> {
     app.home(q)
         .hosts
@@ -130,9 +142,7 @@ fn connection_failures_fallbacks_and_drops() {
     let mut app = AppCore::default();
     app.load(None, None);
     app.set_demo(true);
-    let form = |addr: &str| {
-        pairing::validate(&ManualForm { address: addr.into(), token: "t".into(), ..Default::default() }).result.unwrap()
-    };
+    let form = |addr: &str| manual(addr, "t");
     let PairOutcome::Added(dead) = app.pair(form("box.unreachable.example"), false).unwrap() else { panic!() };
     let PairOutcome::Added(tcp) = app.pair(form("office.udp-blocked.example"), false).unwrap() else { panic!() };
     app.tick(T0);
@@ -188,29 +198,33 @@ fn without_reconnect_a_dropped_host_stays_down_until_asked() {
 }
 
 #[test]
-fn pairing_persists_learns_pins_and_guards_changes() {
+fn pairing_persists_pins_and_guards_changes() {
     let mut app = AppCore::default();
     app.load(None, None);
     app.set_demo(true);
-    // Manual pairing without a fingerprint: trust on first use.
     let info = pairing::validate(&ManualForm {
         address: "studio.local".into(),
         token: "tok-1".into(),
         name: "Studio".into(),
+        fingerprint: format!("SHA256:{}", MOCK_CERT.to_uppercase()),
         ..Default::default()
     })
     .result
     .unwrap();
     let PairOutcome::Added(id) = app.pair(info, false).unwrap() else { panic!() };
     assert_eq!(id, "h1");
-    assert_eq!(app.host_rows()[0].trust, "unverified");
-    app.secrets_dirty = false;
+    let row = app.host_rows().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(row.trust, "pinned");
+    assert!(row.fingerprint.starts_with("5C1B 7F0E"));
     app.tick(T0);
     app.tick(T0 + 1_000.0);
-    let row = app.host_rows().into_iter().find(|r| r.id == id).unwrap();
-    assert_eq!(row.trust, "learned");
-    assert!(row.fingerprint.starts_with("5C1B 7F0E"));
-    assert!(app.secrets_dirty, "a learned pin must be saved");
+    assert_eq!(app.host_rows()[0].state_kind, "online");
+    // No trust on first use: a pairing without a pin is refused, whatever made it.
+    let unpinned = pairing::PairingInfo { cert_sha256: String::new(), ..manual("air.local", "t") };
+    assert!(matches!(app.pair(unpinned, false), Err(PairError::Invalid(e)) if e.contains("fingerprint")));
+    let malformed = pairing::PairingInfo { cert_sha256: "XYZ".into(), ..manual("air.local", "t") };
+    assert!(matches!(app.pair(malformed, false), Err(PairError::Invalid(_))));
+    assert_eq!(app.paired().len(), 1);
     // The files split secrets from the rest.
     let hosts = app.hosts_file();
     let secrets = app.secrets();
@@ -221,16 +235,10 @@ fn pairing_persists_learns_pins_and_guards_changes() {
     again.load(Some(&hosts), Some(&secrets));
     assert_eq!(again.paired().len(), 1);
     assert_eq!(again.paired()[0].token, "tok-1");
-    assert_eq!(again.host_rows()[0].trust, "learned");
+    assert_eq!(again.paired()[0].cert_sha256, MOCK_CERT);
+    assert_eq!(again.host_rows()[0].trust, "pinned");
     // The next pairing never reuses an id.
-    let next = again
-        .pair(
-            pairing::validate(&ManualForm { address: "air.local".into(), token: "t".into(), ..Default::default() })
-                .result
-                .unwrap(),
-            false,
-        )
-        .unwrap();
+    let next = again.pair(manual("air.local", "t"), false).unwrap();
     assert_eq!(next, PairOutcome::Added("h2".into()));
     // Same address with another certificate: refused unless replaced.
     let other = pairing::PairingInfo {
@@ -277,13 +285,7 @@ fn hosts_rename_reorder_and_remove() {
     let mut app = AppCore::default();
     app.load(None, None);
     for a in ["a.local", "b.local", "c.local"] {
-        app.pair(
-            pairing::validate(&ManualForm { address: a.into(), token: "t".into(), ..Default::default() })
-                .result
-                .unwrap(),
-            false,
-        )
-        .unwrap();
+        app.pair(manual(a, "t"), false).unwrap();
     }
     assert_eq!(app.rename_host("h2", "  Bee "), Ok(()));
     assert!(app.rename_host("h2", " ").is_err());
@@ -345,17 +347,7 @@ fn the_diagnostics_report_never_holds_a_token() {
     let mut app = AppCore::default();
     app.load(None, None);
     app.set_demo(true);
-    app.pair(
-        pairing::validate(&ManualForm {
-            address: "x.local".into(),
-            token: "super-secret-token".into(),
-            ..Default::default()
-        })
-        .result
-        .unwrap(),
-        false,
-    )
-    .unwrap();
+    app.pair(manual("x.local", "super-secret-token"), false).unwrap();
     app.tick(T0);
     app.tick(T0 + 1_000.0);
     let report = app.diagnostics_report("0.1.0 (1)");
@@ -369,13 +361,7 @@ fn the_diagnostics_report_never_holds_a_token() {
 fn without_a_transport_hosts_fail_saying_why() {
     let mut app = AppCore::default();
     app.load(None, None);
-    app.pair(
-        pairing::validate(&ManualForm { address: "studio.local".into(), token: "t".into(), ..Default::default() })
-            .result
-            .unwrap(),
-        false,
-    )
-    .unwrap();
+    app.pair(manual("studio.local", "t"), false).unwrap();
     app.tick(T0);
     let home = app.home(&HomeQuery::default());
     assert_eq!(home.banner_kind, "failed");
@@ -411,4 +397,67 @@ fn an_expired_one_time_code_is_refused_before_dialling() {
     assert_eq!(app.pair(fresh, false), Ok(PairOutcome::Added("h1".into())));
     assert_eq!(app.paired()[0].tcp_address, "a.local:2");
     assert!(app.hosts_file().contains("a.local:2"), "the fallback address is kept");
+}
+
+#[test]
+fn a_one_time_secret_is_traded_for_the_devices_token_and_never_kept_after() {
+    let mut app = AppCore::default();
+    app.load(None, None);
+    app.set_demo(true);
+    app.tick(T0);
+    let code = pairing::parse_payload(&format!(
+        "regina://pair?v=1&n=Mini&id=c0ffee&q=mini.local%3A4433&pin={MOCK_CERT}&s=one-time-secret&exp={}",
+        (T0 / 1000.0) as u64 + 600
+    ))
+    .unwrap();
+    let PairOutcome::Added(id) = app.pair(code, false).unwrap() else { panic!() };
+    // Until the client redeems it, the secret is kept marked as one-time.
+    assert!(app.paired()[0].one_time);
+    assert_eq!(app.paired()[0].core_id, "c0ffee");
+    assert_eq!(app.host_rows().iter().find(|r| r.id == id).unwrap().trust, "redeeming");
+    let before = app.secrets();
+    assert!(before.contains("one-time-secret") && before.contains("\"one_time\":true"));
+    assert!(app.hosts_file().contains("c0ffee") && !app.hosts_file().contains("one-time-secret"));
+    app.secrets_dirty = false;
+    app.tick(T0 + 1_000.0); // dialled
+    assert!(app.paired()[0].one_time, "not before the core answered");
+    app.tick(T0 + 2_000.0); // connected
+    // Connected: the device's token replaces the secret, and is saved.
+    let h = &app.paired()[0];
+    assert!(!h.one_time);
+    assert_eq!(h.token, format!("demo-device-token-{id}"));
+    assert!(app.secrets_dirty, "the device token must be written to the secret store");
+    let after = app.secrets();
+    assert!(!after.contains("one-time-secret"), "the spent secret is dropped");
+    assert!(after.contains("demo-device-token-h1"));
+    assert_eq!(app.host_rows().iter().find(|r| r.id == id).unwrap().trust, "pinned");
+    assert!(!app.logs().iter().any(|l| l.contains("demo-device-token")), "no token in the log");
+    // A relaunch dials with the device token, not the secret.
+    let mut again = AppCore::default();
+    again.load(Some(&app.hosts_file()), Some(&after));
+    assert!(!again.paired()[0].one_time);
+    assert_eq!(again.paired()[0].core_id, "c0ffee");
+}
+
+#[test]
+fn a_host_the_person_disconnected_stays_down_on_pull_to_refresh() {
+    let mut app = demo();
+    app.set_auto_reconnect(false);
+    let state = |app: &AppCore, id: &str| {
+        app.home(&HomeQuery::default()).hosts.into_iter().find(|h| h.id == id).unwrap().state_kind
+    };
+    app.disconnect("demoair");
+    app.tick(T0 + 2_000.0);
+    assert_eq!(state(&app, "demoair"), "offline");
+    app.refresh();
+    app.tick(T0 + 3_000.0);
+    app.tick(T0 + 4_000.0);
+    assert_eq!(state(&app, "demoair"), "offline", "a pull to refresh leaves a host the person hung up");
+    // Turning Reconnect Automatically back on does not dial it either; Connect does.
+    app.set_auto_reconnect(true);
+    app.tick(T0 + 5_000.0);
+    assert_eq!(state(&app, "demoair"), "offline");
+    app.connect("demoair");
+    app.tick(T0 + 6_000.0);
+    assert_eq!(state(&app, "demoair"), "online");
 }
