@@ -97,6 +97,9 @@ enum Conn {
     Remote,
     /// The screens' backend (regina-app's AppCore): see [`mirror`].
     Core { sent: std::sync::Arc<Mutex<Vec<ToCore>>>, painted: Vec<u8> },
+    /// A paired host's terminal, before the canvas reported its size (the
+    /// attach goes to the real link as soon as it does).
+    Waiting,
 }
 
 /// What a mirrored session sends the screens' backend, taken with [`take`].
@@ -139,6 +142,10 @@ impl Link for CoreLink {
 struct Entry {
     session: TerminalSession<BoxedLink>,
     conn: Conn,
+    /// The grid size the session last had (what the canvas reported).
+    size: (u16, u16),
+    /// The canvas reported its size (so an attach can use it).
+    reported: bool,
 }
 
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
@@ -180,7 +187,7 @@ pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), St
     let settings = r.settings.clone();
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote, size: (cols, rows), reported: true });
     Ok(())
 }
 
@@ -198,7 +205,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() } });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true });
     Ok(())
 }
 
@@ -290,7 +297,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
@@ -306,6 +313,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     entry.session.tick(now);
     let s = &mut entry.session;
     let frame = s.frame();
+    entry.size = (frame.cols, frame.rows);
     let view = View {
         frame: frame.encode(),
         title: s.title().to_string(),
@@ -324,6 +332,52 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     Ok((out, view))
 }
 
+/// Puts `key` on a paired host's terminal before the canvas reported its
+/// size: an empty session whose typing goes nowhere until [`attach`] gives it
+/// the connection. A key already attached or mirrored is left as it is.
+pub fn waiting(key: &str) -> Result<(), String> {
+    let mut r = registry();
+    if r.sessions.get(key).is_some_and(|e| !matches!(e.conn, Conn::Preview)) {
+        return Ok(());
+    }
+    let settings = r.settings.clone();
+    let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
+    r.previews.remove(key);
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false });
+    Ok(())
+}
+
+/// The link of a session that is waiting for its connection: nothing is sent
+/// and nothing arrives.
+struct NullLink;
+
+impl Link for NullLink {
+    fn supports_echo(&self) -> bool {
+        false
+    }
+    fn send_input(&mut self, _bytes: &[u8]) -> Result<u64, LinkDown> {
+        Ok(0)
+    }
+    fn send_automatic(&mut self, _bytes: &[u8]) {}
+    fn resize(&mut self, _cols: u16, _rows: u16) {}
+    fn focus(&mut self, _focused: bool) {}
+}
+
+/// The grid size `key`'s canvas reported. `None` until it does (no session,
+/// or none that the canvas has sized yet).
+pub fn size(key: &str) -> Option<(u16, u16)> {
+    registry().sessions.get(key).filter(|e| e.reported).map(|e| e.size)
+}
+
+/// Whether `key` has no connection yet: no session, the local preview, or a
+/// session waiting for its attach.
+pub fn is_local(key: &str) -> bool {
+    match registry().sessions.get(key) {
+        None => true,
+        Some(e) => matches!(e.conn, Conn::Preview | Conn::Waiting),
+    }
+}
+
 /// The frame of `key`.
 pub fn frame(key: &str) -> Result<View, String> {
     with(key, |_, _| ()).map(|(_, v)| v)
@@ -339,10 +393,17 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         Msg::Open(uri) => Some(uri.clone()),
         _ => None,
     };
-    with(key, |s, now| {
+    let sized = matches!(msg, Msg::Size { .. });
+    let out = with(key, |s, now| {
         s.msg(&msg, now);
-    })
-    .map(|(_, v)| (v, open))
+    });
+    if sized {
+        // The canvas knows its grid: a paired host's terminal attaches at it.
+        if let Some(e) = registry().sessions.get_mut(key) {
+            e.reported = true;
+        }
+    }
+    out.map(|(_, v)| (v, open))
 }
 
 /// The soft keyboard's field for `key` changed.

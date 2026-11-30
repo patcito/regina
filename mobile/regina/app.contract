@@ -125,6 +125,8 @@ shape Term
   chip: string
   connected: bool
   echo: bool
+  // A request to the core in flight ("Attaching…") or the last one that failed.
+  pending: string
   background: string
   foreground: string
   cursor: string
@@ -313,7 +315,6 @@ component Regina
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
-  mutation attached as shape Reply
   mutation exported as shape Reply then afterExport
   mutation cleared as shape Reply refreshes logLines
   mutation asked as shape NotificationStatus refreshes permission
@@ -580,10 +581,8 @@ component Regina
       activeHost = ""
 
   // ---- terminal ----
-  task attach when termKey != "" and term.exists and term.connected key=termKey
-    after(1, attachTerm)
-  action attachTerm
-    send attached = attachTerminal(termKey, 80, 24, demoMode)
+  // The attachment is the data crate's (data/src/terminal.rs): the canvas
+  // reports its size in its first message, and the session attaches at it.
   // The canvas, the field and the accessory bar all go to the terminal's
   // session (data/src/terminal.rs), which encodes keys for the terminal's
   // modes and hands them to AppCore; each send answers the new frame.
@@ -822,6 +821,8 @@ component Regina
               TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
               if not term.connected
                 text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
+              if term.pending != ""
+                text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
               column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
                 input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
                 row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
