@@ -331,6 +331,13 @@ no device): measure it on a phone with Exact's `exactCanvasPerformance`.
   after, the 67 moved and the copied `prediction_char` test; every other
   suite identical).
 
+**Builds** (`scripts/mobile/build-native android` and `ios`, unsigned): the
+APK carries `lib/arm64-v8a/libregina_gpu.so` (the GPU module: the shader
+and the bundled font in it) beside `libexactcanvas.so` (the data crate:
+the terminal sources, the preview, libghostty-vt's render state); the IPA's
+`Regina` executable (Mach-O arm64) carries the data crate and
+`Frameworks/ExactGpu.framework` the GPU module.
+
 **Exact modules checked.** For drawing: Contract text runs (phase 0),
 Canvas 2D (`draw` in `app.ts`: needs Hermes), access hatches (one platform
 each), and GPU modules, used here (`exact-gpu` 0.4: `Surface`, `wants_input`
