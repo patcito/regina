@@ -187,6 +187,9 @@ fn an_older_core_works_without_the_newer_features() {
 
 /// A UDP relay between the client and the core that drops a share of the
 /// packets each way and delays the rest.
+/// Packets the relay dropped, client to core.
+static DROPPED_UP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn lossy_udp(to: SocketAddr, loss_per_mille: u64, delay: Duration) -> SocketAddr {
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_nonblocking(true).unwrap();
@@ -209,7 +212,9 @@ fn lossy_udp(to: SocketAddr, loss_per_mille: u64, delay: Duration) -> SocketAddr
             let mut buf = vec![0u8; 2048];
             while let Ok((n, from)) = front.recv_from(&mut buf).await {
                 *client.lock().unwrap() = Some(from);
-                if keep() {
+                if !keep() {
+                    DROPPED_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
                     let (back, pkt) = (back.clone(), buf[..n].to_vec());
                     tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
@@ -250,13 +255,26 @@ fn typing_over_a_lossy_slow_quic_path_arrives_whole_and_in_order() {
     let att = client.attach_terminal(&address, attach_opts()).unwrap();
     let mut screen = Screen::new();
     let word = "abcdefghijklmnopqrstuvwxyz0123456789";
-    let seqs = type_keys(&att, &format!("echo {word}-$((1+1))\r"));
+    let dropped_before = DROPPED_UP.load(std::sync::atomic::Ordering::Relaxed);
+    // At a person's pace, so each key is a packet of its own (keys typed in
+    // one burst share a packet, and the relay would have little to drop).
+    let seqs: Vec<u64> = format!("echo {word}-$((1+1))\r")
+        .chars()
+        .map(|c| {
+            std::thread::sleep(Duration::from_millis(15));
+            att.send_input(c.to_string().as_bytes()).unwrap()
+        })
+        .collect();
     screen.until(&att, &format!("{word}-2"), Duration::from_secs(40));
     // Exactly once: lost keys were retransmitted (or sent again on the
     // stream), never delivered twice.
     let echoed = format!("echo {word}-$((1+1))");
     assert_eq!(screen.text.matches(&format!("{word}-2")).count(), 1, "{}", screen.text);
     assert!(screen.text.contains(&echoed), "the line arrived in order: {}", screen.text);
+    assert!(
+        DROPPED_UP.load(std::sync::atomic::Ordering::Relaxed) > dropped_before,
+        "the relay must have dropped some of the typing, or this proves nothing"
+    );
     let last = *seqs.last().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while !screen.saw(|e| matches!(e, TermEvent::PtyState { ack_seq, .. } if *ack_seq >= last)) {
