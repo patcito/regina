@@ -46,8 +46,11 @@ shape TermFrame
   generation: number
   open: string
   // What the input field holds after this answer (data/src/terminal.rs, regina-terminal's
-  // field.rs): one of two sentinels, or "" while an input method composes.
+  // field.rs): a stock of sentinels, or "" while an input method composes.
   reset: string
+  // What the view must write back with `setRangeText` because the field holds no
+  // sentinel at all (an empty field hears no Backspace): the stock, or "".
+  restock: string
 
 component TerminalCanvas
   props

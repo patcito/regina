@@ -292,8 +292,14 @@ pub struct View {
     /// Bumps with every change.
     pub generation: f64,
     /// What the view writes back into the input field (regina-terminal's
-    /// `field`): a sentinel, or "" while an input method composes.
+    /// `field`): a stock of sentinels, or "" while an input method composes.
     pub reset: String,
+    /// What the view must put back into the input field with a command
+    /// (`setRangeText`) because it holds no sentinel at all: a phone whose
+    /// value write-back never lands leaves it empty after the last Backspace,
+    /// and an empty field gives the keyboard nothing to delete. "" when the
+    /// field holds something.
+    pub restock: String,
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
@@ -341,6 +347,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         preview: matches!(entry.conn, Conn::Preview),
         generation: s.generation() as f64,
         reset: s.field_reset().unwrap_or_default(),
+        restock: s.field_restock().unwrap_or_default(),
     };
     Ok((out, view))
 }

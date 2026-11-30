@@ -263,10 +263,12 @@ component Regina
   state notifiedSeq = 0
   // The New Session answer last opened (the core answers a create later).
   state openedCreated = ""
-  // The terminal's input field holds a zero-width sentinel between edits
-  // (data/src/terminal.rs, regina-terminal's field.rs): every key the soft
-  // keyboard types is an edit of it, Backspace included.
-  state field = "\u{200B}"
+  // The terminal's input field holds a stock of zero-width sentinels between
+  // edits (data/src/terminal.rs, regina-terminal's field.rs): every key the
+  // soft keyboard types is an edit of it, Backspace included.
+  state field = "\u{200B}\u{200B}\u{200B}\u{200B}"
+  // The restock the view last wrote with `setRangeText`, so one is written once.
+  state restocked = ""
   state switcherHost = ""
   state switcherPage = 0
   state settingsQuery = ""
@@ -281,11 +283,13 @@ component Regina
   state toast = ""
 
   resource time = exactTime() as shape Time
+  // The device's keyboard inset: the button's latch, and nothing else.
+  resource keypad = exactViewport() as shape Viewport
   resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect) as shape Home else empty(ready=false) transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="") transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="") transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient

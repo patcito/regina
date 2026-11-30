@@ -775,6 +775,7 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         generation: v.generation,
         open: open.unwrap_or_default(),
         reset: v.reset,
+        restock: v.restock,
     }
     .to_value()
 }
