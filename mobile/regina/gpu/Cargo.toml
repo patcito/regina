@@ -1,0 +1,32 @@
+# Regina's GPU module: the terminal canvas (`canvas surface=terminal(...)`),
+# drawn in Rust with wgpu and loaded by Exact after first pixel, as a dylib on
+# the phone (docs/recipes/gpu-module.md in the Exact checkout). It shares no
+# state with the data crate: it draws the Frame the plan binds to it and
+# posts the canvas's gestures back as messages (mobile/crates/regina-frame).
+[package]
+name = "regina-gpu"
+version.workspace = true
+edition.workspace = true
+# Regina's own licence, not the one Exact's generated workspace declares.
+license = "Apache-2.0"
+publish = false
+workspace = "../.exact/gpu"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+exact-gpu.workspace = true
+regina-frame = { path = "../../crates/regina-frame" }
+regina-render = { path = "../../crates/regina-render" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
+
+# The parity test feeds a real terminal and draws it on this machine's GPU.
+[dev-dependencies]
+regina-terminal = { path = "../../crates/regina-terminal" }
+# The shader validated as wgpu would, on machines with no GPU to compile it.
+naga = { version = "=30.0.1", features = ["wgsl-in"] }

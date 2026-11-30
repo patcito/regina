@@ -4,7 +4,8 @@
 //   terminal   "/terminal/:id"   a full-bleed terminal, pushed from a session row
 //   settings   "/settings"       a modal sheet with the inset grouped list
 //   switcher   "/switcher"       full-screen grid of live terminals
-// Phase 0 fills the terminal with the proof-of-life grid: data/src/lib.rs runs a
+// The terminal is the GPU canvas of gpu/ drawing data/src/terminal.rs's session
+// (a local preview until a host attaches it). proofOfLife still runs a
 // fixed VT string through libghostty-vt and answers its cells as runs. The
 // sessions are a fixed sample until phase 1 talks to herdr-core.
 
@@ -50,11 +51,35 @@ shape Host
   name: string
   workspaces: Workspace[]
 
+// The terminal screen (data/src/terminal.rs): the frame the GPU canvas draws
+// (gpu/, regina-frame's codec), the program's title, the selected text, the
+// accessory bar's latches, and a link a tap opened.
+shape TermFrame
+  frame: string
+  title: string
+  selection: string
+  ended: string
+  ctrl: bool
+  alt: bool
+  predicting: bool
+  preview: bool
+  generation: number
+  open: string
+
 fn sessionTitle(h: Host, id: string): string = match first(h.workspaces.map(w => w.sessions).flat().filter(s => s.id == id)) { case some(s) => s.title, case none => "Terminal" }
 
 component Regina
   resource host = sampleHost() as shape Host
   resource screen = proofOfLife(48, 12) as shape Screen
+  // The terminal screen. `field` holds the input field's sentinel between
+  // edits (data/src/terminal.rs, regina-terminal's field.rs): every key the
+  // soft keyboard types is an edit of it, Backspace included.
+  derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
+  resource term = terminalFrame(termKey) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="") transient
+  mutation termSent as shape TermFrame queue refreshes term then afterTerm
+  state field = "\u{200B}"
+  state fontSize = 13
+  derive openLink = match termSent { case some(r) => r.open, case none => "" }
 
   action back
     nav = back(nav)
@@ -66,6 +91,27 @@ component Regina
     nav = push(nav, "/switcher")
   action openConnect
     showModal("connect")
+  // ---- terminal ----
+  action onCanvas(t: string)
+    if t.startsWith("font ")
+      fontSize = match parseNumber(t.slice(5)) { case some(n) => max(7, min(36, n)), case none => fontSize }
+    send termSent = terminalMessage(termKey, t)
+  action typed(v: string, e: InputEvent)
+    field = e.isComposing ? v : "\u{200B}"
+    send termSent = terminalField(termKey, v, e.isComposing)
+  action submitted
+    field = "\u{200B}"
+    send termSent = terminalAccessory(termKey, "enter")
+  action pasted(e: ClipboardEvent)
+    preventDefault()
+    send termSent = terminalPaste(termKey, e.text)
+  action acc(k: string)
+    send termSent = terminalAccessory(termKey, k)
+  action copySelection
+    copyText(term.selection)
+  action afterTerm
+    if openLink != ""
+      openURL(openLink)
 
   view
     main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="app" width="100%" height="100%"
@@ -96,15 +142,24 @@ component Regina
               button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" testId="open-switcher"
                 image "symbol:layers"
         if e.name == "terminal"
-          column navigationKey=`${e.id}` navigationScroll="grid" position="absolute" inset=0 display="flex" flex-direction="column" background-color=screen.background
-            header display="flex" align-items="center" padding="8px 16px"
-              text sessionTitle(host, e.params.id) role="heading" aria-level=2 testId="terminal-title"
-            scroll id="grid" flex=1 min-height=0 padding=8 testId="grid"
-              for l in screen.lines key=l.row
-                row
-                  for sp in l.spans key=sp.col
-                    text sp.text font-family="ui-monospace, monospace" font-size=13 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
-              text `${screen.engine} ${screen.cols}x${screen.rows}, cursor ${screen.cursorCol},${screen.cursorRow}` font="-exact-caption2" color="#8e8e93" padding-top=8 testId="engine"
+          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="#17191d" testId="route-terminal"
+            header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
+              button press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" testId="terminal-back"
+                image "symbol:back" color="-exact-label"
+              text (term.title == "" ? sessionTitle(host, e.params.id) : term.title) role="heading" aria-level=2 flex=1 min-width=0 line-clamp=1 color="-exact-label" testId="terminal-title"
+              button press=copySelection aria-label="Copy" disabled=(term.selection == "") appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" testId="terminal-copy"
+                image "symbol:copy" color="-exact-label"
+            canvas surface=terminal(frame=term.frame, font=fontSize, padding=4, focused=true) message=onCanvas flex=1 min-height=0 padding-left="var(--exact-safe-area-inset-left)" padding-right="var(--exact-safe-area-inset-right)" aria-label="Terminal" testId="terminal-canvas"
+            if term.ended != ""
+              text (term.ended == "offline" ? "Reconnecting…" : `Ended: ${term.ended}`) role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-ended"
+            column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
+              input id="term-input" value=field input=typed submit=submitted paste=pasted placeholder="Type here" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" font-family="ui-monospace, monospace" testId="terminal-input"
+              row role="group" aria-label="Keys" gap=4 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                for k in ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "|", "/", "~", "-"] key=k
+                  button press=acc(k) aria-label=k aria-pressed=((k == "ctrl" and term.ctrl) or (k == "alt" and term.alt)) appearance="none" padding="6px 8px" border-radius=12 background-color=((k == "ctrl" and term.ctrl) or (k == "alt" and term.alt) ? "AccentColor" : "transparent") testId=`key-${k}`
+                    text k font="-exact-footnote" font-weight=600 color="-exact-label"
+                button popovertarget="more-keys" aria-label="More Keys" appearance="none" padding="6px 8px" testId="key-more"
+                  image "symbol:add" color="-exact-label"
         if e.name == "settings"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -149,3 +204,8 @@ component Regina
           button commandfor="connect" command="close" buttonStyle="filled" testId="connect-qr"
             image "symbol:camera"
             text "Pair via QR Code"
+
+      column id="more-keys" popover="auto" role="menu" testId="more-keys"
+        for k in ["home", "end", "pgup", "pgdn", "ins", "del", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "_", "\\", "`", "{", "}", "[", "]", "<", ">", "&"] key=k
+          button press=acc(k) popovertarget="more-keys" popovertargetaction="hide" testId=`more-${k}`
+            text k

@@ -20,7 +20,7 @@ use exact_runner::{DataError, DataSource, Value};
 mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
-use shapes::{ContractValue, Host, Line, Screen, Session, Span, Workspace};
+use shapes::{ContractValue, Host, Line, Screen, Session, Span, TermFrame, Workspace};
 
 /// The app's data source.
 #[derive(Default)]
@@ -102,13 +102,71 @@ fn proof_of_life_value(args: &[Value]) -> Result<Value, DataError> {
 }
 
 const PROOF_OF_LIFE: &str = "proofOfLife";
+mod terminal;
+pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest};
+
+fn text(args: &[Value], i: usize, source: &str) -> Result<String, DataError> {
+    args.get(i).and_then(Value::as_str).map(str::to_string).ok_or_else(|| DataError::BadArguments(source.into()))
+}
+
+/// A terminal view as the view's `TermFrame` record.
+fn term_frame(v: terminal::View, open: Option<String>) -> Value {
+    TermFrame {
+        frame: v.frame,
+        title: v.title,
+        selection: v.selection,
+        ended: v.ended,
+        ctrl: v.ctrl,
+        alt: v.alt,
+        predicting: v.predicting,
+        preview: v.preview,
+        generation: v.generation,
+        open: open.unwrap_or_default(),
+    }
+    .to_value()
+}
+
+/// The terminal screen's sources (data/src/terminal.rs). Not baked: a
+/// terminal is the device's, never the build machine's.
+fn terminal_source(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
+    let unavailable = |e: String| DataError::Unavailable(e);
+    Some(match source {
+        "terminalFrame" => {
+            if !ANSWERS_ON_THIS_TARGET {
+                return Some(Err(DataError::DeferredAtBake {
+                    message: "a terminal is answered on the device, never baked".into(),
+                    warning: false,
+                }));
+            }
+            text(args, 0, source).and_then(|k| terminal::frame(&k).map(|v| term_frame(v, None)).map_err(unavailable))
+        }
+        "terminalMessage" => (|| {
+            let (k, m) = (text(args, 0, source)?, text(args, 1, source)?);
+            terminal::message(&k, &m).map(|(v, open)| term_frame(v, open)).map_err(unavailable)
+        })(),
+        "terminalField" => (|| {
+            let (k, v) = (text(args, 0, source)?, text(args, 1, source)?);
+            let composing = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+            terminal::field(&k, &v, composing).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        "terminalAccessory" => (|| {
+            let (k, n) = (text(args, 0, source)?, text(args, 1, source)?);
+            terminal::accessory(&k, &n).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        "terminalPaste" => (|| {
+            let (k, t) = (text(args, 0, source)?, text(args, 1, source)?);
+            terminal::paste(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        _ => return None,
+    })
+}
 
 impl DataSource for Regina {
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
         match source {
             PROOF_OF_LIFE => proof_of_life_value(args),
             "sampleHost" => Ok(sample_host().to_value()),
-            _ => Err(DataError::UnknownSource(source.into())),
+            _ => terminal_source(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into()))),
         }
     }
 }
