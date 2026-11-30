@@ -101,8 +101,10 @@ component Regina
     send termSent = terminalField(termKey, v, e.isComposing)
   action fieldKey(k: string, e: KeyboardEvent)
     // Keys that type no text of their own (Enter, Backspace, arrows, Escape,
-    // any chord) go to the terminal as keys; text goes through the field.
-    if not e.isComposing and (e.ctrlKey or e.altKey or e.metaKey or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
+    // any chord) go to the terminal as keys; text goes through the field. A
+    // dead key and an input method's key ("Dead", "Process") start text the
+    // field composes: taking them would break accents and input methods.
+    if not e.isComposing and k != "Dead" and k != "Process" and (e.ctrlKey or e.altKey or e.metaKey or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
       preventDefault()
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey)
   action submitted
