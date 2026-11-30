@@ -155,7 +155,7 @@ fi
 echo "==> Building Arch packages (regina-core, regina-app)"
 core_sha="$(sha256sum "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" | awk '{print $1}')"
 app_sha="$(sha256sum "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" | awk '{print $1}')"
-desktop_sha="$(sha256sum "${ROOT}/packaging/arch/regina-app/herdr-app.desktop" | awk '{print $1}')"
+desktop_sha="$(sha256sum "${ROOT}/packaging/arch/regina-app/regina.desktop" | awk '{print $1}')"
 
 mkdir -p "${STAGE}/regina-core" "${STAGE}/regina-app"
 cp "${ROOT}/packaging/arch/regina-core/PKGBUILD" "${STAGE}/regina-core/PKGBUILD"
@@ -163,7 +163,7 @@ cp "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" "${STAGE}/regina-core/"
 sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-core/PKGBUILD"
 sed -i "s/^sha256sums=.*/sha256sums=('${core_sha}')/" "${STAGE}/regina-core/PKGBUILD"
 
-cp "${ROOT}/packaging/arch/regina-app/PKGBUILD" "${ROOT}/packaging/arch/regina-app/herdr-app.desktop" "${STAGE}/regina-app/"
+cp "${ROOT}/packaging/arch/regina-app/PKGBUILD" "${ROOT}/packaging/arch/regina-app/regina.desktop" "${STAGE}/regina-app/"
 cp "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" "${STAGE}/regina-app/"
 sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-app/PKGBUILD"
 sed -i "/^sha256sums=(/,/^)/c\\sha256sums=(\n  '${app_sha}'\n  '${desktop_sha}'\n)" "${STAGE}/regina-app/PKGBUILD"
