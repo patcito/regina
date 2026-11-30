@@ -81,7 +81,7 @@ if group app; then
   if [ -d "$ROOT/mobile/regina/.exact/shells" ] && [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
     # --lib: the terminal sources and the network module's own units (the
     # network sources against a real herdr-core run in the client group).
-    expect "regina-data: the terminal sources through a whole session" 0 "test result: ok. 4 passed" -- \
+    expect "regina-data: both lanes' sources, the terminal through a whole session, the network's units" 0 "test result: ok. 6 passed" -- \
       wrap bash -c 'cd regina/data && cargo test --lib'
     expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 3 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test'

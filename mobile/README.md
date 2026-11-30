@@ -33,8 +33,8 @@ Phase 0 changed nothing under `app/` or `core/`. Phase 1's transport adds to
 core: the shared wire-format crate `core/crates/regina-wire` (herdr-core
 re-exports it, the protocol is unchanged), a stateless `pair` command that
 prints what is already configured, and a QUIC close when the core stops. No
-API method, auth path or state file is added. The desktop app is
-untouched.
+API method, auth path or state file is added, and the transport leaves the
+desktop app untouched.
 
 Phase 1's terminal lane shares more with the desktop and the core, outside
 `mobile/`: `core/crates/ghostty-vt` (the one libghostty-vt binding; its
@@ -211,15 +211,18 @@ What the client does:
   UI loop binds to: many hosts, numbered requests answered as events,
   attach streams pumped off the UI thread, and a wake-up hint (topology or
   terminal) when events are waiting.
-- **One libghostty-vt binding** for what attach and input need: phase 0's
-  `regina-vt` wraps only the render state, while snapshots and keys encoded
-  the way the terminal's modes ask (Kitty keyboard, application cursor keys)
-  need more of the library. `core/crates/ghostty-vt` gained a `prebuilt`
-  feature (link `mobile/libs/<target>/lib/libghostty-vt.a`, no Zig) and the
-  calls a viewer needs, and `regina-vt` now wraps `ghostty_vt::Terminal`,
-  declaring only the render-state calls that crate does not (no `links` of
-  its own). The binding's 24 tests pass against the prebuilt
-  `app/vendor/ghostty` library as well as against its own Zig build.
+
+The client carries no libghostty-vt of its own (regina-wire and
+regina-client link none). What attach and input need from the library is
+the terminal lane's one binding: phase 0's `regina-vt` wrapped only the
+render state, while snapshots and keys encoded the way the terminal's modes
+ask (Kitty keyboard, application cursor keys) need more of it.
+`core/crates/ghostty-vt` gained a `prebuilt` feature (link
+`mobile/libs/<target>/lib/libghostty-vt.a`, no Zig) and the calls a viewer
+needs, and `regina-vt` now wraps `ghostty_vt::Terminal`, declaring only the
+render-state calls that crate does not (no `links` of its own). The
+binding's 24 tests pass against the prebuilt `app/vendor/ghostty` library as
+well as against its own Zig build.
 
 ### Pairing: `rgn pair`
 
@@ -417,7 +420,16 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   for a light one, as the desktop picks.
 - **Until a host attaches a terminal** (`data/src/terminal.rs` `attach`),
   the screen opens a local preview that echoes what is typed, so the whole
-  path (field, keys, canvas) works before pairing.
+  path (field, keys, canvas) works before pairing. Nothing calls `attach`
+  yet: the network module (`net.rs`) draws its own `reginaScreen` from a
+  regina-vt grid, and the terminal route opens from `sampleHost`'s list, so
+  today the canvas always shows the preview. Joining them is one adapter:
+  regina-client's `TermEvent` maps onto `StreamEvent` one for one
+  (`Output` to `Data`, `PtyState` through `StreamEvent::pty_state`,
+  `Suspended` to `Lost`, `Closed` to `Closed`, the rest by name), its
+  `Attachment` has `Link`'s required calls (input with its sequence,
+  automatic replies, resize, focus), and echo support is the hello's
+  `regina_echo` feature.
 
 **Performance** (`cargo bench --manifest-path mobile/crates/regina-render/Cargo.toml`,
 this build machine, a full-screen redraw of a screen with every cell

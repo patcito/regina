@@ -220,3 +220,53 @@ impl DataSource for Regina {
         Some(self.native.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deferred(r: Result<Value, DataError>) -> bool {
+        matches!(r, Err(DataError::DeferredAtBake { warning: false, .. }))
+    }
+
+    /// Both lanes' sources reach their own module through `query`, the only
+    /// way the bake (on the build machine) asks them.
+    #[test]
+    fn every_source_reaches_its_own_module() {
+        let mut r = Regina::default();
+        assert!(matches!(r.query("sampleHost", &[]), Ok(Value::Record(_))));
+        // Off a phone the device's sources defer, never bake: the network's...
+        for &s in net::SOURCES {
+            assert!(deferred(r.query(s, &[])), "{s}");
+        }
+        // ...the terminal's resource...
+        assert!(deferred(r.query("terminalFrame", &[Value::str("lib-test")])));
+        assert!(deferred(r.query(PROOF_OF_LIFE, &[Value::Number(48.0), Value::Number(12.0)])));
+        // ...while the terminal's mutations answer here (the local preview).
+        let sent = r.query("terminalField", &[Value::str("lib-test"), Value::str("\u{200B}x")]);
+        assert!(matches!(sent, Ok(Value::Record(_))), "{sent:?}");
+        terminal::detach("lib-test");
+        assert!(matches!(r.query("terminalField", &[]), Err(DataError::BadArguments(_))));
+        assert!(matches!(r.query("nothing", &[]), Err(DataError::UnknownSource(s)) if s == "nothing"));
+        // No source is claimed by both lanes.
+        for &s in net::SOURCES {
+            assert!(terminal_source(s, &[]).is_none(), "{s}");
+        }
+    }
+
+    /// The network is started only where it answers: a bake gets the
+    /// deferral, and no client thread.
+    #[test]
+    fn the_bake_starts_no_network() {
+        if net_answers_here() {
+            return; // REGINA_NET_ON_HOST=1: a development run that answers them
+        }
+        let mut r = Regina::default();
+        let mut store = Store::new(r.grants(), Vec::new());
+        assert!(matches!(
+            r.answer(&mut store, "reginaNet", &[]),
+            Err(DataError::DeferredAtBake { warning: false, .. })
+        ));
+        assert!(r.net.is_none());
+    }
+}
