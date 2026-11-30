@@ -13,7 +13,8 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const GENERATION: u32 = regina_wire::GENERATION;
+// scripts/manifest reads this literal; regina-wire (what direct clients send) must agree (a quic test checks).
+pub const GENERATION: u32 = 1;
 pub const FEATURES: &[&str] = &[
     "framed",
     "attach",
