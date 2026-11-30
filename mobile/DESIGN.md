@@ -3,8 +3,14 @@
 This is the look the iOS and Android apps aim for from phase 1 on. It was
 written from a set of reference phone screenshots of a comparable remote
 terminal app (kept outside this repo; none of its names, icons or artwork are
-used here). Everything below is Regina's own wording. Phase 0 only lays out the
-navigation for it (`mobile/regina/app.contract`); no screen is built to spec yet.
+used here). Everything below is Regina's own wording.
+
+**Implementation (phase 1, Lane C):** every screen below is built in
+`mobile/regina/app.contract`, light and dark, with Regina's own icon set
+(`mobile/regina/assets/icons`). Each section ends with a **Built:** note
+saying what is implemented and what differs; `mobile/README.md`, "The
+screens", has the architecture. Seen only on Exact's headless Linux host
+(`regina/tools/screenshots.sh`), never on a phone yet.
 
 ## Principles
 
@@ -57,6 +63,21 @@ them.
 - **Empty state:** with no host paired, home is an empty state whose one
   action opens the connect sheet.
 
+**Built:** all of the above. The host's `…` menu (show first,
+connect/disconnect, new session, host settings) and the bar's `…` (connect,
+reconnect all, manage hosts) replace "rename, sort"; the computer icon opens
+a host menu that puts the chosen host first (kept across launches). Session
+icons are Regina's for Claude Code, Codex, Gemini, Git, Neovim, shells and
+anything else. The chip shows Blocked, Done or Running (Idle shows none). A
+row swipes to Rename or Close and long-presses for the same menu; a
+section's `+` opens a new shell in that workspace. Search (the toolbar's
+glyph shows the bar's search field) matches title, cwd, the program's own
+title and the workspace; the filter menu narrows by status and host, and
+"No Matching Sessions" offers to clear them. Pull to refresh reconnects
+hosts. A banner under the bar says when the active host is connecting,
+reconnecting, offline or failed, with Retry. A second empty-state action
+turns on Demo Mode.
+
 ## 2. Connect to a remote host (sheet)
 
 A content-height sheet over the dimmed home screen, rounded top corners:
@@ -73,6 +94,17 @@ A content-height sheet over the dimmed home screen, rounded top corners:
 Pairing data: the QR code carries the herdr-core QUIC address, the pinned
 Ed25519 certificate fingerprint and the `quic_auth_token`. The token is kept
 in the platform keychain/keystore, never in plain app storage.
+
+**Built:** the sheet, the manual form (address, port, name, token,
+fingerprint; each field says what is wrong as it is typed; Pair is disabled
+until the form is valid; an empty fingerprint is trust on first use) and the
+scanner (the back camera in a rounded viewfinder; a scanned code shows its
+name, address and fingerprint to confirm before it is kept). A
+`regina://pair?…` link opens the same confirmation. Pairing an address
+again with another certificate asks before replacing it. The code is
+regina-client's format (also a short-lived secret in place of the token).
+Hosts are managed in Settings › Remote Hosts: rename, move up and down,
+connect or disconnect, the pinned fingerprint and how it was pinned, remove.
 
 ## 3. Terminal
 
@@ -93,6 +125,15 @@ in the platform keychain/keystore, never in plain app storage.
   a phone keyboard lacks: Esc, Tab, Ctrl (sticky), the four arrows, and a `+`
   that opens more (function keys, `|`, `~`, paste, custom snippets).
 
+**Built:** the screen around the grid: the header (back, icon tile, title
+and cwd, workspace and host under them, `…` with Rename, Copy All, Share,
+Larger and Smaller Text, Close Session), the input field and the accessory
+bar (its keys and their order are Settings › Keyboard's; Ctrl and Alt arm
+for the next key; `+` holds Home, End, PgUp, PgDn, `|`, `~`, `/`, `-`
+and F1 to F12). Paste is the field's own. The grid itself is Lane B's
+canvas: until it lands, `regina/terminal.contract` draws the screen's
+styled lines as text with the same props.
+
 ## 4. Settings (sheet)
 
 A large sheet with a centred "Settings" title and a round close (X) button at
@@ -110,6 +151,20 @@ rounded-square icon, a label, an optional grey value and a chevron:
 A "Search Settings" field is pinned at the bottom of the sheet. Light and dark
 follow the system, independent of the terminal theme.
 
+**Built:** the sheet, its search (it lists matching settings, each opening
+its page) and every page. General: haptics, notifications, reconnect,
+confirm before closing. Remote Hosts (the count): the host list and each
+host's page. Interface: Auto, Light, Dark. Themes: a live preview and ten
+terminal themes, dark and light. Terminal: font, size, line height, cursor
+shape and blink, scrollback, bell haptic, echo prediction and its
+underline. Keyboard: which accessory keys show and their order, Ctrl
+releasing after one key, Option as Alt, key haptics. Developer: Demo Mode,
+each host's connection (transport, the QUIC-then-TCP fallback and why, round
+trip, traffic, the core's version and features, whether echo prediction is
+available), the connection log, Export Diagnostics (a text file to share,
+with no token in it). About: version, terminal engine, backend, licenses.
+Every setting is kept across launches.
+
 ## 5. Switcher (multitask)
 
 - **Always dark.** A round close (X) button at the top left, the current
@@ -122,14 +177,26 @@ follow the system, independent of the terminal theme.
   sessions than fit.
 - Tapping a card opens that terminal; a long press offers close and rename.
 
-## Navigation (as wired in phase 0)
+**Built:** all of the above. The thumbnails are each terminal's current
+screen in its theme, scaled (the bottom of the screen, where the prompt
+is); the active card is the last one aimed at. Each card has a close (X) and
+swipes left to close; its long-press menu also moves it earlier or later
+(the order is kept). Page dots appear past six cards. The `…` menu opens a
+new session or returns to the list.
+
+## Navigation
 
 | Screen | Contract | Presentation |
 |---|---|---|
-| Home | route `home` at `/` | root |
+| Home | route `home` at `/` | root; a split view on an iPad or a wide window |
 | Connect | `dialog id="connect"` | content-height sheet |
-| Terminal | route `terminal` at `/terminal/:id` | pushed |
+| Manual pairing | route `manual` at `/connect/manual` | modal sheet |
+| QR scanner | route `scan` at `/connect/scan` | modal sheet |
+| Pairing link | route `pair` at `/pair` (`regina://pair?…`) | modal sheet |
+| Terminal | route `terminal` at `/terminal/:id` (`host~terminal`) | pushed, no system bar |
 | Settings | route `settings` at `/settings` | modal sheet |
+| Settings page | route `page` at `/settings/:page` | pushed |
+| Host | route `host` at `/settings/host/:id` | pushed |
 | Switcher | route `switcher` at `/switcher` | full screen |
 
 ## Tone of copy
