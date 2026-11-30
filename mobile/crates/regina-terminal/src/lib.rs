@@ -1,0 +1,25 @@
+//! Regina mobile's terminal: one attached terminal of a herdr-core, from the
+//! bytes its attach stream delivers to the [`Frame`](regina_frame::Frame)
+//! the canvas draws, and from the person's keys, taps and pastes back to the
+//! bytes the program asked for.
+//!
+//! - [`TerminalSession`]: the VT model (libghostty-vt, through `regina-vt`
+//!   and the shared `ghostty-vt` binding), the attach stream's frames, input
+//!   sequencing, echo prediction (`regina-echo`, the desktop's own), deferred
+//!   history, scrollback, selection and the frame.
+//! - [`link`]: what the session needs from the connection (`regina-client`).
+//! - [`keys`]: key names to libghostty keys, the accessory bar.
+//! - [`field`]: the soft keyboard and input-method composition.
+//! - [`selection`], [`history`], [`urls`].
+
+pub mod field;
+pub mod history;
+pub mod keys;
+pub mod link;
+pub mod selection;
+mod session;
+pub mod urls;
+
+pub use link::{Link, RecordingLink, Sent, StreamEvent};
+pub use regina_frame;
+pub use session::{Changed, MAX_SELECTION_TEXT, Settings, TerminalSession};

@@ -659,6 +659,47 @@ impl Terminal {
         }
     }
 
+    /// Row `row` of the whole screen (scrollback first, 0 the oldest; the
+    /// scrollbar's row space) as one string per column (empty for a blank and
+    /// for a wide character's tail), and whether it soft-wraps into the next
+    /// row. `None` past the last row. What selection reads its text from.
+    pub fn screen_row(&self, row: u64) -> Option<(Vec<String>, bool)> {
+        let row = u32::try_from(row).ok()?;
+        let (cols, _) = self.vt.size();
+        let first = self.grid_ref(ffi::POINT_SCREEN, 0, row)?;
+        let mut wrapped = false;
+        unsafe {
+            let mut r: ffi::Row = 0;
+            if ffi::ghostty_grid_ref_row(&first, &mut r) == ffi::SUCCESS {
+                ffi::ghostty_row_get(r, ffi::ROW_WRAP, out(&mut wrapped));
+            }
+        }
+        let mut cells = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let Some(r) = self.grid_ref(ffi::POINT_SCREEN, col, row) else {
+                cells.push(String::new());
+                continue;
+            };
+            let mut text = String::new();
+            unsafe {
+                let mut cell: ffi::Cell = 0;
+                let mut wide: std::ffi::c_int = ffi::WIDE_NARROW;
+                if ffi::ghostty_grid_ref_cell(&r, &mut cell) == ffi::SUCCESS
+                    && ffi::ghostty_cell_get(cell, ffi::CELL_WIDE, out(&mut wide)) == ffi::SUCCESS
+                    && (wide == ffi::WIDE_NARROW || wide == ffi::WIDE_WIDE)
+                {
+                    let mut buf = [0u32; 16];
+                    let mut len = 0usize;
+                    if ffi::ghostty_grid_ref_graphemes(&r, buf.as_mut_ptr(), buf.len(), &mut len) == ffi::SUCCESS {
+                        text.extend(buf[..len.min(buf.len())].iter().filter_map(|c| char::from_u32(*c)));
+                    }
+                }
+            }
+            cells.push(text);
+        }
+        Some((cells, wrapped))
+    }
+
     /// The scrollback viewport.
     pub fn scrollbar(&self) -> Scrollbar {
         self.vt.scrollbar()
@@ -702,6 +743,17 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
             }
         }
     }
+}
+
+/// The linked library's own type manifest (`ghostty_type_json`): every C
+/// struct's layout and every enum's values, for tests that check a table
+/// kept on the Rust side (the key codes, for one) against the library.
+pub fn type_manifest() -> String {
+    let p = unsafe { ffi::ghostty_type_json() };
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
 /// Whether a paste is safe to send without asking (no line break, no end-of-paste marker).

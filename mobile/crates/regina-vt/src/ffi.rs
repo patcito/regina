@@ -77,6 +77,10 @@ pub const STYLE_COLOR_RGB: c_int = 2;
 // GhosttyPointTag
 pub const POINT_ACTIVE: c_int = 0;
 pub const POINT_VIEWPORT: c_int = 1;
+pub const POINT_SCREEN: c_int = 2;
+// GhosttyRowData
+pub const ROW_WRAP: c_int = 1;
+pub type Row = u64;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +172,8 @@ unsafe extern "C" {
     pub fn ghostty_cell_get(cell: Cell, data: c_int, out: *mut c_void) -> Result;
     pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> Result;
     pub fn ghostty_grid_ref_cell(r: *const GridRef, out: *mut Cell) -> Result;
+    pub fn ghostty_grid_ref_row(r: *const GridRef, out: *mut Row) -> Result;
+    pub fn ghostty_row_get(row: Row, data: c_int, out: *mut c_void) -> Result;
     pub fn ghostty_grid_ref_style(r: *const GridRef, out: *mut Style) -> Result;
     pub fn ghostty_grid_ref_graphemes(r: *const GridRef, buf: *mut u32, cap: usize, len: *mut usize) -> Result;
     pub fn ghostty_grid_ref_hyperlink_uri(r: *const GridRef, buf: *mut u8, cap: usize, len: *mut usize) -> Result;
@@ -368,7 +374,8 @@ mod layout {
             "GhosttyStyleColorTag",
             &[("NONE", STYLE_COLOR_NONE), ("PALETTE", STYLE_COLOR_PALETTE), ("RGB", STYLE_COLOR_RGB)],
         );
-        check("GhosttyPointTag", &[("ACTIVE", POINT_ACTIVE), ("VIEWPORT", POINT_VIEWPORT)]);
+        check("GhosttyPointTag", &[("ACTIVE", POINT_ACTIVE), ("VIEWPORT", POINT_VIEWPORT), ("SCREEN", POINT_SCREEN)]);
+        check("GhosttyRowData", &[("WRAP", ROW_WRAP)]);
     }
 
     /// The self-test: the checks above must fail on a wrong number, or a
