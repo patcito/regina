@@ -1106,8 +1106,8 @@ fn alloc_call(f: impl FnOnce(*mut *mut u8, *mut usize) -> i32) -> Option<Vec<u8>
 
 mod snapshot;
 mod viewer;
-pub use viewer::{CursorStyle, ScrollTo, Scrollbar};
 pub use snapshot::Facts;
+pub use viewer::{CursorStyle, ScrollTo, Scrollbar};
 
 #[cfg(test)]
 mod tests;
