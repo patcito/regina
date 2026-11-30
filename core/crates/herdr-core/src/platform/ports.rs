@@ -125,7 +125,7 @@ fn parse_lsof(text: &str) -> Vec<(i32, Socket)> {
 
 #[cfg(windows)]
 pub fn listening(_: &[i32], _: bool) -> Result<Vec<(i32, Socket)>, String> {
-    Err("listing a terminal's ports is not supported on Windows yet: hc cannot see its processes there".into())
+    Err("listing a terminal's ports is not supported on Windows yet: rgn cannot see its processes there".into())
 }
 
 #[cfg(all(test, unix))]

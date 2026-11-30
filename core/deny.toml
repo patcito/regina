@@ -1,6 +1,6 @@
 # cargo deny check: CI fails on a dependency with a security advisory
 # (RustSec), a license not listed here, or a source other than crates.io.
-# What hc includes is printed by `hc --licenses`.
+# What rgn includes is printed by `rgn --licenses`.
 
 [graph]
 all-features = true

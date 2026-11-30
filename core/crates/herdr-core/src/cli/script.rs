@@ -1,5 +1,5 @@
-//! `hc script`: Lua 5.4 over the API, on the client connection the CLI uses.
-//! Nothing here runs in the core. The `hc` table is made in `script.lua`.
+//! `rgn script`: Lua 5.4 over the API, on the client connection the CLI uses.
+//! Nothing here runs in the core. The `rgn` table is made in `script.lua`.
 
 use super::{caller, from_here};
 use crate::client;
@@ -41,7 +41,7 @@ const MAX_DEPTH: usize = 128;
 /// Events a subscription holds for a script that is busy elsewhere.
 const QUEUE: usize = 256;
 
-/// `hc script [--on m] (-e CODE | FILE) [ARGS...]`: runs it; a core error the
+/// `rgn script [--on m] (-e CODE | FILE) [ARGS...]`: runs it; a core error the
 /// script does not catch is the command's error, with that error's exit code.
 pub(super) fn script(
     paths: &Paths,
@@ -54,7 +54,7 @@ pub(super) fn script(
         None => {
             let mut args = args.into_iter();
             let file = args.next().ok_or_else(|| {
-                RpcError::new("usage", "no script given", "hc script <file.lua> [args...], or hc script -e '<code>'")
+                RpcError::new("usage", "no script given", "rgn script <file.lua> [args...], or rgn script -e '<code>'")
             })?;
             let source = if file == "-" {
                 let mut s = String::new();
@@ -70,7 +70,10 @@ pub(super) fn script(
     let lua = Lua::new();
     let run = || -> mlua::Result<Option<RpcError>> {
         let (hc, runner) = load(&lua, api.on.clone(), api.clone())?;
-        lua.globals().set("hc", hc)?;
+        // `rgn` in scripts, and `hc` as scripts written before the rename call it.
+        for name in crate::platform::CLI_NAMES {
+            lua.globals().set(name, hc.clone())?;
+        }
         let arg = lua.create_table()?;
         arg.raw_set(0, name.trim_start_matches(['@', '=']))?;
         for (i, a) in args.iter().enumerate() {
@@ -93,7 +96,7 @@ pub(super) fn script(
     }
 }
 
-/// `#!/usr/bin/env -S hc script` stays a comment (lua does the same for files).
+/// `#!/usr/bin/env -S rgn script` stays a comment (lua does the same for files).
 fn without_shebang(source: &str) -> String {
     match source.strip_prefix("#!") {
         Some(rest) => rest.find('\n').map_or(String::new(), |i| rest[i..].to_string()),
@@ -101,7 +104,7 @@ fn without_shebang(source: &str) -> String {
     }
 }
 
-/// What a script talks to: the API, as `hc` would call it.
+/// What a script talks to: the API, as `rgn` would call it.
 trait Api {
     fn call(&self, method: &str, params: Value) -> Result<Value, RpcError>;
     fn subscribe(&self, params: Value) -> Result<(Sub, Value), RpcError>;
@@ -118,7 +121,11 @@ struct Client {
 impl Api for Client {
     fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "terminal.attach" {
-            return Err(RpcError::new("usage", "attach takes over a terminal: not a call a script makes", "hc attach"));
+            return Err(RpcError::new(
+                "usage",
+                "attach takes over a terminal: not a call a script makes",
+                "rgn attach",
+            ));
         }
         let params = prepare(self.accepts.get_or_init(accepts), method, params, self.on.as_deref(), &caller);
         let mut conn = self.conn.borrow_mut();
@@ -140,7 +147,7 @@ impl Api for Client {
             .write_all(format!("{req}\n").as_bytes())
             .map_err(|e| RpcError::new("unavailable", e.to_string(), ""))?;
         // Bounded: a script that stops reading stops this reader, the socket fills, and the
-        // core marks it behind (`missed`) instead of hc holding every event in memory.
+        // core marks it behind (`missed`) instead of rgn holding every event in memory.
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let stream = Arc::new(stream);
         let reading = stream.clone();
@@ -282,11 +289,11 @@ fn event(msg: Value) -> Value {
     }
 }
 
-/// Makes the `hc` table over `api`; returns it and the runner from the prelude.
+/// Makes the `rgn` table over `api`; returns it and the runner from the prelude.
 fn load(lua: &Lua, on: Option<String>, api: Rc<dyn Api>) -> mlua::Result<(Table, Function)> {
     let raw = lua.create_table()?;
     let array_mt = lua.create_table()?;
-    lua.set_named_registry_value("hc.array", &array_mt)?;
+    lua.set_named_registry_value("rgn.array", &array_mt)?;
     raw.set("array_mt", array_mt)?;
     raw.set("null", LuaValue::NULL)?;
     raw.set("on", on)?;
@@ -334,11 +341,11 @@ fn load(lua: &Lua, on: Option<String>, api: Rc<dyn Api>) -> mlua::Result<(Table,
     )?;
     raw.set("json", lua.create_function(|lua, v: LuaValue| Ok(from_lua(lua, &v, 0)?.to_string()))?)?;
     raw.set("traceback", lua.create_function(|lua, msg: String| lua.traceback(Some(&msg), 2))?)?;
-    lua.load(PRELUDE).set_name("=hc").call(raw)
+    lua.load(PRELUDE).set_name("=rgn").call(raw)
 }
 
 /// JSON to Lua: arrays keep a mark so they go back as arrays even when
-/// empty, and null is `hc.null`.
+/// empty, and null is `rgn.null`.
 pub(crate) fn to_lua(lua: &Lua, v: &Value) -> mlua::Result<LuaValue> {
     Ok(match v {
         Value::Null => LuaValue::NULL,
@@ -353,7 +360,7 @@ pub(crate) fn to_lua(lua: &Lua, v: &Value) -> mlua::Result<LuaValue> {
             for (i, item) in items.iter().enumerate() {
                 t.raw_set(i + 1, to_lua(lua, item)?)?;
             }
-            t.set_metatable(Some(lua.named_registry_value("hc.array")?))?;
+            t.set_metatable(Some(lua.named_registry_value("rgn.array")?))?;
             LuaValue::Table(t)
         }
         Value::Object(map) => {
@@ -367,7 +374,7 @@ pub(crate) fn to_lua(lua: &Lua, v: &Value) -> mlua::Result<LuaValue> {
 }
 
 /// Lua to JSON: a marked table or a sequence 1..n is an array, any other
-/// table an object (an empty one too: use `hc.array()` for `[]`); integral
+/// table an object (an empty one too: use `rgn.array()` for `[]`); integral
 /// numbers are integers.
 pub(crate) fn from_lua(lua: &Lua, v: &LuaValue, depth: usize) -> mlua::Result<Value> {
     if depth > MAX_DEPTH {
@@ -385,7 +392,7 @@ pub(crate) fn from_lua(lua: &Lua, v: &LuaValue, depth: usize) -> mlua::Result<Va
         LuaValue::String(s) => Value::String(s.to_str()?.to_string()),
         LuaValue::Table(t) => {
             let marked =
-                t.metatable().is_some_and(|mt| lua.named_registry_value::<Table>("hc.array").is_ok_and(|a| a == mt));
+                t.metatable().is_some_and(|mt| lua.named_registry_value::<Table>("rgn.array").is_ok_and(|a| a == mt));
             let n = t.raw_len();
             let count = t.pairs::<LuaValue, LuaValue>().count();
             if marked || (n > 0 && n == count) {

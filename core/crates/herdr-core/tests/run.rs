@@ -1,4 +1,4 @@
-//! `hc run` works like a bash tool: it waits until the program is not
+//! `rgn run` works like a bash tool: it waits until the program is not
 //! working (it exits, or says it is idle, done, blocked or error) and hands
 //! back the output, the exit code as its own. A timeout leaves it running.
 
@@ -140,7 +140,7 @@ fn pagers_never_hold_a_run_and_huge_output_keeps_its_tail() {
     let (code, out) = hc(&s, &["run", "awk 'BEGIN{for(i=1;i<=1000;i++) printf \"%0180d\\n\", i}'"]);
     assert_eq!(code, 0);
     assert!(out.len() < 60_000, "capped: {} bytes", out.len());
-    assert!(out.starts_with("[hc] earlier output cut: hc read t"), "{}", &out[..100]);
+    assert!(out.starts_with("[rgn] earlier output cut: rgn read t"), "{}", &out[..100]);
     assert!(out.trim_end().ends_with(&format!("{:0180}", 1000)), "the tail is kept");
 }
 

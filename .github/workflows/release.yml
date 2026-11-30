@@ -73,6 +73,14 @@ jobs:
           tar -xzf release-assets/herdr-core-linux-x86_64.tar.gz -C inspect herdr-core
           tar -xzf release-assets/herdr-app-linux-x86_64.tar.gz -C inspect herdr-app/herdr-app
 
+          # The tarball carries the CLI's links; check they are there and point at the core.
+          CLI=rgn
+          LEGACY_CLI=hc
+          for name in "$CLI" "$LEGACY_CLI"; do
+            tar -tvzf release-assets/herdr-core-linux-x86_64.tar.gz "$name" | grep -q -- "-> herdr-core" \
+              || { echo "herdr-core-linux-x86_64.tar.gz has no $name -> herdr-core link" >&2; exit 1; }
+          done
+
           core_bin_sha="$(sha256sum inspect/herdr-core | awk '{print $1}')"
           app_bin_sha="$(sha256sum inspect/herdr-app/herdr-app | awk '{print $1}')"
 
@@ -105,7 +113,7 @@ jobs:
             echo ""
             echo "- **Arch Linux**: \`sudo pacman -U ${core_pkg} ${app_pkg}\`"
             echo "- **AUR**: \`yay -S regina-core-bin regina-app-bin\` (or from-source \`regina-core regina-app\`)"
-            echo "- **Linux VMs (core only)**: extract \`herdr-core-linux-x86_64.tar.gz\` and symlink \`hc -> herdr-core\`"
+            echo "- **Linux VMs (core only)**: extract \`herdr-core-linux-x86_64.tar.gz\` into a folder on PATH: it holds \`herdr-core\` and the CLI links \`${CLI} -> herdr-core\` and \`${LEGACY_CLI} -> herdr-core\` (the CLI's name before 0.1.27, kept as an alias)"
           } > RELEASE_NOTES.md
 
           cat RELEASE_NOTES.md

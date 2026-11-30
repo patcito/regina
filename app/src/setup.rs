@@ -3,7 +3,7 @@
 //! - none found (core_bin.rs): install it for me (the core's own installer),
 //!   or point at one;
 //! - too old (or missing a method the app calls): update it (`hc update`,
-//!   terminals kept);
+//!   the name every core answers to, terminals kept);
 //! - a newer generation than this app speaks: update the app.
 //! Then the main window opens.
 
@@ -148,7 +148,7 @@ impl Setup {
             let Some(bin) = paths.into_iter().next() else { return };
             let _ = this.update_in(cx, |this, window, cx| {
                 if crate::core_bin::version(&bin).is_none() {
-                    this.state = State::Failed(format!("{} isn't herdr-core (it should answer `--version` with `hc …`)", bin.display()));
+                    this.state = State::Failed(format!("{} isn't herdr-core (it should answer `--version` with `rgn …` or `hc …`)", bin.display()));
                     cx.notify();
                     return;
                 }
@@ -169,13 +169,14 @@ impl Setup {
             Need::Install => (
                 "Regina needs herdr-core".into(),
                 "herdr-core runs your terminals and agents, and keeps them alive when this window closes. Regina couldn't find it on this computer.".into(),
-                format!("Install it for me puts it in {CORE_PLACE} (with hc), like its own installer: {CORE_INSTALL}"),
+                format!("Install it for me puts it in {CORE_PLACE} (with rgn), like its own installer: {CORE_INSTALL}"),
             ),
             Need::Connect(error) => (
                 "Regina can't connect to herdr-core".into(),
                 error.clone(),
                 "Once you've resolved this, try again.".into(),
             ),
+            // `hc update`, not `rgn`: a core this old has only `hc`, and a new one has it too.
             Need::Fix(Mismatch::TooOld { have, need }) => (
                 "Regina needs a newer herdr-core".into(),
                 format!("Yours is {have}; this Regina needs {need} or newer. Updating keeps your terminals running."),

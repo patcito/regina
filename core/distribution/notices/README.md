@@ -1,6 +1,6 @@
 # Shipped notices
 
-`just notices` combines these texts with every registry package in `Cargo.lock`, including target-specific and build dependencies. It reads full LICENSE/COPYING/NOTICE files from Cargo's downloaded sources and fails if none exist. It needs Cargo, jq, and Unix tools. The result is embedded in `hc --licenses` and shipped in release archives.
+`just notices` combines these texts with every registry package in `Cargo.lock`, including target-specific and build dependencies. It reads full LICENSE/COPYING/NOTICE files from Cargo's downloaded sources and fails if none exist. It needs Cargo, jq, and Unix tools. The result is embedded in `rgn --licenses` and shipped in release archives.
 
 Non-Cargo inputs are checked in so regeneration doesn't depend on a license server:
 
@@ -9,7 +9,7 @@ Non-Cargo inputs are checked in so regeneration doesn't depend on a license serv
 - `zig.txt`: Zig 0.16.0 compiler_rt.
 - `uucode*.txt`: [uucode at 9d55524551411b493cca41ca06363625d90aff1e](https://github.com/jacobsandlund/uucode/tree/9d55524551411b493cca41ca06363625d90aff1e), its `LICENSE.md` and both files in `licenses/`. Include the Hoehrmann decoder notice conservatively alongside the Unicode tables; both are part of the imported module.
 - `musl.txt`: [musl v1.2.5 COPYRIGHT](https://github.com/ifduyue/musl/blob/v1.2.5/COPYRIGHT). Rust 1.95.0's `src/ci/docker/scripts/musl.sh` and `musl-toolchain.sh` select 1.2.5 with security patches for the release Linux targets. The patches do not replace its license.
-- `lua.txt`: the copyright notice at the end of Lua 5.4.9's `lua.h`, as vendored by the `lua-src` crate (551.1.1) that `mlua` builds into `hc script`.
+- `lua.txt`: the copyright notice at the end of Lua 5.4.9's `lua.h`, as vendored by the `lua-src` crate (551.1.1) that `mlua` builds into `rgn script`.
 - `crates/mlua-sys-0.14.0.txt`: `mlua-sys` ships no license file; it is in the mlua repository, whose MIT `LICENSE` (from `mlua` 0.12.3) this is.
 - `rust.txt`: Rust 1.95.0's installed `share/doc/rust/COPYRIGHT-library.html`, converted to plain text, followed by `library/compiler-builtins/LICENSE.txt` from the same toolchain's rust-src. These cover the standard library and compiler runtime, which Cargo.lock does not list.
 

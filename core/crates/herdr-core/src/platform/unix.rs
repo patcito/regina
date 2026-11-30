@@ -15,7 +15,7 @@ pub fn check_via(_target: &str) -> io::Result<()> {
 }
 
 pub fn via_add_hint(target: &str) -> String {
-    format!("hc machine add --via '{}' --name <name>", target.replace('\'', r"'\''"))
+    format!("rgn machine add --via '{}' --name <name>", target.replace('\'', r"'\''"))
 }
 
 pub fn via_command(target: &str, line: &str) -> io::Result<Command> {
@@ -277,7 +277,7 @@ pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<()> {
     Ok(())
 }
 
-/// Puts the hc at `from` where `dest` is: a copy beside it that `works`,
+/// Puts the rgn at `from` where `dest` is: a copy beside it that `works`,
 /// then renamed over it (InvalidData: the copy doesn't run).
 pub fn swap_in(from: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io::Result<()> {
     #[cfg(target_os = "macos")]

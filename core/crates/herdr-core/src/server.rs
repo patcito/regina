@@ -295,7 +295,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
             // A put ends only once its reply can't arrive: a caller done
-            // sending (`printf … | hc connect`) still waits for its path.
+            // sending (`printf … | rgn connect`) still waits for its path.
             Some("terminal.put") => tokio::select! {
                 handled = handling => handled,
                 () = async {
@@ -325,7 +325,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
             Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
             None => Ok(()),
         };
-        // Even if the caller is gone: `hc server stop` typed in one of our
+        // Even if the caller is gone: `rgn server stop` typed in one of our
         // terminals ends its own caller before the reply.
         handled.after(&core);
         wrote?;
@@ -787,7 +787,7 @@ async fn handle(
             None => Err(RpcError::new(
                 "needs_framed",
                 "attach needs a framed connection",
-                "send hello with framed: true first, or use `hc attach`",
+                "send hello with framed: true first, or use `rgn attach`",
             )),
         },
         Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,

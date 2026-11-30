@@ -1,9 +1,9 @@
 # herdr-app: drive the person's window
 
-Herdr shows spaces, tabs and panes. herdr-core (`hc`) runs their terminals
+Herdr shows spaces, tabs and panes. herdr-core (`rgn`) runs their terminals
 and keeps them alive when the window closes. Use `herdr-app` only to change
 what the person sees. For starting, reading, messaging, waiting on or cleaning
-up agents and programs, read `hc --skill` and use hc.
+up agents and programs, read `rgn --skill` and use rgn.
 Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 
 ## Inspect before acting
@@ -78,12 +78,12 @@ Cmd+Shift+G on macOS), which lists that machine's folders as they type; from
 `terminal.download --path /srv/app/out.log --terminal vps/t3` saves that
 machine's file into this computer's Downloads folder (relative paths start at
 the terminal's folder); without `--path` it is the person's Download a file…
-prompt. For your own copies use `hc cp vps:/path ./`.
+prompt. For your own copies use `rgn cp vps:/path ./`.
 A person's Ctrl/Cmd-click on a `localhost:<port>` link in a remote terminal
-forwards the port first (`hc forward add --on <machine> <port>`) and opens it
+forwards the port first (`rgn forward add --on <machine> <port>`) and opens it
 here; "Forwarded ports" in the palette lists and stops forwards.
-`hc machine ls` lists machines; the person adds one with Add machine (the sidebar, Settings, or "Add a remote host" in the palette: `mod.open machine-add`). Use `hc run --on vps ...`, `hc exec --on vps ...`
-and `hc file ... --on vps ...` for remote work, not your local file tools.
+`rgn machine ls` lists machines; the person adds one with Add machine (the sidebar, Settings, or "Add a remote host" in the palette: `mod.open machine-add`). Use `rgn run --on vps ...`, `rgn exec --on vps ...`
+and `rgn file ... --on vps ...` for remote work, not your local file tools.
 
 `do` accepts `--key value` arguments (JSON for arrays/objects) or one JSON
 object. Unknown argument names fail and list valid names. Target IDs (`id`,
@@ -140,7 +140,7 @@ when the selection changes, without refreshing readers on ordinary terminal outp
 
 A terminal that attaches to a herdr-core offering `deferred_history` shows its
 screen first; its history fills in above afterwards ("Loading history…" at the
-top while it does). `hc read` and the core API are unaffected.
+top while it does). `rgn read` and the core API are unaffected.
 
 `terminal.search` opens a find bar in the focused terminal. It searches that
 terminal's screen and scrollback; Enter and Shift-Enter move between matches,
@@ -155,11 +155,11 @@ terminal was created, not that its program started correctly. If it exits
 with a nonzero code within two seconds, the window shows an error toast with
 the exit code and last output lines.
 
-A terminal started with hc opts into the window with `herdr.space=<id>`.
+A terminal started with rgn opts into the window with `herdr.space=<id>`.
 `herdr.tab=<id>` chooses its tab; without it, Herdr creates a tab in that space.
 Workers without a label or a pane stay hidden. Do not add labels just to run a
 background worker. Use app commands when the user wants to see a new tab or
-split, hc for orchestration that need not change the screen.
+split, rgn for orchestration that need not change the screen.
 
 Closing a pane, tab or space ends the terminals in it. Core ends their dependent
 children and keeps children started with `--outlive-parent` running. On cores
@@ -233,7 +233,7 @@ It exits nonzero with the exact error. Its shared state starts empty and stays
 in memory, leaving shared.json untouched. Its `init()` still runs: import
 `checking` from `"herdr"` and guard
 process side effects with `if (checking()) return;`. It is true throughout a
-check and false in a live window; `exec`, `hc` and `writeTextFile` still run
+check and false in a live window; `exec`, `rgn` and `writeTextFile` still run
 and warn during checks. Never call a mod done without a passing check.
 Then confirm it is shown correctly in the running window with `shot`; don't claim a visual
 check you haven't made.

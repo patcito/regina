@@ -36,14 +36,14 @@ and validates its ticket. The existing macOS archive names contain the complete
 bundle plus a root executable for released updaters. The root and bundled
 executables are independently signed and notarized.
 
-The installer and new `hc update` stage and verify the complete bundle, check
+The installer and new `rgn update` stage and verify the complete bundle, check
 that it runs, then atomically exchange it with the installed bundle. They do
 not re-sign, strip, or add quarantine. Entry points in `HC_INSTALL_DIR` (default
 `~/.local/bin`) resolve to the newest bundle at the fixed physical path
 `~/.local/share/herdr-core/active/Herdr Core.app`, via the `current` symlink.
 Previous bundles are kept aside while their cores or holders run; later installs
 reclaim unused previous bundles.
-Old updaters that copy only the executable remain compatible. Run `hc update`
+Old updaters that copy only the executable remain compatible. Run `rgn update`
 to complete a bare install with the bundle, even if the version is already
 current; the app completes this during its update. Startup never downloads
 updates. Updates keep running terminals.
@@ -67,7 +67,7 @@ for a non-Apple probe: with no arguments it checks that DYLD_LIBRARY_PATH equals
 `/herdr-identity-test`; with core PID and caller PID arguments it checks their
 coalitions differ. Start only an isolated core with scratch XDG paths and
 HC_SESSION, set that DYLD value on startup, then run the probe using both
-`hc exec` and `hc run`. Reject a smoke if its core.log contains
+`rgn exec` and `rgn run`. Reject a smoke if its core.log contains
 `launchd startup failed`, even if child commands succeed.
 
 These checks do not attempt LAN access or trigger privacy prompts. A GUI Mac

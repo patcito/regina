@@ -44,6 +44,22 @@ VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
 OUT_DIR="${ROOT}/dist/${TAG}"
 mkdir -p "$OUT_DIR"
 
+# The version is written in several files (scripts/bump-version.sh sets them
+# all): the core, the app and the packages must all say this tag.
+check_versions() {
+  local want="${TAG#v}" bad=0 got f
+  for f in core/crates/herdr-core/Cargo.toml app/Cargo.toml; do
+    got="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT}/${f}" | head -1)"
+    [ "$got" = "$want" ] || { echo "${f} says ${got}, not ${want}" >&2; bad=1; }
+  done
+  for f in packaging/arch/regina-core/PKGBUILD packaging/arch/regina-app/PKGBUILD; do
+    got="$(sed -n 's/^pkgver=//p' "${ROOT}/${f}")"
+    [ "$got" = "$VERSION" ] || { echo "${f} says pkgver=${got}, not ${VERSION}" >&2; bad=1; }
+  done
+  [ "$bad" = 0 ] || { echo "error: run scripts/bump-version.sh ${want} first" >&2; exit 1; }
+}
+check_versions
+
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -112,6 +128,11 @@ echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl, CC=${MU
   "$bin" --version
   file "$bin" | grep -q 'static' || { file "$bin"; echo "herdr-core is not statically linked" >&2; exit 1; }
   sh scripts/package "$bin" "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
+  # The CLI's name and its old one ship as links beside herdr-core.
+  for name in rgn hc; do
+    tar -tvzf "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" "$name" | grep -q -- "-> herdr-core" \
+      || { echo "the core tarball has no $name -> herdr-core link" >&2; exit 1; }
+  done
 )
 
 echo "==> Building herdr-app (${TAG}, linux-x86_64)"

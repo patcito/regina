@@ -73,7 +73,7 @@ fn program(p: &ExecParams) -> Result<Vec<String>, RpcError> {
     }
 }
 
-/// The core's environment without hc's own marks, plus `extra`, plus its
+/// The core's environment without rgn's own marks, plus `extra`, plus its
 /// token; `PWD` is its folder as the caller named it (as for terminals).
 fn env(
     base: BTreeMap<String, String>,
