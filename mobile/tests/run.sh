@@ -4,7 +4,7 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, contract
+#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, client, netem, contract
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -30,9 +30,10 @@ expect() {
   no "$name: exit $status, wanted $want"; sed 's/^/      /' <<<"$out" | tail -8
 }
 
-wrap() { # safewrap from mobile/ when present, so cargo sees libs and crates
+wrap() { # in mobile/, under safewrap when present; the sandbox sees the whole
+  # repository (the mobile crates build on core/crates/regina-wire)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
-    (cd "$ROOT/mobile" && safewrap "$@")
+    (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
     (cd "$ROOT/mobile" && "$@")
   fi
@@ -160,6 +161,34 @@ FAKE
     no "upload --dry-run printed the token"
   else
     ok "upload --dry-run keeps the token out of its output"
+  fi
+fi
+
+if group client; then
+  # regina-wire (the shared wire format) and regina-client, the client's
+  # integration tests against a real herdr-core built from this checkout.
+  zig="${ZIG:-$(mise where zig@0.16.0 2>/dev/null)/zig}"
+  expect "herdr-core builds (the integration tests start it)" 0 "" -- \
+    wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
+  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 13 passed" -- \
+    wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
+  expect "regina-client: unit tests" 0 "test result: ok. 9 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port" 0 "test result: ok. 6 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
+  expect "regina-client vs an older core and a lossy UDP path" 0 "test result: ok. 2 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
+fi
+
+if group netem; then
+  # The same integration tests on a loopback with 40 +-10 ms delay and 8%
+  # loss (tc netem in an unprivileged network namespace: no root needed).
+  core_tests="$(ls -t "$ROOT"/mobile/crates/regina-client/target/debug/deps/core-* 2>/dev/null | grep -v '\.d$' | head -1)"
+  if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 6 passed" -- \
+      unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
+  else
+    echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
   fi
 fi
 
