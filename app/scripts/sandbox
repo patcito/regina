@@ -12,7 +12,7 @@
 #   scripts/sandbox move|click|drag|type|key|hold|release ...   fake input (window px, see sandbox-input.py)
 #   scripts/sandbox log           the window's log
 #   scripts/sandbox opened        links the window asked to open (logged, never opened)
-#   scripts/sandbox hc <args>     hc against the sandbox core
+#   scripts/sandbox rgn <args>     rgn against the sandbox core (hc: the same)
 #   scripts/sandbox down          stop everything and delete it
 #
 # HERDR_APP_SANDBOX=<name> runs a second one side by side. HERDR_APP_BIN runs
@@ -93,7 +93,7 @@ case ${1:-} in
   up | restart) stop_window; start_window ;;
   down)
     stop_window
-    hc server stop >/dev/null 2>&1 || true
+    herdr-core server stop >/dev/null 2>&1 || true
     if [[ -f $root/xpid ]]; then kill "$(cat "$root/xpid")" 2>/dev/null || true; fi
     rm -rf "$root"
     echo "sandbox $name is gone"
@@ -108,6 +108,7 @@ case ${1:-} in
   move | click | drag | type | key | hold | release | sequence) input "$@" ;;
   log) cat "$root/app.log" ;;
   opened) cat "$root/opened" 2>/dev/null || true ;;
-  hc) shift; exec hc "$@" ;;
+  # herdr-core: the CLI under the name every version has.
+  rgn | hc) shift; exec herdr-core "$@" ;;
   *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

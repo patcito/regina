@@ -1,12 +1,14 @@
-//! `hc update`: swap this hc for another build, keep the terminals running.
+//! `rgn update`: swap this build for another, keep the terminals running.
 
 use super::*;
 
-/// What a binary says it is (`hc 0.2.0`), if it is a working hc.
+/// What a binary says it is, as `hc 0.2.0` whatever name it answers to
+/// (`rgn 0.2.0` run as `rgn`), if it is a working core.
 pub(super) fn version_of(path: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new(path).arg("--version").stdin(std::process::Stdio::null()).output().ok()?;
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && v.starts_with("hc ")).then_some(v)
+    let v = String::from_utf8_lossy(&out.stdout);
+    let release = crate::release_of(&v).filter(|_| out.status.success())?;
+    Some(format!("{} {release}", crate::VERSION_PREFIX))
 }
 
 /// A release name for `--version`: `0.1.4` (it goes into a URL).
@@ -20,10 +22,10 @@ pub(super) fn release_version(s: &str) -> Result<String, String> {
     }
 }
 
-/// `hc 0.1.9` is older than `hc 0.2.0`; anything unparsed is not older.
+/// `hc 0.1.9` is older than `rgn 0.2.0`; anything unparsed is not older.
 pub(super) fn older(a: &str, b: &str) -> bool {
     let parts = |v: &str| -> Option<Vec<u64>> {
-        v.strip_prefix("hc ")?.split(['.', '-']).take(3).map(|p| p.parse().ok()).collect()
+        crate::release_of(v)?.split(['.', '-']).take(3).map(|p| p.parse().ok()).collect()
     };
     matches!((parts(a), parts(b)), (Some(a), Some(b)) if a < b)
 }
@@ -31,11 +33,11 @@ pub(super) fn older(a: &str, b: &str) -> bool {
 /// The installed binary can be current while a core started before it was
 /// replaced is still running. Do not start a core just to check its version.
 pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<Out, RpcError> {
-    let this = format!("hc {}", env!("CARGO_PKG_VERSION"));
+    let this = format!("{} {}", crate::VERSION_PREFIX, env!("CARGO_PKG_VERSION"));
     let mut out = Out { json: json!({"release": release, "now": this, "updated": false}), human };
     if let Some(stream) = client::connect_existing(paths) {
         let status = client::call(&stream, "server.status", json!({}))?;
-        if older(&format!("hc {}", status["version"].as_str().unwrap_or_default()), &this) {
+        if older(&format!("{} {}", crate::VERSION_PREFIX, status["version"].as_str().unwrap_or_default()), &this) {
             client::call(&stream, "server.restart", json!({}))?;
             wait_closed(&stream);
             let status = call(paths, "server.status", json!({}))?;
@@ -47,9 +49,9 @@ pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<
     Ok(out)
 }
 
-/// Swaps the binary this hc runs from for `from`, then restarts the core
+/// Swaps the binary this CLI runs from for `from`, then restarts the core
 /// the planned way: every terminal keeps running. One swap path, for people
-/// and for apps that bundle hc.
+/// and for apps that bundle the core.
 pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Result<Out, RpcError> {
     let source = crate::platform::update_source(from);
     let from = source.as_path();
@@ -70,12 +72,12 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
         };
         return Err(refused(format!("{shown} belongs to {manager}"), how));
     }
-    let was = format!("hc {}", env!("CARGO_PKG_VERSION"));
-    let now = version_of(from).ok_or_else(|| refused(format!("{} is not a working hc", from.display()), ""))?;
+    let was = format!("{} {}", crate::VERSION_PREFIX, env!("CARGO_PKG_VERSION"));
+    let now = version_of(from).ok_or_else(|| refused(format!("{} is not a working herdr-core", from.display()), ""))?;
     if older(&now, &was) && !force {
         return Err(refused(format!("{now} is older than this {was}"), "--force to go back anyway"));
     }
-    // Staged beside it, checked, then swapped in: never a half-written hc.
+    // Staged beside it, checked, then swapped in: never a half-written core.
     crate::platform::swap_in(from, &dest, |staged| version_of(staged).as_deref() == Some(now.as_str())).map_err(
         |e| match (e.kind(), crate::platform::bundle_update_hint()) {
             (std::io::ErrorKind::InvalidData, _) => refused(format!("the copy of {} does not run", from.display()), ""),
@@ -83,6 +85,8 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
             _ => RpcError::internal(format!("cannot replace {shown}: {e}")),
         },
     )?;
+    // Installed before the rename: give it the new name beside the old one.
+    crate::platform::link_cli_beside(&dest);
     let restarted = match client::connect_existing(paths) {
         Some(stream) => {
             client::call(&stream, "server.restart", json!({}))?;
@@ -93,7 +97,10 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
     };
     let status = call(paths, "server.status", json!({}))?;
     let human = format!(
-        "{shown}: {was} -> {now}; core running again (pid {}), terminals kept{}",
+        "{shown}: {} {} -> {}; core running again (pid {}), terminals kept{}",
+        crate::CLI,
+        crate::release_of(&was).unwrap_or(&was),
+        crate::release_of(&now).unwrap_or(&now),
         status["pid"],
         crate::platform::privacy_upgrade_notice(&dest)
     );

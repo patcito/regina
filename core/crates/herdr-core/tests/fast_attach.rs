@@ -264,7 +264,7 @@ fn a_viewer_too_far_behind_is_repainted_and_still_gets_its_history() {
     assert_eq!(v.history, want, "the history is still what was above the screen at attach");
 }
 
-/// `hc connect` to `remote` as the ssh transport, writing its PID so a test can cut the line.
+/// `rgn connect` to `remote` as the ssh transport, writing its PID so a test can cut the line.
 fn cuttable_ssh(local: &Session, remote: &Session) -> std::path::PathBuf {
     let ssh = local.root.join("cut-ssh");
     let pid = local.root.join("line-pid");

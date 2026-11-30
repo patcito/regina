@@ -108,32 +108,10 @@ pub enum BackendEvent {
         host: HostId,
         line: String,
     },
-    /// The client traded the host's one-time pairing secret for this
-    /// device's own token (regina-client's `pairing::redeem`, the core's
-    /// `pair.redeem`): the app keeps it in place of the secret, which the
-    /// core will not accept again.
-    TokenIssued {
-        host: HostId,
-        token: DeviceToken,
-    },
-}
-
-/// A device token in transit. Its `Debug` never shows the value, so an event
-/// printed for a log or a failed assertion leaks nothing.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DeviceToken(pub String);
-
-impl std::fmt::Debug for DeviceToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DeviceToken(<redacted>)")
-    }
 }
 
 pub trait Backend {
-    /// Starts dialling a paired host, refusing any certificate but
-    /// `cert_sha256`. A [`HostConfig::one_time`] host is first redeemed: its
-    /// secret is traded for a device token, reported as
-    /// [`BackendEvent::TokenIssued`].
+    /// Starts dialling a paired host, refusing any certificate but `cert_sha256`.
     fn connect(&mut self, host: &HostConfig, now_ms: f64);
     fn disconnect(&mut self, host: &str);
     /// Forgets a host entirely (it was removed from the app).

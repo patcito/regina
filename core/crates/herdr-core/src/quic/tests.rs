@@ -26,6 +26,12 @@ fn test_core(name: &str) -> (std::path::PathBuf, Arc<Core>) {
     (root, core)
 }
 
+#[test]
+fn direct_clients_speak_this_cores_generation() {
+    // Direct clients (the mobile app) send regina-wire's generation in hello.
+    assert_eq!(crate::api::GENERATION, regina_wire::GENERATION);
+}
+
 #[tokio::test]
 async fn framed_hello_selects_input_order_before_attach() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

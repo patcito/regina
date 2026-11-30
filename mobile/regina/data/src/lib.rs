@@ -15,12 +15,14 @@
 //!   the core hands the hosts to the mock or the real backend accordingly.
 
 use exact_data::storage;
-use exact_runner::{Answer, DataError, DataSource, Outcome, Store, Value};
+use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
 use regina_app::core::{AppCore, HomeQuery, PairError, PairOutcome};
-use regina_app::pairing::{self, ManualForm, PayloadParser, QueryParser};
+use regina_app::pairing::{self, ManualForm, PairingInfo, PayloadParser};
 use regina_app::screen::{paint_line, Screen};
 use regina_app::{keys, settings, themes, AppKind, Status};
 use serde_json::json;
+
+pub mod net;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
@@ -31,6 +33,64 @@ use shapes::{
     Row, Section, Span, Switcher, Term, Theme,
 };
 
+/// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
+/// parser, `regina_client::pairing::parse`: herdr-core's format and limits
+/// exactly (`rgn pair`), the version, the pin, the addresses and the token checked.
+pub struct WireParser;
+
+impl PayloadParser for WireParser {
+    fn parse(&self, payload: &str) -> Result<PairingInfo, String> {
+        let p = payload.trim();
+        // A deep link arrives as its path (`/pair?...`, Exact's url scheme rule).
+        let uri = match p.strip_prefix("/pair") {
+            Some(rest) => format!("{}{rest}", regina_client::pairing::SCHEME),
+            None => p.to_string(),
+        };
+        let code = regina_client::pairing::parse(&uri).map_err(|e| {
+            let m = e.message;
+            if m.is_empty() { "This is not a Regina pairing code.".into() } else { format!("This pairing code is refused: {m}.") }
+        })?;
+        let host = regina_client::pairing::host(&code);
+        let (address, port) = match pairing::split_host_port(&host.address)? {
+            (a, Some(port)) => (a, port),
+            _ => return Err("The pairing code's address has no port.".into()),
+        };
+        Ok(PairingInfo {
+            name: if code.name.trim().is_empty() { address.clone() } else { code.name.clone() },
+            address,
+            port,
+            cert_sha256: host.cert_pin,
+            token: host.token,
+            tcp_address: host.tcp_address.unwrap_or_default(),
+            core_id: host.core_id.unwrap_or_default(),
+        })
+    }
+}
+
+/// A libghostty-vt grid as net.contract's `Screen` record (net.rs's live terminals).
+pub fn grid_screen(grid: &regina_vt::Grid, engine: &str) -> shapes::Screen {
+    let lines = (0..grid.rows)
+        .map(|row| Line {
+            row: row as f64,
+            spans: grid
+                .runs(row)
+                .into_iter()
+                .map(|r| Span { col: r.col as f64, text: r.text, fg: r.fg.hex(), bg: r.bg.hex(), bold: r.bold, underline: r.underline })
+                .collect(),
+        })
+        .collect();
+    let (cursor_col, cursor_row) = grid.cursor.map_or((-1.0, -1.0), |(c, r)| (c as f64, r as f64));
+    shapes::Screen {
+        engine: engine.into(),
+        cols: grid.cols as f64,
+        rows: grid.rows as f64,
+        background: grid.bg.hex(),
+        cursor_col,
+        cursor_row,
+        lines,
+    }
+}
+
 const HOSTS_FILE: &str = "app:/data/hosts.json";
 const REPORT_FILE: &str = "app:/cache/regina-diagnostics.txt";
 const SECRET: &str = "regina-hosts";
@@ -40,6 +100,12 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (phase 1)");
 #[derive(Default)]
 pub struct Regina {
     core: AppCore,
+    /// The waker regina-client's network module (`net`) uses to ask the view again.
+    native: Native,
+    /// Lane A's network module (net.rs, net.contract): its own paired hosts and
+    /// live sources, started on the device at its first answer. The screens
+    /// use AppCore; joining the two host stores is the integration step.
+    net: Option<net::Net>,
     /// Replies held while the hosts file their request changed is written,
     /// by the request they answer (two writes may be out at once).
     pending: Vec<(String, Value)>,
@@ -230,7 +296,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
         }
         "parsePairing" => {
             let payload = text(args, 0);
-            match QueryParser.parse(&payload) {
+            match WireParser.parse(&payload) {
                 Ok(p) => Pairing {
                     ok: true,
                     error: String::new(),
@@ -240,7 +306,6 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                     port: p.port as f64,
                     fingerprint: pairing::display_fingerprint(&p.cert_sha256),
                     name: p.name,
-                    one_time: p.one_time,
                 }
                 .to_value(),
                 Err(e) => Pairing {
@@ -251,7 +316,6 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                     endpoint: String::new(),
                     fingerprint: String::new(),
                     name: String::new(),
-                    one_time: false,
                 }
                 .to_value(),
             }
@@ -492,7 +556,7 @@ impl Regina {
                         None => return Ok(Answer::Now(refused(c.first_error().unwrap_or("Check the form.")))),
                     }
                 } else {
-                    match QueryParser.parse(&text(args, 0)) {
+                    match WireParser.parse(&text(args, 0)) {
                         Ok(info) => (info, flag(args, 1), flag(args, 2)),
                         Err(e) => return Ok(Answer::Now(refused(e))),
                     }
@@ -643,12 +707,30 @@ fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     }
 }
 
+/// Network answers are the device's: the bake (on the build machine, with no
+/// paired host and no secret store) must not compile them into the plan.
+/// `REGINA_NET_ON_HOST=1` lets a desktop development run answer them too.
+fn net_answers_here() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("REGINA_NET_ON_HOST").is_some_and(|v| v == "1")
+}
+
 impl DataSource for Regina {
     fn grants(&self) -> &str {
-        "fs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications"
+        static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        GRANTS.get_or_init(|| format!("{}\n{}", "fs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications", net::Net::grants()))
+    }
+
+    fn native(&self) -> Option<Native> {
+        Some(self.native.clone())
     }
 
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
+        if net::SOURCES.contains(&source) {
+            return Err(DataError::DeferredAtBake {
+                message: format!("{source} is the network's, answered on the device"),
+                warning: false,
+            });
+        }
         if let Some(answer) = pure(source, args) {
             return answer;
         }
@@ -660,6 +742,13 @@ impl DataSource for Regina {
     }
 
     fn answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        if net::SOURCES.contains(&source) {
+            if !net_answers_here() {
+                return self.query(source, args).map(Answer::Now);
+            }
+            let native = self.native.clone();
+            return self.net.get_or_insert_with(|| net::Net::new(native)).answer(store, source, args);
+        }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);
         }
@@ -776,12 +865,12 @@ mod tests {
         assert_eq!(hits.len(), 1);
         let fp = regina_app::mock::MOCK_CERT;
         let check = r
-            .query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(fp), Value::str("t"), Value::str("")])
+            .query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(fp), Value::str("test-token-0123456789"), Value::str("")])
             .unwrap();
         assert_eq!(Check::from_value(&check).unwrap().ok, true);
         // No trust on first use: the form wants the fingerprint.
         let unpinned = Check::from_value(
-            &r.query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(""), Value::str("t"), Value::str("")])
+            &r.query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(""), Value::str("test-token-0123456789"), Value::str("")])
                 .unwrap(),
         )
         .unwrap();
@@ -792,5 +881,28 @@ mod tests {
         let home = Home::from_value(&r.query("home", &[Value::Number(0.0)]).unwrap()).unwrap();
         assert!(!home.ready);
         assert!(!r.core.loaded);
+    }
+
+    #[test]
+    fn pairing_codes_are_read_by_regina_clients_own_parser() {
+        let fp = regina_app::mock::MOCK_CERT;
+        let tok = "shared-test-token-0123456789";
+        let code = format!("regina://pair?v=1&n=Mini&id=c0ffee&q=mini.local%3A4433&t=mini.local%3A4434&pin={fp}&tok={tok}");
+        let p = WireParser.parse(&code).unwrap();
+        assert_eq!((p.address.as_str(), p.port, p.tcp_address.as_str()), ("mini.local", 4433, "mini.local:4434"));
+        assert_eq!((p.name.as_str(), p.core_id.as_str(), p.cert_sha256.as_str(), p.token.as_str()), ("Mini", "c0ffee", fp, tok));
+        // A deep link arrives as its path.
+        let link = WireParser.parse(&code.replacen("regina://pair", "/pair", 1)).unwrap();
+        assert_eq!(link, p);
+        // The core's refusals: a one-time secret, no pin, a short token.
+        assert!(WireParser.parse(&code.replacen("&tok=", "&s=", 1)).is_err());
+        assert!(WireParser.parse(&code.replacen(&format!("&pin={fp}"), "", 1)).is_err());
+        assert!(WireParser.parse(&code.replacen(tok, "short", 1)).is_err());
+        assert!(WireParser.parse("https://example.com").is_err());
+        // The parsePairing source shows no token.
+        let shown = Regina::default().query("parsePairing", &[Value::str(&code)]).unwrap();
+        assert!(!format!("{shown:?}").contains(tok));
+        // The dependency-free parser in regina-app agrees with it.
+        assert_eq!(pairing::parse_payload(&code).unwrap(), p);
     }
 }

@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::backend::{Attached, Backend, BackendError, BackendEvent, DeviceToken, Diagnostics, ServerInfo};
+use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, Terminal, TerminalKey, Transport, Workspace};
 use crate::screen::{Run, Screen};
 
@@ -292,19 +292,8 @@ impl MockBackend {
                     h.last_error = reason.clone();
                 }
                 self.events.push(BackendEvent::State { host: host.into(), state: state.clone() });
-                // A one-time pairing secret is redeemed on the first connection,
-                // as regina-client's `pairing::redeem` does: a device token comes back.
-                let issued = (state.is_connected() && h.config.one_time).then(|| {
-                    h.config.one_time = false;
-                    h.config.token = format!("demo-device-token-{host}");
-                    h.config.token.clone()
-                });
                 let label = state.label();
                 self.log(host, label);
-                if let Some(token) = issued {
-                    self.log(host, "redeemed the one-time pairing secret for this device's token");
-                    self.events.push(BackendEvent::TokenIssued { host: host.into(), token: DeviceToken(token) });
-                }
             }
         }
     }

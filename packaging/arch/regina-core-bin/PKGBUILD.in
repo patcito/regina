@@ -2,7 +2,7 @@
 pkgname=regina-core-bin
 pkgver=@@VERSION@@
 pkgrel=1
-pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / hc, prebuilt binary)"
+pkgdesc="Regina persistent terminal daemon and CLI (herdr-core / rgn, hc kept as an alias, prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/patcito/regina"
 license=('Apache-2.0')

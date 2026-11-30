@@ -8,6 +8,7 @@ use regina_app::pairing::{self, ManualForm};
 use regina_app::{AppKind, Status};
 
 const T0: f64 = 1_800_000_000_000.0; // an epoch ms, as the view passes it
+const TOKEN: &str = "shared-test-token-0123456789";
 
 fn demo() -> AppCore {
     let mut app = AppCore::default();
@@ -142,7 +143,7 @@ fn connection_failures_fallbacks_and_drops() {
     let mut app = AppCore::default();
     app.load(None, None);
     app.set_demo(true);
-    let form = |addr: &str| manual(addr, "t");
+    let form = |addr: &str| manual(addr, TOKEN);
     let PairOutcome::Added(dead) = app.pair(form("box.unreachable.example"), false).unwrap() else { panic!() };
     let PairOutcome::Added(tcp) = app.pair(form("office.udp-blocked.example"), false).unwrap() else { panic!() };
     app.tick(T0);
@@ -204,7 +205,7 @@ fn pairing_persists_pins_and_guards_changes() {
     app.set_demo(true);
     let info = pairing::validate(&ManualForm {
         address: "studio.local".into(),
-        token: "tok-1".into(),
+        token: "tok-1-0123456789abcdef".into(),
         name: "Studio".into(),
         fingerprint: format!("SHA256:{}", MOCK_CERT.to_uppercase()),
         ..Default::default()
@@ -220,31 +221,31 @@ fn pairing_persists_pins_and_guards_changes() {
     app.tick(T0 + 1_000.0);
     assert_eq!(app.host_rows()[0].state_kind, "online");
     // No trust on first use: a pairing without a pin is refused, whatever made it.
-    let unpinned = pairing::PairingInfo { cert_sha256: String::new(), ..manual("air.local", "t") };
+    let unpinned = pairing::PairingInfo { cert_sha256: String::new(), ..manual("air.local", TOKEN) };
     assert!(matches!(app.pair(unpinned, false), Err(PairError::Invalid(e)) if e.contains("fingerprint")));
-    let malformed = pairing::PairingInfo { cert_sha256: "XYZ".into(), ..manual("air.local", "t") };
+    let malformed = pairing::PairingInfo { cert_sha256: "XYZ".into(), ..manual("air.local", TOKEN) };
     assert!(matches!(app.pair(malformed, false), Err(PairError::Invalid(_))));
     assert_eq!(app.paired().len(), 1);
     // The files split secrets from the rest.
     let hosts = app.hosts_file();
     let secrets = app.secrets();
-    assert!(!hosts.contains("tok-1") && !hosts.contains(MOCK_CERT));
-    assert!(secrets.contains("tok-1") && secrets.contains(MOCK_CERT));
+    assert!(!hosts.contains("tok-1-0123456789abcdef") && !hosts.contains(MOCK_CERT));
+    assert!(secrets.contains("tok-1-0123456789abcdef") && secrets.contains(MOCK_CERT));
     // A relaunch reads both back.
     let mut again = AppCore::default();
     again.load(Some(&hosts), Some(&secrets));
     assert_eq!(again.paired().len(), 1);
-    assert_eq!(again.paired()[0].token, "tok-1");
+    assert_eq!(again.paired()[0].token, "tok-1-0123456789abcdef");
     assert_eq!(again.paired()[0].cert_sha256, MOCK_CERT);
     assert_eq!(again.host_rows()[0].trust, "pinned");
     // The next pairing never reuses an id.
-    let next = again.pair(manual("air.local", "t"), false).unwrap();
+    let next = again.pair(manual("air.local", TOKEN), false).unwrap();
     assert_eq!(next, PairOutcome::Added("h2".into()));
     // Same address with another certificate: refused unless replaced.
     let other = pairing::PairingInfo {
         cert_sha256: "ab".repeat(32),
         ..pairing::parse_payload(&format!(
-            "regina://pair?host=studio.local&port=4433&fp={}&token=tok-2",
+            "regina://pair?v=1&q=studio.local%3A4433&pin={}&tok=tok-2-0123456789abcdef",
             "ab".repeat(32)
         ))
         .unwrap()
@@ -254,7 +255,7 @@ fn pairing_persists_pins_and_guards_changes() {
         Err(PairError::PinChanged { host: "h1".into(), name: "Studio".into() })
     );
     assert_eq!(again.pair(other, true), Ok(PairOutcome::Updated("h1".into())));
-    assert_eq!(again.paired()[0].token, "tok-2");
+    assert_eq!(again.paired()[0].token, "tok-2-0123456789abcdef");
     assert_eq!(again.host_rows()[0].trust, "pinned");
     // Damaged files load what they can.
     let mut broken = AppCore::default();
@@ -268,7 +269,7 @@ fn a_changed_certificate_fails_the_connection() {
     app.load(None, None);
     app.set_demo(true);
     let info = pairing::parse_payload(&format!(
-        "regina://pair?host=lab.local&port=4433&fp={}&token=t&name=Lab",
+        "regina://pair?v=1&n=Lab&q=lab.local%3A4433&pin={}&tok={TOKEN}",
         "cd".repeat(32)
     ))
     .unwrap();
@@ -285,7 +286,7 @@ fn hosts_rename_reorder_and_remove() {
     let mut app = AppCore::default();
     app.load(None, None);
     for a in ["a.local", "b.local", "c.local"] {
-        app.pair(manual(a, "t"), false).unwrap();
+        app.pair(manual(a, TOKEN), false).unwrap();
     }
     assert_eq!(app.rename_host("h2", "  Bee "), Ok(()));
     assert!(app.rename_host("h2", " ").is_err());
@@ -361,7 +362,7 @@ fn the_diagnostics_report_never_holds_a_token() {
 fn without_a_transport_hosts_fail_saying_why() {
     let mut app = AppCore::default();
     app.load(None, None);
-    app.pair(manual("studio.local", "t"), false).unwrap();
+    app.pair(manual("studio.local", TOKEN), false).unwrap();
     app.tick(T0);
     let home = app.home(&HomeQuery::default());
     assert_eq!(home.banner_kind, "failed");
@@ -377,66 +378,30 @@ fn without_a_transport_hosts_fail_saying_why() {
 }
 
 #[test]
-fn an_expired_one_time_code_is_refused_before_dialling() {
-    let mut app = AppCore::default();
-    app.load(None, None);
-    app.tick(T0);
-    let fp = "ab".repeat(32);
-    // Expired a minute before T0.
-    let old = pairing::parse_payload(&format!(
-        "regina://pair?v=1&q=a.local%3A1&pin={fp}&s=x&exp={}",
-        (T0 / 1000.0) as u64 - 60
-    ))
-    .unwrap();
-    assert!(matches!(app.pair(old, false), Err(PairError::Invalid(e)) if e.contains("expired")));
-    let fresh = pairing::parse_payload(&format!(
-        "regina://pair?v=1&q=a.local%3A1&t=a.local%3A2&pin={fp}&s=x&exp={}",
-        (T0 / 1000.0) as u64 + 600
-    ))
-    .unwrap();
-    assert_eq!(app.pair(fresh, false), Ok(PairOutcome::Added("h1".into())));
-    assert_eq!(app.paired()[0].tcp_address, "a.local:2");
-    assert!(app.hosts_file().contains("a.local:2"), "the fallback address is kept");
-}
-
-#[test]
-fn a_one_time_secret_is_traded_for_the_devices_token_and_never_kept_after() {
+fn an_rgn_pair_code_keeps_its_fallback_and_core_id_and_its_token_only_as_a_secret() {
     let mut app = AppCore::default();
     app.load(None, None);
     app.set_demo(true);
     app.tick(T0);
     let code = pairing::parse_payload(&format!(
-        "regina://pair?v=1&n=Mini&id=c0ffee&q=mini.local%3A4433&pin={MOCK_CERT}&s=one-time-secret&exp={}",
-        (T0 / 1000.0) as u64 + 600
+        "regina://pair?v=1&n=Mini&id=c0ffee&q=mini.local%3A4433&t=mini.local%3A4434&pin={MOCK_CERT}&tok={TOKEN}"
     ))
     .unwrap();
     let PairOutcome::Added(id) = app.pair(code, false).unwrap() else { panic!() };
-    // Until the client redeems it, the secret is kept marked as one-time.
-    assert!(app.paired()[0].one_time);
-    assert_eq!(app.paired()[0].core_id, "c0ffee");
-    assert_eq!(app.host_rows().iter().find(|r| r.id == id).unwrap().trust, "redeeming");
-    let before = app.secrets();
-    assert!(before.contains("one-time-secret") && before.contains("\"one_time\":true"));
-    assert!(app.hosts_file().contains("c0ffee") && !app.hosts_file().contains("one-time-secret"));
-    app.secrets_dirty = false;
-    app.tick(T0 + 1_000.0); // dialled
-    assert!(app.paired()[0].one_time, "not before the core answered");
-    app.tick(T0 + 2_000.0); // connected
-    // Connected: the device's token replaces the secret, and is saved.
     let h = &app.paired()[0];
-    assert!(!h.one_time);
-    assert_eq!(h.token, format!("demo-device-token-{id}"));
-    assert!(app.secrets_dirty, "the device token must be written to the secret store");
-    let after = app.secrets();
-    assert!(!after.contains("one-time-secret"), "the spent secret is dropped");
-    assert!(after.contains("demo-device-token-h1"));
-    assert_eq!(app.host_rows().iter().find(|r| r.id == id).unwrap().trust, "pinned");
-    assert!(!app.logs().iter().any(|l| l.contains("demo-device-token")), "no token in the log");
-    // A relaunch dials with the device token, not the secret.
+    assert_eq!((h.core_id.as_str(), h.tcp_address.as_str(), h.token.as_str()), ("c0ffee", "mini.local:4434", TOKEN));
+    let (hosts, secrets) = (app.hosts_file(), app.secrets());
+    assert!(hosts.contains("c0ffee") && hosts.contains("mini.local:4434"));
+    assert!(!hosts.contains(TOKEN) && secrets.contains(TOKEN));
+    app.tick(T0 + 1_000.0);
+    app.tick(T0 + 2_000.0);
+    assert_eq!(app.host_rows().iter().find(|r| r.id == id).unwrap().state_kind, "online");
+    assert!(!app.logs().iter().any(|l| l.contains(TOKEN)), "no token in the log");
+    assert!(!format!("{:?}", app.paired()).contains(TOKEN), "nor in a printed host");
+    // A relaunch keeps all of it.
     let mut again = AppCore::default();
-    again.load(Some(&app.hosts_file()), Some(&after));
-    assert!(!again.paired()[0].one_time);
-    assert_eq!(again.paired()[0].core_id, "c0ffee");
+    again.load(Some(&hosts), Some(&secrets));
+    assert_eq!(again.paired()[0], app.paired()[0]);
 }
 
 #[test]

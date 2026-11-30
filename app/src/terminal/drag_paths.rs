@@ -21,7 +21,7 @@ pub(super) fn same_machine(paths: &DraggedPaths, target: &str) -> Result<bool, &
     match paths.on.as_deref() {
         None => Ok(false),
         Some(source) if target.split_once('/').map(|(machine, _)| machine) == Some(source) => Ok(true),
-        Some(_) => Err("Drop these files into a terminal on their own machine, or on this computer to download them. Copying between two other machines is hc cp's job (hc cp a:/path b:/path)."),
+        Some(_) => Err("Drop these files into a terminal on their own machine, or on this computer to download them. Copying between two other machines is rgn cp's job (rgn cp a:/path b:/path)."),
     }
 }
 

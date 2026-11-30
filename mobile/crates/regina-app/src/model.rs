@@ -38,8 +38,9 @@ impl TerminalKey {
     }
 }
 
-/// What a paired host needs to be dialled: the pairing record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// What a paired host needs to be dialled: the pairing record. Its `Debug`
+/// never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HostConfig {
     pub id: HostId,
     pub name: String,
@@ -49,21 +50,31 @@ pub struct HostConfig {
     /// Lowercase hex SHA-256 of the core's certificate. Always set: herdr-core
     /// and regina-client pin the certificate on every dial (no trust on first use).
     pub cert_sha256: String,
-    /// The bearer token (`quic_auth_token` or a per-client key), or, while
-    /// [`HostConfig::one_time`], the pairing code's one-time secret.
+    /// The bearer token: the core's `quic_auth_token`, as `rgn pair`'s code
+    /// (`tok=`) carries it or as typed. Kept only in the secret store.
     pub token: String,
     /// The pinned TLS-over-TCP fallback `host:port`, when the core has one.
     #[serde(default)]
     pub tcp_address: String,
-    /// `token` is a one-time pairing secret (`rgn pair`'s `s=`) that the
-    /// client trades for this device's own token (`pair.redeem`) on its first
-    /// dial; [`crate::backend::BackendEvent::TokenIssued`] replaces it.
-    #[serde(default)]
-    pub one_time: bool,
     /// The core's permanent id from the pairing code (empty: not named), so a
     /// different core answering at the address is refused.
     #[serde(default)]
     pub core_id: String,
+}
+
+impl std::fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("cert_sha256", &self.cert_sha256)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("tcp_address", &self.tcp_address)
+            .field("core_id", &self.core_id)
+            .finish()
+    }
 }
 
 impl HostConfig {
@@ -528,5 +539,8 @@ mod tests {
         assert_eq!(c.endpoint(), "studio.local:4433");
         c.address = "fe80::1".into();
         assert_eq!(c.endpoint(), "[fe80::1]:4433");
+        c.token = "a-secret-token-value".into();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("a-secret-token-value") && shown.contains("<20 bytes>"), "{shown}");
     }
 }

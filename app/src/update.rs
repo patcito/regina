@@ -4,11 +4,16 @@
 //! machine, checks its sha256 and unpacks it next to itself (`<install>.new`).
 //! The frame then shows "Restart"; the swap happens on restart or the next
 //! quit, or before opening the next window after a crash. The first start
-//! after a swap runs `hc update` for the core.
+//! after a swap runs `rgn update` for the core.
 //!
-//! A build from source never updates: only `scripts/package` (the release
-//! builds) sets `HERDR_APP_RELEASE`. `scripts/install-macos` makes a
-//! Herdr.app too, so the install's shape alone can't tell.
+//! Regina checks only when `HERDR_RELEASES_URL` names a release service.
+//! Regina is a fork: releases.herdr.dev, where upstream Herdr's builds look,
+//! holds upstream's app and core, never Regina's, and taking an "update"
+//! from there would replace Regina with upstream Herdr (its version numbers
+//! say nothing about which is newer). So a release build (`scripts/package`
+//! and the packages set `HERDR_APP_RELEASE`) does not look there: Regina
+//! updates through its packages (AUR, GitHub releases). A build from source
+//! never updates either.
 //!
 //! The core is checked on the same clock (`core/latest.json`): a newer core
 //! of the same generation is offered (also applied after an app update), unless
@@ -69,8 +74,14 @@ fn target() -> String {
     format!("{os}-{}", std::env::consts::ARCH)
 }
 
-fn releases() -> String {
-    std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://releases.herdr.dev".into())
+/// The release service to check, if any: only one named in
+/// `HERDR_RELEASES_URL`, never upstream Herdr's by default (see the top).
+fn releases() -> Option<String> {
+    std::env::var("HERDR_RELEASES_URL").ok().filter(|url| !url.trim().is_empty())
+}
+
+fn no_service() -> String {
+    "no release service: Regina updates through its packages".into()
 }
 
 /// The version downloaded and waiting for a restart.
@@ -119,19 +130,26 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
     }
 }
 
+/// An installed app checks itself, only against a release service named on purpose.
 fn checks_app() -> Option<PathBuf> {
-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
+    root().filter(|_| releases().is_some())
 }
 
-/// A release build checks the core; a source build only when pointed at a test release server.
+/// The core is checked only against a release service named on purpose.
 fn checks_core() -> bool {
-    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
+    releases().is_some()
 }
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
     serde_json::json!({
-        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some() },
+        "app": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "ready": ready(),
+            "updates": checks_app().is_some(),
+            // A release build that leaves its updates to its package (see the top).
+            "packaged": option_env!("HERDR_APP_RELEASE").is_some(),
+        },
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
         "checked": *CHECKED.lock().unwrap(),
@@ -219,7 +237,7 @@ struct CoreRelease {
 }
 
 fn latest_core() -> Result<CoreRelease, String> {
-    let text = curl_text(&format!("{}/core/latest.json", releases()))?;
+    let text = curl_text(&format!("{}/core/latest.json", releases().ok_or_else(no_service)?))?;
     serde_json::from_str(&text).map_err(|e| format!("core/latest.json: {e}"))
 }
 
@@ -233,7 +251,7 @@ fn after_update_target<'a>(have: &str, latest: Option<&'a CoreRelease>, generati
     })
 }
 
-/// `hc update` (terminals keep running; the app reconnects when the core restarts).
+/// `rgn update` (terminals keep running; the app reconnects when the core restarts).
 pub fn update_core() {
     {
         let mut c = CORE.lock().unwrap();
@@ -249,7 +267,7 @@ pub fn update_core() {
         c.updating = false;
         match result {
             Ok(now) => {
-                c.version = Some(now.trim_start_matches("hc ").to_owned());
+                c.version = Some(crate::core_bin::bare_version(&now).to_owned());
                 c.ready = None;
                 crate::telemetry::count("core_update_ok");
             }
@@ -263,7 +281,7 @@ pub fn update_core() {
 
 /// Downloads the latest release if it's newer. Ok(Some): a version is ready.
 fn check(root: &Path) -> Result<Option<String>, String> {
-    check_from(root, &releases())
+    check_from(root, &releases().ok_or_else(no_service)?)
 }
 
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
@@ -584,7 +602,7 @@ fn marker() -> PathBuf {
 }
 
 /// The first start after an app update brings the core to the latest release
-/// of this app's generation (`hc update --version`, terminals kept). If the
+/// of this app's generation (`rgn update --version`, terminals kept). If the
 /// release check fails or offers another generation, keep the minimum pin.
 /// Cores before 0.1.5 lack `--version`: they keep their same-generation update
 /// path. A core a package manager owns is left alone.
@@ -599,7 +617,7 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
         let have = crate::core_bin::version(&crate::core_bin::path()).unwrap_or_default();
         CORE.lock().unwrap().updating = true;
         let latest = latest_core().map_err(|e| tracing::warn!("core release check after app update: {e}")).ok();
-        let target = after_update_target(have.trim_start_matches("hc "), latest.as_ref(), crate::hc::GENERATION, crate::hc::core_min());
+        let target = after_update_target(crate::core_bin::bare_version(&have), latest.as_ref(), crate::hc::GENERATION, crate::hc::core_min());
         let result = crate::core_bin::update_to(target);
         let mut core = CORE.lock().unwrap();
         core.updating = false;
@@ -609,7 +627,7 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
                     let _ = std::fs::remove_dir_all(beside(&root, ".old"));
                 }
                 tracing::info!("herdr-core is {now}");
-                core.version = Some(now.trim_start_matches("hc ").to_owned());
+                core.version = Some(crate::core_bin::bare_version(&now).to_owned());
                 core.error = None;
             }
             Err(e) => {
@@ -624,7 +642,7 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
     match status {
         Ok(status) => {
             let text = |key: &str| status[key].as_str().map(str::to_owned);
-            set_core(text("version").map(|v| v.trim_start_matches("hc ").to_owned()), text("installed_by"));
+            set_core(text("version").map(|v| crate::core_bin::bare_version(&v).to_owned()), text("installed_by"));
             core().managed.is_some()
         }
         Err(e) => {
@@ -637,6 +655,20 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// releases.herdr.dev serves upstream Herdr: a Regina build, a release
+    /// one (`HERDR_APP_RELEASE=1 cargo test`) included, never checks it on
+    /// its own, for the app or the core.
+    #[test]
+    fn nothing_is_checked_unless_a_release_service_is_named() {
+        if std::env::var_os("HERDR_RELEASES_URL").is_some() {
+            return;
+        }
+        assert_eq!(releases(), None);
+        assert!(!checks_core());
+        assert!(checks_app().is_none());
+        assert_eq!(latest_core().err(), Some(no_service()));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -826,7 +858,7 @@ mod tests {
     #[ignore = "downloads the current release; runs real codesign on isolated bundles"]
     fn macos_unpack_preserves_release_signature_and_prepares_dev_builds() {
         let version = env!("CARGO_PKG_VERSION");
-        let manifest: serde_json::Value = serde_json::from_str(&curl_text(&format!("{}/app/{version}/manifest.json", releases())).unwrap()).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&curl_text(&format!("{}/app/{version}/manifest.json", releases().unwrap_or_else(|| "https://releases.herdr.dev".into()))).unwrap()).unwrap();
         let work = std::env::temp_dir().join(format!("herdr-signature-test-{}", std::process::id()));
         let signed = work.join("signed");
         let reference = work.join("reference");

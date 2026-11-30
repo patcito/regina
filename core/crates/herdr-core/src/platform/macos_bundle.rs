@@ -238,12 +238,14 @@ pub fn install(source: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io:
     let mut entries = Vec::new();
     if bundle(dest).is_none() {
         entries.push(dest.to_path_buf());
-        let hc = dest.with_file_name("hc");
-        let ours = hc.canonicalize().ok().is_some_and(|p| dest.canonicalize().ok().as_ref() == Some(&p));
-        let on_path =
-            std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("hc").exists()));
-        if ours || (hc.symlink_metadata().is_err() && !on_path) {
-            entries.push(hc);
+        for name in super::CLI_NAMES {
+            let link = dest.with_file_name(name);
+            let ours = link.canonicalize().ok().is_some_and(|p| dest.canonicalize().ok().as_ref() == Some(&p));
+            let on_path =
+                std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).exists()));
+            if ours || (link.symlink_metadata().is_err() && !on_path) {
+                entries.push(link);
+            }
         }
     } else if dest != active.join(EXECUTABLE) {
         // Aliases to active survive swaps; only migrate aliases from older layouts.
@@ -255,7 +257,7 @@ pub fn install(source: &Path, dest: &Path, works: impl Fn(&Path) -> bool) -> io:
             dirs.extend(std::env::split_paths(&path));
         }
         for dir in dirs {
-            for name in ["herdr-core", "hc"] {
+            for name in ["herdr-core", crate::CLI, crate::LEGACY_CLI] {
                 let entry = dir.join(name);
                 if entry.is_symlink() && entry.canonicalize().ok().as_deref() == Some(dest) && !entries.contains(&entry)
                 {
@@ -337,7 +339,7 @@ pub fn installer_startup() -> bool {
         Err(io::Error::other("expected source executable and destination entry point"))
     };
     if let Err(error) = result {
-        eprintln!("hc: bundle install failed: {error}");
+        eprintln!("rgn: bundle install failed: {error}");
         std::process::exit(1);
     }
     std::process::exit(0)
@@ -363,7 +365,7 @@ fn legacy_notice_once(state: &Path, out: &mut impl std::io::Write) {
     if super::private_dir(state).is_ok()
         && std::fs::OpenOptions::new().write(true).create_new(true).open(state.join("bundle-upgrade-notice")).is_ok()
     {
-        let _ = writeln!(out, "hc: run hc update to finish installing Herdr Core");
+        let _ = writeln!(out, "rgn: run rgn update to finish installing Herdr Core");
     }
 }
 
@@ -381,7 +383,7 @@ mod tests {
         let mut out = Vec::new();
         legacy_notice_once(&state, &mut out);
         legacy_notice_once(&state, &mut out);
-        assert_eq!(out, b"hc: run hc update to finish installing Herdr Core\n");
+        assert_eq!(out, b"rgn: run rgn update to finish installing Herdr Core\n");
         assert!(state.join("bundle-upgrade-notice").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -396,7 +398,7 @@ mod tests {
             "/bin/herdr-core",
             "/x.app/Contents/MacOS/herdr-core",
             "/x/Contents/MacOS/herdr-core",
-            "/Herdr Core.app/Contents/MacOS/hc",
+            "/Herdr Core.app/Contents/MacOS/rgn",
         ] {
             assert!(bundle(Path::new(path)).is_none(), "{path}");
         }

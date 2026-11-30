@@ -22,6 +22,19 @@ use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, Camera
 use showNotification, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
 use TerminalCanvas, Span, Line from "./terminal.contract"
 
+use NetState, NetHost, NetWorkspace, NetSession, NetReply from "./net.contract"
+
+// net.rs's live terminal record (reginaScreen): Lane A's network module stays
+// compiled and answerable beside AppCore until the integration step joins them.
+shape Screen
+  engine: string
+  cols: number
+  rows: number
+  background: string
+  cursorCol: number
+  cursorRow: number
+  lines: Line[]
+
 routes nav
   home "/"
     terminal "/terminal/:id"
@@ -193,7 +206,6 @@ shape Pairing
   endpoint: string
   fingerprint: string
   name: string
-  oneTime: bool
 
 shape Reply
   ok: bool
@@ -1151,7 +1163,7 @@ component Regina
                   row
                     text h.fingerprint font-family="ui-monospace, monospace" font="-exact-footnote" white-space="pre-wrap" flex=1 testId="hostdetail-fingerprint"
                   footer
-                    text (h.trust == "redeeming" ? "Pinned when paired. The pairing code's one-time secret is traded for this device's own token on the first connection." : "Pinned when paired: a host presenting any other certificate is refused.") testId="hostdetail-trust"
+                    text "Pinned when paired: a host presenting any other certificate is refused." testId="hostdetail-trust"
                 if not h.demo
                   section
                     button press=startHostRename(h.id, h.name) testId="hostdetail-rename"
@@ -1392,10 +1404,7 @@ component PairingSummary
         section
           DiagRow(label="Name", value=p.name, id=`${prefix}-name`)
           DiagRow(label="Address", value=p.endpoint, id=`${prefix}-endpoint`)
-          if p.oneTime
-            DiagRow(label="Token", value="One-time pairing secret", id=`${prefix}-token`)
-          else
-            DiagRow(label="Token", value="Included", id=`${prefix}-token`)
+          DiagRow(label="Token", value="Included, kept in the secret store", id=`${prefix}-token`)
         section
           header
             text "Certificate"

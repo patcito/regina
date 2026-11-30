@@ -4,7 +4,7 @@
     scripts/bench.py [--bin target/release/herdr-app] [--seconds 20] [--sample]
 
 Runs the app on its own temporary home and core session, so nothing of yours
-is touched; prints the artifact folder and keeps it after cleanup. Requires hc
+is touched; prints the artifact folder and keeps it after cleanup. Requires rgn
 on PATH and the Python running this script. Every scenario set uses only Python
 fixture programs. The window must stay
 visible while it runs (hidden windows aren't drawn, which flatters the
@@ -234,7 +234,7 @@ def rss_mb(pid):
 
 
 def core_pids():
-    out = subprocess.run(["hc", "server", "status", "--json"], env=env(), capture_output=True, text=True).stdout
+    out = subprocess.run(["rgn", "server", "status", "--json"], env=env(), capture_output=True, text=True).stdout
     s = json.loads(out or "{}")
     holders = [h["pid"] for h in s.get("holders", [])]
     return s.get("pid"), holders
@@ -243,9 +243,9 @@ def core_pids():
 def end_terminals():
     """Every terminal of the bench's core: they outlive `server stop` (their
     holder keeps them), and runs piling up end in too many open files."""
-    out = subprocess.run(["hc", "ls", "--json"], env=env(), capture_output=True, text=True).stdout
+    out = subprocess.run(["rgn", "ls", "--json"], env=env(), capture_output=True, text=True).stdout
     for t in json.loads(out or "{}").get("terminals", []):
-        subprocess.run(["hc", "kill", t["address"]], env=env(), capture_output=True)
+        subprocess.run(["rgn", "kill", t["address"]], env=env(), capture_output=True)
 
 
 def frames_since(offset):
@@ -360,7 +360,7 @@ def main():
     app = awake = None
     rows = []
     try:
-        core = subprocess.run(["hc", "server", "start"], env=env(), capture_output=True, text=True)
+        core = subprocess.run(["rgn", "server", "start"], env=env(), capture_output=True, text=True)
         if core.returncode:
             sys.exit(f"bench: core startup failed: {core.stdout}{core.stderr}")
         app = subprocess.Popen([bin], env=env(), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -435,7 +435,7 @@ def main():
             awake.terminate()
             awake.wait()
         end_terminals()
-        subprocess.run(["hc", "server", "stop"], env=env(), capture_output=True)
+        subprocess.run(["rgn", "server", "stop"], env=env(), capture_output=True)
         print(f"results: {ROOT}/results.json", flush=True)
 
 

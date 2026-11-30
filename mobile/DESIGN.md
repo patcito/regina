@@ -102,7 +102,7 @@ use) and the scanner (the back camera in a rounded viewfinder; a scanned
 code shows its name, address and fingerprint to confirm before it is kept). A
 `regina://pair?…` link opens the same confirmation. Pairing an address
 again with another certificate asks before replacing it. The code is
-regina-client's format (also a short-lived secret in place of the token).
+`rgn pair`'s format, carrying the core's token, read by regina-client's parser.
 Hosts are managed in Settings › Remote Hosts: rename, move up and down,
 connect or disconnect, the pinned fingerprint and how it was pinned, remove.
 

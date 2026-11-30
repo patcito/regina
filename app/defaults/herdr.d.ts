@@ -13,7 +13,10 @@ export interface ExecResult {
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number }): Promise<ExecResult>;
 
-/** Runs `hc` (herdr-core) with the given arguments. Add "--json" for machine output. */
+/** Runs `rgn` (herdr-core) with the given arguments. Add "--json" for machine output. */
+export function rgn(args: string[]): Promise<ExecResult>;
+
+/** The same as `rgn`, under the name it had before 0.1.27; kept for mods written then. */
 export function hc(args: string[]): Promise<ExecResult>;
 
 /** The user's home directory. */
@@ -112,7 +115,7 @@ export interface TabInfo {
   /** Someone named it (tab.rename, tab.new {name}). */
   named: boolean;
   /** Its name is automatic: "New session - <when>" (made at home, while it stays there) or the
-   *  name the core gave its first terminal (`hc run --auto-name`, `hc rename`). */
+   *  name the core gave its first terminal (`rgn run --auto-name`, `rgn rename`). */
   session: boolean;
   /** The one its space shows. */
   active: boolean;
@@ -143,7 +146,7 @@ export interface SpaceInfo {
   named: boolean;
   /** Where its new terminals start (on its machine; empty: that machine's home). */
   folder: string;
-  /** The machine it lives on (`hc machine ls`), null for this one. */
+  /** The machine it lives on (`rgn machine ls`), null for this one. */
   machine: string | null;
   /** The git branch of the terminal it shows first, if any. */
   branch: string | null;
@@ -255,7 +258,7 @@ export function panes(): PaneInfo[];
  *  Without a supplied order, navigation uses model order. */
 export function setAgentOrder(addresses: string[]): null;
 
-/** Every core terminal as `hc ls --json` describes it (address, argv, name, template, parent,
+/** Every core terminal as `rgn ls --json` describes it (address, argv, name, template, parent,
  *  labels, state, ...), with `status` as a plain word, the agent's report in `report`, and
  *  `program` (see Program). Parent addresses use the same machine names as `address`;
  *  parents on this computer use bare terminal IDs. Parents that cannot be mapped

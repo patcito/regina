@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 pub const VAR: &str = "HC_SCOPE";
-/// Marks hc's own cores and holders: never swept, nor anything beneath them
+/// Marks rgn's own cores and holders: never swept, nor anything beneath them
 /// (a terminal may start another session's core, which is not its own).
 pub const RUNTIME: &str = "HC_RUNTIME";
 /// One terminal's processes, to look for: its cleanup tokens and its root pid.
@@ -19,7 +19,7 @@ pub fn token() -> String {
 }
 
 /// The oldest a process carrying one of `tokens` can be (`now()`'s clock); 0
-/// when one has no stamp (made by an older hc).
+/// when one has no stamp (made by an older rgn).
 #[cfg(unix)]
 fn oldest(tokens: &[String]) -> u64 {
     let stamp = |t: &String| t.split_once('-').and_then(|(s, _)| s.parse::<u64>().ok());
@@ -105,7 +105,7 @@ pub fn sweep(tokens: &[String]) {
     }
 }
 
-/// Live processes (zombies, us and hc's own processes excluded) whose
+/// Live processes (zombies, us and rgn's own processes excluded) whose
 /// environment holds `HC_SCOPE=<one of tokens>`, plus their descendants:
 /// macOS hides the environment of its own binaries (an agent's `/bin/bash`
 /// tool shell), but not their parents.

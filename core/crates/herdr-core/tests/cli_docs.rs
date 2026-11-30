@@ -16,8 +16,8 @@ fn read_help(words: &[&str]) -> String {
     String::from_utf8(output.stdout)
         .unwrap()
         .replace("\r\n", "\n")
-        .replace("Usage: herdr-core.exe", "Usage: hc")
-        .replace("Usage: herdr-core", "Usage: hc")
+        .replace("Usage: herdr-core.exe", "Usage: rgn")
+        .replace("Usage: herdr-core", "Usage: rgn")
 }
 
 fn reference() -> Reference {
@@ -61,7 +61,7 @@ fn render(reference: &Reference) -> String {
          [Start here](../README.md) for a short tour.\n",
     );
     for (path, help) in reference {
-        let title = format!("hc {path}").trim().to_owned();
+        let title = format!("{} {path}", herdr_core::CLI).trim().to_owned();
         let help = if path.is_empty() { read_help(&["--help"]) } else { help.clone() };
         doc.push_str(&format!("\n## {title}\n\n```text\n{help}```\n"));
     }
@@ -74,7 +74,7 @@ fn check_span(span: &str, reference: &Reference) -> Result<(), String> {
         span.split(['\'', '"']).enumerate().map(|(i, s)| if i % 2 == 0 { s } else { "_" }).collect::<Vec<_>>().join("");
     let tokens: Vec<_> = unquoted.split_whitespace().collect();
     let start = tokens.iter().enumerate().position(|(i, w)| {
-        *w == "hc" && (tokens[..i].iter().all(|w| w.contains('=')) || i > 0 && tokens[i - 1] == "|")
+        *w == herdr_core::CLI && (tokens[..i].iter().all(|w| w.contains('=')) || i > 0 && tokens[i - 1] == "|")
     });
     if start.is_none() && !tokens.first().is_some_and(|w| w.starts_with("--") && *w != "---") {
         return Ok(());
@@ -170,30 +170,30 @@ fn help_reference_and_examples_are_current() {
 fn checker_catches_drift_without_treating_program_arguments_as_hc_flags() {
     let reference = reference();
     for good in [
-        "hc machine add --via 'ssh -p 2222 host' --name box",
-        "hc run --bg pi --provider whatever",
-        "hc exec --on box git diff --stat",
-        "hc file read --on box /srv/app/a.rs --limit 10",
-        "hc send review 'check hc nonsense --not-an-hc-flag'",
+        "rgn machine add --via 'ssh -p 2222 host' --name box",
+        "rgn run --bg pi --provider whatever",
+        "rgn exec --on box git diff --stat",
+        "rgn file read --on box /srv/app/a.rs --limit 10",
+        "rgn send review 'check rgn nonsense --not-an-hc-flag'",
         "--via",
         "--old X --new Y",
-        "HC_SESSION=scratch hc ls",
-        "printf hello | hc exec -i cat",
+        "HC_SESSION=scratch rgn ls",
+        "printf hello | rgn exec -i cat",
     ] {
         assert!(check_span(good, &reference).is_ok(), "{good}");
     }
     for bad in [
-        "hc made-up",
-        "hc machine nope",
-        "hc run --bgg pi",
-        "hc ls --via box",
-        "hc --agent-help",
+        "rgn made-up",
+        "rgn machine nope",
+        "rgn run --bgg pi",
+        "rgn ls --via box",
+        "rgn --agent-help",
         "--agent-help",
         "--old X --typo Y",
     ] {
         assert!(check_span(bad, &reference).is_err(), "{bad}");
     }
-    let errors = check_markdown("README.md", "prose hc nonsense\n`hc nope`\n```sh\nhc ls --oops\n```", &reference);
+    let errors = check_markdown("README.md", "prose rgn nonsense\n`rgn nope`\n```sh\nrgn ls --oops\n```", &reference);
     assert_eq!(errors.len(), 2);
     assert!(errors[0].starts_with("README.md:2:"));
     assert!(errors[1].starts_with("README.md:4:"));

@@ -111,7 +111,7 @@ pub(crate) fn helper(path: &Path, first: bool) -> i32 {
     {
         return code;
     }
-    eprintln!("hc: could not resume the program");
+    eprintln!("rgn: could not resume the program");
     if !first {
         return 1;
     }

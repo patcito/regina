@@ -105,8 +105,7 @@ pub struct HostRow {
     pub name: String,
     pub endpoint: String,
     pub fingerprint: String,
-    /// `pinned` (the device's token is kept), or `redeeming` (the pairing
-    /// code's one-time secret is kept until the client trades it for a token).
+    /// `pinned`: every paired host has its certificate pinned (no trust on first use).
     pub trust: String,
     pub state_kind: String,
     pub state_label: String,
@@ -192,9 +191,6 @@ struct HostEntry {
 struct HostSecret {
     token: String,
     cert: String,
-    /// `token` is still the pairing code's one-time secret.
-    #[serde(default)]
-    one_time: bool,
 }
 
 /// A pairing's outcome.
@@ -296,7 +292,6 @@ impl AppCore {
                     cert_sha256: s.cert,
                     token: s.token,
                     tcp_address: h.tcp_address,
-                    one_time: s.one_time,
                     core_id: h.core_id,
                 }
             })
@@ -332,12 +327,7 @@ impl AppCore {
         let map: BTreeMap<&str, HostSecret> = self
             .hosts
             .iter()
-            .map(|h| {
-                (
-                    h.id.as_str(),
-                    HostSecret { token: h.token.clone(), cert: h.cert_sha256.clone(), one_time: h.one_time },
-                )
-            })
+            .map(|h| (h.id.as_str(), HostSecret { token: h.token.clone(), cert: h.cert_sha256.clone() }))
             .collect();
         serde_json::to_string(&map).expect("serializable")
     }
@@ -405,12 +395,6 @@ impl AppCore {
         if pairing::normalize_fingerprint(&info.cert_sha256).map_or(true, |f| f.is_empty() || f != info.cert_sha256) {
             return Err(PairError::Invalid("The pairing has no valid certificate fingerprint.".into()));
         }
-        // A one-time code past its expiry would be refused by the core: say so now.
-        if info.one_time && info.expires_at > 0 && self.now > 0.0 && (info.expires_at as f64) * 1000.0 < self.now {
-            return Err(PairError::Invalid(
-                "This pairing code has expired. Show a new one on the host (`rgn pair`).".into(),
-            ));
-        }
         let same =
             self.hosts.iter().position(|h| h.address.eq_ignore_ascii_case(info.address.trim()) && h.port == info.port);
         if let Some(i) = same {
@@ -427,7 +411,6 @@ impl AppCore {
                 h.tcp_address = info.tcp_address;
             }
             h.token = info.token.trim().to_string();
-            h.one_time = info.one_time;
             if !info.core_id.is_empty() {
                 h.core_id = info.core_id;
             }
@@ -451,7 +434,6 @@ impl AppCore {
             cert_sha256: info.cert_sha256,
             token: info.token.trim().to_string(),
             tcp_address: info.tcp_address,
-            one_time: info.one_time,
             core_id: info.core_id,
         };
         self.log(format!("paired {} as {}", config.endpoint(), config.name));
@@ -578,22 +560,9 @@ impl AppCore {
                     }
                 }
                 BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),
-                BackendEvent::TokenIssued { host, token } => self.keep_device_token(&host, token.0),
                 _ => {}
             }
         }
-    }
-
-    /// The one-time secret was redeemed: keep the device's token in its place.
-    fn keep_device_token(&mut self, host: &str, token: String) {
-        let Some(h) = self.hosts.iter_mut().find(|h| h.id == host) else { return };
-        if token.trim().is_empty() {
-            return;
-        }
-        h.token = token;
-        h.one_time = false;
-        self.secrets_dirty = true;
-        self.log(format!("{host}: paired; this device's own token replaces the one-time secret"));
     }
 
     fn raise(&mut self, key: &TerminalKey, to: Status) {
@@ -769,7 +738,7 @@ impl AppCore {
                     name: h.name.clone(),
                     endpoint: h.endpoint(),
                     fingerprint: pairing::display_fingerprint(&h.cert_sha256),
-                    trust: if h.one_time { "redeeming".into() } else { "pinned".into() },
+                    trust: "pinned".into(),
                     state_kind: state.kind().into(),
                     state_label: state.label(),
                     demo,

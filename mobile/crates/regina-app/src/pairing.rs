@@ -1,27 +1,26 @@
-//! Pairing: the `regina://pair` payload a core shows as a QR code (and opens
-//! as a deep link), and the manual form's validation.
+//! Pairing: the `regina://pair` code a core shows as a QR code (and opens as
+//! a deep link), and the manual form's validation.
 //!
-//! The payload is a URL whose query carries the dial. regina-client (Lane A)
-//! owns the format and its parser, `regina_client::pairing::parse`, which also
-//! checks the code's `mac` (HMAC-SHA256 over the other fields) and its
-//! expiry; [`PayloadParser`] is the seam that parser plugs into. Until it is
-//! linked, [`QueryParser`] reads the same fields without the HMAC check:
+//! The format is herdr-core's (`rgn pair`, `regina_wire::pairing`), read by
+//! `regina_client::pairing::parse`, which the app plugs into the
+//! [`PayloadParser`] seam (mobile/regina/data). [`QueryParser`] applies the
+//! same rules without that dependency, for this crate's tests and tools:
 //!
 //! ```text
-//! regina://pair?v=1&n=<name>&id=<core id>&q=<host:port>&t=<host:port>
-//!              &pin=<sha256 hex>&s=<one-time secret>&exp=<unix seconds>&mac=<tag>
+//! regina://pair?v=1&n=<name>&id=<core id>&q=<host:port>...&t=<host:port>...
+//!              &pin=<sha256 hex>&tok=<token>
 //! ```
 //!
-//! `q` (QUIC) and `t` (TLS over TCP) may repeat, best first: the first of each
-//! is kept. `tok` replaces `s` for a long-lived token. Spelled-out names are
-//! accepted too (`name`, `addr` or `host` with `port`, `fp`, `token`,
-//! `secret`), for a code typed or linked by hand; `pin` and `fp` take
-//! `sha256:<hex>` or colons, as herdr-core's `parse_fingerprint` does.
+//! `q` (QUIC) and `t` (TLS over TCP) repeat, best first: the first of each is
+//! dialled. `tok` is the core's own long-lived `quic_auth_token`, so the code
+//! is a credential: it is kept only in the secret store. `s` (a one-time
+//! secret from an earlier design no core shipped) is refused; unknown fields
+//! from a newer core are ignored.
 
 use serde::{Deserialize, Serialize};
 
-/// A pairing, parsed or typed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// A pairing, parsed or typed. Its `Debug` never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PairingInfo {
     pub address: String,
     pub port: u16,
@@ -29,14 +28,24 @@ pub struct PairingInfo {
     pub cert_sha256: String,
     pub token: String,
     pub name: String,
-    /// The token is a short-lived pairing secret rather than a long-lived key.
-    pub one_time: bool,
     /// The TLS-over-TCP fallback `host:port`, when the code names one.
     pub tcp_address: String,
     /// The core's permanent id, when the code names it.
     pub core_id: String,
-    /// Unix seconds after which a one-time secret is refused (0: never).
-    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for PairingInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingInfo")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("cert_sha256", &self.cert_sha256)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("name", &self.name)
+            .field("tcp_address", &self.tcp_address)
+            .field("core_id", &self.core_id)
+            .finish()
+    }
 }
 
 /// Turns a scanned or linked payload into a pairing.
@@ -44,13 +53,43 @@ pub trait PayloadParser {
     fn parse(&self, payload: &str) -> Result<PairingInfo, String>;
 }
 
-/// The default parser (the format in the module docs).
+/// The dependency-free parser (the format in the module docs).
 pub struct QueryParser;
 
 impl PayloadParser for QueryParser {
     fn parse(&self, payload: &str) -> Result<PairingInfo, String> {
         parse_payload(payload)
     }
+}
+
+/// herdr-core's limits (`regina_wire::pairing`, `regina_wire::auth`).
+pub const MAX_CODE_LEN: usize = 8 * 1024;
+pub const MAX_CANDIDATES: usize = 16;
+pub const MAX_LABEL_LEN: usize = 256;
+pub const MIN_TOKEN_LEN: usize = 16;
+pub const MAX_TOKEN_LEN: usize = 4096;
+
+/// A character that could make one text look like another (controls, bidi overrides).
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Whether a token is one herdr-core accepts: 16 to 4096 printable characters.
+pub fn check_token(token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("Enter the token from the host's config (quic_auth_token).".into());
+    }
+    if token.chars().any(|c| c.is_whitespace() || unsafe_char(c)) {
+        return Err("A token has no spaces or control characters.".into());
+    }
+    if token.len() < MIN_TOKEN_LEN {
+        return Err(format!("A token has at least {MIN_TOKEN_LEN} characters."));
+    }
+    if token.len() > MAX_TOKEN_LEN {
+        return Err("That token is too long.".into());
+    }
+    Ok(())
 }
 
 fn percent_decode(s: &str) -> Result<String, String> {
@@ -78,81 +117,82 @@ fn percent_decode(s: &str) -> Result<String, String> {
 }
 
 /// Parses `regina://pair?...` (also `/pair?...`, the path a deep link arrives as).
+/// Reads `regina://pair?...` (also `/pair?...`, the path a deep link arrives as).
 pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
     let p = payload.trim();
-    let rest = p
+    if p.len() > MAX_CODE_LEN {
+        return Err("This pairing code is too long.".into());
+    }
+    let query = p
         .strip_prefix("regina://pair")
-        .or_else(|| p.strip_prefix("regina:///pair"))
-        .or_else(|| p.strip_prefix("regina:pair"))
         .or_else(|| p.strip_prefix("/pair"))
+        .and_then(|r| r.strip_prefix('?'))
         .ok_or("This is not a Regina pairing code.")?;
-    let query = rest.trim_start_matches('/').strip_prefix('?').unwrap_or("");
-    let query = query.split('#').next().unwrap_or("");
-    let mut info = PairingInfo::default();
-    let mut port_text = String::new();
-    let mut version = String::from("1");
-    for pair in query.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+    let (mut version, mut name, mut id, mut pin, mut token) = (None, None, None, None, None);
+    let (mut quic, mut tcp): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for pair in query.split('#').next().unwrap_or("").split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').ok_or_else(|| format!("The pairing code's field {pair} has no value."))?;
         let v = percent_decode(v)?;
+        let once = |slot: &mut Option<String>| match slot.replace(v.clone()) {
+            Some(_) => Err(format!("The pairing code gives {k} twice.")),
+            None => Ok(()),
+        };
         match k {
-            "v" => version = v,
-            "host" => info.address = v,
-            "port" => port_text = v,
-            "q" if !info.address.is_empty() => {} // a later QUIC candidate
-            "t" if info.tcp_address.is_empty() => info.tcp_address = v,
-            "id" => info.core_id = v,
-            "exp" => info.expires_at = v.parse().map_err(|_| "The pairing code's expiry is not a number.")?,
-            "addr" | "q" => {
-                let (h, port) = split_host_port(&v)?;
-                info.address = h;
-                if let Some(port) = port {
-                    port_text = port.to_string();
-                }
+            "v" => once(&mut version)?,
+            "n" => once(&mut name)?,
+            "id" => once(&mut id)?,
+            "q" => quic.push(v),
+            "t" => tcp.push(v),
+            "pin" => once(&mut pin)?,
+            "tok" => once(&mut token)?,
+            "s" => {
+                return Err("One-time pairing codes are not supported: run `rgn pair` on the server again.".into());
             }
-            "fp" | "pin" | "cert" => info.cert_sha256 = v,
-            "token" | "tok" => info.token = v,
-            "secret" | "s" => {
-                info.token = v;
-                info.one_time = true;
-            }
-            "name" | "n" => info.name = v,
-            _ => {} // a newer core's extra field: ignored
+            _ => {} // a newer core's extra field
+        }
+        if quic.len() > MAX_CANDIDATES || tcp.len() > MAX_CANDIDATES {
+            return Err("The pairing code names too many addresses.".into());
         }
     }
+    let version = version.ok_or("The pairing code has no version.")?;
     if version != "1" {
         return Err(format!("This pairing code is version {version}; update Regina to use it."));
     }
-    if port_text.is_empty() {
-        return Err("The pairing code has no port.".into());
-    }
-    if info.cert_sha256.trim().is_empty() {
+    let pin = pin.ok_or("The pairing code has no certificate fingerprint.")?;
+    let cert_sha256 = normalize_fingerprint(&pin)?;
+    if cert_sha256.is_empty() {
         return Err("The pairing code has no certificate fingerprint.".into());
     }
-    if !info.tcp_address.is_empty() {
-        // The fallback is dialled with the same token: it must be a real `host:port`.
-        match split_host_port(&info.tcp_address) {
-            Ok((h, Some(_))) if check_address(&h).is_ok() => {}
-            _ => return Err("The pairing code's TCP address is not a host:port.".into()),
+    for (what, text) in [("name", name.as_deref()), ("core id", id.as_deref())] {
+        if text.is_some_and(|t| t.len() > MAX_LABEL_LEN || t.chars().any(unsafe_char)) {
+            return Err(format!("The pairing code's {what} is not readable text."));
         }
     }
-    let form = ManualForm {
-        address: info.address.clone(),
-        port: port_text,
-        fingerprint: info.cert_sha256.clone(),
-        token: info.token.clone(),
-        name: info.name.clone(),
+    let host_port = |a: &str| -> Result<(String, u16), String> {
+        if a.len() > MAX_LABEL_LEN || a.chars().any(|c| c.is_whitespace() || unsafe_char(c)) {
+            return Err("The pairing code has a bad address.".into());
+        }
+        match split_host_port(a)? {
+            (h, Some(port)) if check_address(&h).is_ok() => Ok((h, port)),
+            _ => Err("The pairing code has a bad address.".into()),
+        }
     };
-    let checked = validate(&form);
-    match checked.result {
-        Some(mut ok) => {
-            ok.one_time = info.one_time;
-            ok.tcp_address = info.tcp_address;
-            ok.core_id = info.core_id;
-            ok.expires_at = info.expires_at;
-            Ok(ok)
-        }
-        None => Err(checked.first_error().unwrap_or("The pairing code is incomplete.").to_string()),
+    let first = quic.first().or(tcp.first()).ok_or("The pairing code has no address.")?;
+    let (address, port) = host_port(first)?;
+    for a in quic.iter().chain(&tcp) {
+        host_port(a)?;
     }
+    let token = token.ok_or("The pairing code has no token.")?;
+    check_token(&token).map_err(|e| format!("The pairing code's token is not valid. {e}"))?;
+    Ok(PairingInfo {
+        name: name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| address.clone()),
+        address,
+        port,
+        cert_sha256,
+        token,
+        tcp_address: tcp.first().cloned().unwrap_or_default(),
+        core_id: id.unwrap_or_default(),
+    })
 }
 
 /// `host`, `host:port`, `[v6]:port` or a bare IPv6 literal.
@@ -328,12 +368,8 @@ pub fn validate(form: &ManualForm) -> Checked {
         }
     };
     let token = form.token.trim();
-    if token.is_empty() {
-        c.token = "Enter the token from the host's config (quic_auth_token or a client key).".into();
-    } else if token.chars().any(char::is_whitespace) {
-        c.token = "A token has no spaces.".into();
-    } else if token.len() > 4096 {
-        c.token = "That token is too long.".into();
+    if let Err(e) = check_token(token) {
+        c.token = e;
     }
     let name = form.name.trim();
     if name.chars().count() > 64 {
@@ -357,73 +393,56 @@ mod tests {
     use super::*;
 
     const FP: &str = "5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060";
+    const TOK: &str = "shared-test-token-0123456789";
 
     #[test]
-    fn payloads_parse_in_every_spelling() {
-        let p =
-            parse_payload(&format!("regina://pair?v=1&host=studio.local&port=4433&fp={FP}&token=abc&name=My%20Studio"))
-                .unwrap();
-        assert_eq!(p.address, "studio.local");
-        assert_eq!(p.port, 4433);
-        assert_eq!(p.cert_sha256, FP);
-        assert_eq!(p.token, "abc");
-        assert_eq!(p.name, "My Studio");
-        assert!(!p.one_time);
-        let upper = FP.to_ascii_uppercase();
-        let colons: String =
-            upper.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(":");
-        let q = parse_payload(&format!("regina://pair?addr=%5Bfe80%3A%3A1%5D%3A9000&fp=sha256:{colons}&secret=s3"))
-            .unwrap();
-        assert_eq!((q.address.as_str(), q.port), ("fe80::1", 9000));
-        assert_eq!(q.cert_sha256, FP);
-        assert!(q.one_time);
-        assert_eq!(q.name, "fe80::1", "no name: the address");
-        // The deep link's path form.
-        assert!(parse_payload(&format!("/pair?host=10.0.0.2&port=1&fp={FP}&token=t")).is_ok());
-        // An unknown field from a newer core is ignored.
-        assert!(parse_payload(&format!("regina://pair?host=a&port=1&fp={FP}&token=t&extra=1")).is_ok());
-    }
-
-    #[test]
-    fn regina_client_codes_parse() {
+    fn rgn_pair_codes_parse() {
         let code = format!(
-            "regina://pair?v=1&n=Studio&id=c0ffee&q=10.0.0.2%3A4433&q=studio.local%3A4433&t=10.0.0.2%3A4434&pin={FP}&s=one-time&exp=1900000000&mac=abc"
+            "regina://pair?v=1&n=Studio&id=c0ffee&q=10.0.0.2%3A4433&q=studio.local%3A4433&t=10.0.0.2%3A4434&pin={FP}&tok={TOK}&later=1"
         );
         let p = parse_payload(&code).unwrap();
         assert_eq!((p.address.as_str(), p.port), ("10.0.0.2", 4433), "the first QUIC candidate");
         assert_eq!(p.tcp_address, "10.0.0.2:4434");
-        assert_eq!((p.name.as_str(), p.core_id.as_str(), p.expires_at), ("Studio", "c0ffee", 1_900_000_000));
-        assert!(p.one_time);
-        assert_eq!(p.token, "one-time");
-        let long = parse_payload(&format!("regina://pair?v=1&q=%5B%3A%3A1%5D%3A9&pin={FP}&tok=keep&exp=0")).unwrap();
-        assert_eq!((long.address.as_str(), long.port, long.one_time), ("::1", 9, false));
-        assert!(parse_payload(&format!("regina://pair?q=a%3A1&pin={FP}&s=x&exp=soon")).unwrap_err().contains("expiry"));
+        assert_eq!((p.name.as_str(), p.core_id.as_str()), ("Studio", "c0ffee"));
+        assert_eq!((p.cert_sha256.as_str(), p.token.as_str()), (FP, TOK));
+        // IPv6, a TCP-only code, no name (the address names it), the deep link's path form.
+        let v6 = parse_payload(&format!("regina://pair?v=1&q=%5B%3A%3A1%5D%3A9&pin={FP}&tok={TOK}")).unwrap();
+        assert_eq!((v6.address.as_str(), v6.port, v6.name.as_str()), ("::1", 9, "::1"));
+        let tcp = parse_payload(&format!("/pair?v=1&t=box.local%3A4434&pin={FP}&tok={TOK}")).unwrap();
+        assert_eq!((tcp.address.as_str(), tcp.port, tcp.tcp_address.as_str()), ("box.local", 4434, "box.local:4434"));
+        // Its Debug never shows the token.
+        let shown = format!("{p:?}");
+        assert!(!shown.contains(TOK) && shown.contains("<28 bytes>"), "{shown}");
     }
 
     #[test]
-    fn bad_payloads_say_why() {
+    fn bad_codes_say_why() {
         let e = |s: &str| parse_payload(s).unwrap_err();
+        let ok = format!("q=a.local%3A1&pin={FP}&tok={TOK}");
         assert_eq!(e("https://example.com"), "This is not a Regina pairing code.");
+        assert_eq!(e(&format!("regina://pair?{ok}")), "The pairing code has no version.");
+        assert_eq!(e(&format!("regina://pair?v=2&{ok}")), "This pairing code is version 2; update Regina to use it.");
+        assert!(e(&format!("regina://pair?v=1&q=a.local%3A1&pin={FP}&s=one-time")).contains("not supported"));
         assert_eq!(
-            e(&format!("regina://pair?v=2&host=a&port=1&fp={FP}&token=t")),
-            "This pairing code is version 2; update Regina to use it."
+            e(&format!("regina://pair?v=1&q=a.local%3A1&tok={TOK}")),
+            "The pairing code has no certificate fingerprint."
         );
-        assert_eq!(e(&format!("regina://pair?host=a&fp={FP}&token=t")), "The pairing code has no port.");
-        assert_eq!(e("regina://pair?host=a&port=1&token=t"), "The pairing code has no certificate fingerprint.");
-        assert!(e(&format!("regina://pair?host=a&port=1&fp={FP}")).starts_with("Enter the token"));
-        assert!(e("regina://pair?host=a&port=1&fp=zz&token=t").contains("64 hex digits"));
-        assert_eq!(e("regina://pair?host=a%2&port=1"), "a broken %-escape in the pairing code");
-        assert!(e(&format!("regina://pair?host=a&port=70000&fp={FP}&token=t")).contains("1 to 65535"));
-        // The TCP fallback is dialled with the same token: it must be a host:port.
+        assert!(e(&format!("regina://pair?v=1&q=a.local%3A1&pin=zz&tok={TOK}")).contains("64 hex digits"));
+        assert_eq!(e(&format!("regina://pair?v=1&pin={FP}&tok={TOK}")), "The pairing code has no address.");
         assert_eq!(
-            e(&format!("regina://pair?q=a%3A1&t=bad%20host%3A2&pin={FP}&tok=t")),
-            "The pairing code's TCP address is not a host:port."
+            e(&format!("regina://pair?v=1&q=a.local&pin={FP}&tok={TOK}")),
+            "The pairing code has a bad address."
         );
-        assert_eq!(
-            e(&format!("regina://pair?q=a%3A1&t=b.local&pin={FP}&tok=t")),
-            "The pairing code's TCP address is not a host:port."
-        );
-        assert!(parse_payload(&format!("regina://pair?q=a%3A1&t=%5B%3A%3A1%5D%3A2&pin={FP}&tok=t")).is_ok());
+        assert_eq!(e(&format!("regina://pair?v=1&{ok}&t=bad%20host%3A2")), "The pairing code has a bad address.");
+        assert_eq!(e(&format!("regina://pair?v=1&q=a.local%3A1&pin={FP}")), "The pairing code has no token.");
+        assert!(e(&format!("regina://pair?v=1&q=a.local%3A1&pin={FP}&tok=short")).contains("at least 16"));
+        assert_eq!(e(&format!("regina://pair?v=1&v=1&{ok}")), "The pairing code gives v twice.");
+        assert!(e(&format!("regina://pair?v=1&n=a%E2%80%AEb&{ok}")).contains("name"));
+        assert_eq!(e("regina://pair?v=1&n=a%2"), "a broken %-escape in the pairing code");
+        assert!(e(&format!("regina://pair?v=1&{ok}&x={}", "a".repeat(MAX_CODE_LEN))).contains("too long"));
+        let many: String = (0..=MAX_CANDIDATES).map(|i| format!("&q=h{i}.local%3A1")).collect();
+        assert!(e(&format!("regina://pair?v=1&pin={FP}&tok={TOK}{many}")).contains("too many"));
+        assert!(e(&format!("regina://pair?v=1&q=a.local%3A70000&pin={FP}&tok={TOK}")).contains("1 to 65535"));
     }
 
     #[test]
@@ -432,7 +451,7 @@ mod tests {
             address: " studio.local ".into(),
             port: String::new(),
             fingerprint: format!("sha256:{}", FP.to_uppercase()),
-            token: "tok".into(),
+            token: TOK.into(),
             name: String::new(),
         });
         let r = ok.result.unwrap();
@@ -442,12 +461,12 @@ mod tests {
         );
         // No trust on first use: a blank fingerprint is refused, as herdr-core and regina-client would.
         let unpinned =
-            validate(&ManualForm { address: "studio.local".into(), token: "t".into(), ..Default::default() });
+            validate(&ManualForm { address: "studio.local".into(), token: TOK.into(), ..Default::default() });
         assert!(unpinned.result.is_none());
         assert_eq!(unpinned.fingerprint, FINGERPRINT_NEEDED);
         let inline = validate(&ManualForm {
             address: "10.0.0.2:9000".into(),
-            token: "t".into(),
+            token: TOK.into(),
             fingerprint: FP.into(),
             ..Default::default()
         });
@@ -463,24 +482,24 @@ mod tests {
         assert!(bad.address.contains("host name"));
         assert!(bad.port.contains("1 to 65535"));
         assert!(bad.fingerprint.contains("64 hex digits"));
-        assert_eq!(bad.token, "A token has no spaces.");
+        assert_eq!(bad.token, "A token has no spaces or control characters.");
         assert!(bad.name.contains("64"));
+        // herdr-core's token rule: 16 to 4096 printable characters.
+        let short = validate(&ManualForm { token: "tok".into(), ..Default::default() });
+        assert_eq!(short.token, "A token has at least 16 characters.");
+        assert!(validate(&ManualForm::default()).token.starts_with("Enter the token"));
         assert_eq!(validate(&ManualForm::default()).address, "Enter the host's address.");
-        assert!(
-            validate(&ManualForm { address: "300.1.1.1".into(), token: "t".into(), ..Default::default() })
-                .address
-                .contains("IPv4")
-        );
-        assert!(
-            validate(&ManualForm { address: "fe80::zz".into(), token: "t".into(), ..Default::default() })
-                .address
-                .contains("IPv6")
-        );
-        assert!(
-            validate(&ManualForm { address: "-x.local".into(), token: "t".into(), ..Default::default() })
-                .result
-                .is_none()
-        );
+        let v4 = validate(&ManualForm { address: "300.1.1.1".into(), ..Default::default() });
+        assert!(v4.address.contains("IPv4"));
+        let v6 = validate(&ManualForm { address: "fe80::zz".into(), ..Default::default() });
+        assert!(v6.address.contains("IPv6"));
+        let dash = validate(&ManualForm {
+            address: "-x.local".into(),
+            token: TOK.into(),
+            fingerprint: FP.into(),
+            ..Default::default()
+        });
+        assert!(dash.result.is_none());
     }
 
     #[test]

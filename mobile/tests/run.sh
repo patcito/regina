@@ -4,7 +4,7 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, app, contract, screens
+#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, app, client, netem, contract, screens
 #
 # The screens group builds the Linux host (bun exact.mjs linux, under
 # /tmp/exact-rust-build.lock), runs app.test.contract on it headless and
@@ -35,9 +35,10 @@ expect() {
   no "$name: exit $status, wanted $want"; sed 's/^/      /' <<<"$out" | tail -8
 }
 
-wrap() { # safewrap from mobile/ when present, so cargo sees libs and crates
+wrap() { # in mobile/, under safewrap when present; the sandbox sees the whole
+  # repository (the mobile crates build on core/crates/regina-wire)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
-    (cd "$ROOT/mobile" && safewrap "$@")
+    (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
     (cd "$ROOT/mobile" && "$@")
   fi
@@ -169,10 +170,52 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 26 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
-  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 16 passed" -- \
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 15 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
+fi
+
+if group client; then
+  # regina-wire (the shared wire format) and regina-client, the client's
+  # integration tests against a real herdr-core built from this checkout.
+  zig="${ZIG:-$(mise where zig@0.16.0 2>/dev/null)/zig}"
+  expect "herdr-core builds (the integration tests start it)" 0 "" -- \
+    wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
+  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
+    wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
+  expect "regina-client: unit tests" 0 "test result: ok. 8 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure" 0 "test result: ok. 8 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
+  # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
+  old="$ROOT/mobile/.build/old-core/herdr-core"
+  if [ ! -x "$old" ]; then
+    mkdir -p "$ROOT/mobile/.build/old-core"
+    curl -fsSL https://github.com/patcito/regina/releases/download/v0.1.22/herdr-core-linux-x86_64.tar.gz 2>/dev/null \
+      | tar xz -C "$ROOT/mobile/.build/old-core" herdr-core 2>/dev/null || rm -f "$old"
+  fi
+  [ -x "$old" ] && oldenv=(REGINA_OLD_CORE_BIN="$old") || { oldenv=(); echo "SKIP  the released v0.1.22 core: cannot download it"; }
+  expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
+    wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
+  if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
+    expect "regina-data: the view's network sources against a real herdr-core" 0 "test result: ok. 1 passed" -- \
+      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test net 2>&1'
+  else
+    echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"
+  fi
+fi
+
+if group netem; then
+  # The same integration tests on a loopback with 40 +-10 ms delay and 8%
+  # loss (tc netem in an unprivileged network namespace: no root needed).
+  core_tests="$(ls -t "$ROOT"/mobile/crates/regina-client/target/debug/deps/core-* 2>/dev/null | grep -v '\.d$' | head -1)"
+  if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 8 passed" -- \
+      unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
+  else
+    echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
+  fi
 fi
 
 if group contract; then
@@ -182,8 +225,8 @@ if group contract; then
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests" 0 "test result: ok. 2 passed" -- \
-        wrap bash -c "cd regina/data && cargo test"
+      expect "regina-data: the data crate's own tests (and net.rs's)" 0 "test result: ok. 5 passed" -- \
+        wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
     fi
