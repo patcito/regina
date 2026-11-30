@@ -1,0 +1,61 @@
+// What the network answers the view (data/src/net.rs), shared by every
+// screen that shows hosts, sessions or a live terminal. Fields are positional
+// in Rust: data/build.rs generates the structs from these shapes, so a field
+// added here is a compile error in net.rs rather than a record one off.
+//
+// Sources (Rust, data/src/net.rs):
+//   reginaNet()                          -> NetState     resource, live (topic regina.net)
+//   reginaScreen(id, cols, rows)         -> Screen       resource, live (topic regina.screen); attaches on first ask
+//   reginaPair(uri, device)              -> NetReply     mutation: read a pairing code, redeem it, keep the host
+//   reginaAddHost(name, address, tcpAddress, pin, token) -> NetReply  mutation: a host set up by hand
+//   reginaForget(host)                   -> NetReply     mutation
+//   reginaReconnect(host)                -> NetReply     mutation
+//   reginaInput(id, text)                -> NetReply     mutation: value = the input sequence number
+//   reginaKeys(id, bytes)                -> NetReply     mutation: bytes as numbers (Esc, Ctrl, arrows)
+//   reginaResize(id, cols, rows)         -> NetReply     mutation
+//   reginaCreate(host, workspace)        -> NetReply     mutation: a new shell there
+//   reginaClose(id)                      -> NetReply     mutation
+//   reginaRename(id, name)               -> NetReply     mutation
+// A session id is `<host id>~<terminal address>` (an address may hold `/`).
+
+shape NetSession
+  id: string
+  host: string
+  address: string
+  name: string
+  title: string
+  cwd: string
+  program: string
+  status: string
+  message: string
+  activityMs: number
+  cols: number
+  rows: number
+
+shape NetWorkspace
+  id: string
+  name: string
+  folder: string
+  sessions: NetSession[]
+
+shape NetHost
+  id: string
+  name: string
+  address: string
+  state: string
+  transport: string
+  detail: string
+  version: string
+  echo: bool
+  rttMs: number
+  workspaces: NetWorkspace[]
+
+shape NetState
+  hosts: NetHost[]
+  pairing: string
+  pairingError: string
+
+shape NetReply
+  ok: bool
+  value: number
+  message: string

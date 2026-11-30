@@ -186,6 +186,12 @@ if group client; then
   [ -x "$old" ] && oldenv=(REGINA_OLD_CORE_BIN="$old") || { oldenv=(); echo "SKIP  the released v0.1.22 core: cannot download it"; }
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
+  if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
+    expect "regina-data: the view's network sources against a real herdr-core" 0 "test result: ok. 1 passed" -- \
+      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test net 2>&1'
+  else
+    echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"
+  fi
 fi
 
 if group netem; then

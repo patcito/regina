@@ -8,6 +8,8 @@
 // fixed VT string through libghostty-vt and answers its cells as runs. The
 // sessions are a fixed sample until phase 1 talks to herdr-core.
 
+use NetState, NetHost, NetWorkspace, NetSession, NetReply from "./net.contract"
+
 routes nav
   home "/"
     terminal "/terminal/:id"
@@ -55,6 +57,10 @@ fn sessionTitle(h: Host, id: string): string = match first(h.workspaces.map(w =>
 component Regina
   resource host = sampleHost() as shape Host
   resource screen = proofOfLife(48, 12) as shape Screen
+  // The network (data/src/net.rs): paired hosts, their workspaces and
+  // sessions, live; mutations reply in netReply (`send netReply = reginaInput(id, text)`).
+  resource net = reginaNet() as shape NetState
+  mutation netReply as shape NetReply
 
   action back
     nav = back(nav)
