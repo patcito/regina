@@ -180,18 +180,40 @@ What the client does:
 - **One thread per connection**, running one current-thread tokio runtime
   (no multi-thread scheduler on the phone). Calls are non-blocking or bounded
   by a timeout; blocking ones refuse to run on the client's own thread.
-- **QUIC first**, the pinned TLS-over-TCP fallback (`tcp_listen`, ALPN
-  `regina/1`) when UDP does not get through. After two QUIC failures in a row
-  it starts with TCP; on TCP it probes QUIC every two minutes and moves back
-  after two good probes; a QUIC path with severe loss or RTT for three
-  seconds (the core's own thresholds, `quic/tcp.rs`) moves to TCP. The phone
-  uses a 3 s keepalive and a 12 s idle timeout, so a dead path is noticed
-  fast; the core now closes its QUIC endpoint when it stops, so a restart is
-  noticed at once.
-- **Reconnects** with exponential backoff and jitter (0.5 s up to 30 s). A
-  wrong pin, a refused token (QUIC says `unauthorized`; TCP twice in a row),
-  another protocol generation or another core id at the address stop it for
-  good (`Failed`) until `reconnect()`.
+- **Every address of the pairing link, raced with short budgets.** `rgn pair`
+  writes up to three QUIC and three TCP `host:port` candidates, best first
+  (tailnet, then LAN, then the rest); a phone on LTE behind a VPN cannot route
+  the first one. The client keeps them all (a host store from an older build
+  carries one address per transport and still works) and, per attempt, dials
+  each address on each transport, each with a budget of its own: QUIC 3 s (a
+  carrier or a VPN black-holing UDP answers nothing at all), TCP+TLS 4 s, TCP
+  starting 400 ms behind QUIC and one address 250 ms after the previous one.
+  The first handshake that completes (`hello` included) wins and the rest are
+  dropped; QUIC stays preferred whenever it answers first, and the address and
+  transport that worked last are kept with the host (no secret) and dialled
+  first next time. A dead first address costs its own short budget, never the
+  whole attempt: a link whose first candidate is unreachable and whose UDP is
+  black-holed connects over TCP+TLS in about a second.
+- **The connection log** (Settings › Developer) records every dial attempt —
+  transport, the `ip:port` actually dialled, how long it took, and why it
+  failed (`QUIC handshake with … timed out`, `TCP connect … refused`) — plus
+  the attempt that connected, with the time-to-connect. An attempt still in
+  flight when another wins keeps its own budget and reports when it ends, so a
+  QUIC timeout is logged even though TCP+TLS came up first. No token, ever.
+- **QUIC preferred, the pinned TLS-over-TCP fallback** (`tcp_listen`, ALPN
+  `regina/1`) always in the race. After two QUIC failures in a row it starts
+  with TCP; on TCP it probes QUIC every two minutes and moves back after two
+  good probes; a QUIC path with severe loss or RTT for three seconds (the
+  core's own thresholds, `quic/tcp.rs`) moves to TCP. The phone uses a 3 s
+  keepalive and a 12 s idle timeout, so a dead path is noticed fast; the core
+  closes its QUIC endpoint when it stops, so a restart is noticed at once.
+- **Reconnects** with exponential backoff and jitter (0.5 s up to 30 s). The
+  state carries the last attempt's reason (`Reconnecting (attempt 6): QUIC
+  handshake with 100.64.0.7:4433 timed out`), not only a count: the home
+  banner and the terminal screen show it. A wrong pin, a refused token (QUIC
+  says `unauthorized`; TCP twice in a row), another protocol generation or
+  another core id at the address stop it for good (`Failed`) until
+  `reconnect()`.
 - **Attachments resume** after a reconnect: each is attached again with
   `resumed: true` and its last size. The stream says `Suspended`, then
   `Resumed` (reset the screen, a fresh first paint follows); input numbers
@@ -251,7 +273,10 @@ regina://pair?v=1&n=<core name>&id=<core id>&q=<quic host:port>...&t=<tcp host:p
   there. Readers ignore fields they do not know.
 - The addresses are the listeners' (the bound QUIC listener, `tcp_listen`);
   for a listener bound to `0.0.0.0` or `::` the machine's own, tailnet
-  first, then the LAN, at most three each; `--host` names them instead.
+  first, then the LAN, at most three each; `--host` names them instead. The
+  phone keeps **every** candidate and tries them all (see "Talking to
+  herdr-core: regina-client"): the rank is a hint about which to try first,
+  never a promise that the phone can route it.
 - `pin` is the SHA-256 of the listeners' certificate, `tok` is the core's
   own `quic_auth_token`, `id` its permanent id. The app connects with them
   as any direct client does (pinned TLS 1.3 on QUIC and on the TCP fallback,
@@ -322,8 +347,28 @@ waiting for it, an older core (a relay that hides the
 newer features and drops PTY_STATE: no INPUT_SEQ or kind 6 is ever sent),
 typing over a UDP path with 15% loss and 40 ms delay each way (every key
 exactly once, in order), and the whole suite again under tc netem (40 ±10 ms,
-8% loss) in an unprivileged network namespace. Not verified: a real phone
-network (cellular handover, NAT rebinding), and anything on a device.
+8% loss) in an unprivileged network namespace.
+
+The real-phone failures of phase 2 are tests now: **a link whose first QUIC
+address is a black hole, whose second QUIC address is one too and whose first
+TCP address accepts and never speaks connects over TCP+TLS on the later
+address in under 5 s, and the connection log names the QUIC timeout and the
+winner**; **a link where nothing answers reaches `Backoff` with a
+`timed out` reason (naming the transport) and its waits grow**; a pairing code
+keeps every candidate it names (and a host store written by the older build,
+one address per transport, still loads); the address that worked last is kept
+with the host and read back on the next launch; the home banner and the
+terminal screen say the reason (the regina-app tests assert the text); and an
+attach in flight when the line drops no longer leaves "Attaching…" on the
+screen. Each of those was mutation-checked: with the phase 2 behaviour put
+back (only the first candidate, a full QUIC budget before TCP, the reason
+dropped from the state, a pending attach kept while the host is away) the test
+fails.
+
+Not verified: a real phone network (cellular handover, NAT rebinding), and
+anything on a device. A real Pixel on LTE behind a VPN was the report this
+fixes; the budgets above are the reason it should now connect, not a
+measurement on that phone.
 
 ### Echo prediction
 
@@ -664,10 +709,13 @@ the grid and tell the core.
 ### The integration (phase 2)
 
 - **One host store.** AppCore's: the host list in `app:/data/hosts.json`
-  (names, addresses, order, the TCP fallback, the core id) and tokens and
-  certificate pins in one secret, `regina-hosts` (the iOS Keychain, Android's
-  Keystore-wrapped files). The transport's own `regina.hosts` secret, which a
-  build before the integration kept, is read once at load, folded in
+  (names, every address the pairing code listed, order, the TCP fallback, the
+  core id, and the address and transport that last reached the core — no
+  secret in any of it) and tokens and certificate pins in one secret,
+  `regina-hosts` (the iOS Keychain, Android's Keystore-wrapped files). A file
+  written by a build before this one (one address per transport) still loads.
+  The transport's own `regina.hosts` secret, which a build before the
+  integration kept, is read once at load, folded in
   (`AppCore::import_legacy`) and forgotten; `data/src/net.rs` and
   `net.contract` are gone.
 - **The screens' backend is the real client.** `crates/regina-app/src/real.rs`
@@ -701,11 +749,23 @@ the grid and tell the core.
   link and the manual form all end in `regina_client::pairing::parse`
   (`WireParser`), the pin is required, and the token and pin go to the one
   secret.
+- **A real phone's network is not the emulator's.** The emulator reached the
+  host first time; a Pixel on LTE behind a VPN did not, because the pairing
+  link listed a tailnet and a LAN candidate before the one the phone could
+  reach and the client dialled only the first. Now every candidate is kept
+  and raced with short per-address, per-transport budgets (see "Talking to
+  herdr-core"), the address that worked last is remembered with the host, and
+  Settings › Developer's connection log says which address was tried, how
+  long it took, why it failed and which one won.
 - **What a host looks like when it is away.** A connection that dropped (a
   lost network, a core restart) keeps the terminal screen's last row and
-  canvas, with "Disconnected: showing the last screen"; only a terminal the
-  core says is gone shows "Session Closed". `AppCore` remembers each
-  terminal's last row for that.
+  canvas, with the reason ("Disconnected: showing the last screen." while it
+  reconnects) and a **Retry** button; a terminal the core says is gone shows
+  "Session Closed". `AppCore` remembers each terminal's last row for that.
+  The screen never sits on "Attaching…" for ever: while the host is not
+  connected there is no attach to wait for, so it shows why and offers Retry
+  (which dials the host again). The home banner shows the same reason
+  (`Can’t reach Studio: QUIC handshake with 100.64.0.7:4433 timed out`).
 - **The terminal canvas's other gaps.** The canvas's theme is still
   regina-terminal's (graphite), not Settings › Themes; the font family,
   cursor shape and blink, and the echo-prediction settings do not reach the
