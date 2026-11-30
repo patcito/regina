@@ -432,3 +432,20 @@ test "about names the version and the licenses"
   tap "open-licenses"
   clock settle
   expect tree has "route-page-licenses"
+
+test "regina-client's pairing code opens with its one-time secret"
+  stored demoMode true
+  at "/pair?v=1&n=Studio%20Mini&id=c0ffee&q=mini.local%3A4433&q=10.0.0.9%3A4433&t=mini.local%3A4434&pin=5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060&s=one-time&exp=0&mac=00"
+  clock +1000
+  clock data
+  expect text "link-name" == "Studio Mini"
+  expect text "link-endpoint" == "mini.local:4433"
+  expect text "link-token" == "One-time pairing secret"
+  tap "link-confirm"
+  clock data
+  clock settle
+  clock +1000
+  clock +1000
+  clock data
+  expect text "host-title-h1" == "Studio Mini"
+  expect text "title-h1~1" == "Shell"

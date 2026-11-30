@@ -100,8 +100,6 @@ pub const INDEX: &[SettingEntry] = &[
     e("confirm-close", "Confirm Before Closing", "general", "General", "close session ask"),
     e("hosts", "Remote Hosts", "hosts", "Remote Hosts", "servers pair connect machines qr manual"),
     e("appearance", "Appearance", "interface", "Interface", "light dark auto mode system"),
-    e("text-size", "Larger Text", "interface", "Interface", "dynamic type accessibility font"),
-    e("layout", "Wide Layout", "interface", "Interface", "tablet ipad split columns"),
     e("theme", "Terminal Theme", "themes", "Themes", "colors palette solarized gruvbox nord dracula light dark"),
     e("font", "Font", "terminal", "Terminal", "family typeface monospace"),
     e("font-size", "Font Size", "terminal", "Terminal", "text points zoom"),

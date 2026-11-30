@@ -4,7 +4,12 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, contract
+#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, app, contract, screens
+#
+# The screens group builds the Linux host (bun exact.mjs linux, under
+# /tmp/exact-rust-build.lock), runs app.test.contract on it headless and
+# takes every screen's screenshot, light and dark, into
+# mobile/regina/.exact/shots (tools/screenshots.sh).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -163,12 +168,45 @@ FAKE
   fi
 fi
 
+if group app; then
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 25 passed" -- \
+    wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 14 passed" -- \
+    wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
+fi
+
 if group contract; then
   if [ -x "$ROOT/mobile/regina/exact.mjs" ]; then
+    expect "app.contract compiles with no error" 0 "^\[\]$" -- bash -c \
+      "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract --json --errors-only"
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
+    if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
+      expect "regina-data: the data crate's own tests" 0 "test result: ok. 2 passed" -- \
+        wrap bash -c "cd regina/data && cargo test"
+    else
+      echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
+    fi
   else
     echo "SKIP  app.contract: run scripts/mobile/fetch-exact first"
+  fi
+fi
+
+if group screens; then
+  if [ -x "$ROOT/mobile/regina/exact.mjs" ] && [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
+    # Exact's Rust builds share one lock with the other agents' and builds.
+    build_linux() {
+      ( flock -w 3600 9 || exit 1
+        wrap bash -c 'cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux'
+      ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
+    }
+    expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
+    expect "app.test.contract: every screen driven headless" 0 "^19 passed, 0 failed" -- \
+      wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
+    expect "screenshots of every screen, light and dark" 0 "^34$" -- \
+      wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"
+  else
+    echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"
   fi
 fi
 

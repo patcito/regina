@@ -224,6 +224,10 @@ pub struct AppCore {
     real: Box<dyn Backend>,
     /// Hosts the person disconnected: not dialled again until asked.
     held: BTreeSet<HostId>,
+    /// Hosts dialled since launch (or since Demo Mode changed).
+    dialled: BTreeSet<HostId>,
+    /// Settings › General › Reconnect Automatically.
+    auto_reconnect: bool,
     logs: VecDeque<String>,
     alert: Option<Alert>,
     alert_seq: u64,
@@ -236,7 +240,7 @@ pub struct AppCore {
 
 impl Default for AppCore {
     fn default() -> Self {
-        Self::new(Box::new(RealBackend::new(UnboundClient::default())))
+        Self::new(Box::new(RealBackend::new(UnboundClient)))
     }
 }
 
@@ -252,6 +256,8 @@ impl AppCore {
             mock: MockBackend::new(),
             real,
             held: BTreeSet::new(),
+            dialled: BTreeSet::new(),
+            auto_reconnect: true,
             logs: VecDeque::new(),
             alert: None,
             alert_seq: 0,
@@ -351,6 +357,7 @@ impl AppCore {
         }
         self.demo = on;
         self.held.clear();
+        self.dialled.clear();
         self.attached.clear();
         self.log(if on { "demo mode on: hosts are simulated" } else { "demo mode off" });
     }
@@ -391,7 +398,9 @@ impl AppCore {
         }
         // A one-time code past its expiry would be refused by the core: say so now.
         if info.one_time && info.expires_at > 0 && self.now > 0.0 && (info.expires_at as f64) * 1000.0 < self.now {
-            return Err(PairError::Invalid("This pairing code has expired. Show a new one on the host (`rgn pair`).".into()));
+            return Err(PairError::Invalid(
+                "This pairing code has expired. Show a new one on the host (`rgn pair`).".into(),
+            ));
         }
         let same =
             self.hosts.iter().position(|h| h.address.eq_ignore_ascii_case(info.address.trim()) && h.port == info.port);
@@ -488,6 +497,7 @@ impl AppCore {
 
     pub fn connect(&mut self, id: &str) {
         self.held.remove(id);
+        self.dialled.insert(id.to_string());
         if let Some(c) = self.config(id) {
             let now = self.now;
             // A failed host is dialled anew.
@@ -505,11 +515,19 @@ impl AppCore {
 
     /// Pull to refresh: dial again every host that is not connected or held.
     pub fn refresh(&mut self) {
+        let lost: Vec<HostId> = self.held.iter().filter(|h| !self.backend().state(h).is_connected()).cloned().collect();
         for c in self.all_configs() {
-            if !self.backend().state(&c.id).is_connected() && !self.held.contains(&c.id) {
+            let dropped = !self.auto_reconnect && lost.contains(&c.id);
+            if !self.backend().state(&c.id).is_connected() && (!self.held.contains(&c.id) || dropped) {
                 self.connect(&c.id);
             }
         }
+    }
+
+    /// With it off, a host whose connection drops stays down until Retry,
+    /// Connect or a pull to refresh; every host is still dialled once at launch.
+    pub fn set_auto_reconnect(&mut self, on: bool) {
+        self.auto_reconnect = on;
     }
 
     // ---- time ----------------------------------------------------------------------
@@ -522,7 +540,12 @@ impl AppCore {
         }
         let now = self.now;
         for c in self.all_configs() {
-            if self.backend().state(&c.id) == ConnectionState::Disconnected && !self.held.contains(&c.id) {
+            let first = !self.dialled.contains(&c.id);
+            if self.backend().state(&c.id) == ConnectionState::Disconnected
+                && !self.held.contains(&c.id)
+                && (first || self.auto_reconnect)
+            {
+                self.dialled.insert(c.id.clone());
                 self.backend_mut().connect(&c, now);
             }
         }
@@ -533,6 +556,11 @@ impl AppCore {
                 BackendEvent::State { host, state } => {
                     if state.is_connected() {
                         self.learn_pin(&host);
+                    } else if matches!(state, ConnectionState::Reconnecting { .. }) && !self.auto_reconnect {
+                        // The client would retry on its own: hang up instead, as asked.
+                        self.log(format!("{host}: connection lost; not reconnecting (Reconnect Automatically is off)"));
+                        self.backend_mut().disconnect(&host);
+                        self.held.insert(host);
                     }
                 }
                 BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),

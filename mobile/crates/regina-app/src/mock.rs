@@ -325,6 +325,7 @@ impl MockBackend {
         let cycle = |steps: &[(f64, Status)]| Script { steps: steps.to_vec(), once: false };
         let once = |steps: &[(f64, Status)]| Script { steps: steps.to_vec(), once: true };
         let code = |p: &str| format!("{HOME}/code/{p}");
+        #[allow(clippy::type_complexity)]
         let (ws, ts): (Vec<(&str, &str, String)>, Vec<(&str, MockTerminal)>) = match h.config.id.as_str() {
             "demostudio" => (
                 vec![

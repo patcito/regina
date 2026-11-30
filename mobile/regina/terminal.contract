@@ -12,6 +12,8 @@
 //   fontFamily, fontSize, lineHeight   Settings › Terminal
 //   cursorShape   "block" | "bar" | "underline"; cursorBlink
 //   echoPrediction, predictionUnderline  Settings › Terminal (only when the host has regina_echo)
+//   scrollbackLines   lines of history to keep (Settings › Terminal; 0: none, the theme preview)
+//   bellHaptic        a BEL in the output plays a haptic
 
 shape Span
   col: number
@@ -41,6 +43,8 @@ component TerminalCanvas
     cursorBlink: bool
     echoPrediction: bool
     predictionUnderline: bool
+    scrollbackLines: number
+    bellHaptic: bool
   view
     scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
       for l in lines key=l.row

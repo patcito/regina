@@ -42,7 +42,10 @@ pub struct ClientHost {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PortState {
     Idle,
-    Connecting { attempt: u32, transport: Transport },
+    Connecting {
+        attempt: u32,
+        transport: Transport,
+    },
     Connected {
         transport: Transport,
         /// The hello: version line, feature strings, the core's name, its user's home.
@@ -56,8 +59,14 @@ pub enum PortState {
         /// Why it is on TCP, when it is.
         fallback_reason: String,
     },
-    Backoff { attempt: u32, retry_in_ms: u64, message: String },
-    Failed { message: String },
+    Backoff {
+        attempt: u32,
+        retry_in_ms: u64,
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
     Disconnected,
 }
 
@@ -529,11 +538,19 @@ mod tests {
         {
             let mut s = shared.borrow_mut();
             s.state = Some(connected(&[]));
-            s.workspaces = vec![Workspace { id: "w".into(), name: "w".into(), cwd: "/".into(), terminals: vec![term("t1", Status::Running)] }];
+            s.workspaces = vec![Workspace {
+                id: "w".into(),
+                name: "w".into(),
+                cwd: "/".into(),
+                terminals: vec![term("t1", Status::Running)],
+            }];
             s.history = vec!["connected over TCP".into()];
         }
         let events = b.poll(1.0);
-        assert!(events.contains(&BackendEvent::State { host: "h1".into(), state: ConnectionState::Connected { transport: Transport::Tcp } }));
+        assert!(events.contains(&BackendEvent::State {
+            host: "h1".into(),
+            state: ConnectionState::Connected { transport: Transport::Tcp }
+        }));
         assert!(events.contains(&BackendEvent::Log { host: "h1".into(), line: "connected over TCP".into() }));
         assert_eq!(b.workspaces("h1")[0].terminals.len(), 1);
         let d = b.diagnostics("h1");
@@ -542,17 +559,25 @@ mod tests {
         let attached = b.attach(&key, 100, 30).unwrap();
         assert!(!attached.echo_channel, "an old core without regina_echo: no prediction");
         assert_eq!(b.send_input(&key, b"ls\r", 2.0).unwrap(), 1);
-        shared.borrow_mut().output = vec![PortTermEvent::Output(b"hi".to_vec()), PortTermEvent::PtyState { echo: true, icanon: true, ack_seq: 1 }];
+        shared.borrow_mut().output = vec![
+            PortTermEvent::Output(b"hi".to_vec()),
+            PortTermEvent::PtyState { echo: true, icanon: true, ack_seq: 1 },
+        ];
         shared.borrow_mut().workspaces[0].terminals[0].status = Status::Blocked;
         let events = b.poll(3.0);
         assert!(events.contains(&BackendEvent::Output { key: key.clone(), bytes: b"hi".to_vec() }));
         assert!(events.contains(&BackendEvent::InputAck { key: key.clone(), seq: 1 }));
-        assert!(events.contains(&BackendEvent::StatusChanged { key: key.clone(), from: Status::Running, to: Status::Blocked }));
+        assert!(events.contains(&BackendEvent::StatusChanged {
+            key: key.clone(),
+            from: Status::Running,
+            to: Status::Blocked
+        }));
         b.rename_terminal(&key, "x").unwrap();
         assert_eq!(shared.borrow().renamed, vec![("t1".into(), "x".into())]);
         assert_eq!(b.create_terminal("h1", "w", 4.0).unwrap(), TerminalKey::new("h1", "t9"));
         // Backoff is a reconnect; a failure keeps its reason for diagnostics.
-        shared.borrow_mut().state = Some(PortState::Backoff { attempt: 2, retry_in_ms: 500, message: "timeout".into() });
+        shared.borrow_mut().state =
+            Some(PortState::Backoff { attempt: 2, retry_in_ms: 500, message: "timeout".into() });
         b.poll(5.0);
         assert_eq!(b.state("h1"), ConnectionState::Reconnecting { attempt: 2 });
         shared.borrow_mut().state = Some(PortState::Failed { message: "certificate mismatch".into() });

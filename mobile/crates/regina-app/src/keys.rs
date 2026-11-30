@@ -16,11 +16,7 @@ pub fn key_bytes(name: &str, ctrl: bool, alt: bool) -> Option<Vec<u8>> {
         }
     };
     let tilde = |n: u8| -> Vec<u8> {
-        if modifier > 1 {
-            format!("\x1b[{n};{modifier}~").into_bytes()
-        } else {
-            format!("\x1b[{n}~").into_bytes()
-        }
+        if modifier > 1 { format!("\x1b[{n};{modifier}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
     };
     let bytes = match name {
         "esc" => vec![0x1b],
@@ -43,11 +39,7 @@ pub fn key_bytes(name: &str, ctrl: bool, alt: bool) -> Option<Vec<u8>> {
         "pgdn" => tilde(6),
         "f1" | "f2" | "f3" | "f4" => {
             let c = (b'P' + name.as_bytes()[1] - b'1') as char;
-            if modifier > 1 {
-                format!("\x1b[1;{modifier}{c}").into_bytes()
-            } else {
-                format!("\x1bO{c}").into_bytes()
-            }
+            if modifier > 1 { format!("\x1b[1;{modifier}{c}").into_bytes() } else { format!("\x1bO{c}").into_bytes() }
         }
         "f5" => tilde(15),
         "f6" => tilde(17),

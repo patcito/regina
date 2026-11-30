@@ -40,8 +40,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (phase 1)");
 #[derive(Default)]
 pub struct Regina {
     core: AppCore,
-    /// A mutation's reply held while the hosts file it changed is written.
-    pending: Option<Value>,
+    /// Replies held while the hosts file their request changed is written,
+    /// by the request they answer (two writes may be out at once).
+    pending: Vec<(String, Value)>,
 }
 
 // ---- arguments --------------------------------------------------------------
@@ -322,6 +323,7 @@ impl Regina {
         let value = match source {
             "home" => {
                 core.set_demo(flag(args, 1));
+                core.set_auto_reconnect(args.get(7).and_then(Value::as_bool).unwrap_or(true));
                 core.tick(number(args, 0));
                 let q = HomeQuery {
                     query: text(args, 2),
@@ -609,12 +611,12 @@ impl Regina {
             }
             _ => return Err(DataError::UnknownSource(source.into())),
         };
-        self.persist(store, value)
+        self.persist(store, request_key(source, args), value)
     }
 
     /// Writes what the request changed: the secrets at once (the store is
     /// synchronous), the hosts file as one more storage request.
-    fn persist(&mut self, store: &mut Store, value: Value) -> Result<Answer, DataError> {
+    fn persist(&mut self, store: &mut Store, key: String, value: Value) -> Result<Answer, DataError> {
         if self.core.secrets_dirty {
             // A store that refuses (a drive with no secret store) keeps the flag, to try again.
             if store.set(SECRET, &self.core.secrets()).is_ok() {
@@ -623,7 +625,7 @@ impl Regina {
         }
         if self.core.hosts_dirty {
             self.core.hosts_dirty = false;
-            self.pending = Some(value);
+            self.pending.push((key, value));
             return Ok(Answer::Later(storage::request(
                 "fs.atomicWriteFile",
                 json!({"path": HOSTS_FILE, "text": self.core.hosts_file()}),
@@ -689,7 +691,9 @@ impl DataSource for Regina {
                 Err(e) => refused(format!("Could not write the report: {e}")),
             }));
         }
-        if let Some(value) = self.pending.take() {
+        let key = request_key(source, args);
+        if let Some(i) = self.pending.iter().position(|(k, _)| *k == key) {
+            let (_, value) = self.pending.remove(i);
             // The hosts file was written, or could not be (no storage in a
             // drive): the change stands in memory and the next change writes again.
             if result.is_err() {
@@ -727,6 +731,11 @@ fn engine() -> Result<Value, DataError> {
         Ok(grid) => format!("libghostty-vt, {}x{} grid drawn on this device", grid.cols, grid.rows),
         Err(e) => format!("libghostty-vt failed on this device: {e}"),
     }))
+}
+
+/// Names a request, to find its held reply when its write lands.
+fn request_key(source: &str, args: &[Value]) -> String {
+    format!("{source}{args:?}")
 }
 
 /// Standard base64 (the storage reply's encoding of a file's bytes).

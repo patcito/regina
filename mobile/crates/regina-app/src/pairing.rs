@@ -369,7 +369,9 @@ mod tests {
 
     #[test]
     fn regina_client_codes_parse() {
-        let code = format!("regina://pair?v=1&n=Studio&id=c0ffee&q=10.0.0.2%3A4433&q=studio.local%3A4433&t=10.0.0.2%3A4434&pin={FP}&s=one-time&exp=1900000000&mac=abc");
+        let code = format!(
+            "regina://pair?v=1&n=Studio&id=c0ffee&q=10.0.0.2%3A4433&q=studio.local%3A4433&t=10.0.0.2%3A4434&pin={FP}&s=one-time&exp=1900000000&mac=abc"
+        );
         let p = parse_payload(&code).unwrap();
         assert_eq!((p.address.as_str(), p.port), ("10.0.0.2", 4433), "the first QUIC candidate");
         assert_eq!(p.tcp_address, "10.0.0.2:4434");

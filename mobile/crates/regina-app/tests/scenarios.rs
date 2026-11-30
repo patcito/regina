@@ -168,6 +168,26 @@ fn connection_failures_fallbacks_and_drops() {
 }
 
 #[test]
+fn without_reconnect_a_dropped_host_stays_down_until_asked() {
+    let mut app = demo();
+    app.set_auto_reconnect(false);
+    let staging =
+        |app: &AppCore| app.home(&HomeQuery::default()).hosts.into_iter().find(|h| h.id == "demostaging").unwrap();
+    assert_eq!(staging(&app).state_kind, "online");
+    // The flaky host drops 45 s after it connected (T0 + 1 s).
+    app.tick(T0 + 47_000.0);
+    app.tick(T0 + 48_000.0);
+    assert_eq!(staging(&app).state_kind, "offline");
+    app.tick(T0 + 60_000.0);
+    assert_eq!(staging(&app).state_kind, "offline", "nothing dials it again");
+    assert!(app.logs().iter().any(|l| l.contains("not reconnecting")));
+    // A pull to refresh does.
+    app.refresh();
+    app.tick(T0 + 61_000.0);
+    assert_eq!(staging(&app).state_kind, "online");
+}
+
+#[test]
 fn pairing_persists_learns_pins_and_guards_changes() {
     let mut app = AppCore::default();
     app.load(None, None);
@@ -377,9 +397,17 @@ fn an_expired_one_time_code_is_refused_before_dialling() {
     app.tick(T0);
     let fp = "ab".repeat(32);
     // Expired a minute before T0.
-    let old = pairing::parse_payload(&format!("regina://pair?v=1&q=a.local%3A1&pin={fp}&s=x&exp={}", (T0 / 1000.0) as u64 - 60)).unwrap();
+    let old = pairing::parse_payload(&format!(
+        "regina://pair?v=1&q=a.local%3A1&pin={fp}&s=x&exp={}",
+        (T0 / 1000.0) as u64 - 60
+    ))
+    .unwrap();
     assert!(matches!(app.pair(old, false), Err(PairError::Invalid(e)) if e.contains("expired")));
-    let fresh = pairing::parse_payload(&format!("regina://pair?v=1&q=a.local%3A1&t=a.local%3A2&pin={fp}&s=x&exp={}", (T0 / 1000.0) as u64 + 600)).unwrap();
+    let fresh = pairing::parse_payload(&format!(
+        "regina://pair?v=1&q=a.local%3A1&t=a.local%3A2&pin={fp}&s=x&exp={}",
+        (T0 / 1000.0) as u64 + 600
+    ))
+    .unwrap();
     assert_eq!(app.pair(fresh, false), Ok(PairOutcome::Added("h1".into())));
     assert_eq!(app.paired()[0].tcp_address, "a.local:2");
     assert!(app.hosts_file().contains("a.local:2"), "the fallback address is kept");
