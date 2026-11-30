@@ -159,6 +159,8 @@ impl Atlas {
 
 /// The largest atlas this grows to.
 const MAX_ATLAS: u32 = 4096;
+/// The atlas it starts with.
+const INITIAL_ATLAS: u32 = 1024;
 
 /// Rasterizes and caches every glyph the terminal draws.
 pub struct Glyphs {
@@ -170,6 +172,8 @@ pub struct Glyphs {
     metrics: CellMetrics,
     sprites: HashMap<Key, Option<Sprite>>,
     clusters: HashMap<(String, bool, bool, u8), Vec<Placed>>,
+    /// The widest atlas the GPU takes (its `max_texture_dimension_2d`), at most [`MAX_ATLAS`].
+    max_atlas: u32,
 }
 
 impl Glyphs {
@@ -179,10 +183,30 @@ impl Glyphs {
             fonts,
             scale: ScaleContext::new(),
             shape: ShapeContext::new(),
-            atlas: Atlas::new(1024, 1024),
+            atlas: Atlas::new(INITIAL_ATLAS, INITIAL_ATLAS),
             metrics: CellMetrics::of(fonts, px),
             sprites: HashMap::new(),
             clusters: HashMap::new(),
+            max_atlas: MAX_ATLAS,
+        }
+    }
+
+    /// The largest texture the GPU takes: the atlas never grows past it (a
+    /// GLES 3.0 device may only offer 2048). An atlas already larger starts
+    /// over at that size.
+    pub fn set_max_atlas(&mut self, max: u32) {
+        let max = max.clamp(INITIAL_ATLAS, MAX_ATLAS);
+        if max == self.max_atlas {
+            return;
+        }
+        self.max_atlas = max;
+        if self.atlas.width > max || self.atlas.height > max {
+            let generation = self.atlas.generation + 1;
+            self.atlas = Atlas::new(max, max);
+            self.atlas.generation = generation;
+            self.atlas.dirty = Some((0, max));
+            self.sprites.clear();
+            self.clusters.clear();
         }
     }
 
@@ -218,11 +242,13 @@ impl Glyphs {
             return p.clone();
         }
         let generation = self.atlas.generation;
-        let placed = self.layout(text, bold, italic, cols);
+        let mut placed = self.layout(text, bold, italic, cols);
         if self.atlas.generation != generation {
             // The atlas filled up and was cleared while laying this out: the
-            // cached clusters point at sprites that are gone.
+            // cached clusters point at sprites that are gone, and so may this
+            // one's first glyphs. Laid out again in the fresh atlas.
             self.clusters.clear();
+            placed = self.layout(text, bold, italic, cols);
         }
         self.clusters.insert(key, placed.clone());
         placed
@@ -329,7 +355,7 @@ impl Glyphs {
             let at = match self.atlas.place(w, h) {
                 Some(at) => at,
                 None => {
-                    if self.atlas.width < MAX_ATLAS {
+                    if self.atlas.width * 2 <= self.max_atlas {
                         self.grow();
                     } else {
                         self.reset();
@@ -463,5 +489,73 @@ mod tests {
             assert!(!g.cluster(&c.to_string(), false, false, 1).is_empty(), "{c}");
         }
         assert!(g.atlas.width > 1024 || g.atlas.generation > gen0, "it had to make room");
+    }
+
+    /// Whether every glyph of `placed` is one the atlas holds now.
+    fn current(g: &Glyphs, placed: &[Placed]) -> bool {
+        placed.iter().all(|p| g.sprites.values().any(|s| *s == Some(p.sprite)))
+    }
+
+    #[test]
+    fn a_frame_drawn_while_the_atlas_starts_over_points_only_at_what_it_holds() {
+        let mut r = crate::Renderer::new(fonts(), 400.0, 1.0);
+        r.glyphs.set_max_atlas(1024);
+        let m = r.glyphs.metrics();
+        let (fg, bg) = (regina_frame::Rgb::hex24(0xffffff), regina_frame::Rgb::hex24(0));
+        // Other glyphs fill most of the atlas; the frame's own fit in it alone.
+        for c in 'a'..='h' {
+            r.glyphs.cluster(&c.to_string(), false, false, 1);
+        }
+        let mut f = regina_frame::Frame::blank(12, 1, fg, bg);
+        for (cell, c) in f.cells.iter_mut().zip('A'..='L') {
+            cell.text = c.to_string();
+        }
+        let view = crate::View {
+            width: 12 * m.cell_w,
+            height: m.cell_h,
+            origin: (0, 0),
+            shift: 0,
+            now_ms: 0.0,
+            focused: true,
+            indicator: 0.0,
+            scale: 1.0,
+        };
+        let generation = r.glyphs.atlas.generation;
+        let quads = r.build(&f, &view).to_vec();
+        assert!(r.glyphs.atlas.generation > generation, "the atlas had to start over during the frame");
+        let masks: Vec<_> = quads.iter().filter(|q| q.kind == crate::Kind::Mask).collect();
+        assert_eq!(masks.len(), 12);
+        for q in masks {
+            let held = r.glyphs.sprites.values().flatten().any(|s| [s.rect[0], s.rect[1], s.rect[2], s.rect[3]].map(|v| v as f32) == q.uv);
+            assert!(held, "a quad draws from the atlas as it was before it started over: {:?}", q.uv);
+        }
+    }
+
+    #[test]
+    fn the_atlas_stays_within_the_gpus_limit_and_clusters_survive_it_starting_over() {
+        let mut g = Glyphs::new(fonts(), 120.0);
+        g.set_max_atlas(1024);
+        // The base's glyph is cached; then the atlas is full when the mark, the
+        // cluster's second glyph, is placed, and at the limit it starts over.
+        assert_eq!(g.cluster("x", false, false, 1).len(), 1);
+        g.atlas.next_y = g.atlas.height;
+        g.atlas.shelves.clear();
+        let generation = g.atlas.generation;
+        let placed = g.cluster("x\u{323}", false, false, 1);
+        assert_eq!(placed.len(), 2, "a base and a mark");
+        assert_eq!(g.atlas.generation, generation + 1, "the atlas started over");
+        assert_eq!(g.atlas.width, 1024, "never wider than the GPU takes");
+        assert!(current(&g, &placed), "a glyph points at the atlas from before it started over");
+        let again = g.cluster("x\u{323}", false, false, 1);
+        assert!(current(&g, &again), "and so does the cached cluster");
+        // A limit below the atlas already in use starts it over at the limit.
+        let mut big = Glyphs::new(fonts(), 220.0);
+        for c in ('A'..='Z').chain('a'..='z').chain('0'..='9') {
+            big.cluster(&c.to_string(), false, false, 1);
+        }
+        assert!(big.atlas.width > 1024);
+        big.set_max_atlas(1024);
+        assert_eq!((big.atlas.width, big.atlas.height), (1024, 1024));
+        assert!(!big.cluster("Q", false, false, 1).is_empty());
     }
 }

@@ -44,7 +44,13 @@ impl Renderer {
     /// Builds the frame's quads for `view`.
     pub fn build(&mut self, frame: &Frame, view: &View) -> &[Quad] {
         let mut quads = std::mem::take(&mut self.quads);
+        let generation = self.glyphs.atlas.generation;
         scene::build(frame, &mut self.glyphs, view, &mut quads);
+        if self.glyphs.atlas.generation != generation {
+            // The atlas grew or started over part way: the quads built before
+            // that may point at glyphs it no longer holds. Once more, in it.
+            scene::build(frame, &mut self.glyphs, view, &mut quads);
+        }
         self.quads = quads;
         &self.quads
     }

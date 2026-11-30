@@ -401,6 +401,8 @@ impl Surface for Terminal {
             }
         }
         let (Some(renderer), Some(layout)) = (self.renderer.as_mut(), self.layout) else { return false };
+        // The atlas is one texture: never larger than this device takes.
+        renderer.glyphs.set_max_atlas(device.limits().max_texture_dimension_2d);
         let (w, h) = frame.pixels();
         let origin = ((layout.origin.0 * self.scale).round() as i32, (layout.origin.1 * self.scale).round() as i32);
         let since_scroll = frame.now_ms - self.scrolled_at;
