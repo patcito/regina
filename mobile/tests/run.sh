@@ -272,6 +272,37 @@ if group contract; then
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract --json --errors-only"
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
+    # Every dialog an action opens with showModal is presented by Android's
+    # painted host only when it is an alert-shaped alertdialog (or a dialog
+    # whose author painted its surface); a plain dialog is refused in the
+    # journal and nothing opens (host/android/README.md, "The top layer").
+    # A content-height sheet is a navigationPresentation="modal" route.
+    cat >"$T/dialog_presentation.awk" <<'AWK'
+/^[[:space:]]*dialog id="/ {
+  id = $0; sub(/^[[:space:]]*dialog id="/, "", id); sub(/".*/, "", id)
+  seen[id] = 1
+  ok[id] = ($0 ~ /role="alertdialog"/ || $0 ~ /background-color=/ || $0 ~ /background-image=/)
+}
+/showModal\(/ {
+  line = $0
+  while (match(line, /showModal\("[^"]+"\)/)) {
+    t = substr(line, RSTART, RLENGTH)
+    sub(/^showModal\("/, "", t); sub(/"\)$/, "", t)
+    line = substr(line, RSTART + RLENGTH)
+    wanted[t] = 1
+  }
+}
+END {
+  bad = 0
+  for (t in wanted) if ((t in seen) && !ok[t]) {
+    print "for Android a plain dialog is refused, present a route instead: showModal(\"" t "\")"
+    bad = 1
+  }
+  if (!bad) print "ok"
+}
+AWK
+    expect "every dialog showModal opens is one Android's painted host presents" 0 "^ok$" -- \
+      bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
       expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 10 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
