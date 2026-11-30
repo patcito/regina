@@ -551,6 +551,41 @@ fn keys_the_link_refused_before_it_was_up_go_first_once_it_is() {
     assert_eq!(s.link().input(), b"x", "once");
 }
 
+/// An input method that commits without an edit of its own (the action key
+/// commits what composes, then submits; a keyboard keeps its last word
+/// marked): the held text goes before the key, never dropped.
+#[test]
+fn a_composition_the_field_committed_in_place_goes_before_the_next_key() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}echo tapped"), true, now);
+    assert!(s.link().input().is_empty(), "nothing while it composes");
+    s.key("Enter", "Enter", 0, KeyAction::Down, now);
+    assert_eq!(s.link().input(), b"echo tapped\r");
+    // Then the view writes its reset back, and typing goes on from there.
+    s.link_mut().take();
+    let z = s.field_reset().expect("nothing composes any more");
+    s.field_input(&format!("{z}ls"), false, now);
+    assert_eq!(s.link().input(), b"ls");
+}
+
+/// Ctrl latched on the bar, then a letter the keyboard starts composing:
+/// the chord goes at once (it waited for a space, then Ctrl took that key).
+#[test]
+fn a_latched_ctrl_and_a_composing_letter_is_the_chord_at_once() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    s.accessory("ctrl", now);
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}c"), true, now);
+    assert_eq!(s.link().input(), b"\x03");
+    assert!(!s.sticky().ctrl.held(), "the latch let go");
+    // The keyboard then ends its composition of that letter: nothing more.
+    s.field_input(&format!("{z}c"), false, now);
+    assert_eq!(s.link().input(), b"\x03");
+}
+
 #[test]
 fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
     // The desktop sends an input method's commit with prediction off

@@ -60,11 +60,14 @@ pub struct Field {
     /// What the field holds as far as this side knows: the last value whose
     /// edits were sent (or the reset it was asked for, once that landed).
     last: String,
+    /// The field's value while it composes (what a commit with no edit of
+    /// its own leaves in it: [`Field::commit_held`]).
+    composed: String,
 }
 
 impl Default for Field {
     fn default() -> Self {
-        Field { preedit: String::new(), target: A, landed: true, last: SENTINEL.into() }
+        Field { preedit: String::new(), target: A, landed: true, last: SENTINEL.into(), composed: String::new() }
     }
 }
 
@@ -135,9 +138,11 @@ impl Field {
             // Nothing is sent: what composes is shown, and the base stays.
             self.last = prior;
             self.preedit = added;
+            self.composed = value.to_string();
             return Vec::new();
         }
         self.preedit.clear();
+        self.composed.clear();
         self.last = value.to_string();
         // Ask for a fresh reset when the field holds more than the sentinel it
         // was asked for: the other one, once this one was seen to land.
@@ -170,6 +175,19 @@ impl Field {
     /// The composition was abandoned (focus left, the screen went away).
     pub fn cancel(&mut self) {
         self.preedit.clear();
+        self.composed.clear();
+    }
+
+    /// The field stopped composing without an edit of its own (an input
+    /// method committed in place, the action key committed it): what it
+    /// composed is the field's text now. Answers its edits, as
+    /// [`Field::input`] would for that value; none when nothing composes.
+    pub fn commit_held(&mut self) -> Vec<Edit> {
+        if !self.composing() {
+            return Vec::new();
+        }
+        let value = std::mem::take(&mut self.composed);
+        self.input(&value, false)
     }
 }
 

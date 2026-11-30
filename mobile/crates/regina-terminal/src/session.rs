@@ -549,15 +549,20 @@ impl<L: Link> TerminalSession<L> {
         if let Some(bit) = keys::modifier_bit(code) {
             if action == KeyAction::Up { self.held &= !bit } else { self.held |= bit }
         }
+        let held = if action != KeyAction::Up && keys::modifier_bit(code).is_none() {
+            self.commit_held_composition(now)
+        } else {
+            Changed::default()
+        };
         let ghostty = keys::key_for_code(code)
             .or_else(|| keys::key_for_name(key))
             .or_else(|| key.chars().next().filter(|_| key.chars().count() == 1).and_then(keys::key_for_char).map(|(k, _)| k));
         let Some(ghostty) = ghostty else {
             // No key behind it (an emoji from a hardware keyboard's IME): its text.
             if action != KeyAction::Up && !key.is_empty() && key.chars().count() == 1 {
-                return self.text(key, now);
+                return held.or(self.text(key, now));
             }
-            return Changed::default();
+            return held;
         };
         let mut mods = mods | self.held;
         if action != KeyAction::Up {
@@ -576,7 +581,7 @@ impl<L: Link> TerminalSession<L> {
         if had_sticky {
             self.sticky.used();
         }
-        let changed = self.send(&bytes, action != KeyAction::Up, now);
+        let changed = held.or(self.send(&bytes, action != KeyAction::Up, now));
         if had_sticky { changed.or(self.bump()) } else { changed }
     }
 
@@ -613,6 +618,11 @@ impl<L: Link> TerminalSession<L> {
 
     /// The input field's value changed (see [`crate::field`]).
     pub fn field_input(&mut self, value: &str, composing: bool, now: Instant) -> Changed {
+        // With the bar's Ctrl or Alt latched the next key is a chord, not text
+        // to compose: Gboard composes even a single letter (the field cannot
+        // ask Android for a field that never composes), which held Ctrl+C
+        // back until a space and put the Ctrl on whatever key came then.
+        let composing = composing && self.sticky.mods() == 0;
         let was = self.field.preedit().to_string();
         let edits = self.field.input(value, composing);
         let mut changed = if was != self.field.preedit() { self.bump() } else { Changed::default() };
@@ -622,6 +632,24 @@ impl<L: Link> TerminalSession<L> {
             changed = changed.or(self.bump());
         }
         let committed = !was.is_empty();
+        changed.or(self.apply_edits(edits, committed, now))
+    }
+
+    /// A key arrived while this side still holds a composition the field no
+    /// longer composes: an input method's commit Exact reports with no edit
+    /// of its own (the action key commits what is composing, then submits;
+    /// a keyboard keeps a word marked after its space). The held text goes
+    /// first, as typed, then the key: it was dropped before.
+    fn commit_held_composition(&mut self, now: Instant) -> Changed {
+        if !self.field.composing() {
+            return Changed::default();
+        }
+        let edits = self.field.commit_held();
+        self.apply_edits(edits, true, now).or(self.bump())
+    }
+
+    fn apply_edits(&mut self, edits: Vec<Edit>, committed: bool, now: Instant) -> Changed {
+        let mut changed = Changed::default();
         for e in edits {
             changed = changed.or(match e {
                 Edit::Backspace(n) => {
@@ -671,10 +699,11 @@ impl<L: Link> TerminalSession<L> {
     /// Pastes `text`: control bytes made safe and bracketed when the program
     /// asked for it (libghostty's paste encoder). Not predicted.
     pub fn paste(&mut self, text: &str, now: Instant) -> Changed {
+        let held = self.commit_held_composition(now);
         let bracketed = self.term.vt().dec_mode(2004);
         let bytes = regina_vt::encode_paste(text, bracketed);
         self.selection = None;
-        self.send(&bytes, false, now).or(self.bump())
+        held.or(self.send(&bytes, false, now)).or(self.bump())
     }
 
     /// The canvas's size in cells changed (layout, rotation, pinch); the core
