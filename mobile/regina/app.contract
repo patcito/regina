@@ -228,7 +228,7 @@ component Regina
   state scrollback = 10000 persist
   state bellHaptic = true persist
   state echoPrediction = true persist
-  state predictionUnderline = true persist
+  state predictionUnderline = false persist
   state accessoryKeys: string[] = ["esc", "tab", "ctrl", "left", "up", "down", "right"] persist
   state ctrlSticky = true persist
   state optionAsAlt = true persist
@@ -315,6 +315,10 @@ component Regina
   derive pageCount = max(1, ceil(sw.cards.length / 6))
   derive pageCards = sw.cards.slice(min(switcherPage, pageCount - 1) * 6, min(switcherPage, pageCount - 1) * 6 + 6)
   derive activeCard = match first(sw.cards.filter(c => c.key == aimed)) { case some(c) => c.title, case none => match first(sw.cards) { case some(c) => c.title, case none => "No terminals" } }
+  derive activeCardOf = match first(sw.cards.filter(c => c.key == aimed)) { case some(c) => some(c), case none => first(sw.cards) }
+  derive activeIcon = match activeCardOf { case some(c) => c.icon, case none => "" }
+  derive activeTile = match activeCardOf { case some(c) => c.tile, case none => "" }
+  derive activeWorkspace = match activeCardOf { case some(c) => c.workspace, case none => "" }
 
   // ---- time: one tick a second asks the live sources again ----
   task clock mount
@@ -467,6 +471,12 @@ component Regina
       activeHost = replyId(paired)
       scanPayload = ""
       endTrack()
+      // The token typed by hand is kept by the data side now, not in the view.
+      mToken = ""
+      mFingerprint = ""
+      mAddress = ""
+      mPort = ""
+      mName = ""
       nav = back(nav)
       if haptics
         haptic("success")
@@ -506,10 +516,13 @@ component Regina
     after(1, takeScan)
   action takeScan
     scanPayload = scanned
+    // The code is read: the camera goes off while the person checks it.
+    endTrack()
     if haptics
       haptic("success")
   action rescan
     scanPayload = ""
+    send opened = getUserMedia(video=true, videoConstraints=backCamera)
   action pairScanned
     send paired = pairPayload(scanPayload, false, demoMode)
   action pairLinked
@@ -753,8 +766,8 @@ component Regina
               button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
                 image "symbol:back" color="-exact-label"
               SessionIcon(icon=term.icon, tile=term.tile, size=26)
-              column flex=1 min-width=0
-                row gap=6 align-items="baseline" min-width=0
+              column flex=1 min-width=0 overflow="hidden"
+                row gap=6 align-items="baseline" min-width=0 overflow="hidden"
                   text term.title role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
                   text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
                 text (term.workspace == "" ? term.hostName : `${term.workspace} · ${term.hostName}`) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
@@ -785,7 +798,10 @@ component Regina
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="switcher-close"
                 image "symbol:close" color="-exact-label"
-              text activeCard role="heading" aria-level=1 flex=1 min-width=0 text-align="center" font="-exact-headline" color="-exact-label" line-clamp=1 testId="switcher-title"
+              row flex=1 min-width=0 gap=8 align-items="center" justify-content="center"
+                if activeIcon != ""
+                  SessionIcon(icon=activeIcon, tile=activeTile, size=22)
+                text activeCard role="heading" aria-level=1 min-width=0 font="-exact-headline" color="-exact-label" line-clamp=1 testId="switcher-title"
               button popovertarget="switcher-menu" aria-label="Switcher Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="switcher-more"
                 image "symbol:more" color="-exact-label"
             scroll flex=1 min-height=0 testId="switcher-grid"
@@ -810,6 +826,8 @@ component Regina
               button popovertarget="switcher-hosts" aria-label=`Host: ${sw.hostName}. Switch Host` buttonStyle="bordered" testId="switcher-host"
                 text sw.hostName
                 image "symbol:icon.updown"
+              if activeWorkspace != ""
+                text activeWorkspace font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="switcher-workspace"
               if pageCount > 1
                 row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
                   for n in range(pageCount) key=n
@@ -848,11 +866,11 @@ component Regina
                       text check.token font="-exact-footnote" color="-exact-system-red" testId="manual-token-error"
                 row
                   column flex=1 min-width=0 gap=4
-                    textarea value=mFingerprint input=editFingerprint placeholder="Certificate fingerprint (SHA-256, optional)" aria-label="Certificate Fingerprint" rows=2 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" testId="manual-fingerprint"
-                    if check.fingerprint != ""
+                    textarea value=mFingerprint input=editFingerprint placeholder="Certificate fingerprint (SHA-256)" aria-label="Certificate Fingerprint" rows=2 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" testId="manual-fingerprint"
+                    if mFingerprint != "" and check.fingerprint != ""
                       text check.fingerprint font="-exact-footnote" color="-exact-system-red" testId="manual-fingerprint-error"
                 footer
-                  text (mFingerprint.trim() == "" ? "Without a fingerprint, Regina pins the certificate the host presents the first time (trust on first use). Compare it with `rgn pair` on the host." : "The connection is refused unless the host presents this certificate.") testId="manual-hint"
+                  text "Required. The connection is refused unless the host presents this certificate; the link `rgn pair` prints carries it as pin=." testId="manual-hint"
               if reply(paired) != "" and replyCode(paired) != "pin-changed"
                 section
                   row
@@ -1131,9 +1149,9 @@ component Regina
                   header
                     text "Certificate"
                   row
-                    text (h.fingerprint == "" ? "Not pinned yet: the first connection pins it." : h.fingerprint) font-family="ui-monospace, monospace" font="-exact-footnote" white-space="pre-wrap" flex=1 testId="hostdetail-fingerprint"
+                    text h.fingerprint font-family="ui-monospace, monospace" font="-exact-footnote" white-space="pre-wrap" flex=1 testId="hostdetail-fingerprint"
                   footer
-                    text (h.trust == "pinned" ? "Pinned when paired." : h.trust == "learned" ? "Pinned on first use. Check it matches `rgn pair` on the host." : "Unverified until the first connection.") testId="hostdetail-trust"
+                    text (h.trust == "redeeming" ? "Pinned when paired. The pairing code's one-time secret is traded for this device's own token on the first connection." : "Pinned when paired: a host presenting any other certificate is refused.") testId="hostdetail-trust"
                 if not h.demo
                   section
                     button press=startHostRename(h.id, h.name) testId="hostdetail-rename"
@@ -1271,7 +1289,7 @@ component Regina
             image "symbol:icon.qr"
             text "Pair via QR Code"
       dialog id="rename" role="alertdialog" aria-label="Rename Session"
-        input value=renameDraft input=editRename submit=rename aria-label="Name" autofocus=true testId="rename-field"
+        input value=renameDraft input=editRename aria-label="Name" autofocus=true testId="rename-field"
         button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"
           text "Rename"
         button commandfor="rename" command="close" testId="rename-cancel"
@@ -1283,7 +1301,7 @@ component Regina
         button commandfor="close" command="close" testId="close-cancel"
           text "Cancel"
       dialog id="host-rename" role="alertdialog" aria-label="Rename Host"
-        input value=hostDraft input=editHostDraft submit=saveHostName aria-label="Host Name" autofocus=true testId="host-rename-field"
+        input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true testId="host-rename-field"
         button press=saveHostName commandfor="host-rename" command="close" disabled=(hostDraft.trim() == "") testId="host-rename-save"
           text "Rename"
         button commandfor="host-rename" command="close" testId="host-rename-cancel"
@@ -1335,9 +1353,9 @@ component DiagRow
     value: string
     id: string
   view
-    row gap=12
+    row gap=12 flex=1 width="100%" min-width=0
       text label flex-shrink=0
-      text value color="-exact-secondary-label" text-align="end" flex=1 min-width=0 overflow-wrap="anywhere" testId=id
+      text value color="-exact-secondary-label" text-align="end" flex=1 min-width=0 overflow-wrap="break-word" testId=id
 
 component ThemeRow
   props

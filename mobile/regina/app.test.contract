@@ -143,12 +143,17 @@ test "manual pairing validates each field, then connects the host"
   expect text "manual-fingerprint-error" == "A SHA-256 fingerprint has 64 hex digits; this has 3."
   type "manual-fingerprint" ""
   clock data
+  expect disabled "manual-save"
+  expect tree missing "manual-fingerprint-error"
+  type "manual-fingerprint" "SHA256:5C1B7F0E2A9D4C3B8E6F1A0D9C8B7A6F5E4D3C2B1A09F8E7D6C5B4A392817060"
+  clock data
   expect enabled "manual-save"
   tap "manual-save"
   clock data
   clock settle
   expect tree has "route-home"
   expect state activeHost == "h1"
+  expect state mToken == ""
   clock +1000
   clock +1000
   clock data
@@ -165,6 +170,7 @@ test "a host that cannot be reached says so in the banner, and Retry dials again
   clock settle
   type "manual-address" "box.unreachable.example"
   type "manual-token" "tok"
+  type "manual-fingerprint" "5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060"
   clock data
   tap "manual-save"
   clock data
@@ -286,6 +292,7 @@ test "the switcher shows every terminal, switches host and closes a card"
   clock data
   expect tree has "route-switcher"
   expect text "switcher-host" == "Studio"
+  expect text "switcher-workspace" == "storefront"
   expect tree has "card-demostudio~1"
   expect tree has "card-demostudio~6"
   tap "switcher-host"
@@ -384,7 +391,7 @@ test "paired hosts are kept across launches and managed in settings"
   clock settle
   clock data
   expect text "hostdetail-title" == "Lab"
-  expect text "hostdetail-trust" == "Pinned when paired."
+  expect text "hostdetail-trust" == "Pinned when paired: a host presenting any other certificate is refused."
   tap "hostdetail-rename"
   type "host-rename-field" "Lab Mini"
   tap "host-rename-save"
@@ -449,3 +456,37 @@ test "regina-client's pairing code opens with its one-time secret"
   clock data
   expect text "host-title-h1" == "Studio Mini"
   expect text "title-h1~1" == "Shell"
+  // The one-time secret was traded for this device's own token, which is what a relaunch dials with.
+  tap "open-settings"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  clock +1000
+  clock data
+  tap "hostrow-h1"
+  clock settle
+  clock data
+  expect text "hostdetail-trust" == "Pinned when paired: a host presenting any other certificate is refused."
+  reload
+  clock +1000
+  clock +1000
+  clock data
+  expect text "title-h1~1" == "Shell"
+
+test "a manual pairing needs the certificate fingerprint"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "home-more"
+  tap "menu-connect"
+  tap "connect-manual"
+  clock settle
+  type "manual-address" "lab.local"
+  type "manual-token" "tok"
+  clock data
+  expect disabled "manual-save"
+  expect text "manual-hint" == "Required. The connection is refused unless the host presents this certificate; the link `rgn pair` prints carries it as pin=."
+  type "manual-fingerprint" "abc"
+  clock data
+  expect text "manual-fingerprint-error" == "A SHA-256 fingerprint has 64 hex digits; this has 3."
+  expect disabled "manual-save"
