@@ -280,8 +280,8 @@ impl Grid {
                 continue;
             }
             let text = if cell.text.is_empty() { " " } else { cell.text.as_str() };
-            if let Some(last) = runs.last_mut() {
-                if last.fg == fg
+            if let Some(last) = runs.last_mut()
+                && last.fg == fg
                     && last.bg == bg
                     && last.bold == cell.bold
                     && last.italic == cell.italic
@@ -291,7 +291,6 @@ impl Grid {
                     last.cols += 1;
                     continue;
                 }
-            }
             runs.push(Run {
                 col,
                 cols: 1,

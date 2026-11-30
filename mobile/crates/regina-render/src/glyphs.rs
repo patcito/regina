@@ -450,7 +450,7 @@ mod tests {
     fn combining_marks_shape_with_their_base() {
         let mut g = Glyphs::new(fonts(), 26.0);
         let e = g.cluster("e\u{301}", false, false, 1);
-        assert!(e.len() >= 1, "{e:?}");
+        assert!(!e.is_empty(), "{e:?}");
         let plain = g.cluster("e", false, false, 1);
         assert_ne!(e, plain, "the accent is drawn");
     }

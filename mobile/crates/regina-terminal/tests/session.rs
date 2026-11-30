@@ -511,7 +511,7 @@ fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
     pty(&mut s, RAW, 3, now);
     s.field_input(&format!("{z}é"), true, now);
     s.field_input(&format!("{z}é"), false, now);
-    assert_eq!(s.link().input().ends_with("é".as_bytes()), true);
+    assert!(s.link().input().ends_with("é".as_bytes()));
     assert!(predicted(&s.frame()).is_empty(), "a commit is not predicted");
 }
 

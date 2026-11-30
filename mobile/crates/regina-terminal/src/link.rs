@@ -67,7 +67,7 @@ pub enum StreamEvent {
 impl StreamEvent {
     /// A `PTY_STATE` from regina-client's decoded form.
     pub fn pty_state(echo: bool, icanon: bool, ack_seq: u64) -> StreamEvent {
-        let flags = (echo as u8) * regina_echo::FLAG_ECHO | (icanon as u8) * regina_echo::FLAG_ICANON;
+        let flags = ((echo as u8) * regina_echo::FLAG_ECHO) | ((icanon as u8) * regina_echo::FLAG_ICANON);
         StreamEvent::PtyState { flags, ack_seq }
     }
 }
