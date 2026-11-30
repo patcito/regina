@@ -1,0 +1,320 @@
+//! regina-client against a real herdr-core: pairing, QUIC and the TCP
+//! fallback, a shell's input and output, resize, lists, completion, restart,
+//! refusals. `mobile/tests/run.sh client` builds the core and runs these.
+
+mod common;
+
+use common::*;
+use regina_client::*;
+use std::time::Duration;
+
+const LONG: Duration = Duration::from_secs(20);
+
+#[test]
+fn pair_then_run_a_shell_over_quic() {
+    let core = Core::start();
+    let code = core.pairing();
+    assert_eq!(code.core_id, core.core_id());
+    assert!(matches!(code.credential, Credential::Secret(_)));
+    let host = pairing::redeem(&code, "Test Phone", Duration::from_secs(5)).unwrap();
+    assert_ne!(host.token, TOKEN, "the device has a token of its own");
+    assert_eq!(core.ok(&["pair", "ls"])["devices"][0]["name"], "Test Phone");
+    // The secret is used up.
+    assert_eq!(pairing::redeem(&code, "again", Duration::from_secs(5)).unwrap_err().kind, ErrorKind::Expired);
+
+    let client = Client::connect(host, quick());
+    let features = connected(&client);
+    assert_eq!(transport(&client), Transport::Quic);
+    assert!(features.regina_echo && features.terminal_complete && features.automatic_input, "{features:?}");
+    assert!(features.key_datagrams, "a direct QUIC client gets ordered key datagrams");
+    assert_eq!(regina_wire_version(&features.version), env_version());
+    // hello names the device (its own key).
+    let whoami = client.call("server.clients", serde_json::json!({})).unwrap();
+    assert!(whoami.to_string().contains("regina-mobile"), "{whoami}");
+
+    let address = shell(&client);
+    until("the new terminal in the list", LONG, || client.terminals().into_iter().find(|t| t.address == address));
+    let att = client.attach_terminal(&address, attach_opts()).unwrap();
+    let mut screen = Screen::new();
+    screen.pump(&att, Duration::from_millis(300));
+    let seqs = type_keys(&att, "echo hello-$((6*7))\r");
+    assert_eq!(seqs.first(), Some(&1), "sequenced input starts at 1");
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+    screen.until(&att, "hello-42", LONG);
+    // The core acknowledges the input (PTY_STATE or the echo-sync datagram).
+    let last = *seqs.last().unwrap();
+    let acked = |s: &Screen| s.saw(|e| matches!(e, TermEvent::PtyState { ack_seq, .. } if *ack_seq >= last));
+    let deadline = std::time::Instant::now() + LONG;
+    while !acked(&screen) {
+        assert!(std::time::Instant::now() < deadline, "no input ACK");
+        screen.pump(&att, Duration::from_millis(100));
+    }
+
+    // Resize, as the shell sees it.
+    att.resize(100, 30).unwrap();
+    type_keys(&att, "stty size\r");
+    screen.until(&att, "30 100", LONG);
+
+    // Lists and workspaces follow the core's events.
+    let info = until("size in the list", LONG, || {
+        client.terminals().into_iter().find(|t| t.address == address && t.cols == 100)
+    });
+    assert!(info.live);
+    assert_eq!(info.cwd, "/");
+    assert!(client.workspaces().iter().any(|w| w.folder == "/" && w.sessions.iter().any(|s| s.address == address)));
+
+    // terminal.complete, while bash is in the foreground.
+    let c = until("completion", LONG, || client.complete(&address, "/et").ok().filter(|c| !c.entries.is_empty()));
+    assert!(c.entries.iter().any(|(n, k)| n == "etc" && k == "dir"), "{c:?}");
+    assert_eq!(c.shell, "bash");
+
+    // A big paste goes on the stream, in order with the keys.
+    let paste = format!("echo {}\r", "x".repeat(3000));
+    att.send_input(paste.as_bytes()).unwrap();
+    type_keys(&att, "echo after-paste\r");
+    screen.until(&att, "after-paste\r\n", LONG);
+    assert!(screen.text.contains(&"x".repeat(3000)));
+
+    // History of events.
+    assert!(client.history().iter().any(|e| matches!(e.event, Event::State(ConnectionState::Connected { .. }))));
+    assert!(client.history().iter().any(|e| matches!(&e.event, Event::Core { kind, .. } if kind == "created")));
+
+    // Close: the stream ends with the reason.
+    client.close_terminal(&address).unwrap();
+    let deadline = std::time::Instant::now() + LONG;
+    while !screen.saw(|e| matches!(e, TermEvent::Closed { .. })) {
+        assert!(std::time::Instant::now() < deadline, "no close");
+        screen.pump(&att, Duration::from_millis(100));
+    }
+    assert!(att.send_input(b"x").is_err(), "a closed stream takes no input");
+    client.disconnect();
+    wait_for(&client, "disconnect", LONG, |s| *s == ConnectionState::Disconnected);
+}
+
+fn regina_wire_version(v: &str) -> (u64, u64, u64) {
+    // The client reads `0.1.27`, `hc 0.1.27` and `rgn 0.1.27` alike.
+    let words: Vec<&str> = v.split_whitespace().collect();
+    let last = words.last().copied().unwrap_or_default();
+    let mut p = last.split('.').map(|n| n.parse::<u64>().unwrap_or(0));
+    (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0))
+}
+
+fn env_version() -> (u64, u64, u64) {
+    let out = std::process::Command::new(core_bin()).arg("--version").output().unwrap();
+    regina_wire_version(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+#[test]
+fn the_tcp_fallback_carries_everything_when_udp_does_not_get_through() {
+    let core = Core::start();
+    let mut host = core.host();
+    // Nothing answers QUIC there: the client falls back to TLS over TCP.
+    host.address = format!("127.0.0.1:{}", free_port());
+    let client = Client::connect(host, quick());
+    let features = connected(&client);
+    assert_eq!(transport(&client), Transport::TcpTls);
+    assert!(features.regina_echo && !features.key_datagrams, "no datagrams over TCP: {features:?}");
+    let address = shell(&client);
+    let att = client.attach_terminal(&address, attach_opts()).unwrap();
+    let mut screen = Screen::new();
+    let seqs = type_keys(&att, "echo tcp-$((40+2))\r");
+    assert_eq!(seqs[0], 1, "stream INPUT_SEQ is numbered too");
+    screen.until(&att, "tcp-42", LONG);
+    let last = *seqs.last().unwrap();
+    let deadline = std::time::Instant::now() + LONG;
+    while !screen.saw(|e| matches!(e, TermEvent::PtyState { ack_seq, .. } if *ack_seq >= last)) {
+        assert!(std::time::Instant::now() < deadline, "no ACK over TCP");
+        screen.pump(&att, Duration::from_millis(100));
+    }
+    // After two QUIC failures it starts with TCP; it never got QUIC here.
+    assert!(
+        client
+            .history()
+            .iter()
+            .any(|e| matches!(e.event, Event::State(ConnectionState::Connecting { transport: Transport::Quic, .. })))
+    );
+}
+
+#[test]
+fn a_core_restart_is_resumed_with_the_same_terminal() {
+    let core = Core::start();
+    let client = Client::connect(core.host(), quick());
+    connected(&client);
+    let address = shell(&client);
+    let att = client.attach_terminal(&address, attach_opts()).unwrap();
+    let mut screen = Screen::new();
+    type_keys(&att, "X=kept-across; echo before-$X\r");
+    screen.until(&att, "before-kept-across", LONG);
+
+    core.restart();
+    let deadline = std::time::Instant::now() + LONG;
+    while !screen.saw(|e| matches!(e, TermEvent::Resumed)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never resumed: {:?}\n{:?}\n{:?}",
+            client.state(),
+            screen.events.iter().filter(|e| !matches!(e, TermEvent::Output(_))).collect::<Vec<_>>(),
+            client
+                .history()
+                .iter()
+                .map(|e| format!("{:?}", e.event).chars().take(120).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        screen.pump(&att, Duration::from_millis(100));
+    }
+    assert!(screen.saw(|e| matches!(e, TermEvent::Suspended)), "the drop was reported first");
+    connected(&client);
+    // The same shell (its variable survived), input numbered from 1 again.
+    let seqs = type_keys(&att, "echo after-$X\r");
+    assert_eq!(seqs[0], 1);
+    screen.until(&att, "after-kept-across", LONG);
+}
+
+#[test]
+fn a_wrong_token_or_pin_stops_for_good() {
+    let core = Core::start();
+    // QUIC says "unauthorized": refused at once.
+    let mut bad = core.host();
+    bad.token = "not-the-token-0123456789".into();
+    let client = Client::connect(bad.clone(), quick());
+    let st = wait_for(&client, "refusal", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+    assert!(
+        matches!(st, ConnectionState::Failed { error } if error.kind == ErrorKind::AuthRejected),
+        "{:?}",
+        client.state()
+    );
+    assert_eq!(client.call("terminal.list", serde_json::json!({})).unwrap_err().kind, ErrorKind::NotConnected);
+    // TCP only: the core closes the stream; twice in a row is a refusal.
+    bad.address = format!("127.0.0.1:{}", free_port());
+    let client = Client::connect(bad, quick());
+    let st = wait_for(&client, "TCP refusal", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+    assert!(matches!(st, ConnectionState::Failed { error } if error.kind == ErrorKind::AuthRejected));
+
+    // Another certificate than the pinned one, on both transports.
+    for quic in [true, false] {
+        let mut pinned = core.host();
+        pinned.cert_pin = "00".repeat(32);
+        if !quic {
+            pinned.address = format!("127.0.0.1:{}", free_port());
+        }
+        let client = Client::connect(pinned, quick());
+        let st = wait_for(&client, "pin refusal", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+        assert!(matches!(&st, ConnectionState::Failed { error } if error.kind == ErrorKind::CertMismatch), "{st:?}");
+    }
+
+    // A core with another id at the paired address.
+    let mut other = core.host();
+    other.core_id = Some("someone-else".into());
+    let client = Client::connect(other, quick());
+    let st = wait_for(&client, "wrong core", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+    assert!(matches!(&st, ConnectionState::Failed { error } if error.kind == ErrorKind::WrongCore), "{st:?}");
+    // reconnect() tries again (and fails again the same way).
+    client.reconnect();
+    wait_for(&client, "retry", LONG, |s| {
+        matches!(s, ConnectionState::Connecting { .. } | ConnectionState::Failed { .. })
+    });
+}
+
+#[test]
+fn a_pairing_code_only_redeems_and_a_revoked_device_is_cut_off() {
+    let core = Core::start();
+    let code = core.pairing();
+    let Credential::Secret(secret) = &code.credential else { panic!() };
+    // A connection made with the secret itself may say hello, nothing else.
+    let mut as_code = pairing::host(&code, secret.clone());
+    as_code.tcp_address = None;
+    let client = Client::connect(as_code, quick());
+    connected(&client);
+    let refused = client.call("terminal.list", serde_json::json!({})).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Rpc("forbidden".into()), "{refused:?}");
+    assert!(client.terminals().is_empty());
+    drop(client);
+
+    // Over TCP too, then the device keeps working until it is removed.
+    let tcp_code = Pairing { quic: vec![], ..code.clone() };
+    let host = pairing::redeem(&tcp_code, "tablet", Duration::from_secs(5)).unwrap();
+    assert!(host.address.ends_with(&core.tcp.to_string()) || host.tcp_address.is_some());
+    let mut host = host;
+    host.address = format!("127.0.0.1:{}", core.quic);
+    let device = Client::connect(host, quick());
+    connected(&device);
+    assert!(device.call("terminal.list", serde_json::json!({})).is_ok());
+    core.ok(&["pair", "rm", "tablet"]);
+    let st = wait_for(&device, "revocation", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+    assert!(matches!(&st, ConnectionState::Failed { error } if error.kind == ErrorKind::AuthRejected), "{st:?}");
+
+    // A code past its time is refused by the core, not only by the parser.
+    let begun = core.ok(&["call", "pair.begin", r#"{"ttl_s": 1}"#]);
+    let short = Pairing {
+        credential: Credential::Secret(begun["secret"].as_str().unwrap().into()),
+        expires_at: pairing::now_secs() + 600,
+        ..code
+    };
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(pairing::redeem(&short, "late", Duration::from_secs(5)).unwrap_err().kind, ErrorKind::Expired);
+}
+
+#[test]
+fn the_polled_port_carries_a_session_without_blocking_its_caller() {
+    use regina_client::port::{Network, PortEvent, Request};
+    let core = Core::start();
+    let net = Network::new(quick());
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = woken.clone();
+    net.set_waker(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let conn = net.dial(core.host());
+    let mut seen = Vec::new();
+    let mut wait = |what: &str, pred: &dyn Fn(&PortEvent) -> bool| -> PortEvent {
+        until(what, LONG, || {
+            seen.extend(net.drain().into_iter().map(|(c, e)| {
+                assert_eq!(c, conn);
+                e
+            }));
+            let at = seen.iter().position(pred)?;
+            Some(seen.remove(at))
+        })
+    };
+    wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
+    let create = net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, cols: 80, rows: 24 }).unwrap();
+    let PortEvent::Reply { result: Ok(address), .. } = wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == create)) else {
+        panic!("create failed")
+    };
+    wait("listed", &|e| matches!(e, PortEvent::Topology { workspaces } if workspaces.iter().any(|w| w.sessions.iter().any(|s| s.address == address))));
+    let attach = net.request(conn, Request::Attach { terminal: address.clone(), cols: 80, rows: 24, history: 0 }).unwrap();
+    let PortEvent::Reply { result, .. } = wait("attached", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == attach)) else { unreachable!() };
+    result.unwrap();
+    let seq = net.request(conn, Request::Input { terminal: address.clone(), bytes: b"echo port-$((2*21))\r".to_vec() }).unwrap();
+    assert_eq!(seq, 1);
+    let mut text = String::new();
+    until("output", LONG, || {
+        for (_, e) in net.drain() {
+            if let PortEvent::Term { event: TermEvent::Output(b), .. } = e {
+                text.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        text.contains("port-42").then_some(())
+    });
+    assert!(woken.load(std::sync::atomic::Ordering::Relaxed) > 0, "the waker ran");
+    let rename = net.request(conn, Request::Rename { terminal: address.clone(), name: "renamed".into() }).unwrap();
+    let close = net.request(conn, Request::Close { terminal: address.clone() }).unwrap();
+    let mut replies = std::collections::HashMap::new();
+    let mut closed = false;
+    until("rename, close and the stream's end", LONG, || {
+        for (_, e) in net.drain() {
+            match e {
+                PortEvent::Reply { request, result } => {
+                    replies.insert(request, result);
+                }
+                PortEvent::Term { event: TermEvent::Closed { .. }, .. } => closed = true,
+                _ => {}
+            }
+        }
+        (replies.contains_key(&rename) && replies.contains_key(&close) && closed).then_some(())
+    });
+    assert!(replies[&rename].is_ok() && replies[&close].is_ok(), "{replies:?}");
+    assert!(net.request(conn, Request::Input { terminal: address, bytes: b"x".to_vec() }).is_err());
+    net.hang_up(conn);
+    assert!(net.state(conn).is_none());
+}

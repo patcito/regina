@@ -326,27 +326,6 @@ pub trait Remote: Send + Sync {
 }
 
 /// A pairing code (`regina://pair?...`, shown as a QR code by the core's
-/// `pair` command). `pairing::parse` reads one; `pairing::redeem` connects
-/// with its one-time secret and returns the [`Host`] with a device token.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pairing {
-    pub version: u32,
-    pub name: String,
-    pub core_id: String,
-    /// QUIC `host:port` candidates, best first.
-    pub quic: Vec<String>,
-    /// TLS-over-TCP `host:port` candidates.
-    pub tcp: Vec<String>,
-    pub cert_pin: String,
-    pub credential: Credential,
-    /// Unix seconds after which the code is refused (0: never, a long-lived token).
-    pub expires_at: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Credential {
-    /// Short-lived, single use: exchanged for a device token (`pair.redeem`).
-    Secret(String),
-    /// A long-lived token used as is (cores without device pairing).
-    Token(String),
-}
+/// `pair` command): [`crate::pairing::parse`] reads one, [`crate::pairing::redeem`]
+/// connects with its one-time secret and returns the [`Host`] with a device token.
+pub use regina_wire::pairing::{Credential, Pairing};

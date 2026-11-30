@@ -246,7 +246,7 @@ impl Client {
             Ok(()) => Ok(Attached {
                 id,
                 terminal: terminal.to_string(),
-                rx,
+                rx: Mutex::new(rx),
                 shared: self.shared.clone(),
                 cmd: self.cmd.clone(),
             }),
@@ -360,7 +360,8 @@ impl Remote for Client {
 pub struct Attached {
     id: u64,
     terminal: String,
-    rx: mpsc::Receiver<TermEvent>,
+    // Behind a lock so a handle can be shared between threads (Attached is Sync).
+    rx: Mutex<mpsc::Receiver<TermEvent>>,
     shared: Arc<Shared>,
     cmd: tmpsc::UnboundedSender<Cmd>,
 }
@@ -437,11 +438,11 @@ impl Attachment for Attached {
     }
 
     fn recv_timeout(&self, timeout: Duration) -> Option<TermEvent> {
-        self.rx.recv_timeout(timeout).ok().map(|e| self.took(e))
+        self.rx.lock().unwrap().recv_timeout(timeout).ok().map(|e| self.took(e))
     }
 
     fn try_recv(&self) -> Option<TermEvent> {
-        self.rx.try_recv().ok().map(|e| self.took(e))
+        self.rx.lock().unwrap().try_recv().ok().map(|e| self.took(e))
     }
 
     fn send_input(&self, bytes: &[u8]) -> Result<u64> {

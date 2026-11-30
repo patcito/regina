@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub(crate) const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(3);
+pub(crate) const QUIC_IDLE: Duration = Duration::from_secs(12);
+
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 pub(crate) type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -159,8 +162,11 @@ pub(crate) async fn dial(transport: Transport, d: &Dial<'_>) -> Result<Link, Err
 
 async fn dial_quic(d: &Dial<'_>) -> Result<Link, Error> {
     let remote = resolve(d.addr).await?;
-    let config = regina_wire::quic::client_config(d.pin)
+    let mut config = regina_wire::quic::client_config(d.pin)
         .map_err(|e| Error::new(ErrorKind::CertMismatch, format!("bad certificate pin: {e}")))?;
+    // Notice a dead path (a core that stopped without a word, a lost network)
+    // in about 12 s instead of the core's 30.
+    config.transport_config(regina_wire::quic::transport_config_with(QUIC_KEEP_ALIVE, QUIC_IDLE));
     let bind = match remote.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),

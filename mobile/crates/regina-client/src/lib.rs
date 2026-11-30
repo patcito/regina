@@ -19,6 +19,7 @@ mod client;
 mod conn;
 mod model;
 pub mod pairing;
+pub mod port;
 mod types;
 
 pub use client::{Attached, Client, Options};
