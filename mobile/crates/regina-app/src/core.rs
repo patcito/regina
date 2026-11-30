@@ -18,6 +18,10 @@ use crate::real::{RealBackend, UnlinkedClient};
 use crate::screen::Screen;
 
 const LOG_LINES: usize = 400;
+/// Attached terminals' frames held for a caller that has not taken them
+/// (`take_stream`). The app takes them after every tick; this only bounds a
+/// caller that never does.
+pub const MAX_STREAM: usize = 65_536;
 
 /// What the home screen shows.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -707,24 +711,35 @@ impl AppCore {
                 _ => {}
             }
         }
-        // The terminal canvas takes a bounded number of frames a tick: an
-        // output storm must not spend the whole tick in the registry.
-        if self.stream.len() > 512 {
-            let cut = self.stream.len() - 512;
+        // Every frame is kept until `take_stream`: a dropped `Output` is a
+        // screen the VT engine never draws right again, and a dropped
+        // `PtyState` an acknowledgement echo prediction waits for. The data
+        // crate takes them after every tick (and the network stops crediting
+        // the core past MAX_QUEUED_OUTPUT while nothing drains it); the cap is
+        // a guard for a caller that never takes them, not flow control.
+        if self.stream.len() > MAX_STREAM {
+            let cut = self.stream.len() - MAX_STREAM;
             self.stream.drain(..cut);
+            self.log(format!("dropped {cut} terminal frames nobody took"));
         }
         // What each terminal last looked like, for the screen to keep while a
-        // host is away.
+        // host is away. A connected host's list is the truth: a terminal it
+        // no longer lists is gone, and must not come back as "disconnected"
+        // the next time the host is away.
         for h in self.all_configs() {
             if !self.backend().state(&h.id).is_connected() {
                 continue;
             }
+            let prefix = TerminalKey::new(h.id.clone(), "").encode();
+            let mut seen = BTreeSet::new();
             for w in self.backend().workspaces(&h.id) {
                 for t in &w.terminals {
                     let row = self.row(&h, &w.name, t, now);
+                    seen.insert(row.key.clone());
                     self.last_rows.insert(row.key.clone(), row);
                 }
             }
+            self.last_rows.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
         }
     }
 

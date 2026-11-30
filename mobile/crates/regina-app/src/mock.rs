@@ -763,10 +763,12 @@ impl Backend for MockBackend {
                     ),
                     Behavior::Healthy | Behavior::Flaky if elapsed >= CONNECT_MS => {
                         if !pin.is_empty() && pin != MOCK_CERT {
+                            // A host the person paired, seen through Demo
+                            // Mode's simulated core (BUG-04): say why.
                             self.set_state(
                                 &id,
                                 ConnectionState::Failed {
-                                    reason: "The host's certificate does not match the pinned fingerprint".into(),
+                                    reason: "Demo Mode: the simulated host's certificate does not match the pinned fingerprint. Turn Demo Mode off to connect to this host.".into(),
                                 },
                             );
                         } else {

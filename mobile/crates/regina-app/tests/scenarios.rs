@@ -279,6 +279,8 @@ fn a_changed_certificate_fails_the_connection() {
     let lab = app.home(&HomeQuery { active: id, ..Default::default() });
     assert_eq!(lab.banner_kind, "failed");
     assert!(lab.banner_text.contains("does not match the pinned fingerprint"));
+    // In Demo Mode a paired host meets the simulated core: the reason says so.
+    assert!(lab.banner_text.contains("Turn Demo Mode off"), "{}", lab.banner_text);
 }
 
 #[test]
@@ -455,4 +457,9 @@ fn a_terminal_keeps_its_screen_while_the_host_is_away() {
     app.close_terminal(&key).unwrap();
     app.tick(T0 + 4_000.0);
     assert!(!app.terminal(&key).exists);
+    // ...and stays gone when the host is away later: its last row is not
+    // kept for a terminal the host stopped listing.
+    app.disconnect("demoair");
+    app.tick(T0 + 5_000.0);
+    assert!(!app.terminal(&key).exists, "a closed terminal came back as disconnected");
 }

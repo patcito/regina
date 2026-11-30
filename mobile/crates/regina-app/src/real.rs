@@ -283,7 +283,9 @@ struct Link {
     attached: BTreeSet<String>,
     /// Our numbered requests in flight.
     pending: BTreeMap<u64, PendingOp>,
-    logged: usize,
+    /// The newest history line already logged: the client's history is a
+    /// ring, so a count of lines seen stops meaning anything once it is full.
+    last_logged: Option<String>,
     last_error: String,
     /// Why the connection is on TCP, when the client said.
     fallback_reason: String,
@@ -367,7 +369,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             statuses: BTreeMap::new(),
             attached: BTreeSet::new(),
             pending: BTreeMap::new(),
-            logged: 0,
+            last_logged: None,
             last_error: String::new(),
             fallback_reason: String::new(),
         };
@@ -492,10 +494,10 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             .get(&key.host)
             .is_some_and(|l| l.attached.contains(&key.terminal));
         if !attached {
-            // The attachment is not up yet: attach at a default size and let
-            // the canvas resize once its size is known.
-            self.attach(key, 80, 24)?;
-            return Ok(0);
+            // Not attached (or its answer has not come): the bytes have
+            // nowhere to go. Say so rather than drop them, and never attach
+            // at a guessed size behind the canvas's back.
+            return Err(BackendError::Refused(format!("{} is not attached yet", key.terminal)));
         }
         self.client
             .request(conn, PortRequest::Input { terminal: key.terminal.clone(), bytes: bytes.to_vec() })
@@ -594,10 +596,20 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                     self.events.push(BackendEvent::Log { host: host.clone(), line });
                 }
                 PortEvent::Term { terminal, event } => {
-                    self.events.push(BackendEvent::Term {
-                        key: TerminalKey::new(host.clone(), terminal),
-                        event: map_term(event),
-                    });
+                    let key = TerminalKey::new(host.clone(), terminal);
+                    let resumed = matches!(event, PortTermEvent::Resumed);
+                    if matches!(event, PortTermEvent::Closed { .. }) {
+                        if let Some(l) = self.links.get_mut(&host) {
+                            l.attached.remove(&key.terminal);
+                        }
+                    }
+                    self.events.push(BackendEvent::Term { key: key.clone(), event: map_term(event) });
+                    if resumed {
+                        // The client re-attached by itself after a loss: the
+                        // attachment (and its echo channel) is live again.
+                        let echo = self.echo(&host);
+                        self.events.push(BackendEvent::Attached { key, echo_channel: echo });
+                    }
                 }
                 PortEvent::Reply { request, result } => {
                     let op = self.links.get_mut(&host).and_then(|l| l.pending.remove(&request));
@@ -652,17 +664,26 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 s => s,
             };
             if state != link.state {
-                if !state.is_connected() {
-                    link.attached.clear();
-                }
+                // Attachments outlive a lost connection: regina-client resumes
+                // them on the same connection (Suspended, then Resumed) and
+                // the canvas's link keeps using them. Forgetting them here
+                // would send a second attach, which replaces the stream the
+                // canvas is numbering its input on.
                 link.state = state.clone();
                 self.events.push(BackendEvent::State { host: host.clone(), state });
             }
             let history = self.client.history(conn);
-            for line in history.iter().skip(link.logged) {
+            let start = link
+                .last_logged
+                .as_ref()
+                .and_then(|l| history.iter().rposition(|h| h == l))
+                .map_or(0, |at| at + 1);
+            for line in &history[start..] {
                 self.events.push(BackendEvent::Log { host: host.clone(), line: line.clone() });
             }
-            link.logged = history.len();
+            if let Some(newest) = history.last() {
+                link.last_logged = Some(newest.clone());
+            }
             if !link.state.is_connected() {
                 continue;
             }
@@ -976,10 +997,104 @@ mod tests {
         let before = shared.borrow().requests.len();
         assert!(b.attach(&key, 80, 24).unwrap().pending);
         assert_eq!(shared.borrow().requests.len(), before + 1);
-        // Input before an attach attaches first (the canvas is not there yet).
+        // Input before the attach answered is refused, not dropped, and no
+        // attach at a guessed size goes out behind the canvas.
+        let before = shared.borrow().requests.len();
+        assert!(matches!(b.send_input(&key, b"x", 3.0), Err(BackendError::Refused(_))));
+        assert_eq!(shared.borrow().requests.len(), before);
+        assert!(shared.borrow().inputs.is_empty());
+    }
+
+    /// A lost connection that comes back resumes the attachment in the
+    /// client: no second attach (it would replace the canvas's stream), and
+    /// the echo channel is announced again.
+    #[test]
+    fn a_resumed_attachment_is_not_attached_twice() {
+        let (mut b, shared) = up();
+        let key = TerminalKey::new("h1", "t1");
         shared.borrow_mut().replies.push_back(Ok(String::new()));
-        b.send_input(&key, b"x", 3.0).unwrap();
-        assert!(matches!(shared.borrow().requests.last(), Some(PortRequest::Attach { .. })));
+        b.attach(&key, 80, 24).unwrap();
+        b.poll(2.0);
+        let attaches = |s: &Shared| s.requests.iter().filter(|r| matches!(r, PortRequest::Attach { .. })).count();
+        assert_eq!(attaches(&shared.borrow()), 1);
+        // The line drops and comes back; the client resumes the attachment.
+        shared.borrow_mut().state = Some(PortState::Backoff { attempt: 1, retry_in_ms: 100, message: "lost".into() });
+        shared.borrow_mut().events.push((1, PortEvent::Term { terminal: "t1".into(), event: PortTermEvent::Suspended }));
+        b.poll(3.0);
+        shared.borrow_mut().state = Some(connected(&["regina_echo"]));
+        shared.borrow_mut().events.push((1, PortEvent::Term { terminal: "t1".into(), event: PortTermEvent::Resumed }));
+        let events = b.poll(4.0);
+        assert!(events.contains(&BackendEvent::Attached { key: key.clone(), echo_channel: true }), "{events:?}");
+        // The canvas's size after the resume is a resize, not a new attach.
+        assert!(!b.attach(&key, 90, 30).unwrap().pending);
+        assert_eq!(attaches(&shared.borrow()), 1);
+        assert_eq!(b.send_input(&key, b"x", 5.0).unwrap(), 1);
+        // A stream that ended is no longer attached.
+        shared.borrow_mut().events.push((
+            1,
+            PortEvent::Term { terminal: "t1".into(), event: PortTermEvent::Closed { reason: "exited".into(), exit_code: Some(0) } },
+        ));
+        b.poll(6.0);
+        assert!(b.send_input(&key, b"y", 7.0).is_err());
+    }
+
+    /// The client's history is a ring of 500: once it is full the log still
+    /// follows it (a count of lines seen stopped the log at the ring's size).
+    #[test]
+    fn the_connection_log_follows_a_full_history() {
+        struct Ringed(FakeClient, Rc<RefCell<Vec<String>>>);
+        impl ClientPort for Ringed {
+            fn dial(&mut self, host: &ClientHost) -> Connection {
+                self.0.dial(host)
+            }
+            fn hang_up(&mut self, conn: Connection) {
+                self.0.hang_up(conn)
+            }
+            fn reconnect(&mut self, conn: Connection) {
+                self.0.reconnect(conn)
+            }
+            fn state(&self, conn: Connection) -> PortState {
+                self.0.state(conn)
+            }
+            fn workspaces(&self, conn: Connection) -> Vec<Workspace> {
+                self.0.workspaces(conn)
+            }
+            fn history(&self, _conn: Connection) -> Vec<String> {
+                self.1.borrow().clone()
+            }
+            fn traffic(&self, conn: Connection) -> (u64, u64) {
+                self.0.traffic(conn)
+            }
+            fn request(&mut self, conn: Connection, request: PortRequest) -> Result<u64, String> {
+                self.0.request(conn, request)
+            }
+            fn take(&mut self) -> Vec<(Connection, PortEvent)> {
+                self.0.take()
+            }
+            fn name(&self) -> &'static str {
+                "ringed"
+            }
+        }
+        let ring = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut b = RealBackend::new(Ringed(FakeClient::default(), ring.clone()));
+        b.connect(&host(), 0.0);
+        let mut logged = Vec::new();
+        for n in 0..12u32 {
+            {
+                let mut r = ring.borrow_mut();
+                r.push(format!("{n} event"));
+                if r.len() > 5 {
+                    r.remove(0);
+                }
+            }
+            for e in b.poll(f64::from(n)) {
+                if let BackendEvent::Log { line, .. } = e {
+                    logged.push(line);
+                }
+            }
+        }
+        let want: Vec<String> = (0..12).map(|n| format!("{n} event")).collect();
+        assert_eq!(logged, want, "every line once, in order, past the ring's size");
     }
 
     #[test]
@@ -997,6 +1112,64 @@ mod tests {
         let shared2 = client2.0.clone();
         RealBackend::new(client2).connect(&host(), 0.0);
         assert_eq!(shared2.borrow().dialled[0].core_id, None, "no id named: none sent");
+    }
+
+    /// A paired host on the fake client, through AppCore, connected.
+    fn app_on_fake() -> (crate::core::AppCore, Rc<RefCell<Shared>>, String) {
+        let client = FakeClient::default();
+        let shared = client.0.clone();
+        let mut app = crate::core::AppCore::new(Box::new(RealBackend::new(client)));
+        app.load(None, None);
+        let info = crate::pairing::validate(&crate::pairing::ManualForm {
+            address: "10.0.0.2".into(),
+            token: "shared-test-token-0123456789".into(),
+            fingerprint: "ab".repeat(32),
+            ..Default::default()
+        })
+        .result
+        .unwrap();
+        app.pair(info, false).unwrap();
+        app.tick(1.0);
+        shared.borrow_mut().state = Some(connected(&["regina_echo"]));
+        shared.borrow_mut().workspaces = vec![Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            cwd: "/".into(),
+            terminals: vec![term("t1", Status::Running)],
+        }];
+        app.tick(2.0);
+        let host = app.host_rows()[0].id.clone();
+        (app, shared, host)
+    }
+
+    /// The canvas's stream is never cut: an output storm between two takes
+    /// (the terminal screen closed while `yes` runs) is drawn whole later.
+    #[test]
+    fn every_stream_frame_is_kept_until_the_canvas_takes_it() {
+        let (mut app, shared, host) = app_on_fake();
+        for i in 0..5_000u32 {
+            shared.borrow_mut().events.push((
+                1,
+                PortEvent::Term { terminal: "t1".into(), event: PortTermEvent::Output(i.to_le_bytes().to_vec()) },
+            ));
+            if i % 1_000 == 999 {
+                app.tick(3.0 + f64::from(i));
+            }
+        }
+        let key = TerminalKey::new(host, "t1").encode();
+        let got: Vec<u32> = app
+            .take_stream()
+            .into_iter()
+            .map(|(k, e)| {
+                assert_eq!(k, key);
+                match e {
+                    TermStream::Output(b) => u32::from_le_bytes(b.try_into().unwrap()),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(got, (0..5_000).collect::<Vec<_>>(), "every frame, in order");
+        assert!(app.take_stream().is_empty());
     }
 
     #[test]
