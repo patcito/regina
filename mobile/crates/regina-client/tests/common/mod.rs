@@ -40,6 +40,7 @@ pub fn free_port() -> u16 {
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 pub struct Core {
+    pub bin: PathBuf,
     pub root: PathBuf,
     pub session: String,
     pub quic: u16,
@@ -52,6 +53,11 @@ impl Core {
     }
 
     pub fn start_with(extra: &str) -> Core {
+        Core::start_bin(core_bin(), extra)
+    }
+
+    /// Another build of the core (an older release).
+    pub fn start_bin(bin: PathBuf, extra: &str) -> Core {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("rgc-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -76,14 +82,14 @@ impl Core {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let core = Core { root, session: format!("t{n}"), quic, tcp };
+        let core = Core { bin, root, session: format!("t{n}"), quic, tcp };
         core.ok(&["server", "start"]);
         core.wait_listening();
         core
     }
 
     pub fn cmd(&self, args: &[&str]) -> Output {
-        Command::new(core_bin())
+        Command::new(&self.bin)
             .args(args)
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))

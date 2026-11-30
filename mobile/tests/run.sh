@@ -176,8 +176,16 @@ if group client; then
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
   expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
-  expect "regina-client vs an older core and a lossy UDP path" 0 "test result: ok. 2 passed" -- \
-    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
+  # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
+  old="$ROOT/mobile/.build/old-core/herdr-core"
+  if [ ! -x "$old" ]; then
+    mkdir -p "$ROOT/mobile/.build/old-core"
+    curl -fsSL https://github.com/patcito/regina/releases/download/v0.1.22/herdr-core-linux-x86_64.tar.gz 2>/dev/null \
+      | tar xz -C "$ROOT/mobile/.build/old-core" herdr-core 2>/dev/null || rm -f "$old"
+  fi
+  [ -x "$old" ] && oldenv=(REGINA_OLD_CORE_BIN="$old") || { oldenv=(); echo "SKIP  the released v0.1.22 core: cannot download it"; }
+  expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
+    wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
 fi
 
 if group netem; then

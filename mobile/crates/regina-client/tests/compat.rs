@@ -282,3 +282,33 @@ fn typing_over_a_lossy_slow_quic_path_arrives_whole_and_in_order() {
         screen.pump(&att, Duration::from_millis(100));
     }
 }
+
+/// A real older release (REGINA_OLD_CORE_BIN, e.g. v0.1.22: regina_echo but
+/// no terminal_complete), when one is given; run.sh downloads one.
+#[test]
+fn a_released_older_core_works_with_what_it_has() {
+    let Some(bin) = std::env::var_os("REGINA_OLD_CORE_BIN") else {
+        eprintln!("SKIP: set REGINA_OLD_CORE_BIN to an older herdr-core release");
+        return;
+    };
+    let core = Core::start_bin(bin.into(), "");
+    for tcp in [false, true] {
+        let mut host = core.host();
+        if tcp {
+            host.address = format!("127.0.0.1:{}", free_port());
+        }
+        let client = Client::connect(host, quick());
+        let f = connected(&client);
+        assert_eq!(transport(&client), if tcp { Transport::TcpTls } else { Transport::Quic });
+        assert!(!f.terminal_complete, "this release predates terminal.complete: {f:?}");
+        let address = shell(&client);
+        let att = client.attach_terminal(&address, attach_opts()).unwrap();
+        let mut screen = Screen::new();
+        let seqs = type_keys(&att, "echo released-$((40+2))\r");
+        assert_eq!(seqs[0] > 0, f.regina_echo);
+        screen.until(&att, "released-42", LONG);
+        let e = client.complete(&address, "/et").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported("terminal_complete".into()));
+        client.close_terminal(&address).unwrap();
+    }
+}
