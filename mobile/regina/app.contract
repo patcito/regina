@@ -109,11 +109,14 @@ shape Term
   title: string
   cwd: string
   workspace: string
+  host: string
   hostName: string
   icon: string
   tile: string
   chip: string
   connected: bool
+  // Why the host is not connected ("" while it is): shown with a Retry button.
+  offline: string
   echo: bool
   // A request to the core in flight ("Attaching…") or the last one that failed.
   pending: string
@@ -302,7 +305,7 @@ component Regina
   mutation paired as shape Reply refreshes home, hostList then afterPair
   mutation hostEdited as shape Reply queue refreshes home, hostList then afterHostEdit
   mutation hostRemoved as shape Reply refreshes home, hostList then afterHostRemove
-  mutation connected as shape Reply parallel refreshes home, hostList
+  mutation connected as shape Reply parallel refreshes home, hostList, term
   mutation refreshed as shape Reply refreshes home, hostList
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
@@ -466,6 +469,9 @@ component Regina
     send connected = connectHost(id, demoMode)
   action disconnectHost(id: string)
     send connected = disconnectHost(id, demoMode)
+  // The terminal screen's Retry: dial the host again now (also after a Failed).
+  action retryTerminal(host: string)
+    send connected = connectHost(host, demoMode)
 
   // ---- connect: manual ----
   action openManual
@@ -822,14 +828,28 @@ component Regina
                 text (term.workspace == "" ? term.hostName : `${term.workspace} · ${term.hostName}`) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
               button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                 image "symbol:more" color="-exact-label"
-            if not term.exists and not pending(term)
+            if not term.exists and term.offline != ""
+              column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty"
+                image "symbol:icon.offline" font-size=36 color="-exact-secondary-label"
+                text "Not Connected" role="heading" font="-exact-headline" color="-exact-label"
+                text term.offline role="status" font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
+                button press=retryTerminal(term.host) buttonStyle="filled" testId="terminal-retry"
+                  text "Retry"
+                button press=back buttonStyle="bordered" testId="terminal-offline-back"
+                  text "Back to Sessions"
+            else if not term.exists and not pending(term)
               EmptyState(symbol="symbol:icon.offline", title="Session Closed", message="This terminal is no longer on the host.")
                 button press=back buttonStyle="filled" testId="terminal-gone-back"
                   text "Back to Sessions"
             else
               TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
-              if not term.connected
-                text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
+              // Never "loading for ever": a host that is away says why, with a
+              // Retry that dials it again, over the last screen it showed.
+              if term.offline != ""
+                row role="status" gap=8 align-items="center" padding="4px 12px" testId="terminal-offline"
+                  text term.offline flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
+                  button press=retryTerminal(term.host) buttonStyle="bordered" testId="terminal-retry-screen"
+                    text "Retry"
               if term.pending != ""
                 text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
               // The app is portrait only (app.json `orientation`): the field

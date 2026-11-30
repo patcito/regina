@@ -11,11 +11,14 @@
 //!              &pin=<sha256 hex>&tok=<token>
 //! ```
 //!
-//! `q` (QUIC) and `t` (TLS over TCP) repeat, best first: the first of each is
-//! dialled. `tok` is the core's own long-lived `quic_auth_token`, so the code
-//! is a credential: it is kept only in the secret store. `s` (a one-time
-//! secret from an earlier design no core shipped) is refused; unknown fields
-//! from a newer core are ignored.
+//! `q` (QUIC) and `t` (TLS over TCP) repeat, best first: **every one is kept
+//! and tried**, because a phone on LTE behind a VPN cannot route the LAN or
+//! tailnet candidate the core put first (that is what made phase 2 reconnect
+//! forever on a real phone; see `docs/` and the README's "The integration").
+//! `tok` is the core's own long-lived `quic_auth_token`, so the code is a
+//! credential: it is kept only in the secret store. `s` (a one-time secret from
+//! an earlier design no core shipped) is refused; unknown fields from a newer
+//! core are ignored.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +33,11 @@ pub struct PairingInfo {
     pub name: String,
     /// The TLS-over-TCP fallback `host:port`, when the code names one.
     pub tcp_address: String,
+    /// Every QUIC `host:port` the code named, best first (empty for a host
+    /// typed into the manual form, which dials `address`:`port`).
+    pub quic: Vec<String>,
+    /// Every TLS-over-TCP `host:port` the code named, best first.
+    pub tcp: Vec<String>,
     /// The core's permanent id, when the code names it.
     pub core_id: String,
 }
@@ -43,6 +51,8 @@ impl std::fmt::Debug for PairingInfo {
             .field("token", &format_args!("<{} bytes>", self.token.len()))
             .field("name", &self.name)
             .field("tcp_address", &self.tcp_address)
+            .field("quic", &self.quic)
+            .field("tcp", &self.tcp)
             .field("core_id", &self.core_id)
             .finish()
     }
@@ -191,6 +201,8 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
         cert_sha256,
         token,
         tcp_address: tcp.first().cloned().unwrap_or_default(),
+        quic,
+        tcp,
         core_id: id.unwrap_or_default(),
     })
 }

@@ -789,7 +789,13 @@ impl Backend for MockBackend {
                 },
                 ConnectionState::Connected { .. } if behavior == Behavior::Flaky && elapsed >= FLAKY_UP_MS => {
                     self.log(&id, "connection lost: idle timeout");
-                    self.set_state(&id, ConnectionState::Reconnecting { attempt: 1 });
+                    self.set_state(
+                        &id,
+                        ConnectionState::Reconnecting {
+                            attempt: 1,
+                            reason: "the connection dropped: idle timeout".into(),
+                        },
+                    );
                 }
                 _ => {}
             }

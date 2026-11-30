@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{Backend, BackendError, BackendEvent, Op, TermStream};
 use crate::mock::{self, MockBackend};
 use crate::model::{
-    AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, relative_time, short_cwd,
+    AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, Transport, relative_time,
+    short_cwd,
 };
 use crate::pairing::{self, PairingInfo};
 use crate::real::{RealBackend, UnlinkedClient};
@@ -126,10 +127,14 @@ pub struct TerminalView {
     pub title: String,
     pub cwd: String,
     pub workspace: String,
+    pub host: HostId,
     pub host_name: String,
     pub app: AppKind,
     pub status: Status,
     pub connected: bool,
+    /// Why the host is not connected (`""` while it is): what the terminal
+    /// screen shows with a Retry button instead of loading forever.
+    pub offline: String,
     pub screen: Screen,
     pub echo_channel: bool,
     /// A request to the core is in flight: `Attaching…`, `Closing…`, `Renaming…`,
@@ -190,6 +195,15 @@ struct HostEntry {
     port: u16,
     #[serde(default)]
     tcp_address: String,
+    /// Every address the pairing code listed, best first. Absent in a file a
+    /// build before this one wrote, which kept one address per transport.
+    #[serde(default)]
+    quic_candidates: Vec<String>,
+    #[serde(default)]
+    tcp_candidates: Vec<String>,
+    /// The address and transport that last reached the core.
+    #[serde(default)]
+    last_good: Option<crate::model::LastGood>,
     #[serde(default)]
     core_id: String,
 }
@@ -367,6 +381,9 @@ impl AppCore {
                     cert_sha256: s.cert,
                     token: s.token,
                     tcp_address: h.tcp_address,
+                    quic_candidates: h.quic_candidates,
+                    tcp_candidates: h.tcp_candidates,
+                    last_good: h.last_good,
                     core_id: h.core_id,
                 }
             })
@@ -390,6 +407,9 @@ impl AppCore {
                     address: h.address.clone(),
                     port: h.port,
                     tcp_address: h.tcp_address.clone(),
+                    quic_candidates: h.quic_candidates.clone(),
+                    tcp_candidates: h.tcp_candidates.clone(),
+                    last_good: h.last_good.clone(),
                     core_id: h.core_id.clone(),
                 })
                 .collect(),
@@ -423,6 +443,10 @@ impl AppCore {
                 cert_sha256: h.cert_pin.to_ascii_lowercase(),
                 token: h.token.clone(),
                 tcp_address: h.tcp_address.clone().unwrap_or_default(),
+                // The old store had one address per transport: that is what it dials.
+                quic_candidates: Vec::new(),
+                tcp_candidates: Vec::new(),
+                last_good: None,
                 core_id: h.core_id.clone().unwrap_or_default(),
             });
             added += 1;
@@ -526,8 +550,17 @@ impl AppCore {
             let h = &mut self.hosts[i];
             h.name = name;
             if !info.tcp_address.is_empty() {
-                h.tcp_address = info.tcp_address;
+                h.tcp_address = info.tcp_address.clone();
             }
+            // A code re-read names every candidate: keep them all, and forget
+            // where the old one reached (that address may be gone).
+            if !info.quic.is_empty() {
+                h.quic_candidates = info.quic.clone();
+            }
+            if !info.tcp.is_empty() {
+                h.tcp_candidates = info.tcp.clone();
+            }
+            h.last_good = None;
             h.token = info.token.trim().to_string();
             if !info.core_id.is_empty() {
                 h.core_id = info.core_id;
@@ -552,6 +585,9 @@ impl AppCore {
             cert_sha256: info.cert_sha256,
             token: info.token.trim().to_string(),
             tcp_address: info.tcp_address,
+            quic_candidates: info.quic,
+            tcp_candidates: info.tcp,
+            last_good: None,
             core_id: info.core_id,
         };
         self.log(format!("paired {} as {}", config.endpoint(), config.name));
@@ -736,6 +772,24 @@ impl AppCore {
             self.stream.drain(..cut);
             self.log(format!("dropped {cut} terminal frames nobody took"));
         }
+        // Where each host last reached its core (the address and transport that
+        // worked), kept with the host in the app's store so the next launch
+        // dials that first instead of whatever the link listed first (a LAN or
+        // tailnet address an LTE phone cannot route).
+        let goods: Vec<(HostId, String, Transport)> = self
+            .hosts
+            .iter()
+            .filter_map(|h| self.backend().last_good(&h.id).map(|(a, t)| (h.id.clone(), a, t)))
+            .collect();
+        for (id, address, transport) in goods {
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.id == id) {
+                let good = crate::model::LastGood { address, transport };
+                if h.last_good.as_ref() != Some(&good) {
+                    h.last_good = Some(good);
+                    self.hosts_dirty = true;
+                }
+            }
+        }
         // What each terminal last looked like, for the screen to keep while a
         // host is away. A connected host's list is the truth: a terminal it
         // no longer lists is gone, and must not come back as "disconnected"
@@ -911,11 +965,9 @@ impl AppCore {
             }
             if block.active && view.banner_kind.is_empty() && !state.is_connected() {
                 view.banner_kind = state.kind().into();
-                view.banner_text = match &state {
-                    ConnectionState::Disconnected => format!("{} is offline.", h.name),
-                    ConnectionState::Failed { reason } => format!("Can’t reach {}: {}", h.name, reason),
-                    other => format!("{}: {}", h.name, other.label()),
-                };
+                // The reason, not only an attempt count: what the terminal
+                // screen says too.
+                view.banner_text = self.offline_of(&h.id);
                 view.banner_host = h.id.clone();
             }
             view.hosts.push(block);
@@ -959,17 +1011,23 @@ impl AppCore {
             title: "Terminal".into(),
             cwd: String::new(),
             workspace: String::new(),
+            host: TerminalKey::decode(key).map(|k| k.host).unwrap_or_default(),
             host_name: String::new(),
             app: AppKind::Generic,
             status: Status::Idle,
             connected: false,
+            offline: String::new(),
             screen: Screen::default(),
             echo_channel: false,
             pending: String::new(),
         };
         let Some(key) = TerminalKey::decode(key_text) else { return missing(key_text) };
-        let connected = self.backend().state(&key.host).is_connected();
-        let pending = self.pending_of(key_text);
+        let state = self.backend().state(&key.host);
+        let connected = state.is_connected();
+        let offline = self.offline_of(&key.host);
+        // While the host is away there is no attach to wait for: the screen
+        // says why and offers Retry, rather than "Attaching…" for ever.
+        let pending = if connected { self.pending_of(key_text) } else { String::new() };
         match self.find_row(&key) {
             Some((row, _)) => TerminalView {
                 key: key_text.to_string(),
@@ -977,10 +1035,12 @@ impl AppCore {
                 title: row.title,
                 cwd: row.cwd,
                 workspace: row.workspace,
+                host: key.host.clone(),
                 host_name: row.host_name,
                 app: row.app,
                 status: row.status,
                 connected,
+                offline,
                 screen: self.backend().screen(&key).unwrap_or_default(),
                 echo_channel: *self.attached.get(key_text).unwrap_or(&false),
                 pending,
@@ -998,10 +1058,12 @@ impl AppCore {
                             title: row.title.clone(),
                             cwd: row.cwd.clone(),
                             workspace: row.workspace.clone(),
+                            host: key.host.clone(),
                             host_name: row.host_name.clone(),
                             app: row.app,
                             status: row.status,
                             connected,
+                            offline,
                             screen: self.backend().screen(&key).unwrap_or_default(),
                             echo_channel: *self.attached.get(key_text).unwrap_or(&false),
                             pending,
@@ -1010,10 +1072,24 @@ impl AppCore {
                 }
                 let mut v = missing(key_text);
                 v.connected = connected;
+                v.offline = offline;
                 v.host_name = self.config(&key.host).map(|h| h.name).unwrap_or_default();
                 v.pending = pending;
                 v
             }
+        }
+    }
+
+    /// Why a host is not connected, in the words the banner and the terminal
+    /// screen show (`""` while it is connected).
+    pub fn offline_of(&self, host: &str) -> String {
+        let name = self.config(host).map(|h| h.name).unwrap_or_default();
+        match self.backend().state(host) {
+            ConnectionState::Connected { .. } => String::new(),
+            ConnectionState::Disconnected if name.is_empty() => "Not connected.".into(),
+            ConnectionState::Disconnected => format!("{name} is offline."),
+            ConnectionState::Failed { reason } => format!("Can’t reach {name}: {reason}"),
+            other => format!("{name}: {}", other.label()),
         }
     }
 
