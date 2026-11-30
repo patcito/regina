@@ -1,0 +1,18 @@
+[package]
+name = "regina-client"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Regina mobile: a herdr-core client over QUIC (pinned Ed25519 certificate, token auth) with a pinned TLS-over-TCP fallback, and the pairing payload"
+
+# Standalone so `cargo test` runs here; as a path dependency of the Exact data
+# crate this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_client"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
