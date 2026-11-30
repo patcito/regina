@@ -30,16 +30,16 @@ expect() {
   no "$name: exit $status, wanted $want"; sed 's/^/      /' <<<"$out" | tail -8
 }
 
-wrap() { # safewrap from mobile/ when present, so cargo sees libs and crates
+wrap() { # from mobile/, sandboxed at the repository root (the mobile crates use core/ and app/ crates)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
-    (cd "$ROOT/mobile" && safewrap "$@")
+    (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
     (cd "$ROOT/mobile" && "$@")
   fi
 }
 
 if group vt; then
-  expect "regina-vt: the FFI mirror matches the linked library's type manifest" 0 "test result: ok. 3 passed" -- \
+  expect "regina-vt: the FFI mirror matches the linked library's type manifest" 0 "test result: ok. 4 passed" -- \
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --lib
   expect "regina-vt: VT feeding through the real libghostty-vt" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test proof_of_life

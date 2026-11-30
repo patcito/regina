@@ -1,0 +1,332 @@
+//! A frame as quads: every rectangle the GPU draws, in order, in device
+//! pixels, snapped to whole pixels (so the CPU rasterizer and the GPU agree
+//! pixel for pixel), over the glyph atlas.
+
+use regina_frame::frame::modes;
+use regina_frame::{Attrs, CursorShape, Frame, FrameCell, Rgb};
+
+use crate::glyphs::{CellMetrics, Glyphs};
+
+/// What a quad draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Kind {
+    /// A solid fill in `color`.
+    Solid = 0,
+    /// An atlas mask tinted with `color`.
+    Mask = 1,
+    /// An atlas colour image, at `color`'s alpha.
+    Image = 2,
+    /// A wavy line across the quad (curly underline), `param` thick.
+    Curly = 3,
+    /// Dots `param` wide and apart.
+    Dotted = 4,
+    /// Dashes three `param` long, two apart.
+    Dashed = 5,
+    /// The quad's outline, `param` thick (a hollow cursor).
+    Ring = 6,
+    /// A disc filling the quad (a selection handle's knob).
+    Disc = 7,
+}
+
+/// One instance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quad {
+    /// x, y, width, height in device pixels (whole numbers).
+    pub rect: [f32; 4],
+    /// The atlas rectangle in pixels (x, y, w, h), for `Mask` and `Image`.
+    pub uv: [f32; 4],
+    /// Straight RGBA, 0..1, sRGB-encoded.
+    pub color: [f32; 4],
+    /// What it draws.
+    pub kind: Kind,
+    /// Thickness for lines and rings.
+    pub param: f32,
+}
+
+impl Quad {
+    fn solid(x: i32, y: i32, w: i32, h: i32, c: Rgb, a: f32) -> Quad {
+        Quad { rect: [x as f32, y as f32, w as f32, h as f32], uv: [0.0; 4], color: rgba(c, a), kind: Kind::Solid, param: 0.0 }
+    }
+}
+
+/// sRGB-encoded straight RGBA.
+pub fn rgba(c: Rgb, a: f32) -> [f32; 4] {
+    [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, a]
+}
+
+/// What the canvas knows beyond the frame: where the grid sits, the clock, the scroll in progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// The canvas's size in device pixels.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+    /// The grid's top-left corner, in device pixels.
+    pub origin: (i32, i32),
+    /// The grid drawn this many pixels down (a smooth scroll; positive shows
+    /// the row above the viewport at the top), less than a row.
+    pub shift: i32,
+    /// The display clock, for blinking.
+    pub now_ms: f64,
+    /// The canvas has focus (a blinking cursor blinks).
+    pub focused: bool,
+    /// Show the scroll indicator (during and just after a scroll).
+    pub indicator: f32,
+    /// Device pixels per point (handle and indicator sizes).
+    pub scale: f32,
+}
+
+/// The cursor and text blink: on for 500 ms, off for 500 ms.
+pub const BLINK_MS: f64 = 500.0;
+
+/// Whether the blink is in its on phase.
+pub fn blink_on(now_ms: f64) -> bool {
+    (now_ms / BLINK_MS).floor() as i64 % 2 == 0
+}
+
+/// Builds the frame's quads.
+pub fn build(frame: &Frame, glyphs: &mut Glyphs, view: &View, out: &mut Vec<Quad>) {
+    out.clear();
+    let m = glyphs.metrics();
+    let (cw, ch) = (m.cell_w as i32, m.cell_h as i32);
+    let (ox, oy) = view.origin;
+    // The whole canvas in the terminal's background (margins and safe areas too).
+    out.push(Quad::solid(0, 0, view.width as i32, view.height as i32, frame.bg, 1.0));
+    let shift = view.shift.clamp(-(ch - 1), ch - 1);
+    let shift = if (shift > 0 && frame.above.is_none()) || (shift < 0 && frame.below.is_none()) { 0 } else { shift };
+    let on = blink_on(view.now_ms);
+    let mut rows: Vec<(i32, &[FrameCell])> = (0..frame.rows).map(|r| (r as i32, frame.row(r))).collect();
+    if shift > 0
+        && let Some(a) = frame.above.as_deref()
+    {
+        rows.insert(0, (-1, a));
+    }
+    if shift < 0
+        && let Some(b) = frame.below.as_deref()
+    {
+        rows.push((frame.rows as i32, b));
+    }
+    // The grid is clipped to its own rows: a shifted row never draws over the margin.
+    let clip = (oy, oy + frame.rows as i32 * ch);
+    let row_y = |r: i32| oy + r * ch + shift;
+    // Backgrounds, merged per run of one colour.
+    for (r, cells) in &rows {
+        let y = row_y(*r);
+        let mut c = 0;
+        while c < cells.len() {
+            let bg = cells[c].bg;
+            let start = c;
+            while c < cells.len() && cells[c].bg == bg {
+                c += 1;
+            }
+            if bg != frame.bg {
+                push_clipped(out, Quad::solid(ox + start as i32 * cw, y, (c - start) as i32 * cw, ch, bg, 1.0), clip);
+            }
+        }
+    }
+    // A block cursor under the text, so the text over it can take the cursor's text colour.
+    let cursor = frame.cursor.filter(|c| !c.blinking || on || !view.focused);
+    let preedit = !frame.preedit.is_empty();
+    if let Some(c) = cursor.filter(|c| c.shape == CursorShape::Block && !preedit) {
+        let w = if c.wide { 2 * cw } else { cw };
+        push_clipped(out, Quad::solid(ox + c.col as i32 * cw, row_y(c.row as i32), w, ch, c.color, 1.0), clip);
+    }
+    // Text, then its lines.
+    for (r, cells) in &rows {
+        let y = row_y(*r);
+        for (col, cell) in cells.iter().enumerate() {
+            let x = ox + col as i32 * cw;
+            let a = cell.attrs;
+            if a.has(Attrs::WIDE_TAIL) {
+                continue;
+            }
+            let hidden_by_blink = a.has(Attrs::BLINK) && !on;
+            let mut fg = cell.fg;
+            if let Some(c) = cursor
+                && c.shape == CursorShape::Block
+                && !preedit
+                && *r == c.row as i32
+                && col as u16 == c.col
+            {
+                fg = c.text_color;
+            }
+            let mut chars = cell.text.chars();
+            let drawn = match (chars.next(), chars.next()) {
+                (Some(c), None) if !hidden_by_blink => crate::boxes::shapes(c, cw, ch, m.thickness as i32),
+                _ => None,
+            };
+            if let Some(rects) = drawn {
+                for (bx, by, bw, bh, alpha) in rects {
+                    push_clipped(out, Quad::solid(x + bx, y + by, bw, bh, fg, alpha), clip);
+                }
+            } else if !cell.text.is_empty() && !hidden_by_blink {
+                let cols = if a.has(Attrs::WIDE) { 2 } else { 1 };
+                for p in glyphs.cluster(&cell.text, a.has(Attrs::BOLD), a.has(Attrs::ITALIC), cols) {
+                    let s = p.sprite;
+                    let q = Quad {
+                        rect: [(x + p.x) as f32, (y + p.y) as f32, s.rect[2] as f32, s.rect[3] as f32],
+                        uv: [s.rect[0] as f32, s.rect[1] as f32, s.rect[2] as f32, s.rect[3] as f32],
+                        color: rgba(fg, 1.0),
+                        kind: if s.color { Kind::Image } else { Kind::Mask },
+                        param: 0.0,
+                    };
+                    push_clipped(out, q, clip);
+                }
+            }
+            let w = if a.has(Attrs::WIDE) { 2 * cw } else { cw };
+            lines(out, &m, x, y, w, a, cell.underline_color, fg, clip);
+        }
+    }
+    // Link cells the program marked carry a thin underline when not otherwise underlined.
+    for (r, cells) in &rows {
+        let y = row_y(*r);
+        for (col, cell) in cells.iter().enumerate() {
+            if cell.link > 0
+                && cell.attrs.underline() == 0
+                && frame.links.get(cell.link as usize - 1).is_some_and(|l| l.explicit)
+            {
+                let t = m.thickness as i32;
+                push_clipped(out, Quad::solid(ox + col as i32 * cw, y + m.underline_y, cw, t, cell.fg, 0.6), clip);
+            }
+        }
+    }
+    // The input method's text, over the cursor's cell, underlined, on the theme's colours.
+    if let (true, Some(c)) = (preedit, frame.cursor) {
+        let y = row_y(c.row as i32);
+        let mut x = ox + c.col as i32 * cw;
+        for g in unicode_cells(&frame.preedit) {
+            let cols = if g.1 { 2 } else { 1 };
+            out.push(Quad::solid(x, y, cols * cw, ch, frame.selection, 1.0));
+            for p in glyphs.cluster(&g.0, false, false, cols as u8) {
+                let s = p.sprite;
+                out.push(Quad {
+                    rect: [(x + p.x) as f32, (y + p.y) as f32, s.rect[2] as f32, s.rect[3] as f32],
+                    uv: [s.rect[0] as f32, s.rect[1] as f32, s.rect[2] as f32, s.rect[3] as f32],
+                    color: rgba(frame.fg, 1.0),
+                    kind: if s.color { Kind::Image } else { Kind::Mask },
+                    param: 0.0,
+                });
+            }
+            out.push(Quad::solid(x, y + m.underline_y, cols * cw, m.thickness as i32, frame.fg, 1.0));
+            x += cols * cw;
+        }
+    }
+    // The other cursor shapes, over the text.
+    if let Some(c) = cursor.filter(|_| !preedit) {
+        let (x, y) = (ox + c.col as i32 * cw, row_y(c.row as i32));
+        let w = if c.wide { 2 * cw } else { cw };
+        let t = (m.thickness as i32).max((view.scale * 1.5).round() as i32).max(1);
+        match c.shape {
+            CursorShape::Block => {}
+            CursorShape::Bar => push_clipped(out, Quad::solid(x, y, t, ch, c.color, 1.0), clip),
+            CursorShape::Underline => push_clipped(out, Quad::solid(x, y + ch - t, w, t, c.color, 1.0), clip),
+            CursorShape::Hollow => push_clipped(
+                out,
+                Quad { rect: [x as f32, y as f32, w as f32, ch as f32], uv: [0.0; 4], color: rgba(c.color, 1.0), kind: Kind::Ring, param: t as f32 },
+                clip,
+            ),
+        }
+    }
+    // Selection handles: a knob under the first cell's left edge and the last cell's right edge.
+    let knob = (11.0 * view.scale).round() as i32;
+    for (end, mark) in [(false, frame.marks.start), (true, frame.marks.end)] {
+        if let Some((c, r)) = mark {
+            let x = ox + (c as i32 + end as i32) * cw;
+            let y = row_y(r as i32);
+            let stem = (2.0 * view.scale).round().max(1.0) as i32;
+            out.push(Quad::solid(x - stem / 2, y, stem, ch, frame.fg.mix(frame.selection, 0.25), 1.0));
+            out.push(Quad {
+                rect: [(x - knob / 2) as f32, (y + ch) as f32, knob as f32, knob as f32],
+                uv: [0.0; 4],
+                color: rgba(frame.fg.mix(frame.selection, 0.25), 1.0),
+                kind: Kind::Disc,
+                param: 0.0,
+            });
+        }
+    }
+    // The scroll indicator: a thin bar at the right edge, while scrolling or scrolled back.
+    let s = frame.scroll;
+    let alpha = if frame.mode(modes::SCROLLED) { view.indicator.max(0.35) } else { view.indicator };
+    if alpha > 0.0 && s.total > s.len && s.len > 0 {
+        let track = (frame.rows as i32 * ch).max(1);
+        let w = (3.0 * view.scale).round().max(2.0) as i32;
+        let h = ((s.len as f64 / s.total as f64) * track as f64).round().max(w as f64 * 4.0) as i32;
+        let y = oy + ((s.offset as f64 / (s.total - s.len) as f64) * (track - h) as f64).round() as i32;
+        let x = view.width as i32 - w - (2.0 * view.scale).round() as i32;
+        out.push(Quad::solid(x, y, w, h, frame.fg, 0.45 * alpha.min(1.0)));
+    }
+}
+
+/// Underline, double, curly, dotted, dashed, strikethrough and overline.
+#[allow(clippy::too_many_arguments)]
+fn lines(out: &mut Vec<Quad>, m: &CellMetrics, x: i32, y: i32, w: i32, a: Attrs, ul: Rgb, fg: Rgb, clip: (i32, i32)) {
+    let t = m.thickness as i32;
+    let uy = y + m.underline_y;
+    let line = |kind: Kind, y: i32, h: i32| Quad {
+        rect: [x as f32, y as f32, w as f32, h as f32],
+        uv: [0.0; 4],
+        color: rgba(ul, 1.0),
+        kind,
+        param: t as f32,
+    };
+    match a.underline() {
+        0 => {}
+        1 => push_clipped(out, Quad::solid(x, uy, w, t, ul, 1.0), clip),
+        2 => {
+            push_clipped(out, Quad::solid(x, uy - t, w, t, ul, 1.0), clip);
+            push_clipped(out, Quad::solid(x, (uy + t).min(y + m.cell_h as i32 - t), w, t, ul, 1.0), clip);
+        }
+        3 => push_clipped(out, line(Kind::Curly, uy - t, (3 * t).max(3)), clip),
+        4 => push_clipped(out, line(Kind::Dotted, uy, t), clip),
+        _ => push_clipped(out, line(Kind::Dashed, uy, t), clip),
+    }
+    if a.has(Attrs::STRIKE) {
+        push_clipped(out, Quad::solid(x, y + m.strike_y, w, t, fg, 1.0), clip);
+    }
+    if a.has(Attrs::OVERLINE) {
+        push_clipped(out, Quad::solid(x, y, w, t, fg, 1.0), clip);
+    }
+}
+
+/// Clips a quad's rows to `clip` (a smooth scroll's partial rows), adjusting its atlas rectangle.
+fn push_clipped(out: &mut Vec<Quad>, mut q: Quad, (top, bottom): (i32, i32)) {
+    let (y, h) = (q.rect[1], q.rect[3]);
+    let (t, b) = (top as f32, bottom as f32);
+    if y >= b || y + h <= t {
+        return;
+    }
+    let cut_top = (t - y).max(0.0);
+    let cut_bottom = (y + h - b).max(0.0);
+    if cut_top > 0.0 || cut_bottom > 0.0 {
+        if matches!(q.kind, Kind::Curly | Kind::Dotted | Kind::Dashed | Kind::Ring | Kind::Disc) {
+            // Patterns are drawn whole or not at all.
+            if cut_top > 0.0 || cut_bottom > 0.0 {
+                return;
+            }
+        }
+        q.rect[1] += cut_top;
+        q.rect[3] -= cut_top + cut_bottom;
+        if matches!(q.kind, Kind::Mask | Kind::Image) {
+            q.uv[1] += cut_top;
+            q.uv[3] -= cut_top + cut_bottom;
+        }
+    }
+    out.push(q);
+}
+
+/// The preedit's characters with whether each takes two cells.
+fn unicode_cells(s: &str) -> Vec<(String, bool)> {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            let wide = (0x1100..=0x115F).contains(&u)
+                || (0x2E80..=0xA4CF).contains(&u)
+                || (0xAC00..=0xD7A3).contains(&u)
+                || (0xF900..=0xFAFF).contains(&u)
+                || (0xFF00..=0xFF60).contains(&u)
+                || (0x1F300..=0x1FAFF).contains(&u);
+            (c.to_string(), wide)
+        })
+        .collect()
+}
