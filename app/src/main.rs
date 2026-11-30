@@ -6,7 +6,9 @@ mod bench;
 mod commands;
 mod control;
 mod core_bin;
-mod echo_predict;
+// Echo prediction and sequenced input live in crates/echo-predict, shared with
+// the Regina mobile app; these names keep `crate::echo_predict::…` paths.
+use regina_echo as echo_predict;
 mod download;
 mod files;
 mod floating;
@@ -38,7 +40,7 @@ mod sprites;
 mod telemetry;
 mod feedback;
 mod terminal;
-mod terminal_input;
+use regina_echo::input as terminal_input;
 mod update;
 mod update_notes;
 mod vt;

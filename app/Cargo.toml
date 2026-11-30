@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ghostty-sys", "crates/herdr-shell"]
+members = ["crates/ghostty-sys", "crates/herdr-shell", "crates/echo-predict"]
 exclude = ["crates/herdr-shell/rquickjs-compat", "vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/taffy", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext"]
 resolver = "2"
 
@@ -17,6 +17,7 @@ publish.workspace = true
 
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
+regina-echo = { path = "crates/echo-predict" }
 gpui = { package = "gpui-pre", version = "=0.3.8", features = ["render-to-image"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 herdr-shell = { path = "crates/herdr-shell" }
