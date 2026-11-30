@@ -337,10 +337,19 @@ impl Frame {
         let mut index = std::collections::HashMap::new();
         let mut style_of = |c: &FrameCell| -> u16 {
             let key = (c.fg, c.bg, c.underline_color, c.attrs, c.link);
-            *index.entry(key).or_insert_with(|| {
-                styles.push(key);
-                (styles.len() - 1) as u16
-            })
+            if let Some(i) = index.get(&key) {
+                return *i;
+            }
+            if styles.len() >= u16::MAX as usize {
+                // More looks than the count and an index hold (a 500 x 500
+                // grid of a gradient): the rest share the last one rather
+                // than wrap around to another cell's.
+                return u16::MAX - 1;
+            }
+            styles.push(key);
+            let i = (styles.len() - 1) as u16;
+            index.insert(key, i);
+            i
         };
         let rows: Vec<&[FrameCell]> = std::iter::once(self.above.as_deref())
             .chain(std::iter::once(self.below.as_deref()))
@@ -435,6 +444,9 @@ impl Frame {
                 let &(fg, bg, underline_color, attrs, link) = styles.get(s).ok_or(DecodeError("style index"))?;
                 if link as usize > f.links.len() {
                     return Err(DecodeError("link index"));
+                }
+                if cells.len() + n as usize > f.cols as usize {
+                    return Err(DecodeError("a row is not the frame's width"));
                 }
                 for _ in 0..n {
                     cells.push(FrameCell { text: r.short_str()?, fg, bg, underline_color, attrs, link });
@@ -676,6 +688,54 @@ mod tests {
         let s = f.encode();
         // 4800 one-byte cells: one run per row, two bytes a cell.
         assert!(s.len() < 14_000, "{}", s.len());
+    }
+
+    #[test]
+    fn more_looks_than_a_style_index_holds_still_decode_in_place() {
+        // A 300 x 250 grid, every cell its own colour: more styles than u16 counts.
+        let mut f = Frame::blank(300, 250, Rgb::new(200, 200, 200), Rgb::new(0, 0, 0));
+        for (i, c) in f.cells.iter_mut().enumerate() {
+            c.text = "x".into();
+            c.fg = Rgb::hex24(i as u32);
+        }
+        let back = Frame::decode(&f.encode()).expect("decodes");
+        assert_eq!((back.cols, back.rows, back.cells.len()), (300, 250, 75_000));
+        let kept = u16::MAX as usize;
+        assert!(back.cells[..kept].iter().zip(&f.cells).all(|(a, b)| a == b), "the first looks are each cell's own");
+        assert!(back.cells[kept..].iter().all(|c| c.fg == f.cells[kept - 1].fg), "the rest share the last, never another's");
+    }
+
+    #[test]
+    fn a_run_longer_than_its_row_is_refused_before_it_is_built() {
+        let mut w = Writer::default();
+        w.bytes(MAGIC);
+        w.u64(1);
+        w.u16(2); // cols
+        w.u16(1); // rows
+        for _ in 0..3 {
+            w.rgb(Rgb::new(0, 0, 0));
+        }
+        w.u32(0);
+        for _ in 0..3 {
+            w.u64(0);
+        }
+        w.u8(0); // no cursor
+        w.u8(0);
+        w.u8(0); // no marks
+        w.str("");
+        w.str("");
+        w.u16(0); // links
+        w.u16(1); // one style
+        for _ in 0..3 {
+            w.rgb(Rgb::new(0, 0, 0));
+        }
+        w.u16(0);
+        w.u16(0);
+        w.u8(0); // no overscan rows
+        w.u16(1); // one run of 65535 cells in a 2-column row
+        w.u16(0);
+        w.u16(u16::MAX);
+        assert_eq!(Frame::decode(&base64_encode(&w.0)).unwrap_err(), DecodeError("a row is not the frame's width"));
     }
 
     #[test]
