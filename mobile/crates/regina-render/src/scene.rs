@@ -330,3 +330,61 @@ fn unicode_cells(s: &str) -> Vec<(String, bool)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::Fonts;
+    use regina_frame::{FrameCursor, Rgb};
+
+    fn glyphs() -> Glyphs {
+        Glyphs::new(Box::leak(Box::new(Fonts::bundled())), 26.0)
+    }
+
+    fn view() -> View {
+        View { width: 400, height: 100, origin: (0, 0), shift: 0, now_ms: 100.0, focused: true, indicator: 0.0, scale: 2.0 }
+    }
+
+    fn text_quads(q: &[Quad]) -> Vec<&Quad> {
+        q.iter().filter(|q| q.kind == Kind::Mask).collect()
+    }
+
+    #[test]
+    fn text_under_a_block_cursor_takes_the_cursors_text_colour() {
+        let mut f = Frame::blank(4, 1, Rgb::new(200, 200, 200), Rgb::new(10, 10, 10));
+        f.cells[1].text = "x".into();
+        let text_color = Rgb::new(1, 2, 3);
+        f.cursor = Some(FrameCursor { col: 1, row: 0, shape: CursorShape::Block, color: Rgb::new(250, 250, 0), text_color, blinking: false, wide: false });
+        let mut g = glyphs();
+        let mut out = Vec::new();
+        build(&f, &mut g, &view(), &mut out);
+        let t = text_quads(&out);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].color, rgba(text_color, 1.0));
+        // A bar cursor leaves the text its own colour.
+        f.cursor.as_mut().unwrap().shape = CursorShape::Bar;
+        build(&f, &mut g, &view(), &mut out);
+        assert_eq!(text_quads(&out)[0].color, rgba(Rgb::new(200, 200, 200), 1.0));
+    }
+
+    #[test]
+    fn blinking_text_and_cursors_follow_the_clock() {
+        let mut f = Frame::blank(4, 1, Rgb::new(200, 200, 200), Rgb::new(10, 10, 10));
+        f.cells[0].text = "b".into();
+        f.cells[0].attrs.set(Attrs::BLINK, true);
+        f.cursor = Some(FrameCursor { col: 2, row: 0, shape: CursorShape::Bar, color: Rgb::new(250, 250, 0), text_color: Rgb::default(), blinking: true, wide: false });
+        let mut g = glyphs();
+        let mut out = Vec::new();
+        let cursor = |q: &[Quad]| q.iter().filter(|q| q.color == rgba(Rgb::new(250, 250, 0), 1.0)).count();
+        let mut v = view();
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!((text_quads(&out).len(), cursor(&out)), (1, 1), "the on phase");
+        v.now_ms = BLINK_MS + 100.0;
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!((text_quads(&out).len(), cursor(&out)), (0, 0), "the off phase");
+        // Unfocused, a blinking cursor stays on.
+        v.focused = false;
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!(cursor(&out), 1);
+    }
+}

@@ -468,6 +468,9 @@ fn replies_go_back_as_automatic_input_as_the_desktops_do() {
     assert!(!sent.iter().any(|x| matches!(x, Sent::Input(..))), "a reply is never human input");
     data(&mut s, b"\x1b[c", now);
     assert!(s.link().sent.contains(&Sent::Automatic(b"\x1b[?62;22c".to_vec())));
+    // XTVERSION is libghostty's built-in answer, as the desktop's terminal gives: the core's own terminal names itself.
+    data(&mut s, b"\x1b[>q", now);
+    assert!(s.link().sent.contains(&Sent::Automatic(b"\x1bP>|libghostty\x1b\\".to_vec())), "{:?}", s.link().sent);
 }
 
 #[test]
@@ -486,4 +489,36 @@ fn the_program_ending_is_shown_and_takes_no_input() {
     let c = s.ingest(StreamEvent::Data(b"\x1b]2;vim notes\x07".to_vec()), now);
     assert!(c.title);
     assert_eq!(s.title(), "vim notes");
+}
+
+#[test]
+fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
+    // The desktop sends an input method's commit with prediction off
+    // (`replace_text_in_range`: `send(text, !was_composing)`); typed keys predict.
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    data(&mut s, b"$ ", now);
+    pty(&mut s, RAW, 0, now);
+    for (i, k) in ["a", "b"].iter().enumerate() {
+        s.text(k, now);
+        data(&mut s, k.as_bytes(), now);
+        pty(&mut s, RAW, i as u64 + 1, now);
+    }
+    let z = regina_terminal::field::SENTINEL;
+    s.field_input(&format!("{z}c"), false, now);
+    assert!(!predicted(&s.frame()).is_empty(), "a typed key is predicted");
+    data(&mut s, b"c", now);
+    pty(&mut s, RAW, 3, now);
+    s.field_input(&format!("{z}é"), true, now);
+    s.field_input(&format!("{z}é"), false, now);
+    assert_eq!(s.link().input().ends_with("é".as_bytes()), true);
+    assert!(predicted(&s.frame()).is_empty(), "a commit is not predicted");
+}
+
+#[test]
+fn a_colour_scheme_query_is_left_to_the_core() {
+    let mut s = session(20, 4);
+    s.link_mut().take();
+    data(&mut s, b"\x1b[?996n", Instant::now());
+    assert!(!s.link().sent.iter().any(|x| matches!(x, Sent::Automatic(_))), "{:?}", s.link().sent);
 }

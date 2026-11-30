@@ -654,4 +654,18 @@ mod tests {
         assert_eq!(g.reset(), vec![mouse(MouseAction::Release, Button::Left, (4, 0))]);
         assert!(g.reset().is_empty());
     }
+
+    #[test]
+    fn a_long_press_with_a_trembling_finger_still_selects() {
+        // Small moves within the slop, past the long press's time, on the move events themselves.
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Down, 15.0, 25.0, 0.0);
+        assert!(g.pointer(&v, 1, Phase::Move, 16.0, 26.0, 200.0).is_empty());
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Move, 17.0, 25.0, 470.0),
+            vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]
+        );
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 17.0, 25.0, 500.0), vec![Msg::SelectDone]);
+    }
 }
