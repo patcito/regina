@@ -282,9 +282,13 @@ fi
 if group screens; then
   if [ -x "$ROOT/mobile/regina/exact.mjs" ] && [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
     # Exact's Rust builds share one lock with the other agents' and builds.
+    # Twice: a build that also rebuilds the GPU module (gpu/) leaves the host
+    # refused as stale by `exact.mjs test` ("libregina_gpu.so changed since
+    # regina-linux was built", Exact 098328b1); the second build, which
+    # compiles only the data crate and the shell again, is the one it accepts.
     build_linux() {
       ( flock -w 3600 9 || exit 1
-        wrap bash -c 'cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux'
+        wrap bash -c 'cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux >/dev/null && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux'
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
