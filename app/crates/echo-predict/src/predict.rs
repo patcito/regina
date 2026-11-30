@@ -1432,6 +1432,7 @@ impl Predictor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorded::{BASH, BASH_START, BASH2, BASH2_START, HIST, HIST_START, HIST2, HIST2_START, TAB, TAB_START};
 
     const RAW: u8 = 0;
     const COOKED: u8 = FLAG_ECHO | FLAG_ICANON;
@@ -2613,127 +2614,12 @@ mod tests {
         assert!(*shown.last().unwrap(), "the first key after the second Enter");
     }
 
-    /// Recorded from bash 5.3 (`bash --norc -i`, PS1='$ ', INPUTRC=/dev/null, TERM=xterm-256color, 80x24):
-    /// each key as written to the PTY, then everything bash printed in reply.
-    const BASH_START: &[u8] = b"\x1b[?2004h$ ";
-    const BASH: &[(&[u8], &[u8])] = &[
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"h", b"h"),
-        (b"i", b"i"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dhi\x0d\x0a\x1b[?2004h$ "),
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"f", b"f"),
-        (b"o", b"o"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b" ", b" "),
-        (b"b", b"b"),
-        (b"a", b"a"),
-        (b"r", b"r"),
-        (b"-", b"-"),
-        (b"b", b"b"),
-        (b"a", b"a"),
-        (b"z", b"z"),
-        (b" ", b" "),
-        (b"q", b"q"),
-        (b"u", b"u"),
-        (b"x", b"x"),
-        (b"\x1b[D", b"\x08"),
-        (b"\x02", b"\x08"),
-        (b"\x1b[C", b"u"),
-        (b"\x06", b"x"),
-        (b"\x1b[H", b"\x0d$ "),
-        (b"\x05", b"echo foo  bar-baz qux"),
-        (b"\x01", b"\x0d$ "),
-        (b"\x1b[F", b"echo foo  bar-baz qux"),
-        (b"\x1bb", b"\x08\x08\x08"),
-        (b"\x1bb", b"\x08\x08\x08\x08"),
-        (b"\x1bf", b"baz"),
-        (b"X", b"\x1b[1@X"),
-        (b"\x7f", b"\x08\x1b[1P"),
-        (b"Y", b"\x1b[1@Y"),
-        (b"\x08", b"\x08\x1b[1P"),
-        (b"\x04", b"\x1b[1P"),
-        (b"\x1b[3~", b"\x1b[1P"),
-        (b"\x14", b"\x08uz"),
-        (b"\x1bd", b"\x1b[K"),
-        (b"\x05", b""),
-        (b"\x14", b"\x08\x08zu"),
-        (b"\x7f", b"\x08 \x08"),
-        (b"\x17", b"\x08\x08\x08\x08\x08\x08\x08\x1b[K"),
-        (b" ", b" "),
-        (b" ", b" "),
-        (b"\x17", b"\x08\x08\x08\x08\x08\x08\x08\x1b[K"),
-        (b"z", b"z"),
-        (b"\x1b\x7f", b"\x08\x1b[K"),
-        (b"\x01", b"\x0d$ "),
-        (b"\x1bf", b"echo"),
-        (b"\x0b", b"\x1b[K"),
-        (b"\x05", b""),
-        (b"\x1b[D", b"\x08"),
-        (b"\x1b[D", b"\x08"),
-        (b"\x15", b"\x08\x08\x1b[2P"),
-        (b"q", b"\x1b[1@q"),
-        (b"\x01", b"\x08"),
-        (b"\x15", b"\x07"),
-        (b"\x0b", b"\x1b[K"),
-        (b"\x7f", b"\x07"),
-        (b"\x1b[D", b"\x07"),
-        (b"w", b"w"),
-        (b"\x05", b""),
-        (b"\x7f", b"\x08 \x08"),
-        (b"\x7f", b"\x07"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d\x1b[?2004h$ "),
-        (b"x", b"x"),
-    ];
-
     #[test]
     fn real_bash_session_with_a_colored_prompt_and_mid_line_edits() {
         let shown = replay(BASH2_START, BASH2);
         assert!(!shown[0] && !shown[1]);
         assert!(shown[2..].iter().all(|s| *s), "every key after the first echo, both Enters, the first key of each new line: {shown:?}");
     }
-
-    /// bash 5.3, a colored prompt, readline emacs mode, TERM=xterm-256color, 80x24.
-    const BASH2_START: &[u8] = b"\x1b[?2004h\x1b[1;32mpe@vm\x1b[0m:\x1b[34m~\x1b[0m$ ";
-    const BASH2: &[(&[u8], &[u8])] = &[
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"h", b"h"),
-        (b"i", b"i"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dhi\x0d\x0a\x1b[?2004h\x1b[1;32mpe@vm\x1b[0m:\x1b[34m~\x1b[0m$ "),
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"a", b"a"),
-        (b"b", b"b"),
-        (b" ", b" "),
-        (b"c", b"c"),
-        (b"d", b"d"),
-        (b"\x01", b"\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08"),
-        (b"\x05", b"echo ab cd"),
-        (b"\x1bb", b"\x08\x08"),
-        (b"\x7f", b"\x08\x1b[1P"),
-        (b"\x1b[H", b"\x08\x08\x08\x08\x08\x08\x08"),
-        (b"\x1bf", b"echo"),
-        (b"\x17", b"\x08\x08\x08\x08\x1b[4P"),
-        (b"\x1b[F", b" abcd"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dbash: abcd: command not found\x0d\x0a\x1b[?2004h\x1b[1;32mpe@vm\x1b[0m:\x1b[34m~\x1b[0m$ "),
-        (b"x", b"x"),
-    ];
 
     #[test]
     fn keys_at_a_remembered_prompt_wait_for_an_echo_no_longer_than_recent_echoes_took() {
@@ -3081,62 +2967,6 @@ mod tests {
         assert_eq!(classify(b"\x1b[A", EchoMode::Kernel), None);
     }
 
-    /// bash 5.3 history recall (HISTFILE=/dev/null), recorded as BASH is.
-    const HIST_START: &[u8] = b"\x1b[?2004h$ ";
-    const HIST: &[(&[u8], &[u8])] = &[
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"o", b"o"),
-        (b"n", b"n"),
-        (b"e", b"e"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0done\x0d\x0a\x1b[?2004h$ "),
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"w", b"w"),
-        (b"o", b"o"),
-        (b"!", b"!"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dtwo!\x0d\x0a\x1b[?2004h$ "),
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"-", b"-"),
-        (b"d", b"d"),
-        (b" ", b" "),
-        (b"/", b"/"),
-        (b"t", b"t"),
-        (b"m", b"m"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dls: cannot access '/tm': No such file or directory\x0d\x0a\x1b[?2004h$ "),
-        (b"\x1b[A", b"ls -d /tm"),
-        (b"\x1b[A", b"\x0d$ echo two!"),
-        (b"\x1b[A", b"\x08\x08\x08\x08\x1b[1Pone"),
-        (b"\x7f", b"\x08 \x08"),
-        (b"X", b"X"),
-        (b"\x1b[B", b"\x08\x08\x08two!"),
-        (b"\x10", b"\x08\x08\x08\x08\x1b[1PonX"),
-        (b"\x1b[A", b"\x07"),
-        (b"\x1b[A", b"\x07"),
-        (b"\x1b[A", b"\x07"),
-        (b"\x0e", b"\x08\x08\x08two!"),
-        (b"\x0e", b"\x0d$ ls -d /tm"),
-        (b"\x0e", b"\x0d$ \x1b[K"),
-        (b"\x0e", b"\x07"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d\x1b[?2004h$ "),
-        (b"\x1b[A", b"ls -d /tm"),
-        (b"\x1b[B", b"\x0d$ \x1b[K"),
-        (b"\x1b[B", b"\x07"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d\x1b[?2004h$ "),
-        (b"\x1b[A", b"ls -d /tm"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dls: cannot access '/tm': No such file or directory\x0d\x0a\x1b[?2004h$ "),
-        (b"x", b"x"),
-    ];
-
     #[test]
     fn real_bash_submitting_an_edited_entry_restores_it() {
         let shown = replay(HIST2_START, HIST2);
@@ -3145,43 +2975,6 @@ mod tests {
         assert!(shown[27] && shown[28] && shown[29], "{shown:?}");
         assert!(*shown.last().unwrap());
     }
-
-    /// bash 5.3, as HIST: an entry recalled, edited and submitted.
-    const HIST2_START: &[u8] = b"\x1b[?2004h$ ";
-    const HIST2: &[(&[u8], &[u8])] = &[
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"z", b"z"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dz\x0d\x0a\x1b[?2004h$ "),
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"a", b"a"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0da\x0d\x0a\x1b[?2004h$ "),
-        (b"e", b"e"),
-        (b"c", b"c"),
-        (b"h", b"h"),
-        (b"o", b"o"),
-        (b" ", b" "),
-        (b"b", b"b"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0db\x0d\x0a\x1b[?2004h$ "),
-        (b"\x1b[A", b"echo b"),
-        (b"\x7f", b"\x08\x1b[K"),
-        (b"x", b"x"),
-        (b"\x1b[A", b"\x08a"),
-        (b"\x1b[B", b"\x08x"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0dx\x0d\x0a\x1b[?2004h$ "),
-        (b"\x1b[A", b"echo x"),
-        (b"\x1b[A", b"\x08b"),
-        (b"\x1b[A", b"\x08a"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0da\x0d\x0a\x1b[?2004h$ "),
-        (b"x", b"x"),
-    ];
 
     #[test]
     fn history_skips_cooked_input_and_forgets_what_bash_may_record_differently() {
@@ -3388,78 +3181,6 @@ mod tests {
         assert_eq!(parse_listing(&unnamed), None);
         assert_eq!(parse_listing(&serde_json::json!({})), None);
     }
-
-    /// bash 5.3 filename completion (no bash-completion loaded) in a directory `t` holding
-    /// alpha/ alps/ beta.txt betamax gamma `del ta`, recorded as BASH is.
-    const TAB_START: &[u8] = b"\x1b[?2004h$ ";
-    const TAB: &[(&[u8], &[u8])] = &[
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"\x0d", b"\x0d\x0a\x1b[?2004l\x0d alpha\x09 alps   beta.txt   betamax  'del ta'   gamma\x0d\x0a\x1b[?2004h$ "),
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"a", b"a"),
-        (b"l", b"l"),
-        (b"\x09", b"\x07p"),
-        (b"\x15", b"\x0d$ \x1b[K"),
-        (b"c", b"c"),
-        (b"a", b"a"),
-        (b"t", b"t"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"g", b"g"),
-        (b"\x09", b"amma "),
-        (b"\x15", b"\x0d$ \x1b[K"),
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"b", b"b"),
-        (b"e", b"e"),
-        (b"t", b"t"),
-        (b"\x09", b"\x07a"),
-        (b"\x15", b"\x0d$ \x1b[K"),
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"d", b"d"),
-        (b"e", b"e"),
-        (b"\x09", b"l\x5c ta "),
-        (b"\x15", b"\x0d$ \x1b[K"),
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"z", b"z"),
-        (b"z", b"z"),
-        (b"\x09", b"\x07"),
-        (b"\x15", b"\x0d$ \x1b[K"),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"\x09", b"\x07alp"),
-        (b"\x15", b"\x0d$ \x1b[K"),
-        (b"l", b"l"),
-        (b"s", b"s"),
-        (b" ", b" "),
-        (b"t", b"t"),
-        (b"/", b"/"),
-        (b"a", b"a"),
-        (b"l", b"l"),
-        (b"p", b"p"),
-        (b"h", b"h"),
-        (b"\x09", b"a/"),
-        (b"x", b"x"),
-    ];
 
     /// At the trusted prompt: `line` typed and echoed (the line is proven).
     fn typed(line: &str) -> (Rig, Screen) {

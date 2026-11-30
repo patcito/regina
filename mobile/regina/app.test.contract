@@ -237,13 +237,14 @@ test "a terminal opens from its row, takes typing and keys, and closes"
   clock data
   clock +1000
   clock data
-  expect state inputDraft == ""
+  expect state field == "\u{200B}"
   expect text "line-demoair~2-3" == "hello"
   tap "key-ctrl"
-  expect state ctrlArmed == true
+  clock data
+  expect state ctrlOn == true
   tap "key-up"
   clock data
-  expect state ctrlArmed == false
+  expect state ctrlOn == false
   tap "terminal-more"
   tap "tmenu-rename"
   type "rename-field" "deploy shell"

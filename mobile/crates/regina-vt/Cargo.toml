@@ -1,11 +1,10 @@
 [package]
 name = "regina-vt"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Regina mobile: a safe wrapper over the prebuilt libghostty-vt (mobile/libs) that turns VT bytes into a drawable grid"
-links = "ghostty-vt"
+description = "Regina mobile: libghostty-vt's render state over the shared ghostty-vt binding, turning VT bytes into a drawable grid"
 
 # Standalone so `cargo test` runs here; as a path dependency of the Exact data
 # crate this table is ignored.
@@ -13,3 +12,8 @@ links = "ghostty-vt"
 
 [lib]
 name = "regina_vt"
+
+[dependencies]
+# The one libghostty-vt binding (core/crates/ghostty-vt), linking the
+# prebuilt mobile/libs/<target>/lib/libghostty-vt.a.
+ghostty-vt = { path = "../../../core/crates/ghostty-vt", features = ["prebuilt"] }

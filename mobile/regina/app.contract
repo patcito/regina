@@ -5,7 +5,8 @@
 //   manual        "/connect/manual"          the manual pairing form (sheet)
 //   scan          "/connect/scan"            the QR scanner (sheet)
 //   pair          "/pair"                    a regina://pair deep link, confirmed before it is kept
-//   terminal      "/terminal/:id"            a terminal, full bleed and always dark
+//   terminal      "/terminal/:id"            a terminal, full bleed and always dark: the GPU canvas
+//                                            (gpu/) drawing data/src/terminal.rs's session
 //   switcher      "/switcher"                live thumbnails of a host's terminals
 //   settings      "/settings"                the settings sheet and its search
 //   page          "/settings/:page"          one settings page
@@ -20,7 +21,7 @@ use EmptyState, Badge from "exact:content"
 use getSupportedFormats, detectedBarcodes, BarcodeFormats, BarcodeScan from "@exact/barcode-detection"
 use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, CameraStatus, MediaTrackConstraints from "@exact/media-capture"
 use showNotification, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
-use TerminalCanvas, Span, Line from "./terminal.contract"
+use TerminalCanvas, Span, Line, TermFrame from "./terminal.contract"
 
 use NetState, NetHost, NetWorkspace, NetSession, NetReply from "./net.contract"
 
@@ -217,6 +218,8 @@ fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "R
 fn appearanceLabel(a: string): string = a == "light" ? "Light" : a == "dark" ? "Dark" : "Auto"
 fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
 fn keySymbol(k: string): string = k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : k == "down" ? "symbol:icon.key-down" : ""
+// The accessory bar's names for regina-terminal's keys (regina-terminal/src/keys.rs `BAR`, `MORE`).
+fn accName(k: string): string = k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
 fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
@@ -263,9 +266,10 @@ component Regina
   state renameDraft = ""
   state hostDraft = ""
   state notifiedSeq = 0
-  state inputDraft = ""
-  state ctrlArmed = false
-  state altArmed = false
+  // The terminal's input field holds a zero-width sentinel between edits
+  // (data/src/terminal.rs, regina-terminal's field.rs): every key the soft
+  // keyboard types is an edit of it, Backspace included.
+  state field = "\u{200B}"
   state switcherHost = ""
   state switcherPage = 0
   state settingsQuery = ""
@@ -283,6 +287,8 @@ component Regina
   resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect) as shape Home else empty(ready=false) transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
+  // The canvas's frame, asked again on every tick while a terminal is open.
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="") transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
@@ -306,7 +312,7 @@ component Regina
   mutation refreshed as shape Reply refreshes home, hostList
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
-  mutation typed as shape Reply queue refreshes term
+  mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation attached as shape Reply
   mutation exported as shape Reply then afterExport
   mutation cleared as shape Reply refreshes logLines
@@ -316,6 +322,11 @@ component Regina
 
   derive current = top(nav)
   derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
+  derive openLink = match termSent { case some(r) => r.open, case none => "" }
+  // The accessory bar's latches: the frame's on a phone, the last reply's where
+  // no frame is drawn (the headless Linux host).
+  derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
+  derive altOn = tframe.frame != "" ? tframe.alt : match termSent { case some(r) => r.alt, case none => false }
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
@@ -573,24 +584,42 @@ component Regina
     after(1, attachTerm)
   action attachTerm
     send attached = attachTerminal(termKey, 80, 24, demoMode)
-  action editInput(v: string)
-    inputDraft = v
-  action sendLine
-    send typed = sendText(termKey, inputDraft, ctrlArmed, altArmed and optionAsAlt, true, demoMode)
-    inputDraft = ""
-    ctrlArmed = ctrlSticky ? false : ctrlArmed
-    altArmed = false
+  // The canvas, the field and the accessory bar all go to the terminal's
+  // session (data/src/terminal.rs), which encodes keys for the terminal's
+  // modes and hands them to AppCore; each send answers the new frame.
+  action onCanvas(t: string)
+    if t.startsWith("font ")
+      fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
+    send termSent = terminalMessage(termKey, t)
+  action fieldEdited(v: string, e: InputEvent)
+    field = e.isComposing ? v : "\u{200B}"
+    send termSent = terminalField(termKey, v, e.isComposing)
+  action fieldKey(k: string, e: KeyboardEvent)
+    // Keys that type no text of their own (Enter, Backspace, arrows, Escape,
+    // any chord) go to the terminal as keys; text goes through the field. A
+    // dead key and an input method's key ("Dead", "Process") start text the
+    // field composes: taking them would break accents and input methods.
+    if not e.isComposing and k != "Dead" and k != "Process" and (e.ctrlKey or e.altKey or e.metaKey or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
+      preventDefault()
+      send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
+  action submitted
+    field = "\u{200B}"
+    send termSent = terminalKey(termKey, "Enter", "Enter", false, false, false, false)
+  action pasted(e: ClipboardEvent)
+    preventDefault()
+    send termSent = terminalPaste(termKey, e.text)
   action key(name: string)
-    if name == "ctrl"
-      ctrlArmed = not ctrlArmed
-    else if name == "alt"
-      altArmed = not altArmed
-    else
-      send typed = sendKey(termKey, name, ctrlArmed, altArmed and optionAsAlt, demoMode)
-      ctrlArmed = ctrlSticky ? false : ctrlArmed
-      altArmed = false
+    // Ctrl latches for one key, or until tapped again (Settings › Keyboard,
+    // "Ctrl Releases After One Key"); Alt always for one key.
+    send termSent = terminalAccessory(termKey, accName(name), name == "ctrl" and not ctrlSticky)
     if keyHaptics
       haptic("impact-light")
+  action afterTerm
+    if openLink != ""
+      openURL(openLink)
+  action copySelection
+    copyText(tframe.selection)
+    toast = "Copied"
   action copyScreen
     copyText(term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
     toast = "Copied"
@@ -790,19 +819,19 @@ component Regina
                 button press=back buttonStyle="filled" testId="terminal-gone-back"
                   text "Back to Sessions"
             else
-              TerminalCanvas(terminalKey=termKey, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
+              TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
               if not term.connected
                 text "Disconnected: showing the last screen." role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-offline"
               column gap=8 padding="8px 12px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
-                input value=inputDraft input=editInput submit=sendLine placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
+                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted placeholder="Type a command" aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) font-family="ui-monospace, monospace" testId="terminal-input"
                 row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
                   for k in accessoryKeys key=k
                     if keySymbol(k) != ""
                       button press=key(k) aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
                         image keySymbol(k) color="-exact-label"
                     else
-                      button press=key(k) aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlArmed) or (k == "alt" and altArmed)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlArmed) or (k == "alt" and altArmed) ? "AccentColor" : "transparent") testId=`key-${k}`
-                        text keyLabel(k) color=((k == "ctrl" and ctrlArmed) or (k == "alt" and altArmed) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
+                      button press=key(k) aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
+                        text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
                   button popovertarget="more-keys" aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
                     image "symbol:add" color="-exact-label"
         if e.name == "switcher"
@@ -1001,7 +1030,7 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false)
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false)
                 section
                   header
                     text "Dark"
@@ -1242,6 +1271,10 @@ component Regina
         button press=askRename(termKey, term.title) popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-rename"
           image "symbol:pencil"
           text "Rename"
+        if tframe.selection != ""
+          button press=copySelection popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-copy-selection"
+            image "symbol:copy"
+            text "Copy"
         button press=copyScreen popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-copy"
           image "symbol:copy"
           text "Copy All"

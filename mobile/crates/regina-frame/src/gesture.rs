@@ -1,0 +1,671 @@
+//! The terminal canvas's touch gestures, as a pure state machine fed raw
+//! pointer events (Exact's `InputEvent::Pointer`, in canvas points) and the
+//! display clock, producing [`Msg`]s for the terminal.
+//!
+//! One finger:
+//! - **tap**: opens a link under it, or (a program that asked for the mouse)
+//!   clicks there, or else is a plain [`Msg::Tap`] (the view shows the
+//!   keyboard). Two taps select a word, three a line.
+//! - **long press** (held still for [`LONG_PRESS_MS`]): selects the word,
+//!   and the drag that follows extends the selection; lifting sets it.
+//! - **drag**: scrolls the scrollback smoothly, with momentum after a fling.
+//!   With a program that asked for the mouse it is a mouse drag instead
+//!   (press, motion, release).
+//! - **on a selection handle**: drags that end of the selection.
+//!
+//! Two fingers:
+//! - **pinch**: changes the font size ([`Gesture::zoom`] while pinching,
+//!   [`Msg::Font`] when the fingers lift).
+//! - **drag**: scrolls; with a program that asked for the mouse, sends it
+//!   wheel notches, one per row of travel.
+
+use crate::metrics::{Layout, clamp_font};
+use crate::msg::{Button, MouseAction, Msg, SelectUnit};
+
+/// How far a finger may wander and still tap or long-press, in points.
+pub const SLOP: f32 = 8.0;
+/// How long a still finger takes to start a selection.
+pub const LONG_PRESS_MS: f64 = 450.0;
+/// Taps closer than this in time count as a double or triple tap.
+pub const MULTI_TAP_MS: f64 = 320.0;
+/// A handle is grabbed within this distance of its point, in points.
+pub const HANDLE_REACH: f32 = 28.0;
+/// Momentum: the fling's speed decays by this factor per second.
+const FRICTION_PER_S: f32 = 0.06;
+/// Below this speed (points per second) a fling stops.
+const MIN_FLING: f32 = 40.0;
+
+/// What the recognizer needs to know about the terminal right now.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    /// Where the grid is.
+    pub layout: Layout,
+    /// The program asked for mouse reports.
+    pub mouse: bool,
+    /// The selection's handles, in viewport cells.
+    pub handles: (Option<(u16, u16)>, Option<(u16, u16)>),
+    /// The link under a cell, if any.
+    pub link_at: &'a dyn Fn(u16, u16) -> Option<String>,
+    /// The font size now, in points.
+    pub font: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Touch {
+    id: u32,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum State {
+    Idle,
+    /// One finger down, not yet a gesture.
+    Pressed { touch: Touch, start: (f32, f32), at: f64 },
+    /// One finger scrolling.
+    Panning { touch: Touch },
+    /// One finger dragging the mouse.
+    MouseDrag { touch: Touch, cell: (u16, u16) },
+    /// Selecting after a long press.
+    Selecting { touch: Touch, cell: (u16, u16) },
+    /// Dragging a handle.
+    Handle { touch: Touch, end: bool, cell: (u16, u16) },
+    /// Two fingers: a pinch or a two-finger scroll, decided by what moves.
+    Two { a: Touch, b: Touch, dist0: f32, mid0: (f32, f32), pinching: bool, scrolling: bool },
+    /// Fingers lifted from a two-finger gesture: ignore the rest until all are up.
+    Draining { down: Vec<u32> },
+}
+
+/// The recognizer.
+#[derive(Debug)]
+pub struct Gesture {
+    state: State,
+    /// Points scrolled not yet sent as whole rows (positive: content moved down).
+    pending: f32,
+    /// Recent one-finger samples (time, y) for the fling's speed.
+    samples: Vec<(f64, f32)>,
+    /// The fling's speed in points per second, and when it was last advanced.
+    fling: Option<(f32, f64)>,
+    /// Recent taps (time, cell) for double and triple taps.
+    taps: Vec<(f64, (u16, u16))>,
+    /// The pinch's scale against the font when it began.
+    zoom: Option<f32>,
+    zoom_base: f32,
+}
+
+impl Default for Gesture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A pointer's phase, as Exact's `PointerPhase`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Contact began.
+    Down,
+    /// It moved.
+    Move,
+    /// It ended.
+    Up,
+    /// The platform cancelled it.
+    Cancel,
+}
+
+impl Gesture {
+    /// Nothing touching.
+    pub fn new() -> Gesture {
+        Gesture {
+            state: State::Idle,
+            pending: 0.0,
+            samples: Vec::new(),
+            fling: None,
+            taps: Vec::new(),
+            zoom: None,
+            zoom_base: 0.0,
+        }
+    }
+
+    /// How far the grid is drawn shifted down right now, in points (less than
+    /// a row either way): the part of a scroll not yet sent as a whole row.
+    pub fn shift(&self) -> f32 {
+        self.pending
+    }
+
+    /// The font size to preview while pinching (`None` when not pinching).
+    pub fn zoom(&self) -> Option<f32> {
+        self.zoom
+    }
+
+    /// A fling is still moving: the canvas should keep calling [`Gesture::tick`].
+    pub fn animating(&self) -> bool {
+        self.fling.is_some()
+    }
+
+    /// The canvas went away or lost the pointer: forget everything in flight.
+    pub fn reset(&mut self) -> Vec<Msg> {
+        let mut out = Vec::new();
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::MouseDrag { cell, .. } => out.push(mouse(MouseAction::Release, Button::Left, cell)),
+            State::Selecting { .. } | State::Handle { .. } => out.push(Msg::SelectDone),
+            _ => {}
+        }
+        self.fling = None;
+        self.zoom = None;
+        self.pending = 0.0;
+        out
+    }
+
+    /// One pointer event.
+    pub fn pointer(&mut self, view: &View, id: u32, phase: Phase, x: f32, y: f32, at: f64) -> Vec<Msg> {
+        let mut out = Vec::new();
+        let cell_h = view.layout.cell_h;
+        let cell = |x: f32, y: f32| view.layout.cell_at(x, y, 0.0);
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        self.state = match (state, phase) {
+            (State::Idle, Phase::Down) => {
+                // A touch stops a fling where it is.
+                self.fling = None;
+                self.settle(cell_h, &mut out);
+                let touch = Touch { id, x, y };
+                let grab = [(false, view.handles.0), (true, view.handles.1)].into_iter().find_map(|(end, h)| {
+                    let (c, r) = h?;
+                    let (hx, hy) = view.layout.cell_origin(c + end as u16, r + 1);
+                    (((hx - x).powi(2) + (hy - y).powi(2)).sqrt() <= HANDLE_REACH).then_some(end)
+                });
+                match grab {
+                    Some(end) => State::Handle { touch, end, cell: cell(x, y) },
+                    None => {
+                        self.samples.clear();
+                        self.samples.push((at, y));
+                        State::Pressed { touch, start: (x, y), at }
+                    }
+                }
+            }
+            (State::Pressed { touch, start, at: t0 }, Phase::Move) if touch.id == id => {
+                let moved = ((x - start.0).powi(2) + (y - start.1).powi(2)).sqrt() > SLOP;
+                if !moved {
+                    if at - t0 >= LONG_PRESS_MS {
+                        self.long_press(view, Touch { id, x, y }, &mut out)
+                    } else {
+                        State::Pressed { touch: Touch { id, x, y }, start, at: t0 }
+                    }
+                } else if view.mouse {
+                    let c = cell(start.0, start.1);
+                    out.push(mouse(MouseAction::Press, Button::Left, c));
+                    let now = cell(x, y);
+                    if now != c {
+                        out.push(mouse(MouseAction::Motion, Button::Left, now));
+                    }
+                    State::MouseDrag { touch: Touch { id, x, y }, cell: now }
+                } else {
+                    self.samples.push((at, y));
+                    self.scroll_by(y - start.1, cell_h, &mut out);
+                    State::Panning { touch: Touch { id, x, y } }
+                }
+            }
+            (State::Pressed { touch, at: t0, .. }, Phase::Up) if touch.id == id => {
+                if at - t0 >= LONG_PRESS_MS {
+                    let s = self.long_press(view, touch, &mut out);
+                    if matches!(s, State::Selecting { .. }) {
+                        out.push(Msg::SelectDone);
+                    }
+                } else {
+                    self.tap(view, cell(touch.x, touch.y), at, &mut out);
+                }
+                State::Idle
+            }
+            (State::Pressed { touch, .. } | State::Panning { touch }, Phase::Down) if touch.id != id => {
+                self.fling = None;
+                self.settle(cell_h, &mut out);
+                self.two(view, touch, Touch { id, x, y })
+            }
+            (State::Panning { touch }, Phase::Move) if touch.id == id => {
+                self.samples.push((at, y));
+                self.samples.retain(|(t, _)| at - t <= 100.0);
+                self.scroll_by(y - touch.y, cell_h, &mut out);
+                State::Panning { touch: Touch { id, x, y } }
+            }
+            (State::Panning { touch }, Phase::Up) if touch.id == id => {
+                self.samples.push((at, y));
+                self.samples.retain(|(t, _)| at - t <= 100.0);
+                let speed = match (self.samples.first(), self.samples.last()) {
+                    (Some(&(t0, y0)), Some(&(t1, y1))) if t1 - t0 > 10.0 => (y1 - y0) / ((t1 - t0) as f32 / 1000.0),
+                    _ => 0.0,
+                };
+                if speed.abs() >= MIN_FLING * 4.0 {
+                    self.fling = Some((speed, at));
+                } else {
+                    self.settle(cell_h, &mut out);
+                }
+                State::Idle
+            }
+            (State::MouseDrag { touch, cell: c }, Phase::Move) if touch.id == id => {
+                let now = cell(x, y);
+                if now != c {
+                    out.push(mouse(MouseAction::Motion, Button::Left, now));
+                }
+                State::MouseDrag { touch: Touch { id, x, y }, cell: now }
+            }
+            (State::MouseDrag { touch, cell: c }, Phase::Up | Phase::Cancel) if touch.id == id => {
+                out.push(mouse(MouseAction::Release, Button::Left, c));
+                State::Idle
+            }
+            (State::Selecting { touch, cell: c }, Phase::Move) if touch.id == id => {
+                let now = cell(x, y);
+                if now != c {
+                    out.push(Msg::SelectTo { col: now.0, row: now.1 });
+                }
+                State::Selecting { touch: Touch { id, x, y }, cell: now }
+            }
+            (State::Selecting { touch, .. } | State::Handle { touch, .. }, Phase::Up | Phase::Cancel)
+                if touch.id == id =>
+            {
+                out.push(Msg::SelectDone);
+                State::Idle
+            }
+            (State::Handle { touch, end, cell: c }, Phase::Move) if touch.id == id => {
+                let now = cell(x, y);
+                if now != c {
+                    out.push(Msg::SelectHandle { end, col: now.0, row: now.1 });
+                }
+                State::Handle { touch: Touch { id, x, y }, end, cell: now }
+            }
+            (State::Two { a, b, dist0, mid0, pinching, scrolling }, Phase::Move) if id == a.id || id == b.id => {
+                let (a, b) = if id == a.id { (Touch { id, x, y }, b) } else { (a, Touch { id, x, y }) };
+                let dist = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt().max(1.0);
+                let mid = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+                let ratio = dist / dist0;
+                let pinching = pinching || (!scrolling && (ratio - 1.0).abs() > 0.12);
+                let scrolling = scrolling || (!pinching && (mid.1 - mid0.1).abs() > SLOP);
+                let mut mid0 = mid0;
+                if pinching {
+                    self.zoom = Some(clamp_font(self.zoom_base * ratio));
+                } else if scrolling {
+                    let dy = mid.1 - mid0.1;
+                    mid0 = mid;
+                    if view.mouse {
+                        self.pending += dy;
+                        let rows = (self.pending / cell_h).trunc();
+                        if rows != 0.0 {
+                            self.pending -= rows * cell_h;
+                            let (col, row) = cell(mid.0, mid.1);
+                            out.push(Msg::Wheel { col, row, up: rows > 0.0, count: rows.abs() as u16 });
+                        }
+                    } else {
+                        self.scroll_by(dy, cell_h, &mut out);
+                    }
+                }
+                State::Two { a, b, dist0, mid0, pinching, scrolling }
+            }
+            (State::Two { a, b, pinching, .. }, Phase::Up | Phase::Cancel) if id == a.id || id == b.id => {
+                if pinching && let Some(z) = self.zoom.take() {
+                    out.push(Msg::Font(z));
+                }
+                if view.mouse {
+                    self.pending = 0.0;
+                } else {
+                    self.settle(cell_h, &mut out);
+                }
+                State::Draining { down: vec![if id == a.id { b.id } else { a.id }] }
+            }
+            (State::Draining { mut down }, Phase::Up | Phase::Cancel) => {
+                down.retain(|d| *d != id);
+                if down.is_empty() { State::Idle } else { State::Draining { down } }
+            }
+            (State::Draining { mut down }, Phase::Down) => {
+                down.push(id);
+                State::Draining { down }
+            }
+            (State::Pressed { touch, .. } | State::Panning { touch }, Phase::Cancel) if touch.id == id => {
+                self.settle(cell_h, &mut out);
+                State::Idle
+            }
+            (s @ State::Selecting { .. } | s @ State::Handle { .. } | s @ State::MouseDrag { .. }, Phase::Down) => {
+                // A second finger during a selection or a mouse drag is ignored.
+                s
+            }
+            (s, _) => s,
+        };
+        out
+    }
+
+    /// The display clock moved: a long press that has waited long enough
+    /// begins, and a fling advances.
+    pub fn tick(&mut self, view: &View, now: f64) -> Vec<Msg> {
+        let mut out = Vec::new();
+        if let State::Pressed { touch, at, .. } = self.state.clone()
+            && now - at >= LONG_PRESS_MS
+        {
+            self.state = self.long_press(view, touch, &mut out);
+        }
+        if let Some((speed, last)) = self.fling {
+            let dt = ((now - last) / 1000.0).clamp(0.0, 0.1) as f32;
+            let speed = speed * FRICTION_PER_S.powf(dt);
+            self.scroll_by(speed * dt, view.layout.cell_h, &mut out);
+            if speed.abs() < MIN_FLING {
+                self.fling = None;
+                self.settle(view.layout.cell_h, &mut out);
+            } else {
+                self.fling = Some((speed, now));
+            }
+        }
+        out
+    }
+
+    /// The scroll can go no further this way (the data side clamped it): drop
+    /// the part-row shift and the fling, so the grid does not hang off its edge.
+    pub fn hit_edge(&mut self) {
+        self.pending = 0.0;
+        self.fling = None;
+    }
+
+    fn long_press(&mut self, view: &View, touch: Touch, out: &mut Vec<Msg>) -> State {
+        let c = view.layout.cell_at(touch.x, touch.y, 0.0);
+        if view.mouse {
+            // A program with the mouse gets a right-button click (its menu).
+            out.push(mouse(MouseAction::Press, Button::Right, c));
+            out.push(mouse(MouseAction::Release, Button::Right, c));
+            return State::Draining { down: vec![touch.id] };
+        }
+        out.push(Msg::SelectStart { col: c.0, row: c.1, unit: SelectUnit::Word });
+        State::Selecting { touch, cell: c }
+    }
+
+    fn tap(&mut self, view: &View, c: (u16, u16), at: f64, out: &mut Vec<Msg>) {
+        // A tap continues the series when it follows the previous one closely, at the same place.
+        let follows = self
+            .taps
+            .last()
+            .is_some_and(|(t, tc)| at - t <= MULTI_TAP_MS && tc.0.abs_diff(c.0) <= 1 && tc.1 == c.1);
+        if !follows {
+            self.taps.clear();
+        }
+        self.taps.push((at, c));
+        match self.taps.len() {
+            1 => {
+                if let Some(uri) = (view.link_at)(c.0, c.1) {
+                    out.push(Msg::Open(uri));
+                } else if view.mouse {
+                    out.push(mouse(MouseAction::Press, Button::Left, c));
+                    out.push(mouse(MouseAction::Release, Button::Left, c));
+                } else {
+                    out.push(Msg::Tap { col: c.0, row: c.1 });
+                }
+            }
+            n if !view.mouse => {
+                let unit = if n == 2 { SelectUnit::Word } else { SelectUnit::Line };
+                out.push(Msg::SelectStart { col: c.0, row: c.1, unit });
+                out.push(Msg::SelectDone);
+                if n >= 3 {
+                    self.taps.clear();
+                }
+            }
+            _ => {
+                out.push(mouse(MouseAction::Press, Button::Left, c));
+                out.push(mouse(MouseAction::Release, Button::Left, c));
+            }
+        }
+    }
+
+    fn two(&mut self, view: &View, a: Touch, b: Touch) -> State {
+        self.zoom_base = view.font;
+        self.zoom = None;
+        let dist0 = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt().max(1.0);
+        State::Two { a, b, dist0, mid0: ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), pinching: false, scrolling: false }
+    }
+
+    /// Moves the content by `dy` points (down positive) and sends whole rows.
+    fn scroll_by(&mut self, dy: f32, cell_h: f32, out: &mut Vec<Msg>) {
+        self.pending += dy;
+        let rows = (self.pending / cell_h).trunc();
+        if rows != 0.0 {
+            self.pending -= rows * cell_h;
+            // Content moving down shows older rows: a negative scroll.
+            out.push(Msg::Scroll(-(rows as i32)));
+        }
+    }
+
+    /// Rounds a part-row shift to the nearer whole row.
+    fn settle(&mut self, cell_h: f32, out: &mut Vec<Msg>) {
+        let rows = (self.pending / cell_h).round();
+        if rows != 0.0 {
+            out.push(Msg::Scroll(-(rows as i32)));
+        }
+        self.pending = 0.0;
+    }
+}
+
+fn mouse(action: MouseAction, button: Button, (col, row): (u16, u16)) -> Msg {
+    Msg::Mouse { action, button, col, row, mods: 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Insets;
+
+    fn layout() -> Layout {
+        // 10 x 20 pt cells from (0, 0): cell (c, r) spans x 10c..10c+10, y 20r..20r+20.
+        Layout::fit(400.0, 800.0, Insets::default(), 10.0, 20.0)
+    }
+
+    fn no_link(_: u16, _: u16) -> Option<String> {
+        None
+    }
+
+    fn link(c: u16, r: u16) -> Option<String> {
+        (c == 3 && r == 2).then(|| "https://regina.example".into())
+    }
+
+    fn view<'a>(mouse: bool, link_at: &'a dyn Fn(u16, u16) -> Option<String>) -> View<'a> {
+        View { layout: layout(), mouse, handles: (None, None), link_at, font: 13.0 }
+    }
+
+    #[test]
+    fn a_tap_is_a_tap_a_link_or_a_click() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        assert!(g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0).is_empty());
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 36.0, 46.0, 80.0), vec![Msg::Tap { col: 3, row: 2 }]);
+        let v = view(false, &link);
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 1000.0);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 1050.0), vec![Msg::Open("https://regina.example".into())]);
+        let v = view(true, &no_link);
+        g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 2000.0);
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Up, 5.0, 5.0, 2050.0),
+            vec![mouse(MouseAction::Press, Button::Left, (0, 0)), mouse(MouseAction::Release, Button::Left, (0, 0))]
+        );
+    }
+
+    #[test]
+    fn double_and_triple_taps_select_a_word_then_a_line() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        let tap = |g: &mut Gesture, t: f64| {
+            g.pointer(&v, 1, Phase::Down, 55.0, 25.0, t);
+            g.pointer(&v, 1, Phase::Up, 55.0, 25.0, t + 40.0)
+        };
+        assert_eq!(tap(&mut g, 0.0), vec![Msg::Tap { col: 5, row: 1 }]);
+        assert_eq!(
+            tap(&mut g, 200.0),
+            vec![Msg::SelectStart { col: 5, row: 1, unit: SelectUnit::Word }, Msg::SelectDone]
+        );
+        assert_eq!(
+            tap(&mut g, 400.0),
+            vec![Msg::SelectStart { col: 5, row: 1, unit: SelectUnit::Line }, Msg::SelectDone]
+        );
+        // Long after: a fresh single tap.
+        assert_eq!(tap(&mut g, 2000.0), vec![Msg::Tap { col: 5, row: 1 }]);
+    }
+
+    #[test]
+    fn a_long_press_selects_and_the_drag_extends_it() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Down, 15.0, 25.0, 0.0);
+        assert!(g.tick(&v, 300.0).is_empty(), "not yet");
+        assert_eq!(g.tick(&v, 460.0), vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]);
+        assert_eq!(g.pointer(&v, 1, Phase::Move, 55.0, 65.0, 500.0), vec![Msg::SelectTo { col: 5, row: 3 }]);
+        assert!(g.pointer(&v, 1, Phase::Move, 56.0, 66.0, 510.0).is_empty(), "same cell");
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 56.0, 66.0, 600.0), vec![Msg::SelectDone]);
+        // With the mouse: a right click instead.
+        let v = view(true, &no_link);
+        g.pointer(&v, 2, Phase::Down, 15.0, 25.0, 1000.0);
+        assert_eq!(
+            g.tick(&v, 1500.0),
+            vec![mouse(MouseAction::Press, Button::Right, (1, 1)), mouse(MouseAction::Release, Button::Right, (1, 1))]
+        );
+        assert!(g.pointer(&v, 2, Phase::Up, 15.0, 25.0, 1600.0).is_empty());
+    }
+
+    #[test]
+    fn a_drag_scrolls_in_whole_rows_and_keeps_the_rest_as_a_shift() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Down, 100.0, 100.0, 0.0);
+        // 50 points down: 2 rows older, 10 points left over.
+        assert_eq!(g.pointer(&v, 1, Phase::Move, 100.0, 150.0, 200.0), vec![Msg::Scroll(-2)]);
+        assert_eq!(g.shift(), 10.0);
+        // Back up 35: one row newer, -5 left.
+        assert_eq!(g.pointer(&v, 1, Phase::Move, 100.0, 115.0, 400.0), vec![Msg::Scroll(1)]);
+        assert_eq!(g.shift(), -5.0);
+        // A slow lift rounds the shift away.
+        assert!(g.pointer(&v, 1, Phase::Up, 100.0, 115.0, 800.0).is_empty());
+        assert_eq!(g.shift(), 0.0);
+        assert!(!g.animating());
+    }
+
+    #[test]
+    fn a_fling_keeps_scrolling_and_slows_to_a_stop() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Down, 100.0, 600.0, 0.0);
+        let mut sent = 0i32;
+        for (i, y) in [560.0, 520.0, 480.0, 440.0].into_iter().enumerate() {
+            for m in g.pointer(&v, 1, Phase::Move, 100.0, y, 16.0 * (i as f64 + 1.0)) {
+                if let Msg::Scroll(n) = m {
+                    sent += n;
+                }
+            }
+        }
+        g.pointer(&v, 1, Phase::Up, 100.0, 430.0, 70.0);
+        assert!(g.animating(), "a fast lift flings");
+        let mut t = 70.0;
+        let mut ticks = 0;
+        while g.animating() && ticks < 1000 {
+            t += 16.0;
+            ticks += 1;
+            for m in g.tick(&v, t) {
+                if let Msg::Scroll(n) = m {
+                    assert!(n > 0, "the fling keeps the drag's direction");
+                    sent += n;
+                }
+            }
+        }
+        assert!(!g.animating() && ticks < 1000, "it stops");
+        assert!(sent > 10, "momentum carried it past the finger's {sent} rows");
+        assert_eq!(g.shift(), 0.0);
+        // A touch catches a fling.
+        g.pointer(&v, 1, Phase::Down, 100.0, 600.0, 5000.0);
+        g.pointer(&v, 1, Phase::Move, 100.0, 300.0, 5016.0);
+        g.pointer(&v, 1, Phase::Up, 100.0, 290.0, 5030.0);
+        assert!(g.animating());
+        g.pointer(&v, 2, Phase::Down, 100.0, 600.0, 5040.0);
+        assert!(!g.animating());
+    }
+
+    #[test]
+    fn with_the_mouse_a_drag_is_a_mouse_drag() {
+        let mut g = Gesture::new();
+        let v = view(true, &no_link);
+        g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 0.0);
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Move, 25.0, 5.0, 10.0),
+            vec![mouse(MouseAction::Press, Button::Left, (0, 0)), mouse(MouseAction::Motion, Button::Left, (2, 0))]
+        );
+        assert_eq!(g.pointer(&v, 1, Phase::Move, 25.0, 45.0, 20.0), vec![mouse(MouseAction::Motion, Button::Left, (2, 2))]);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 25.0, 45.0, 30.0), vec![mouse(MouseAction::Release, Button::Left, (2, 2))]);
+    }
+
+    #[test]
+    fn two_fingers_pinch_the_font_or_scroll() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 0.0);
+        g.pointer(&v, 2, Phase::Down, 200.0, 300.0, 5.0);
+        assert!(g.pointer(&v, 2, Phase::Move, 250.0, 300.0, 20.0).is_empty());
+        assert_eq!(g.zoom(), Some(13.0 * 1.5));
+        assert_eq!(g.pointer(&v, 2, Phase::Up, 250.0, 300.0, 40.0), vec![Msg::Font(19.5)]);
+        assert_eq!(g.zoom(), None);
+        // The other finger lifting afterwards does nothing.
+        assert!(g.pointer(&v, 1, Phase::Up, 100.0, 300.0, 50.0).is_empty());
+        // Two fingers moving together scroll.
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 100.0);
+        g.pointer(&v, 2, Phase::Down, 200.0, 300.0, 105.0);
+        let mut m = g.pointer(&v, 1, Phase::Move, 100.0, 345.0, 120.0);
+        m.extend(g.pointer(&v, 2, Phase::Move, 200.0, 345.0, 125.0));
+        assert_eq!(m, vec![Msg::Scroll(-1), Msg::Scroll(-1)], "45 pt of travel: two rows, 5 pt shift");
+        assert_eq!(g.shift(), 5.0);
+        // With the mouse they turn the wheel instead.
+        let mut g = Gesture::new();
+        let v = view(true, &no_link);
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 0.0);
+        g.pointer(&v, 2, Phase::Down, 200.0, 300.0, 5.0);
+        let mut m = g.pointer(&v, 1, Phase::Move, 100.0, 250.0, 10.0);
+        m.extend(g.pointer(&v, 2, Phase::Move, 200.0, 250.0, 15.0));
+        assert_eq!(
+            m,
+            vec![
+                Msg::Wheel { col: 15, row: 13, up: false, count: 1 },
+                Msg::Wheel { col: 15, row: 12, up: false, count: 1 }
+            ]
+        );
+        assert!(g.pointer(&v, 1, Phase::Down, 1.0, 1.0, 20.0).is_empty(), "a third finger does nothing");
+    }
+
+    #[test]
+    fn a_handle_is_grabbed_and_dragged() {
+        let mut g = Gesture::new();
+        let mut v = view(false, &no_link);
+        v.handles = (Some((2, 1)), Some((6, 3)));
+        // The end handle hangs below the last selected cell's right edge: (70, 80).
+        assert!(g.pointer(&v, 1, Phase::Down, 72.0, 85.0, 0.0).is_empty());
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Move, 95.0, 85.0, 20.0),
+            vec![Msg::SelectHandle { end: true, col: 9, row: 4 }]
+        );
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 95.0, 85.0, 30.0), vec![Msg::SelectDone]);
+        // The start handle hangs below the first cell's left edge: (20, 40).
+        g.pointer(&v, 1, Phase::Down, 21.0, 42.0, 100.0);
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Move, 5.0, 42.0, 120.0),
+            vec![Msg::SelectHandle { end: false, col: 0, row: 2 }]
+        );
+    }
+
+    #[test]
+    fn reset_releases_what_was_held() {
+        let mut g = Gesture::new();
+        let v = view(true, &no_link);
+        g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 0.0);
+        g.pointer(&v, 1, Phase::Move, 45.0, 5.0, 10.0);
+        assert_eq!(g.reset(), vec![mouse(MouseAction::Release, Button::Left, (4, 0))]);
+        assert!(g.reset().is_empty());
+    }
+
+    #[test]
+    fn a_long_press_with_a_trembling_finger_still_selects() {
+        // Small moves within the slop, past the long press's time, on the move events themselves.
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Down, 15.0, 25.0, 0.0);
+        assert!(g.pointer(&v, 1, Phase::Move, 16.0, 26.0, 200.0).is_empty());
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Move, 17.0, 25.0, 470.0),
+            vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]
+        );
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 17.0, 25.0, 500.0), vec![Msg::SelectDone]);
+    }
+}

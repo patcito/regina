@@ -13,6 +13,11 @@
 //!   request; a change is written by the request that made it.
 //! - **Demo Mode** is the view's persisted switch; every request carries it and
 //!   the core hands the hosts to the mock or the real backend accordingly.
+//! - **The terminal canvas** (`terminalFrame` and its mutations, terminal.rs):
+//!   one regina-terminal session per open terminal, drawn by the GPU module.
+//!   A terminal AppCore knows is mirrored into its session (`sync_terminal`):
+//!   what the canvas, the field and the accessory bar send goes to AppCore,
+//!   and AppCore's screen is painted back. Any other key is the local preview.
 
 use exact_data::storage;
 use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
@@ -30,7 +35,7 @@ mod shapes {
 }
 use shapes::{
     About, Card, Check, Choice, ContractValue, Diag, Hit, Home, HostBlock, HostRow, License, Line, Pairing, Reply,
-    Row, Section, Span, Switcher, Term, Theme,
+    Row, Section, Span, Switcher, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -697,6 +702,170 @@ impl Regina {
     }
 }
 
+// ---- the terminal canvas (Lane B: data/src/terminal.rs) ----------------------
+
+mod terminal;
+pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest};
+
+/// Only a phone binary answers a terminal's frame: the bake (on the build
+/// machine) would otherwise compile one into the plan, and the headless
+/// Linux host draws `TerminalCanvas`'s text rows instead.
+const ANSWERS_ON_THIS_TARGET: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
+/// the mutations the canvas, the input field and the accessory bar send.
+const TERMINAL_SOURCES: &[&str] =
+    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste"];
+
+fn arg_text(args: &[Value], i: usize, source: &str) -> Result<String, DataError> {
+    args.get(i).and_then(Value::as_str).map(str::to_string).ok_or_else(|| DataError::BadArguments(source.into()))
+}
+
+/// A terminal view as the view's `TermFrame` record.
+fn term_frame(v: terminal::View, open: Option<String>) -> Value {
+    TermFrame {
+        frame: v.frame,
+        title: v.title,
+        selection: v.selection,
+        ended: v.ended,
+        ctrl: v.ctrl,
+        alt: v.alt,
+        predicting: v.predicting,
+        preview: v.preview,
+        generation: v.generation,
+        open: open.unwrap_or_default(),
+    }
+    .to_value()
+}
+
+/// One of [`TERMINAL_SOURCES`], or `None` for any other name.
+fn terminal_source(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
+    let unavailable = |e: String| DataError::Unavailable(e);
+    Some(match source {
+        "terminalFrame" => {
+            if !ANSWERS_ON_THIS_TARGET {
+                return Some(Err(DataError::DeferredAtBake {
+                    message: "a terminal's frame is answered on the device, never baked".into(),
+                    warning: false,
+                }));
+            }
+            arg_text(args, 0, source).and_then(|k| terminal::frame(&k).map(|v| term_frame(v, None)).map_err(unavailable))
+        }
+        "terminalMessage" => (|| {
+            let (k, m) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
+            terminal::message(&k, &m).map(|(v, open)| term_frame(v, open)).map_err(unavailable)
+        })(),
+        "terminalField" => (|| {
+            let (k, v) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
+            terminal::field(&k, &v, flag(args, 2)).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        "terminalAccessory" => (|| {
+            let (k, n) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
+            terminal::modifier(&k, &n, flag(args, 2)).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        "terminalKey" => (|| {
+            let (k, code, name) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?, arg_text(args, 2, source)?);
+            let bit = |i: usize, b: u16| if flag(args, i) { b } else { 0 };
+            let mods = bit(3, 1) | bit(4, 2) | bit(5, 4) | bit(6, 8);
+            terminal::key(&k, &code, &name, mods).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        "terminalPaste" => (|| {
+            let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
+            terminal::paste(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        _ => return None,
+    })
+}
+
+/// The backend's screen as VT written from scratch: what a mirrored terminal
+/// session (terminal.rs `mirror`) is painted with. Colours stay palette
+/// references, so the canvas's theme draws them; control characters in the
+/// text are dropped, so a screen can never carry an escape sequence.
+fn screen_vt(screen: &Screen) -> Vec<u8> {
+    use regina_app::screen::Color;
+    use std::fmt::Write;
+    fn colour(out: &mut String, c: Color, base: u8) {
+        match c {
+            Color::Default => {}
+            Color::Palette(i) if i < 8 => _ = write!(out, ";{}", base + i),
+            Color::Palette(i) if i < 16 => _ = write!(out, ";{}", base + 60 + i - 8),
+            Color::Palette(i) => _ = write!(out, ";{};5;{i}", base + 8),
+            Color::Rgb(rgb) => _ = write!(out, ";{};2;{};{};{}", base + 8, rgb >> 16, (rgb >> 8) & 0xff, rgb & 0xff),
+        }
+    }
+    const LINES: usize = 2000;
+    let lines = screen.tail(LINES);
+    let mut out = String::from("\x1b[0m\x1b[H\x1b[2J\x1b[3J");
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        for r in line {
+            out.push_str("\x1b[0");
+            for (on, code) in [(r.bold, ";1"), (r.dim, ";2"), (r.underline, ";4")] {
+                if on {
+                    out.push_str(code);
+                }
+            }
+            colour(&mut out, r.fg, 30);
+            colour(&mut out, r.bg, 40);
+            out.push('m');
+            out.extend(r.text.chars().filter(|c| !c.is_control()));
+        }
+    }
+    out.push_str("\x1b[0m");
+    // The cursor: rows are counted from the last line written, where the
+    // canvas's cursor now is.
+    let offset = screen.lines.len() - lines.len();
+    match screen.cursor {
+        Some((col, row)) if (row as usize) >= offset && (row as usize) < screen.lines.len() => {
+            let up = screen.lines.len() - 1 - row as usize;
+            if up > 0 {
+                _ = write!(out, "\x1b[{up}A");
+            }
+            out.push('\r');
+            if col > 0 {
+                _ = write!(out, "\x1b[{col}C");
+            }
+            out.push_str("\x1b[?25h");
+        }
+        _ => out.push_str("\x1b[?25l"),
+    }
+    out.into_bytes()
+}
+
+impl Regina {
+    /// Joins the canvas's session for `key` to the screens' backend: a
+    /// terminal AppCore knows (Demo Mode's, or a paired host's once the
+    /// client is bound) is mirrored, its input handed to AppCore and its
+    /// screen painted into the session. A key AppCore does not know keeps the
+    /// local preview. Runs before and after every terminal source.
+    fn sync_terminal(&mut self, key: &str) {
+        if !self.core.loaded || !self.core.terminal(key).exists {
+            return;
+        }
+        if terminal::mirror(key, 80, 24).is_err() {
+            return;
+        }
+        for op in terminal::take(key) {
+            // A refused write (the host went away) shows on the next paint.
+            _ = match op {
+                terminal::ToCore::Input(bytes) => self.core.send_input(key, &bytes).map(drop),
+                terminal::ToCore::Resize(cols, rows) => self.core.resize(key, cols, rows),
+            };
+        }
+        terminal::paint(key, &screen_vt(&self.core.terminal(key).screen));
+    }
+
+    fn terminal_answer(&mut self, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        let key = arg_text(args, 0, source)?;
+        self.sync_terminal(&key);
+        let answer = terminal_source(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())));
+        self.sync_terminal(&key);
+        answer.map(Answer::Now)
+    }
+}
+
 /// What a live source asks for: `now` is its first argument (or second, for a
 /// terminal or the switcher, whose first is what they show).
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
@@ -731,6 +900,9 @@ impl DataSource for Regina {
                 warning: false,
             });
         }
+        if let Some(answer) = terminal_source(source, args) {
+            return answer;
+        }
         if let Some(answer) = pure(source, args) {
             return answer;
         }
@@ -748,6 +920,9 @@ impl DataSource for Regina {
             }
             let native = self.native.clone();
             return self.net.get_or_insert_with(|| net::Net::new(native)).answer(store, source, args);
+        }
+        if TERMINAL_SOURCES.contains(&source) {
+            return self.terminal_answer(source, args);
         }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);
@@ -904,5 +1079,115 @@ mod tests {
         assert!(!format!("{shown:?}").contains(tok));
         // The dependency-free parser in regina-app agrees with it.
         assert_eq!(pairing::parse_payload(&code).unwrap(), p);
+    }
+
+    fn deferred(r: Result<Value, DataError>) -> bool {
+        matches!(r, Err(DataError::DeferredAtBake { warning: false, .. }))
+    }
+
+    fn rows(v: &Value) -> Vec<String> {
+        let f = regina_terminal::regina_frame::Frame::decode(&TermFrame::from_value(v).unwrap().frame).unwrap();
+        (0..f.rows).map(|r| f.row_text(r)).collect()
+    }
+
+    /// The three lanes' sources reach their own module through `query`, the
+    /// only way the bake (on the build machine) asks them.
+    #[test]
+    fn every_source_reaches_its_own_module() {
+        let mut r = Regina::default();
+        // Off a phone the device's sources defer, never bake: the network's...
+        for &s in net::SOURCES {
+            assert!(deferred(r.query(s, &[])), "{s}");
+        }
+        // ...and the terminal canvas's frame...
+        assert!(deferred(r.query("terminalFrame", &[Value::str("lib-test"), Value::Number(1.0)])));
+        // ...while its mutations answer anywhere (a key nothing knows: the preview).
+        let sent = r.query("terminalField", &[Value::str("lib-test"), Value::str("\u{200B}x"), Value::Bool(false)]).unwrap();
+        assert!(TermFrame::from_value(&sent).unwrap().preview);
+        terminal::detach("lib-test");
+        assert!(matches!(r.query("terminalField", &[]), Err(DataError::BadArguments(_))));
+        // The screens' own sources still answer as before.
+        assert!(matches!(r.query("themes", &[]), Ok(Value::List(_))));
+        assert!(matches!(r.query("nothing", &[]), Err(DataError::Unavailable(_))));
+        // No name is claimed by two lanes.
+        for &s in TERMINAL_SOURCES {
+            assert!(!net::SOURCES.contains(&s) && pure(s, &[]).is_none() && placeholder(s).is_none(), "{s}");
+            assert!(terminal_source(s, &[]).is_some(), "{s}");
+        }
+        for &s in net::SOURCES {
+            assert!(terminal_source(s, &[]).is_none() && pure(s, &[]).is_none() && placeholder(s).is_none(), "{s}");
+        }
+    }
+
+    /// The network is started only where it answers: a bake gets the
+    /// deferral, and no client thread.
+    #[test]
+    fn the_bake_starts_no_network() {
+        if net_answers_here() {
+            return; // REGINA_NET_ON_HOST=1: a development run that answers them
+        }
+        let mut r = Regina::default();
+        let mut store = Store::new(r.grants(), Vec::new());
+        assert!(deferred(match r.answer(&mut store, "reginaNet", &[]) {
+            Ok(Answer::Now(v)) => Ok(v),
+            Ok(_) => panic!("answered later"),
+            Err(e) => Err(e),
+        }));
+        assert!(r.net.is_none());
+    }
+
+    /// A Demo Mode terminal on the canvas: the field's typing reaches the
+    /// mock shell through AppCore, and its screen comes back into the
+    /// canvas's session (frame rows, not the local preview).
+    #[test]
+    fn a_backend_terminal_is_drawn_by_the_canvas_and_takes_its_typing() {
+        let key = "demoair~2";
+        let mut r = Regina::default();
+        let mut store = Store::new(r.grants(), Vec::new());
+        let mut ask = |r: &mut Regina, source: &str, args: &[Value]| match r.answer(&mut store, source, args).unwrap() {
+            Answer::Now(v) => v,
+            _ => panic!("{source} answered later"),
+        };
+        // Asked before the hosts are loaded (the first frame): the preview,
+        // which the backend's terminal replaces once AppCore knows the key.
+        let early = ask(&mut r, "terminalMessage", &[Value::str(key), Value::str("size 60 20 10 20")]);
+        assert!(TermFrame::from_value(&early).unwrap().preview);
+        r.core.load(None, None);
+        r.core.set_demo(true);
+        r.core.tick(1_800_000_000_000.0);
+        r.core.tick(1_800_000_001_000.0);
+        r.core.attach(key, 60, 20).unwrap();
+        let frame = ask(&mut r, "terminalMessage", &[Value::str(key), Value::str("size 60 20 10 20")]);
+        assert!(!TermFrame::from_value(&frame).unwrap().preview, "the preview, not the backend's terminal");
+        let z = regina_terminal::field::SENTINEL;
+        ask(&mut r, "terminalField", &[Value::str(key), Value::str(&format!("{z}echo merged-lanes")), Value::Bool(false)]);
+        ask(&mut r, "terminalKey", &[Value::str(key), Value::str("Enter"), Value::str("Enter"), Value::Bool(false), Value::Bool(false), Value::Bool(false), Value::Bool(false)]);
+        // What AppCore's shell printed, as the canvas draws it.
+        let text = r.core.terminal(key).screen.text();
+        assert!(text.contains("\nmerged-lanes\n"), "the typing never reached the shell: {text}");
+        let shown = rows(&terminal::frame(key).map(|v| term_frame(v, None)).unwrap());
+        assert!(shown.iter().any(|l| l == "merged-lanes"), "{shown:#?}");
+        assert!(shown.iter().any(|l| l.ends_with("echo merged-lanes")), "{shown:#?}");
+        // A resize from the canvas reaches the backend.
+        ask(&mut r, "terminalMessage", &[Value::str(key), Value::str("size 50 15 10 20")]);
+        assert_eq!(r.core.terminal(key).screen.cols, 50);
+        terminal::detach(key);
+    }
+
+    #[test]
+    fn a_screen_is_written_as_vt_without_its_control_characters() {
+        use regina_app::screen::Run;
+        let s = Screen {
+            cols: 20,
+            rows: 3,
+            lines: vec![vec![Run::fg("ok", 2).bold(), Run::plain(" \x1b]52;c;x\x07done")], vec![Run::plain("$ ")]],
+            cursor: Some((2, 1)),
+        };
+        let vt = String::from_utf8(screen_vt(&s)).unwrap();
+        assert!(vt.starts_with("\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[0;1;32mok\x1b[0m ]52;c;xdone\r\n\x1b[0m$ "), "{vt:?}");
+        assert!(!vt.contains('\x07') && vt.matches('\x1b').count() == 10, "{vt:?}");
+        assert!(vt.ends_with("\r\x1b[2C\x1b[?25h"), "{vt:?}");
+        let hidden = screen_vt(&Screen { cursor: None, ..s });
+        assert!(hidden.ends_with(b"\x1b[?25l"));
     }
 }

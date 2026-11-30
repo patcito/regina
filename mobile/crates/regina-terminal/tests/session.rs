@@ -1,0 +1,607 @@
+//! A terminal session against recorded bash sessions and scripted streams:
+//! what it sends, what it predicts and when it must not, and what the frame
+//! shows.
+
+use std::time::{Duration, Instant};
+
+use regina_echo::recorded::{BASH, BASH_START, BASH2, BASH2_START, HIST, HIST_START, TAB, TAB_START};
+use regina_echo::{FLAG_ECHO, FLAG_ICANON};
+use regina_frame::frame::modes;
+use regina_frame::msg::{KeyAction, Msg, SelectUnit, mods};
+use regina_frame::{Attrs, CursorShape, Frame, Rgb};
+use regina_terminal::{MAX_HOLD, RecordingLink, Sent, Settings, StreamEvent, TerminalSession};
+
+/// What bash's line editor leaves the PTY in while it reads a line.
+const RAW: u8 = 0;
+const COOKED: u8 = FLAG_ECHO | FLAG_ICANON;
+/// `sudo`'s password read: canonical, no echo.
+const SECRET: u8 = FLAG_ICANON;
+
+type S = TerminalSession<RecordingLink>;
+
+fn session(cols: u16, rows: u16) -> S {
+    let mut s = TerminalSession::new(cols, rows, RecordingLink::new(true), Settings::default()).unwrap();
+    s.link_mut().take();
+    s
+}
+
+fn data(s: &mut S, bytes: &[u8], now: Instant) {
+    s.ingest(StreamEvent::Data(bytes.to_vec()), now);
+}
+
+fn pty(s: &mut S, flags: u8, ack: u64, now: Instant) {
+    s.ingest(StreamEvent::PtyState { flags, ack_seq: ack }, now);
+}
+
+/// Presses the key that sends `bytes`, as a person on the phone would:
+/// characters through the soft keyboard, the rest as keys.
+fn press(s: &mut S, bytes: &[u8], now: Instant) {
+    let key = |s: &mut S, code: &str, m: u16| {
+        s.key(code, code, m, KeyAction::Down, now);
+    };
+    match bytes {
+        b"\r" => key(s, "Enter", 0),
+        b"\x7f" => key(s, "Backspace", 0),
+        b"\t" => key(s, "Tab", 0),
+        b"\x1b[A" => key(s, "ArrowUp", 0),
+        b"\x1b[B" => key(s, "ArrowDown", 0),
+        b"\x1b[C" => key(s, "ArrowRight", 0),
+        b"\x1b[D" => key(s, "ArrowLeft", 0),
+        b"\x1b[H" => key(s, "Home", 0),
+        b"\x1b[F" => key(s, "End", 0),
+        b"\x1b[3~" => key(s, "Delete", 0),
+        b"\x1b\x7f" => key(s, "Backspace", mods::ALT),
+        [0x1b, c] if c.is_ascii_lowercase() => {
+            s.key(&format!("Key{}", (*c as char).to_ascii_uppercase()), &(*c as char).to_string(), mods::ALT, KeyAction::Down, now);
+        }
+        [c] if (1..=26).contains(c) => {
+            let l = (b'a' + c - 1) as char;
+            s.key(&format!("Key{}", l.to_ascii_uppercase()), &l.to_string(), mods::CTRL, KeyAction::Down, now);
+        }
+        _ => {
+            s.text(std::str::from_utf8(bytes).unwrap(), now);
+        }
+    }
+}
+
+/// The predicted cells a frame draws: (col, row, text).
+fn predicted(f: &Frame) -> Vec<(u16, u16, String)> {
+    let mut out = Vec::new();
+    for r in 0..f.rows {
+        for c in 0..f.cols {
+            let cell = f.cell(c, r).unwrap();
+            if cell.attrs.has(Attrs::PREDICTED) {
+                out.push((c, r, cell.text.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Replays a recorded session through a TerminalSession: each key pressed as
+/// the phone would press it must send exactly the recorded bytes; whatever
+/// the frame predicts must be exactly what bash then drew. Returns which keys
+/// were drawn before their echo.
+fn replay(start: &[u8], steps: &[(&[u8], &[u8])], listing: impl Fn(&str) -> Option<serde_json::Value>) -> Vec<bool> {
+    let mut s = session(80, 24);
+    let now = Instant::now();
+    data(&mut s, start, now);
+    pty(&mut s, RAW, 0, now);
+    s.link_mut().take();
+    let mut shown = Vec::new();
+    for (i, (key, out)) in steps.iter().enumerate() {
+        let seq = i as u64 + 1;
+        press(&mut s, key, now);
+        let sent = s.link_mut().take();
+        let mut input: Vec<u8> = Vec::new();
+        for item in &sent {
+            match item {
+                Sent::Input(n, b) if *n > 0 => {
+                    assert_eq!(*n, seq, "step {i}: sequence");
+                    input.extend(b);
+                }
+                Sent::Listing(dir, generation) => {
+                    let answer = listing(dir);
+                    s.listing(dir.clone(), *generation, answer.as_ref());
+                }
+                other => panic!("step {i}: unexpected {other:?}"),
+            }
+        }
+        assert_eq!(input, *key, "step {i}: the phone sends what the desktop recording did");
+        let before = s.frame();
+        let early = predicted(&before);
+        let cursor = before.cursor.map(|c| (c.col, c.row));
+        data(&mut s, out, now);
+        pty(&mut s, RAW, seq, now);
+        s.link_mut().take();
+        let after = s.frame();
+        if !early.is_empty() && *key != b"\r" {
+            for (c, r, text) in &early {
+                // A blank and a written space look the same (prediction_char reads both as a space).
+                let blank = |t: &str| if t.is_empty() { " ".to_string() } else { t.to_string() };
+                assert_eq!(blank(&after.cell(*c, *r).unwrap().text), blank(text), "step {i} key {key:?}: predicted {text:?} at {c},{r}");
+            }
+            assert_eq!(after.cursor.map(|c| (c.col, c.row)), cursor, "step {i} key {key:?}: cursor");
+        }
+        shown.push(!early.is_empty() || before.mode(modes::PREDICTING));
+    }
+    shown
+}
+
+fn no_listing(_: &str) -> Option<serde_json::Value> {
+    None
+}
+
+#[test]
+fn a_recorded_bash_session_predicts_as_on_the_desktop() {
+    let shown = replay(BASH_START, BASH, no_listing);
+    let line1 = 8; // "echo hi" + Enter
+    assert!(!shown[0] && !shown[1], "the first line after attach must prove its echo");
+    assert!(shown[2..line1].iter().all(|s| *s), "{shown:?}");
+    assert!(shown[line1], "first key at the remembered prompt");
+    let hidden: Vec<_> = (line1..BASH.len()).filter(|&i| !shown[i]).map(|i| BASH[i].0).collect();
+    let noop: &[&[u8]] = &[b"\x05", b"\x15", b"\x7f", b"\x1b[D"];
+    assert!(hidden.iter().all(|k| noop.contains(k)), "hidden: {hidden:?}");
+}
+
+#[test]
+fn a_colored_prompt_and_history_recall_replay_cleanly() {
+    let shown = replay(BASH2_START, BASH2, no_listing);
+    assert!(!shown[0] && !shown[1]);
+    assert!(shown[2..].iter().all(|s| *s), "{shown:?}");
+    // History: every key is sent as recorded and nothing predicted is ever wrong.
+    let shown = replay(HIST_START, HIST, no_listing);
+    assert!(shown.iter().filter(|s| **s).count() > HIST.len() / 2, "{shown:?}");
+}
+
+#[test]
+fn tab_completion_is_predicted_from_the_cores_listing() {
+    // The directory of the recording: alpha/ alps/ beta.txt betamax gamma `del ta`.
+    let listing = |_: &str| {
+        Some(serde_json::json!({"cwd": "/t", "dir": "", "shell": "bash", "truncated": false, "entries": [
+            {"name": "alpha", "kind": "dir"}, {"name": "alps", "kind": "dir"}, {"name": "beta.txt", "kind": "file"},
+            {"name": "betamax", "kind": "file"}, {"name": "gamma", "kind": "file"}, {"name": "del ta", "kind": "file"}]}))
+    };
+    let shown = replay(TAB_START, TAB, listing);
+    let tabs: Vec<usize> = (0..TAB.len()).filter(|&i| TAB[i].0 == b"\x09").collect();
+    assert!(tabs.iter().any(|&i| shown[i]), "some Tab was predicted: {shown:?}");
+}
+
+#[test]
+fn a_password_prompt_never_shows_a_key() {
+    let mut s = session(80, 24);
+    let now = Instant::now();
+    // A proven line first, so the prompt would otherwise be trusted.
+    data(&mut s, b"$ ", now);
+    pty(&mut s, COOKED, 0, now);
+    for (i, k) in "ls".chars().enumerate() {
+        s.text(&k.to_string(), now);
+        data(&mut s, k.to_string().as_bytes(), now);
+        pty(&mut s, COOKED, i as u64 + 1, now);
+    }
+    s.text("x", now);
+    assert!(!predicted(&s.frame()).is_empty(), "a proven line predicts");
+    data(&mut s, b"x", now);
+    pty(&mut s, COOKED, 3, now);
+    // sudo asks for a password: ECHO off, the cursor after the prompt.
+    s.key("Enter", "Enter", 0, KeyAction::Down, now);
+    data(&mut s, b"\r\n[sudo] password for pe: ", now);
+    pty(&mut s, SECRET, 4, now);
+    for (i, k) in "hunter2".chars().enumerate() {
+        s.text(&k.to_string(), now);
+        let f = s.frame();
+        assert!(predicted(&f).is_empty(), "key {i} of a password was drawn");
+        assert!(!f.mode(modes::PREDICTING));
+        assert_eq!(f.row_text(1), "[sudo] password for pe:", "the password shows");
+        pty(&mut s, SECRET, 5 + i as u64, now);
+    }
+}
+
+#[test]
+fn a_wrong_prediction_rolls_back_to_what_the_remote_drew() {
+    let mut s = session(80, 24);
+    let now = Instant::now();
+    data(&mut s, b"$ ", now);
+    pty(&mut s, RAW, 0, now);
+    // Prove the line: two keys echoed.
+    for (i, k) in ["e", "c"].iter().enumerate() {
+        s.text(k, now);
+        data(&mut s, k.as_bytes(), now);
+        pty(&mut s, RAW, i as u64 + 1, now);
+    }
+    s.text("h", now);
+    assert_eq!(predicted(&s.frame()), vec![(4, 0, "h".into())]);
+    // The program draws something else (a vi-mode shell, an autocorrect).
+    data(&mut s, b"H", now);
+    let f = s.frame();
+    assert!(predicted(&f).is_empty(), "rolled back");
+    assert_eq!(f.row_text(0), "$ ecH");
+    assert_eq!(f.cursor.map(|c| (c.col, c.row)), Some((5, 0)));
+}
+
+#[test]
+fn lost_acks_and_a_lost_line_drop_what_was_predicted() {
+    let mut s = session(80, 24);
+    let t0 = Instant::now();
+    data(&mut s, b"$ ", t0);
+    pty(&mut s, RAW, 0, t0);
+    for (i, k) in ["a", "b"].iter().enumerate() {
+        s.text(k, t0);
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 1, t0);
+    }
+    s.text("c", t0);
+    assert!(!predicted(&s.frame()).is_empty());
+    // No echo and no ACK: dropped at the deadline.
+    let due = s.next_deadline().expect("a deadline for the unechoed key");
+    assert!(due <= t0 + Duration::from_secs(2));
+    assert!(s.tick(due).frame);
+    assert!(predicted(&s.frame()).is_empty(), "an unechoed key is not drawn forever");
+    // A lost line drops prediction, and input waits for the line to come back.
+    s.text("d", t0);
+    s.ingest(StreamEvent::Lost, t0);
+    let f = s.frame();
+    assert!(predicted(&f).is_empty() && f.mode(modes::ENDED));
+    assert!(s.offline());
+    s.link_mut().take();
+    s.text("ls", t0);
+    assert!(s.link().sent.is_empty(), "nothing is sent while offline");
+    s.ingest(StreamEvent::Resumed, t0);
+    assert!(!s.offline());
+    let sent = s.link_mut().take();
+    assert!(sent.contains(&Sent::Input(1, b"ls".to_vec())), "buffered input goes first after resuming, renumbered: {sent:?}");
+    assert!(sent.iter().any(|x| matches!(x, Sent::Resize(80, 24))), "the core hears the size again");
+}
+
+#[test]
+fn an_old_core_never_predicts() {
+    let mut s = TerminalSession::new(80, 24, RecordingLink::new(false), Settings::default()).unwrap();
+    let now = Instant::now();
+    data(&mut s, b"$ ", now);
+    for k in ["e", "c", "h", "o"] {
+        s.text(k, now);
+        assert!(predicted(&s.frame()).is_empty());
+        data(&mut s, k.as_bytes(), now);
+    }
+    assert!(!s.predictor().is_enabled());
+}
+
+#[test]
+fn prediction_is_off_when_the_setting_is_and_underlined_only_when_asked() {
+    let mut off = Settings::default();
+    off.echo_prediction = false;
+    let mut s = TerminalSession::new(80, 24, RecordingLink::new(true), off).unwrap();
+    assert!(!s.predictor().is_enabled());
+    // Underline setting: off by default (plain predicted text), on draws an underline.
+    let run = |underline: bool| {
+        let mut set = Settings::default();
+        set.echo_prediction_underline = underline;
+        let mut s = TerminalSession::new(80, 24, RecordingLink::new(true), set).unwrap();
+        let now = Instant::now();
+        data(&mut s, b"$ ", now);
+        pty(&mut s, RAW, 0, now);
+        for (i, k) in ["a", "b"].iter().enumerate() {
+            s.text(k, now);
+            data(&mut s, k.as_bytes(), now);
+            pty(&mut s, RAW, i as u64 + 1, now);
+        }
+        s.text("c", now);
+        let f = s.frame();
+        f.cell(4, 0).unwrap().attrs.underline()
+    };
+    assert_eq!(run(false), 0);
+    assert_eq!(run(true), 1);
+    let _ = s.frame();
+}
+
+#[test]
+fn the_frame_resolves_colours_and_attributes() {
+    let mut s = session(40, 6);
+    let now = Instant::now();
+    data(&mut s, b"\x1b[31mred\x1b[0m \x1b[38;5;208mo\x1b[0m \x1b[38;2;1;2;3mt\x1b[0m \x1b[1;3;4;9mx\x1b[0m\r\n", now);
+    data(&mut s, b"\x1b[7minv\x1b[0m \x1b[2mdim\x1b[0m \x1b[8msecret\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[58;2;255;0;0;4mu\x1b[0m\r\n", now);
+    data(&mut s, "wide 中 e\u{301} 🚀\r\n".as_bytes(), now);
+    data(&mut s, b"\x1b]8;;https://regina.example/x\x1b\\link\x1b]8;;\x1b\\ and https://plain.example/y.\r\n", now);
+    let f = s.frame();
+    let theme = &Settings::default().theme;
+    let c = |col, row| f.cell(col, row).unwrap().clone();
+    assert_eq!(c(0, 0).fg, theme.ansi[1], "16 colours from the theme");
+    assert_eq!(c(4, 0).fg, Rgb::hex24(0xff8700), "256 colours");
+    assert_eq!(c(6, 0).fg, Rgb::new(1, 2, 3), "true colour");
+    let x = c(8, 0).attrs;
+    assert!(x.has(Attrs::BOLD | Attrs::ITALIC | Attrs::STRIKE) && x.underline() == 1);
+    assert_eq!((c(0, 1).fg, c(0, 1).bg), (theme.bg, theme.fg), "inverse swaps");
+    assert_eq!(c(4, 1).fg, theme.fg.mix(theme.bg, 0.5), "faint is dimmed");
+    assert!(c(8, 1).text.is_empty(), "concealed text is blank");
+    assert_eq!(c(15, 1).attrs.underline(), 3, "curly");
+    assert_eq!(c(21, 1).underline_color, Rgb::new(255, 0, 0), "SGR 58");
+    assert!(c(5, 2).attrs.has(Attrs::WIDE) && c(6, 2).attrs.has(Attrs::WIDE_TAIL));
+    assert_eq!(c(8, 2).text, "e\u{301}", "combining marks stay with their base");
+    assert_eq!(c(10, 2).text, "🚀");
+    assert_eq!(f.link_at(0, 3).map(|l| (l.uri.as_str(), l.explicit)), Some(("https://regina.example/x", true)));
+    assert_eq!(f.link_at(9, 3).map(|l| (l.uri.as_str(), l.explicit)), Some(("https://plain.example/y", false)));
+    assert_eq!(f.link_at(5, 3), None);
+    assert_eq!(f.bg, theme.bg);
+    // It survives its codec whole.
+    assert_eq!(Frame::decode(&f.encode()).unwrap(), f);
+}
+
+#[test]
+fn cursor_shapes_and_themes() {
+    let mut s = session(20, 4);
+    let now = Instant::now();
+    data(&mut s, b"ab", now);
+    let f = s.frame();
+    let cur = f.cursor.unwrap();
+    assert_eq!((cur.col, cur.row, cur.shape), (2, 0, CursorShape::Block));
+    data(&mut s, b"\x1b[6 q", now);
+    let cur = s.frame().cursor.unwrap();
+    assert_eq!(cur.shape, CursorShape::Bar);
+    assert!(!cur.blinking, "DECSCUSR 6 is a steady bar");
+    data(&mut s, b"\x1b[3 q", now);
+    let cur = s.frame().cursor.unwrap();
+    assert_eq!(cur.shape, CursorShape::Underline);
+    assert!(cur.blinking);
+    s.focus(false);
+    assert_eq!(s.frame().cursor.unwrap().shape, CursorShape::Hollow, "an unfocused terminal shows a hollow cursor");
+    data(&mut s, b"\x1b[?25l", now);
+    assert!(s.frame().cursor.is_none(), "a hidden cursor is not drawn");
+    // A light theme recolours the terminal at once.
+    let mut set = s.settings().clone();
+    set.theme = regina_frame::theme::PAPER.clone();
+    s.set_settings(set);
+    let f = s.frame();
+    assert_eq!((f.bg, f.cell(0, 0).unwrap().fg), (regina_frame::theme::PAPER.bg, regina_frame::theme::PAPER.fg));
+    assert!(s.link().sent.iter().any(|x| matches!(x, Sent::Facts(v) if v["bg"] == "#ffffff")), "the core hears the colours");
+}
+
+#[test]
+fn scrollback_scrolls_and_the_frame_says_where() {
+    let mut s = session(20, 5);
+    let now = Instant::now();
+    for i in 0..30 {
+        data(&mut s, format!("line {i}\r\n").as_bytes(), now);
+    }
+    let f = s.frame();
+    assert_eq!(f.row_text(3), "line 29");
+    assert!(!f.mode(modes::SCROLLED));
+    assert!(f.above.is_some() && f.below.is_none(), "an overscan row above, none below at the bottom");
+    s.msg(&Msg::Scroll(-10), now);
+    let f = s.frame();
+    assert!(f.mode(modes::SCROLLED));
+    assert_eq!(f.row_text(3), "line 19");
+    assert_eq!(f.scroll.from_bottom(), 10);
+    assert!(f.below.is_some(), "scrolled up: a row below too");
+    assert!(s.can_scroll(-1) && s.can_scroll(1));
+    // Typing returns to the bottom.
+    s.text("x", now);
+    let f = s.frame();
+    assert!(!f.mode(modes::SCROLLED));
+    s.msg(&Msg::Scroll(-1000), now);
+    assert!(!s.can_scroll(-1));
+    s.msg(&Msg::ScrollBottom, now);
+    assert!(!s.can_scroll(1));
+}
+
+#[test]
+fn selection_selects_copies_and_shows_handles() {
+    let mut s = session(30, 4);
+    let now = Instant::now();
+    data(&mut s, b"$ cat ~/notes/today.md\r\nfirst line\r\nsecond", now);
+    s.msg(&Msg::SelectStart { col: 8, row: 0, unit: SelectUnit::Word }, now);
+    let f = s.frame();
+    assert_eq!(f.selection_text, "~/notes/today.md");
+    assert_eq!(f.marks.start, Some((6, 0)));
+    assert_eq!(f.marks.end, Some((21, 0)));
+    assert!(f.cell(10, 0).unwrap().attrs.has(Attrs::SELECTED));
+    assert_eq!(f.cell(10, 0).unwrap().bg, Settings::default().theme.selection);
+    s.msg(&Msg::SelectTo { col: 4, row: 1 }, now);
+    assert_eq!(s.frame().selection_text, "~/notes/today.md\nfirst");
+    s.msg(&Msg::SelectDone, now);
+    s.msg(&Msg::SelectHandle { end: true, col: 2, row: 2 }, now);
+    assert_eq!(s.selection_text().unwrap(), "~/notes/today.md\nfirst line\nsec");
+    s.msg(&Msg::Tap { col: 0, row: 3 }, now);
+    assert!(s.frame().selection_text.is_empty(), "a tap drops it");
+    s.select_all();
+    assert!(s.selection_text().unwrap().starts_with("$ cat"));
+    assert!(s.all_text().contains("second"));
+}
+
+#[test]
+fn resize_tells_the_core_and_ends_prediction() {
+    let mut s = session(80, 24);
+    s.msg(&Msg::Size { cols: 48, rows: 40, cell_w: 23, cell_h: 48 }, Instant::now());
+    let sent = s.link_mut().take();
+    assert!(sent.contains(&Sent::Resize(48, 40)));
+    assert!(sent.iter().any(|x| matches!(x, Sent::Facts(v) if v["cell"] == serde_json::json!([23, 48]))));
+    let f = s.frame();
+    assert_eq!((f.cols, f.rows), (48, 40));
+    // The same size again is nothing.
+    s.msg(&Msg::Size { cols: 48, rows: 40, cell_w: 23, cell_h: 48 }, Instant::now());
+    assert!(s.link().sent.is_empty());
+}
+
+#[test]
+fn deferred_history_goes_above_the_scrollback() {
+    let mut s = session(20, 3);
+    let now = Instant::now();
+    data(&mut s, b"s1\r\n$ ls\r\nout\r\n$ ", now);
+    s.ingest(StreamEvent::Ready { lines: 2 }, now);
+    assert!(s.frame().mode(modes::HISTORY_LOADING));
+    s.ingest(StreamEvent::History { lines: 2, cols: 20, vt: b"h1\r\nh2".to_vec() }, now);
+    s.ingest(StreamEvent::HistoryEnd { lines: 2 }, now);
+    let f = s.frame();
+    assert!(!f.mode(modes::HISTORY_LOADING));
+    assert!(s.all_text().starts_with("h1\nh2\ns1"), "{:?}", s.all_text());
+    assert_eq!(f.row_text(2), "$");
+    assert!(s.link().sent.iter().any(|x| matches!(x, Sent::Credit(6))), "history is credited");
+}
+
+#[test]
+fn the_soft_keyboard_field_types_and_composes() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    let z = regina_terminal::field::SENTINEL;
+    s.field_input(&format!("{z}ls"), false, now);
+    s.field_input("", false, now);
+    s.field_input(&format!("{z}\n"), false, now);
+    assert_eq!(s.link().input(), b"ls\x7f\r");
+    s.link_mut().take();
+    s.field_input(&format!("{z}にほ"), true, now);
+    let f = s.frame();
+    assert_eq!(f.preedit, "にほ", "the composition shows at the cursor");
+    assert!(s.link().sent.is_empty(), "nothing sent while composing");
+    s.field_input(&format!("{z}日本"), false, now);
+    assert_eq!(s.link().input(), "日本".as_bytes());
+    assert_eq!(s.frame().preedit, "");
+}
+
+#[test]
+fn replies_go_back_as_automatic_input_as_the_desktops_do() {
+    let mut s = session(20, 4);
+    let now = Instant::now();
+    // The viewer answers as the desktop's terminal does (libghostty's built-in
+    // replies), as AUTOMATIC_INPUT: the core decides what reaches the program.
+    data(&mut s, b"ab\x1b[6n", now);
+    let sent = s.link_mut().take();
+    assert!(sent.contains(&Sent::Automatic(b"\x1b[1;3R".to_vec())), "{sent:?}");
+    assert!(!sent.iter().any(|x| matches!(x, Sent::Input(..))), "a reply is never human input");
+    data(&mut s, b"\x1b[c", now);
+    assert!(s.link().sent.contains(&Sent::Automatic(b"\x1b[?62;22c".to_vec())));
+    // XTVERSION is libghostty's built-in answer, as the desktop's terminal gives: the core's own terminal names itself.
+    data(&mut s, b"\x1b[>q", now);
+    assert!(s.link().sent.contains(&Sent::Automatic(b"\x1bP>|libghostty\x1b\\".to_vec())), "{:?}", s.link().sent);
+}
+
+#[test]
+fn the_program_ending_is_shown_and_takes_no_input() {
+    let mut s = session(20, 4);
+    let now = Instant::now();
+    let c = s.ingest(StreamEvent::Closed("exited 0".into()), now);
+    assert!(c.ended);
+    assert_eq!(s.ended(), Some("exited 0"));
+    assert!(s.frame().mode(modes::ENDED));
+    s.link_mut().take();
+    s.text("x", now);
+    assert!(s.link().sent.is_empty());
+    // A title the program set reaches the header.
+    let mut s = session(20, 4);
+    let c = s.ingest(StreamEvent::Data(b"\x1b]2;vim notes\x07".to_vec()), now);
+    assert!(c.title);
+    assert_eq!(s.title(), "vim notes");
+}
+
+#[test]
+fn a_composition_commit_is_sent_but_not_predicted_as_on_the_desktop() {
+    // The desktop sends an input method's commit with prediction off
+    // (`replace_text_in_range`: `send(text, !was_composing)`); typed keys predict.
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    data(&mut s, b"$ ", now);
+    pty(&mut s, RAW, 0, now);
+    for (i, k) in ["a", "b"].iter().enumerate() {
+        s.text(k, now);
+        data(&mut s, k.as_bytes(), now);
+        pty(&mut s, RAW, i as u64 + 1, now);
+    }
+    let z = regina_terminal::field::SENTINEL;
+    s.field_input(&format!("{z}c"), false, now);
+    assert!(!predicted(&s.frame()).is_empty(), "a typed key is predicted");
+    data(&mut s, b"c", now);
+    pty(&mut s, RAW, 3, now);
+    s.field_input(&format!("{z}é"), true, now);
+    s.field_input(&format!("{z}é"), false, now);
+    assert!(s.link().input().ends_with("é".as_bytes()));
+    assert!(predicted(&s.frame()).is_empty(), "a commit is not predicted");
+}
+
+#[test]
+fn a_colour_scheme_query_is_left_to_the_core() {
+    let mut s = session(20, 4);
+    s.link_mut().take();
+    data(&mut s, b"\x1b[?996n", Instant::now());
+    assert!(!s.link().sent.iter().any(|x| matches!(x, Sent::Automatic(_))), "{:?}", s.link().sent);
+}
+
+#[test]
+fn a_synchronized_redraw_is_shown_whole_and_never_predicted_over() {
+    // Synchronized output (mode 2026), as the desktop's render hold: the frame
+    // from before the redraw stays until it ends, and nothing is predicted.
+    let mut s = session(40, 6);
+    let t0 = Instant::now();
+    data(&mut s, b"$ ", t0);
+    pty(&mut s, RAW, 0, t0);
+    for (i, k) in ["a", "b"].iter().enumerate() {
+        s.text(k, t0);
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 1, t0);
+    }
+    s.text("c", t0);
+    assert_eq!(predicted(&s.frame()), vec![(4, 0, "c".into())]);
+    // The echo, then half of a synchronized redraw, in one chunk.
+    data(&mut s, b"c\x1b[?2026h\x1b[2J\x1b[Hhalf", t0);
+    pty(&mut s, RAW, 3, t0);
+    let f = s.frame();
+    assert_eq!(f.row_text(0), "$ abc", "the frame from just before the redraw");
+    assert_eq!(f.cursor.map(|c| (c.col, c.row)), Some((5, 0)));
+    assert!(predicted(&f).is_empty() && !f.mode(modes::PREDICTING));
+    // The accessory bar still answers during the hold.
+    s.accessory("ctrl", t0);
+    assert!(s.frame().mode(modes::CTRL), "the latch shows over a held frame");
+    s.accessory("ctrl", t0);
+    s.accessory("ctrl", t0);
+    // The redraw ends: all of it shows at once.
+    data(&mut s, b" done\x1b[?2026l", t0);
+    assert_eq!(s.frame().row_text(0), "half done");
+    // A redraw that never ends is drawn when the hold runs out.
+    data(&mut s, b"\x1b[?2026h\x1b[2J\x1b[Hstuck", t0);
+    assert_eq!(s.frame().row_text(0), "half done");
+    assert_eq!(s.next_deadline(), Some(t0 + MAX_HOLD));
+    assert!(!s.tick(t0 + MAX_HOLD - Duration::from_millis(1)).frame);
+    assert!(s.tick(t0 + MAX_HOLD).frame);
+    assert_eq!(s.frame().row_text(0), "stuck");
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn keys_typed_inside_a_synchronized_update_are_never_drawn_early() {
+    // The desktop's predict_context: no prediction while the program holds the
+    // screen, even where every key is echoed as typed.
+    let mut s = session(40, 6);
+    let t0 = Instant::now();
+    data(&mut s, b"$ \x1b[?2026h", t0);
+    pty(&mut s, RAW, 0, t0);
+    for (i, k) in ["a", "b", "c", "d"].iter().enumerate() {
+        s.text(k, t0);
+        assert!(!s.predictor().is_showing(), "key {k}: predicted during a hold");
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 1, t0);
+    }
+    // Once the hold ends the same line predicts again.
+    data(&mut s, b"\x1b[?2026l", t0);
+    for (i, k) in ["e", "f"].iter().enumerate() {
+        s.text(k, t0);
+        data(&mut s, k.as_bytes(), t0);
+        pty(&mut s, RAW, i as u64 + 5, t0);
+    }
+    s.text("g", t0);
+    assert!(s.predictor().is_showing(), "prediction is back after the hold");
+}
+
+#[test]
+fn an_animating_program_shows_each_finished_redraw() {
+    // One chunk ends a redraw and begins the next, as a program animating at
+    // the line's pace sends them: the frame is the redraw just finished, and
+    // each new hold gets its own MAX_HOLD.
+    let mut s = session(20, 3);
+    let t0 = Instant::now();
+    data(&mut s, b"\x1b[?2026h\x1b[2J\x1b[Hone", t0);
+    for (i, word) in ["two", "three", "four"].iter().enumerate() {
+        let at = t0 + Duration::from_millis(400 * (i as u64 + 1));
+        let chunk = format!("\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[H{word}\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[Hhalf-");
+        data(&mut s, chunk.as_bytes(), at);
+        assert_eq!(s.frame().row_text(0), *word, "the newest finished redraw");
+        assert_eq!(s.next_deadline(), Some(at + MAX_HOLD), "a new hold, a new deadline");
+        assert!(!s.tick(at + Duration::from_millis(399)).frame);
+    }
+}

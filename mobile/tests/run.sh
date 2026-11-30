@@ -4,7 +4,8 @@
 # --target host); the library checks also cover any other targets present.
 #
 #   mobile/tests/run.sh            # everything
-#   mobile/tests/run.sh scripts    # one group: vt, libs, scripts, app, client, netem, contract, screens
+#   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, gpu, libs, scripts, app,
+#                                  #   client, netem, contract, screens
 #
 # The screens group builds the Linux host (bun exact.mjs linux, under
 # /tmp/exact-rust-build.lock), runs app.test.contract on it headless and
@@ -35,8 +36,9 @@ expect() {
   no "$name: exit $status, wanted $want"; sed 's/^/      /' <<<"$out" | tail -8
 }
 
-wrap() { # in mobile/, under safewrap when present; the sandbox sees the whole
-  # repository (the mobile crates build on core/crates/regina-wire)
+wrap() { # in mobile/, under safewrap when present; the sandbox is started at the
+  # repository root and sees the whole checkout (the mobile crates build on
+  # core/crates/regina-wire and app/crates/regina-echo)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
     (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
@@ -45,12 +47,50 @@ wrap() { # in mobile/, under safewrap when present; the sandbox sees the whole
 }
 
 if group vt; then
-  expect "regina-vt: the FFI mirror matches the linked library's type manifest" 0 "test result: ok. 3 passed" -- \
+  expect "regina-vt: the FFI mirror matches the linked library's type manifest" 0 "test result: ok. 4 passed" -- \
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --lib
   expect "regina-vt: VT feeding through the real libghostty-vt" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test proof_of_life
   expect "regina-vt: malformed input, attributes, cursor, threads" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-vt/Cargo.toml --test robustness
+fi
+
+if group terminal; then
+  expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
+    wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 29 passed" -- \
+    wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
+  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 18 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
+  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 10 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 22 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
+fi
+
+if group render; then
+  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 17 passed" -- \
+    wrap cargo test --manifest-path crates/regina-render/Cargo.toml --lib
+  expect "regina-render: golden images" 0 "test result: ok. 6 passed" -- \
+    wrap cargo test --manifest-path crates/regina-render/Cargo.toml --test golden
+fi
+
+if group echo && command -v mise >/dev/null 2>&1; then
+  # The desktop's prediction tests, in the crate the app and the phone share.
+  expect "regina-echo: the desktop's echo prediction tests" 0 "test result: ok. 68 passed" -- \
+    wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../app/Cargo.toml -p regina-echo
+fi
+
+if group gpu; then
+  # The GPU module (the terminal canvas) lives in Exact's generated workspace:
+  # `bun exact.mjs lock` (or any build) writes it first. The data crate's
+  # tests, the terminal sources among them, run in the contract group.
+  if [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
+    expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 3 passed" -- \
+      wrap bash -c 'cd regina/gpu && cargo test'
+  else
+    echo "SKIP  gpu: run 'bun exact.mjs lock' in mobile/regina first"
+  fi
 fi
 
 if group libs; then
@@ -229,7 +269,7 @@ if group contract; then
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (and net.rs's)" 0 "test result: ok. 5 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's and net.rs's)" 0 "test result: ok. 12 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -242,9 +282,13 @@ fi
 if group screens; then
   if [ -x "$ROOT/mobile/regina/exact.mjs" ] && [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
     # Exact's Rust builds share one lock with the other agents' and builds.
+    # Twice: a build that also rebuilds the GPU module (gpu/) leaves the host
+    # refused as stale by `exact.mjs test` ("libregina_gpu.so changed since
+    # regina-linux was built", Exact 098328b1); the second build, which
+    # compiles only the data crate and the shell again, is the one it accepts.
     build_linux() {
       ( flock -w 3600 9 || exit 1
-        wrap bash -c 'cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux'
+        wrap bash -c 'cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux >/dev/null && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs linux'
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux

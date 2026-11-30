@@ -1,0 +1,1122 @@
+//! One attached terminal: the VT model fed by the attach stream, the input
+//! sent back, echo prediction between the two, scrollback, selection, and
+//! the [`Frame`] the canvas draws.
+//!
+//! It follows the desktop's `Grid`/`TerminalView` (app/src/terminal.rs)
+//! wherever the two do the same thing, so a terminal behaves the same on the
+//! phone and on the desk: what is sequenced and predicted, when prediction
+//! is invalidated, how deferred history is put in, what a viewer answers.
+
+use std::time::{Duration, Instant};
+
+use regina_echo::input::TerminalInput;
+use regina_echo::{Overlay, PredictContext, Predictor};
+use regina_frame::frame::modes;
+use regina_frame::msg::{self, Button, KeyAction, MouseAction, Msg, SelectUnit};
+use regina_frame::{Attrs, CursorShape, Frame, FrameCell, FrameCursor, Link as FrameLink, Rgb, ScrollInfo, SelectionMarks, Theme};
+use regina_vt::ghostty_vt::{self, KeyAction as VtKeyAction, Mouse, MouseAction as VtMouseAction};
+use regina_vt::{Cell, CursorShape as VtShape, ScrollTo, Underline, Width};
+
+use crate::field::{Edit, Field};
+use crate::history::{self, HistoryLoad};
+use crate::keys::{self, Accessory, Sticky};
+use crate::link::{Link, LinkDown, StreamEvent};
+use crate::selection::{Point, Selection};
+use crate::urls;
+
+/// The most selected text a frame carries for the Copy button.
+pub const MAX_SELECTION_TEXT: usize = 64 << 10;
+
+/// Synchronized output (DEC mode 2026): a program brackets a redraw with it so
+/// the half-drawn screen is never shown.
+const SYNC_OUTPUT: u16 = 2026;
+const SYNC_OUTPUT_ON: &[u8] = b"\x1b[?2026h";
+/// The frame's [`modes`] bits [`TerminalSession::chrome_modes`] answers.
+const CHROME_MODES: u32 =
+    modes::CTRL | modes::CTRL_LOCKED | modes::ALT | modes::ALT_LOCKED | modes::ENDED | modes::HISTORY_LOADING;
+/// The longest a program holds the screen before it is drawn anyway (the
+/// desktop's `MAX_HOLD`, app/src/vt.rs).
+pub const MAX_HOLD: Duration = Duration::from_millis(1000);
+
+/// What a session is told by the app's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Draw keys before their echo arrives (the desktop's `echo_prediction`, on by default).
+    pub echo_prediction: bool,
+    /// Underline predicted keys until the echo confirms them (`echo_prediction_underline`, off).
+    pub echo_prediction_underline: bool,
+    /// The terminal's colours.
+    pub theme: Theme,
+    /// Scrollback kept, in bytes of libghostty pages.
+    pub scrollback_bytes: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            echo_prediction: true,
+            echo_prediction_underline: false,
+            theme: regina_frame::theme::GRAPHITE.clone(),
+            scrollback_bytes: regina_vt::DEFAULT_SCROLLBACK_BYTES,
+        }
+    }
+}
+
+/// What changed in a session after an event, for the app to react to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// Something drawn changed: answer a new frame.
+    pub frame: bool,
+    /// The title changed.
+    pub title: bool,
+    /// The terminal ended or the line was lost (see [`TerminalSession::ended`]).
+    pub ended: bool,
+}
+
+impl Changed {
+    fn drawn() -> Changed {
+        Changed { frame: true, ..Default::default() }
+    }
+
+    fn or(mut self, other: Changed) -> Changed {
+        self.frame |= other.frame;
+        self.title |= other.title;
+        self.ended |= other.ended;
+        self
+    }
+}
+
+/// One attached terminal.
+pub struct TerminalSession<L: Link> {
+    term: regina_vt::Terminal,
+    link: L,
+    settings: Settings,
+    predictor: Predictor,
+    input: TerminalInput,
+    /// The attach channel is open (false after a loss, until resumed).
+    attached: bool,
+    /// Why the terminal ended (its program exited, it was closed).
+    ended: Option<String>,
+    /// A notice for the view (input dropped while offline).
+    notice: Option<String>,
+    history: Option<HistoryLoad>,
+    selection: Option<Selection>,
+    sticky: Sticky,
+    field: Field,
+    /// Hardware modifier keys held now.
+    held: u16,
+    focused: bool,
+    cell_px: (u32, u32),
+    generation: u64,
+    title: String,
+    /// Since when the program holds the screen (synchronized output), as the
+    /// desktop's render hold: nothing is predicted and the frame stays the
+    /// one from before the hold until it ends or [`MAX_HOLD`] passes.
+    held_since: Option<Instant>,
+    /// The frame from just before the hold began.
+    held_frame: Option<Frame>,
+}
+
+impl<L: Link> TerminalSession<L> {
+    /// A terminal of `cols` x `rows` on `link`, before anything arrived.
+    pub fn new(cols: u16, rows: u16, link: L, settings: Settings) -> Result<Self, regina_vt::Error> {
+        let term = Self::fresh_term(cols, rows, &settings)?;
+        let mut s = TerminalSession {
+            term,
+            link,
+            settings,
+            predictor: Predictor::new(),
+            input: TerminalInput::default(),
+            attached: true,
+            ended: None,
+            notice: None,
+            history: None,
+            selection: None,
+            sticky: Sticky::default(),
+            field: Field::new(),
+            held: 0,
+            focused: true,
+            cell_px: (10, 20),
+            generation: 1,
+            title: String::new(),
+            held_since: None,
+            held_frame: None,
+        };
+        s.start_attachment();
+        Ok(s)
+    }
+
+    fn fresh_term(cols: u16, rows: u16, settings: &Settings) -> Result<regina_vt::Terminal, regina_vt::Error> {
+        let mut term = regina_vt::Terminal::with_scrollback(cols, rows, settings.scrollback_bytes)?;
+        term.vt_mut().viewer_mode();
+        apply_theme(term.vt_mut(), &settings.theme, None);
+        Ok(term)
+    }
+
+    /// A new attachment (the first, or after a loss): numbering restarts and
+    /// prediction is enabled when the core supports it (desktop: `attach`).
+    fn start_attachment(&mut self) {
+        self.input.new_attachment();
+        self.link.new_attachment();
+        let predict = self.settings.echo_prediction && self.link.supports_echo();
+        self.predictor.attach(predict);
+        if !self.link.supports_complete() {
+            // Older cores (herdr 0.1.19, Regina before terminal.complete) are never asked.
+            self.predictor.listing_unsupported();
+        }
+        let (cols, rows) = self.term.size();
+        self.link.resize(cols, rows);
+        self.link.facts(&self.facts());
+    }
+
+    fn facts(&self) -> serde_json::Value {
+        let t = &self.settings.theme;
+        serde_json::json!({"fg": t.fg.hex(), "bg": t.bg.hex(), "cursor": t.cursor.hex(), "cell": [self.cell_px.0, self.cell_px.1]})
+    }
+
+    fn bump(&mut self) -> Changed {
+        self.generation += 1;
+        Changed::drawn()
+    }
+
+    /// The connection, for the app's own calls on it.
+    pub fn link(&self) -> &L {
+        &self.link
+    }
+
+    /// The same, mutably.
+    pub fn link_mut(&mut self) -> &mut L {
+        &mut self.link
+    }
+
+    /// The terminal model.
+    pub fn terminal(&self) -> &regina_vt::Terminal {
+        &self.term
+    }
+
+    /// The echo predictor.
+    pub fn predictor(&self) -> &Predictor {
+        &self.predictor
+    }
+
+    /// Bumps whenever the frame would differ.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The title the program set.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Why the terminal ended, when it did.
+    pub fn ended(&self) -> Option<&str> {
+        self.ended.as_deref()
+    }
+
+    /// The connection is lost and not yet resumed.
+    pub fn offline(&self) -> bool {
+        !self.attached && self.ended.is_none()
+    }
+
+    /// A notice for the view, taken once.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    /// The settings now.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// New settings: theme and prediction apply at once.
+    pub fn set_settings(&mut self, settings: Settings) -> Changed {
+        let theme_changed = settings.theme != self.settings.theme;
+        let predict_changed = settings.echo_prediction != self.settings.echo_prediction;
+        self.settings = settings;
+        if theme_changed {
+            apply_theme(self.term.vt_mut(), &self.settings.theme, Some(self.cell_px));
+            let _ = self.term.vt_mut().take_responses();
+            self.link.facts(&self.facts());
+        }
+        if predict_changed {
+            self.predictor.attach(self.settings.echo_prediction && self.link.supports_echo());
+        }
+        self.bump()
+    }
+
+    fn predict_context(&self) -> PredictContext {
+        let vt = self.term.vt();
+        let sb = vt.scrollbar();
+        let (cols, rows) = vt.size();
+        PredictContext {
+            alt_screen: vt.alt_screen(),
+            mouse_tracking: vt.mouse_tracking(),
+            kitty_keyboard_flags: vt.kitty_flags(),
+            scrolled: sb.from_bottom() > 0,
+            marked: self.field.composing(),
+            // As the desktop: a program in the middle of a synchronized redraw has
+            // its cursor anywhere, so nothing is predicted until it is done.
+            cursor_visible: vt.cursor_visible() && self.held_since.is_none(),
+            at_ground: vt.at_ground(),
+            cursor: vt.cursor_xy(),
+            cols,
+            rows,
+        }
+    }
+
+    /// One frame of the attach stream.
+    pub fn ingest(&mut self, event: StreamEvent, now: Instant) -> Changed {
+        let mut changed = Changed::default();
+        match event {
+            StreamEvent::PtyState { flags, ack_seq } => {
+                let showing = self.predictor.is_showing();
+                self.predictor.on_pty_state(flags, ack_seq, now);
+                if showing != self.predictor.is_showing() {
+                    changed = self.bump();
+                }
+            }
+            StreamEvent::Data(bytes) => {
+                self.write_output(&bytes, now);
+                if self.predictor.is_enabled() {
+                    let ctx = self.predict_context();
+                    let TerminalSession { predictor, term, .. } = self;
+                    predictor.on_output(&bytes, &ctx, now, |col, row| term.prediction_char(col, row));
+                }
+                self.link.credit(bytes.len());
+                // What the core leaves to viewers to answer.
+                let replies = self.term.vt_mut().take_responses();
+                if !replies.is_empty() {
+                    self.predictor.invalidate();
+                    self.link.send_automatic(&replies);
+                }
+                if self.term.vt_mut().take_title_changed() {
+                    self.title = self.term.vt().title();
+                    changed.title = true;
+                }
+                changed = changed.or(self.bump());
+            }
+            StreamEvent::Ready { lines } => self.history = Some(HistoryLoad::new(lines)),
+            StreamEvent::History { lines, cols, vt } => {
+                self.link.credit(vt.len());
+                self.history.get_or_insert_with(HistoryLoad::default).add(lines, cols, vt);
+            }
+            StreamEvent::HistoryEnd { .. } => self.history.get_or_insert_with(HistoryLoad::default).done = true,
+            StreamEvent::Resized { cols, rows } => {
+                // Another viewer sized it (this one observes): follow, without telling the core.
+                let cell = self.cell_px;
+                self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
+                self.predictor.invalidate();
+                self.selection = None;
+                self.end_hold();
+                changed = self.bump();
+            }
+            StreamEvent::Closed(reason) => {
+                self.attached = false;
+                self.end_hold();
+                self.predictor.line_lost();
+                self.ended = Some(if reason.is_empty() { "ended".into() } else { reason });
+                changed = self.bump();
+                changed.ended = true;
+            }
+            StreamEvent::Lost => {
+                self.attached = false;
+                self.end_hold();
+                self.predictor.line_lost();
+                changed = self.bump();
+                changed.ended = true;
+            }
+            StreamEvent::Resumed => {
+                // The core repaints the whole screen (and history) on attach.
+                let (cols, rows) = self.term.size();
+                if let Ok(mut term) = Self::fresh_term(cols, rows, &self.settings) {
+                    apply_theme(term.vt_mut(), &self.settings.theme, Some(self.cell_px));
+                    let _ = term.vt_mut().take_responses();
+                    self.term = term;
+                }
+                self.end_hold();
+                self.attached = true;
+                self.history = None;
+                self.selection = None;
+                self.start_attachment();
+                match self.input.take_buffer() {
+                    Ok(buffered) if !buffered.is_empty() => {
+                        self.send(&buffered, false, now);
+                    }
+                    Ok(_) => {}
+                    Err(()) => self.notice = Some("Input typed while offline was too long and was not sent.".into()),
+                }
+                changed = self.bump();
+            }
+        }
+        changed.or(self.put_in_history())
+    }
+
+    /// Writes the core's output to the terminal, keeping the frame from before a
+    /// synchronized redraw until the redraw is done (the desktop captures its
+    /// render state when the hold begins, `on_render_hold`).
+    ///
+    /// A chunk may end one redraw and begin the next (an animating program):
+    /// the frame kept is the newest finished one. It is taken where a hold
+    /// begins, at the chunk's first and at its last `ESC [ ? 2026 h` (at most
+    /// two frames a chunk, however many redraws it holds).
+    fn write_output(&mut self, bytes: &[u8], now: Instant) {
+        let n = SYNC_OUTPUT_ON.len();
+        let first = bytes.windows(n).position(|w| w == SYNC_OUTPUT_ON);
+        let last = bytes.windows(n).rposition(|w| w == SYNC_OUTPUT_ON);
+        let points = match (first, last) {
+            (Some(f), Some(l)) if l > f => vec![f, l],
+            (Some(f), _) => vec![f],
+            _ => Vec::new(),
+        };
+        let mut written = 0;
+        let mut began = false;
+        for at in points {
+            self.term.write(&bytes[written..at]);
+            written = at;
+            if !self.term.vt().dec_mode(SYNC_OUTPUT) {
+                // Nothing held here: the screen is a finished one.
+                self.held_frame = Some(self.live_frame(false));
+                began = true;
+            }
+        }
+        self.term.write(&bytes[written..]);
+        if self.term.vt().dec_mode(SYNC_OUTPUT) {
+            if began {
+                self.held_since = Some(now);
+            } else {
+                self.held_since.get_or_insert(now);
+            }
+        } else {
+            self.end_hold();
+        }
+    }
+
+    fn end_hold(&mut self) {
+        self.held_since = None;
+        self.held_frame = None;
+    }
+
+    /// Puts waiting history chunks above the scrollback when the terminal can take them.
+    fn put_in_history(&mut self) -> Changed {
+        let Some(load) = self.history.as_mut() else { return Changed::default() };
+        let mut changed = Changed::default();
+        let vt = self.term.vt();
+        if load.has_pending()
+            && !self.selection.as_ref().is_some_and(|s| s.placing)
+            && self.held_since.is_none()
+            && !vt.alt_screen()
+            && vt.at_ground()
+            && let Some(older) = load.take_older()
+            && let Some(fresh) = history::with_history_above(vt, &older, self.settings.scrollback_bytes)
+        {
+            let from_bottom = vt.scrollbar().from_bottom();
+            let before = vt.scrollbar().total;
+            if let Ok(mut term) = regina_vt::Terminal::wrap(fresh) {
+                term.vt_mut().viewer_mode();
+                apply_theme(term.vt_mut(), &self.settings.theme, Some(self.cell_px));
+                let _ = term.vt_mut().take_responses();
+                let added = term.scrollbar().total.saturating_sub(before);
+                // The reader stays where they were, counted from the bottom; a
+                // selection stays on its cells, which moved down by what was added.
+                if from_bottom > 0 {
+                    let sb = term.scrollbar();
+                    term.scroll(ScrollTo::Row(sb.total.saturating_sub(from_bottom + sb.len) as usize));
+                }
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.shift(added);
+                }
+                self.term = term;
+                changed = self.bump();
+            }
+        }
+        if load_finished(&self.history) {
+            self.history = None;
+            changed = changed.or(self.bump());
+        }
+        changed
+    }
+
+    /// Human input: sequenced and predicted as the desktop's `send`.
+    fn send(&mut self, bytes: &[u8], predict: bool, now: Instant) -> Changed {
+        if bytes.is_empty() {
+            return Changed::default();
+        }
+        if !self.attached {
+            if self.ended.is_none() {
+                self.input.buffer(bytes);
+            }
+            return Changed::default();
+        }
+        let showing = self.predictor.is_showing();
+        let mut changed = Changed::default();
+        if self.term.scrollbar().from_bottom() > 0 {
+            self.term.scroll(ScrollTo::Bottom);
+            changed = self.bump();
+        }
+        let seq = match self.link.send_input(bytes) {
+            Ok(seq) => seq,
+            Err(LinkDown) => {
+                // The line went down before the stream said so: keep it for the resume.
+                self.input.buffer(bytes);
+                return changed;
+            }
+        };
+        // A sequenced key (a core with regina_echo) is what prediction reconciles.
+        if seq > 0 {
+            if predict && self.predictor.is_enabled() {
+                let ctx = self.predict_context();
+                let TerminalSession { predictor, term, .. } = self;
+                predictor.on_input(seq, bytes, &ctx, now, |col, row| term.prediction_char(col, row));
+            } else {
+                self.predictor.on_unpredicted_input(seq, bytes);
+            }
+        }
+        if let Some((dir, generation)) = self.predictor.listing_wanted() {
+            self.link.request_listing(&dir, generation);
+        }
+        if showing || self.predictor.is_showing() {
+            changed = changed.or(self.bump());
+        }
+        changed
+    }
+
+    /// Input that is not a person typing at the line (mouse reports, wheel):
+    /// not predicted, and it ends the prediction (the desktop's `core.input`
+    /// after `invalidate`).
+    fn send_unpredicted(&mut self, bytes: &[u8]) -> Changed {
+        if bytes.is_empty() || !self.attached {
+            return Changed::default();
+        }
+        let showing = self.predictor.is_showing();
+        self.predictor.invalidate();
+        if let Ok(seq) = self.link.send_input(bytes)
+            && seq > 0
+        {
+            self.predictor.on_unpredicted_input(seq, bytes);
+        }
+        if showing { self.bump() } else { Changed::default() }
+    }
+
+    /// A key by `KeyboardEvent.code` (hardware keyboard, accessory bar) or,
+    /// without a code, by `KeyboardEvent.key` (a soft keyboard's named keys).
+    /// `mods` are the [`msg::mods`] bits held; the accessory bar's sticky
+    /// Ctrl and Alt are added and let go.
+    pub fn key(&mut self, code: &str, key: &str, mods: u16, action: KeyAction, now: Instant) -> Changed {
+        // A modifier's own press only tracks what is held.
+        if let Some(bit) = keys::modifier_bit(code) {
+            if action == KeyAction::Up { self.held &= !bit } else { self.held |= bit }
+        }
+        let ghostty = keys::key_for_code(code)
+            .or_else(|| keys::key_for_name(key))
+            .or_else(|| key.chars().next().filter(|_| key.chars().count() == 1).and_then(keys::key_for_char).map(|(k, _)| k));
+        let Some(ghostty) = ghostty else {
+            // No key behind it (an emoji from a hardware keyboard's IME): its text.
+            if action != KeyAction::Up && !key.is_empty() && key.chars().count() == 1 {
+                return self.text(key, now);
+            }
+            return Changed::default();
+        };
+        let mut mods = mods | self.held;
+        if action != KeyAction::Up {
+            mods |= self.sticky.mods();
+        }
+        let printable = key.chars().count() == 1 && !key.chars().next().is_some_and(char::is_control);
+        // With Ctrl or Alt a key types nothing of its own: the encoder makes the sequence.
+        let text = if printable && mods & (msg::mods::CTRL | msg::mods::ALT | msg::mods::SUPER) == 0 { key } else { "" };
+        let vt_action = match action {
+            KeyAction::Down => VtKeyAction::Press,
+            KeyAction::Repeat => VtKeyAction::Repeat,
+            KeyAction::Up => VtKeyAction::Release,
+        };
+        let bytes = self.term.vt().encode_key_action(ghostty, mods, text, keys::unshifted(ghostty), vt_action);
+        let had_sticky = action != KeyAction::Up && self.sticky.mods() != 0;
+        if had_sticky {
+            self.sticky.used();
+        }
+        let changed = self.send(&bytes, action != KeyAction::Up, now);
+        if had_sticky { changed.or(self.bump()) } else { changed }
+    }
+
+    /// Text from the soft keyboard (each character as its key, so sticky
+    /// Ctrl/Alt and the Kitty protocol see keys), or committed by an input
+    /// method (`composed`: sent whole, not predicted).
+    pub fn text(&mut self, text: &str, now: Instant) -> Changed {
+        let mut changed = Changed::default();
+        for ch in text.chars() {
+            let s = ch.to_string();
+            changed = changed.or(match keys::key_for_char(ch) {
+                Some((k, _)) => {
+                    let code = keys::code_for_key(k).unwrap_or("");
+                    let shift = if keys::key_for_char(ch).is_some_and(|(_, s)| s) { msg::mods::SHIFT } else { 0 };
+                    self.key(code, &s, shift, KeyAction::Down, now)
+                }
+                None => {
+                    let mods = self.sticky.mods();
+                    let bytes = if mods & msg::mods::ALT != 0 { [b"\x1b".as_slice(), s.as_bytes()].concat() } else { s.into_bytes() };
+                    if mods != 0 {
+                        self.sticky.used();
+                    }
+                    self.send(&bytes, true, now)
+                }
+            });
+        }
+        changed
+    }
+
+    /// An input method's commit, sent whole as text, not predicted.
+    pub fn commit(&mut self, text: &str, now: Instant) -> Changed {
+        self.send(text.as_bytes(), false, now)
+    }
+
+    /// The input field's value changed (see [`crate::field`]).
+    pub fn field_input(&mut self, value: &str, composing: bool, now: Instant) -> Changed {
+        let was = self.field.preedit().to_string();
+        let edits = self.field.input(value, composing);
+        let mut changed = if was != self.field.preedit() { self.bump() } else { Changed::default() };
+        if composing && self.predictor.is_showing() {
+            // IME composition ends prediction, as on the desktop.
+            self.predictor.invalidate();
+            changed = changed.or(self.bump());
+        }
+        let committed = !was.is_empty();
+        for e in edits {
+            changed = changed.or(match e {
+                Edit::Backspace(n) => {
+                    let mut c = Changed::default();
+                    for _ in 0..n {
+                        c = c.or(self.key("Backspace", "Backspace", 0, KeyAction::Down, now));
+                    }
+                    c
+                }
+                Edit::Enter => self.key("Enter", "Enter", 0, KeyAction::Down, now),
+                Edit::Text(t) if committed => self.commit(&t, now),
+                Edit::Text(t) => self.text(&t, now),
+            });
+        }
+        changed
+    }
+
+    /// An accessory bar key by name (`esc`, `ctrl`, `up`, `|`...; [`keys::BAR`]).
+    /// `Paste` asks the view for the clipboard; it answers with [`TerminalSession::paste`].
+    pub fn accessory(&mut self, name: &str, now: Instant) -> Changed {
+        match keys::accessory(name) {
+            Some(Accessory::Key(code)) => self.key(code, code, 0, KeyAction::Down, now),
+            Some(Accessory::Text(t)) => self.text(t, now),
+            Some(Accessory::Ctrl) => {
+                self.sticky.ctrl = self.sticky.ctrl.tap();
+                self.bump()
+            }
+            Some(Accessory::Alt) => {
+                self.sticky.alt = self.sticky.alt.tap();
+                self.bump()
+            }
+            Some(Accessory::Paste) | None => Changed::default(),
+        }
+    }
+
+    /// The accessory bar's sticky modifiers.
+    pub fn sticky(&self) -> Sticky {
+        self.sticky
+    }
+
+    /// Pastes `text`: control bytes made safe and bracketed when the program
+    /// asked for it (libghostty's paste encoder). Not predicted.
+    pub fn paste(&mut self, text: &str, now: Instant) -> Changed {
+        let bracketed = self.term.vt().dec_mode(2004);
+        let bytes = regina_vt::encode_paste(text, bracketed);
+        self.selection = None;
+        self.send(&bytes, false, now).or(self.bump())
+    }
+
+    /// The canvas's size in cells changed (layout, rotation, pinch); the core
+    /// hears it, and prediction starts over, as after a desktop resize.
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) -> Changed {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        if (cols, rows) == self.term.size() && cell_px == self.cell_px {
+            return Changed::default();
+        }
+        self.cell_px = cell_px;
+        self.term.vt_mut().resize_cells(cols, rows, cell_px);
+        self.predictor.invalidate();
+        self.selection = None;
+        // A frame of the old size is no use to the canvas: draw what there is.
+        self.held_frame = None;
+        if self.attached {
+            self.link.resize(cols, rows);
+            self.link.facts(&self.facts());
+        }
+        self.bump()
+    }
+
+    /// The display clock: prediction past its deadline is dropped, and a
+    /// synchronized redraw that never ended is drawn anyway.
+    pub fn tick(&mut self, now: Instant) -> Changed {
+        let mut changed = Changed::default();
+        if self.held_since.is_some_and(|since| now.saturating_duration_since(since) >= MAX_HOLD) {
+            // The desktop turns the mode off in its own terminal (app/src/vt.rs `frame`).
+            self.term.write(b"\x1b[?2026l");
+            self.end_hold();
+            changed = self.bump().or(self.put_in_history());
+        }
+        if self.predictor.expire(now) {
+            changed = changed.or(self.bump());
+        }
+        changed
+    }
+
+    /// When [`TerminalSession::tick`] next has something to do.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let hold = self.held_since.map(|since| since + MAX_HOLD);
+        match (self.predictor.next_deadline(), hold) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// A Tab listing came back (`terminal.complete`); `None` when it failed.
+    pub fn listing(&mut self, dir: String, generation: u64, answer: Option<&serde_json::Value>) {
+        self.predictor.listing(dir, generation, answer.and_then(regina_echo::parse_listing));
+    }
+
+    /// The core cannot list (an `unknown_method` answer): never asked again on this attachment.
+    pub fn listing_unsupported(&mut self) {
+        self.predictor.listing_unsupported();
+    }
+
+    /// The canvas's focus.
+    pub fn focus(&mut self, on: bool) -> Changed {
+        if self.focused == on {
+            return Changed::default();
+        }
+        self.focused = on;
+        if !on {
+            self.held = 0;
+            self.field.cancel();
+        }
+        if self.attached {
+            self.link.focus(on);
+        }
+        self.bump()
+    }
+
+    fn screen_point(&self, col: u16, row: u16) -> Point {
+        Point::new(self.term.scrollbar().offset + row as u64, col)
+    }
+
+    /// Scrolls the scrollback by `rows` (negative toward older output). A
+    /// full-screen program has none: one that asked for the mouse gets wheel
+    /// notches, any other arrow keys, as the desktop's wheel does.
+    pub fn scroll(&mut self, rows: i32) -> Changed {
+        if rows == 0 {
+            return Changed::default();
+        }
+        let vt = self.term.vt();
+        if vt.alt_screen() {
+            let up = rows < 0;
+            let mut out = Vec::new();
+            for _ in 0..rows.unsigned_abs() {
+                if vt.mouse_tracking() {
+                    out.extend(vt.wheel(up));
+                } else {
+                    let key = keys::key_for_code(if up { "ArrowUp" } else { "ArrowDown" }).unwrap();
+                    out.extend(vt.encode_key(key, 0, "", 0));
+                }
+            }
+            return self.send_unpredicted(&out);
+        }
+        let before = self.term.scrollbar().offset;
+        self.term.scroll(ScrollTo::Delta(rows as isize));
+        self.predictor.invalidate();
+        if self.term.scrollbar().offset != before { self.bump() } else { Changed::default() }
+    }
+
+    /// Whether the scrollback can move `rows` further (the canvas stops its
+    /// smooth scroll at the ends).
+    pub fn can_scroll(&self, rows: i32) -> bool {
+        let sb = self.term.scrollbar();
+        if self.term.vt().alt_screen() {
+            return self.term.vt().mouse_tracking();
+        }
+        if rows < 0 { sb.offset > 0 } else { sb.from_bottom() > 0 }
+    }
+
+    /// One message from the canvas.
+    pub fn msg(&mut self, m: &Msg, now: Instant) -> Changed {
+        match m {
+            Msg::Size { cols, rows, cell_w, cell_h } => self.resize(*cols, *rows, (*cell_w, *cell_h)),
+            Msg::Font(_) | Msg::Open(_) => Changed::default(),
+            Msg::Scroll(n) => self.scroll(*n),
+            Msg::ScrollBottom => {
+                if self.term.scrollbar().from_bottom() > 0 {
+                    self.term.scroll(ScrollTo::Bottom);
+                    self.bump()
+                } else {
+                    Changed::default()
+                }
+            }
+            Msg::Wheel { col, row, up, count } => {
+                let mut out = Vec::new();
+                for _ in 0..*count {
+                    let at = Mouse { action: VtMouseAction::Press, button: Some(if *up { 4 } else { 5 }), mods: 0, pressed: false };
+                    out.extend(self.term.vt().encode_mouse(at, *col, *row));
+                }
+                self.send_unpredicted(&out)
+            }
+            Msg::Mouse { action, button, col, row, mods } => {
+                let button_code = match button {
+                    Button::None => None,
+                    Button::Left => Some(1),
+                    Button::Right => Some(2),
+                    Button::Middle => Some(3),
+                };
+                let (action, pressed) = match action {
+                    MouseAction::Press => (VtMouseAction::Press, false),
+                    MouseAction::Release => (VtMouseAction::Release, false),
+                    MouseAction::Motion => (VtMouseAction::Motion, button_code.is_some()),
+                };
+                let at = Mouse { action, button: button_code, mods: *mods, pressed };
+                let bytes = self.term.vt().encode_mouse(at, *col, *row);
+                self.send_unpredicted(&bytes)
+            }
+            Msg::Tap { .. } | Msg::SelectClear => {
+                if self.selection.take().is_some() { self.bump() } else { Changed::default() }
+            }
+            Msg::SelectStart { col, row, unit } => {
+                let p = self.screen_point(*col, *row);
+                self.selection = Some(Selection::start(&self.term, p, *unit));
+                self.bump()
+            }
+            Msg::SelectTo { col, row } => {
+                let p = self.screen_point(*col, *row);
+                match self.selection.as_mut() {
+                    Some(s) => {
+                        s.extend(p);
+                        self.bump()
+                    }
+                    None => Changed::default(),
+                }
+            }
+            Msg::SelectHandle { end, col, row } => {
+                let p = self.screen_point(*col, *row);
+                let TerminalSession { selection, term, .. } = self;
+                match selection.as_mut() {
+                    Some(s) => {
+                        s.drag_handle(term, *end, p);
+                        s.placing = true;
+                        self.bump()
+                    }
+                    None => Changed::default(),
+                }
+            }
+            Msg::SelectDone => {
+                if let Some(s) = self.selection.as_mut() {
+                    s.placing = false;
+                }
+                self.bump().or(self.put_in_history())
+            }
+            Msg::Key { code, key, mods, action } => self.key(code, key, *mods, *action, now),
+            Msg::Focus(on) => self.focus(*on),
+        }
+    }
+
+    /// Selects everything (scrollback and screen).
+    pub fn select_all(&mut self) -> Changed {
+        let sb = self.term.scrollbar();
+        let cols = self.term.size().0;
+        let mut s = Selection::start(&self.term, Point::new(0, 0), SelectUnit::Cell);
+        s.extend(Point::new(sb.total.saturating_sub(1), cols.saturating_sub(1)));
+        s.placing = false;
+        self.selection = Some(s);
+        self.bump()
+    }
+
+    /// The selected text, when there is a selection.
+    pub fn selection_text(&self) -> Option<String> {
+        self.selection.as_ref().map(|s| s.text(&self.term))
+    }
+
+    /// Everything on the screen and in the scrollback, as text (the header's
+    /// "Copy all").
+    pub fn all_text(&self) -> String {
+        self.term.vt().plain_text()
+    }
+
+    /// The viewport, ready to draw. While the program holds the screen
+    /// (synchronized output) it is the one from before the hold, with the
+    /// accessory bar's latches, the composition and the line's state as they
+    /// are now.
+    pub fn frame(&mut self) -> Frame {
+        if self.held_since.is_some()
+            && let Some(held) = self.held_frame.as_ref()
+        {
+            let mut f = held.clone();
+            f.generation = self.generation;
+            f.preedit = self.field.preedit().to_string();
+            f.modes = (f.modes & !CHROME_MODES) | self.chrome_modes();
+            return f;
+        }
+        self.live_frame(true)
+    }
+
+    /// The [`modes`] bits that are this view's own, not the terminal's.
+    fn chrome_modes(&self) -> u32 {
+        let bit = |on: bool, b: u32| if on { b } else { 0 };
+        bit(self.sticky.ctrl.held(), modes::CTRL)
+            | bit(self.sticky.ctrl == keys::Latch::Locked, modes::CTRL_LOCKED)
+            | bit(self.sticky.alt.held(), modes::ALT)
+            | bit(self.sticky.alt == keys::Latch::Locked, modes::ALT_LOCKED)
+            | bit(!self.attached, modes::ENDED)
+            | bit(self.history.is_some(), modes::HISTORY_LOADING)
+    }
+
+    /// The viewport as the terminal has it now, with the predicted keys over
+    /// it when `predictions` (not in the frame kept for a hold: the desktop
+    /// draws its overlay live, and nothing is predicted during one).
+    fn live_frame(&mut self, predictions: bool) -> Frame {
+        let theme = self.settings.theme.clone();
+        let grid = match self.term.snapshot() {
+            Ok(g) => g,
+            Err(_) => {
+                let (c, r) = self.term.size();
+                return Frame::blank(c, r, theme.fg, theme.bg);
+            }
+        };
+        let sb = self.term.scrollbar();
+        let (cols, rows) = (grid.cols, grid.rows);
+        let selection = self.selection.as_ref().map(|s| s.range(&self.term));
+        let mut links: Vec<FrameLink> = Vec::new();
+        let mut cells = Vec::with_capacity(cols as usize * rows as usize);
+        for r in 0..rows {
+            let abs = sb.offset + r as u64;
+            let row = self.frame_row(grid.row(r), r, abs, &grid, &theme, selection, &mut links, true);
+            cells.extend(row);
+        }
+        let above = grid.above.as_ref().map(|row| {
+            self.frame_row(row, u16::MAX, sb.offset.wrapping_sub(1), &grid, &theme, selection, &mut links, false)
+        });
+        let below = grid.below.as_ref().map(|row| {
+            self.frame_row(row, u16::MAX, sb.offset + rows as u64, &grid, &theme, selection, &mut links, false)
+        });
+        let mut frame = Frame {
+            generation: self.generation,
+            cols,
+            rows,
+            bg: theme.bg,
+            fg: theme.fg,
+            selection: theme.selection,
+            cells,
+            above,
+            below,
+            cursor: None,
+            scroll: ScrollInfo { total: sb.total, offset: sb.offset, len: sb.len },
+            marks: SelectionMarks::default(),
+            selection_text: String::new(),
+            links,
+            preedit: self.field.preedit().to_string(),
+            modes: 0,
+        };
+        // The cursor, where the program puts it.
+        let c = grid.cursor_info;
+        if let (Some((col, row)), true) = (c.at, c.visible) {
+            let shape = match (c.shape, self.focused) {
+                (_, false) | (VtShape::BlockHollow, _) => CursorShape::Hollow,
+                (VtShape::Bar, _) => CursorShape::Bar,
+                (VtShape::Underline, _) => CursorShape::Underline,
+                (VtShape::Block, _) => CursorShape::Block,
+            };
+            let under = frame.cell(col, row).cloned().unwrap_or_default();
+            frame.cursor = Some(FrameCursor {
+                col,
+                row,
+                shape,
+                color: c.color.map(to_frame).unwrap_or(theme.cursor),
+                text_color: under.bg,
+                blinking: c.blinking,
+                wide: under.attrs.has(Attrs::WIDE),
+            });
+        }
+        // Predicted keys, drawn over the remote's cells until its echo replaces them.
+        if let Some(overlay) = self.prediction(predictions && frame.cursor.is_some()) {
+            if overlay.scroll && rows > 0 {
+                let w = cols as usize;
+                frame.cells.drain(..w);
+                let blank = FrameCell { fg: theme.fg, bg: theme.bg, underline_color: theme.fg, ..Default::default() };
+                frame.cells.extend(std::iter::repeat_n(blank, w));
+            }
+            for p in &overlay.cells {
+                let row = if overlay.scroll { p.row.saturating_sub(1) } else { p.row };
+                if p.col >= cols || row >= rows {
+                    continue;
+                }
+                let i = row as usize * cols as usize + p.col as usize;
+                let cell = &mut frame.cells[i];
+                cell.text = p.ch.to_string();
+                cell.fg = theme.fg;
+                cell.underline_color = theme.fg;
+                cell.link = 0;
+                let mut attrs = Attrs::default();
+                attrs.set(Attrs::PREDICTED, true);
+                if self.settings.echo_prediction_underline && p.ch != ' ' {
+                    attrs.set_underline(1);
+                }
+                cell.attrs = attrs;
+            }
+            if let Some(cur) = frame.cursor.as_mut() {
+                cur.col = overlay.cursor.0.min(cols.saturating_sub(1));
+                cur.row = overlay.cursor.1.min(rows.saturating_sub(1));
+                let under = frame.cells[cur.row as usize * cols as usize + cur.col as usize].clone();
+                cur.text_color = under.bg;
+                cur.wide = under.attrs.has(Attrs::WIDE);
+            }
+            frame.modes |= modes::PREDICTING;
+        }
+        if let (Some((a, b)), Some(sel)) = (selection, self.selection.as_ref()) {
+            let view = |p: Point| -> Option<(u16, u16)> {
+                (p.row >= sb.offset && p.row < sb.offset + rows as u64).then(|| (p.col, (p.row - sb.offset) as u16))
+            };
+            frame.marks = SelectionMarks { start: view(a), end: view(b) };
+            let mut text = sel.text_up_to(&self.term, MAX_SELECTION_TEXT + 1);
+            if text.len() > MAX_SELECTION_TEXT {
+                let mut end = MAX_SELECTION_TEXT;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            frame.selection_text = text;
+        }
+        let vt = self.term.vt();
+        let bit = |on: bool, b: u32| if on { b } else { 0 };
+        frame.modes |= bit(vt.mouse_tracking(), modes::MOUSE)
+            | bit(vt.alt_screen(), modes::ALT_SCREEN)
+            | bit(vt.dec_mode(2004), modes::BRACKETED_PASTE)
+            | bit(sb.from_bottom() > 0, modes::SCROLLED)
+            | bit(vt.kitty_flags() != 0, modes::KITTY_KEYBOARD)
+            | self.chrome_modes();
+        frame
+    }
+
+    /// The prediction to draw, as the desktop's `predict_over`: none unless
+    /// the cursor shows, and none (the prediction dropped) when a cell it
+    /// would cover cannot be compared (wide, combining, concealed).
+    fn prediction(&mut self, cursor_shown: bool) -> Option<Overlay> {
+        if !self.predictor.is_showing() || !cursor_shown {
+            return None;
+        }
+        let overlay = self.predictor.overlay(&self.predict_context())?;
+        if overlay.cells.iter().any(|cell| self.term.prediction_char(cell.col, cell.row).is_none()) {
+            self.predictor.invalidate();
+            return None;
+        }
+        Some(overlay)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame_row(
+        &self,
+        row: &[Cell],
+        view_row: u16,
+        abs: u64,
+        grid: &regina_vt::Grid,
+        theme: &Theme,
+        selection: Option<(Point, Point)>,
+        links: &mut Vec<FrameLink>,
+        find_links: bool,
+    ) -> Vec<FrameCell> {
+        let selected = |col: u16| selection.is_some_and(|(a, b)| a <= Point::new(abs, col) && Point::new(abs, col) <= b);
+        let mut out: Vec<FrameCell> = row
+            .iter()
+            .enumerate()
+            .map(|(col, c)| {
+                let col = col as u16;
+                let mut fg = to_frame(c.fg.unwrap_or(grid.fg));
+                let mut bg = to_frame(c.bg.unwrap_or(grid.bg));
+                if c.inverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if c.faint {
+                    fg = fg.mix(bg, 0.5);
+                }
+                let sel = selected(col);
+                if sel {
+                    bg = theme.selection;
+                }
+                fg = theme.contrasted(fg, bg);
+                let mut attrs = Attrs::default();
+                attrs.set(Attrs::BOLD, c.bold);
+                attrs.set(Attrs::ITALIC, c.italic);
+                attrs.set(Attrs::STRIKE, c.strikethrough);
+                attrs.set(Attrs::OVERLINE, c.overline);
+                attrs.set(Attrs::BLINK, c.blink);
+                attrs.set(Attrs::FAINT, c.faint);
+                attrs.set(Attrs::WIDE, c.width == Width::Wide);
+                attrs.set(Attrs::WIDE_TAIL, c.width == Width::SpacerTail);
+                attrs.set(Attrs::SELECTED, sel);
+                attrs.set_underline(match c.underline_style {
+                    Underline::None => 0,
+                    Underline::Single => 1,
+                    Underline::Double => 2,
+                    Underline::Curly => 3,
+                    Underline::Dotted => 4,
+                    Underline::Dashed => 5,
+                });
+                let text = if c.invisible || c.width == Width::SpacerTail || c.width == Width::SpacerHead {
+                    String::new()
+                } else {
+                    c.text.clone()
+                };
+                let mut link = 0;
+                if c.hyperlink && find_links
+                    && let Some(uri) = self.term.hyperlink_at(col, view_row)
+                {
+                    link = intern(links, uri, true);
+                    attrs.set(Attrs::LINK, true);
+                }
+                FrameCell { text, fg, bg, underline_color: c.underline_color.map(to_frame).unwrap_or(fg), attrs, link }
+            })
+            .collect();
+        if find_links {
+            let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+            for (a, b, uri) in urls::find(&texts) {
+                if (a..=b).any(|col| out[col as usize].link != 0) {
+                    continue;
+                }
+                let id = intern(links, uri, false);
+                for cell in &mut out[a as usize..=b as usize] {
+                    cell.link = id;
+                    cell.attrs.set(Attrs::LINK, true);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn intern(links: &mut Vec<FrameLink>, uri: String, explicit: bool) -> u16 {
+    if let Some(i) = links.iter().position(|l| l.uri == uri && l.explicit == explicit) {
+        return i as u16 + 1;
+    }
+    if links.len() >= u16::MAX as usize - 1 {
+        return 0;
+    }
+    links.push(FrameLink { uri, explicit });
+    links.len() as u16
+}
+
+fn load_finished(h: &Option<HistoryLoad>) -> bool {
+    h.as_ref().is_some_and(HistoryLoad::finished)
+}
+
+fn to_frame(c: regina_vt::Rgb) -> Rgb {
+    Rgb::new(c.r, c.g, c.b)
+}
+
+/// A theme on a terminal: default colours, cursor, the palette, and the cell size.
+fn apply_theme(vt: &mut ghostty_vt::Terminal, theme: &Theme, cell: Option<(u32, u32)>) {
+    let c = |c: Rgb| [c.r, c.g, c.b];
+    vt.set_display(Some(c(theme.fg)), Some(c(theme.bg)), Some(c(theme.cursor)), cell);
+    let palette: Vec<[u8; 3]> = theme.palette().iter().map(|p| c(*p)).collect();
+    let palette: [[u8; 3]; 256] = palette.try_into().expect("256 colours");
+    vt.set_palette(Some(&palette));
+}

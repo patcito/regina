@@ -513,6 +513,14 @@ impl Terminal {
         unsafe { ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len()) }
     }
 
+    /// The libghostty `GhosttyTerminal` handle, for a binding of the calls this
+    /// crate does not wrap (the Regina mobile renderer reads the render state
+    /// through it). It is valid while `self` lives; use it under the same rules
+    /// as `self` (one thread at a time, never freed by the caller).
+    pub fn as_raw(&self) -> *mut c_void {
+        self.raw
+    }
+
     /// Bytes that reconstruct the unfinished parser state; unavailable past the tracking limit.
     pub fn continuation(&self) -> Option<Vec<u8>> {
         alloc_call(|out, len| unsafe { ffi::ghostty_terminal_continuation_alloc(self.raw, ptr::null(), out, len) })
@@ -1097,7 +1105,9 @@ fn alloc_call(f: impl FnOnce(*mut *mut u8, *mut usize) -> i32) -> Option<Vec<u8>
 }
 
 mod snapshot;
+mod viewer;
 pub use snapshot::Facts;
+pub use viewer::{CursorStyle, ScrollTo, Scrollbar};
 
 #[cfg(test)]
 mod tests;

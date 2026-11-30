@@ -2044,6 +2044,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostty-vt"
+version = "0.0.0"
+
+[[package]]
 name = "gif"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3825,9 +3829,21 @@ dependencies = [
  "exact-runner",
  "regina-app",
  "regina-client",
+ "regina-terminal",
  "regina-vt",
  "serde_json",
 ]
+
+[[package]]
+name = "regina-echo"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "regina-frame"
+version = "0.0.0"
 
 [[package]]
 name = "regina-linux"
@@ -3852,8 +3868,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "regina-terminal"
+version = "0.0.0"
+dependencies = [
+ "regina-echo",
+ "regina-frame",
+ "regina-vt",
+ "serde_json",
+]
+
+[[package]]
 name = "regina-vt"
 version = "0.0.0"
+dependencies = [
+ "ghostty-vt",
+]
 
 [[package]]
 name = "regina-web"

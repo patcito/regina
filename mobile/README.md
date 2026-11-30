@@ -1,24 +1,35 @@
 # Regina mobile (iOS and Android)
 
-Status: **phase 1 in progress.** Every screen of `DESIGN.md` is built
-(Lane C, "The screens" below) and driven by tests on Exact's headless Linux
-host, over a mock backend (Demo Mode); the network client (Lane A) and the
-GPU terminal canvas (Lane B) land beside it. **Neither app has been launched
-on a phone, an emulator or a simulator**: what they show on a device is
-unverified.
+Status: **phase 1 in progress.** Phase 0 laid the foundation (libghostty-vt
+for the phones, the Exact app scaffold, the release pipeline). In phase 1
+every screen of `DESIGN.md` is built (Lane C, [The screens](#the-screens-phase-1-lane-c))
+and driven by tests on Exact's headless Linux host, over a mock backend (Demo
+Mode); the terminal lane (Lane B) adds the terminal itself: the model, the GPU
+canvas, input and echo prediction shared with the desktop
+([The terminal](#the-terminal)); the transport lane (Lane A) adds the client
+that pairs with a host and talks to herdr-core
+([Talking to herdr-core](#talking-to-herdr-core-regina-client)). The
+screens' backend is not bound to that client yet
+([Integration points](#integration-points)).
+**Neither app has been launched on a phone, an emulator or a simulator**:
+what they show on a device is unverified; everything below that says
+"tested" ran on the build machine.
 
 ```
 mobile/
-  regina/            the Exact app (app.json, app.contract, data/ crate, assets/)
-    app.contract       every screen; terminal.contract the canvas slot
+  regina/            the Exact app (app.json, app.contract, data/ crate, gpu/ module, assets/)
+    app.contract       every screen; terminal.contract the terminal canvas
     app.forma          Regina's icon set (assets/icons, drawn by tools/make-icons.mjs)
     app.test.contract  the screens' tests, run headless on the Linux host
     tools/             make-icons.mjs, screenshots.sh
   crates/regina-app/ the app's state: the Backend seam, the mock, the regina-client
                      adapter, pairing, settings, themes (no UI, plain cargo test)
-  crates/regina-vt/  safe Rust wrapper over libghostty-vt: VT bytes in, a grid out
-  crates/regina-client/  the herdr-core client (QUIC, TCP fallback, pairing, the polled port)
   regina/net.contract    the network's shapes (hosts, workspaces, sessions, replies)
+  crates/regina-vt/  libghostty-vt's render state over the shared ghostty-vt binding: VT bytes in, a grid out
+  crates/regina-frame/     the frame the canvas draws, its codec, canvas messages, themes, gestures (no libghostty)
+  crates/regina-terminal/  one attached terminal: stream in, frame out, keys/touches/pastes back, echo prediction
+  crates/regina-render/    a frame as quads over a glyph atlas, the WGSL shader, the same picture on the CPU
+  crates/regina-client/  the herdr-core client (QUIC, TCP fallback, pairing, the polled port)
   patches/           the patch that lets ghostty's build target iOS from Linux
   EXACT_SDK_PIN      the expo/exact commit every build uses
   DESIGN.md          the UI spec for phase 1 on
@@ -33,8 +44,16 @@ Phase 0 changed nothing under `app/` or `core/`. Phase 1's transport adds to
 core: the shared wire-format crate `core/crates/regina-wire` (herdr-core
 re-exports it, the protocol is unchanged), a stateless `pair` command that
 prints what is already configured, and a QUIC close when the core stops. No
-API method, auth path or state file is added. The desktop app is
-untouched.
+API method, auth path or state file is added, and the transport leaves the
+desktop app untouched.
+
+Phase 1's terminal lane shares more with the desktop and the core, outside
+`mobile/`: `core/crates/ghostty-vt` (the one libghostty-vt binding; its
+`prebuilt` feature links `mobile/libs`), `app/crates/echo-predict` (crate
+`regina-echo`, the desktop's echo prediction, moved there unchanged) and the
+desktop's fonts in `app/assets/fonts`. Without the `prebuilt` feature the
+desktop app and the daemon build exactly as before, and the desktop's whole
+test suite passes unchanged (see [The terminal](#the-terminal), "Tests").
 
 ## Architecture
 
@@ -130,8 +149,8 @@ from its docs and sources (`docs/reference.md` "Rust data sources",
 
 | Way | Language | Hosts | Fit for the terminal |
 |---|---|---|---|
-| Contract elements: a row of styled `text` runs per terminal row | Contract + Rust data | all | **Phase 0 uses this.** Exact, accessible, selectable; fine for a static grid. Likely too heavy for a 120x40 grid redrawn at typing speed (one text node per run). |
-| `canvas surface=terminal(...)` drawn by a **GPU module** (`gpu/` crate, `exact_gpu::Surface`, wgpu) | Rust | all | **Recommended for phase 1.** One renderer for iOS and Android in Rust, which can depend on `regina-vt` and a glyph atlas. Exact loads it after first pixel. |
+| Contract elements: a row of styled `text` runs per terminal row | Contract + Rust data | all | Phase 0 used this. Exact, accessible, selectable; fine for a static grid. Too heavy for a 120x40 grid redrawn at typing speed (one text node per run). |
+| `canvas surface=terminal(...)` drawn by a **GPU module** (`gpu/` crate, `exact_gpu::Surface`, wgpu) | Rust | all | **Phase 1 uses this** (`mobile/regina/gpu`). One renderer for iOS and Android in Rust, with a glyph atlas. Exact loads it after first pixel. |
 | `canvas` drawn by `app.ts`'s `draw` with the Canvas 2D API | TypeScript | all | Works, but it ships Hermes and moves every frame through JS. |
 | Access hatch on iOS: Swift in `modules/apple/*.swift` gets the node's `UIView` | Swift | iOS | Possible (CoreText drawing, link the xcframework), but iOS only. |
 | Access hatch on Android: Rust `exact_painted::Hatches` in `modules/android/`, drawing an overlay recording | Rust | Android | Android paints its own pixels, so there is no Android `View` to hand over; the hatch is Rust, not Kotlin. |
@@ -202,6 +221,18 @@ What the client does:
   UI loop binds to: many hosts, numbered requests answered as events,
   attach streams pumped off the UI thread, and a wake-up hint (topology or
   terminal) when events are waiting.
+
+The client carries no libghostty-vt of its own (regina-wire and
+regina-client link none). What attach and input need from the library is
+the terminal lane's one binding: phase 0's `regina-vt` wrapped only the
+render state, while snapshots and keys encoded the way the terminal's modes
+ask (Kitty keyboard, application cursor keys) need more of it.
+`core/crates/ghostty-vt` gained a `prebuilt` feature (link
+`mobile/libs/<target>/lib/libghostty-vt.a`, no Zig) and the calls a viewer
+needs, and `regina-vt` now wraps `ghostty_vt::Terminal`, declaring only the
+render-state calls that crate does not (no `links` of its own). The
+binding's 24 tests pass against the prebuilt `app/vendor/ghostty` library as
+well as against its own Zig build.
 
 ### Pairing: `rgn pair`
 
@@ -299,13 +330,16 @@ network (cellular handover, NAT rebinding), and anything on a device.
 
 ### Echo prediction
 
-`app/src/echo_predict.rs` (about 3,500 lines) is a pure state machine with no
-GPUI dependency (its own header says so). Phase 1 moves it into a crate both
-the desktop app and the mobile data crate depend on, so typing on a phone over
-a slow link predicts exactly as the desktop does. Its output is the predicted
-overlay on the input line, which the terminal renderer draws. Its inputs are
-more than keys and remote bytes, and the mobile client has to supply all of
-them:
+The desktop's `app/src/echo_predict.rs` and `terminal_input.rs` moved,
+unchanged, into `app/crates/echo-predict` (crate `regina-echo`); the desktop
+imports them under their old names (`use regina_echo as echo_predict`), so
+every desktop path is the same code, and the mobile terminal
+(`regina-terminal`) depends on the same crate: typing on a phone over a slow
+link predicts exactly as the desktop does. The predicted keys are cells of
+the frame like any other (`Attrs::PREDICTED`), plain text, underlined only
+with `echo_prediction_underline` (off by default, as on the desktop). Its
+inputs are more than keys and remote bytes, and the mobile terminal supplies
+all of them:
 
 - the wire's echo side channel: the `regina_echo` feature, `PTY_STATE`
   termios samples (`ICANON`/`ECHO`) and the input sequence ACK watermark
@@ -315,18 +349,188 @@ them:
   cursor visibility, scrollback view), which on mobile come from
   libghostty-vt through `regina-vt`.
 
-Its tests build a real terminal with the desktop's `crate::vt::Vt`, so they do
-not move "unchanged": the shared crate needs a VT dependency of its own (the
-shared binding above).
+Its 67 tests moved with it and run against the desktop's own libghostty-vt
+build (`ghostty-sys`, a dev-dependency) through a copy of the few `Vt` calls
+they read (`src/vt.rs`, with the desktop's `prediction_char` test beside it).
+The recorded bash sessions they replay moved to `regina_echo::recorded`, so
+the mobile terminal replays the same recordings. `just test` runs the crate.
+
+### The terminal
+
+The data crate (linked into the app) and the GPU module (a separate library
+Exact loads after first pixel) share no memory: they meet only through the
+plan. So the terminal is split along that line.
+
+```
+regina-client attach stream ──StreamEvent──▶ TerminalSession (data crate, regina-terminal)
+                                               │ libghostty-vt (regina-vt over ghostty-vt)
+                                               │ regina-echo Predictor, selection, history
+                                               ▼
+                          resource terminalFrame(key) ─ Frame::encode ─▶ canvas surface=terminal(frame, font, padding, focused)
+                                                                          │ (gpu/, regina-render: quads + atlas, wgpu)
+   send terminalMessage(key, msg) ◀── message=onCanvas ◀── Msg (taps, drags, pinch, size, hardware keys)
+   send terminalField / terminalKey / terminalAccessory / terminalPaste ◀── input field, accessory bar
+```
+
+- **Model** (`regina-terminal`, `TerminalSession`): fed the attach stream's
+  frames (`DATA`, `PTY_STATE`, `READY`/`HISTORY`/`HISTORY_END`, `CLOSE`, a
+  loss and a resume) through the `Link` trait regina-client's `Attachment`
+  covers. It follows the desktop's terminal: input sequenced (the
+  connection's own `INPUT_SEQ` numbers) and buffered across a loss, then
+  replayed; deferred history put above the scrollback by rebuilding the
+  terminal; viewer replies sent as `AUTOMATIC_INPUT` (the viewer answers as
+  the desktop's terminal does, `ghostty_vt::Terminal::viewer_mode`); a
+  resize tells the core (`RESIZE`, `FACTS` with the cell size); a
+  synchronized redraw (mode 2026) holds the frame from before it and
+  predicts nothing until it ends or 1 s passes, as the desktop's render
+  hold does.
+- **Frame** (`regina-frame`): every colour final (16, 256 and true colour,
+  the theme's palette, inverse, faint, concealed, selection, an optional
+  minimum contrast), every attribute (bold, italic, five underline styles
+  with their colour, strikethrough, overline, blink, wide and combining
+  characters, OSC 8 links and URLs found in the text), the cursor (block,
+  bar, underline, hollow when unfocused; DECSCUSR blink), the selection's
+  handles, the scroll position, the IME's composing text, the modes the
+  canvas needs. One versioned string (about 10 KB for a busy phone screen),
+  refused whole when malformed.
+- **Canvas** (`mobile/regina/gpu`, `regina-render`): JetBrains Mono (the
+  desktop's bundled font; bold is its weight axis, italic its own face),
+  the Nerd Font symbols, then the phone's colour emoji and CJK fonts, each
+  cluster rasterized once with swash into one RGBA atlas (growing to the
+  device's largest texture, at most 4096 x 4096, then starting over); box drawing and
+  block elements drawn as rectangles that fill the cell. One instanced draw
+  per frame; the atlas uploads only the rows that changed. It draws only
+  while something moves (a fling, a pinch, the scroll indicator fading, a
+  blinking cursor at 5 fps) and is `opaque`, so Android gives it a
+  `SurfaceView` of its own.
+- **Touch** (`regina-frame::gesture`): tap (a link opens, a program with the
+  mouse gets a click, else the keyboard), double tap a word, triple tap a
+  line, long press then drag to select, the selection's handles, one-finger
+  drag scrolls the scrollback smoothly (part-rows drawn from overscan rows)
+  with momentum, two fingers pinch the font (7 to 36 pt) or scroll; a
+  program that asked for the mouse gets drags, right clicks (long press)
+  and wheel notches instead, and a full-screen program without the mouse
+  gets arrow keys (alternate scroll), as on the desktop. Rotation and
+  layout changes re-fit the grid and tell the core.
+- **Keys** (`regina-terminal::keys`): every key goes through libghostty's
+  key encoder (application cursor keys, keypad mode, modifyOtherKeys, the
+  Kitty keyboard protocol with event reporting). The soft keyboard types
+  into a field holding a zero-width sentinel (`field.rs`): each edit becomes
+  keys (Backspace always has something to delete), an input method's
+  composition shows at the cursor and is sent whole on commit. Keys the
+  field hears with no text of their own (Enter, arrows, a chord) and a
+  hardware keyboard's keys on the canvas are sent as keys. The accessory
+  bar (Esc, Tab, sticky Ctrl and Alt: one tap for the next key, two to
+  lock; the arrows; `|` `/` `~` `-`; a `+` panel with Home/End/PgUp/PgDn,
+  Ins/Del, F1 to F12 and more symbols). Paste goes through libghostty's
+  paste encoder: bracketed when the program asked, control bytes made safe.
+- **Themes**: the desktop's presets (graphite, ink, moss, paper) and its
+  shipped atom-one-dark, checked against `app/src/settings.rs` and
+  `app/defaults/themes` by a test; graphite for a dark appearance and paper
+  for a light one, as the desktop picks.
+- **Which session a terminal is.** A terminal the screens' AppCore knows
+  (Demo Mode's, or a paired host's once the client is bound) is mirrored
+  (`data/src/lib.rs` `sync_terminal`, `terminal.rs` `mirror`): what the
+  canvas, the field and the accessory bar send is handed to AppCore
+  (`send_input`, `resize`), and AppCore's screen is painted back into the
+  session as VT (`screen_vt`: palette colours kept, control characters
+  dropped), before and after every terminal source. AppCore carries no
+  `PTY_STATE` yet, so echo prediction does not run on a mirrored terminal,
+  and the viewer's automatic replies are not passed on. Any other key opens
+  a local preview that echoes what is typed. A connection can still take a
+  key over with `attach`; nothing calls it yet. Joining regina-client's
+  attach stream to it is one adapter: `TermEvent` maps onto `StreamEvent`
+  one for one (`Output` to `Data`, `PtyState` through
+  `StreamEvent::pty_state`, `Suspended` to `Lost`, `Closed` to `Closed`, the
+  rest by name), its `Attachment` has `Link`'s required calls (input with
+  its sequence, automatic replies, resize, focus), and echo support is the
+  hello's `regina_echo` feature.
+
+**Performance** (`cargo bench --manifest-path mobile/crates/regina-render/Cargo.toml`,
+this build machine, a full-screen redraw of a screen with every cell
+written and the colour changing every few cells, median / 95th percentile
+in ms):
+
+| stage | 48x47 phone portrait | 96x22 landscape | 120x40 tablet |
+|---|---|---|---|
+| terminal frame (render state to `Frame`) | 0.39 / 0.57 | 0.45 / 0.52 | 1.13 / 4.02 |
+| frame encode + decode | 0.16 / 0.25 | 0.19 / 0.23 | 0.49 / 0.58 |
+| quads, warm atlas | 0.13 / 0.18 | 0.13 / 0.16 | 0.32 / 2.33 |
+
+About 0.7 ms of CPU work per phone redraw here, before the GPU's one draw
+call; a mid phone's cores are a few times slower, which leaves a 16 ms frame
+well clear. The GPU's own time was not measured (no GPU on this machine,
+no device): measure it on a phone with Exact's `exactCanvasPerformance`.
+
+**Tests** (`mobile/tests/run.sh terminal render echo gpu contract`):
+
+- recorded bash sessions (the desktop's, `regina_echo::recorded`) replayed
+  through a whole `TerminalSession`: every key pressed as the phone presses
+  it sends exactly the recorded bytes, and every key drawn early is exactly
+  what bash then drew;
+- prediction safety: a password prompt (`ICANON` without `ECHO`) never
+  shows a key, a wrong prediction rolls back to what the remote drew,
+  unacknowledged keys are dropped at their deadline, a lost line drops
+  everything and buffers input for the resume, an old core never predicts,
+  an input method's commit is not predicted (as on the desktop);
+- input encoding tables through the real encoders (legacy, application
+  cursor, Kitty, the soft keyboard, sticky modifiers, bracketed paste, SGR
+  and X10 mouse, alternate scroll), the `GhosttyKey` table against the
+  library's own type manifest;
+- the frame's colours and attributes from real VT, scrollback, selection
+  and its text, deferred history, resize, themes;
+- golden images (`regina-render/tests/golden`): screens drawn headless by
+  the CPU compositor, which uses the GPU shader's formulas; the shader is
+  validated by wgpu's own naga (`gpu/tests/parity.rs`), and compared with the
+  compositor pixel for pixel on a machine that has a GPU adapter (this one
+  has none, so that test skips, saying so);
+- mutation checks: 28 mutations of the terminal, frame and renderer code;
+  every one fails a test but one equivalent mutant (prediction requested for
+  input the predictor refuses on its own anyway);
+- the desktop: the whole app suite before and after the extraction (749
+  passed in `herdr-app` before; 682 in `herdr-app` and 68 in `regina-echo`
+  after, the 67 moved and the copied `prediction_char` test; every other
+  suite identical).
+
+**Builds** (`scripts/mobile/build-native android` and `ios`, unsigned): the
+APK carries `lib/arm64-v8a/libregina_gpu.so` (the GPU module: the shader
+and the bundled font in it) beside `libexactcanvas.so` (the data crate:
+the terminal sources, the preview, libghostty-vt's render state); the IPA's
+`Regina` executable (Mach-O arm64) carries the data crate and
+`Frameworks/ExactGpu.framework` the GPU module.
+
+**Exact modules checked.** For drawing: Contract text runs (phase 0),
+Canvas 2D (`draw` in `app.ts`: needs Hermes), access hatches (one platform
+each), and GPU modules, used here (`exact-gpu` 0.4: `Surface`, `wants_input`
+with `InputEvent` pointers, wheels, keys and messages, `messages()` to the
+canvas's `message=` action, `published()` for `exactSurface`, `set_waker`,
+`max_fps` and `opaque` for power, `fixture` for headless tests). For text:
+Exact's text stack is parley, fontique and swash; the canvas uses swash
+directly (the same version, `=0.2.10`, from Exact's lock) because a
+terminal needs per-cell glyphs, not paragraph layout. Fonts come from the
+desktop's bundled files, not Exact's `fonts/` asset delivery, so the canvas
+draws its first frame without waiting for an asset. For input: Contract's
+`input` with `input=` (`InputEvent.isComposing`), `key=` (`KeyboardEvent`),
+`paste=` (`ClipboardEvent`), `copyText`, `openURL`, popovers for the `+`
+panel, `mutation ... queue refreshes` so no keystroke is dropped. Safe
+areas: `var(--exact-safe-area-inset-*)`.
+
+**Not verified here:** anything on a device, emulator or simulator; the
+shader running on a GPU (validated, not executed); colour emoji from the
+phones' own fonts (Noto Color Emoji is tested on this machine; Apple Color
+Emoji's `sbix` path is swash's and untested); the soft keyboards' real
+event sequences (the field logic is tested against the sequences Exact
+documents).
 
 ### Open risks
 
-- **Rendering cost** of the Contract-element grid (phase 1 moves to a GPU module).
 - **QUIC from an Exact app**: the data crate owns its sockets (above); a
   phone that suspends the app also suspends them, and the client reconnects
   and resumes when it runs again. Background keepalive is not attempted.
-- **Keyboard:** the accessory bar and modifier keys need Exact's key events
-  to carry Ctrl/Esc/arrows from a soft keyboard; unproven on device.
+- **Keyboard:** soft keyboards differ in what they send (key events or text
+  edits); both paths are handled, but only tested on this machine. The
+  accessory bar and modifier keys also need Exact's key events to carry
+  Ctrl/Esc/arrows from a soft keyboard; unproven on device.
 - **Exact is pre-1.0** and changes daily; every bump of `EXACT_SDK_PIN` needs a
   rebuild and a look at the diff.
 - **The iOS cross-build patch** touches ghostty's build files; a ghostty
@@ -412,10 +616,10 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
 | haptics | `haptic("selection" \| "success" \| "impact-light")`, each behind its setting | `-exact-press-haptic` |
 | theming | `setScheme` (Interface: Auto, Light, Dark), `app.forma` icons and one token, `color-scheme="dark"` on the terminal and switcher | forma axes (no app-defined modes) |
 | notifications | `@exact/notifications` (`showNotification`, `requestNotificationPermission`, `notificationStatus`) | `@exact/push` (needs the core to send pushes), `setAppBadge` |
-| clipboard, share | `copyText` (Copy All), `share` (screen text, the diagnostics file) | `@exact/clipboard`'s `writeText`/`readText`: data code only (`app.ts`), and this app has none; paste is the field's own |
+| clipboard, share | `copyText` (Copy All, the canvas's selection), `share` (screen text, the diagnostics file) | `@exact/clipboard`'s `writeText`/`readText`: data code only (`app.ts`), and this app has none; paste is the field's own |
 | deep links | `host.*.urlSchemes: ["regina"]`, a `/pair` route | `protocol_handlers` (needs an `/open` route) |
 | copy, permissions | `strings/en.json` purpose strings for `device.camera`, `device.notifications` | |
-| terminal drawing | the slot in `terminal.contract` | a GPU module: Lane B's |
+| terminal drawing | `terminal.contract`: the GPU module (`gpu/`, Lane B's canvas) on a phone, text rows where no frame is drawn | Contract text runs alone (no selection, scrollback or prediction overlay) |
 
 ### Integration points
 
@@ -442,17 +646,27 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   drops the other. `Remote` (`regina_client::Client`) does map field for
   field, but its calls block for up to their timeout.
 - **The terminal canvas (Lane B).** `regina/terminal.contract`'s
-  `TerminalCanvas` is the slot: its props (terminal key, styled lines,
-  colours, cursor, font family, size, line height, cursor shape and blink,
-  echo prediction and its underline) are the interface the terminal screen
-  and the theme preview use. The body draws the lines as text until Lane B's
-  canvas replaces it; the accessory bar's keys go through `regina_app::keys`
-  until its input encoder follows the terminal's modes.
+  `TerminalCanvas` keeps the props the terminal screen and the theme preview
+  use (terminal key, styled lines, colours, cursor, font family, size, line
+  height, cursor shape and blink, echo prediction and its underline) and
+  adds `frame` and `onMessage`: with a frame (`terminalFrame(termKey, now)`,
+  answered on a phone and asked again on every tick) it is the GPU canvas,
+  without one (the theme preview, the headless Linux host, the bake) the
+  text rows. The input field, the accessory bar, Paste and Copy (the
+  selection) go to `terminalField`, `terminalKey`, `terminalAccessory`,
+  `terminalPaste`; Ctrl follows "Ctrl Releases After One Key" and the
+  field's Alt "Option Sends Alt". The data crate's `sendText` and `sendKey`
+  (through `regina_app::keys`) still answer, and no screen sends them. Not
+  joined yet: the canvas's theme is regina-terminal's (graphite by default),
+  not Settings › Themes; the font family, cursor shape and blink, and the
+  echo prediction settings do not reach the session (`terminal::set_settings`
+  is there for them).
 
 ### Tests and screenshots
 
 `mobile/tests/run.sh app` runs regina-app's unit and scenario tests (plain
-`cargo test`); `contract` compiles the view and runs the data crate's tests;
+`cargo test`); `contract` compiles the view and runs the data crate's tests
+(the screens', the terminal canvas's and net.rs's); `gpu` the GPU module's;
 `screens` builds the Linux host, runs `app.test.contract` on it headless
 (every screen and flow, Demo Mode) and writes 34 screenshots (17 screens,
 light and dark) to `regina/.exact/shots` with `regina/tools/screenshots.sh`.
