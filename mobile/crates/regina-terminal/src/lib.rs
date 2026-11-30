@@ -20,6 +20,6 @@ pub mod selection;
 mod session;
 pub mod urls;
 
-pub use link::{Link, RecordingLink, Sent, StreamEvent};
+pub use link::{Link, LinkDown, RecordingLink, Sent, StreamEvent};
 pub use regina_frame;
 pub use session::{Changed, MAX_SELECTION_TEXT, Settings, TerminalSession};

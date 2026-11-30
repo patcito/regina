@@ -246,8 +246,8 @@ fn hardware_keys_from_the_canvas_track_modifiers() {
 fn an_old_core_gets_plain_data_and_no_sequence() {
     let mut s = session(false);
     s.text("ab", Instant::now());
-    assert_eq!(s.link().sent, vec![Sent::Input(None, b"a".to_vec()), Sent::Input(None, b"b".to_vec())]);
+    assert_eq!(s.link().sent, vec![Sent::Input(0, b"a".to_vec()), Sent::Input(0, b"b".to_vec())]);
     let mut s = session(true);
     s.text("ab", Instant::now());
-    assert_eq!(s.link().sent, vec![Sent::Input(Some(1), b"a".to_vec()), Sent::Input(Some(2), b"b".to_vec())]);
+    assert_eq!(s.link().sent, vec![Sent::Input(1, b"a".to_vec()), Sent::Input(2, b"b".to_vec())]);
 }

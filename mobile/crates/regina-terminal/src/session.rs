@@ -20,7 +20,7 @@ use regina_vt::{Cell, CursorShape as VtShape, ScrollTo, Underline, Width};
 use crate::field::{Edit, Field};
 use crate::history::{self, HistoryLoad};
 use crate::keys::{self, Accessory, Sticky};
-use crate::link::{Link, StreamEvent};
+use crate::link::{Link, LinkDown, StreamEvent};
 use crate::selection::{Point, Selection};
 use crate::urls;
 
@@ -138,6 +138,7 @@ impl<L: Link> TerminalSession<L> {
     /// prediction is enabled when the core supports it (desktop: `attach`).
     fn start_attachment(&mut self) {
         self.input.new_attachment();
+        self.link.new_attachment();
         let predict = self.settings.echo_prediction && self.link.supports_echo();
         self.predictor.attach(predict);
         if !self.link.supports_complete() {
@@ -280,6 +281,14 @@ impl<L: Link> TerminalSession<L> {
                 self.history.get_or_insert_with(HistoryLoad::default).add(lines, cols, vt);
             }
             StreamEvent::HistoryEnd { .. } => self.history.get_or_insert_with(HistoryLoad::default).done = true,
+            StreamEvent::Resized { cols, rows } => {
+                // Another viewer sized it (this one observes): follow, without telling the core.
+                let cell = self.cell_px;
+                self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
+                self.predictor.invalidate();
+                self.selection = None;
+                changed = self.bump();
+            }
             StreamEvent::Closed(reason) => {
                 self.attached = false;
                 self.predictor.line_lost();
@@ -374,9 +383,16 @@ impl<L: Link> TerminalSession<L> {
             self.term.scroll(ScrollTo::Bottom);
             changed = self.bump();
         }
-        if self.link.supports_echo() {
-            let seq = self.input.sequence();
-            self.link.send_input(Some(seq), bytes);
+        let seq = match self.link.send_input(bytes) {
+            Ok(seq) => seq,
+            Err(LinkDown) => {
+                // The line went down before the stream said so: keep it for the resume.
+                self.input.buffer(bytes);
+                return changed;
+            }
+        };
+        // A sequenced key (a core with regina_echo) is what prediction reconciles.
+        if seq > 0 {
             if predict && self.predictor.is_enabled() {
                 let ctx = self.predict_context();
                 let TerminalSession { predictor, term, .. } = self;
@@ -384,8 +400,6 @@ impl<L: Link> TerminalSession<L> {
             } else {
                 self.predictor.on_unpredicted_input(seq, bytes);
             }
-        } else {
-            self.link.send_input(None, bytes);
         }
         if let Some((dir, generation)) = self.predictor.listing_wanted() {
             self.link.request_listing(&dir, generation);
@@ -405,12 +419,10 @@ impl<L: Link> TerminalSession<L> {
         }
         let showing = self.predictor.is_showing();
         self.predictor.invalidate();
-        if self.link.supports_echo() {
-            let seq = self.input.sequence();
-            self.link.send_input(Some(seq), bytes);
+        if let Ok(seq) = self.link.send_input(bytes)
+            && seq > 0
+        {
             self.predictor.on_unpredicted_input(seq, bytes);
-        } else {
-            self.link.send_input(None, bytes);
         }
         if showing { self.bump() } else { Changed::default() }
     }

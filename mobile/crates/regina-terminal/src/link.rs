@@ -1,12 +1,16 @@
 //! The seam between a terminal and its connection.
 //!
-//! `regina-client` (Lane A) owns the connection: QUIC or TCP+TLS to a
-//! herdr-core, the hello, attaching to a terminal. An attachment delivers
-//! [`StreamEvent`]s, the frames of `core/crates/herdr-core/src/wire.rs` on
-//! the attach channel, decoded; and takes what the terminal sends back
-//! through [`Link`]. A [`TerminalSession`](crate::TerminalSession) needs
-//! nothing else, so it runs against [`RecordingLink`] in the tests and in
-//! the app before a host is paired.
+//! `regina-client` owns the connection: QUIC or TCP+TLS to a herdr-core, the
+//! hello, attaching to a terminal. An attachment delivers [`StreamEvent`]s,
+//! the frames of `core/crates/herdr-core/src/wire.rs` on the attach channel
+//! decoded (regina-client's `TermEvent` maps onto them one for one, see
+//! [`StreamEvent::pty_state`]), and takes what the terminal sends back
+//! through [`Link`], which `regina_client::Attachment` covers: its
+//! `send_input` numbers human input itself and answers the sequence, which
+//! is what [`Link::send_input`] answers here. A
+//! [`TerminalSession`](crate::TerminalSession) needs nothing else, so it
+//! runs against [`RecordingLink`] in the tests and in the app before a host
+//! is paired.
 
 /// One frame the core sent on an attach channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,25 +47,44 @@ pub enum StreamEvent {
         /// Lines sent in all.
         lines: u32,
     },
+    /// The terminal's grid changed size (an observer told of it).
+    Resized {
+        /// Columns.
+        cols: u16,
+        /// Rows.
+        rows: u16,
+    },
     /// `CLOSE`: the terminal is gone (its program ended, it was closed); the
     /// core's reason.
     Closed(String),
     /// The connection dropped; the client is reconnecting. Input is buffered.
     Lost,
-    /// The client re-attached after a loss: the core repaints from scratch.
+    /// The client re-attached after a loss: the core repaints from scratch and
+    /// input sequence numbers restart at 1.
     Resumed,
 }
+
+impl StreamEvent {
+    /// A `PTY_STATE` from regina-client's decoded form.
+    pub fn pty_state(echo: bool, icanon: bool, ack_seq: u64) -> StreamEvent {
+        let flags = (echo as u8) * regina_echo::FLAG_ECHO | (icanon as u8) * regina_echo::FLAG_ICANON;
+        StreamEvent::PtyState { flags, ack_seq }
+    }
+}
+
+/// The attachment cannot take input now (reconnecting, detached, ended).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkDown;
 
 /// What an attachment takes from the terminal.
 pub trait Link {
     /// The core sends `PTY_STATE` and takes `INPUT_SEQ` (the `regina_echo`
     /// hello feature, herdr-core 0.1.26 and later): echo prediction may run.
     fn supports_echo(&self) -> bool;
-    /// The core answers `terminal.complete` (Tab prediction's listings).
-    fn supports_complete(&self) -> bool;
-    /// Human input: `INPUT_SEQ` with `seq` when the core supports it (`Some`),
-    /// else plain `DATA`.
-    fn send_input(&mut self, seq: Option<u64>, bytes: &[u8]);
+    /// Human input. Answers the sequence number it went with (`INPUT_SEQ`,
+    /// counting from 1 on each attachment), or 0 when it went as plain `DATA`
+    /// (a core without `regina_echo`).
+    fn send_input(&mut self, bytes: &[u8]) -> Result<u64, LinkDown>;
     /// `AUTOMATIC_INPUT`: replies the terminal makes for the program (cursor
     /// position, device attributes), which are not human activity.
     fn send_automatic(&mut self, bytes: &[u8]);
@@ -69,21 +92,29 @@ pub trait Link {
     fn resize(&mut self, cols: u16, rows: u16);
     /// `FOCUS`.
     fn focus(&mut self, focused: bool);
-    /// `FACTS`: the viewer's colours and cell size, as JSON.
-    fn facts(&mut self, facts: &serde_json::Value);
-    /// `CREDIT`: this many bytes of output were consumed.
-    fn credit(&mut self, bytes: usize);
+    /// The core answers `terminal.complete` (Tab prediction's listings).
+    fn supports_complete(&self) -> bool {
+        false
+    }
+    /// `FACTS`: the viewer's colours and cell size, as JSON (the desktop's
+    /// `{"fg","bg","cursor","cell":[w,h]}`).
+    fn facts(&mut self, _facts: &serde_json::Value) {}
+    /// `CREDIT`: this many bytes of output were consumed. regina-client
+    /// credits as events are taken, so its link does nothing here.
+    fn credit(&mut self, _bytes: usize) {}
     /// Ask `terminal.complete` for `dir` (a Tab prediction's listing); the
     /// answer comes back through [`TerminalSession::listing`](crate::TerminalSession::listing)
     /// with the same `generation`.
-    fn request_listing(&mut self, dir: &str, generation: u64);
+    fn request_listing(&mut self, _dir: &str, _generation: u64) {}
+    /// A new attachment began (after [`StreamEvent::Resumed`]).
+    fn new_attachment(&mut self) {}
 }
 
 /// Everything a [`RecordingLink`] was asked to send, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sent {
-    /// [`Link::send_input`].
-    Input(Option<u64>, Vec<u8>),
+    /// [`Link::send_input`]: the sequence it went with (0: plain DATA), and the bytes.
+    Input(u64, Vec<u8>),
     /// [`Link::send_automatic`].
     Automatic(Vec<u8>),
     /// [`Link::resize`].
@@ -99,21 +130,24 @@ pub enum Sent {
 }
 
 /// A [`Link`] that keeps what it is given: the tests' connection, and the
-/// app's before a host is paired.
+/// app's before a host is paired. It numbers input as regina-client does.
 #[derive(Clone, Debug, Default)]
 pub struct RecordingLink {
     /// The core has `regina_echo`.
     pub echo: bool,
     /// The core has `terminal.complete`.
     pub complete: bool,
+    /// Input is refused (the line is down).
+    pub down: bool,
     /// What was sent.
     pub sent: Vec<Sent>,
+    next_seq: u64,
 }
 
 impl RecordingLink {
     /// A link to a core with (`true`) or without `regina_echo` and `terminal.complete`.
     pub fn new(modern: bool) -> RecordingLink {
-        RecordingLink { echo: modern, complete: modern, sent: Vec::new() }
+        RecordingLink { echo: modern, complete: modern, down: false, sent: Vec::new(), next_seq: 1 }
     }
 
     /// The human input sent, joined.
@@ -139,11 +173,19 @@ impl Link for RecordingLink {
     fn supports_echo(&self) -> bool {
         self.echo
     }
-    fn supports_complete(&self) -> bool {
-        self.complete
-    }
-    fn send_input(&mut self, seq: Option<u64>, bytes: &[u8]) {
+    fn send_input(&mut self, bytes: &[u8]) -> Result<u64, LinkDown> {
+        if self.down {
+            return Err(LinkDown);
+        }
+        let seq = if self.echo {
+            let s = self.next_seq.max(1);
+            self.next_seq = s + 1;
+            s
+        } else {
+            0
+        };
         self.sent.push(Sent::Input(seq, bytes.to_vec()));
+        Ok(seq)
     }
     fn send_automatic(&mut self, bytes: &[u8]) {
         self.sent.push(Sent::Automatic(bytes.to_vec()));
@@ -154,6 +196,9 @@ impl Link for RecordingLink {
     fn focus(&mut self, focused: bool) {
         self.sent.push(Sent::Focus(focused));
     }
+    fn supports_complete(&self) -> bool {
+        self.complete
+    }
     fn facts(&mut self, facts: &serde_json::Value) {
         self.sent.push(Sent::Facts(facts.clone()));
     }
@@ -162,5 +207,8 @@ impl Link for RecordingLink {
     }
     fn request_listing(&mut self, dir: &str, generation: u64) {
         self.sent.push(Sent::Listing(dir.to_string(), generation));
+    }
+    fn new_attachment(&mut self) {
+        self.next_seq = 1;
     }
 }

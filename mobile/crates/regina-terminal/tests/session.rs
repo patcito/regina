@@ -96,7 +96,7 @@ fn replay(start: &[u8], steps: &[(&[u8], &[u8])], listing: impl Fn(&str) -> Opti
         let mut input: Vec<u8> = Vec::new();
         for item in &sent {
             match item {
-                Sent::Input(Some(n), b) => {
+                Sent::Input(n, b) if *n > 0 => {
                     assert_eq!(*n, seq, "step {i}: sequence");
                     input.extend(b);
                 }
@@ -249,7 +249,7 @@ fn lost_acks_and_a_lost_line_drop_what_was_predicted() {
     s.ingest(StreamEvent::Resumed, t0);
     assert!(!s.offline());
     let sent = s.link_mut().take();
-    assert!(sent.contains(&Sent::Input(Some(1), b"ls".to_vec())), "buffered input goes first after resuming, renumbered: {sent:?}");
+    assert!(sent.contains(&Sent::Input(1, b"ls".to_vec())), "buffered input goes first after resuming, renumbered: {sent:?}");
     assert!(sent.iter().any(|x| matches!(x, Sent::Resize(80, 24))), "the core hears the size again");
 }
 
