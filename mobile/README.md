@@ -917,7 +917,16 @@ DRM/KMS console), not in an X11 window. The terminal canvas is a wgpu surface,
 so the machine needs a Vulkan driver (Mesa's `vulkan-swrast` makes a plain VM
 work); without one the terminal area stays blank (Exact reports `no suitable
 graphics adapter`). The package carries `libregina_gpu.so` beside the host,
-where Exact looks for it. Exact has no Linux release profile: the binary is
+where Exact looks for it, byte for byte: the host opens a module only when its
+sha256 is the one baked into the host (`GPU module ...: digest mismatch`
+otherwise), so the packager never strips it and refuses one the host does not
+name. Exact's Linux window also draws the GPU canvases only with
+`EXACT_GPU_RENDER=1` (its Windows window sets it itself): the `regina` launcher
+sets it, and so does the data crate for a run that did not come through the
+launcher. The files the app names by path (the logo) are read from an
+`assets/` folder, `EXACT_ASSETS` (the current directory otherwise): the
+package ships `bin/assets` and the launcher points `EXACT_ASSETS` at it. 0.1.32
+had none of the three, and drew a blank terminal and no logo. Exact has no Linux release profile: the binary is
 its `host-dev` build (optimized, development update trust), and the secret
 store is a `0600` file. Windows is "early" in Exact and has no `--variant`
 builds. Nothing here signs or uploads anything.
