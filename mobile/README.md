@@ -99,6 +99,8 @@ app draws (`app/crates/ghostty-sys`). It is built by Zig from the
    | `android-x86_64` | `x86_64-linux-android.29` | `x86_64-linux-android` | the emulator |
    | `ios-arm64` | `aarch64-ios` | `aarch64-apple-ios` | iPhone, iPad |
    | `ios-sim-arm64` | `aarch64-ios-simulator` | `aarch64-apple-ios-sim` | the simulator on Apple silicon |
+   | `macos-arm64` | `aarch64-macos` | `aarch64-apple-darwin` | the Mac app, Apple silicon |
+   | `macos-x86_64` | `x86_64-macos` | `x86_64-apple-darwin` | the Mac app, Intel |
    | `host` | `x86_64-linux-gnu` | `x86_64-unknown-linux-gnu` | the build-time bake and the tests |
 
    An x86_64 iOS simulator slice is not built: it only serves Intel Macs, and
@@ -118,7 +120,12 @@ app draws (`app/crates/ghostty-sys`). It is built by Zig from the
    `src/build/GhosttyLibVt.zig` adds the SDK paths for any Apple target rather
    than only when the build machine is a Mac.
 
-   One more iOS-only step: the archive bundles Zig's compiler_rt, which on
+   The macOS targets need none of this: Zig bundles the macOS headers, so
+   they build with no Apple SDK, and from the **unpatched** submodule
+   (`mobile/.build/ghostty-src-pristine`; the iOS patch makes Zig look for a
+   libSystem that is not there). The memset step below applies to them too.
+
+   One more Mach-O step: the archive bundles Zig's compiler_rt, which on
    Mach-O defines `memset` strongly next to ghostty's own fast `memset`
    (`src/quirks_memset.zig`; on ELF compiler_rt's is weak). The iOS app link
    loads every member and stopped on `ld64.lld: error: duplicate symbol:
@@ -813,18 +820,20 @@ notifications, the keychain and keystore, haptics, UIKit's and Material's
 own drawing of these controls); the iOS and Android builds are checked by
 building them and reading their contents.
 
-## Desktop: the same app on Exact's Linux and Windows hosts
+## Desktop: the same app on Exact's Linux, Windows and macOS hosts
 
 The Exact app in `mobile/regina` also builds for Exact's desktop hosts (a
 second client beside the GPUI desktop app in `app/`, which it does not
 replace). Same screens, same terminal canvas, same data crate: the host is
-chosen by the command (`bun exact.mjs linux`, `bun exact.mjs windows`), and
+chosen by the command (`bun exact.mjs linux`, `bun exact.mjs windows`, and
+for the Mac `scripts/mobile/package-macos`, below), and
 the few differences are decided at run time from `page.platform` (the view's
 `desktop`) or from the input the host sends.
 
 | Host | State | How |
 |---|---|---|
 | Linux | **works, packaged** | `scripts/mobile/package-linux` builds Exact's Linux host and writes `regina-exact-linux-<sha8>.tar.gz` (+ `.sha256`, + a PKGBUILD with the real sum) to `~/apk-outbox` |
+| macOS | **cross-built here, packaged, not launched** | `scripts/mobile/package-macos` builds Exact's native AppKit host on Linux with the Apple cross SDK and writes `regina-exact-macos-<sha8>.tar.gz` (Apple silicon; `--arch x86_64` for Intel) to `~/apk-outbox`. Ad hoc signed, **not notarized**: see "The Mac app" below |
 | Windows | code paths in; **not built or run here** | `host.windows` in `app.json` (Cargo.lock has its crates). `bun exact.mjs windows` needs Windows with the MSVC toolchain and Zig (libghostty-vt is built from `core/vendor/ghostty` there, see `core/crates/ghostty-vt/build.rs`). From Linux only the pure crates type-check for `x86_64-pc-windows-msvc` (`regina-frame`, `-render`, `-terminal` against a Zig-built `ghostty-vt-static.lib`, `-app`); `regina-client` stops at `ring`'s C build (no MSVC CRT headers or `lib.exe`), which Exact itself reports for its own cross-builds |
 | Android phones, tablets, Chromebooks | existing build | the mouse, wheel, Ctrl+Shift+C/V, Ctrl+V and a Desktop layout (Settings › Interface) work the same; not run on a device here |
 
@@ -886,6 +895,81 @@ headless. A drive gets the text rows for the terminal; with
 screenshotted against a scratch herdr-core (`herdr-core pair --host 127.0.0.1`
 for the link). The agent's `type` replaces the field's whole value, so only its
 first line of typing in a session lands whole.
+
+### The Mac app
+
+Exact's macOS host is a native AppKit app (Swift, `ExactMac`) around the same
+Rust data crate and the same wgpu terminal canvas (`libregina_gpu.dylib`, Metal
+underneath). `app.json` declares `host.macos` (a 1100x720 first window,
+minimum 480x360, macOS 14) and `deploy.store.macos: "0"` (no update stream:
+what is built is what runs).
+
+**It builds on this Linux machine.** Exact's own `bun exact.mjs mac` refuses
+to run off a Mac, but the pipeline under it does not need one once the Apple
+cross SDK is there (the same `darwin.artifactbundle` the iOS build uses, from
+`EXACT_APPLE_SDK`): the Rust crates link through `ld64.lld` against the
+SDK's stubs, SwiftPM builds `ExactMac` for `macosx`, `rcodesign` signs ad hoc.
+Three small things in Exact assume a Mac, and
+`mobile/patches/exact/0001-macos-cross-from-linux.patch` supplies them (the
+pin in `EXACT_SDK_PIN` does not move; `scripts/mobile/fetch-exact` applies the
+patch to the checkout, once, on Linux only): the Mac target is the build
+machine's own architecture there (`rustc -vV`), the app icon comes from
+`iconutil`, and the signature check calls `codesign --verify`. The patch gives
+the first the Mac triple (`EXACT_MAC_TARGET`, default `aarch64-apple-darwin`)
+and the other two portable stand-ins (an `.icns` writer; `rcodesign
+print-signature-info`, since `rcodesign verify` documents itself as
+unreliable).
+
+```sh
+scripts/mobile/fetch-exact                      # SDK at the pin, plus the patch
+rustup target add --toolchain 1.99.1 aarch64-apple-darwin x86_64-apple-darwin   # not under safewrap
+scripts/mobile/package-macos                    # Apple silicon -> ~/apk-outbox/regina-exact-macos-<sha8>.tar.gz
+scripts/mobile/package-macos --arch x86_64      # Intel Macs     -> regina-exact-macos-x86_64-<sha8>.tar.gz
+```
+
+`package-macos` builds the libraries (`macos-<arch>` and `host`), runs
+`host/apple/build.mjs --distribution --unsigned` (Exact's "Mac signing input"
+build: production trust, an ad hoc signed `.app` that keeps the baked receipt),
+checks the bundle (Mach-O of the right architecture, `LC_BUILD_VERSION`
+macOS 14, every dylib, the GPU module, the icon, the signatures) and packs
+`Regina.app` with a README into the tarball. The `.app` is about 35 MB.
+Nothing is signed with a credential and nothing is uploaded.
+
+**What was and was not checked.** The build completes and the bundle verifies
+structurally. Nobody launched it: this machine has no macOS, so there is no
+screenshot of the Mac window, no Keychain write and no keyboard run. What the
+Mac will do with the terminal canvas follows the Linux-host runs (same
+crates), and the Cmd shortcuts below are unit-tested, not driven.
+
+**Opening it.** The app is ad hoc signed and not notarized (that needs a
+Developer ID certificate and an Apple notary account, which this repository
+does not hold and never will), so Gatekeeper refuses the first launch of a
+downloaded copy. Right-click (Control-click) `Regina.app`, choose Open and
+confirm; or, in Terminal, `xattr -dr com.apple.quarantine /Applications/Regina.app`;
+on macOS 15 and later, System Settings, Privacy & Security, Open Anyway after
+the first blocked launch. A Developer ID build is `requiresResigning`: Exact's
+documented path is to take the same `.app`, embed the profile, sign it inside
+out with the hardened runtime and notarize it (`docs/reference.md`, "a native
+Mac app for a separate Developer ID signer"); that is for whoever holds the
+certificate.
+
+What differs from the other desktops:
+
+- **Keys**: Cmd+C copies the selection and Cmd+V pastes (plain Ctrl+C and
+  Ctrl+V stay the program's), Cmd+plus, Cmd+minus and Cmd+0 change the font
+  (Cmd+Shift+= works for the plus key), Cmd+click opens a link. Option sends
+  Alt (Settings, Keyboard). Exact's macOS host has the paste event and
+  `copyText`, so the data crate does not shell out to a clipboard tool there.
+- **Mouse and trackpad**: a mouse pointer selects as on the other desktops;
+  two-finger scrolling arrives as wheel events and scrolls the scrollback; a
+  trackpad pinch arrives as Ctrl+wheel and changes the font.
+- **Window**: resizing re-fits the grid and tells the core, and a wide window
+  shows the session list beside the terminal (the desktop layout, chosen from
+  `page.platform == "macos"`).
+- **Pairing and secrets**: paste the `regina://pair?...` link `rgn pair`
+  prints (no camera button on a desktop layout). The paired hosts' tokens and
+  pins are one secret, `regina-hosts`, kept by Exact's own secret store, which
+  on macOS is the Keychain.
 
 ## Phase plan
 

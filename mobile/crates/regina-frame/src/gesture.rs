@@ -88,6 +88,9 @@ pub struct Gesture {
     state: State,
     /// Points scrolled not yet sent as whole rows (positive: content moved down).
     pending: f32,
+    /// Points a wheel moved not yet sent as whole rows (positive: down). A
+    /// macOS trackpad sends many small pixel deltas; they add up here.
+    wheeled: f32,
     /// Recent one-finger samples (time, y) for the fling's speed.
     samples: Vec<(f64, f32)>,
     /// The fling's speed in points per second, and when it was last advanced.
@@ -128,6 +131,7 @@ impl Gesture {
         Gesture {
             state: State::Idle,
             pending: 0.0,
+            wheeled: 0.0,
             samples: Vec::new(),
             fling: None,
             taps: Vec::new(),
@@ -167,6 +171,7 @@ impl Gesture {
         self.fling = None;
         self.zoom = None;
         self.pending = 0.0;
+        self.wheeled = 0.0;
         out
     }
 
@@ -439,8 +444,11 @@ impl Gesture {
                 }
             }
             (State::Click { cell, .. }, Phase::Up) => {
+                // Ctrl+click opens a link, as in a desktop terminal; on a Mac
+                // Ctrl+click is the secondary click, so Command (Exact's SUPER,
+                // from the host's Cmd) opens it too.
                 match (view.link_at)(cell.0, cell.1) {
-                    Some(uri) if held & modbits::CTRL != 0 => out.push(Msg::Open(uri)),
+                    Some(uri) if held & (modbits::CTRL | modbits::SUPER) != 0 => out.push(Msg::Open(uri)),
                     _ => out.push(Msg::Tap { col: cell.0, row: cell.1 }),
                 }
                 State::Idle
@@ -469,6 +477,21 @@ impl Gesture {
             (s, _) => s,
         };
         out
+    }
+
+    /// A wheel's `dy` in points (positive: down, toward newer output) as whole
+    /// rows, keeping the part row for the next event. A mouse wheel sends line
+    /// steps but a macOS trackpad sends many small pixel deltas with momentum,
+    /// most of them well under a row: they add up here instead of being
+    /// rounded away to nothing.
+    pub fn wheel(&mut self, dy: f32, cell_h: f32) -> i32 {
+        if !dy.is_finite() || cell_h <= 0.0 {
+            return 0;
+        }
+        self.wheeled += dy;
+        let rows = (self.wheeled / cell_h).round();
+        self.wheeled -= rows * cell_h;
+        rows as i32
     }
 
     fn long_press(&mut self, view: &View, touch: Touch, out: &mut Vec<Msg>) -> State {
@@ -857,5 +880,39 @@ mod tests {
             g.mouse(&v, Phase::Up, 0, modbits::CTRL, 35.0, 45.0, 1010.0),
             vec![Msg::Open("https://regina.example".into())]
         );
+    }
+
+    #[test]
+    fn cmd_click_opens_a_link_too() {
+        // On a Mac Ctrl+click is the secondary click, so Command opens a link
+        // (Exact's SUPER, the host's Meta); a plain click still does not.
+        let mut g = Gesture::new();
+        let v = view(false, &link);
+        g.mouse(&v, Phase::Down, 1, modbits::SUPER, 35.0, 45.0, 0.0);
+        assert_eq!(
+            g.mouse(&v, Phase::Up, 0, modbits::SUPER, 35.0, 45.0, 10.0),
+            vec![Msg::Open("https://regina.example".into())]
+        );
+        // Off a link it is a plain click, with or without Command.
+        g.mouse(&v, Phase::Down, 1, modbits::SUPER, 5.0, 5.0, 1000.0);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, modbits::SUPER, 5.0, 5.0, 1010.0), vec![Msg::Tap { col: 0, row: 0 }]);
+    }
+
+    #[test]
+    fn small_wheel_deltas_add_up_until_they_make_a_row() {
+        // A macOS trackpad sends many small pixel deltas, most far under a row:
+        // they accumulate in the gesture instead of rounding away to nothing.
+        let mut g = Gesture::new();
+        let mut rows = 0;
+        for _ in 0..100 {
+            rows += g.wheel(1.0, 20.0);
+        }
+        assert_eq!(rows, 5, "a hundred 1 pt deltas over 20 pt rows are five rows");
+        // A mouse's line step still arrives at once, either way.
+        assert_eq!(g.wheel(20.0, 20.0), 1);
+        assert_eq!(g.wheel(-20.0, 20.0), -1);
+        // A partial row is kept across events, not dropped.
+        assert_eq!(g.wheel(6.0, 20.0), 0);
+        assert_eq!(g.wheel(6.0, 20.0), 1, "the two 6 pt steps make a row between them");
     }
 }

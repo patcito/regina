@@ -58,7 +58,7 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
     wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 33 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 35 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 33 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
@@ -110,7 +110,7 @@ if group libs; then
     patch -p1 --dry-run --batch --forward -d "$ROOT/app/vendor/ghostty" -i "$ROOT/mobile/patches/0001-ios-cross-sdk.patch"
   expect "app/vendor/ghostty is untouched" 0 "" -- \
     bash -c "[ -z \"\$(git -C '$ROOT/app/vendor/ghostty' status --porcelain)\" ]"
-  for t in host android-arm64 android-x86_64 ios-arm64 ios-sim-arm64; do
+  for t in host android-arm64 android-x86_64 ios-arm64 ios-sim-arm64 macos-arm64 macos-x86_64; do
     if [ -f "$ROOT/mobile/libs/$t/lib/libghostty-vt.a" ]; then
       expect "libghostty-vt $t: every object has the right architecture" 0 "all '" -- "$B" --verify-only --target "$t"
     else
@@ -129,6 +129,21 @@ if group libs; then
     cp "$ROOT/mobile/libs/ios-arm64/lib/libghostty-vt.a" "$T/libs/ios-sim-arm64/lib/"
     expect "verify refuses a device archive as the simulator's" 1 "expected 'iossimulator'" -- \
       env OUT_DIR="$T/libs" "$B" --verify-only --target ios-sim-arm64
+  fi
+  # The Mac slices must be Mach-O of their own architecture, for macOS.
+  expect "build-mobile-libs --dry-run builds the Mac slices with no Apple SDK, from unpatched ghostty" 0 "ghostty-src-pristine" -- \
+    env -u GHOSTTY_APPLE_SDK -u EXACT_APPLE_SDK "$B" --dry-run --target macos-arm64,macos-x86_64
+  if [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
+    mkdir -p "$T/libs/macos-arm64/lib"
+    cp "$ROOT/mobile/libs/host/lib/libghostty-vt.a" "$T/libs/macos-arm64/lib/"
+    expect "verify refuses an x86-64 Linux archive as macos-arm64" 1 "expected 'Mach-O 64-bit arm64 object'" -- \
+      env OUT_DIR="$T/libs" "$B" --verify-only --target macos-arm64
+  fi
+  if [ -f "$ROOT/mobile/libs/macos-x86_64/lib/libghostty-vt.a" ]; then
+    mkdir -p "$T/libs/macos-arm64/lib"
+    cp "$ROOT/mobile/libs/macos-x86_64/lib/libghostty-vt.a" "$T/libs/macos-arm64/lib/"
+    expect "verify refuses an Intel Mac archive as macos-arm64" 1 "expected 'Mach-O 64-bit arm64 object'" -- \
+      env OUT_DIR="$T/libs" "$B" --verify-only --target macos-arm64
   fi
   # An unweakened iOS archive (compiler_rt and ghostty both defining memset
   # strongly) must be refused: it fails the app's link with a duplicate symbol.
@@ -154,8 +169,20 @@ if group scripts; then
   expect "app.json locks the phone apps to portrait" 0 "^portrait$" -- \
     wrap bun --no-env-file -e 'const m = await Bun.file("regina/app.json").json(); console.log(m.orientation ?? "")'
   if command -v shellcheck >/dev/null 2>&1; then SC=(shellcheck); else SC=(uv tool run --from shellcheck-py shellcheck); fi
-  expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
+  expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/package-macos" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
   expect "fetch-exact --print-pin is the pin file" 0 "^[0-9a-f]{40}$" -- "$S/fetch-exact" --print-pin
+  # The macOS app is built on Linux through a patch to the Exact SDK: the patch
+  # must be in the checkout (fetch-exact applies it), and the packager must name
+  # the cross build and refuse an architecture there is no Mac for.
+  if [ -d "$ROOT/mobile/regina/.vendor/exact/.git" ]; then
+    expect "the Exact macOS cross patch is applied to the SDK checkout" 0 "" -- \
+      git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0001-macos-cross-from-linux.patch"
+  fi
+  expect "package-macos --dry-run names the Mac target and the build" 0 "EXACT_MAC_TARGET=aarch64-apple-darwin" -- "$S/package-macos" --dry-run
+  expect "package-macos --dry-run names the Apple silicon tarball" 0 "-> .*/regina-exact-macos-[0-9a-f]{8}\.tar\.gz" -- "$S/package-macos" --dry-run
+  expect "package-macos --arch x86_64 --dry-run names the Intel tarball" 0 "regina-exact-macos-x86_64-[0-9a-f]{8}\.tar\.gz" -- \
+    "$S/package-macos" --arch x86_64 --dry-run
+  expect "package-macos refuses an unknown architecture" 1 "unknown architecture: sparc" -- "$S/package-macos" --arch sparc --dry-run
   expect "build-native needs a platform" 1 "android or ios" -- "$S/build-native"
   expect "build-native refuses --bundle for iOS" 1 "Android's" -- "$S/build-native" ios --bundle --dry-run --skip-preflight
   expect "build-native refuses half an upload key" 1 "missing environment: EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD" -- \
