@@ -282,4 +282,6 @@ pub enum NewIn {
     Space { space: String, tab: String, pane: String, name: String, folder: String },
     /// A new tab of `space`, at `at` (the end when none).
     Tab { space: String, tab: String, pane: String, name: String, folder: String, at: Option<usize> },
+    /// A new pane beside `target` in `tab` of `space`: `pane` is its id in the tree, `container` the id a wrapper gets.
+    Pane { space: String, tab: String, target: String, axis: crate::panes::Axis, pane: String, container: String, folder: String },
 }

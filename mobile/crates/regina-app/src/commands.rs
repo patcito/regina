@@ -143,9 +143,14 @@ pub const READY: &[&str] = &[
     "app.reset",
     "terminal.copy",
     "terminal.paste",
-    // Spaces and tabs (the host's herdr-app document). A pane is a terminal for now (splits come
-    // with the pane tree): closing one closes the open terminal.
+    // Spaces and tabs and the panes of a tab (the host's herdr-app document). Closing a pane ends its terminal.
     "pane.close",
+    "pane.split",
+    "pane.zoom",
+    "pane.focus",
+    "pane.go",
+    "pane.swap",
+    "pane.resize",
     "space.new",
     "space.close",
     "space.rename",
@@ -300,7 +305,7 @@ mod tests {
         for name in READY {
             assert!(find(name).is_some(), "{name} is ready but not a command");
         }
-        assert!(ready("app.palette") && !ready("pane.split") && !ready("nope"));
+        assert!(ready("app.palette") && ready("pane.split") && !ready("pane.float") && !ready("nope"));
     }
 
     #[test]

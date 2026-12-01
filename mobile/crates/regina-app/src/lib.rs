@@ -13,6 +13,7 @@ pub mod layout;
 pub mod layout_sync;
 pub mod legacy;
 pub mod mock;
+pub mod panes;
 pub mod model;
 pub mod pairing;
 pub mod real;

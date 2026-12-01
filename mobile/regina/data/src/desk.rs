@@ -323,6 +323,16 @@ pub fn help(map: &keymap::Keymap, section: &str) -> Vec<Cmd> {
     rows
 }
 
+/// The values a command that needs one argument is offered with in the palette (one row each).
+fn argument_rows(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "pane.split" => Some(&["right", "down"]),
+        "pane.go" => Some(&["left", "right", "up", "down", "next", "prev"]),
+        "pane.swap" | "pane.resize" => Some(&["left", "right", "up", "down"]),
+        _ => None,
+    }
+}
+
 /// The palette: the commands the app runs, with their keys, narrowed by the
 /// words of `query` (all of them anywhere in the name or text). `app.theme`
 /// is one row per theme.
@@ -350,6 +360,25 @@ pub fn palette(map: &keymap::Keymap, query: &str) -> Vec<Cmd> {
                     about: format!("Use the {} theme.", t.name),
                     keys: String::new(),
                     arg: t.id.into(),
+                });
+            }
+        } else if let Some(values) = argument_rows(c.name) {
+            // A command that needs a direction is one row per direction, with the keys bound to it.
+            for value in values {
+                let mut shown: Vec<String> = Vec::new();
+                for b in map.keys_for(c.name).into_iter().filter(|b| b.ready) {
+                    let Action::Command { args, .. } = &b.action else { continue };
+                    if first_arg(args) == *value && !shown.contains(&b.display) && shown.len() < 2 {
+                        shown.push(b.display.clone());
+                    }
+                }
+                rows.push(Cmd {
+                    id: format!("{}:{value}", c.name),
+                    name: c.name.into(),
+                    title: format!("{} {value}", c.name),
+                    about: commands::summary(c).into(),
+                    keys: shown.join(", "),
+                    arg: (*value).into(),
                 });
             }
         } else if !c.args.iter().any(|a| a.required) {
@@ -493,7 +522,8 @@ mod tests {
         assert_eq!(row("app.help").map(|c| c.keys.as_str()), Some("Ctrl+?, Ctrl+Shift+/, Ctrl+Shift+?"));
         assert_eq!(row("app.zoom_in").map(|c| c.keys.as_str()), Some("Ctrl+Plus, Ctrl+="));
         assert!(row("escape-hatch").is_some());
-        assert!(row("pane.split").is_none(), "not run yet: not listed");
+        assert!(row("pane.split:right").is_some_and(|c| c.keys == "Ctrl+Shift+O"), "a split is listed by its direction");
+        assert!(row("pane.float").is_none(), "not run yet: not listed");
         let ids: Vec<&str> = global.iter().map(|c| c.id.as_str()).collect();
         let mut unique = ids.clone();
         unique.sort();
@@ -512,7 +542,8 @@ mod tests {
         let row = |id: &str| all.iter().find(|c| c.id == id);
         assert_eq!(row("app.palette").map(|c| c.keys.as_str()), Some("Ctrl+Shift+P"));
         assert!(row("app.help").is_some_and(|c| c.keys.contains("Ctrl+")));
-        assert!(row("pane.split").is_none(), "a command the app does not run yet is not offered");
+        assert!(row("pane.split:right").is_some_and(|c| c.keys.contains("Ctrl+Shift+O")) && row("pane.split").is_none(), "one row per direction");
+        assert!(row("pane.go:left").is_some() && row("pane.float").is_none(), "a command the app does not run yet is not offered");
         assert!(all.iter().any(|c| c.name == "app.theme" && !c.arg.is_empty()), "one row per theme");
         let q = palette(&map, "PALETTE toggle");
         assert_eq!(q.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["app.palette"]);
@@ -528,6 +559,8 @@ mod tests {
         let new = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-t").unwrap();
         assert_eq!((new.kind.as_str(), new.command.as_str(), new.ready), ("command", "tab.new", true));
         let split = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-o").unwrap();
-        assert!(!split.ready);
+        assert!(split.ready, "a split runs now");
+        let float = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-u").unwrap();
+        assert!(!float.ready);
     }
 }

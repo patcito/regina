@@ -23,7 +23,7 @@ use EmptyState, Badge from "exact:content"
 use getSupportedFormats, detectedBarcodes, BarcodeFormats, BarcodeScan from "@exact/barcode-detection"
 use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, CameraStatus, MediaTrackConstraints from "@exact/media-capture"
 use showNotification, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
-use TerminalCanvas, Span, Line, TermFrame from "./terminal.contract"
+use TerminalCanvas, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
 
 routes nav
   home "/"
@@ -123,6 +123,51 @@ shape TabItem
   pos: number
   canLeft: bool
   canRight: bool
+
+// One pane of the open terminal's tab and the place it takes in the terminal area (CSS lengths, percent of the area).
+shape PanePlace
+  key: string
+  pane: string
+  left: string
+  top: string
+  width: string
+  height: string
+
+// A border between two panes, as the strip a drag grabs (CSS lengths) and what a drag moves.
+shape PaneDivider
+  id: string
+  container: string
+  index: number
+  vertical: bool
+  left: string
+  top: string
+  width: string
+  height: string
+  // The container's size along the drag, as a fraction of the area (a drag of dx px moves dx / (extent * area px) of it).
+  extent: number
+
+// The open terminal's tab as panes (desktop). `count` is the panes the tab has, `zoomed` that one fills the area.
+shape PaneLayout
+  host: string
+  space: string
+  tab: string
+  count: number
+  zoomed: bool
+  panes: PanePlace[]
+  dividers: PaneDivider[]
+  // Every pane of the tab with a live terminal (also the ones a zoom hides), in tree order.
+  keys: string[]
+
+// A pane's encoded frame, as the canvas binds it; the text rows and colours stand in where no GPU draws it (the headless host).
+shape PaneFrame
+  key: string
+  frame: string
+  background: string
+  foreground: string
+  cursor: string
+  cursorCol: number
+  cursorRow: number
+  lines: Line[]
 
 shape HostRow
   id: string
@@ -319,6 +364,8 @@ fn accName(k: string): string = k == "pipe" ? "|" : k == "tilde" ? "~" : k == "s
 fn keyName(k: string): string = k == " " ? "space" : k == "ArrowLeft" ? "left" : k == "ArrowRight" ? "right" : k == "ArrowUp" ? "up" : k == "ArrowDown" ? "down" : k == "Control" or k == "Shift" or k == "Alt" or k == "Meta" or k == "Dead" or k == "Process" or k == "Unidentified" ? "" : k.toLowerCase()
 fn chordOf(k: string, e: KeyboardEvent): string = keyName(k) == "" ? "" : `${e.ctrlKey ? "ctrl-" : ""}${e.altKey ? "alt-" : ""}${e.shiftKey ? "shift-" : ""}${e.metaKey ? "cmd-" : ""}${keyName(k)}`
 fn numArg(a: string): number = match parseNumber(a) { case some(n) => n, case none => 0 }
+fn keyAt(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
+fn afterOf(xs: string[], k: string): string = xs.length < 2 or not xs.includes(k) ? "" : keyAt(xs, xs.indexOf(k) > 0 ? xs.indexOf(k) - 1 : 1)
 fn firstKey(rows: Row[]): string = match rows.at(0) { case some(r) => r.key, case none => "" }
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
@@ -407,6 +454,11 @@ component Regina
   state wsKey = ""
   state wsName = ""
   state wsRaw = ""
+  // The pane of the open tab that has the keyboard ("" or not in the tab: the route's terminal), and the
+  // terminal area's size in px (a divider drag and a key resize turn px into a share of it).
+  state paneFocus = ""
+  state areaW = 0
+  state areaH = 0
   state wsDraft = ""
   // Where the aimed space or tab can move: its target positions (1 = first) and whether it can.
   state wsArg = ""
@@ -425,6 +477,10 @@ component Regina
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
   resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="") transient
+  // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
+  // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
+  resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], keys=[]) transient
+  resource paneFrames = paneFrames(paneKeys, now, themeId) when split as shape PaneFrame[] else empty() transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
@@ -459,6 +515,9 @@ component Regina
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
   mutation workspaceEdited as shape Reply queue refreshes home, term then afterWorkspace
+  mutation paneEdited as shape Reply queue refreshes home, term, paneLay then afterPane
+  mutation paneDragged as shape Reply queue refreshes paneLay
+  mutation paneSent as shape TermFrame queue refreshes paneFrames then afterPaneMsg
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
   mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
@@ -469,7 +528,14 @@ component Regina
   mutation stopped as shape MediaStreamTrack
 
   derive current = top(nav)
-  derive termKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
+  // The route's terminal names the open tab; the pane with the keyboard is the one the person chose in it.
+  derive routeKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
+  derive paneKeys = paneLay.keys
+  derive termKey = desktop and paneFocus != "" and paneKeys.includes(paneFocus) ? paneFocus : routeKey
+  // A tab with several panes draws one canvas each (desktop).
+  derive split = desktop and paneLay.panes.length > 1
+  // The pane that takes the keyboard when the one that has it closes: the one before it, else the one after.
+  derive paneAfter = afterOf(paneKeys, termKey)
   derive openLink = match termSent { case some(r) => r.open, case none => "" }
   derive fieldReset = match termSent { case some(r) => r.reset, case none => "" }
   derive fieldRestock = match termSent { case some(r) => r.restock, case none => "" }
@@ -673,6 +739,18 @@ component Regina
         askClose(termKey, term.title)
     else if name == "pane.close" and termKey != ""
       askClose(termKey, term.title)
+    else if name == "pane.split" and termKey != ""
+      paneRun("split", arg)
+    else if name == "pane.zoom" and termKey != ""
+      paneRun("zoom", "")
+    else if name == "pane.go" and termKey != ""
+      paneRun("go", arg)
+    else if name == "pane.focus" and termKey != ""
+      paneRun("focus", arg)
+    else if name == "pane.swap" and termKey != ""
+      paneRun("swap", arg)
+    else if name == "pane.resize" and termKey != "" and areaW > 0 and areaH > 0
+      paneRun("resize", `${arg}:${40 / (arg == "left" or arg == "right" ? areaW : areaH)}`)
     else if name == "space.close" and term.space != ""
       if confirmClose
         aimSpace(term.host, term.space, term.workspace)
@@ -765,6 +843,7 @@ component Regina
     nav = push(nav, "/connect")
   action openTerminal(key: string)
     aimed = key
+    paneFocus = ""
     nav = top(nav).name == "switcher" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
   action buzz
     if haptics
@@ -830,7 +909,12 @@ component Regina
   action closeKey(key: string)
     send sessionEdited = closeSession(key, demoMode)
     if top(nav).name == "terminal" and termKey == key
-      nav = back(nav)
+      // A pane of a split closes into its neighbour, which becomes the route.
+      if paneAfter != ""
+        paneFocus = ""
+        nav = replace(nav, path("terminal", paneAfter))
+      else
+        nav = back(nav)
   action afterSessionEdit
     if reply(sessionEdited) != ""
       toast = reply(sessionEdited)
@@ -863,7 +947,12 @@ component Regina
   action showKey(key: string)
     if key != ""
       aimed = key
-      nav = top(nav).name == "terminal" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
+      // A pane of the open tab takes the keyboard where it is; any other terminal is a route of its own.
+      if top(nav).name == "terminal" and paneKeys.includes(key)
+        paneFocus = key
+      else
+        paneFocus = ""
+        nav = top(nav).name == "terminal" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
   action aimSpace(host: string, space: string, name: string)
     wsHost = host
     wsSpace = space
@@ -1066,6 +1155,40 @@ component Regina
     if activeHost == aimed
       activeHost = ""
 
+  // ---- panes of the open tab (desktop) ----
+  // The tab's tree is the host's document (shared with the previous desktop app); each pane has a canvas of its own.
+  // The pane with the keyboard is `termKey`, so the input field, the keys and the menus below all follow it.
+  action areaSized(w: number, h: number)
+    areaW = w
+    areaH = h
+  action focusPane(key: string)
+    if key != termKey
+      paneFocus = key
+    focus("term-input")
+  action paneRun(op: string, arg: string)
+    send paneEdited = paneDo(op, termKey, arg, demoMode)
+  // A command answers the pane the keyboard moves to (a direction, the one before a closed pane).
+  action afterPane
+    if reply(paneEdited) != ""
+      toast = reply(paneEdited)
+    else if replyId(paneEdited) != ""
+      paneFocus = replyId(paneEdited)
+      focus("term-input")
+  // A drag of a border moves dx px of the container's extent; the document keeps the weights, so every pane follows.
+  action dragDivider(container: string, index: number, vertical: bool, extent: number, dx: number, dy: number)
+    let span = extent * (vertical ? areaW : areaH)
+    if span > 0
+      send paneDragged = paneDo("drag", termKey, `${container}:${index}:${(vertical ? dx : dy) / span}`, demoMode)
+  // A canvas message of one pane: the pane with the keyboard goes through the terminal's own path.
+  action onPaneCanvas(key: string, t: string)
+    if key == termKey
+      onCanvas(t)
+    else
+      send paneSent = terminalMessage(key, t)
+  action afterPaneMsg
+    let link = match paneSent { case some(r) => r.open, case none => "" }
+    if link != ""
+      openURL(link)
   // ---- terminal ----
   // The attachment is the data crate's (data/src/terminal.rs): the canvas
   // reports its size in its first message, and the session attaches at it.
@@ -1380,7 +1503,19 @@ component Regina
                 button press=back buttonStyle="filled" testId="terminal-gone-back"
                   text "Back to Sessions"
             else
-              TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
+              if split
+                // One canvas per pane, each placed by percent of the area; the borders sit over them as strips to drag.
+                column flex=1 min-height=0 position="relative" resize=areaSized testId="pane-area"
+                  for p in paneLay.panes key=p.key
+                    if not paneLay.zoomed or p.key == termKey
+                      column position="absolute" display="flex" box-sizing="border-box" left=(paneLay.zoomed ? "0%" : p.left) top=(paneLay.zoomed ? "0%" : p.top) width=(paneLay.zoomed ? "100%" : p.width) height=(paneLay.zoomed ? "100%" : p.height) border-width=1 border-style="solid" border-color=(p.key == termKey ? "AccentColor" : "-exact-separator") background-color=term.background pointerdown=focusPane(p.key) testId=`pane-${p.key}`
+                        for f in paneFrames.filter(f => f.key == p.key) key=f.key
+                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
+                  if not paneLay.zoomed
+                    for d in paneLay.dividers key=d.id
+                      view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
+              else
+                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""

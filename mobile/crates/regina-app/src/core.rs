@@ -19,6 +19,9 @@ use crate::pairing::{self, PairingInfo};
 use crate::real::{RealBackend, UnlinkedClient};
 use crate::screen::Screen;
 
+mod pane_ops;
+pub use pane_ops::{PaneDivider, PaneLayoutView, PanePlace};
+
 const LOG_LINES: usize = 400;
 /// The generation of the previous (desktop) app's import this build knows. A
 /// store marked with an older one is asked again once: the first import could
@@ -422,6 +425,8 @@ pub struct AppCore {
     last_rows: BTreeMap<String, SessionRow>,
     /// The last terminal a create made (`host~terminal`), once its answer came.
     created: String,
+    /// Tabs shown zoomed (`host/tab`): the focused pane fills the area. A view choice, not part of the document.
+    zoomed: BTreeSet<String>,
     now: f64,
     /// The hosts file or the secrets changed and must be written.
     pub hosts_dirty: bool,
@@ -464,6 +469,7 @@ impl AppCore {
             stream: Vec::new(),
             last_rows: BTreeMap::new(),
             created: String::new(),
+            zoomed: BTreeSet::new(),
             now: 0.0,
             hosts_dirty: false,
             secrets_dirty: false,
@@ -1672,10 +1678,19 @@ impl AppCore {
         let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
         // A tab that held only this terminal goes with it, unless it is its space's last (the
         // space stays, empty, as it did before spaces had tabs).
+        // One pane of a split goes out of the tab's tree and the others stay.
         let emptied = self.backend().layout(&key.host).filter(|l| l.loaded).and_then(|l| {
-            let s = l.doc.spaces.iter().find(|s| s.tabs.len() > 1 && s.tabs.iter().any(|t| t.terminals() == [key.terminal.clone()]))?;
-            let t = s.tabs.iter().find(|t| t.terminals() == [key.terminal.clone()])?;
-            Some(LayoutOp::CloseTab { space: s.id.clone(), tab: t.id.clone() })
+            let sole = |t: &layout::Tab| t.terminals() == [key.terminal.clone()];
+            if let Some(s) = l.doc.spaces.iter().find(|s| s.tabs.len() > 1 && s.tabs.iter().any(sole)) {
+                let t = s.tabs.iter().find(|t| sole(t))?;
+                return Some(LayoutOp::CloseTab { space: s.id.clone(), tab: t.id.clone() });
+            }
+            l.doc.spaces.iter().find_map(|s| {
+                s.tabs.iter().find_map(|t| {
+                    let (pane, _) = crate::panes::panes(&t.root).into_iter().find(|(_, term)| term == &key.terminal)?;
+                    (t.terminals().len() > 1).then(|| LayoutOp::RemovePane { space: s.id.clone(), tab: t.id.clone(), pane })
+                })
+            })
         });
         if let Some(op) = emptied {
             let _ = self.backend_mut().layout_edit(&key.host, vec![op]);
@@ -1850,9 +1865,9 @@ impl AppCore {
 
     fn create_plan(&mut self, host: &str, plan: NewIn, now: f64) -> Result<(), BackendError> {
         let key = match &plan {
-            NewIn::Space { space, .. } | NewIn::Tab { space, .. } => space.clone(),
+            NewIn::Space { space, .. } | NewIn::Tab { space, .. } | NewIn::Pane { space, .. } => space.clone(),
         };
-        if matches!(plan, NewIn::Tab { .. }) && self.pending_create.contains(&key) {
+        if matches!(plan, NewIn::Tab { .. } | NewIn::Pane { .. }) && self.pending_create.contains(&key) {
             return Ok(());
         }
         self.backend_mut().create_in(host, plan, now)?;

@@ -431,6 +431,10 @@ impl<C: ClientPort> RealBackend<C> {
                 }
                 (space.clone(), vec![LayoutOp::AddTab { space, tab: t, at }])
             }
+            NewIn::Pane { space, tab, target, axis, pane, container, .. } => {
+                let op = LayoutOp::SplitPane { space: space.clone(), tab, target, axis, new_pane: pane, terminal: terminal.to_string(), container };
+                (space, vec![op])
+            }
         }
     }
 
@@ -671,7 +675,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
     fn create_in(&mut self, host: &str, plan: NewIn, _now_ms: f64) -> Result<(), BackendError> {
         let (conn, _) = self.link_mut(host)?;
         let (space, tab, folder) = match &plan {
-            NewIn::Space { space, tab, folder, .. } | NewIn::Tab { space, tab, folder, .. } => {
+            NewIn::Space { space, tab, folder, .. } | NewIn::Tab { space, tab, folder, .. } | NewIn::Pane { space, tab, folder, .. } => {
                 (space.clone(), tab.clone(), folder.clone())
             }
         };

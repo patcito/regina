@@ -88,3 +88,40 @@ component TerminalCanvas
               text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
             if l.row == cursorRow
               view width=(cursorShape == "bar" ? 2 : fontSize * 0.6) height=(cursorShape == "underline" ? 2 : fontSize * lineHeight) align-self=(cursorShape == "underline" ? "flex-end" : "auto") background-color=cursor opacity=0.8 aria-hidden=true testId=`cursor-${terminalKey}`
+
+// One pane of a split (desktop): the terminal canvas above, with its messages sent to `onMessage` together
+// with the pane's terminal key (the screen has one canvas per pane, and each message is for its own terminal).
+component PaneCanvas
+  props
+    terminalKey: string
+    focused: bool
+    frame: string
+    onMessage: action
+    lines: Line[]
+    background: string
+    foreground: string
+    cursor: string
+    cursorCol: number
+    cursorRow: number
+    fontFamily: string
+    fontSize: number
+    lineHeight: number
+    cursorShape: string
+    cursorBlink: bool
+    echoPrediction: bool
+    predictionUnderline: bool
+    scrollbackLines: number
+    bellHaptic: bool
+  action heard(t: string)
+    onMessage(terminalKey, t)
+  view
+    if frame != ""
+      canvas surface=terminal(frame=frame, font=fontSize, padding=4, focused=focused) message=heard flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+    else
+      scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+        for l in lines key=l.row
+          row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
+            for sp in l.spans key=sp.col
+              text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
+            if l.row == cursorRow
+              view width=(cursorShape == "bar" ? 2 : fontSize * 0.6) height=(cursorShape == "underline" ? 2 : fontSize * lineHeight) align-self=(cursorShape == "underline" ? "flex-end" : "auto") background-color=cursor opacity=0.8 aria-hidden=true testId=`cursor-${terminalKey}`

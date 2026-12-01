@@ -641,7 +641,8 @@ test "Ctrl+Shift+P opens the command palette, which lists the commands with thei
   expect text "cmd-keys-app.palette" == "Ctrl+Shift+P"
   expect tree has "cmd-app.settings"
   // A command the app does not run yet is not offered.
-  expect tree missing "cmd-pane.split"
+  expect tree has "cmd-pane.split:right"
+  expect tree missing "cmd-pane.float"
   type "palette-input" "keys"
   clock data
   expect tree has "cmd-app.help"
@@ -698,8 +699,8 @@ test "Ctrl+, opens Settings and Ctrl+Shift+/ the keys dialog, which shows the li
   expect tree has "help-escape-hatch"
   expect text "help-t-title-ctrl-left" == "Send Esc b"
   expect text "help-t-keys-ctrl-left" == "Ctrl+Left"
-  // The keys of spaces, tabs and panes are not run yet, so the dialog does not list them.
-  expect tree missing "help-pane.split"
+  // The keys of floating windows are not run yet, so the dialog does not list them.
+  expect tree missing "help-pane.float"
 
 test "Ctrl+=, Ctrl+- and Ctrl+0 zoom the terminal font"
   stored demoMode true
@@ -864,3 +865,90 @@ test "the phone layout has no space menu and no tab bar"
   clock +1000
   clock data
   expect tree missing "tab-bar"
+
+test "Ctrl+Shift+O and Ctrl+Shift+E split the open tab, Alt+h and Alt+l move between its panes, Ctrl+Shift+Z zooms and Ctrl+Shift+X closes one"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  // One pane is the plain terminal: no pane area, no borders.
+  expect tree missing "pane-area"
+  type "terminal-input" key "Control+Shift+O"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  // The new pane's shell opens at once and has the keyboard; both panes draw a canvas.
+  expect tree has "pane-area"
+  expect state termKey == "demostudio~100"
+  expect tree has "pane-demostudio~1"
+  expect tree has "pane-demostudio~100"
+  expect tree has "canvas-demostudio~1"
+  expect tree has "canvas-demostudio~100"
+  type "terminal-input" key "Alt+h"
+  clock settle
+  expect state termKey == "demostudio~1"
+  type "terminal-input" key "Alt+l"
+  clock settle
+  expect state termKey == "demostudio~100"
+  // Below the new pane there is nothing: the keyboard stays.
+  type "terminal-input" key "Alt+j"
+  clock settle
+  expect state termKey == "demostudio~100"
+  // Zoom shows only the pane with the keyboard, and again shows both.
+  type "terminal-input" key "Control+Shift+Z"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "pane-demostudio~100"
+  expect tree missing "pane-demostudio~1"
+  type "terminal-input" key "Control+Shift+Z"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "pane-demostudio~1"
+  // Closing a pane keeps the tab: the one before it has the keyboard and is alone again.
+  type "terminal-input" key "Control+Shift+X"
+  clock settle
+  tap "close-confirm"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect state termKey == "demostudio~1"
+  expect tree missing "pane-area"
+  expect tree has "tab-demostudio~1"
+
+test "dragging the border between two panes moves it and the panes follow"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+Shift+O"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "divider-0"
+  expect layout "pane-demostudio~1" width == layout "pane-demostudio~100" width within 2
+  tap "divider-0" drag 200 0
+  clock settle
+  clock +1000
+  clock data
+  expect layout "pane-demostudio~1" width >= layout "pane-demostudio~100" width
+  tap "divider-0" drag -180 0
+  clock settle
+  clock +1000
+  clock data
+  // Dragged back past the start, the first pane is the narrower one.
+  expect layout "pane-demostudio~1" width <= layout "pane-demostudio~100" width
