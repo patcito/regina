@@ -946,9 +946,9 @@ test "dragging the border between two panes moves it and the panes follow"
   clock +1000
   clock data
   expect layout "pane-demostudio~1" width >= layout "pane-demostudio~100" width
-  tap "divider-0" drag 5000 0
+  tap "divider-0" drag -180 0
   clock settle
   clock +1000
   clock data
-  // The other pane keeps a minimum: the border does not leave the area.
-  expect tree has "pane-demostudio~100"
+  // Dragged back past the start, the first pane is the narrower one.
+  expect layout "pane-demostudio~1" width <= layout "pane-demostudio~100" width

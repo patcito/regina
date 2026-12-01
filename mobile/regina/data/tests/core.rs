@@ -1,8 +1,4 @@
-    let settled = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < settled {
-        app.home(now());
-        std::thread::sleep(Duration::from_millis(100));
-    }//! The app's data source against a real herdr-core: the screens' own sources
+//! The app's data source against a real herdr-core: the screens' own sources
 //! (pair, connect, list, create, attach, type, read) answered through
 //! `Regina`, with the real client, the canvas's sessions and the one host
 //! store. The Exact runtime is left out: the test asks the sources itself,
@@ -501,6 +497,12 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
     let host = text(field(&paired, 3));
     until("connected", || (App::host_state(&app.home(now())) == "online").then_some(()));
 
+    // The host's layout document is read a moment after it connects: a space made before is a plain shell.
+    let loaded = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < loaded {
+        app.home(now());
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // A space with its first tab and terminal, in the host's layout document.
     until("a space", || {
         let v = app.ask("workspaceDo", &[s("space.new"), s(&host), s(""), s(""), s("work"), Value::Bool(false)]);
@@ -548,7 +550,11 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
         let rows = pane_rows(&mut app, &keys, k);
         assert!(!rows.iter().any(|l| l.contains(&format!("pane-{}-42", (i + 1) % 3)) && !l.contains("echo")), "{rows:?}");
         // Each canvas's size reached its own terminal.
-        assert_eq!(app.r.core().terminal(k).screen.cols as usize, 40 + i, "pane {i} resized to its own size");
+        app.type_text(k, "stty size\n");
+        until("its own size reached its terminal", || {
+            let rows = pane_rows(&mut app, &keys, k);
+            rows.iter().any(|l| l.trim_end() == format!("20 {}", 40 + i)).then_some(())
+        });
     }
     // Several live canvases at once stay cheap: one answer carries every pane's frame, and the answer
     // for three panes costs about what one terminal's frame does, times three, never more.
@@ -590,6 +596,10 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
 
     // A restart: a new app (nothing in memory) pairs again with the same core. The terminals ran on, and the
     // arrangement is the document's.
+    // (The canvases' sessions are this process's, so a restart forgets them by hand.)
+    for k in &keys {
+        regina_data::detach_terminal(k);
+    }
     drop(app);
     let mut app = App::first_launch();
     let uri = core.run(&["pair", "--host", "127.0.0.1"])["uri"].as_str().unwrap().to_string();

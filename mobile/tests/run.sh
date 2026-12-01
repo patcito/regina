@@ -247,6 +247,8 @@ if group app; then
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
   expect "regina-app: the previous desktop app's machines and settings, from a real fixture on disk" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test legacy_import
+  expect "regina-app: pane trees against the old app's own serializer (0.1.27 fixtures)" 0 "test result: ok. 2 passed" -- \
+    wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test panes_old
 fi
 
 if group client; then
@@ -276,7 +278,7 @@ if group client; then
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close" 0 "test result: ok. 5 passed" -- \
+    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close" 0 "test result: ok. 6 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
     expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
