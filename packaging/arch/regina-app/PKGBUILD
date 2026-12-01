@@ -40,6 +40,9 @@ package() {
   install -Dm755 bin/regina-linux "${pkgdir}/usr/lib/regina-app/regina-linux"
   install -Dm755 bin/libregina_gpu.so "${pkgdir}/usr/lib/regina-app/libregina_gpu.so"
   install -Dm755 bin/regina "${pkgdir}/usr/lib/regina-app/regina"
+  # The files the app names by path (the logo): the launcher points EXACT_ASSETS at this folder.
+  install -d "${pkgdir}/usr/lib/regina-app/assets"
+  cp -R bin/assets/. "${pkgdir}/usr/lib/regina-app/assets/"
   install -d "${pkgdir}/usr/bin"
   ln -s /usr/lib/regina-app/regina "${pkgdir}/usr/bin/regina-app"
   # The name the GPUI app installed under, so old scripts keep working.

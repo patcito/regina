@@ -171,7 +171,7 @@ if group scripts; then
   expect "app.json locks the phone apps to portrait" 0 "^portrait$" -- \
     wrap bun --no-env-file -e 'const m = await Bun.file("regina/app.json").json(); console.log(m.orientation ?? "")'
   if command -v shellcheck >/dev/null 2>&1; then SC=(shellcheck); else SC=(uv tool run --from shellcheck-py shellcheck); fi
-  expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/package-macos" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
+  expect "shellcheck" 0 "" -- "${SC[@]}" -x -S warning "$ROOT/scripts/build-mobile-libs.sh" "$S/lib.sh" "$S/fetch-exact" "$S/preflight" "$S/build-native" "$S/package-macos" "$S/package-linux" "$S/sign-ios" "$S/upload" "$ROOT/mobile/tests/run.sh"
   expect "fetch-exact --print-pin is the pin file" 0 "^[0-9a-f]{40}$" -- "$S/fetch-exact" --print-pin
   # The macOS app is built on Linux through a patch to the Exact SDK: the patch
   # must be in the checkout (fetch-exact applies it), and the packager must name
@@ -233,6 +233,37 @@ FAKE
   echo fake >"$T/regina-dev-0.1.0-1-abc.ipa"
   expect "upload names the dev variant's own bundle id" 0 "app com\.patcito\.regina\.dev$" -- \
     env EXPO_TOKEN=x REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/regina-dev-0.1.0-1-abc.ipa" --dry-run
+  # The Linux package, from a stand-in host: the GPU module must reach the tarball byte for byte (the host
+  # refuses a module whose sha256 is not the baked one, and a refused module draws no terminal: 0.1.32 shipped it
+  # stripped), the assets the host reads by path must ship, and the launcher must turn the GPU canvases on
+  # (Exact's Linux window does not) and point EXACT_ASSETS at the assets.
+  if command -v cc >/dev/null 2>&1 && command -v strip >/dev/null 2>&1; then
+    mkdir -p "$T/pkg"
+    printf 'int regina_gpu_probe(int x) { int y = x * 3; return y + 1; }\n' >"$T/pkg/gpu.c"
+    cc -g -shared -fPIC -o "$T/pkg/libregina_gpu.so" "$T/pkg/gpu.c"
+    cp "$(type -P true)" "$T/pkg/regina-linux"
+    printf '{"embedded":{"gpu":{"name":"libregina_gpu.so","sha256":"%s"}}}' "$(sha256sum "$T/pkg/libregina_gpu.so" | awk '{print $1}')" >>"$T/pkg/regina-linux"
+    cp "$T/pkg/libregina_gpu.so" "$T/pkg/stripped.so"; strip --strip-unneeded "$T/pkg/stripped.so" 2>/dev/null || true
+    if ! cmp -s "$T/pkg/libregina_gpu.so" "$T/pkg/stripped.so"; then
+      expect "package-linux ships the GPU module byte for byte and the assets the host reads" 0 "wrote " -- \
+        env REGINA_LINUX_BINARY="$T/pkg/regina-linux" REGINA_MIN_FREE_GB=1 "$S/package-linux" --out "$T/pkg/out"
+      mkdir -p "$T/pkg/x" && tar -xzf "$T/pkg"/out/regina-exact-linux-*.tar.gz -C "$T/pkg/x" --strip-components=1
+      if [ "$(sha256sum <"$T/pkg/x/bin/libregina_gpu.so")" = "$(sha256sum <"$T/pkg/libregina_gpu.so")" ]; then ok "the packaged GPU module is the built one (not stripped)"; else no "the packaged GPU module differs from the built one: the host would refuse it"; fi
+      if [ -s "$T/pkg/x/bin/assets/regina-logo.svg" ]; then ok "the package carries assets/regina-logo.svg beside the host"; else no "the package has no assets/regina-logo.svg"; fi
+      printf '#!/bin/sh\nenv | grep "^EXACT_" | sort\n' >"$T/pkg/x/bin/regina-linux"; chmod +x "$T/pkg/x/bin/regina-linux"
+      expect "the launcher turns the GPU canvases on and points EXACT_ASSETS at the assets" 0 "EXACT_ASSETS=$T/pkg/x/bin" -- \
+        env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w "$T/pkg/x/bin/regina"
+      expect "the launcher sets EXACT_GPU_RENDER=1" 0 "EXACT_GPU_RENDER=1" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w "$T/pkg/x/bin/regina"
+      # A module that is not the one the host names is refused at packaging, not after the release.
+      printf 'x' >>"$T/pkg/libregina_gpu.so"
+      expect "package-linux refuses a GPU module the host does not name" 1 "is not the GPU module" -- \
+        env REGINA_LINUX_BINARY="$T/pkg/regina-linux" REGINA_MIN_FREE_GB=1 "$S/package-linux" --out "$T/pkg/out2"
+    else
+      echo "SKIP  package-linux GPU module checks: this strip leaves the probe library unchanged"
+    fi
+  else
+    echo "SKIP  package-linux GPU module checks: need cc and strip"
+  fi
   expect "upload never prints the token" 0 "EXPO_TOKEN=\*\*\*" -- \
     env EXPO_TOKEN=secret-value REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/unsigned.ipa" --dry-run
   if env EXPO_TOKEN=secret-value REGINA_EAS_PROJECT_ID=p REGINA_EAS_OWNER=someone "$S/upload" ios "$T/unsigned.ipa" --dry-run 2>&1 | grep -q secret-value; then
@@ -364,7 +395,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 30 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 31 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"

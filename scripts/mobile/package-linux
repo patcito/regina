@@ -66,7 +66,7 @@ icon="$APP_DIR/assets/icon.png"
 [ -f "$icon" ] || die "no app icon at $icon"
 exact_cmd=(bun --no-env-file regina/exact.mjs linux --json)
 
-members=(bin/regina-linux bin/libregina_gpu.so bin/regina "share/applications/$APP_ID.desktop"
+members=(bin/regina-linux bin/libregina_gpu.so bin/regina bin/assets/regina-logo.svg "share/applications/$APP_ID.desktop"
   "share/icons/hicolor/1024x1024/apps/$APP_ID.png" install.sh PKGBUILD README.txt)
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -79,7 +79,8 @@ if [ "$DRY_RUN" = 1 ]; then
   fi
   echo "dry-run: stage $name/ as root:root, mtime @$mtime"
   for m in "${members[@]}"; do echo "dry-run:   $name/$m"; done
-  echo "dry-run: strip bin/regina-linux (when strip exists), chmod 755 bin/regina"
+  echo "dry-run: strip bin/regina-linux (when strip exists), never bin/libregina_gpu.so (its digest is baked into the host), chmod 755 bin/regina"
+  echo "dry-run: bin/assets: the app's assets/ folder, which the host reads files like the logo from"
   echo "dry-run: tar -C <stage> --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
   echo "dry-run: sha256sum -> $sumfile"
   echo "dry-run: verify tar tzf, file (ELF x86-64), ldd (no 'not found')"
@@ -151,10 +152,20 @@ if command -v strip >/dev/null 2>&1; then
     || note "strip failed; keeping the binary as built"
 fi
 chmod 755 "$pkg/bin/regina-linux"
+# The module is copied byte for byte and NEVER stripped: the host opens it only
+# when its sha256 is the one baked into the host binary ("GPU module ...: digest
+# mismatch" otherwise), and a stripped module is a different file. A refused
+# module draws nothing: the terminal area stays blank (0.1.32 shipped it
+# stripped). Checked just below, and again after the tarball is written.
 install -m 755 "$gpu" "$pkg/bin/libregina_gpu.so"
-if command -v strip >/dev/null 2>&1; then
-  strip --strip-unneeded "$pkg/bin/libregina_gpu.so" 2>/dev/null || note "strip failed on libregina_gpu.so; keeping it as built"
-fi
+gpu_sha="$(sha256sum "$gpu" | awk '{print $1}')"
+grep -aqF "\"sha256\":\"$gpu_sha\"" "$binary" \
+  || die "$gpu (sha256 $gpu_sha) is not the GPU module $binary names: the host would refuse it and draw no terminal. Rebuild both together (bun exact.mjs linux twice)."
+# The host reads files it names by path (the logo) from an assets/ folder beside
+# it (EXACT_ASSETS, the launcher's job): without it the logo is not drawn.
+cp -R "$APP_DIR/assets" "$pkg/bin/assets"
+find "$pkg/bin/assets" -type f -exec chmod 644 {} +
+find "$pkg/bin/assets" -type d -exec chmod 755 {} +
 
 # The launcher: the binary beside it, a window size, a Wayland warning, and
 # exec so Ctrl+C and window signals reach the terminal itself.
@@ -177,6 +188,23 @@ here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
 
 # The window Exact's host opens, as app.json declares it.
 [ -n "${EXACT_SIZE:-}" ] || export EXACT_SIZE=1100x720
+
+# Exact's Windows window turns the GPU canvases on by itself; its Linux window
+# does not, and without this the terminal area stays blank (no canvas is ever
+# made, so no size is reported and nothing attaches).
+[ -n "${EXACT_GPU_RENDER:-}" ] || export EXACT_GPU_RENDER=1
+
+# The folder holding assets/ (the logo and other files the app names by path):
+# beside the host (the tarball, an Arch package), else in PREFIX/share/regina
+# (install.sh). Exact looks in the current directory otherwise.
+if [ -z "${EXACT_ASSETS:-}" ]; then
+  if [ -d "$here/assets" ]; then
+    EXACT_ASSETS=$here
+  elif [ -d "$here/../share/regina/assets" ]; then
+    EXACT_ASSETS=$(CDPATH= cd -- "$here/../share/regina" && pwd)
+  fi
+  [ -z "${EXACT_ASSETS:-}" ] || export EXACT_ASSETS
+fi
 
 # Exact's Linux host draws through Wayland; on plain X11 it shows nothing, so
 # say why now rather than leaving an empty window on screen.
@@ -249,6 +277,8 @@ refresh() {
 
 if [ "$uninstall" = 1 ]; then
   rm -f "$bindir/regina" "$bindir/regina-linux" "$bindir/libregina_gpu.so" "$entry" "$icon"
+  rm -rf "$prefix/share/regina/assets"
+  rmdir "$prefix/share/regina" 2>/dev/null || true
   refresh
   echo "Removed Regina from $prefix"
   exit 0
@@ -259,6 +289,10 @@ install -m 755 "$here/bin/regina-linux" "$bindir/regina-linux"
 # Exact opens the terminal canvas module from beside the binary.
 install -m 755 "$here/bin/libregina_gpu.so" "$bindir/libregina_gpu.so"
 install -m 755 "$here/bin/regina" "$bindir/regina"
+# The files the app names by path (the logo); the launcher points EXACT_ASSETS here.
+rm -rf "$prefix/share/regina/assets"
+mkdir -p "$prefix/share/regina"
+cp -R "$here/bin/assets" "$prefix/share/regina/assets"
 install -m 644 "$here/share/icons/hicolor/1024x1024/apps/com.patcito.regina.png" "$icon"
 # The entry's Exec becomes the launcher's absolute path. `%` is the Exec key's
 # field code (doubled), and the spec quotes an argument that holds anything but
@@ -310,6 +344,8 @@ depends=(
 optdepends=(
   'wl-clipboard: system clipboard copy and paste in the terminal'
 )
+# makepkg must not strip libregina_gpu.so: the host refuses a module whose sha256 is not the baked one.
+options=('!strip' '!debug')
 _sha=@SHA8@
 source=("regina-exact-linux-${_sha}.tar.gz")
 sha256sums=('@SHA256@')
@@ -319,6 +355,8 @@ package() {
   install -Dm755 bin/regina "${pkgdir}/usr/bin/regina"
   install -Dm755 bin/regina-linux "${pkgdir}/usr/bin/regina-linux"
   install -Dm755 bin/libregina_gpu.so "${pkgdir}/usr/bin/libregina_gpu.so"
+  install -d "${pkgdir}/usr/share/regina"
+  cp -R bin/assets "${pkgdir}/usr/share/regina/assets"
   install -Dm644 share/applications/com.patcito.regina.desktop \
     "${pkgdir}/usr/share/applications/com.patcito.regina.desktop"
   install -Dm644 share/icons/hicolor/1024x1024/apps/com.patcito.regina.png \

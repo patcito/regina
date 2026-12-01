@@ -122,8 +122,41 @@ pub struct Regina {
     local_seen: bool,
 }
 
+/// What Exact's Linux window needs in its environment, set before the host reads it, for a run that did not
+/// come through the `regina` launcher (which sets the same). Pure so a test can check it: given how the
+/// environment answers, the variables to set.
+///
+/// - `EXACT_GPU_RENDER=1`: Exact's Windows window turns the GPU canvases on itself, its Linux window does
+///   not, and without it no terminal canvas is ever made (the area stays blank: no size is reported, so
+///   nothing attaches). Not under an Exact agent (`EXACT_AGENT`), which draws the text rows instead.
+/// - `EXACT_ASSETS=<the host's folder>`: where the files the app names by path (the logo) are read from, when
+///   an `assets/` folder is beside the host; Exact looks in the current directory otherwise.
+#[cfg(target_os = "linux")]
+fn window_env(has: &dyn Fn(&str) -> bool, exe_dir: Option<&std::path::Path>) -> Vec<(&'static str, String)> {
+    let mut set = Vec::new();
+    if !has("EXACT_GPU_RENDER") && !has("EXACT_AGENT") {
+        set.push(("EXACT_GPU_RENDER", "1".to_string()));
+    }
+    if let Some(dir) = exe_dir.filter(|d| !has("EXACT_ASSETS") && d.join("assets").is_dir()) {
+        set.push(("EXACT_ASSETS", dir.display().to_string()));
+    }
+    set
+}
+
+#[cfg(target_os = "linux")]
+fn set_window_env() {
+    let exe = std::env::current_exe().ok();
+    for (k, v) in window_env(&|k| std::env::var_os(k).is_some(), exe.as_deref().and_then(std::path::Path::parent)) {
+        std::env::set_var(k, v);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_window_env() {}
+
 impl Default for Regina {
     fn default() -> Self {
+        set_window_env();
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
@@ -2007,5 +2040,34 @@ mod tests {
         assert!(vt.ends_with("\r\x1b[2C\x1b[?25h"), "{vt:?}");
         let hidden = screen_vt(&Screen { cursor: None, ..s });
         assert!(hidden.ends_with(b"\x1b[?25l"));
+    }
+    /// The terminal is blank in a real Linux window unless `EXACT_GPU_RENDER=1` is in the environment (Exact's
+    /// Windows window sets it, its Linux window does not): the headless drives that draw the text rows never
+    /// showed it, so this checks what a window's run sets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_window_turns_the_gpu_canvases_on_and_finds_the_assets_beside_the_host() {
+        use std::path::Path;
+        let none = |_: &str| false;
+        let dir = std::env::temp_dir().join(format!("regina-window-env-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let bare = std::env::temp_dir().join(format!("regina-window-bare-{}", std::process::id()));
+        std::fs::create_dir_all(&bare).unwrap();
+        // A window: the canvases on, and the assets folder beside the host.
+        assert_eq!(
+            super::window_env(&none, Some(dir.as_path())),
+            vec![("EXACT_GPU_RENDER", "1".to_string()), ("EXACT_ASSETS", dir.display().to_string())]
+        );
+        // No assets folder beside the host: the canvases only.
+        assert_eq!(super::window_env(&none, Some(bare.as_path())), vec![("EXACT_GPU_RENDER", "1".to_string())]);
+        assert_eq!(super::window_env(&none, None), vec![("EXACT_GPU_RENDER", "1".to_string())]);
+        // What the person (or the launcher) already set is kept.
+        let has = |k: &str| k == "EXACT_GPU_RENDER" || k == "EXACT_ASSETS";
+        assert!(super::window_env(&has, Some(dir.as_path())).is_empty());
+        // An Exact agent draws the text rows: no canvases for it.
+        let agent = |k: &str| k == "EXACT_AGENT";
+        assert_eq!(super::window_env(&agent, Some(Path::new("/nonexistent"))), Vec::<(&str, String)>::new());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&bare).ok();
     }
 }
