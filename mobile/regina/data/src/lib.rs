@@ -34,7 +34,7 @@
 use exact_data::storage;
 use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
 
-use regina_app::core::{AppCore, HomeQuery, LegacyHost, PairError, PairOutcome};
+use regina_app::core::{AppCore, HomeQuery, LegacyHost, OverviewTab, PairError, PairOutcome};
 use regina_app::pairing::{self, ManualForm, PairingInfo, PayloadParser};
 use regina_app::real::RealBackend;
 use regina_app::screen::{paint_line, Screen};
@@ -51,7 +51,7 @@ mod shapes {
 }
 use shapes::{
     About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    FloatWin, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
+    FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -175,6 +175,54 @@ fn lines(screen: &Screen, theme: &themes::TerminalTheme, last: usize) -> Vec<Lin
                 .collect(),
         })
         .collect()
+}
+
+/// A paired host's terminal has no screen in the backend (the mock's do): the
+/// rows the canvas session holds stand in for it, when it has any.
+fn screen_or_session(key: &str, screen: Screen) -> Screen {
+    if !screen.lines.is_empty() {
+        return screen;
+    }
+    match terminal::screen_rows(key) {
+        Some(rows) => Screen {
+            cols: rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as u16,
+            rows: rows.len() as u16,
+            lines: rows.into_iter().map(|t| vec![regina_app::screen::Run::plain(t)]).collect(),
+            cursor: None,
+        },
+        None => screen,
+    }
+}
+
+/// One tab of the overview as the view draws it: its card and its panes' pictures.
+fn ov_tab(t: OverviewTab, theme: &themes::TerminalTheme) -> OvTab {
+    OvTab {
+        id: t.id,
+        key: t.key,
+        label: t.label,
+        active: t.active,
+        left: t.left,
+        right: t.right,
+        up: t.up,
+        down: t.down,
+        tiles: t
+            .tiles
+            .into_iter()
+            .map(|tile| {
+                let key = tile.key;
+                let screen = screen_or_session(&key, tile.screen);
+                OvTile {
+                    key,
+                    x: tile.x,
+                    y: tile.y,
+                    w: tile.w,
+                    h: tile.h,
+                    background: theme.bg.clone(),
+                    lines: lines(&screen, theme, 22),
+                }
+            })
+            .collect(),
+    }
 }
 
 fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term {
@@ -534,6 +582,19 @@ fn placeholder(source: &str) -> Option<Value> {
         }
         .to_value(),
         "switcher" => Switcher { host: String::new(), host_name: String::new(), hosts: vec![], cards: vec![] }.to_value(),
+        "overview" => Overview { host: String::new(), host_name: String::new(), spaces: vec![] }.to_value(),
+        "tabPicture" => OvTab {
+            id: String::new(),
+            key: String::new(),
+            label: String::new(),
+            active: false,
+            left: String::new(),
+            right: String::new(),
+            up: String::new(),
+            down: String::new(),
+            tiles: vec![],
+        }
+        .to_value(),
         "paneLayout" => empty_pane_layout().to_value(),
         "paneFrames" => Value::list(vec![]),
         _ => return None,
@@ -791,15 +852,8 @@ impl Regina {
                 cards.sort_by_key(|c| order.iter().position(|k| k == &c.key).unwrap_or(usize::MAX));
                 // A paired host's terminal has no screen in the backend (the
                 // mock's do): its card shows the canvas session's rows.
-                for c in cards.iter_mut().filter(|c| c.screen.lines.is_empty()) {
-                    if let Some(rows) = terminal::screen_rows(&c.key) {
-                        c.screen = Screen {
-                            cols: rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as u16,
-                            rows: rows.len() as u16,
-                            lines: rows.into_iter().map(|t| vec![regina_app::screen::Run::plain(t)]).collect(),
-                            cursor: None,
-                        };
-                    }
+                for c in cards.iter_mut() {
+                    c.screen = screen_or_session(&c.key, std::mem::take(&mut c.screen));
                 }
                 Switcher {
                     host: v.host,
@@ -821,6 +875,47 @@ impl Regina {
                         .collect(),
                 }
                 .to_value()
+            }
+            "overview" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let theme = themes::by_id(&text(args, 3));
+                let v = core.overview(&text(args, 0), &text(args, 4), number(args, 5) as usize);
+                Overview {
+                    host: v.host,
+                    host_name: v.host_name,
+                    spaces: v
+                        .spaces
+                        .into_iter()
+                        .map(|s| OvSpace {
+                            id: s.id,
+                            name: s.name,
+                            tabs: s.tabs.into_iter().map(|t| ov_tab(t, &theme)).collect(),
+                        })
+                        .collect(),
+                }
+                .to_value()
+            }
+            "tabPicture" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let theme = themes::by_id(&text(args, 3));
+                match core.tab_picture(&text(args, 0)) {
+                    Some(t) => ov_tab(t, &theme).to_value(),
+                    // Nothing holds that terminal: an empty card.
+                    None => OvTab {
+                        id: String::new(),
+                        key: String::new(),
+                        label: String::new(),
+                        active: false,
+                        left: String::new(),
+                        right: String::new(),
+                        up: String::new(),
+                        down: String::new(),
+                        tiles: vec![],
+                    }
+                    .to_value(),
+                }
             }
             "diagnostics" => {
                 core.set_demo(flag(args, 1));
@@ -1485,7 +1580,7 @@ fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" => Some(number(args, 0)),
         "machines" => Some(number(args, 1)),
-        "terminal" | "switcher" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
+        "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
         _ => None,
     }
 }

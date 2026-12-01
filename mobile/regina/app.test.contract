@@ -1282,3 +1282,70 @@ test "a pane floats into a window over the tab, is minimized to the strip, resto
   clock settle
   expect tree missing "float-demostudio~100"
   expect tree has "pane-demostudio~100"
+
+test "Ctrl+Shift+A opens the tab overview, whose cards are the tabs of every space, arrows pick one and Enter shows it"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+Shift+A"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-overview"
+  expect tree has "ov-card-demostudio~1"
+  expect tree has "ov-card-demostudio~2"
+  expect state ovCur == "demostudio~1"
+  type "overview-grid" key "ArrowRight"
+  clock settle
+  expect state ovCur == "demostudio~2"
+  type "overview-grid" key "Enter"
+  clock settle
+  expect tree missing "route-overview"
+  expect state termKey == "demostudio~2"
+  tap "tab-overview"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-overview"
+  type "overview-grid" key "Escape"
+  clock settle
+  expect tree missing "route-overview"
+  expect state termKey == "demostudio~2"
+
+test "a tab rests under the pointer for 400 ms and its picture shows under the tab bar"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-preview"
+  tap "tab-demostudio~3" hover
+  clock +200
+  expect tree missing "tab-preview"
+  clock +400
+  clock data
+  expect tree has "tab-preview"
+  tap "terminal-title" hover
+  clock settle
+  expect tree missing "tab-preview"
+
+test "the phone layout has no tab overview"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  expect tree missing "tab-overview"

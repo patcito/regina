@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(row("app.zoom_in").map(|c| c.keys.as_str()), Some("Ctrl+Plus, Ctrl+="));
         assert!(row("escape-hatch").is_some());
         assert!(row("pane.split:right").is_some_and(|c| c.keys == "Ctrl+Shift+O"), "a split is listed by its direction");
-        assert!(row("pane.float").is_none(), "not run yet: not listed");
+        assert!(row("mod.open:picker").is_none() && row("mod.open").is_none(), "not run yet: not listed");
         let ids: Vec<&str> = global.iter().map(|c| c.id.as_str()).collect();
         let mut unique = ids.clone();
         unique.sort();
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(row("app.palette").map(|c| c.keys.as_str()), Some("Ctrl+Shift+P"));
         assert!(row("app.help").is_some_and(|c| c.keys.contains("Ctrl+")));
         assert!(row("pane.split:right").is_some_and(|c| c.keys.contains("Ctrl+Shift+O")) && row("pane.split").is_none(), "one row per direction");
-        assert!(row("pane.go:left").is_some() && row("pane.float").is_none(), "a command the app does not run yet is not offered");
+        assert!(row("pane.go:left").is_some() && row("mod.open:picker").is_none() && row("mod.open").is_none(), "a command the app does not run yet is not offered");
         assert!(all.iter().any(|c| c.name == "app.theme" && !c.arg.is_empty()), "one row per theme");
         let q = palette(&map, "PALETTE toggle");
         assert_eq!(q.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["app.palette"]);
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!((new.kind.as_str(), new.command.as_str(), new.ready), ("command", "tab.new", true));
         let split = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-o").unwrap();
         assert!(split.ready, "a split runs now");
-        let float = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-u").unwrap();
+        let float = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-k").unwrap();
         assert!(!float.ready);
     }
 }

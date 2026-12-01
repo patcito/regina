@@ -265,6 +265,90 @@ pub struct SwitcherView {
     pub cards: Vec<SwitcherCard>,
 }
 
+/// One pane of a tab's picture: where it sits (fractions 0..1 of the tab) and its screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewTile {
+    pub key: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub screen: Screen,
+}
+
+/// One tab (or a loose terminal no tab holds) of the overview.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewTab {
+    /// The document tab id (`""` for a loose terminal).
+    pub id: String,
+    /// `host~terminal` the card opens (the [`TabView::key`]).
+    pub key: String,
+    /// The [`TabView::label`].
+    pub label: String,
+    /// The tab holding the active terminal.
+    pub active: bool,
+    pub tiles: Vec<OverviewTile>,
+    /// Keys of the neighbouring cards for the arrow keys (`""`: stay).
+    pub left: String,
+    pub right: String,
+    pub up: String,
+    pub down: String,
+}
+
+/// A space of the overview: the cards of its tabs in document order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewSpace {
+    pub id: String,
+    pub name: String,
+    pub tabs: Vec<OverviewTab>,
+}
+
+/// The overview of one host: every space of its document, every tab as a picture of its panes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewView {
+    pub host: HostId,
+    pub host_name: String,
+    pub spaces: Vec<OverviewSpace>,
+}
+
+/// Where the arrow keys go from card `index` of an overview: the cards laid out
+/// in rows of `columns`, each space starting a new row, `groups` being the
+/// number of cards of each space in order. `left` and `right` step one card,
+/// `up` and `down` one visual row keeping the column (the last card of a shorter
+/// row), across the border of two spaces too. The answer is the same index when
+/// there is nowhere to go.
+pub fn overview_step(groups: &[usize], columns: usize, index: usize, key: &str) -> usize {
+    /// A row of cards: the index of its first card and how many it holds.
+    struct Row {
+        start: usize,
+        len: usize,
+    }
+    let columns = columns.max(1);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut start = 0;
+    for &count in groups {
+        let mut left = count;
+        while left > 0 {
+            let len = left.min(columns);
+            rows.push(Row { start, len });
+            start += len;
+            left -= len;
+        }
+    }
+    let total = start;
+    let Some(here) = rows.iter().position(|r| index >= r.start && index < r.start + r.len) else { return index };
+    let col = index - rows[here].start;
+    let into = |row: &Row| row.start + col.min(row.len.saturating_sub(1));
+    match key {
+        "left" if index > 0 => index - 1,
+        "right" if index + 1 < total => index + 1,
+        // One row on screen, keeping the column (the old app's rule), across spaces too.
+        "up" if here > 0 => into(&rows[here - 1]),
+        "down" if here + 1 < rows.len() => into(&rows[here + 1]),
+        _ => index,
+    }
+}
+
 /// A host's connection details for Settings › Developer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostDiagnostics {
@@ -1718,6 +1802,124 @@ impl AppCore {
         }
     }
 
+    /// The overview of a host: a card per tab of every space of its document, with
+    /// the picture of its panes ("tab overview", at tab granularity, reusing what
+    /// the switcher does per terminal). `active_key` marks the tab holding it, and
+    /// `columns` says how many cards a row of the arrows' grid holds.
+    pub fn overview(&self, host: &str, active_key: &str, columns: usize) -> OverviewView {
+        let configs = self.all_configs();
+        let id = self.active_id(host);
+        let h = configs.iter().find(|h| h.id == id).cloned();
+        let spaces = self.spaces(&id);
+        let groups: Vec<usize> = spaces.iter().map(|s| s.tabs.len()).collect();
+        let columns = columns.max(1);
+        let mut cards: Vec<Vec<OverviewTab>> = Vec::with_capacity(spaces.len());
+        for space in &spaces {
+            cards.push(
+                space
+                    .tabs
+                    .iter()
+                    .map(|tab| OverviewTab {
+                        id: tab.id.clone(),
+                        key: tab.key.clone(),
+                        label: tab.label.clone(),
+                        active: !active_key.is_empty() && tab.terminals.iter().any(|k| k == active_key),
+                        tiles: self.tab_tiles(&id, space, tab),
+                        left: String::new(),
+                        right: String::new(),
+                        up: String::new(),
+                        down: String::new(),
+                    })
+                    .collect(),
+            );
+        }
+        // The arrows: one index across every space's cards, the neighbours named by their keys ("" = stay).
+        let keys: Vec<String> = cards.iter().flatten().map(|t| t.key.clone()).collect();
+        let mut at = 0;
+        for row in cards.iter_mut() {
+            for card in row.iter_mut() {
+                let near = |dir: &str| {
+                    let to = overview_step(&groups, columns, at, dir);
+                    if to == at { String::new() } else { keys.get(to).cloned().unwrap_or_default() }
+                };
+                card.left = near("left");
+                card.right = near("right");
+                card.up = near("up");
+                card.down = near("down");
+                at += 1;
+            }
+        }
+        OverviewView {
+            host: id.clone(),
+            host_name: h.map(|h| h.name).unwrap_or_default(),
+            spaces: spaces
+                .into_iter()
+                .zip(cards)
+                .map(|(space, tabs)| OverviewSpace { id: space.id, name: space.name, tabs })
+                .collect(),
+        }
+    }
+
+    /// The overview card of the tab holding the terminal `key_text` (`host~terminal`),
+    /// on its own: its picture of panes, marked active and with no neighbours.
+    pub fn tab_picture(&self, key_text: &str) -> Option<OverviewTab> {
+        let key = TerminalKey::decode(key_text)?;
+        for space in self.spaces(&key.host) {
+            for tab in space.tabs.iter().filter(|t| t.terminals.iter().any(|k| k == key_text)) {
+                return Some(OverviewTab {
+                    id: tab.id.clone(),
+                    key: tab.key.clone(),
+                    label: tab.label.clone(),
+                    active: true,
+                    tiles: self.tab_tiles(&key.host, &space, tab),
+                    left: String::new(),
+                    right: String::new(),
+                    up: String::new(),
+                    down: String::new(),
+                });
+            }
+        }
+        None
+    }
+
+    /// One tab's picture: a tile per pane of its tree that holds a live terminal of
+    /// the tab, where the document places it. A loose terminal (no tab holds it), a
+    /// tab the document does not have, or one whose tree shows none of its terminals
+    /// is the whole card.
+    fn tab_tiles(&self, host: &str, space: &SpaceView, tab: &TabView) -> Vec<OverviewTile> {
+        let key = |t: &str| TerminalKey::new(host, t);
+        let whole = || {
+            let only = TerminalKey::decode(&tab.key).unwrap_or_else(|| key(""));
+            let screen = self.backend().screen(&only).unwrap_or_default();
+            vec![OverviewTile { key: tab.key.clone(), x: 0.0, y: 0.0, w: 1.0, h: 1.0, screen }]
+        };
+        if tab.loose {
+            return whole();
+        }
+        let state = self.backend().layout(host).filter(|l| l.loaded);
+        let doc_tab = state.as_ref().and_then(|s| s.doc.space(&space.id)).and_then(|s| s.tabs.iter().find(|t| t.id == tab.id));
+        let Some(doc_tab) = doc_tab else { return whole() };
+        let mut tiles = Vec::new();
+        for leaf in crate::panes::layout(&doc_tab.root, None).leaves {
+            let k = key(&leaf.terminal);
+            if !tab.terminals.contains(&k.encode()) {
+                continue;
+            }
+            tiles.push(OverviewTile {
+                key: k.encode(),
+                x: leaf.rect.x,
+                y: leaf.rect.y,
+                w: leaf.rect.w,
+                h: leaf.rect.h,
+                screen: self.backend().screen(&k).unwrap_or_default(),
+            });
+        }
+        if tiles.is_empty() {
+            return whole();
+        }
+        tiles
+    }
+
     pub fn diagnostics(&self) -> Vec<HostDiagnostics> {
         self.all_configs()
             .into_iter()
@@ -2110,6 +2312,72 @@ mod tests {
         }
         // A host without a document has none.
         assert!(a.spaces("nobody").is_empty());
+    }
+
+    #[test]
+    fn an_overview_has_a_card_per_tab_with_the_arrows_of_its_rows() {
+        let a = demo_app();
+        let spaces = a.spaces("demostudio");
+        let active = spaces[0].tabs[0].key.clone();
+        let v = a.overview("demostudio", &active, 3);
+        assert_eq!(v.host, "demostudio");
+        assert_eq!(v.host_name, "Studio");
+        assert_eq!(v.spaces.len(), spaces.len());
+        for (o, s) in v.spaces.iter().zip(&spaces) {
+            assert_eq!((&o.id, &o.name), (&s.id, &s.name));
+            assert_eq!(o.tabs.iter().map(|t| t.key.clone()).collect::<Vec<_>>(), s.tabs.iter().map(|t| t.key.clone()).collect::<Vec<_>>());
+            for (t, tab) in o.tabs.iter().zip(&s.tabs) {
+                assert_eq!(t.label, tab.label);
+                assert!(!t.tiles.is_empty(), "{t:?}");
+                for tile in &t.tiles {
+                    assert!(tab.terminals.contains(&tile.key), "{tile:?}");
+                    assert!((0.0..=1.0).contains(&tile.x) && (0.0..=1.0).contains(&tile.y));
+                    assert!(tile.x + tile.w <= 1.0001 && tile.y + tile.h <= 1.0001, "{tile:?}");
+                }
+            }
+        }
+        let cards: Vec<&OverviewTab> = v.spaces.iter().flat_map(|s| s.tabs.iter()).collect();
+        assert_eq!(cards.iter().filter(|t| t.active).map(|t| t.key.clone()).collect::<Vec<_>>(), vec![active.clone()]);
+        // The ends of the grid stay, the arrows name the neighbouring cards.
+        assert_eq!((cards[0].left.as_str(), cards[0].up.as_str()), ("", ""));
+        assert_eq!(cards.last().unwrap().right.as_str(), "");
+        assert_eq!(cards[1].right, cards[2].key);
+        assert_eq!(cards[1].left, cards[0].key);
+        // Active marks nothing when no terminal is given, and a host without a
+        // document (or a host at all) has no spaces.
+        assert!(a.overview("demostudio", "", 3).spaces.iter().flat_map(|s| s.tabs.iter()).all(|t| !t.active));
+        let plain = app();
+        assert!(plain.overview("nobody", "", 3).spaces.is_empty());
+        // The tab holding a terminal, on its own.
+        let picture = a.tab_picture(&active).unwrap();
+        assert_eq!((picture.key.as_str(), picture.active), (active.as_str(), true));
+        assert_eq!((picture.left.as_str(), picture.right.as_str(), picture.up.as_str(), picture.down.as_str()), ("", "", "", ""));
+        assert_eq!(picture.tiles, v.spaces[0].tabs[0].tiles);
+        assert!(a.tab_picture("demostudio~nobody").is_none());
+        assert!(a.tab_picture("not a key").is_none());
+    }
+
+    #[test]
+    fn overview_step_walks_the_rows_of_the_cards_and_stops_at_the_ends() {
+        // Two spaces (5 and 2 cards) in rows of 3: [0 1 2] [3 4] and [5 6].
+        let groups = [5, 2];
+        assert_eq!(overview_step(&groups, 3, 1, "down"), 4, "the card under it");
+        assert_eq!(overview_step(&groups, 3, 1, "up"), 1, "its row is the first");
+        assert_eq!(overview_step(&groups, 3, 4, "down"), 6, "the next space's row, keeping the column");
+        assert_eq!(overview_step(&groups, 3, 4, "up"), 1, "keeping its column");
+        assert_eq!(overview_step(&groups, 3, 5, "up"), 3, "the row above, same column");
+        assert_eq!(overview_step(&groups, 3, 3, "up"), 0);
+        assert_eq!(overview_step(&groups, 3, 2, "down"), 4, "the last card of a shorter row");
+        assert_eq!(overview_step(&groups, 3, 3, "right"), 4);
+        assert_eq!(overview_step(&groups, 3, 4, "right"), 5, "the next card is in the next space");
+        assert_eq!(overview_step(&groups, 3, 5, "left"), 4);
+        assert_eq!(overview_step(&groups, 3, 0, "left"), 0, "the first card stays");
+        assert_eq!(overview_step(&groups, 3, 0, "up"), 0);
+        assert_eq!(overview_step(&groups, 3, 6, "right"), 6, "the last card stays");
+        assert_eq!(overview_step(&groups, 3, 6, "down"), 6);
+        assert_eq!(overview_step(&groups, 5, 2, "down"), 6, "a space of one row: the next space, column kept");
+        assert_eq!(overview_step(&groups, 5, 5, "up"), 0);
+        assert_eq!(overview_step(&[], 3, 0, "down"), 0);
     }
 
     #[test]

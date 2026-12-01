@@ -475,7 +475,7 @@ fn an_unreadable_old_secret_is_left_alone() {
 /// (left, top, width, height) as CSS percents.
 fn pane_layout(app: &mut App, key: &str) -> (Vec<String>, Vec<(String, String, String, String)>, usize) {
     let l = app.ask("paneLayout", &[s(key), Value::Number(now()), Value::Bool(false)]);
-    let keys = list(field(&l, 7)).iter().map(text).collect();
+    let keys = list(field(&l, 8)).iter().map(text).collect();
     let places = list(field(&l, 5))
         .iter()
         .map(|p| (text(field(p, 2)), text(field(p, 3)), text(field(p, 4)), text(field(p, 5))))
