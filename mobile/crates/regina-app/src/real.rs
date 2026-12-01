@@ -27,8 +27,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::{
-    Attached, Backend, BackendError, BackendEvent, Diagnostics, Op, ServerInfo, TermStream,
+    Attached, Backend, BackendError, BackendEvent, Diagnostics, LayoutState, NewIn, Op, ServerInfo, TermStream,
 };
+use crate::layout::{Op as LayoutOp, Space, Tab};
+use crate::layout_sync::{Send, SetOutcome, Sync as LayoutSync};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, TerminalKey, Transport, Workspace};
 use crate::screen::Screen;
 
@@ -172,6 +174,7 @@ pub enum PortRequest {
     Create {
         cwd: Option<String>,
         space: Option<String>,
+        tab: Option<String>,
         cols: u16,
         rows: u16,
     },
@@ -181,6 +184,14 @@ pub enum PortRequest {
     Rename {
         terminal: String,
         name: String,
+    },
+    DocGet {
+        name: String,
+    },
+    DocSet {
+        name: String,
+        version: u64,
+        value: String,
     },
 }
 
@@ -236,6 +247,9 @@ pub trait ClientPort {
     fn name(&self) -> &'static str;
 }
 
+/// The core document that keeps the spaces and tabs (the old desktop app's).
+pub const LAYOUT_DOC: &str = "herdr-app";
+
 pub const UNLINKED_REASON: &str = "This build has no network transport linked. Turn on Demo Mode in Settings › Developer to try the app.";
 
 /// The client `AppCore::default()` uses, for tests and for the mock-only
@@ -283,6 +297,13 @@ enum PendingOp {
     },
     Close(TerminalKey),
     Rename(TerminalKey),
+    /// A shell for a new space or tab: the document gets it once the core answered.
+    CreateIn {
+        host: HostId,
+        plan: NewIn,
+    },
+    DocGet,
+    DocSet,
 }
 
 struct Link {
@@ -300,6 +321,10 @@ struct Link {
     last_error: String,
     /// Why the connection is on TCP, when the client said.
     fallback_reason: String,
+    /// The host's workspace document and our edits to it.
+    layout: LayoutSync,
+    /// A failed edit, until it was shown.
+    layout_problem: String,
 }
 
 pub struct RealBackend<C: ClientPort> {
@@ -354,6 +379,77 @@ impl<C: ClientPort> RealBackend<C> {
         }
     }
 
+    /// Sends the next document request of every connected host that has one to send.
+    fn pump_layout(&mut self) {
+        let hosts: Vec<HostId> = self.links.keys().cloned().collect();
+        for host in hosts {
+            let Some(link) = self.links.get_mut(&host) else { continue };
+            let (Some(conn), true) = (link.conn, link.state.is_connected()) else { continue };
+            let Some(send) = link.layout.next() else { continue };
+            let (request, op) = match send {
+                Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into() }, PendingOp::DocGet),
+                Send::Set { version, value } => {
+                    (PortRequest::DocSet { name: LAYOUT_DOC.into(), version, value: value.to_string() }, PendingOp::DocSet)
+                }
+            };
+            match self.client.request(conn, request) {
+                Ok(n) => {
+                    link.pending.insert(n, op);
+                }
+                Err(e) => match op {
+                    PendingOp::DocGet => link.layout.got(Err(e)),
+                    _ => link.layout.wrote(SetOutcome::Failed(e)),
+                },
+            }
+        }
+    }
+
+    /// The document the new shell belongs in: the space it was made for and the edit that adds it.
+    fn plan_ops(plan: NewIn, terminal: &str) -> (String, Vec<LayoutOp>) {
+        match plan {
+            NewIn::Space { space, tab, pane, name, folder } => {
+                let t = Tab::new(&tab, &pane, terminal);
+                let s = Space { id: space.clone(), name: name.trim().to_string(), folder, tabs: vec![t], ..Default::default() };
+                (space, vec![LayoutOp::AddSpace { space: s }])
+            }
+            NewIn::Tab { space, tab, pane, name, at, .. } => {
+                let mut t = Tab::new(&tab, &pane, terminal);
+                if !name.trim().is_empty() {
+                    t.set_name(&name);
+                }
+                (space.clone(), vec![LayoutOp::AddTab { space, tab: t, at }])
+            }
+        }
+    }
+
+    /// A `doc.get` answer: its value and version.
+    fn doc_answer(result: Result<String, String>) -> Result<(serde_json::Value, u64), String> {
+        let text = result?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Cannot read this machine\x27s layout: {e}"))?;
+        let version = v["version"].as_u64().ok_or_else(|| "Layout document has no version".to_string())?;
+        Ok((v["value"].clone(), version))
+    }
+
+    /// A `doc.set` answer.
+    fn set_answer(result: Result<String, String>) -> SetOutcome {
+        let text = match result {
+            Ok(t) => t,
+            Err(e) => return SetOutcome::Failed(e),
+        };
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => return SetOutcome::Failed(format!("Layout write answered badly: {e}")),
+        };
+        let Some(version) = v["version"].as_u64() else {
+            return SetOutcome::Failed("Layout write returned no version".into());
+        };
+        if v["conflict"].as_bool() == Some(true) {
+            SetOutcome::Conflict { value: v["value"].clone(), version }
+        } else {
+            SetOutcome::Written(version)
+        }
+    }
+
     fn host_of(&self, conn: Connection) -> Option<HostId> {
         self.links.iter().find(|(_, l)| l.conn == Some(conn)).map(|(h, _)| h.clone())
     }
@@ -391,6 +487,8 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             last_logged: None,
             last_error: String::new(),
             fallback_reason: String::new(),
+            layout: LayoutSync::default(),
+            layout_problem: String::new(),
         };
         self.links.insert(host.id.clone(), link);
         self.events.push(BackendEvent::State { host: host.id.clone(), state: ConnectionState::Connecting });
@@ -536,6 +634,54 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             .map_err(BackendError::Refused)
     }
 
+    fn layout(&self, host: &str) -> Option<LayoutState> {
+        let l = self.links.get(host)?;
+        if !l.state.is_connected() {
+            return None;
+        }
+        Some(LayoutState { doc: l.layout.view(), loaded: l.layout.loaded(), problem: l.layout.error().to_string() })
+    }
+
+    fn layout_edit(&mut self, host: &str, ops: Vec<LayoutOp>) -> Result<(), BackendError> {
+        self.link_mut(host)?;
+        self.links.get_mut(host).expect("link_mut found it").layout.push(ops);
+        self.pump_layout();
+        Ok(())
+    }
+
+    fn create_in(&mut self, host: &str, plan: NewIn, _now_ms: f64) -> Result<(), BackendError> {
+        let (conn, _) = self.link_mut(host)?;
+        let (space, tab, folder) = match &plan {
+            NewIn::Space { space, tab, folder, .. } | NewIn::Tab { space, tab, folder, .. } => {
+                (space.clone(), tab.clone(), folder.clone())
+            }
+        };
+        let cwd = Some(folder).filter(|f| !f.is_empty());
+        let n = self
+            .client
+            .request(conn, PortRequest::Create { cwd, space: Some(space), tab: Some(tab), cols: 80, rows: 24 })
+            .map_err(BackendError::Refused)?;
+        self.links
+            .get_mut(host)
+            .expect("link_mut found it")
+            .pending
+            .insert(n, PendingOp::CreateIn { host: host.into(), plan });
+        Ok(())
+    }
+
+    fn take_layout_error(&mut self, host: &str) -> String {
+        match self.links.get_mut(host) {
+            Some(l) => {
+                let mut e = std::mem::take(&mut l.layout_problem);
+                if e.is_empty() && l.layout.loaded() {
+                    e = l.layout.take_error();
+                }
+                e
+            }
+            None => String::new(),
+        }
+    }
+
     fn create_terminal(&mut self, host: &str, workspace: &str, _now_ms: f64) -> Result<(), BackendError> {
         let (conn, _) = self.link_mut(host)?;
         let w = self.client.workspaces(conn).into_iter().find(|w| w.id == workspace);
@@ -546,7 +692,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         };
         let n = self
             .client
-            .request(conn, PortRequest::Create { cwd, space, cols: 80, rows: 24 })
+            .request(conn, PortRequest::Create { cwd, space, tab: None, cols: 80, rows: 24 })
             .map_err(BackendError::Refused)?;
         self.links
             .get_mut(host)
@@ -613,6 +759,11 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                     }
                 }
                 PortEvent::Core { kind, terminal } => {
+                    if kind == "doc" {
+                        if let Some(l) = self.links.get_mut(&host) {
+                            l.layout.changed();
+                        }
+                    }
                     let line = match terminal {
                         Some(t) => format!("{kind}: {t}"),
                         None => kind,
@@ -664,6 +815,30 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                         (Some(PendingOp::Create { .. }), Err(error)) => {
                             self.events.push(BackendEvent::Failed { key: None, op: Op::Create, error })
                         }
+                        (Some(PendingOp::CreateIn { host, plan }), Ok(id)) => {
+                            let (workspace, ops) = Self::plan_ops(plan, &id);
+                            if let Some(l) = self.links.get_mut(&host) {
+                                l.layout.push(ops);
+                            }
+                            self.events.push(BackendEvent::Created {
+                                key: TerminalKey::new(host.clone(), id),
+                                host,
+                                workspace,
+                            });
+                        }
+                        (Some(PendingOp::CreateIn { .. }), Err(error)) => {
+                            self.events.push(BackendEvent::Failed { key: None, op: Op::Create, error })
+                        }
+                        (Some(PendingOp::DocGet), result) => {
+                            if let Some(l) = self.links.get_mut(&host) {
+                                l.layout.got(Self::doc_answer(result));
+                            }
+                        }
+                        (Some(PendingOp::DocSet), result) => {
+                            if let Some(l) = self.links.get_mut(&host) {
+                                l.layout.wrote(Self::set_answer(result));
+                            }
+                        }
                         (Some(PendingOp::Close(_) | PendingOp::Rename(_)), Ok(_)) => {}
                         (None, _) => {}
                     }
@@ -688,6 +863,9 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 s => s,
             };
             if state != link.state {
+                if state.is_connected() && !link.state.is_connected() {
+                    link.layout.reconnected();
+                }
                 // Attachments outlive a lost connection: regina-client resumes
                 // them on the same connection (Suspended, then Resumed) and
                 // the canvas's link keeps using them. Forgetting them here
@@ -729,6 +907,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             }
             link.statuses = now;
         }
+        self.pump_layout();
         std::mem::take(&mut self.events)
     }
 
@@ -891,6 +1070,79 @@ mod tests {
         (b, shared)
     }
 
+    fn answer(shared: &Rc<RefCell<Shared>>, request: u64, json: serde_json::Value) {
+        shared.borrow_mut().events.push((1, PortEvent::Reply { request, result: Ok(json.to_string()) }));
+    }
+
+    fn sent_docs(shared: &Rc<RefCell<Shared>>) -> Vec<PortRequest> {
+        shared.borrow().requests.iter().filter(|r| matches!(r, PortRequest::DocGet { .. } | PortRequest::DocSet { .. })).cloned().collect()
+    }
+
+    #[test]
+    fn the_document_is_read_on_connect_and_an_edit_survives_a_conflict() {
+        let (mut b, shared) = up();
+        assert_eq!(sent_docs(&shared), vec![PortRequest::DocGet { name: LAYOUT_DOC.into() }]);
+        assert_eq!(b.layout("h1").map(|l| l.loaded), Some(false));
+        answer(&shared, 1, serde_json::json!({"value": {"spaces": [{"id": "a", "name": "old", "tabs": []}], "x": 1}, "version": 3}));
+        b.poll(2.0);
+        assert_eq!(b.layout("h1").unwrap().doc.spaces.len(), 1);
+        // A rename goes out against the version read.
+        b.layout_edit("h1", vec![LayoutOp::RenameSpace { id: "a".into(), name: "new".into() }]).unwrap();
+        let Some(PortRequest::DocSet { version, value, .. }) = sent_docs(&shared).pop() else { panic!("a write") };
+        assert_eq!(version, 3);
+        assert!(value.contains("\"new\""));
+        assert_eq!(b.layout("h1").unwrap().doc.spaces[0].name, "new", "shown before the core answers");
+        // Someone wrote first: the same edit is made again on what the core holds.
+        answer(
+            &shared,
+            2,
+            serde_json::json!({"conflict": true, "version": 4, "value": {"spaces": [{"id": "a", "name": "old", "tabs": []}, {"id": "b", "tabs": [], "color": "teal"}], "x": 1}}),
+        );
+        b.poll(3.0);
+        let Some(PortRequest::DocSet { version, value, .. }) = sent_docs(&shared).pop() else { panic!("written again") };
+        assert_eq!(version, 4);
+        let v: serde_json::Value = serde_json::from_str(&value).unwrap();
+        assert_eq!((v["spaces"][0]["name"].as_str(), v["spaces"][1]["color"].as_str(), v["x"].as_u64()), (Some("new"), Some("teal"), Some(1)));
+        answer(&shared, 3, serde_json::json!({"version": 5}));
+        b.poll(4.0);
+        assert_eq!(b.layout("h1").unwrap().doc.spaces.len(), 2);
+        assert_eq!(b.take_layout_error("h1"), "");
+    }
+
+    #[test]
+    fn a_new_space_waits_for_its_terminal_then_goes_into_the_document() {
+        let (mut b, shared) = up();
+        answer(&shared, 1, serde_json::json!({"value": null, "version": 0}));
+        b.poll(2.0);
+        let plan = NewIn::Space { space: "sp1".into(), tab: "tb1".into(), pane: "p1".into(), name: "work".into(), folder: "/w".into() };
+        b.create_in("h1", plan, 2.0).unwrap();
+        let Some(PortRequest::Create { cwd, space, tab, .. }) = shared.borrow().requests.last().cloned() else { panic!("a create") };
+        assert_eq!((cwd.as_deref(), space.as_deref(), tab.as_deref()), (Some("/w"), Some("sp1"), Some("tb1")));
+        assert!(b.layout("h1").unwrap().doc.spaces.is_empty(), "not before the core made the shell");
+        shared.borrow_mut().events.push((1, PortEvent::Reply { request: 2, result: Ok("t9".into()) }));
+        let events = b.poll(3.0);
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::Created { key, workspace, .. } if key.terminal == "t9" && workspace == "sp1")), "{events:?}");
+        let doc = b.layout("h1").unwrap().doc;
+        assert_eq!(doc.spaces[0].name, "work");
+        assert_eq!(doc.spaces[0].tabs[0].terminals(), ["t9"]);
+        let Some(PortRequest::DocSet { value, .. }) = sent_docs(&shared).pop() else { panic!("the document is written") };
+        assert!(value.contains("t9"));
+    }
+
+    #[test]
+    fn a_reconnect_reads_the_document_again_and_a_doc_event_does() {
+        let (mut b, shared) = up();
+        answer(&shared, 1, serde_json::json!({"value": {"spaces": []}, "version": 1}));
+        b.poll(2.0);
+        assert_eq!(sent_docs(&shared).len(), 1);
+        shared.borrow_mut().events.push((1, PortEvent::Core { kind: "doc".into(), terminal: None }));
+        b.poll(3.0);
+        assert_eq!(sent_docs(&shared).len(), 2, "read again after the core's doc event");
+        answer(&shared, 2, serde_json::json!({"value": {"spaces": [{"id": "z", "tabs": []}]}, "version": 2}));
+        b.poll(4.0);
+        assert_eq!(b.layout("h1").unwrap().doc.spaces[0].id, "z");
+    }
+
     #[test]
     fn a_dial_becomes_state_lists_and_numbered_replies() {
         let client = FakeClient::default();
@@ -933,7 +1185,8 @@ mod tests {
         assert_eq!(shared.borrow().requests.len(), n);
         // The reply makes it attached, with the echo channel the hello has.
         shared.borrow_mut().state = Some(connected(&["regina_echo"]));
-        shared.borrow_mut().events.push((1, PortEvent::Reply { request: 1, result: Ok(String::new()) }));
+        let attach_request = shared.borrow().next_request;
+        shared.borrow_mut().events.push((1, PortEvent::Reply { request: attach_request, result: Ok(String::new()) }));
         let events = b.poll(2.0);
         assert!(events.contains(&BackendEvent::Attached { key: key.clone(), echo_channel: true }), "{events:?}");
         // Attached now: the canvas's size is a resize, input goes to the core in order.

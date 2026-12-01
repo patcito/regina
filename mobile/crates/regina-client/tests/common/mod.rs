@@ -288,6 +288,7 @@ pub fn shell(client: &Client) -> String {
             cols: 80,
             rows: 24,
             space: None,
+            tab: None,
         })
         .unwrap()
 }

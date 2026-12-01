@@ -279,7 +279,7 @@ fn the_polled_port_carries_a_session_without_blocking_its_caller() {
     };
     wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
     let create =
-        net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, cols: 80, rows: 24 }).unwrap();
+        net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, tab: None, cols: 80, rows: 24 }).unwrap();
     let PortEvent::Reply { result: Ok(address), .. } =
         wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == create))
     else {
@@ -351,7 +351,7 @@ fn an_undrained_port_holds_a_bounded_amount_of_output() {
         })
     };
     until("connected", LONG, || matches!(net.state(conn), Some(ConnectionState::Connected { .. })).then_some(()));
-    let create = net.request(conn, Request::Create { cwd: Some("/".into()), space: None, cols: 80, rows: 24 }).unwrap();
+    let create = net.request(conn, Request::Create { cwd: Some("/".into()), space: None, tab: None, cols: 80, rows: 24 }).unwrap();
     let address = reply(create).unwrap();
     let attach =
         net.request(conn, Request::Attach { terminal: address.clone(), cols: 80, rows: 24, history: 0 }).unwrap();
@@ -513,4 +513,57 @@ fn dropping_a_client_mid_dial_returns_at_once() {
         drop(client);
         assert!(t.elapsed() < Duration::from_secs(2), "drop waited {:?} for a dial", t.elapsed());
     }
+}
+
+/// The workspace document the port reads and writes with a version: a write against an old
+/// version comes back as the conflict with what the core holds, and a space's terminal carries
+/// the `herdr.space` and `herdr.tab` labels it was made with.
+#[test]
+fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
+    use regina_client::port::{Network, PortEvent, Request};
+    let core = Core::start();
+    let net = Network::new(quick());
+    let conn = net.dial(core.host());
+    let mut seen = Vec::new();
+    let mut wait = |what: &str, pred: &dyn Fn(&PortEvent) -> bool| -> PortEvent {
+        until(what, LONG, || {
+            seen.extend(net.drain().into_iter().map(|(_, e)| e));
+            let at = seen.iter().position(pred)?;
+            Some(seen.remove(at))
+        })
+    };
+    wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
+    let mut reply = |request: Request| -> serde_json::Value {
+        let n = net.request(conn, request).unwrap();
+        let PortEvent::Reply { result, .. } = wait("reply", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == n)) else {
+            unreachable!()
+        };
+        serde_json::from_str(&result.unwrap()).unwrap()
+    };
+    let name = "herdr-app".to_string();
+    let first = reply(Request::DocGet { name: name.clone() });
+    assert!(first["value"].is_null());
+    let v0 = first["version"].as_u64().unwrap();
+    let doc = serde_json::json!({"spaces": [{"id": "sp1", "name": "work", "folder": "/w", "tabs": [], "color": "teal"}]});
+    let written = reply(Request::DocSet { name: name.clone(), version: v0, value: doc.to_string() });
+    let v1 = written["version"].as_u64().unwrap();
+    assert!(v1 > v0 && written["conflict"].is_null());
+    // The same old version again: refused, with what the core holds.
+    let other = serde_json::json!({"spaces": [{"id": "sp2", "tabs": []}]});
+    let refused = reply(Request::DocSet { name: name.clone(), version: v0, value: other.to_string() });
+    assert_eq!(refused["conflict"], true);
+    assert_eq!(refused["version"].as_u64(), Some(v1));
+    assert_eq!(refused["value"], doc, "nothing of ours was written, and nothing of theirs lost");
+    // A shell made for that space and tab carries both labels.
+    let created = net
+        .request(conn, Request::Create { cwd: Some("/tmp".into()), space: Some("sp1".into()), tab: Some("tb1".into()), cols: 80, rows: 24 })
+        .unwrap();
+    let PortEvent::Reply { result: Ok(address), .. } =
+        wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == created))
+    else {
+        panic!("create failed")
+    };
+    let got = core.ok(&["get", &address, "--json"]);
+    let labels = got.to_string();
+    assert!(labels.contains("herdr.space") && labels.contains("sp1") && labels.contains("herdr.tab") && labels.contains("tb1"), "{labels}");
 }

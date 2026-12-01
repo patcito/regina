@@ -241,7 +241,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 90 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 115 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -259,7 +259,7 @@ if group client; then
     wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
   expect "regina-client: unit tests" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
-  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists" 0 "test result: ok. 10 passed" -- \
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
   # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
   old="$ROOT/mobile/.build/old-core/herdr-core"
@@ -288,7 +288,7 @@ if group netem; then
     if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
   done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
-    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 10 passed" -- \
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 11 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
   else
     echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
@@ -383,7 +383,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^30 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^34 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&

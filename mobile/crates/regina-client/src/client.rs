@@ -321,8 +321,15 @@ impl Remote for Client {
         if spec.cols > 0 && spec.rows > 0 {
             params["size"] = json!({"cols": spec.cols, "rows": spec.rows});
         }
+        let mut labels = serde_json::Map::new();
         if let Some(space) = spec.space {
-            params["labels"] = json!({"herdr.space": space});
+            labels.insert("herdr.space".into(), space.into());
+        }
+        if let Some(tab) = spec.tab {
+            labels.insert("herdr.tab".into(), tab.into());
+        }
+        if !labels.is_empty() {
+            params["labels"] = labels.into();
         }
         let r = self.call("terminal.run", params)?;
         r["address"]

@@ -15,6 +15,7 @@
 //! rename) are sent at once and answered later, as events: the UI thread never
 //! blocks on a round trip, and the screens show the pending state meanwhile.
 
+use crate::layout::{Document, Op as LayoutOp};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, TerminalKey, Transport, Workspace};
 use crate::screen::Screen;
 
@@ -241,6 +242,44 @@ pub trait Backend {
     fn screen(&self, key: &TerminalKey) -> Option<Screen>;
     /// Advances to `now_ms` and drains what happened since the last call.
     fn poll(&mut self, now_ms: f64) -> Vec<BackendEvent>;
+    /// The host's spaces and tabs (its `herdr-app` document), with our edits on it;
+    /// `None` for a backend that has none.
+    fn layout(&self, _host: &str) -> Option<LayoutState> {
+        None
+    }
+    /// Edits the document (rename, close, move). They are applied again on a
+    /// newer document when someone else wrote first.
+    fn layout_edit(&mut self, _host: &str, _ops: Vec<LayoutOp>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("This host does not keep spaces and tabs.".into()))
+    }
+    /// Opens a shell for a new space or tab and adds it to the document once the
+    /// core answered; [`BackendEvent::Created`] follows.
+    fn create_in(&mut self, _host: &str, _plan: NewIn, _now_ms: f64) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("This host does not keep spaces and tabs.".into()))
+    }
+    /// A write that failed, once (shown as a toast).
+    fn take_layout_error(&mut self, _host: &str) -> String {
+        String::new()
+    }
     /// A short name for Settings › Developer: `mock`, `regina-client`.
     fn kind(&self) -> &'static str;
+}
+
+/// A host's workspace document as the screens read it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LayoutState {
+    pub doc: Document,
+    /// Read from the core (false while loading, or when the core's document cannot be read).
+    pub loaded: bool,
+    /// Why it is not usable, when it is not.
+    pub problem: String,
+}
+
+/// What a new shell is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NewIn {
+    /// A new space with its first tab, named `name` ("": by its folder), in `folder` ("": the core's default).
+    Space { space: String, tab: String, pane: String, name: String, folder: String },
+    /// A new tab of `space`, at `at` (the end when none).
+    Tab { space: String, tab: String, pane: String, name: String, folder: String, at: Option<usize> },
 }

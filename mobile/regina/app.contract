@@ -74,6 +74,11 @@ shape Section
   statusSymbol: string
   count: number
   rows: Row[]
+  // The document space this section is ("" for a plain folder group), its place among them, and where it can move.
+  space: string
+  pos: number
+  canUp: bool
+  canDown: bool
 
 shape HostBlock
   id: string
@@ -101,8 +106,23 @@ shape Home
   alertTitle: string
   alertBody: string
   alertUrl: string
+  // A message about the spaces and tabs (a save that failed), numbered like the alert.
+  note: string
+  noteSeq: number
   // The last terminal a New Session made (`host~terminal`), once the core answered.
   created: string
+
+// A tab of the open terminal's space (or a terminal no tab holds: loose), as the tab bar draws it.
+shape TabItem
+  id: string
+  label: string
+  name: string
+  key: string
+  loose: bool
+  active: bool
+  pos: number
+  canLeft: bool
+  canRight: bool
 
 shape HostRow
   id: string
@@ -139,6 +159,14 @@ shape Term
   cursorCol: number
   cursorRow: number
   lines: Line[]
+  // The id of the document space the terminal is in ("" when none) and that space's tabs.
+  space: string
+  tabs: TabItem[]
+  // Where Tab Next, Previous, Space Next and Previous go (a terminal key, "" when there is nowhere), and where each space begins.
+  tabPrev: string
+  tabNext: string
+  spacePrev: string
+  spaceNext: string
 
 shape Card
   key: string
@@ -290,6 +318,8 @@ fn accName(k: string): string = k == "pipe" ? "|" : k == "tilde" ? "~" : k == "s
 // modifier alone or a dead key.
 fn keyName(k: string): string = k == " " ? "space" : k == "ArrowLeft" ? "left" : k == "ArrowRight" ? "right" : k == "ArrowUp" ? "up" : k == "ArrowDown" ? "down" : k == "Control" or k == "Shift" or k == "Alt" or k == "Meta" or k == "Dead" or k == "Process" or k == "Unidentified" ? "" : k.toLowerCase()
 fn chordOf(k: string, e: KeyboardEvent): string = keyName(k) == "" ? "" : `${e.ctrlKey ? "ctrl-" : ""}${e.altKey ? "alt-" : ""}${e.shiftKey ? "shift-" : ""}${e.metaKey ? "cmd-" : ""}${keyName(k)}`
+fn numArg(a: string): number = match parseNumber(a) { case some(n) => n, case none => 0 }
+fn firstKey(rows: Row[]): string = match rows.at(0) { case some(r) => r.key, case none => "" }
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
 fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
@@ -370,6 +400,20 @@ component Regina
   state scanPayload = ""
   state pasteLink = ""
   state toast = ""
+  // The space or tab a menu or dialog is about (host, space id, tab id; a loose terminal has no tab id, its key is wsKey), its name, and the name being typed.
+  state wsHost = ""
+  state wsSpace = ""
+  state wsTab = ""
+  state wsKey = ""
+  state wsName = ""
+  state wsRaw = ""
+  state wsDraft = ""
+  // Where the aimed space or tab can move: its target positions (1 = first) and whether it can.
+  state wsArg = ""
+  state wsArgDown = ""
+  state wsCanUp = false
+  state wsCanDown = false
+  state notedSeq = 0
 
   resource time = exactTime() as shape Time
   // The device's keyboard inset: the button's latch, and nothing else.
@@ -414,6 +458,7 @@ component Regina
   mutation refreshed as shape Reply refreshes home, hostList
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
+  mutation workspaceEdited as shape Reply queue refreshes home, term then afterWorkspace
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
   mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
@@ -445,6 +490,13 @@ component Regina
   // The keys the desktop runs (ready ones), by chord, for the global capture below.
   derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
   derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
+  // The host a space or tab command is about: the open terminal's, else the first one shown.
+  derive wsHostNow = termKey != "" ? term.host : home.activeHost
+  // The open terminal's tab (none for a terminal no tab holds), and the active host's spaces that have terminals.
+  derive activeTabId = match first(term.tabs.filter(t => t.active)) { case some(t) => t.id, case none => "" }
+  derive activeTabKey = match first(term.tabs.filter(t => t.active)) { case some(t) => t.key, case none => "" }
+  derive hostSections = match first(home.hosts.filter(h => h.active)) { case some(h) => h.sections, case none => [] }
+  derive spaceSections = hostSections.filter(s => s.space != "" and s.rows.length > 0)
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
@@ -606,10 +658,59 @@ component Regina
       copySelection()
     else if name == "terminal.paste" and termKey != ""
       send termSent = terminalMessage(termKey, "paste")
-    else if name == "tab.new" or name == "space.new"
-      newSession(home.activeHost, "")
-    else if (name == "tab.close" or name == "pane.close") and termKey != ""
+    else if name == "space.new"
+      wsDo("space.new", wsHostNow, "", "", arg)
+    else if name == "tab.new"
+      wsDo("tab.new", wsHostNow, term.space, "", arg)
+    else if name == "tab.close" and termKey != ""
+      if activeTabId != ""
+        leaveClosing(term.space, activeTabId)
+        wsDo("tab.close", term.host, term.space, activeTabId, "")
+      else
+        askClose(termKey, term.title)
+    else if name == "pane.close" and termKey != ""
       askClose(termKey, term.title)
+    else if name == "space.close" and term.space != ""
+      if confirmClose
+        aimSpace(term.host, term.space, term.workspace)
+        showModal("ws-close")
+      else
+        leaveClosing(term.space, "")
+        wsDo("space.close", term.host, term.space, "", "")
+    else if name == "space.rename" and term.space != ""
+      if arg != ""
+        wsDo("space.rename", term.host, term.space, "", arg)
+      else
+        aimSpace(term.host, term.space, term.workspace)
+        wsDraft = term.workspace
+        showModal("ws-rename")
+    else if name == "tab.rename" and activeTabId != ""
+      if arg != ""
+        wsDo("tab.rename", term.host, term.space, activeTabId, arg)
+      else
+        aimTab(term.host, term.space, activeTabId, "", term.tabs.filter(t => t.active).map(t => t.label).join(""), term.tabs.filter(t => t.active).map(t => t.name).join(""))
+        wsDraft = term.tabs.filter(t => t.active).map(t => t.name).join("")
+        showModal("ws-rename")
+    else if name == "tab.next" and term.tabNext != ""
+      showKey(term.tabNext)
+    else if name == "tab.prev" and term.tabPrev != ""
+      showKey(term.tabPrev)
+    else if name == "tab.select"
+      match term.tabs.at(max(0, numArg(arg) - 1))
+        case some(t)
+          showKey(t.key)
+        case none
+          toast = `No tab ${arg}`
+    else if name == "space.next" and term.spaceNext != ""
+      showKey(term.spaceNext)
+    else if name == "space.prev" and term.spacePrev != ""
+      showKey(term.spacePrev)
+    else if name == "space.select"
+      match spaceSections.at(max(0, numArg(arg) - 1))
+        case some(s)
+          showKey(firstKey(s.rows))
+        case none
+          toast = `No space ${arg}`
   action afterKeysReset
     toast = replyCode(keysDone) == "" ? "Keys reset to the defaults" : reply(keysDone)
 
@@ -747,6 +848,78 @@ component Regina
     if home.created != openedCreated
       openedCreated = home.created
       openTerminal(home.created)
+  // ---- spaces and tabs (the document herdr-app: shared with the previous desktop app) ----
+  // Every edit is one request; a new space or tab opens its terminal when the host answers (openNew).
+  action wsDo(op: string, host: string, space: string, tab: string, arg: string)
+    send workspaceEdited = workspaceDo(op, host, space, tab, arg, demoMode)
+  action afterWorkspace
+    if reply(workspaceEdited) != ""
+      toast = reply(workspaceEdited)
+    else if haptics
+      haptic("success")
+  action showKey(key: string)
+    if key != ""
+      aimed = key
+      nav = top(nav).name == "terminal" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
+  action aimSpace(host: string, space: string, name: string)
+    wsHost = host
+    wsSpace = space
+    wsTab = ""
+    wsKey = ""
+    wsName = name
+    wsRaw = name
+  // A section's menu knows its place: Move Up goes to pos - 1, Move Down to pos + 1.
+  action aimSection(host: string, space: string, name: string, pos: number, up: bool, down: bool)
+    aimSpace(host, space, name)
+    wsArg = `${pos - 1}`
+    wsArgDown = `${pos + 1}`
+    wsCanUp = up
+    wsCanDown = down
+  action aimTabItem(host: string, space: string, id: string, key: string, name: string, raw: string, pos: number, left: bool, right: bool)
+    aimTab(host, space, id, key, name, raw)
+    wsArg = `${pos - 1}`
+    wsArgDown = `${pos + 1}`
+    wsCanUp = left
+    wsCanDown = right
+  action aimTab(host: string, space: string, tab: string, key: string, name: string, raw: string)
+    wsHost = host
+    wsSpace = space
+    wsTab = tab
+    wsKey = key
+    wsName = name
+    wsRaw = raw
+  action askWsRename
+    wsDraft = wsRaw
+    showModal("ws-rename")
+  action editWsDraft(v: string)
+    wsDraft = v
+  action wsRenameSave
+    if wsKey == "" or wsTab != ""
+      wsDo(wsTab != "" ? "tab.rename" : "space.rename", wsHost, wsSpace, wsTab, wsDraft.trim())
+  action askWsClose
+    if confirmClose
+      showModal("ws-close")
+    else
+      wsCloseNow()
+  // Closing the tab (or the space) that is open moves to the next tab, or leaves the terminal when there is none.
+  action leaveClosing(space: string, tab: string)
+    if top(nav).name == "terminal" and term.space == space and (tab == "" or tab == activeTabId)
+      if tab != "" and term.tabNext != ""
+        showKey(term.tabNext)
+      else
+        nav = back(nav)
+  action wsCloseNow
+    if wsTab == "" and wsKey != ""
+      closeKey(wsKey)
+    else
+      leaveClosing(wsSpace, wsTab)
+      wsDo(wsTab != "" ? "tab.close" : "space.close", wsHost, wsSpace, wsTab, wsKey)
+  task wsNote when home.noteSeq > notedSeq key=home.noteSeq
+    after(1, showNote)
+  action showNote
+    if home.noteSeq > notedSeq and home.note != ""
+      toast = home.note
+    notedSeq = home.noteSeq
   action connectHost(id: string)
     send connected = connectHost(id, demoMode)
   action disconnectHost(id: string)
@@ -1125,6 +1298,9 @@ component Regina
                           image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
                           button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
                             image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
+                          if desktop and s.space != ""
+                            button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" padding=4 testId=`space-more-${s.key}`
+                              image "symbol:more" color="-exact-secondary-label" font="-exact-footnote"
                           button press=fold(s.key) aria-label=(s.collapsed ? `Expand ${s.name}` : `Collapse ${s.name}`) aria-expanded=(not s.collapsed) appearance="none" padding=4 testId=`fold-${s.key}`
                             image (s.collapsed ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" font="-exact-footnote"
                       if not s.collapsed
@@ -1171,6 +1347,16 @@ component Regina
                 text (term.workspace == "" ? term.hostName : `${term.workspace} · ${term.hostName}`) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
               button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                 image "symbol:more" color="-exact-label"
+            // The tabs of the open terminal's space (desktop): the document's, plus the terminals no tab holds.
+            if desktop and term.space != ""
+              row gap=6 align-items="center" padding="0 12px 6px" testId="tab-bar"
+                scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
+                  row role="tablist" aria-label="Tabs" gap=4 align-items="center"
+                    for t in term.tabs key=t.key
+                      button role="tab" aria-selected=t.active press=showKey(t.key) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
+                        text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
+                button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
+                  image "symbol:add" color="-exact-secondary-label"
             if not term.exists and term.offline != ""
               column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty"
                 image "symbol:icon.offline" font-size=36 color="-exact-secondary-label"
@@ -1704,6 +1890,10 @@ component Regina
         button press=pullRefresh popovertarget="home-menu" popovertargetaction="hide" testId="menu-refresh"
           image "symbol:refresh"
           text "Reconnect All"
+        if desktop
+          button press=wsDo("space.new", home.activeHost, "", "", "") popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-new-space"
+            image "symbol:add"
+            text "New Space"
         button press=openPage("hosts") popovertarget="home-menu" popovertargetaction="hide" testId="menu-hosts"
           image "symbol:icon.host-desktop"
           text "Manage Hosts"
@@ -1741,6 +1931,37 @@ component Regina
         button press=askClose(aimed, aimedTitle) destructive=true popovertarget="row-menu" popovertargetaction="hide" testId="row-menu-close"
           image "symbol:close"
           text "Close Session"
+      // A space of the document (the section's ... button) and a tab of the tab bar (its context menu).
+      column id="space-menu" popover="auto" role="menu" aria-label=wsName
+        button press=wsDo("tab.new", wsHost, wsSpace, "", "") popovertarget="space-menu" popovertargetaction="hide" testId="smenu-new-tab"
+          image "symbol:add"
+          text "New Tab"
+        button press=askWsRename popovertarget="space-menu" popovertargetaction="hide" testId="smenu-rename"
+          image "symbol:pencil"
+          text "Rename Space"
+        button press=wsDo("space.move", wsHost, wsSpace, "", wsArg) popovertarget="space-menu" popovertargetaction="hide" disabled=(not wsCanUp) testId="smenu-up"
+          image "symbol:icon.key-up"
+          text "Move Up"
+        button press=wsDo("space.move", wsHost, wsSpace, "", wsArgDown) popovertarget="space-menu" popovertargetaction="hide" disabled=(not wsCanDown) testId="smenu-down"
+          image "symbol:icon.key-down"
+          text "Move Down"
+        button press=askWsClose destructive=true popovertarget="space-menu" popovertargetaction="hide" testId="smenu-close"
+          image "symbol:close"
+          text "Close Space"
+      column id="tab-menu" popover="auto" role="menu" aria-label=wsName
+        if wsTab != ""
+          button press=askWsRename popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-rename"
+            image "symbol:pencil"
+            text "Rename Tab"
+          button press=wsDo("tab.move", wsHost, wsSpace, wsTab, wsArg) popovertarget="tab-menu" popovertargetaction="hide" disabled=(not wsCanUp) testId="tmenu-left"
+            image "symbol:icon.key-left"
+            text "Move Left"
+          button press=wsDo("tab.move", wsHost, wsSpace, wsTab, wsArgDown) popovertarget="tab-menu" popovertargetaction="hide" disabled=(not wsCanDown) testId="tmenu-right"
+            image "symbol:icon.key-right"
+            text "Move Right"
+        button press=askWsClose destructive=true popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-close"
+          image "symbol:close"
+          text (wsTab != "" ? "Close Tab" : "Close Session")
       column id="terminal-menu" popover="auto" role="menu"
         button press=askRename(termKey, term.title) popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-rename"
           image "symbol:pencil"
@@ -1816,6 +2037,18 @@ component Regina
         button press=closeAimed destructive=true commandfor="close" command="close" testId="close-confirm"
           text "Close"
         button commandfor="close" command="close" testId="close-cancel"
+          text "Cancel"
+      dialog id="ws-rename" role="alertdialog" aria-label=(wsTab != "" ? "Rename Tab" : "Rename Space") background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+        input value=wsDraft input=editWsDraft aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="ws-rename-field"
+        button press=wsRenameSave commandfor="ws-rename" command="close" testId="ws-rename-save"
+          text "Rename"
+        button commandfor="ws-rename" command="close" testId="ws-rename-cancel"
+          text "Cancel"
+      dialog id="ws-close" role="alertdialog" aria-label=(wsTab != "" or wsKey != "" ? `Close ${wsName}?` : `Close the space ${wsName}?`)
+        text (wsTab != "" or wsKey != "" ? "Its programs are ended on the host." : "Every tab in it is closed and its programs are ended on the host.") testId="ws-close-message"
+        button press=wsCloseNow destructive=true commandfor="ws-close" command="close" testId="ws-close-confirm"
+          text "Close"
+        button commandfor="ws-close" command="close" testId="ws-close-cancel"
           text "Cancel"
       dialog id="host-rename" role="alertdialog" aria-label="Rename Host" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
         input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true width="18rem" max-width="100%" testId="host-rename-field"
