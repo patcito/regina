@@ -62,7 +62,7 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 33 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
-  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 10 passed" -- \
+  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
   expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 28 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
@@ -241,7 +241,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 43 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. XX passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -354,7 +354,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 13 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 21 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -363,6 +363,8 @@ AWK
     echo "SKIP  app.contract: run scripts/mobile/fetch-exact first"
   fi
 fi
+
+files_test_result() { cat "$ROOT/mobile/regina/.exact/app-home-files/settings.json" && grep -q '"zoom": 1.5' "$ROOT/mobile/regina/.exact/app-home-files/settings.json" && grep -q '"theme": "graphite"' "$ROOT/mobile/regina/.exact/app-home-files/settings.json"; }
 
 if group screens; then
   if [ -x "$ROOT/mobile/regina/exact.mjs" ] && [ -f "$ROOT/mobile/libs/host/lib/libghostty-vt.a" ]; then
@@ -377,9 +379,21 @@ if group screens; then
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
-    expect "app.test.contract: every screen driven headless" 0 "^24 passed, 0 failed" -- \
-      wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
-    expect "screenshots of every screen, light and dark" 0 "^34$" -- \
+    # The desktop's files (keys.json, settings.json) live in a scratch folder, never the person's own.
+    # app.test.contract runs with settings.json off (every test writes settings: the file would
+    # carry one test's choice into the next); files.test.contract runs with it on, on a file an
+    # earlier install's shape, and the file is checked after.
+    expect "app.test.contract: every screen driven headless" 0 "^30 passed, 0 failed" -- \
+      wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
+    files_test() {
+      wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
+        printf "%s\n" "{\"font_size\": 17, \"echo_prediction\": false, \"zoom\": 1.5, \"theme\": \"graphite\"}" > .exact/app-home-files/settings.json &&
+        REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-files bun --no-env-file exact.mjs test linux files.test.contract &&
+        cat .exact/app-home-files/settings.json'
+    }
+    expect "files.test.contract: settings.json seeds the app and a change is written back, the other keys kept" 0 '^2 passed, 0 failed' -- files_test
+    expect "settings.json after the run: font_size written back, zoom and theme untouched" 0 '"font_size": 18' -- files_test_result
+    expect "screenshots of every screen, light and dark" 0 "^42$" -- \
       wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"

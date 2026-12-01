@@ -212,6 +212,36 @@ swipes left to close; its long-press menu also moves it earlier or later
 (the order is kept). Page dots appear past six cards. The `…` menu opens a
 new session or returns to the list.
 
+## 6. Desktop keys, command palette and files (desktop host only)
+
+A desktop window (the `desktop` derive) has a hardware keyboard and keeps two files in the folder the
+earlier desktop app used: `$HERDR_APP_HOME`, else `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`.
+An earlier install's files keep working, and a hand edit is followed within a second.
+
+- **keys.json** is the old app's keymap, same format and same defaults (0.1.27: `ctrl-shift-p` palette,
+  `ctrl-shift-t` new tab, `ctrl-,` settings, `ctrl-left` word left ...). Written from the defaults when
+  missing, upgraded when it is a byte-for-byte shipped older default (v0.1.4 to v0.1.18), otherwise read as
+  it is. Sections `global` and `terminal`; an action is a command (`tab.select:1`, or an object with
+  `args`), `send:<text>` (bytes to the program) or `terminal` (the program keeps the key). A key is
+  taken only when the app runs its command: every other key goes on to the terminal as before. The table
+  is regina-app's `keymap.rs` and `commands.rs` (every 0.1.27 command, listed with its text); the window
+  looks a key up through `keycapture` on the root. **Ready** commands today: `app.help`, `app.palette`,
+  `app.settings`, `app.theme`, `app.zoom_in/out/reset` (the terminal font), `app.reset`,
+  `terminal.copy/paste`, `tab.new`/`space.new` (a new session), `tab.close`/`pane.close` (the open
+  terminal). The spaces, tabs, panes, floats, search and selection commands keep their entries, so a
+  keys.json that binds them loads, and start running with those features.
+- **Command palette** (`/palette`, `ctrl-shift-p`): a modal route with a search field and the ready
+  commands by name, their text and their keys; Up/Down and Enter, Escape closes; one row per theme for
+  `app.theme`.
+- **Keys dialog** (`/keys`, `ctrl-?`): the live keymap, global and terminal.
+- **settings.json** holds the preferences the Exact app has, under the old file's names where it had one
+  (`font`, `font_size`, `appearance`, `option_as_alt`, `echo_prediction`, `echo_prediction_underline`,
+  `cursor_shape`, `cursor_blink`, `scrollback_lines`, `notifications`, `reconnect`, `confirm_close`,
+  `regina_theme`). A key the file holds overwrites the app's own setting; a change in the app is written
+  back, only what differs, and every other key of the file (`zoom`, `theme`, `colors`, `sounds` ...)
+  is left as it was. A file that is not valid JSON is never overwritten and Settings says why.
+  `REGINA_SETTINGS_FILE=off` leaves it alone (the screens' test run).
+
 ## Navigation
 
 | Screen | Contract | Presentation |
@@ -226,6 +256,8 @@ new session or returns to the list.
 | Settings page | route `page` at `/settings/:page` | pushed |
 | Host | route `host` at `/settings/host/:id` | pushed |
 | Switcher | route `switcher` at `/switcher` | full screen |
+| Command palette | route `palette` at `/palette` (desktop) | modal sheet |
+| Keys | route `keys` at `/keys` (desktop) | modal sheet |
 
 ## Tone of copy
 

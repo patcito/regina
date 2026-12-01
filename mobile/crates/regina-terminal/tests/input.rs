@@ -251,3 +251,15 @@ fn an_old_core_gets_plain_data_and_no_sequence() {
     s.text("ab", Instant::now());
     assert_eq!(s.link().sent, vec![Sent::Input(1, b"a".to_vec()), Sent::Input(2, b"b".to_vec())]);
 }
+
+#[test]
+fn bytes_a_key_binding_sends_reach_the_program_as_they_are() {
+    // keys.json's `send:` (ctrl-left is ESC b, ctrl-backspace is ^W): not typed text, so not predicted.
+    let mut s = session(true);
+    program(&mut s, b"$ ");
+    s.send_bytes(b"\x1bb", Instant::now());
+    s.send_bytes(b"\x17", Instant::now());
+    assert_eq!(out(&mut s), b"\x1bb\x17");
+    s.send_bytes(b"", Instant::now());
+    assert!(s.link().sent.is_empty(), "nothing to send, nothing sent");
+}

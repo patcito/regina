@@ -1,0 +1,533 @@
+//! The desktop's files, the old app's two: `keys.json` (the keymap) and
+//! `settings.json`, in the app's folder (`$HERDR_APP_HOME`, else
+//! `~/.config/herdr-app`: an earlier install's files keep working). The logic
+//! is regina-app's (`keymap`, `commands`, `settings_file`); this module answers
+//! the view's sources from it.
+//!
+//! - `keysRev(now)`: the keys file's revision and what is wrong with it. The
+//!   view asks every tick, so a hand edit is noticed within a second.
+//! - `keymap(rev)`: every binding, with the chords a shifted symbol arrives as
+//!   (the event for Ctrl+? is `ctrl-shift-?`) added, so the view looks a key up
+//!   by an exact match.
+//! - `commandList(rev, query)`: the palette's rows.
+//! - `settingsFile(now)` and `settingsSave(..)`: the preferences the Exact app
+//!   has, read from and written to the file, everything else in it left alone.
+//! - `keysReset()`: the escape hatch, the old keys file set aside.
+
+use exact_runner::{DataError, Value};
+use regina_app::keymap::{self, Action, Binding, Chord};
+use regina_app::settings_file::{self, Prefs};
+use regina_app::{commands, themes};
+use serde_json::Value as Json;
+
+use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, Reply};
+use crate::{flag, number, text};
+
+pub const SOURCES: &[&str] = &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset"];
+
+/// Whether the source reads or writes the files (the bake must not).
+pub fn is_source(source: &str) -> bool {
+    SOURCES.contains(&source)
+}
+
+/// What the bake and a first frame (no clock yet) see: nothing read.
+pub fn placeholder(source: &str) -> Option<Value> {
+    Some(match source {
+        "keysRev" => KeysRev { rev: String::new(), problem: String::new() }.to_value(),
+        "keymap" | "keysHelp" | "commandList" => Value::list(vec![]),
+        "settingsFile" => file_settings(&settings_file::Loaded { prefs: Prefs::default(), present: vec![], rev: String::new(), problem: String::new() }, String::new()),
+        _ => return None,
+    })
+}
+
+pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
+    let dir = settings_file::app_dir();
+    Some(Ok(match source {
+        "keysRev" => {
+            if number(args, 0) == 0.0 {
+                return placeholder(source).map(Ok);
+            }
+            // The file is made (the defaults) or migrated on the first read.
+            let (map, rev) = keymap::load(&dir);
+            KeysRev { rev, problem: map.problems.join("; ") }.to_value()
+        }
+        "keymap" => {
+            if text(args, 0).is_empty() {
+                return Some(Ok(Value::list(vec![])));
+            }
+            let (map, _) = keymap::load(&dir);
+            Value::list(binds(&map).into_iter().map(|b| b.to_value()).collect())
+        }
+        "keysHelp" => {
+            if text(args, 0).is_empty() {
+                return Some(Ok(Value::list(vec![])));
+            }
+            let (map, _) = keymap::load(&dir);
+            Value::list(help(&map, &text(args, 1)).into_iter().map(|c| c.to_value()).collect())
+        }
+        "commandList" => {
+            if text(args, 0).is_empty() {
+                return Some(Ok(Value::list(vec![])));
+            }
+            let (map, _) = keymap::load(&dir);
+            Value::list(palette(&map, &text(args, 1)).into_iter().map(|c| c.to_value()).collect())
+        }
+        "settingsFile" => {
+            if number(args, 0) == 0.0 {
+                return placeholder(source).map(Ok);
+            }
+            let loaded = if settings_on() {
+                settings_file::load(&dir)
+            } else {
+                settings_file::Loaded { prefs: Prefs::default(), present: vec![], rev: "none".into(), problem: String::new() }
+            };
+            file_settings(&loaded, dir.display().to_string())
+        }
+        "settingsSave" => {
+            let prefs = Prefs {
+                font_family: text(args, 0),
+                font_size: number(args, 1),
+                cursor_shape: text(args, 2),
+                cursor_blink: flag(args, 3),
+                scrollback: number(args, 4),
+                echo_prediction: flag(args, 5),
+                prediction_underline: flag(args, 6),
+                appearance: text(args, 7),
+                option_as_alt: flag(args, 8),
+                notify: flag(args, 9),
+                reconnect: flag(args, 10),
+                confirm_close: flag(args, 11),
+                theme_id: text(args, 12),
+            };
+            if !settings_on() {
+                return Some(Ok(reply(true, "")));
+            }
+            match settings_file::save(&dir, &prefs) {
+                Ok(_) => reply(true, ""),
+                Err(e) => reply(false, &e),
+            }
+        }
+        "keysReset" => match keymap::reset(&dir) {
+            Ok(()) => reply(true, ""),
+            Err(e) => reply(false, &e),
+        },
+        _ => return None,
+    }))
+}
+
+/// `REGINA_SETTINGS_FILE=off` leaves settings.json alone: the screens' own test run (every
+/// test writes settings, and the file would carry one test's choice into the next).
+fn settings_on() -> bool {
+    std::env::var("REGINA_SETTINGS_FILE").map_or(true, |v| v != "off")
+}
+
+fn reply(ok: bool, error: &str) -> Value {
+    Reply { ok, error: error.into(), code: if ok { String::new() } else { "refused".into() }, id: String::new() }.to_value()
+}
+
+fn file_settings(l: &settings_file::Loaded, dir: String) -> Value {
+    let p = &l.prefs;
+    FileSettings {
+        rev: l.rev.clone(),
+        dir,
+        problem: l.problem.clone(),
+        present: l.present.iter().map(|f| camel(f)).collect(),
+        font_family: p.font_family.clone(),
+        font_size: p.font_size,
+        cursor_shape: p.cursor_shape.clone(),
+        cursor_blink: p.cursor_blink,
+        scrollback: p.scrollback,
+        echo_prediction: p.echo_prediction,
+        prediction_underline: p.prediction_underline,
+        appearance: p.appearance.clone(),
+        option_as_alt: p.option_as_alt,
+        notify: p.notify,
+        reconnect: p.reconnect,
+        confirm_close: p.confirm_close,
+        theme_id: p.theme_id.clone(),
+    }
+    .to_value()
+}
+
+/// `font_size` as the view's `fontSize`.
+fn camel(snake: &str) -> String {
+    let mut out = String::new();
+    let mut up = false;
+    for c in snake.chars() {
+        if c == '_' {
+            up = true;
+        } else if up {
+            out.extend(c.to_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The shifted symbol each US-layout key types: the event for Ctrl+? has the
+/// key `?` and shift held, whichever way keys.json spells it.
+const SHIFTED: &[(&str, &str)] = &[
+    ("/", "?"), ("=", "+"), ("-", "_"), (";", ":"), ("'", "\""), (",", "<"), (".", ">"), ("[", "{"), ("]", "}"),
+    ("\\", "|"), ("`", "~"), ("1", "!"), ("2", "@"), ("3", "#"), ("4", "$"), ("5", "%"), ("6", "^"), ("7", "&"),
+    ("8", "*"), ("9", "("), ("0", ")"),
+];
+
+/// The other chord the same key arrives as, when the binding names a symbol.
+fn alias(b: &Binding) -> Option<String> {
+    let c = Chord::parse(&b.chord).ok()?;
+    let other = if c.shift {
+        SHIFTED.iter().find(|(base, _)| *base == c.key).map(|(_, s)| Chord { key: (*s).into(), ..c.clone() })?
+    } else {
+        SHIFTED.iter().find(|(_, s)| *s == c.key).map(|(_, s)| Chord { shift: true, key: (*s).into(), ..c.clone() })?
+    };
+    Some(other.canonical())
+}
+
+fn first_arg(args: &Json) -> String {
+    match args {
+        Json::Object(m) => match m.values().next() {
+            Some(Json::String(s)) => s.clone(),
+            Some(Json::Null) | None => String::new(),
+            Some(v) => v.to_string(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn bind(b: &Binding, chord: &str) -> Bind {
+    let (kind, command, arg, text, label) = match &b.action {
+        Action::Command { name, args } => {
+            let label = commands::find(name).map(commands::summary).unwrap_or(name.as_str());
+            ("command", name.clone(), first_arg(args), String::new(), label.to_string())
+        }
+        Action::Send(t) => ("send", String::new(), String::new(), t.clone(), format!("Send {}", visible(t))),
+        Action::Terminal => ("terminal", String::new(), String::new(), String::new(), "Keep for the program".into()),
+        Action::Module(name) => ("module", name.clone(), String::new(), String::new(), name.clone()),
+    };
+    Bind {
+        section: b.section.clone(),
+        chord: chord.into(),
+        display: b.display.clone(),
+        label,
+        kind: kind.into(),
+        command,
+        arg,
+        text,
+        ready: b.ready,
+    }
+}
+
+/// Control characters of a `send:` text, written so a row can show them.
+fn visible(t: &str) -> String {
+    t.chars()
+        .map(|c| match c {
+            '\u{1b}' => "Esc ".to_string(),
+            c if (c as u32) < 0x20 => format!("Ctrl+{} ", (c as u8 + 0x40) as char),
+            c => c.to_string(),
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Every binding of the map as the view's rows, then the extra chords.
+pub fn binds(map: &keymap::Keymap) -> Vec<Bind> {
+    let mut out: Vec<Bind> = map.bindings.iter().map(|b| bind(b, &b.chord)).collect();
+    for b in &map.bindings {
+        if let Some(a) = alias(b) {
+            if !map.bindings.iter().any(|o| o.section == b.section && o.chord == a) {
+                out.push(bind(b, &a));
+            }
+        }
+    }
+    // The escape hatch is the app's, not the file's: it always works, whatever keys.json says.
+    out.push(Bind {
+        section: "global".into(),
+        chord: keymap::ESCAPE_HATCH.into(),
+        display: Chord::parse(keymap::ESCAPE_HATCH).map(|c| c.display()).unwrap_or_default(),
+        label: "Set keys.json aside and restore the default keys".into(),
+        kind: "command".into(),
+        command: "app.reset".into(),
+        arg: String::new(),
+        text: String::new(),
+        ready: true,
+    });
+    out
+}
+
+/// The keys dialog's rows for one section: `global` by command, in the table's order, each with
+/// all its keys; `terminal` by key.
+pub fn help(map: &keymap::Keymap, section: &str) -> Vec<Cmd> {
+    let shown = |b: &&Binding| b.section == section && b.ready;
+    let keys_of = |list: &[&Binding]| {
+        let mut shown: Vec<String> = Vec::new();
+        for b in list {
+            if !shown.contains(&b.display) {
+                shown.push(b.display.clone());
+            }
+        }
+        shown.join(", ")
+    };
+    let mut rows = Vec::new();
+    if section == "global" {
+        for c in commands::COMMANDS {
+            let mut args: Vec<String> = Vec::new();
+            for b in map.bindings.iter().filter(shown) {
+                if let Action::Command { name, args: a } = &b.action {
+                    let arg = first_arg(a);
+                    if name == c.name && !args.contains(&arg) {
+                        args.push(arg);
+                    }
+                }
+            }
+            for arg in args {
+                let of: Vec<&Binding> = map
+                    .bindings
+                    .iter()
+                    .filter(shown)
+                    .filter(|b| matches!(&b.action, Action::Command { name, args } if name == c.name && first_arg(args) == arg))
+                    .collect();
+                rows.push(Cmd {
+                    id: if arg.is_empty() { c.name.into() } else { format!("{}:{arg}", c.name) },
+                    name: c.name.into(),
+                    title: commands::summary(c).into(),
+                    about: if arg.is_empty() { c.name.into() } else { format!("{} {arg}", c.name) },
+                    keys: keys_of(&of),
+                    arg,
+                });
+            }
+        }
+        rows.push(Cmd {
+            id: "escape-hatch".into(),
+            name: "app.reset".into(),
+            title: "Set keys.json aside and restore the default keys".into(),
+            about: "Always works, whatever keys.json says".into(),
+            keys: Chord::parse(keymap::ESCAPE_HATCH).map(|c| c.display()).unwrap_or_default(),
+            arg: String::new(),
+        });
+    } else {
+        for b in map.bindings.iter().filter(shown) {
+            let row = bind(b, &b.chord);
+            rows.push(Cmd {
+                id: b.chord.clone(),
+                name: String::new(),
+                title: row.label,
+                about: String::new(),
+                keys: b.display.clone(),
+                arg: String::new(),
+            });
+        }
+    }
+    rows
+}
+
+/// The palette: the commands the app runs, with their keys, narrowed by the
+/// words of `query` (all of them anywhere in the name or text). `app.theme`
+/// is one row per theme.
+pub fn palette(map: &keymap::Keymap, query: &str) -> Vec<Cmd> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let keys = |name: &str| {
+        {
+            let mut shown: Vec<String> = Vec::new();
+            for b in map.keys_for(name).iter().filter(|b| b.ready) {
+                if !shown.contains(&b.display) && shown.len() < 2 {
+                    shown.push(b.display.clone());
+                }
+            }
+            shown.join(", ")
+        }
+    };
+    let mut rows = Vec::new();
+    for c in commands::COMMANDS.iter().filter(|c| commands::ready(c.name)) {
+        if c.name == "app.theme" {
+            for t in themes::all() {
+                rows.push(Cmd {
+                    id: format!("app.theme:{}", t.id),
+                    name: c.name.into(),
+                    title: format!("app.theme {}", t.name),
+                    about: format!("Use the {} theme.", t.name),
+                    keys: String::new(),
+                    arg: t.id.into(),
+                });
+            }
+        } else if !c.args.iter().any(|a| a.required) {
+            rows.push(Cmd {
+                id: c.name.into(),
+                name: c.name.into(),
+                title: c.name.into(),
+                about: commands::summary(c).into(),
+                keys: keys(c.name),
+                arg: String::new(),
+            });
+        }
+    }
+    rows.retain(|r| {
+        let hay = format!("{} {} {}", r.title, r.about, r.keys).to_lowercase();
+        words.iter().all(|w| hay.contains(w.as_str()))
+    });
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The app's folder is an environment variable: tests that set it take turns.
+    static HOME: Mutex<()> = Mutex::new(());
+
+    fn with_home<T>(tag: &str, f: impl FnOnce(&std::path::Path) -> T) -> T {
+        let _turn = HOME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("regina-desk-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("HERDR_APP_HOME", &dir);
+        let out = f(&dir);
+        std::env::remove_var("HERDR_APP_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    fn ask(source: &str, args: &[Value]) -> Value {
+        answer(source, args).expect("a desk source").expect("answers")
+    }
+
+    /// Field `i` of a record, in the order the contract's shape declares them.
+    fn at(v: &Value, i: usize) -> &Value {
+        match v {
+            Value::Record(r) => &r[i],
+            other => panic!("not a record: {other:?}"),
+        }
+    }
+    // KeysRev: rev, problem. Reply: ok, error, code, id.
+    // FileSettings: rev, dir, problem, present, fontFamily, fontSize, cursorShape, cursorBlink, scrollback,
+    // echoPrediction, ...
+
+    #[test]
+    fn nothing_is_read_before_the_first_tick() {
+        with_home("bake", |dir| {
+            assert_eq!(at(&ask("keysRev", &[Value::Number(0.0)]), 0).as_str(), Some(""));
+            assert_eq!(at(&ask("settingsFile", &[Value::Number(0.0)]), 0).as_str(), Some(""));
+            assert!(!dir.join("keys.json").exists(), "the bake writes nothing");
+        });
+    }
+
+    #[test]
+    fn the_keys_file_is_made_read_and_followed() {
+        with_home("keys", |dir| {
+            let first = at(&ask("keysRev", &[Value::Number(1000.0)]), 0).clone();
+            assert_ne!(first.as_str(), Some("none"));
+            assert!(dir.join("keys.json").exists(), "the defaults are written on the first read");
+            let Value::List(rows) = ask("keymap", &[first.clone()]) else { panic!() };
+            assert!(rows.len() > 60);
+            // A hand edit changes the revision and the table.
+            std::fs::write(dir.join("keys.json"), r#"{"global": {"ctrl-j": "app.palette"}}"#).unwrap();
+            let second = at(&ask("keysRev", &[Value::Number(2000.0)]), 0).clone();
+            assert_ne!(first, second);
+            let Value::List(rows) = ask("keymap", &[second.clone()]) else { panic!() };
+            assert_eq!(rows.len(), 2, "the edit, and the escape hatch the app always keeps");
+            // The escape hatch sets the edit aside and restores the defaults.
+            assert_eq!(at(&ask("keysReset", &[]), 0).as_bool(), Some(true));
+            assert!(dir.join("keys.json.old").exists());
+            let Value::List(rows) = ask("keymap", &[Value::str("x")]) else { panic!() };
+            assert!(rows.len() > 60);
+        });
+    }
+
+    #[test]
+    fn the_settings_file_is_read_and_written_back_without_losing_its_other_keys() {
+        with_home("settings", |dir| {
+            std::fs::write(dir.join("settings.json"), r#"{"font_size": 17, "echo_prediction": false, "zoom": 1.5}"#).unwrap();
+            let v = ask("settingsFile", &[Value::Number(1000.0)]);
+            assert_eq!(at(&v, 5).as_number(), Some(17.0));
+            assert_eq!(at(&v, 9).as_bool(), Some(false));
+            let Value::List(present) = at(&v, 3) else { panic!() };
+            assert_eq!(present.iter().filter_map(Value::as_str).collect::<Vec<_>>(), vec!["fontSize", "echoPrediction"]);
+            let args = [
+                Value::str("System Mono"), Value::Number(18.0), Value::str("block"), Value::Bool(true), Value::Number(10000.0),
+                Value::Bool(false), Value::Bool(false), Value::str("auto"), Value::Bool(true), Value::Bool(true),
+                Value::Bool(true), Value::Bool(true), Value::str(regina_app::themes::DEFAULT),
+            ];
+            assert_eq!(at(&ask("settingsSave", &args), 0).as_bool(), Some(true));
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(after["font_size"], 18);
+            assert_eq!(after["zoom"], 1.5);
+            // The screens' own test run turns the file off.
+            std::env::set_var("REGINA_SETTINGS_FILE", "off");
+            let off = ask("settingsFile", &[Value::Number(1000.0)]);
+            std::env::remove_var("REGINA_SETTINGS_FILE");
+            assert!(matches!(at(&off, 3), Value::List(p) if p.is_empty()));
+        });
+    }
+
+    #[test]
+    fn camel_names_match_the_views_states() {
+        assert_eq!(camel("font_size"), "fontSize");
+        assert_eq!(camel("prediction_underline"), "predictionUnderline");
+        assert_eq!(camel("notify"), "notify");
+    }
+
+    #[test]
+    fn a_shifted_symbol_is_found_by_the_chord_the_event_makes() {
+        let map = keymap::Keymap::defaults();
+        let rows = binds(&map);
+        let find = |chord: &str| rows.iter().find(|b| b.section == "global" && b.chord == chord).map(|b| b.command.clone());
+        // keys.json: ctrl-? and ctrl-shift-/ and ctrl-shift-? are all app.help; the event is ctrl-shift-?.
+        assert_eq!(find("ctrl-shift-?").as_deref(), Some("app.help"));
+        assert_eq!(find("ctrl-shift-p").as_deref(), Some("app.palette"));
+        // ctrl-+ and ctrl-= zoom in: the event for + is ctrl-shift-+.
+        assert_eq!(find("ctrl-shift-+").as_deref(), Some("app.zoom_in"));
+        assert_eq!(find("ctrl-=").as_deref(), Some("app.zoom_in"));
+        assert_eq!(find("ctrl-0").as_deref(), Some("app.zoom_reset"));
+        // Whatever keys.json says, the escape hatch resets it.
+        assert_eq!(find("ctrl-alt-shift-escape").as_deref(), Some("app.reset"));
+    }
+
+    #[test]
+    fn the_keys_dialog_has_a_row_per_command_with_all_its_keys() {
+        let map = keymap::Keymap::defaults();
+        let global = help(&map, "global");
+        let row = |id: &str| global.iter().find(|c| c.id == id);
+        assert_eq!(row("app.help").map(|c| c.keys.as_str()), Some("Ctrl+?, Ctrl+Shift+/, Ctrl+Shift+?"));
+        assert_eq!(row("app.zoom_in").map(|c| c.keys.as_str()), Some("Ctrl+Plus, Ctrl+="));
+        assert!(row("escape-hatch").is_some());
+        assert!(row("pane.split").is_none(), "not run yet: not listed");
+        let ids: Vec<&str> = global.iter().map(|c| c.id.as_str()).collect();
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(ids.len(), unique.len(), "one row each");
+        let terminal = help(&map, "terminal");
+        let left = terminal.iter().find(|c| c.id == "ctrl-left").unwrap();
+        assert_eq!((left.title.as_str(), left.keys.as_str()), ("Send Esc b", "Ctrl+Left"));
+        assert!(terminal.iter().all(|c| c.id != "ctrl-v"), "paste_image is not run yet");
+    }
+
+    #[test]
+    fn the_palette_lists_what_runs_with_its_keys_and_filters() {
+        let map = keymap::Keymap::defaults();
+        let all = palette(&map, "");
+        let row = |id: &str| all.iter().find(|c| c.id == id);
+        assert_eq!(row("app.palette").map(|c| c.keys.as_str()), Some("Ctrl+Shift+P"));
+        assert!(row("app.help").is_some_and(|c| c.keys.contains("Ctrl+")));
+        assert!(row("pane.split").is_none(), "a command the app does not run yet is not offered");
+        assert!(all.iter().any(|c| c.name == "app.theme" && !c.arg.is_empty()), "one row per theme");
+        let q = palette(&map, "PALETTE toggle");
+        assert_eq!(q.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["app.palette"]);
+        assert!(palette(&map, "zzzz").is_empty());
+    }
+
+    #[test]
+    fn a_binding_row_says_what_it_does() {
+        let map = keymap::Keymap::defaults();
+        let rows = binds(&map);
+        let left = rows.iter().find(|b| b.section == "terminal" && b.chord == "ctrl-left").unwrap();
+        assert_eq!((left.kind.as_str(), left.text.as_str(), left.label.as_str()), ("send", "\u{1b}b", "Send Esc b"));
+        let new = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-t").unwrap();
+        assert_eq!((new.kind.as_str(), new.command.as_str(), new.ready), ("command", "tab.new", true));
+        let split = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-o").unwrap();
+        assert!(!split.ready);
+    }
+}

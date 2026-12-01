@@ -605,6 +605,13 @@ pub fn key(key: &str, code: &str, name: &str, mods: u16) -> Result<View, String>
     })
     .map(|(_, v)| v)
 }
+/// Text a key binding sends to `key`'s program as it is (`keys.json`'s `send:`).
+pub fn send(key: &str, text: &str) -> Result<View, String> {
+    with(key, |s, now| {
+        s.send_bytes(text.as_bytes(), now);
+    })
+    .map(|(_, v)| v)
+}
 /// The clipboard's text pasted into `key`.
 pub fn paste(key: &str, text: &str) -> Result<View, String> {
     with(key, |s, now| {
@@ -716,6 +723,17 @@ mod tests {
         assert!(modifier(key, "alt", false).unwrap().alt);
         assert!(!modifier(key, "alt", false).unwrap().alt);
         assert!(modifier(key, "tab", false).is_ok() && modifier(key, "nope", false).is_err());
+        detach(key);
+    }
+
+    /// A `send:` binding of keys.json goes through the same session as typing (the bytes
+    /// themselves are checked at regina-terminal's input tests).
+    #[test]
+    fn a_send_binding_is_accepted_for_an_open_terminal() {
+        let key = "test-send";
+        frame(key).unwrap();
+        attach(key, 20, 5, Box::new(regina_terminal::RecordingLink::new(true))).unwrap();
+        assert!(send(key, "\u{1b}b").is_ok());
         detach(key);
     }
 

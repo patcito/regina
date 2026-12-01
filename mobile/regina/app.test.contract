@@ -624,3 +624,119 @@ test "a manual pairing needs the certificate fingerprint"
   clock data
   expect text "manual-fingerprint-error" == "A SHA-256 fingerprint has 64 hex digits; this has 3."
   expect disabled "manual-save"
+
+// The desktop's keys: keys.json in the app's folder (here a scratch one, with settings.json off:
+// REGINA_SETTINGS_FILE=off, tests/run.sh), read into the table the window's capture looks keys up in.
+test "Ctrl+Shift+P opens the command palette, which lists the commands with their keys, narrows and runs one"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  type "app" key "Control+Shift+P"
+  clock settle
+  clock data
+  expect tree has "route-palette"
+  expect tree has "cmd-app.palette"
+  expect text "cmd-keys-app.palette" == "Ctrl+Shift+P"
+  expect tree has "cmd-app.settings"
+  // A command the app does not run yet is not offered.
+  expect tree missing "cmd-pane.split"
+  type "palette-input" "keys"
+  clock data
+  expect tree has "cmd-app.help"
+  expect tree missing "cmd-app.palette"
+  type "palette-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-keys"
+  expect tree missing "route-palette"
+
+test "the palette closes with Escape and again with its own key, and a command opens from a click"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  type "app" key "Control+Shift+P"
+  clock settle
+  clock data
+  expect tree has "route-palette"
+  type "palette-input" key "Escape"
+  clock settle
+  expect tree missing "route-palette"
+  type "app" key "Control+Shift+P"
+  clock settle
+  clock data
+  type "palette-input" "settings"
+  clock data
+  tap "cmd-app.settings"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-settings"
+
+test "Ctrl+, opens Settings and Ctrl+Shift+/ the keys dialog, which shows the live keymap"
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  type "app" key "Control+,"
+  clock settle
+  expect tree has "route-settings"
+  back
+  clock settle
+  type "app" key "Control+Shift+/"
+  clock settle
+  clock data
+  expect tree has "route-keys"
+  expect tree has "help-app.palette"
+  expect text "help-title-app.palette" == "Toggle the command palette"
+  expect text "help-keys-app.palette" == "Ctrl+Shift+P"
+  expect text "help-keys-app.zoom_in" == "Ctrl+Plus, Ctrl+="
+  expect tree has "help-escape-hatch"
+  expect text "help-t-title-ctrl-left" == "Send Esc b"
+  expect text "help-t-keys-ctrl-left" == "Ctrl+Left"
+  // The keys of spaces, tabs and panes are not run yet, so the dialog does not list them.
+  expect tree missing "help-pane.split"
+
+test "Ctrl+=, Ctrl+- and Ctrl+0 zoom the terminal font"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect state fontSize == 13
+  type "terminal-input" key "Control+="
+  expect state fontSize == 14
+  type "terminal-input" key "Control+-"
+  type "terminal-input" key "Control+-"
+  expect state fontSize == 12
+  type "terminal-input" key "Control+0"
+  expect state fontSize == 13
+
+test "the phone layout takes no window keys"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  type "app" key "Control+Shift+P"
+  clock settle
+  expect tree missing "route-palette"
+  expect tree has "route-home"
+
+test "Settings > Keyboard has the desktop's shortcut entries"
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  expect tree has "open-keys"
+  expect tree has "open-palette"
+  expect tree has "reset-shortcuts"
