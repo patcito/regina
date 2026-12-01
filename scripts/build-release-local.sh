@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds all Regina Linux release artifacts locally on vm-ft (core static musl
-# tarball, desktop app tarball, and Arch .pkg.tar.zst packages), uploads them
+# tarball, Exact desktop app tarball, and Arch .pkg.tar.zst packages), uploads them
 # to the GitHub Release for <tag>, and optionally triggers the publishing-only
 # GitHub Actions workflow (`release.yml`) to write SHA256SUMS.txt, release
 # notes, and publish the 4 AUR packages.
@@ -135,26 +135,22 @@ echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl, CC=${MU
   done
 )
 
-echo "==> Building herdr-app (${TAG}, linux-x86_64)"
-(
-  cd "${ROOT}/app"
-  scripts/package
-  cp dist/herdr-app-linux-x86_64.tar.gz "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz"
-)
 }
 
 if [ "$PACKAGE_ONLY" = 1 ]; then
-  for f in herdr-core-linux-x86_64.tar.gz herdr-app-linux-x86_64.tar.gz; do
+  for f in herdr-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz; do
     test -s "${OUT_DIR}/${f}" || { echo "error: --package-only needs ${OUT_DIR}/${f} (build it first)" >&2; exit 1; }
   done
   echo "==> --package-only: reusing tarballs in ${OUT_DIR}"
 else
   build_tarballs
+  test -s "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz" || { echo "error: the desktop app is the Exact Linux tarball: build it with scripts/mobile/package-linux, copy it to ${OUT_DIR}/regina-exact-linux-x86_64.tar.gz, then rerun with --package-only" >&2; exit 1; }
 fi
+( cd "$OUT_DIR" && sha256sum regina-exact-linux-x86_64.tar.gz > regina-exact-linux-x86_64.tar.gz.sha256 )
 
 echo "==> Building Arch packages (regina-core, regina-app)"
 core_sha="$(sha256sum "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" | awk '{print $1}')"
-app_sha="$(sha256sum "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" | awk '{print $1}')"
+app_sha="$(sha256sum "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz" | awk '{print $1}')"
 desktop_sha="$(sha256sum "${ROOT}/packaging/arch/regina-app/regina.desktop" | awk '{print $1}')"
 
 mkdir -p "${STAGE}/regina-core" "${STAGE}/regina-app"
@@ -164,7 +160,7 @@ sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-core/PKGBUILD"
 sed -i "s/^sha256sums=.*/sha256sums=('${core_sha}')/" "${STAGE}/regina-core/PKGBUILD"
 
 cp "${ROOT}/packaging/arch/regina-app/PKGBUILD" "${ROOT}/packaging/arch/regina-app/regina.desktop" "${STAGE}/regina-app/"
-cp "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz" "${STAGE}/regina-app/"
+cp "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz" "${STAGE}/regina-app/"
 sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-app/PKGBUILD"
 sed -i "/^sha256sums=(/,/^)/c\\sha256sums=(\n  '${app_sha}'\n  '${desktop_sha}'\n)" "${STAGE}/regina-app/PKGBUILD"
 grep -q "^  '${app_sha}'$" "${STAGE}/regina-app/PKGBUILD" || { echo "failed to replace sha256sums in regina-app PKGBUILD" >&2; exit 1; }
@@ -201,7 +197,8 @@ if [ "$UPLOAD" = 1 ]; then
   echo "==> Uploading assets to GitHub Release ${TAG}"
   assets=(
     "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
-    "${OUT_DIR}/herdr-app-linux-x86_64.tar.gz"
+    "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz"
+    "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz.sha256"
     "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
     "${OUT_DIR}/regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
   )
