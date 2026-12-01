@@ -127,6 +127,48 @@ fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
     assert!(msgs.contains(&"key KeyC c 2 down".to_string()), "{msgs:?}");
 }
 
+#[test]
+fn a_desktop_mouse_selects_and_the_keyboard_zooms() {
+    let mut t = Terminal::default();
+    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true)], None).unwrap();
+    t.size(390.0, 600.0);
+    t.set_scale(3.0);
+    t.messages();
+    let mouse = |phase, x: f32, buttons: u32, at: f64| InputEvent::Pointer {
+        id: 0,
+        phase,
+        x,
+        y: 30.0,
+        dx: 0.0,
+        dy: 0.0,
+        kind: PointerKind::Mouse,
+        buttons,
+        shift_key: false,
+        ctrl_key: false,
+        alt_key: false,
+        meta_key: false,
+        at_ms: at,
+    };
+    // A hover (no button) says nothing; a drag with the left button selects, it never scrolls.
+    t.input(&mouse(PointerPhase::Move, 10.0, 0, 10.0));
+    assert!(t.messages().is_empty());
+    t.input(&mouse(PointerPhase::Down, 10.0, 1, 100.0));
+    t.input(&mouse(PointerPhase::Move, 80.0, 1, 120.0));
+    t.input(&mouse(PointerPhase::Up, 80.0, 0, 140.0));
+    let msgs = t.messages();
+    assert!(msgs.iter().any(|m| m.starts_with("select ")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.starts_with("select-to ")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m == "select-done"), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m.starts_with("scroll ")), "{msgs:?}");
+    // Ctrl and plus makes the font bigger, and is not sent to the program.
+    t.input(&InputEvent::Key { code: "ControlLeft".into(), key: "Control".into(), down: true, repeat: false, at_ms: 200.0 });
+    t.messages();
+    t.input(&InputEvent::Key { code: "Equal".into(), key: "+".into(), down: true, repeat: false, at_ms: 201.0 });
+    let msgs = t.messages();
+    assert!(msgs.contains(&"font 14".to_string()), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m.starts_with("key Equal")), "{msgs:?}");
+}
+
 /// The WGSL parses and validates as wgpu's own front end does when it
 /// builds the pipeline, so a machine with no GPU still proves the shader
 /// compiles.

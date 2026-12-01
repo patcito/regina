@@ -20,7 +20,7 @@
 //!   wheel notches, one per row of travel.
 
 use crate::metrics::{Layout, clamp_font};
-use crate::msg::{Button, MouseAction, Msg, SelectUnit};
+use crate::msg::{Button, MouseAction, Msg, SelectUnit, mods as modbits};
 
 /// How far a finger may wander and still tap or long-press, in points.
 pub const SLOP: f32 = 8.0;
@@ -32,6 +32,8 @@ pub const MULTI_TAP_MS: f64 = 320.0;
 pub const HANDLE_REACH: f32 = 28.0;
 /// Momentum: the fling's speed decays by this factor per second.
 const FRICTION_PER_S: f32 = 0.06;
+/// How far a mouse may move during a click and still be a click, in points.
+pub const MOUSE_SLOP: f32 = 3.0;
 /// Below this speed (points per second) a fling stops.
 const MIN_FLING: f32 = 40.0;
 
@@ -74,6 +76,10 @@ enum State {
     Two { a: Touch, b: Touch, dist0: f32, mid0: (f32, f32), pinching: bool, scrolling: bool },
     /// Fingers lifted from a two-finger gesture: ignore the rest until all are up.
     Draining { down: Vec<u32> },
+    /// A mouse's left button is down and has not moved: a click, or the start of a drag.
+    Click { start: (f32, f32), cell: (u16, u16) },
+    /// A button held while the program has the mouse: its press went to the program.
+    MouseHeld { button: Button, cell: (u16, u16) },
 }
 
 /// The recognizer.
@@ -91,6 +97,10 @@ pub struct Gesture {
     /// The pinch's scale against the font when it began.
     zoom: Option<f32>,
     zoom_base: f32,
+    /// The mouse buttons held after the last mouse event (the web's bit mask).
+    buttons: u32,
+    /// Consecutive left clicks at one place: when the last began, where, how many.
+    clicks: (f64, (u16, u16), u8),
 }
 
 impl Default for Gesture {
@@ -123,6 +133,8 @@ impl Gesture {
             taps: Vec::new(),
             zoom: None,
             zoom_base: 0.0,
+            buttons: 0,
+            clicks: (f64::NEG_INFINITY, (0, 0), 0),
         }
     }
 
@@ -148,8 +160,10 @@ impl Gesture {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::MouseDrag { cell, .. } => out.push(mouse(MouseAction::Release, Button::Left, cell)),
             State::Selecting { .. } | State::Handle { .. } => out.push(Msg::SelectDone),
+            State::MouseHeld { button, cell } => out.push(mouse(MouseAction::Release, button, cell)),
             _ => {}
         }
+        self.buttons = 0;
         self.fling = None;
         self.zoom = None;
         self.pending = 0.0;
@@ -358,6 +372,103 @@ impl Gesture {
     pub fn hit_edge(&mut self) {
         self.pending = 0.0;
         self.fling = None;
+    }
+
+    /// One event of a real mouse (Exact's `PointerKind::Mouse`), with the
+    /// buttons held after it (the web's mask: 1 left, 2 right, 4 middle) and
+    /// the [`modbits`] held. A desktop terminal's mouse:
+    /// - a program that asked for the mouse gets presses, motion and releases
+    ///   of every button, unless Shift is held (then the terminal selects);
+    /// - otherwise the left button selects: a drag selects cells, a double
+    ///   click a word, a triple click a line (a drag after either extends by
+    ///   that unit), a plain click is a [`Msg::Tap`], and Ctrl+click opens a link.
+    /// The wheel is not a pointer event and is handled by the canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse(&mut self, view: &View, phase: Phase, buttons: u32, held: u16, x: f32, y: f32, at: f64) -> Vec<Msg> {
+        const LEFT: u32 = 1;
+        const RIGHT: u32 = 2;
+        const MIDDLE: u32 = 4;
+        let mut out = Vec::new();
+        let before = std::mem::replace(&mut self.buttons, buttons);
+        let c = view.layout.cell_at(x, y, 0.0);
+        let report = view.mouse && held & modbits::SHIFT == 0;
+        let with_mods = |action, button, cell: (u16, u16)| Msg::Mouse { action, button, col: cell.0, row: cell.1, mods: held };
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        self.state = match (state, phase) {
+            (State::Idle, Phase::Down) => {
+                self.fling = None;
+                let pressed = buttons & !before;
+                let button = if pressed & LEFT != 0 {
+                    Button::Left
+                } else if pressed & MIDDLE != 0 {
+                    Button::Middle
+                } else if pressed & RIGHT != 0 {
+                    Button::Right
+                } else {
+                    return out;
+                };
+                if report {
+                    out.push(with_mods(MouseAction::Press, button, c));
+                    State::MouseHeld { button, cell: c }
+                } else if button == Button::Left {
+                    let (t0, at_cell, n) = self.clicks;
+                    let follows = at - t0 <= MULTI_TAP_MS && at_cell == c;
+                    let n = if follows { n.saturating_add(1) } else { 1 };
+                    self.clicks = (at, c, if n >= 3 { 0 } else { n });
+                    if n >= 2 {
+                        let unit = if n == 2 { SelectUnit::Word } else { SelectUnit::Line };
+                        out.push(Msg::SelectStart { col: c.0, row: c.1, unit });
+                        State::Selecting { touch: Touch { id: 0, x, y }, cell: c }
+                    } else {
+                        State::Click { start: (x, y), cell: c }
+                    }
+                } else {
+                    State::Idle
+                }
+            }
+            (State::Click { start, cell }, Phase::Move) => {
+                if ((x - start.0).powi(2) + (y - start.1).powi(2)).sqrt() > MOUSE_SLOP {
+                    out.push(Msg::SelectStart { col: cell.0, row: cell.1, unit: SelectUnit::Cell });
+                    if c != cell {
+                        out.push(Msg::SelectTo { col: c.0, row: c.1 });
+                    }
+                    self.clicks.2 = 0;
+                    State::Selecting { touch: Touch { id: 0, x, y }, cell: c }
+                } else {
+                    State::Click { start, cell }
+                }
+            }
+            (State::Click { cell, .. }, Phase::Up) => {
+                match (view.link_at)(cell.0, cell.1) {
+                    Some(uri) if held & modbits::CTRL != 0 => out.push(Msg::Open(uri)),
+                    _ => out.push(Msg::Tap { col: cell.0, row: cell.1 }),
+                }
+                State::Idle
+            }
+            (State::Selecting { cell, .. }, Phase::Move) => {
+                if c != cell {
+                    out.push(Msg::SelectTo { col: c.0, row: c.1 });
+                }
+                State::Selecting { touch: Touch { id: 0, x, y }, cell: c }
+            }
+            (State::Selecting { .. }, Phase::Up | Phase::Cancel) => {
+                out.push(Msg::SelectDone);
+                State::Idle
+            }
+            (State::MouseHeld { button, cell }, Phase::Move) => {
+                if c != cell {
+                    out.push(with_mods(MouseAction::Motion, button, c));
+                }
+                State::MouseHeld { button, cell: c }
+            }
+            (State::MouseHeld { button, .. }, Phase::Up | Phase::Cancel) => {
+                out.push(with_mods(MouseAction::Release, button, c));
+                State::Idle
+            }
+            (State::Click { .. }, Phase::Cancel) => State::Idle,
+            (s, _) => s,
+        };
+        out
     }
 
     fn long_press(&mut self, view: &View, touch: Touch, out: &mut Vec<Msg>) -> State {
@@ -667,5 +778,84 @@ mod tests {
             vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]
         );
         assert_eq!(g.pointer(&v, 1, Phase::Up, 17.0, 25.0, 500.0), vec![Msg::SelectDone]);
+    }
+    // ---- a real mouse ----
+
+    fn press(g: &mut Gesture, v: &View, x: f32, y: f32, at: f64) -> Vec<Msg> {
+        g.mouse(v, Phase::Down, 1, 0, x, y, at)
+    }
+    fn release(g: &mut Gesture, v: &View, x: f32, y: f32, at: f64) -> Vec<Msg> {
+        g.mouse(v, Phase::Up, 0, 0, x, y, at)
+    }
+
+    #[test]
+    fn a_mouse_drag_selects_cells_and_a_click_taps() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        assert!(press(&mut g, &v, 35.0, 45.0, 0.0).is_empty());
+        let moved = g.mouse(&v, Phase::Move, 1, 0, 75.0, 45.0, 20.0);
+        assert_eq!(
+            moved,
+            vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Cell }, Msg::SelectTo { col: 7, row: 2 }]
+        );
+        assert_eq!(g.mouse(&v, Phase::Move, 1, 0, 85.0, 45.0, 30.0), vec![Msg::SelectTo { col: 8, row: 2 }]);
+        assert_eq!(release(&mut g, &v, 85.0, 45.0, 40.0), vec![Msg::SelectDone]);
+        // A click that does not move is a tap (it drops the selection); it never scrolls.
+        let mut g = Gesture::new();
+        press(&mut g, &v, 35.0, 45.0, 0.0);
+        assert_eq!(g.mouse(&v, Phase::Move, 1, 0, 36.0, 46.0, 10.0), vec![]);
+        assert_eq!(release(&mut g, &v, 36.0, 46.0, 20.0), vec![Msg::Tap { col: 3, row: 2 }]);
+    }
+
+    #[test]
+    fn double_and_triple_clicks_select_a_word_and_a_line() {
+        let mut g = Gesture::new();
+        let v = view(false, &no_link);
+        press(&mut g, &v, 35.0, 45.0, 0.0);
+        release(&mut g, &v, 35.0, 45.0, 30.0);
+        assert_eq!(press(&mut g, &v, 35.0, 45.0, 100.0), vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Word }]);
+        assert_eq!(release(&mut g, &v, 35.0, 45.0, 130.0), vec![Msg::SelectDone]);
+        assert_eq!(press(&mut g, &v, 35.0, 45.0, 200.0), vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Line }]);
+        release(&mut g, &v, 35.0, 45.0, 230.0);
+        // The series restarts after a triple click.
+        assert!(press(&mut g, &v, 35.0, 45.0, 300.0).is_empty());
+    }
+
+    #[test]
+    fn a_program_with_the_mouse_gets_every_button_unless_shift_is_held() {
+        let mut g = Gesture::new();
+        let v = view(true, &no_link);
+        let m = |action, button, col, row, mods| Msg::Mouse { action, button, col, row, mods };
+        assert_eq!(g.mouse(&v, Phase::Down, 2, 0, 35.0, 45.0, 0.0), vec![m(MouseAction::Press, Button::Right, 3, 2, 0)]);
+        assert_eq!(g.mouse(&v, Phase::Move, 2, 0, 55.0, 45.0, 10.0), vec![m(MouseAction::Motion, Button::Right, 5, 2, 0)]);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, 0, 55.0, 45.0, 20.0), vec![m(MouseAction::Release, Button::Right, 5, 2, 0)]);
+        // Ctrl is carried in the report; Shift hands the mouse back to the terminal's selection.
+        assert_eq!(
+            g.mouse(&v, Phase::Down, 1, msg_ctrl(), 35.0, 45.0, 100.0),
+            vec![m(MouseAction::Press, Button::Left, 3, 2, modbits::CTRL)]
+        );
+        g.mouse(&v, Phase::Up, 0, msg_ctrl(), 35.0, 45.0, 110.0);
+        assert!(g.mouse(&v, Phase::Down, 1, modbits::SHIFT, 35.0, 45.0, 1000.0).is_empty());
+        assert_eq!(
+            g.mouse(&v, Phase::Move, 1, modbits::SHIFT, 95.0, 45.0, 1010.0)[0],
+            Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Cell }
+        );
+    }
+
+    fn msg_ctrl() -> u16 {
+        modbits::CTRL
+    }
+
+    #[test]
+    fn ctrl_click_opens_a_link_and_a_plain_click_does_not() {
+        let mut g = Gesture::new();
+        let v = view(false, &link);
+        g.mouse(&v, Phase::Down, 1, 0, 35.0, 45.0, 0.0);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, 0, 35.0, 45.0, 10.0), vec![Msg::Tap { col: 3, row: 2 }]);
+        g.mouse(&v, Phase::Down, 1, modbits::CTRL, 35.0, 45.0, 1000.0);
+        assert_eq!(
+            g.mouse(&v, Phase::Up, 0, modbits::CTRL, 35.0, 45.0, 1010.0),
+            vec![Msg::Open("https://regina.example".into())]
+        );
     }
 }
