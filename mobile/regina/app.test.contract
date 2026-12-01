@@ -331,13 +331,10 @@ test "the desktop layout pairs by a pasted link and a terminal there has no keys
   expect state pasteOk == true
   tap "connect-link-pair"
   clock settle
-  expect tree has "route-pair"
-  expect text "link-name" == "Studio Mini"
-  expect text "link-endpoint" == "mini.local:4433"
-  tap "link-confirm"
+  clock +1000
   clock data
   clock settle
-  // Both the confirmation and the connect sheet it came from are gone.
+  // A pairing link pairs as it opens: both its page and the connect sheet it came from are gone.
   expect tree has "route-home"
   expect tree missing "route-connect"
   expect tree missing "route-pair"
