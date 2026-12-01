@@ -30,6 +30,7 @@ test "a fresh install asks to pair, and Demo Mode fills it"
 // nothing happens on Android (`host/android/README.md`, "The top layer";
 // run.sh's contract group refuses a `dialog` only `showModal` would present).
 test "the connect sheet opens from the empty state, the More menu and Settings › Hosts"
+  stored layout "phone"
   clock +1000
   clock data
   tap "empty-connect"
@@ -261,6 +262,7 @@ test "a broken pairing link says why"
   expect text "link-invalid" == "This pairing code is refused: no certificate pin."
 
 test "a terminal opens from its row, takes typing and keys, and closes"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock +1000
@@ -310,6 +312,73 @@ test "a terminal opens from its row, takes typing and keys, and closes"
   clock +1000
   clock data
   expect tree missing "row-demoair~2"
+
+test "the desktop layout pairs by a pasted link and a terminal there has no keys bar"
+  // The Linux host this runs on is a desktop window: "auto" is the desktop layout.
+  expect state desktop == true
+  clock +1000
+  clock data
+  tap "empty-connect"
+  clock settle
+  expect tree has "route-connect"
+  expect tree missing "connect-qr"
+  expect tree has "connect-link"
+  expect tree has "connect-link-pair"
+  // Only a regina://pair link can be sent; anything else leaves the button off.
+  type "connect-link" "studio.local"
+  expect state pasteOk == false
+  type "connect-link" "regina://pair?v=1&n=Studio%20Mini&id=c0ffee&q=mini.local%3A4433&t=mini.local%3A4434&pin=5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060&tok=core-quic-auth-token-0123456789"
+  expect state pasteOk == true
+  tap "connect-link-pair"
+  clock settle
+  expect tree has "route-pair"
+  expect text "link-name" == "Studio Mini"
+  expect text "link-endpoint" == "mini.local:4433"
+  tap "link-confirm"
+  clock data
+  clock settle
+  // Both the confirmation and the connect sheet it came from are gone.
+  expect tree has "route-home"
+  expect tree missing "route-connect"
+  expect tree missing "route-pair"
+  clock +1000
+  clock +1000
+  clock data
+  expect text "host-title-h1" == "Studio Mini"
+
+test "the layout setting picks the phone or the desktop interface"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "accessory"
+  expect tree missing "key-keyboard"
+  back
+  clock settle
+  tap "open-settings"
+  clock settle
+  tap "settings-interface"
+  clock settle
+  expect state layout == "auto"
+  tap "layout-phone"
+  expect state layout == "phone"
+  expect state desktop == false
+  tap "layout-desktop"
+  expect state desktop == true
+  tap "layout-phone"
+  back
+  clock settle
+  back
+  clock settle
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "accessory"
+  expect tree has "key-keyboard"
 
 test "a row swipes to rename and to close"
   stored demoMode true

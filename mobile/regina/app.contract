@@ -42,6 +42,9 @@ shape Time
 // The device fact that says whether the software keyboard is up: the IME's
 // inset (data none; exactViewport answers it). 0 with no keyboard, so the
 // terminal's keyboard button reads it to draw its latch.
+shape Page
+  platform: string
+
 shape Viewport
   keyboardHeight: number
 
@@ -235,6 +238,9 @@ component Regina
   state activeHost = "" persist
   state collapsed: string[] = [] persist
   state appearance = "auto" persist
+  // "auto": a desktop window (Linux, Windows, macOS) takes the desktop layout, a phone or tablet the
+  // phone one; "phone" and "desktop" choose it (a tablet with a keyboard, or a laptop to try the keys bar).
+  state layout = "auto" persist
   state themeId = "regina-dark" persist
   state fontFamily = "System Mono" persist
   state fontSize = 13 persist
@@ -286,16 +292,19 @@ component Regina
   state replacing = false
   state scanTrack = ""
   state scanPayload = ""
+  state pasteLink = ""
   state toast = ""
 
   resource time = exactTime() as shape Time
   // The device's keyboard inset: the button's latch, and nothing else.
   resource keypad = exactViewport() as shape Viewport
+  // The host the app runs on ("ios", "android", "linux", "windows", "macos"): desktop adaptations.
+  resource page = exactPage() as shape Page
   resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect) as shape Home else empty(ready=false) transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="") transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="") transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
@@ -331,6 +340,7 @@ component Regina
   derive openLink = match termSent { case some(r) => r.open, case none => "" }
   derive fieldReset = match termSent { case some(r) => r.reset, case none => "" }
   derive fieldRestock = match termSent { case some(r) => r.restock, case none => "" }
+  derive copyOut = match termSent { case some(r) => r.copy, case none => "" }
   // The software keyboard is up when the device says it covers part of the
   // screen: the terminal's keyboard button draws its latch from this.
   derive keyboardUp = keypad.keyboardHeight >= 120
@@ -341,6 +351,9 @@ component Regina
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
+  // A desktop window (Linux, Windows, macOS): a hardware keyboard and a mouse, no camera, no
+  // soft keyboard to show or hide.
+  derive desktop = layout == "desktop" or (layout == "auto" and (page.platform == "linux" or page.platform == "windows" or page.platform == "macos"))
   derive canScan = formats.tracks and formats.formats.includes("qr_code") and camera.available
   derive scanned = match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }
   derive filtering = statusFilter.length > 0 or hostFilter != ""
@@ -369,6 +382,13 @@ component Regina
     if home.alertSeq > notifiedSeq and home.alertTitle != ""
       showNotification(title=home.alertTitle, body=home.alertBody, tag=home.alertTag, silent=false, navigate=home.alertUrl)
     notifiedSeq = home.alertSeq
+
+  // A desktop window has a hardware keyboard: a terminal that opens takes the keys at once, without
+  // a click (the route's own focus lands on its heading, so this waits for it).
+  task focusTerm when termKey != "" and desktop key=termKey
+    after(300, focusTermInput)
+  action focusTermInput
+    focus("term-input")
 
   task toastOff when toast != "" key=toast
     after(2500, hideToast)
@@ -524,7 +544,8 @@ component Regina
       mAddress = ""
       mPort = ""
       mName = ""
-      nav = back(nav)
+      // A link pasted into the connect sheet leaves that sheet under the confirmation: both go.
+      nav = top(back(nav)).name == "connect" and top(nav).name == "pair" ? back(back(nav)) : back(nav)
       if haptics
         haptic("success")
   action replacePin
@@ -535,6 +556,18 @@ component Regina
       send paired = pairPayload(deepPayload, true, demoMode)
     else
       send paired = pairPayload(scanPayload, true, demoMode)
+
+  // ---- connect: a pasted link ----
+  // A desktop has no camera: the `regina://pair` link `rgn pair` prints is pasted
+  // (or typed) here and opens the same confirmation a deep link does.
+  action editPasteLink(v: string)
+    pasteLink = v
+  action openPasted
+    let link = pasteLink.trim()
+    if link.startsWith("regina://pair")
+      pasteLink = ""
+      follow(`/pair${link.slice(13)}`)
+  derive pasteOk = pasteLink.trim().startsWith("regina://pair")
 
   // ---- connect: QR ----
   action openScan
@@ -637,7 +670,10 @@ component Regina
     // any chord) go to the terminal as keys; text goes through the field. A
     // dead key and an input method's key ("Dead", "Process") start text the
     // field composes: taking them would break accents and input methods.
-    if not e.isComposing and k != "Dead" and k != "Process" and (e.ctrlKey or e.altKey or e.metaKey or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
+    // Ctrl+V and Ctrl+Shift+V paste through the host's own paste event on Windows, Android and
+    // macOS (Exact's Linux host has no clipboard: the data crate pastes there).
+    let hostPaste = (e.ctrlKey or e.metaKey) and not e.altKey and (k == "v" or k == "V") and page.platform != "linux"
+    if not hostPaste and not e.isComposing and k != "Dead" and k != "Process" and (e.ctrlKey or e.altKey or e.metaKey or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
       preventDefault()
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
   action submitted
@@ -666,6 +702,8 @@ component Regina
       restocked = ""
     if openLink != ""
       openURL(openLink)
+    if copyOut != ""
+      copyText(copyOut)
   // The keyboard button: down it puts the soft keyboard away, up it brings it
   // back by focusing the invisible field (which is the only way to ask).
   action toggleKeyboard
@@ -673,11 +711,12 @@ component Regina
       blur("term-input")
     else
       focus("term-input")
+  // The data crate copies (Linux has no Exact clipboard) or hands the text back to copyText.
   action copySelection
-    copyText(tframe.selection)
+    send termSent = terminalMessage(termKey, "copy")
     toast = "Copied"
   action copyScreen
-    copyText(term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
+    send termSent = terminalMessage(termKey, "copy-all")
     toast = "Copied"
   action shareScreen
     share(title=term.title, text=term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
@@ -707,6 +746,8 @@ component Regina
   action setDemo(on: bool)
     demoMode = on
     activeHost = ""
+  action setLayout(l: string)
+    layout = l
   action setAppearance(a: string)
     appearance = a
     setScheme(a == "auto" ? "system" : a)
@@ -901,19 +942,20 @@ component Regina
               // exists only to hold the soft keyboard, which Exact hands no raw
               // keys; data/src/terminal.rs, regina-terminal's field.rs).
               column position="relative" padding="0 12px 8px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
-                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="send" disabled=(not term.connected) position="absolute" left=0 bottom=0 width=1 height=1 opacity=0 caret-color="transparent" color="transparent" background-color="transparent" border-width=0 padding=0 font-size=1 testId="terminal-input"
-                row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
-                  button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
-                    image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
-                  for k in accessoryKeys key=k
-                    if keySymbol(k) != ""
-                      button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
-                        image keySymbol(k) color="-exact-label"
-                    else
-                      button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
-                        text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
-                  button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
-                    image "symbol:add" color="-exact-label"
+                input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop enterkeyhint="send" disabled=(not term.connected) position="absolute" left=0 bottom=0 width=1 height=1 opacity=0 caret-color="transparent" color="transparent" background-color="transparent" border-width=0 padding=0 font-size=1 testId="terminal-input"
+                if not desktop
+                  row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                    button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
+                      image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
+                    for k in accessoryKeys key=k
+                      if keySymbol(k) != ""
+                        button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
+                          image keySymbol(k) color="-exact-label"
+                      else
+                        button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
+                          text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
+                    button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
+                      image "symbol:add" color="-exact-label"
         if e.name == "switcher"
           column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="-exact-background" testId="route-switcher"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
@@ -955,14 +997,21 @@ component Regina
                     button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? "-exact-label" : "-exact-tertiary-label") testId=`page-${n}`
         if e.name == "connect"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect"
-            column gap=12 padding="8px 16px 16px" align-items="stretch" testId="connect-sheet"
+            column gap=12 padding="8px 16px 16px" align-items="stretch" width="100%" max-width=560 align-self="center" testId="connect-sheet"
               text "Connect to Remote Host" role="heading" aria-level=2 text-align="center" testId="connect-title"
               text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote" testId="connect-note"
               button press=openManual buttonStyle="bordered" testId="connect-manual"
                 text "Set Up Manually"
-              button press=openScan buttonStyle="filled" testId="connect-qr"
-                image "symbol:icon.qr"
-                text "Pair via QR Code"
+              if not desktop
+                button press=openScan buttonStyle="filled" testId="connect-qr"
+                  image "symbol:icon.qr"
+                  text "Pair via QR Code"
+              column gap=6 testId="connect-paste"
+                text "Or paste the pairing link `rgn pair` prints." text-align="center" color="-exact-secondary-label" font="-exact-footnote"
+                row gap=8 align-items="center"
+                  input value=pasteLink input=editPasteLink submit=openPasted placeholder="regina://pair?…" aria-label="Pairing Link" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop flex=1 min-width=0 testId="connect-link"
+                  button press=openPasted buttonStyle="filled" disabled=(not pasteOk) aria-label="Pair" testId="connect-link-pair"
+                    text "Pair"
         if e.name == "manual"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -1117,6 +1166,16 @@ component Regina
                           text appearanceLabel(a)
                   footer
                     text "Auto follows the system. The terminal keeps its own theme." testId="appearance-hint"
+                section
+                  header
+                    text "Layout"
+                  row
+                    row role="radiogroup" aria-label="Layout" flex=1 testId="layout"
+                      for l in ["auto", "phone", "desktop"] key=l
+                        button role="radio" aria-checked=(layout == l) press=setLayout(l) flex=1 testId=`layout-${l}`
+                          text (l == "auto" ? "Auto" : (l == "phone" ? "Phone" : "Desktop"))
+                  footer
+                    text "Desktop has no keys bar or camera button and takes the keyboard as soon as a terminal opens. Auto picks it on Linux, Windows and macOS." testId="layout-hint"
               if e.params.page == "themes"
                 section
                   row padding=0

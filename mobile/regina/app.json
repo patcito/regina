@@ -40,7 +40,15 @@
         "regina"
       ]
     },
-    "linux": {}
+    "linux": {},
+    "windows": {
+      "window": {
+        "width": 1100,
+        "height": 720,
+        "minWidth": 480,
+        "minHeight": 360
+      }
+    }
   },
   "deploy": {
     "store": {
