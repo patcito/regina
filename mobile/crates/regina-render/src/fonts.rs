@@ -6,11 +6,11 @@
 use std::sync::OnceLock;
 use swash::{CacheKey, FontRef};
 
-/// JetBrains Mono, as app/assets/fonts ships it (OFL-1.1, notices beside it).
-static MONO: &[u8] = include_bytes!("../../../../app/assets/fonts/JetBrainsMono-Variable.ttf");
-static MONO_ITALIC: &[u8] = include_bytes!("../../../../app/assets/fonts/JetBrainsMono-Italic-Variable.ttf");
+/// JetBrains Mono, as mobile/assets/fonts ships it (OFL-1.1, notices beside it).
+static MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Variable.ttf");
+static MONO_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Italic-Variable.ttf");
 /// The Nerd Font symbols the desktop draws prompts with (MIT).
-static SYMBOLS: &[u8] = include_bytes!("../../../../app/assets/fonts/SymbolsNerdFont-Regular.ttf");
+static SYMBOLS: &[u8] = include_bytes!("../../../assets/fonts/SymbolsNerdFont-Regular.ttf");
 
 /// Where phones and this build machine keep the fonts for what the bundled
 /// ones lack, in the order tried. Missing files are skipped.

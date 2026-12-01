@@ -24,7 +24,7 @@ mobile/
     app.forma          Regina's icon set (assets/icons, drawn by tools/make-icons.mjs)
     assets/icon.png    the app icon, iOS (app.json "icons", "any"); icon-adaptive.png is
                        Android's adaptive and themed icon ("maskable monochrome"); both
-                       made by ../scripts/gen-icons.sh from the logo, see app/assets/icons
+                       made by ../scripts/gen-icons.sh from the logo, see assets/icons/README.md
     app.test.contract  the screens' tests, run headless on the Linux host
     tools/             make-icons.mjs, screenshots.sh
   crates/regina-app/ the app's state: the Backend seam, the mock, the regina-client
@@ -45,20 +45,18 @@ scripts/build-mobile-libs.sh   cross-compiles libghostty-vt per target
 scripts/mobile/                fetch-exact, preflight, build-native, sign-ios, upload
 ```
 
-Phase 0 changed nothing under `app/` or `core/`. Phase 1's transport adds to
+Phase 0 changed nothing under `core/`. Phase 1's transport adds to
 core: the shared wire-format crate `core/crates/regina-wire` (herdr-core
 re-exports it, the protocol is unchanged), a stateless `pair` command that
 prints what is already configured, and a QUIC close when the core stops. No
-API method, auth path or state file is added, and the transport leaves the
-desktop app untouched.
+API method, auth path or state file is added.
 
-Phase 1's terminal lane shares more with the desktop and the core, outside
+Phase 1's terminal lane shares more with the core, outside
 `mobile/`: `core/crates/ghostty-vt` (the one libghostty-vt binding; its
-`prebuilt` feature links `mobile/libs`), `app/crates/echo-predict` (crate
-`regina-echo`, the desktop's echo prediction, moved there unchanged) and the
-desktop's fonts in `app/assets/fonts`. Without the `prebuilt` feature the
-desktop app and the daemon build exactly as before, and the desktop's whole
-test suite passes unchanged (see [The terminal](#the-terminal), "Tests").
+`prebuilt` feature links `mobile/libs`), `shared/echo-predict` (crate
+`regina-echo`, the echo prediction) and the terminal fonts in
+`mobile/assets/fonts`. Without the `prebuilt` feature the daemon builds
+exactly as before (see [The terminal](#the-terminal), "Tests").
 
 ## Architecture
 
@@ -86,9 +84,10 @@ hardware-accelerated Material canvas on Android, from one source:
 
 ### How the terminal engine gets into the app
 
-libghostty-vt is ghostty's VT engine with a C ABI, the same one the desktop
-app draws (`app/crates/ghostty-sys`). It is built by Zig from the
-`app/vendor/ghostty` submodule.
+libghostty-vt is ghostty's VT engine with a C ABI, the same one the core
+uses (`core/crates/ghostty-vt`). It is built by Zig from the
+`shared/vendor/ghostty` submodule (the `shared/ghostty-sys` bindings drive it
+in the echo tests).
 
 1. `scripts/build-mobile-libs.sh` cross-compiles it into a **static library**
    per target, `mobile/libs/<target>/lib/libghostty-vt.a`:
@@ -113,7 +112,7 @@ app draws (`app/crates/ghostty-sys`). It is built by Zig from the
    `GHOSTTY_APPLE_SDK` or `EXACT_APPLE_SDK`). Ghostty's build refuses non-macOS
    Apple targets off a Mac (`error.XcodeiOSSDKNotFound`), so the script copies
    the sources into `mobile/.build/ghostty-src` and applies
-   `patches/0001-ios-cross-sdk.patch` there; `app/vendor` is never modified.
+   `patches/0001-ios-cross-sdk.patch` there; `shared/vendor` is never modified.
    The patch makes two changes: `pkg/apple-sdk/build.zig` takes the SDK from
    `GHOSTTY_APPLE_SDK` as the target's libc (through Zig's Apple compatibility
    headers, which Xcode 27's `math.h` needs) instead of failing, and
@@ -265,7 +264,7 @@ ask (Kitty keyboard, application cursor keys) need more of it.
 `mobile/libs/<target>/lib/libghostty-vt.a`, no Zig) and the calls a viewer
 needs, and `regina-vt` now wraps `ghostty_vt::Terminal`, declaring only the
 render-state calls that crate does not (no `links` of its own). The
-binding's 24 tests pass against the prebuilt `app/vendor/ghostty` library as
+binding's 24 tests pass against the prebuilt `shared/vendor/ghostty` library as
 well as against its own Zig build.
 
 ### Pairing: `rgn pair`
@@ -382,14 +381,13 @@ measurement on that phone.
 
 ### Echo prediction
 
-The desktop's `app/src/echo_predict.rs` and `terminal_input.rs` moved,
-unchanged, into `app/crates/echo-predict` (crate `regina-echo`); the desktop
-imports them under their old names (`use regina_echo as echo_predict`), so
-every desktop path is the same code, and the mobile terminal
-(`regina-terminal`) depends on the same crate: typing on a phone over a slow
-link predicts exactly as the desktop does. The predicted keys are cells of
+The echo prediction and sequenced input live in `shared/echo-predict` (crate
+`regina-echo`, formerly the GPUI desktop app's `echo_predict.rs` and
+`terminal_input.rs`); the mobile terminal (`regina-terminal`, which the
+Exact desktop host shares) depends on that crate: typing over a slow link
+predicts the same on every device. The predicted keys are cells of
 the frame like any other (`Attrs::PREDICTED`), plain text, underlined only
-with `echo_prediction_underline` (off by default, as on the desktop). Its
+with `echo_prediction_underline` (off by default). Its
 inputs are more than keys and remote bytes, and the mobile terminal supplies
 all of them:
 
@@ -499,10 +497,9 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   with Home/End/PgUp/PgDn, Ins/Del, F1 to F12 and more symbols). Paste goes
   through libghostty's paste encoder: bracketed when the program asked,
   control bytes made safe.
-- **Themes**: the desktop's presets (graphite, ink, moss, paper) and its
-  shipped atom-one-dark, checked against `app/src/settings.rs` and
-  `app/defaults/themes` by a test; graphite for a dark appearance and paper
-  for a light one, as the desktop picks.
+- **Themes**: the presets graphite, ink, moss and paper and the shipped
+  atom-one-dark (the colours the former GPUI desktop app used); graphite for a
+  dark appearance and paper for a light one.
 - **Which session a terminal is.** A terminal the screens' AppCore knows
   (Demo Mode's, or a paired host's once the client is bound) is mirrored
   (`data/src/lib.rs` `sync_terminal`, `terminal.rs` `mirror`): what the
@@ -566,10 +563,8 @@ no device): measure it on a phone with Exact's `exactCanvasPerformance`.
 - mutation checks: 28 mutations of the terminal, frame and renderer code;
   every one fails a test but one equivalent mutant (prediction requested for
   input the predictor refuses on its own anyway);
-- the desktop: the whole app suite before and after the extraction (749
-  passed in `herdr-app` before; 682 in `herdr-app` and 68 in `regina-echo`
-  after, the 67 moved and the copied `prediction_char` test; every other
-  suite identical).
+- the old desktop app (since removed): its whole suite before and after the
+  extraction (749 passed before; 682 and 68 in `regina-echo` after).
 
 **Builds** (`scripts/mobile/build-native android` and `ios`, unsigned): the
 APK carries `lib/arm64-v8a/libregina_gpu.so` (the GPU module: the shader
@@ -822,9 +817,7 @@ building them and reading their contents.
 
 ## Desktop: the same app on Exact's Linux, Windows and macOS hosts
 
-The Exact app in `mobile/regina` also builds for Exact's desktop hosts (a
-second client beside the GPUI desktop app in `app/`, which it does not
-replace). Same screens, same terminal canvas, same data crate: the host is
+The Exact app in `mobile/regina` also builds for Exact's desktop hosts and is the Regina desktop app (the former GPUI app is gone). Same screens, same terminal canvas, same data crate: the host is
 chosen by the command (`bun exact.mjs linux`, `bun exact.mjs windows`, and
 for the Mac `scripts/mobile/package-macos`, below), and
 the few differences are decided at run time from `page.platform` (the view's
@@ -992,7 +985,7 @@ What differs from the other desktops:
 Toolchain once (Linux):
 
 ```sh
-git submodule update --init --depth 1 app/vendor/ghostty
+git submodule update --init --depth 1 shared/vendor/ghostty
 mise install zig@0.16.0
 scripts/mobile/fetch-exact                       # Exact SDK at the pin + the app's CLI shim
 rustup target add aarch64-linux-android aarch64-apple-ios

@@ -1,7 +1,7 @@
 //! The terminal list kept current from `events.subscribe` (schema/README.md,
 //! "Events"), and the home screen's view of it: sessions grouped by
 //! workspace. The event application follows the desktop app's
-//! (app/src/hc.rs `EventLines`), so both clients read a core the same way.
+//! (the former desktop app's `EventLines`), so both clients read a core the same way.
 
 use crate::types::{Status, TerminalInfo, Workspace};
 use serde_json::Value;

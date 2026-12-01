@@ -1,0 +1,12 @@
+# Code shared by the Regina apps that is not part of the core: local echo
+# prediction (mobile/crates/regina-terminal and the Exact desktop host use it)
+# and the libghostty-vt bindings its tests drive. The pinned Ghostty checkout
+# the mobile libraries are built from lives in vendor/ghostty.
+[workspace]
+members = ["echo-predict", "ghostty-sys"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false

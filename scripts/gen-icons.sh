@@ -3,34 +3,26 @@
 #
 #   scripts/gen-icons.sh
 #
-# Source: app/assets/icons/regina-icon-source.svg (512x512, the mark sits small
+# Source: assets/icons/regina-icon-source.svg (512x512, the mark sits small
 # in the middle of the canvas). The script measures the mark (the green slice,
 # its crust arc and the white bar) by rendering it, then writes:
 #
-#   app/assets/icons/regina-icon.svg            trimmed master: the mark fills
+#   assets/icons/regina-icon.svg            trimmed master: the mark fills
 #                                               FILL of the canvas, centred,
 #                                               on the dark rounded square
-#   app/assets/icons/regina-icon-square.svg     the same, square corners (iOS)
-#   app/assets/icons/regina-icon-small.svg      16 and 32 px: no topping holes,
+#   assets/icons/regina-icon-square.svg     the same, square corners (iOS)
+#   assets/icons/regina-icon-small.svg      16 and 32 px: no topping holes,
 #                                               wider crust gap, pixel-snapped bar
-#   app/assets/icons/regina-icon-foreground.svg Android adaptive foreground:
+#   assets/icons/regina-icon-foreground.svg Android adaptive foreground:
 #                                               transparent, the whole mark
 #                                               inside the maskable 80% circle
 #
 # and renders from them:
 #
-#   app/assets/icons/hicolor/<N>x<N>/herdr-app.png  16..512 (16, 32 from small)
-#   app/assets/icons/herdr-ui-icon-clean.{svg,png}  master svg + 1024 png
-#   app/assets/icons/herdr-app.ico                  16..256, Windows exe icon
-#   app/assets/icons/Herdr.icns                     macOS bundle icon
-#   app/defaults/frame/welcome/herdr.png            160 px, in-app logo
 #   assets/regina-logo.png                          1024 px, README
 #   mobile/regina/assets/icon.png                   1024 opaque square ("any")
 #   mobile/regina/assets/icon-adaptive.png          1024 foreground ("maskable
 #                                                   monochrome")
-#
-# The file names are the ones the packaging already uses; Linux installs them
-# under the icon name `regina` (see app/assets/icons/README.md).
 #
 # Needs rsvg-convert (librsvg) and ImageMagick 7 (`magick`).
 set -euo pipefail
@@ -39,7 +31,7 @@ cd "$(dirname "$0")/.."
 FILL=${FILL:-0.875}          # the mark's larger side, as a share of the icon
 SAFE=${SAFE:-0.80}           # maskable safe circle (W3C, = Android's 66 dp)
 BG='#11151d'
-icons=app/assets/icons
+icons=assets/icons
 src=$icons/regina-icon-source.svg
 
 for tool in rsvg-convert magick; do
@@ -114,36 +106,7 @@ render() { # svg px out
 }
 icon_for() { if (( $1 <= 32 )); then echo "$icons/regina-icon-small.svg"; else echo "$icons/regina-icon.svg"; fi; }
 
-for s in 16 32 48 64 128 256 512; do
-  render "$(icon_for "$s")" "$s" "$icons/hicolor/${s}x${s}/herdr-app.png"
-done
-cp "$icons/regina-icon.svg" "$icons/herdr-ui-icon-clean.svg"
-render "$icons/regina-icon.svg" 1024 "$icons/herdr-ui-icon-clean.png"
-render "$icons/regina-icon.svg" 160 app/defaults/frame/welcome/herdr.png
 render "$icons/regina-icon.svg" 1024 assets/regina-logo.png
-
-# Windows: one PNG frame per size.
-ico=()
-for s in 16 24 32 48 64 128 256; do
-  render "$(icon_for "$s")" "$s" "$tmp/ico-$s.png"
-  ico+=("$tmp/ico-$s.png")
-done
-magick "${ico[@]}" "$icons/herdr-app.ico"
-
-# macOS: an icns of PNG chunks (the types Apple's iconutil writes), with TOC.
-be32() { printf "\\x$(printf %02x $(($1 >> 24 & 255)))\\x$(printf %02x $(($1 >> 16 & 255)))\\x$(printf %02x $(($1 >> 8 & 255)))\\x$(printf %02x $(($1 & 255)))"; }
-chunks=(ic07:128 ic08:256 ic09:512 ic10:1024 ic11:32 ic12:64 ic13:256 ic14:512)
-: > "$tmp/body"; : > "$tmp/toc"
-for c in "${chunks[@]}"; do
-  type=${c%%:*}; px=${c##*:}
-  render "$(icon_for "$px")" "$px" "$tmp/$type.png"
-  len=$(( $(stat -c%s "$tmp/$type.png") + 8 ))
-  { printf '%s' "$type"; be32 "$len"; cat "$tmp/$type.png"; } >> "$tmp/body"
-  { printf '%s' "$type"; be32 "$len"; } >> "$tmp/toc"
-done
-toc_len=$(( $(stat -c%s "$tmp/toc") + 8 ))
-total=$(( 8 + toc_len + $(stat -c%s "$tmp/body") ))
-{ printf 'icns'; be32 "$total"; printf 'TOC '; be32 "$toc_len"; cat "$tmp/toc" "$tmp/body"; } > "$icons/Herdr.icns"
 
 # Mobile (Exact app.json "icons"): iOS takes the opaque square "any"; Android
 # takes the "maskable" one as its adaptive foreground and, as that file has

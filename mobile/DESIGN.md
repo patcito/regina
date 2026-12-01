@@ -20,7 +20,7 @@ trimmed 1024 px square `regina/assets/icon.png` (the platform rounds it);
 Android takes `regina/assets/icon-adaptive.png` as an adaptive icon: the mark
 inside the 66 dp safe zone on a `#11151d` background, and the same glyph as
 the themed (monochrome) icon. Both come from `scripts/gen-icons.sh`
-(`app/assets/icons/README.md`); there is no splash picture and About shows no
+(`assets/icons/README.md`); there is no splash picture and About shows no
 logo.
 
 ## Principles
@@ -143,7 +143,7 @@ connect or disconnect, the pinned fingerprint and how it was pinned, remove.
   to a focused field): 1x1, `opacity=0`, no placeholder, no layout row. A tap
   on the grid focuses it and shows the keyboard, and the accessory bar's
   keyboard button shows and hides the keyboard (drawn latched while it is
-  up). Echo prediction (the desktop's `echo_predict`) draws what is typed
+  up). Echo prediction (`shared/echo-predict`) draws what is typed
   before the host answers, so typing feels local on a slow link.
 - **Accessory bar:** a compact floating pill above the keyboard with the keys
   a phone keyboard lacks: the keyboard toggle, Esc, Tab, Ctrl (sticky), the

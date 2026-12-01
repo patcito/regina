@@ -67,7 +67,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$ROOT/mobile/libs}"
 WORK_DIR="${WORK_DIR:-$ROOT/mobile/.build}"
-GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT/app/vendor/ghostty}"
+GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT/shared/vendor/ghostty}"
 PATCH_DIR="$ROOT/mobile/patches"
 ANDROID_API="${ANDROID_API:-29}"
 
@@ -120,7 +120,7 @@ if [ "$CLEAN" = 1 ]; then
 fi
 
 [ "$#" -eq 0 ] || die "unexpected arguments: $*"
-[ -d "$GHOSTTY_SRC" ] || die "no ghostty checkout at $GHOSTTY_SRC (run: git submodule update --init --depth 1 app/vendor/ghostty)"
+[ -d "$GHOSTTY_SRC" ] || die "no ghostty checkout at $GHOSTTY_SRC (run: git submodule update --init --depth 1 shared/vendor/ghostty)"
 
 if [ "${#REQUESTED[@]}" -eq 0 ]; then
   REQUESTED=("${TARGETS[@]}")
@@ -468,7 +468,7 @@ stage_ghostty() { # [patched|pristine]
   if [ "$variant" = pristine ]; then
     note "staging pristine ghostty sources into $dst (no patches: the macOS build needs the upstream tree)"
   else
-    note "staging ghostty sources into $dst (the patches never touch app/vendor)"
+    note "staging ghostty sources into $dst (the patches never touch shared/vendor)"
   fi
   rm -rf -- "$dst"
   mkdir -p "$dst"

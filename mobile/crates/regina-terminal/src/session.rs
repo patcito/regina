@@ -2,7 +2,7 @@
 //! sent back, echo prediction between the two, scrollback, selection, and
 //! the [`Frame`] the canvas draws.
 //!
-//! It follows the desktop's `Grid`/`TerminalView` (app/src/terminal.rs)
+//! It follows the desktop's `Grid`/`TerminalView`
 //! wherever the two do the same thing, so a terminal behaves the same on the
 //! phone and on the desk: what is sequenced and predicted, when prediction
 //! is invalidated, how deferred history is put in, what a viewer answers.
@@ -35,7 +35,7 @@ const SYNC_OUTPUT_ON: &[u8] = b"\x1b[?2026h";
 const CHROME_MODES: u32 =
     modes::CTRL | modes::CTRL_LOCKED | modes::ALT | modes::ALT_LOCKED | modes::ENDED | modes::HISTORY_LOADING;
 /// The longest a program holds the screen before it is drawn anyway (the
-/// desktop's `MAX_HOLD`, app/src/vt.rs).
+/// former desktop app's `MAX_HOLD`).
 pub const MAX_HOLD: Duration = Duration::from_millis(1000);
 
 /// What a session is told by the app's settings.
@@ -743,7 +743,7 @@ impl<L: Link> TerminalSession<L> {
     pub fn tick(&mut self, now: Instant) -> Changed {
         let mut changed = Changed::default();
         if self.held_since.is_some_and(|since| now.saturating_duration_since(since) >= MAX_HOLD) {
-            // The desktop turns the mode off in its own terminal (app/src/vt.rs `frame`).
+            // The desktop turns the mode off in its own terminal.
             self.term.write(b"\x1b[?2026l");
             self.end_hold();
             changed = self.bump().or(self.put_in_history());
