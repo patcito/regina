@@ -750,6 +750,18 @@ impl Regina {
     }
 }
 
+/// Where the previous (desktop) app left its files, from this process's
+/// environment. `REGINA_NO_OLD_IMPORT` (any value) turns the import off: the
+/// headless screen tests set it so a developer's own old files never change
+/// what they drive or screenshot.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn old_locations() -> Option<regina_app::legacy::Locations> {
+    if std::env::var_os("REGINA_NO_OLD_IMPORT").is_some() {
+        return None;
+    }
+    regina_app::legacy::Locations::from_env(&|k| std::env::var(k).ok(), cfg!(windows))
+}
+
 /// The previous (desktop) app's settings, mapped onto this app's: on this
 /// computer what it left is read (once, at launch); on a phone there is
 /// nothing to read, so it says nothing was found. Never the token, never a
@@ -758,7 +770,7 @@ fn legacy_settings() -> Value {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let carry = regina_app::legacy::LegacySettings::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let carry = regina_app::legacy::Locations::from_env(&|k| std::env::var(k).ok(), cfg!(windows))
+    let carry = old_locations()
         .map(|at| regina_app::legacy::settings_plan(&regina_app::legacy::OldStore::read(&at)))
         .unwrap_or_default();
     LegacySettings {
@@ -1156,8 +1168,7 @@ impl DataSource for Regina {
             // out is in the log with its reason; the counts are the report.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if self.core.wants_old_import() {
-                let carry = regina_app::legacy::Locations::from_env(&|k| std::env::var(k).ok(), cfg!(windows))
-                    .map(|at| regina_app::legacy::OldStore::read(&at));
+                let carry = old_locations().map(|at| regina_app::legacy::OldStore::read(&at));
                 if let Some(old) = carry {
                     let report = self.core.import_old_store(&old);
                     if report.imported > 0 {

@@ -423,7 +423,7 @@ component Regina
     if legacy.fontFamily != ""
       fontFamily = legacy.fontFamily
     if legacy.fontSize > 0
-      fontSize = round(legacy.fontSize)
+      fontSize = legacy.fontSize
     if legacy.echoPrediction != ""
       echoPrediction = legacy.echoPrediction == "on"
     if legacy.predictionUnderline != ""

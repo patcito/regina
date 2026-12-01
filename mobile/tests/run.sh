@@ -378,9 +378,9 @@ if group screens; then
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
     expect "app.test.contract: every screen driven headless" 0 "^24 passed, 0 failed" -- \
-      wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
+      wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
     expect "screenshots of every screen, light and dark" 0 "^34$" -- \
-      wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"
+      wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"
   fi

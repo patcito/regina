@@ -354,7 +354,9 @@ platform's secret store (Keychain, Keystore) through the hosts store; no token
 is ever written to the app's files, the log, or the diagnostics report. It
 runs once: the hosts file carries `old_import_done`, and a launch asks again
 only when the host list is empty (every host removed). Nothing of the old app
-is modified or deleted.
+is modified or deleted. `REGINA_NO_OLD_IMPORT=1` turns the whole import off (the
+headless screen tests set it, so a developer's own old files never change what
+they drive).
 
 ### The Exact data crate and the network
 
