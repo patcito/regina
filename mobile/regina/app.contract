@@ -218,6 +218,18 @@ shape Reply
   code: string
   id: string
 
+// What the previous (desktop) app left in its settings.json, mapped onto this app's values (data
+// legacySettings, read on this computer at launch; "" or 0 is a value it did not have).
+shape LegacySettings
+  found: bool
+  themeId: string
+  appearance: string
+  fontFamily: string
+  fontSize: number
+  echoPrediction: string
+  predictionUnderline: string
+  optionAsAlt: string
+
 fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
 fn appearanceLabel(a: string): string = a == "light" ? "Light" : a == "dark" ? "Dark" : "Auto"
 fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
@@ -260,6 +272,8 @@ component Regina
   state reconnect = true persist
   state confirmClose = true persist
   state cardOrder: string[] = [] persist
+  // The previous (desktop) app's settings were applied (or it had none): done once.
+  state legacySettingsApplied = false persist
 
   // ---- screen state ----
   state now = 0
@@ -320,6 +334,9 @@ component Regina
   resource camera = cameraStatus() as shape CameraStatus else empty()
   resource scan = detectedBarcodes(track=scanTrack, formats=["qr_code"]) when scanTrack != "" as shape BarcodeScan else empty()
   resource permission = notificationStatus() as shape NotificationStatus else empty()
+
+  // The previous (desktop) app's settings, once: this computer only (a phone answers found=false).
+  resource legacy = legacySettings() when not legacySettingsApplied as shape LegacySettings else empty(found=false, themeId="", appearance="", fontFamily="", fontSize=0, echoPrediction="", predictionUnderline="", optionAsAlt="") transient
 
   mutation paired as shape Reply refreshes home, hostList then afterPair
   mutation hostEdited as shape Reply queue refreshes home, hostList then afterHostEdit
@@ -394,6 +411,26 @@ component Regina
     after(2500, hideToast)
   action hideToast
     toast = ""
+
+  // ---- the previous desktop app's settings: carried over once, at launch ----
+  task importLegacy when legacy.found and not legacySettingsApplied key="legacy"
+    after(1, applyLegacy)
+  action applyLegacy
+    if legacy.themeId != ""
+      themeId = legacy.themeId
+    if legacy.appearance != ""
+      appearance = legacy.appearance
+    if legacy.fontFamily != ""
+      fontFamily = legacy.fontFamily
+    if legacy.fontSize > 0
+      fontSize = legacy.fontSize
+    if legacy.echoPrediction != ""
+      echoPrediction = legacy.echoPrediction == "on"
+    if legacy.predictionUnderline != ""
+      predictionUnderline = legacy.predictionUnderline == "on"
+    if legacy.optionAsAlt != ""
+      optionAsAlt = legacy.optionAsAlt == "on"
+    legacySettingsApplied = true
 
   // ---- navigation ----
   action back

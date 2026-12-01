@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod core;
 pub mod keys;
+pub mod legacy;
 pub mod mock;
 pub mod model;
 pub mod pairing;
@@ -15,5 +16,5 @@ pub mod settings;
 pub mod themes;
 
 pub use backend::{Attached, Backend, BackendError, BackendEvent, Op, ServerInfo, TermStream};
-pub use core::{AppCore, LegacyHost};
+pub use core::{AppCore, ImportReport, LegacyHost};
 pub use model::{AppKind, ConnectionState, HostConfig, Status, TerminalKey};
