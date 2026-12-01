@@ -1,1 +1,1 @@
-098328b1d0bb778a005eff2f6bf88e6a6c7aff17 expo/exact 2026-11-29 "Android: retire idle HTTP keep-alive pools on resume/network switch"
+15638b7a3fdb11e81546686a5e8ca82378fe41c5 expo/exact 2026-12-01 "Forma: support `when contrast=more:` on tokens across web and native hosts (#2323)"
