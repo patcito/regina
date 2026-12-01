@@ -180,7 +180,9 @@ pub struct HostDiagnostics {
     pub last_error: String,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// The hosts file as it is written; [`AppCore::load`] reads it as a
+/// [`serde_json::Value`] so one damaged entry never drops the rest.
+#[derive(Serialize)]
 struct HostsFile {
     version: u32,
     next_id: u64,
@@ -363,33 +365,65 @@ impl AppCore {
 
     /// Loads the hosts file (app storage) and the secrets (the keychain or
     /// keystore). Either may be absent or damaged: what can be read is kept.
+    /// One damaged entry is skipped and logged; it never drops the others.
     pub fn load(&mut self, hosts_json: Option<&str>, secrets_json: Option<&str>) {
-        let file: HostsFile = hosts_json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
-        let secrets: BTreeMap<String, HostSecret> =
-            secrets_json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
-        self.hosts = file
-            .hosts
-            .into_iter()
-            .filter(|h| !h.id.is_empty() && !h.id.contains(crate::model::KEY_SEP))
-            .map(|h| {
-                let s = secrets.get(&h.id).cloned().unwrap_or_default();
-                HostConfig {
-                    id: h.id,
-                    name: h.name,
-                    address: h.address,
-                    port: h.port,
-                    cert_sha256: s.cert,
-                    token: s.token,
-                    tcp_address: h.tcp_address,
-                    quic_candidates: h.quic_candidates,
-                    tcp_candidates: h.tcp_candidates,
-                    last_good: h.last_good,
-                    core_id: h.core_id,
+        let mut next_id = 0;
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        if let Some(json) = hosts_json {
+            match serde_json::from_str::<serde_json::Value>(json) {
+                Ok(serde_json::Value::Object(mut file)) => {
+                    next_id = file.get("next_id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    entries = match file.remove("hosts") {
+                        Some(serde_json::Value::Array(hosts)) => hosts,
+                        _ => Vec::new(),
+                    };
                 }
-            })
-            .collect();
+                Ok(_) => self.log("hosts file unreadable: no hosts list"),
+                Err(e) => self.log(format!("hosts file unreadable: {e}")),
+            }
+        }
+        let secrets: BTreeMap<String, HostSecret> = match secrets_json {
+            None => BTreeMap::new(),
+            // The parse error can quote the text it choked on: never log it.
+            Some(json) => serde_json::from_str(json).unwrap_or_else(|_| {
+                self.log("secrets unreadable");
+                BTreeMap::new()
+            }),
+        };
+        let mut hosts = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry: HostEntry = match serde_json::from_value(entry) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.log(format!("skipped a damaged host: {e}"));
+                    continue;
+                }
+            };
+            if entry.id.is_empty() || entry.id.contains(crate::model::KEY_SEP) {
+                continue;
+            }
+            let secret = secrets.get(&entry.id);
+            if secret.is_none() {
+                self.log(format!("host {} has no stored credentials, pair it again", entry.id));
+            }
+            let kept = secret.cloned().unwrap_or_default();
+            hosts.push(HostConfig {
+                id: entry.id,
+                name: entry.name,
+                address: entry.address,
+                port: entry.port,
+                cert_sha256: kept.cert,
+                token: kept.token,
+                tcp_address: entry.tcp_address,
+                quic_candidates: entry.quic_candidates,
+                tcp_candidates: entry.tcp_candidates,
+                last_good: entry.last_good,
+                core_id: entry.core_id,
+            });
+        }
+        self.hosts = hosts;
         let max_id = self.hosts.iter().filter_map(|h| h.id.strip_prefix('h')?.parse::<u64>().ok()).max().unwrap_or(0);
-        self.next_id = file.next_id.max(max_id + 1).max(1);
+        self.next_id = next_id.max(max_id + 1).max(1);
         self.loaded = true;
     }
 
@@ -1302,5 +1336,102 @@ fn bytes(n: u64) -> String {
         0..=1023 => format!("{n} B"),
         1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),
         _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FP: &str = "5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060";
+    const TOK: &str = "shared-test-token-0123456789";
+
+    fn app() -> AppCore {
+        let mut app = AppCore::default();
+        app.load(None, None);
+        app
+    }
+
+    fn logged(app: &AppCore, needle: &str) -> bool {
+        app.logs().iter().any(|l| l.contains(needle))
+    }
+
+    // One damaged entry (a port that is not a number) drops only itself.
+    #[test]
+    fn a_damaged_host_is_skipped_and_the_rest_are_kept() {
+        let file = r#"{"version":1,"next_id":3,"hosts":[
+            {"id":"h1","name":"Lab","address":"lab.local","port":4433},
+            {"id":"h2","name":"Broken","address":"box.local","port":"not a port"}
+        ]}"#;
+        let mut app = AppCore::default();
+        app.load(Some(file), None);
+        let hosts = app.paired();
+        assert_eq!(hosts.len(), 1, "the good host stays");
+        assert_eq!((hosts[0].id.as_str(), hosts[0].name.as_str()), ("h1", "Lab"));
+        assert!(logged(&app, "skipped a damaged host"), "{:?}", app.logs());
+        assert_eq!(app.next_id, 3, "the file's next id");
+    }
+
+    #[test]
+    fn a_hosts_file_that_is_not_json_keeps_no_hosts_and_says_why() {
+        let mut app = AppCore::default();
+        app.load(Some("{not json"), None);
+        assert!(app.paired().is_empty());
+        assert!(logged(&app, "hosts file unreadable"), "{:?}", app.logs());
+    }
+
+    // Every field a relaunch needs comes back: the addresses, both transports'
+    // candidates (IPv6 too), the name as it was, and the token from the secrets.
+    #[test]
+    fn the_hosts_file_and_the_secrets_round_trip_every_field() {
+        let mut app = app();
+        let info = PairingInfo {
+            address: "lab.local".into(),
+            port: 4433,
+            cert_sha256: FP.into(),
+            token: TOK.into(),
+            name: "Lab \"north\" café".into(),
+            tcp_address: "lab.local:4434".into(),
+            quic: vec!["lab.local:4433".into(), "[fd7a:115c:a1e0::1]:4433".into()],
+            tcp: vec!["lab.local:4434".into(), "[fd7a:115c:a1e0::1]:4434".into()],
+            core_id: "c0ffee".into(),
+        };
+        app.pair(info.clone(), false).unwrap();
+        let file = app.hosts_file();
+        let secrets = app.secrets();
+        assert!(!file.contains(TOK), "no token in the hosts file: {file}");
+        let mut again = AppCore::default();
+        again.load(Some(&file), Some(&secrets));
+        let host = &again.paired()[0];
+        assert_eq!(host.address, info.address);
+        assert_eq!(host.port, info.port);
+        assert_eq!(host.cert_sha256, info.cert_sha256);
+        assert_eq!(host.token, info.token);
+        assert_eq!(host.name, info.name);
+        assert_eq!(host.tcp_address, info.tcp_address);
+        assert_eq!(host.quic_candidates, info.quic);
+        assert_eq!(host.tcp_candidates, info.tcp);
+        assert_eq!(host.core_id, info.core_id);
+        assert!(!logged(&again, "damaged"), "{:?}", again.logs());
+    }
+
+    // A secret store that lost a host: the host is kept (its name and address
+    // still show) and the log says it must be paired again.
+    #[test]
+    fn a_host_missing_from_the_secrets_is_kept_and_logged() {
+        let file = r#"{"version":1,"next_id":2,"hosts":[{"id":"h1","name":"Lab","address":"lab.local","port":4433}]}"#;
+        let mut app = AppCore::default();
+        app.load(Some(file), Some("{}"));
+        let hosts = app.paired();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "Lab");
+        assert!(hosts[0].token.is_empty() && hosts[0].cert_sha256.is_empty());
+        assert!(logged(&app, "host h1 has no stored credentials, pair it again"), "{:?}", app.logs());
+        // The same when the secrets cannot be read at all.
+        let mut broken = AppCore::default();
+        broken.load(Some(file), Some("{not json"));
+        assert_eq!(broken.paired().len(), 1);
+        assert!(logged(&broken, "host h1 has no stored credentials, pair it again"), "{:?}", broken.logs());
+        assert!(!logged(&broken, "shared-test-token"), "no token in a log line");
     }
 }

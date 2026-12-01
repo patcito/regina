@@ -642,15 +642,18 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   the TCP fallback address) is `app:/data/hosts.json`; each host's token and
   certificate pin are one secret, `regina-hosts` (`secret.keep`: the iOS
   Keychain, Android Keystore-wrapped files). No token is ever in app storage,
-  a log line or the diagnostics report.
+  a log line or the diagnostics report. Load is lenient: one damaged host
+  entry is skipped and logged, and the other hosts are kept.
 - **Pairing.** The connect sheet's two ways: "Set Up Manually" (address,
   port, name, token, fingerprint, each validated as typed; the fingerprint
   is required, as herdr-core and regina-client have no trust on first
   use) and "Pair via QR Code" (the back camera through
   `@exact/media-capture` and the `exact-camera` view,
   `@exact/barcode-detection`'s live `detectedBarcodes`). A `regina://pair?…`
-  link (`host.ios.urlSchemes`, `host.android.urlSchemes`) opens the same
-  confirmation. Re-pairing an address with another certificate asks first.
+  link (`host.ios.urlSchemes`, `host.android.urlSchemes`) pairs as it opens.
+  So does a scanned code: the route shows the summary while it pairs, and the
+  error with Try Again when it is refused. Re-pairing an address with another
+  certificate asks first.
   The code is `rgn pair`'s (`v`, `n`, `id`, `q`, `t`, `pin`, `tok`: the
   core's long-lived `quic_auth_token`, kept only in the secret store). The
   data crate reads it with `regina_client::pairing::parse` (its
