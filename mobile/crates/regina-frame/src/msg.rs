@@ -135,6 +135,15 @@ pub enum Msg {
     SelectDone,
     /// Drop the selection.
     SelectClear,
+    /// A secondary click on a cell that is not a mouse report (no program asked
+    /// for the mouse, or Shift was held): the view opens its context menu, and
+    /// the session notes the link under the pointer.
+    Context {
+        /// Column.
+        col: u16,
+        /// Row.
+        row: u16,
+    },
     /// Open a link.
     Open(String),
     /// A hardware key while the canvas has focus (`KeyboardEvent.code` and `.key`).
@@ -231,6 +240,7 @@ impl Msg {
             Msg::SelectHandle { end, col, row } => format!("handle {} {col} {row}", if *end { "end" } else { "start" }),
             Msg::SelectDone => "select-done".into(),
             Msg::SelectClear => "select-clear".into(),
+            Msg::Context { col, row } => format!("context {col} {row}"),
             Msg::Open(uri) => format!("open {}", enc(uri)),
             Msg::Key { code, key, mods, action } => {
                 let a = match action {
@@ -308,6 +318,7 @@ impl Msg {
             },
             "select-done" if want(0) => Msg::SelectDone,
             "select-clear" if want(0) => Msg::SelectClear,
+            "context" if want(2) => Msg::Context { col: n(0)?, row: n(1)? },
             "open" if want(1) => Msg::Open(dec(f[0])?),
             "key" if want(4) => Msg::Key {
                 code: dec(f[0])?,
@@ -357,6 +368,7 @@ mod tests {
             Msg::SelectClear,
             Msg::Open("https://example.com/a b?c=d&e=%f".into()),
             Msg::Open(String::new()),
+            Msg::Context { col: 12, row: 3 },
             Msg::Key { code: "KeyA".into(), key: "a".into(), mods: 0, action: KeyAction::Down },
             Msg::Key { code: "Space".into(), key: " ".into(), mods: mods::SHIFT, action: KeyAction::Repeat },
             Msg::Key { code: "".into(), key: "é".into(), mods: 0, action: KeyAction::Up },

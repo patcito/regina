@@ -631,6 +631,35 @@ pub fn swap(root: &mut Value, a: &str, b: &str, a_first: bool) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------- title
+
+/// The name the person gave a pane (its `title` key), or `""`.
+pub fn title_of(root: &Value, pane: &str) -> String {
+    pane_path(root, pane)
+        .and_then(|path| node_at(root, &path))
+        .and_then(|node| node.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Names a pane (trimmed; an empty name removes it again, as 0.1.27's `pane.rename`).
+/// Whether the tree changed: naming it what it already is does not.
+pub fn set_title(root: &mut Value, pane: &str, title: &str) -> bool {
+    let Some(path) = pane_path(root, pane) else { return false };
+    let title = title.trim();
+    if title_of(root, pane) == title {
+        return false;
+    }
+    let Some(object) = node_at_mut(root, &path).and_then(Value::as_object_mut) else { return false };
+    if title.is_empty() {
+        object.remove("title");
+    } else {
+        object.insert("title".into(), Value::String(title.to_string()));
+    }
+    true
+}
+
 // ----------------------------------------------------------------- set_weights
 
 /// Sets the weights of a container's children by child id: unknown ids are
@@ -1265,6 +1294,26 @@ mod tests {
         assert_eq!(ids(&root), vec!["p2"]);
         assert!(find_by_id(&root, "s1").is_none());
         assert_eq!(rect_of(&layout(&root, None), "p2"), Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+    }
+
+    // 5b. title.
+
+    #[test]
+    fn a_pane_is_named_trimmed_and_unnamed_by_an_empty_name() {
+        let mut root = row(vec![weighted("p1", "t1", 1.0), weighted("p2", "t2", 1.0)]);
+        root["children"][0]["radius"] = json!(4);
+        assert_eq!(title_of(&root, "p1"), "");
+        assert!(set_title(&mut root, "p1", "  server  "));
+        assert_eq!(title_of(&root, "p1"), "server");
+        assert_eq!(root["children"][0]["title"], json!("server"));
+        assert_eq!(root["children"][0]["radius"], json!(4), "its other keys stay");
+        assert_eq!(title_of(&root, "p2"), "", "the other pane is not named");
+        assert!(!set_title(&mut root, "p1", "server"), "the same name is no change");
+        assert!(set_title(&mut root, "p1", " "));
+        assert!(root["children"][0].get("title").is_none(), "an empty name is unnamed again");
+        assert!(!set_title(&mut root, "p1", ""), "and again is no change");
+        assert!(!set_title(&mut root, "nope", "x"), "no such pane");
+        assert!(!set_title(&mut root, "root", "x"), "a container is not a pane");
     }
 
     // 5. swap.

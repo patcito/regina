@@ -58,20 +58,22 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
     wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 34 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 35 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 33 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls, search" 0 "test result: ok. 49 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
   expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 28 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
+  expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
 fi
 
 if group render; then
-  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 17 passed" -- \
+  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 20 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --lib
-  expect "regina-render: golden images" 0 "test result: ok. 6 passed" -- \
+  expect "regina-render: golden images" 0 "test result: ok. 9 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --test golden
 fi
 
@@ -241,7 +243,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 169 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 173 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -278,7 +280,7 @@ if group client; then
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close" 0 "test result: ok. 6 passed" -- \
+    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close, find, copy" 0 "test result: ok. 7 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
     expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
@@ -362,7 +364,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 22 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 26 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -391,7 +393,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^36 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^41 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&

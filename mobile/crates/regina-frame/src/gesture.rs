@@ -428,6 +428,10 @@ impl Gesture {
                         State::Click { start: (x, y), cell: c }
                     }
                 } else {
+                    // A secondary click the program did not ask for: the view's context menu.
+                    if button == Button::Right {
+                        out.push(Msg::Context { col: c.0, row: c.1 });
+                    }
                     State::Idle
                 }
             }
@@ -863,6 +867,24 @@ mod tests {
             g.mouse(&v, Phase::Move, 1, modbits::SHIFT, 95.0, 45.0, 1010.0)[0],
             Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Cell }
         );
+    }
+
+    #[test]
+    fn a_secondary_click_the_program_did_not_ask_for_is_the_views_context_menu() {
+        let mut g = Gesture::new();
+        // No mouse mode: a right click is the menu's, at the cell, with nothing sent to a program.
+        let v = view(false, &no_link);
+        assert_eq!(g.mouse(&v, Phase::Down, 2, 0, 35.0, 45.0, 0.0), vec![Msg::Context { col: 3, row: 2 }]);
+        assert!(g.mouse(&v, Phase::Up, 0, 0, 35.0, 45.0, 10.0).is_empty());
+        // A program with the mouse keeps it, unless Shift is held: then the menu again.
+        let v = view(true, &no_link);
+        assert!(matches!(g.mouse(&v, Phase::Down, 2, 0, 35.0, 45.0, 100.0)[0], Msg::Mouse { button: Button::Right, .. }));
+        g.mouse(&v, Phase::Up, 0, 0, 35.0, 45.0, 110.0);
+        assert_eq!(g.mouse(&v, Phase::Down, 2, modbits::SHIFT, 35.0, 45.0, 200.0), vec![Msg::Context { col: 3, row: 2 }]);
+        // The left button is not the menu.
+        g.mouse(&v, Phase::Up, 0, 0, 35.0, 45.0, 210.0);
+        let v = view(false, &no_link);
+        assert!(g.mouse(&v, Phase::Down, 1, 0, 35.0, 45.0, 3000.0).is_empty());
     }
 
     fn msg_ctrl() -> u16 {

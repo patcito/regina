@@ -17,8 +17,10 @@ use crate::fonts::{Face, Fonts, Style, emoji_presentation};
 pub struct CellMetrics {
     /// The font size in pixels.
     pub px: f32,
-    /// A cell's width.
+    /// A cell's width (the font's, times the cell width setting).
     pub cell_w: u32,
+    /// The font's own advance: glyphs are centred in a wider (or narrower) cell by the difference.
+    pub natural_w: u32,
     /// A cell's height.
     pub cell_h: u32,
     /// The baseline, from the cell's top.
@@ -49,7 +51,7 @@ impl CellMetrics {
         let underline_y = (baseline as f32 - m.underline_offset).round() as i32;
         let underline_y = underline_y.min(cell_h as i32 - thickness as i32).max(baseline + 1);
         let strike_y = (baseline as f32 - m.strikeout_offset.max(m.x_height / 2.0)).round() as i32;
-        CellMetrics { px, cell_w, cell_h, baseline, underline_y, thickness, strike_y }
+        CellMetrics { px, cell_w, natural_w: cell_w, cell_h, baseline, underline_y, thickness, strike_y }
     }
 }
 
@@ -174,6 +176,8 @@ pub struct Glyphs {
     clusters: HashMap<(String, bool, bool, u8), Vec<Placed>>,
     /// The widest atlas the GPU takes (its `max_texture_dimension_2d`), at most [`MAX_ATLAS`].
     max_atlas: u32,
+    /// The cell width setting: the cell is this many times the font's advance.
+    cell_scale: f32,
 }
 
 impl Glyphs {
@@ -188,7 +192,25 @@ impl Glyphs {
             sprites: HashMap::new(),
             clusters: HashMap::new(),
             max_atlas: MAX_ATLAS,
+            cell_scale: 1.0,
         }
+    }
+
+    /// The cell is `scale` times as wide as the font's advance (0.8 to 2, 1 is the font's own): glyphs stay
+    /// the font's size, centred in it, and box drawing stretches to fill it, as a terminal's cell width option.
+    pub fn set_cell_width(&mut self, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(0.8, 2.0) } else { 1.0 };
+        if (scale - self.cell_scale).abs() < 0.001 {
+            return;
+        }
+        self.cell_scale = scale;
+        self.metrics = self.scaled(CellMetrics::of(self.fonts, self.metrics.px));
+        self.reset();
+    }
+
+    fn scaled(&self, mut m: CellMetrics) -> CellMetrics {
+        m.cell_w = (m.natural_w as f32 * self.cell_scale).round().max(1.0) as u32;
+        m
     }
 
     /// The largest texture the GPU takes: the atlas never grows past it (a
@@ -220,7 +242,7 @@ impl Glyphs {
         if (px - self.metrics.px).abs() < 0.01 {
             return;
         }
-        self.metrics = CellMetrics::of(self.fonts, px);
+        self.metrics = self.scaled(CellMetrics::of(self.fonts, px));
         self.reset();
     }
 
@@ -288,7 +310,9 @@ impl Glyphs {
                 let h = sprite.rect[3] as i32;
                 ((box_w - w) / 2, (m.cell_h as i32 - h) / 2)
             } else {
-                (dx.round() as i32 + sprite.left, m.baseline - sprite.top - dy.round() as i32)
+                // A cell wider or narrower than the font's is shared out evenly on both sides of the glyph.
+                let extra = (m.cell_w as i32 - m.natural_w as i32) * cols.max(1) as i32 / 2;
+                (dx.round() as i32 + sprite.left + extra, m.baseline - sprite.top - dy.round() as i32)
             };
             placed.push(Placed { sprite, x, y });
         }
@@ -436,6 +460,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wider_cell_keeps_the_glyph_centred_and_the_font_size() {
+        let mut g = Glyphs::new(fonts(), 26.0);
+        let natural = g.metrics();
+        assert_eq!(natural.cell_w, natural.natural_w);
+        let a = g.cluster("a", false, false, 1)[0];
+        g.set_cell_width(1.5);
+        let wide = g.metrics();
+        assert_eq!(wide.natural_w, natural.cell_w, "the font's own advance is kept");
+        assert_eq!(wide.cell_w, (natural.cell_w as f32 * 1.5).round() as u32);
+        assert_eq!((wide.px, wide.cell_h), (natural.px, natural.cell_h), "only the width moves");
+        let b = g.cluster("a", false, false, 1)[0];
+        assert_eq!(b.x - a.x, (wide.cell_w as i32 - natural.cell_w as i32) / 2, "the extra is shared both sides of the glyph");
+        assert_eq!(b.sprite.rect[2..], a.sprite.rect[2..], "the glyph is the same size");
+        // Out of range is brought in, and 1 is the font's own again.
+        g.set_cell_width(9.0);
+        assert_eq!(g.metrics().cell_w, natural.cell_w * 2);
+        g.set_cell_width(1.0);
+        assert_eq!(g.metrics(), natural);
+    }
+
+    #[test]
     fn glyphs_are_cached_and_packed_without_overlap() {
         let mut g = Glyphs::new(fonts(), 26.0);
         let a = g.cluster("a", false, false, 1);
@@ -517,7 +562,7 @@ mod tests {
             shift: 0,
             now_ms: 0.0,
             focused: true,
-            indicator: 0.0,
+            indicator: 0.0, hover_link: 0, scrollbar: false,
             scale: 1.0,
         };
         let generation = r.glyphs.atlas.generation;

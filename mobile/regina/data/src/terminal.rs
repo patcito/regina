@@ -147,6 +147,8 @@ struct Entry {
     size: (u16, u16),
     /// The canvas reported its size (so an attach can use it).
     reported: bool,
+    /// Text a program put on the clipboard (OSC 52) that the data crate could not copy itself: the next view carries it.
+    pending_copy: Option<String>,
 }
 
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
@@ -167,12 +169,89 @@ impl Link for Shared {
 struct Registry {
     sessions: HashMap<String, Entry>,
     previews: HashMap<String, std::sync::Arc<Mutex<Loopback>>>,
+    /// What the sessions run with: `plain` and settings.json's colours and contrast over it.
     settings: Settings,
+    /// What [`set_settings`] last gave, before settings.json.
+    plain: Settings,
+    behaviour: Behaviour,
+    /// When settings.json was last read (at most once a second).
+    behaviour_read: Option<Instant>,
+}
+
+/// What settings.json says about terminals: the settings behind the selection and clipboard.
+#[derive(Clone, Debug, PartialEq)]
+struct Behaviour {
+    /// A mouse selection goes to the clipboard when the button is released.
+    copy_on_select: bool,
+    /// A program (OSC 52) may put text on the clipboard.
+    clipboard_write: bool,
+    /// The minimum contrast ratio of text (1: off).
+    contrast: f32,
+    /// The selection's colour (`colors.selection`), else the theme's.
+    selection: Option<regina_terminal::regina_frame::Rgb>,
+}
+
+impl Default for Behaviour {
+    fn default() -> Self {
+        Behaviour { copy_on_select: true, clipboard_write: true, contrast: 1.0, selection: None }
+    }
+}
+
+/// Whether settings.json is read at all (`REGINA_SETTINGS_FILE=off`: the screens' own test run leaves it alone).
+fn file_on() -> bool {
+    std::env::var("REGINA_SETTINGS_FILE").map_or(true, |v| v != "off")
+}
+
+/// Reads settings.json when it was last read over a second ago, and gives every session its colours and
+/// contrast. Cheap enough for every call: one stat-sized read a second.
+fn refresh_behaviour(r: &mut Registry) {
+    let now = Instant::now();
+    if r.behaviour_read.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(1)) {
+        return;
+    }
+    r.behaviour_read = Some(now);
+    let next = if file_on() {
+        let dir = regina_app::settings_file::app_dir();
+        let loaded = regina_app::settings_file::load(&dir);
+        Behaviour {
+            copy_on_select: loaded.prefs.copy_on_select,
+            clipboard_write: loaded.prefs.clipboard_write,
+            contrast: loaded.prefs.minimum_contrast as f32,
+            selection: regina_app::settings_file::color_override(&dir, "selection")
+                .map(|(r, g, b)| regina_terminal::regina_frame::Rgb::new(r, g, b)),
+        }
+    } else {
+        Behaviour::default()
+    };
+    if next == r.behaviour {
+        return;
+    }
+    r.behaviour = next;
+    apply_behaviour(r);
+}
+
+fn apply_behaviour(r: &mut Registry) {
+    let mut settings = r.plain.clone();
+    settings.theme.minimum_contrast = r.behaviour.contrast;
+    if let Some(selection) = r.behaviour.selection {
+        settings.theme.selection = selection;
+    }
+    for e in r.sessions.values_mut() {
+        e.session.set_settings(settings.clone());
+    }
+    r.settings = settings;
 }
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     static R: std::sync::OnceLock<Mutex<Registry>> = std::sync::OnceLock::new();
-    let r = R.get_or_init(|| Mutex::new(Registry { sessions: HashMap::new(), previews: HashMap::new(), settings: Settings::default() }));
+    let r = R.get_or_init(|| Mutex::new(Registry {
+        sessions: HashMap::new(),
+        previews: HashMap::new(),
+        settings: Settings::default(),
+        plain: Settings::default(),
+        behaviour: Behaviour::default(),
+        behaviour_read: None,
+    }));
     // A panic in one call must not take every terminal down with it.
     r.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -193,7 +272,7 @@ pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> 
     let settings = r.settings.clone();
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None });
     Ok(())
 }
 
@@ -211,7 +290,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None });
     Ok(())
 }
 
@@ -240,8 +319,18 @@ pub fn take(key: &str) -> Vec<ToCore> {
 
 /// One frame of `key`'s attach stream.
 pub fn ingest(key: &str, event: StreamEvent) {
-    if let Some(e) = registry().sessions.get_mut(key) {
+    let mut r = registry();
+    refresh_behaviour(&mut r);
+    let allowed = r.behaviour.clipboard_write;
+    if let Some(e) = r.sessions.get_mut(key) {
         e.session.ingest(event, Instant::now());
+        // A program's clipboard write (OSC 52) lands only when the setting lets programs copy. A host without
+        // a clipboard of the data crate's own gets it with the next answer, for the view's `copyText`.
+        if let Some(text) = e.session.take_clipboard_write() {
+            if allowed && !crate::clipboard::copy(&text) {
+                e.pending_copy = Some(text);
+            }
+        }
     }
 }
 
@@ -264,10 +353,15 @@ pub fn detach(key: &str) {
 #[allow(dead_code)] // for the settings screen
 pub fn set_settings(settings: Settings) {
     let mut r = registry();
-    for e in r.sessions.values_mut() {
-        e.session.set_settings(settings.clone());
-    }
-    r.settings = settings;
+    r.plain = settings;
+    apply_behaviour(&mut r);
+}
+
+/// Whether a mouse selection is copied when the button is released, and whether a program may write the clipboard.
+fn behaviour() -> Behaviour {
+    let mut r = registry();
+    refresh_behaviour(&mut r);
+    r.behaviour.clone()
 }
 
 /// What the terminal screen shows of a session.
@@ -305,10 +399,29 @@ pub struct View {
     /// when nothing is to be copied, or the data crate already did it
     /// (`clipboard.rs`, the Linux desktop).
     pub copy: String,
+    /// The find bar (regina-terminal's `FindState`): open, its query and flags, the matches and the one the bar is on, or why the query cannot be searched.
+    pub find_open: bool,
+    /// The query.
+    pub find_text: String,
+    /// Case sensitive.
+    pub find_case: bool,
+    /// A regular expression.
+    pub find_regex: bool,
+    /// Matches found.
+    pub find_total: f64,
+    /// The current match, from 1 (0: none).
+    pub find_index: f64,
+    /// Why the query cannot be searched.
+    pub find_error: String,
+    /// The link under the last secondary click ("" when none): the context menu's Open Link.
+    pub ctx_link: String,
+    /// The program asked for the mouse (a secondary click is its own, unless Shift is held).
+    pub mouse: bool,
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
     let mut r = registry();
+    refresh_behaviour(&mut r);
     if !r.sessions.contains_key(key) {
         // Nothing attached this key: the local preview.
         let lb = std::sync::Arc::new(Mutex::new(Loopback::default()));
@@ -317,7 +430,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
@@ -335,6 +448,8 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     }
     entry.session.tick(now);
     let s = &mut entry.session;
+    let fs = s.find_state();
+    let copy_pending = std::mem::take(&mut entry.pending_copy).unwrap_or_default();
     let frame = s.frame();
     entry.size = (frame.cols, frame.rows);
     let view = View {
@@ -353,7 +468,16 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         generation: s.generation() as f64,
         reset: s.field_reset().unwrap_or_default(),
         restock: s.field_restock().unwrap_or_default(),
-        copy: String::new(),
+        copy: copy_pending,
+        find_open: fs.open,
+        find_text: fs.text,
+        find_case: fs.case_sensitive,
+        find_regex: fs.regex,
+        find_total: fs.total as f64,
+        find_index: fs.index as f64,
+        find_error: fs.error,
+        ctx_link: s.context_link().to_string(),
+        mouse: frame.mode(modes::MOUSE),
     };
     Ok((out, view))
 }
@@ -369,7 +493,7 @@ pub fn waiting(key: &str) -> Result<(), String> {
     let settings = r.settings.clone();
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None });
     Ok(())
 }
 
@@ -444,7 +568,37 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         "copy" => return act(key, Act::Copy).map(|v| (v, None)),
         "copy-all" => return act(key, Act::CopyAll).map(|v| (v, None)),
         "paste" => return act(key, Act::Paste).map(|v| (v, None)),
+        "open-context" => {
+            // Open Link of the context menu: the link under the last secondary click.
+            return with(key, |s, _| s.context_link().to_string()).map(|(link, v)| (v, Some(link).filter(|l| !l.is_empty())));
+        }
+        "copy-link" => {
+            return with(key, |s, _| s.context_link().to_string()).map(|(link, mut v)| {
+                if !link.is_empty() && !crate::clipboard::copy(&link) {
+                    v.copy = link;
+                }
+                (v, None)
+            });
+        }
+        "find-open" => return with(key, |s, now| s.find_open(now)).map(|(_, v)| (v, None)),
+        "find-close" => return with(key, |s, _| s.find_close()).map(|(_, v)| (v, None)),
+        "find-next" => return with(key, |s, now| s.find_step(false, now)).map(|(_, v)| (v, None)),
+        "find-prev" => return with(key, |s, now| s.find_step(true, now)).map(|(_, v)| (v, None)),
+        "select-all" => return with(key, |s, _| s.select_all()).map(|(_, v)| (v, None)),
+        "clear-selection" => return with(key, |s, now| s.msg(&Msg::SelectClear, now)).map(|(_, v)| (v, None)),
         _ => {}
+    }
+    // The find bar's query: `find <case><regex> <text>` (each flag 0 or 1; the text is the rest, spaces and all).
+    if let Some(rest) = text.strip_prefix("find ") {
+        let flags = rest.as_bytes();
+        let (case, regex) = (flags.first() == Some(&b'1'), flags.get(1) == Some(&b'1'));
+        let query = rest.get(3..).unwrap_or("");
+        return with(key, |s, now| s.find_set(query, case, regex, now)).map(|(_, v)| (v, None));
+    }
+    // Selection by keyboard: `adjust <direction>` moves the selection's moving end.
+    if let Some(direction) = text.strip_prefix("adjust ") {
+        let direction = direction.to_string();
+        return with(key, |s, _| s.adjust_selection(&direction)).map(|(_, v)| (v, None));
     }
     // Not the text itself: a key message carries what was typed.
     let msg = Msg::parse(text)
@@ -463,9 +617,14 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         _ => None,
     };
     let sized = matches!(msg, Msg::Size { .. });
+    let selected = matches!(msg, Msg::SelectDone);
     let out = with(key, |s, now| {
         s.msg(&msg, now);
     });
+    // Copy on select: a mouse selection (a desktop's) is on the clipboard once the button is up.
+    if selected && !cfg!(any(target_os = "android", target_os = "ios")) && behaviour().copy_on_select {
+        return act(key, Act::Copy).map(|v| (v, open));
+    }
     if sized {
         // The canvas knows its grid: a paired host's terminal attaches at it.
         if let Some(e) = registry().sessions.get_mut(key) {
@@ -648,6 +807,71 @@ mod tests {
         assert_eq!(chord("KeyA", CTRL | SHIFT, &none), None);
     }
 
+    /// A session fed `text` as a program's output, sized 60 x 10.
+    fn session_with(key: &str, text: &str) {
+        mirror(key, 60, 10).unwrap();
+        ingest(key, StreamEvent::Data(text.as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn the_find_messages_search_step_and_close() {
+        let key = "test-find";
+        session_with(key, "one needle\r\ntwo\r\nneedle three\r\n");
+        let v = message(key, "find-open").unwrap().0;
+        assert!(v.find_open && v.find_total == 0.0);
+        // `find <case><regex> <text>`: the text is the rest of the message, spaces and all.
+        let v = message(key, "find 00 needle").unwrap().0;
+        assert_eq!((v.find_total, v.find_index, v.find_text.as_str()), (2.0, 1.0, "needle"));
+        assert_eq!(message(key, "find-next").unwrap().0.find_index, 2.0);
+        assert_eq!(message(key, "find-next").unwrap().0.find_index, 1.0, "wraps");
+        assert_eq!(message(key, "find-prev").unwrap().0.find_index, 2.0);
+        let v = message(key, "find 10 NEEDLE").unwrap().0;
+        assert_eq!((v.find_total, v.find_case), (0.0, true));
+        let v = message(key, "find 01 ne{2}dle").unwrap().0;
+        assert_eq!((v.find_total, v.find_regex), (2.0, true));
+        let v = message(key, "find 01 (").unwrap().0;
+        assert!(!v.find_error.is_empty() && v.find_total == 0.0);
+        let v = message(key, "find-close").unwrap().0;
+        assert!(!v.find_open);
+        assert_eq!(v.find_text, "(", "the query stays");
+        detach(key);
+    }
+
+    /// The tests that read the clipboard take turns: it is one per process.
+    static CLIPBOARD: Mutex<()> = Mutex::new(());
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn a_mouse_selection_is_copied_when_it_is_done_and_a_program_may_write_the_clipboard() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = "test-copy-on-select";
+        session_with(key, "alpha beta-9 gamma\r\n");
+        message(key, "select 7 0 word").unwrap();
+        // Nothing is copied while the button is down.
+        assert!(crate::clipboard::copy("before"));
+        let v = message(key, "select-done").unwrap().0;
+        assert_eq!(v.selection, "beta-9");
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("beta-9"), "copy on select is on by default");
+        // OSC 52 from the program: the clipboard has it (base64 of "from the program").
+        ingest(key, StreamEvent::Data(b"\x1b]52;c;ZnJvbSB0aGUgcHJvZ3JhbQ==\x07".to_vec()));
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("from the program"));
+        detach(key);
+    }
+
+    #[test]
+    fn a_secondary_click_links_open_and_copy_through_the_context_messages() {
+        let key = "test-context-link";
+        session_with(key, "see https://example.com/a here\r\n");
+        assert_eq!(message(key, "open-context").unwrap().1, None, "no click yet: no link");
+        message(key, "context 8 0").unwrap();
+        let (v, open) = message(key, "open-context").unwrap();
+        assert_eq!(open.as_deref(), Some("https://example.com/a"));
+        assert_eq!(v.ctx_link, "https://example.com/a");
+        message(key, "context 0 0").unwrap();
+        assert_eq!(message(key, "open-context").unwrap().1, None, "plain text is no link");
+        detach(key);
+    }
+
     #[test]
     fn copy_with_nothing_selected_copies_nothing() {
         let v = message("test-copy-none", "copy").unwrap().0;
@@ -657,6 +881,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     #[test]
     fn the_paste_shortcut_types_the_clipboard_into_the_terminal() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = "test-paste-chord";
         assert!(crate::clipboard::copy("pasted-from-clipboard"));
         // Ctrl+Shift+V reaches the terminal as a hardware key message.

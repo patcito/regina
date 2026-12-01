@@ -253,7 +253,18 @@ fn pane_layout_value(core: &AppCore, key: &str) -> PaneLayout {
         panes: v
             .panes
             .into_iter()
-            .map(|p| PanePlace { key: p.key, pane: p.pane, left: percent(p.x), top: percent(p.y), width: percent(p.w), height: percent(p.h) })
+            .map(|p| PanePlace {
+                key: p.key,
+                pane: p.pane,
+                left: percent(p.x),
+                top: percent(p.y),
+                width: percent(p.w),
+                height: percent(p.h),
+                name: p.name,
+                label: p.label,
+                icon: app_icon(p.app),
+                tile: p.app.tile().into(),
+            })
             .collect(),
         dividers: v
             .dividers
@@ -978,8 +989,54 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         reset: v.reset,
         restock: v.restock,
         copy: v.copy,
+        find_open: v.find_open,
+        find_text: v.find_text,
+        find_case: v.find_case,
+        find_regex: v.find_regex,
+        find_total: v.find_total,
+        find_index: v.find_index,
+        find_error: v.find_error,
+        ctx_link: v.ctx_link,
+        mouse: v.mouse,
     }
     .to_value()
+}
+
+/// What a link a terminal printed opens. A URL (any scheme) opens as it is. A file path (the old
+/// app's pattern also finds `src/main.rs:12:3`) opens only when the file exists here, as a
+/// `file://` URL: `~` is the home folder, a relative path is the terminal's folder (`cwd`), and a
+/// `:line` or `:line:col` suffix is dropped when the whole text is no file. Nothing otherwise.
+fn resolve_link(cwd: &str, link: &str) -> String {
+    let has_scheme = link.split_once(':').is_some_and(|(s, rest)| {
+        s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && (rest.starts_with("//") || matches!(s, "mailto" | "tel" | "magnet" | "news"))
+    });
+    if has_scheme {
+        return link.to_string();
+    }
+    let expand = |text: &str| -> Option<std::path::PathBuf> {
+        let path = if let Some(rest) = text.strip_prefix("~/") {
+            std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest)
+        } else if text.starts_with('/') {
+            std::path::PathBuf::from(text)
+        } else if cwd.starts_with('/') {
+            std::path::Path::new(cwd).join(text)
+        } else {
+            return None;
+        };
+        path.exists().then(|| std::fs::canonicalize(&path).unwrap_or(path))
+    };
+    // The whole text, then without the last `:number` and the one before it.
+    let mut text = link;
+    for _ in 0..3 {
+        if let Some(path) = expand(text) {
+            return format!("file://{}", path.to_string_lossy().split('/').map(|part| part.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("/"));
+        }
+        match text.rsplit_once(':') {
+            Some((head, tail)) if !head.is_empty() && tail.split('-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => text = head,
+            _ => break,
+        }
+    }
+    String::new()
 }
 
 /// One of [`TERMINAL_SOURCES`], or `None` for any other name. `live`: asked by a
@@ -1217,7 +1274,16 @@ impl Regina {
             }
         }
         self.sync_terminal(&key);
-        let answer = terminal_source(source, args, answers_live()).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())));
+        let answer = if source == "terminalMessage" {
+            // A tap on a link answers the address to open: a file path is resolved against this terminal's folder.
+            let cwd = self.core.terminal(&key).cwd;
+            (|| {
+                let m = arg_text(args, 1, source)?;
+                terminal::message(&key, &m).map(|(v, open)| term_frame(v, open.map(|o| resolve_link(&cwd, &o)))).map_err(DataError::Unavailable)
+            })()
+        } else {
+            terminal_source(source, args, answers_live()).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())))
+        };
         self.sync_terminal(&key);
         answer.map(Answer::Now)
     }
@@ -1452,6 +1518,32 @@ fn decode_base64(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_link_a_terminal_printed_opens_as_a_url_or_a_file_that_exists() {
+        let dir = std::env::temp_dir().join(format!("regina-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main rs.txt"), "x").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "x").unwrap();
+        let cwd = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        // A URL, an editor link and an e-mail open as they are.
+        assert_eq!(super::resolve_link(&cwd, "https://example.com/a?b=1"), "https://example.com/a?b=1");
+        assert_eq!(super::resolve_link(&cwd, "cursor://vscode-remote/ssh/h/a.rs"), "cursor://vscode-remote/ssh/h/a.rs");
+        assert_eq!(super::resolve_link(&cwd, "mailto:a@b.example"), "mailto:a@b.example");
+        // A path that exists here: relative to the terminal's folder, with or without a line and column.
+        let want = format!("file://{}/src/main.rs", cwd);
+        assert_eq!(super::resolve_link(&cwd, "src/main.rs"), want);
+        assert_eq!(super::resolve_link(&cwd, "src/main.rs:12"), want);
+        assert_eq!(super::resolve_link(&cwd, "./src/main.rs:12:3"), want.clone());
+        assert_eq!(super::resolve_link(&cwd, &format!("{cwd}/src/main.rs:7-9")), want);
+        // The address is percent-encoded.
+        assert!(super::resolve_link(&cwd, "src/main rs.txt").ends_with("/src/main%20rs.txt"));
+        // A path that is not here, or a relative one with no folder to start from, opens nothing.
+        assert_eq!(super::resolve_link(&cwd, "src/missing.rs:3"), "");
+        assert_eq!(super::resolve_link("", "src/main.rs"), "");
+        assert_eq!(super::resolve_link("remote:folder", "src/main.rs"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

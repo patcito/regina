@@ -73,6 +73,10 @@ pub struct View {
     pub focused: bool,
     /// Show the scroll indicator (during and just after a scroll).
     pub indicator: f32,
+    /// The link under the pointer (its id in the frame's links, 0 for none): every cell of it is underlined.
+    pub hover_link: u16,
+    /// The scroll position thumb stays while the scrollback is not all in view (the `pane_scrollbars` setting).
+    pub scrollbar: bool,
     /// Device pixels per point (handle and indicator sizes).
     pub scale: f32,
 }
@@ -182,12 +186,14 @@ pub fn build(frame: &Frame, glyphs: &mut Glyphs, view: &View, out: &mut Vec<Quad
     for (r, cells) in &rows {
         let y = row_y(*r);
         for (col, cell) in cells.iter().enumerate() {
-            if cell.link > 0
-                && cell.attrs.underline() == 0
-                && frame.links.get(cell.link as usize - 1).is_some_and(|l| l.explicit)
-            {
-                let t = m.thickness as i32;
-                push_clipped(out, Quad::solid(ox + col as i32 * cw, y + m.underline_y, cw, t, cell.fg, 0.6), clip);
+            if cell.link > 0 && cell.attrs.underline() == 0 {
+                // The pointer's link is underlined in full, whoever marked it; the ones the program marked, thinly.
+                let hovered = cell.link == view.hover_link;
+                if hovered || frame.links.get(cell.link as usize - 1).is_some_and(|l| l.explicit) {
+                    let t = m.thickness as i32;
+                    let alpha = if hovered { 1.0 } else { 0.6 };
+                    push_clipped(out, Quad::solid(ox + col as i32 * cw, y + m.underline_y, cw, t, cell.fg, alpha), clip);
+                }
             }
         }
     }
@@ -247,7 +253,7 @@ pub fn build(frame: &Frame, glyphs: &mut Glyphs, view: &View, out: &mut Vec<Quad
     }
     // The scroll indicator: a thin bar at the right edge, while scrolling or scrolled back.
     let s = frame.scroll;
-    let alpha = if frame.mode(modes::SCROLLED) { view.indicator.max(0.35) } else { view.indicator };
+    let alpha = if frame.mode(modes::SCROLLED) || view.scrollbar { view.indicator.max(0.35) } else { view.indicator };
     if alpha > 0.0 && s.total > s.len && s.len > 0 {
         let track = (frame.rows as i32 * ch).max(1);
         let w = (3.0 * view.scale).round().max(2.0) as i32;
@@ -342,7 +348,7 @@ mod tests {
     }
 
     fn view() -> View {
-        View { width: 400, height: 100, origin: (0, 0), shift: 0, now_ms: 100.0, focused: true, indicator: 0.0, scale: 2.0 }
+        View { width: 400, height: 100, origin: (0, 0), shift: 0, now_ms: 100.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale: 2.0 }
     }
 
     fn text_quads(q: &[Quad]) -> Vec<&Quad> {
@@ -365,6 +371,50 @@ mod tests {
         f.cursor.as_mut().unwrap().shape = CursorShape::Bar;
         build(&f, &mut g, &view(), &mut out);
         assert_eq!(text_quads(&out)[0].color, rgba(Rgb::new(200, 200, 200), 1.0));
+    }
+
+    #[test]
+    fn the_link_under_the_pointer_is_underlined_whoever_marked_it() {
+        let mut f = Frame::blank(6, 1, Rgb::new(200, 200, 200), Rgb::new(10, 10, 10));
+        for c in 1..4 {
+            f.cells[c].text = "u".into();
+            f.cells[c].link = 1;
+            f.cells[c].attrs.set(Attrs::LINK, true);
+        }
+        // A link found in the text (not marked by the program): no line until the pointer is on it.
+        f.links.push(regina_frame::Link { uri: "https://x.example".into(), explicit: false });
+        let mut g = glyphs();
+        let m = g.metrics();
+        let underline = |q: &[Quad]| q.iter().filter(|q| q.kind == Kind::Solid && q.rect[1] == m.underline_y as f32).count();
+        let mut out = Vec::new();
+        build(&f, &mut g, &view(), &mut out);
+        assert_eq!(underline(&out), 0);
+        let mut v = view();
+        v.hover_link = 1;
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!(underline(&out), 3, "one line per cell of the link");
+        // Another link's cells are left alone.
+        v.hover_link = 2;
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!(underline(&out), 0);
+    }
+
+    #[test]
+    fn the_scroll_thumb_stays_when_the_setting_asks_and_the_scrollback_is_not_all_in_view() {
+        let mut f = Frame::blank(4, 2, Rgb::new(200, 200, 200), Rgb::new(10, 10, 10));
+        f.scroll = regina_frame::ScrollInfo { total: 100, offset: 0, len: 2 };
+        let mut g = glyphs();
+        let thumb = |q: &[Quad]| q.iter().filter(|q| q.kind == Kind::Solid && q.rect[0] > 380.0).count();
+        let mut out = Vec::new();
+        build(&f, &mut g, &view(), &mut out);
+        assert_eq!(thumb(&out), 0, "idle and not asked for: no thumb");
+        let mut v = view();
+        v.scrollbar = true;
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!(thumb(&out), 1);
+        f.scroll.total = 2;
+        build(&f, &mut g, &v, &mut out);
+        assert_eq!(thumb(&out), 0, "nothing to scroll to");
     }
 
     #[test]
@@ -402,7 +452,7 @@ mod lines_tests {
         let mut g = Glyphs::new(Box::leak(Box::new(Fonts::bundled())), 26.0);
         let m = g.metrics();
         let mut out = Vec::new();
-        let v = View { width: 100, height: 60, origin: (0, 0), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, scale: 2.0 };
+        let v = View { width: 100, height: 60, origin: (0, 0), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale: 2.0 };
         build(&f, &mut g, &v, &mut out);
         let solid_at = |y: i32| out.iter().any(|q| q.kind == Kind::Solid && q.rect[1] == y as f32 && q.rect[2] == m.cell_w as f32);
         assert!(solid_at(0), "overline at the cell's top");

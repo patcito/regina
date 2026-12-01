@@ -59,7 +59,7 @@ fn main() {
         let m = r.glyphs.metrics();
         let (w, h) = (cols as u32 * m.cell_w + 24, rows as u32 * m.cell_h + 24);
         let _ = r.layout(w, h, Insets::all(4.0), scale);
-        let view = View { width: w, height: h, origin: (12, 12), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, scale };
+        let view = View { width: w, height: h, origin: (12, 12), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale };
         // Warm: every glyph in the atlas.
         let f = s.frame();
         r.build(&f, &view);

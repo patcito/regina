@@ -196,6 +196,8 @@ pub enum Op {
     SwapPanes { space: String, tab: String, a: String, b: String, a_first: bool },
     /// Sets children's weights (absolute, so a replay lands the same).
     SetWeights { space: String, tab: String, container: String, weights: Vec<(String, f64)> },
+    /// Names a pane (an empty name: unnamed again).
+    TitlePane { space: String, tab: String, pane: String, title: String },
 }
 
 impl Document {
@@ -305,6 +307,7 @@ impl Document {
                 self.pane_edit(space, tab, |root| panes::split(root, target, *axis, new_pane, terminal, container))
             }
             Op::SwapPanes { space, tab, a, b, a_first } => self.pane_edit(space, tab, |root| panes::swap(root, a, b, *a_first)),
+            Op::TitlePane { space, tab, pane, title } => self.pane_edit(space, tab, |root| panes::set_title(root, pane, title)),
             Op::SetWeights { space, tab, container, weights } => {
                 self.pane_edit(space, tab, |root| panes::set_weights(root, container, weights))
             }

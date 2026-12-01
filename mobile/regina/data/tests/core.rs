@@ -139,6 +139,8 @@ impl App {
         // previous (desktop) app here, and no core on this computer picked up
         // from its socket (both are read on every launch of a desktop app).
         std::env::set_var("REGINA_NO_OLD_IMPORT", "1");
+        // And not this person's settings.json: the defaults (copy on select on).
+        std::env::set_var("REGINA_SETTINGS_FILE", "off");
         let grants = Regina::default().grants().to_string();
         App { r: Regina::default(), store: Store::new(&grants, seed), writes: Vec::new(), field: SENTINEL.to_string() }
     }
@@ -626,4 +628,114 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
             rows.iter().any(|l| l.trim_end() == format!("pane-{i}-42")).then_some(())
         });
     }
+}
+
+/// A terminal view's field by name (the `TermFrame` record, in the contract's order).
+fn term_field(v: &Value, name: &str) -> Value {
+    const FIELDS: &[&str] = &[
+        "frame", "title", "selection", "ended", "ctrl", "alt", "predicting", "preview", "generation", "open", "reset", "restock", "copy",
+        "findOpen", "findText", "findCase", "findRegex", "findTotal", "findIndex", "findError", "ctxLink", "mouse",
+    ];
+    field(v, FIELDS.iter().position(|f| *f == name).unwrap_or_else(|| panic!("no TermFrame field {name}"))).clone()
+}
+
+/// The columns of a frame row whose background is one of the find colours.
+fn lit_columns(frame: &Value, row: usize) -> Vec<u16> {
+    let f = regina_terminal::regina_frame::Frame::decode(&text(field(frame, 0))).expect("a decodable frame");
+    let (m, c) = (regina_terminal::regina_frame::Rgb::new(0xf2, 0xcc, 0x60), regina_terminal::regina_frame::Rgb::new(0xff, 0x96, 0x32));
+    (0..f.cols).filter(|col| f.cell(*col, row as u16).is_some_and(|cell| cell.bg == m || cell.bg == c)).collect()
+}
+
+#[test]
+fn find_lights_what_a_real_shell_printed_and_a_selection_copies_by_itself() {
+    let core = Core::start();
+    let mut app = App::first_launch();
+    let code = core.run(&["pair", "--host", "127.0.0.1"]);
+    let uri = code["uri"].as_str().unwrap().to_string();
+    let paired = app.ask("pairPayload", &[s(&uri), Value::Bool(false), Value::Bool(false)]);
+    let host = text(field(&paired, 3));
+    until("connected", || (App::host_state(&app.home(now())) == "online").then_some(()));
+    until("a new shell", || {
+        let v = app.ask("newSession", &[s(&host), s(""), Value::Bool(false)]);
+        (field(&v, 0) == &Value::Bool(true)).then_some(())
+    });
+    let (key, _) = until("a session", || App::first_row(&app.home(now())));
+    app.ask("terminalMessage", &[s(&key), s("size 100 30 8 16")]);
+    until("attached", || {
+        app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        app.r.core().terminal(&key).echo_channel.then_some(())
+    });
+
+    // The shell prints three lines; two of them hold the word, so does the command that printed them.
+    app.type_text(&key, "printf 'alpha needle\\nzeta-77\\nneedle again see https://example.com/x\\n'\n");
+    until("the output", || {
+        let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        frame_rows(&frame).iter().any(|l| l.trim_end().starts_with("needle again")).then_some(())
+    });
+
+    // Find: the bar opens, the query is searched on the screen, every match is lit on its own cells.
+    let opened = app.ask("terminalMessage", &[s(&key), s("find-open")]);
+    assert_eq!(term_field(&opened, "findOpen"), Value::Bool(true));
+    let found = app.ask("terminalMessage", &[s(&key), s("find 00 needle")]);
+    // The command's own text holds the word twice, and so do the two lines it printed.
+    assert_eq!(term_field(&found, "findTotal"), Value::Number(4.0));
+    assert_eq!(term_field(&found, "findError"), s(""));
+    let rows = frame_rows(&found);
+    let mut lit_rows = 0;
+    for (r, line) in rows.iter().enumerate() {
+        let at: Vec<usize> = line.match_indices("needle").map(|(i, _)| i).collect();
+        if !at.is_empty() {
+            let want: Vec<u16> = at.iter().flat_map(|i| *i as u16..*i as u16 + 6).collect();
+            assert_eq!(lit_columns(&found, r), want, "row {r}: {line:?}");
+            lit_rows += 1;
+        } else {
+            assert!(lit_columns(&found, r).is_empty(), "row {r} is lit but has no match: {line:?}");
+        }
+    }
+    assert_eq!(lit_rows, 3, "the command's row (two matches) and the two output rows");
+    // Next and previous step through them and wrap.
+    let index = |v: &Value| term_field(v, "findIndex").as_number().unwrap();
+    let stepped = app.ask("terminalMessage", &[s(&key), s("find-next")]);
+    let back = app.ask("terminalMessage", &[s(&key), s("find-prev")]);
+    assert_ne!(index(&stepped), index(&back), "the bar moved");
+    assert!((1.0..=4.0).contains(&index(&stepped)) && (1.0..=4.0).contains(&index(&back)));
+    // The case and regex toggles, and a pattern that does not parse.
+    let cased = app.ask("terminalMessage", &[s(&key), s("find 10 NEEDLE")]);
+    assert_eq!(term_field(&cased, "findTotal"), Value::Number(0.0));
+    let regex = app.ask("terminalMessage", &[s(&key), s("find 01 nee+dle|zeta-\\d+")]);
+    assert_eq!(term_field(&regex, "findTotal"), Value::Number(6.0), "four needles and the two zetas");
+    let bad = app.ask("terminalMessage", &[s(&key), s("find 01 (")]);
+    assert_ne!(term_field(&bad, "findError"), s(""));
+    // Closing the bar takes the highlights away, the query stays.
+    let closed = app.ask("terminalMessage", &[s(&key), s("find-close")]);
+    assert_eq!(term_field(&closed, "findOpen"), Value::Bool(false));
+    assert_eq!(term_field(&closed, "findText"), s("("));
+    assert!((0..30).all(|r| lit_columns(&closed, r).is_empty()));
+
+    // A secondary click on the link notes it for the menu; plain text is none.
+    let rows = frame_rows(&closed);
+    let (r, line) = rows.iter().enumerate().find(|(_, l)| l.trim_end().starts_with("needle again")).unwrap();
+    let at = line.find("https").unwrap() as u16 + 3;
+    let ctx = app.ask("terminalMessage", &[s(&key), s(&format!("context {at} {r}"))]);
+    assert_eq!(term_field(&ctx, "ctxLink"), s("https://example.com/x"));
+    let plain = app.ask("terminalMessage", &[s(&key), s(&format!("context 1 {r}"))]);
+    assert_eq!(term_field(&plain, "ctxLink"), s(""));
+
+    // A double click on a word selects it, and (copy on select is on by default) the clipboard has it
+    // before anything asks: pasting types it at the prompt.
+    let (zr, _) = rows.iter().enumerate().find(|(_, l)| l.trim_end() == "zeta-77").unwrap();
+    app.ask("terminalMessage", &[s(&key), s(&format!("select 2 {zr} word"))]);
+    let done = app.ask("terminalMessage", &[s(&key), s("select-done")]);
+    assert_eq!(term_field(&done, "selection"), s("zeta-77"));
+    app.ask("terminalMessage", &[s(&key), s("clear-selection")]);
+    app.ask("terminalMessage", &[s(&key), s("paste")]);
+    until("the copied word typed at the prompt", || {
+        let frame = app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
+        (frame_rows(&frame).iter().filter(|l| l.trim_end().ends_with("zeta-77")).count() == 2).then_some(())
+    });
+    // Select all takes the screen and the scrollback.
+    let all = app.ask("terminalMessage", &[s(&key), s("select-all")]);
+    let selected = text(&term_field(&all, "selection"));
+    assert!(selected.contains("alpha needle") && selected.contains("zeta-77"), "{selected:?}");
+    regina_data::detach_terminal(&key);
 }

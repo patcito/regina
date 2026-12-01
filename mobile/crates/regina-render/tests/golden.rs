@@ -39,7 +39,7 @@ fn draw(frame: &Frame, shift: i32, now_ms: f64) -> Image {
         shift,
         now_ms,
         focused: true,
-        indicator: 1.0,
+        indicator: 1.0, hover_link: 0, scrollbar: false,
         scale: SCALE,
     };
     r.draw(frame, &view)
@@ -203,7 +203,7 @@ fn a_colour_emoji_is_drawn_in_colour_when_the_system_has_the_font() {
     let f = s.frame();
     let mut r = Renderer::new(fonts, 13.0, SCALE);
     let m = r.glyphs.metrics();
-    let view = View { width: 6 * m.cell_w, height: m.cell_h, origin: (0, 0), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, scale: SCALE };
+    let view = View { width: 6 * m.cell_w, height: m.cell_h, origin: (0, 0), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale: SCALE };
     let img = r.draw(&f, &view);
     // Somewhere in the two cells: a pixel that is neither the background nor grey.
     let coloured = (0..2 * m.cell_w).any(|x| {
@@ -214,4 +214,62 @@ fn a_colour_emoji_is_drawn_in_colour_when_the_system_has_the_font() {
         })
     });
     assert!(coloured, "the rocket is in colour");
+}
+
+/// The find bar's matches: every one lit, the one the bar is on in orange, on the dark and the light theme.
+fn find_screen(settings: Settings) -> TerminalSession<RecordingLink> {
+    let mut s = session(40, 8, settings);
+    let now = Instant::now();
+    s.ingest(
+        StreamEvent::Data(
+            "\u{4e2d}\u{6587} needle after wide\r\nplain line\r\nNeedle in capitals\r\nthe word wraps at the edge of the scre needle\r\n\x1b[31mred needle\x1b[0m and a link https://example.com/needle\r\n$ ".as_bytes().to_vec(),
+        ),
+        now,
+    );
+    s.find_set("needle", false, false, now);
+    s.find_step(false, now);
+    s
+}
+
+#[test]
+fn find_lights_every_match_and_the_current_one() {
+    let mut s = find_screen(Settings::default());
+    check("find-dark", &draw(&s.frame(), 0, 0.0));
+    let mut set = Settings::default();
+    set.theme = regina_frame::theme::PAPER.clone();
+    let mut s = find_screen(set);
+    check("find-light", &draw(&s.frame(), 0, 0.0));
+}
+
+#[test]
+fn the_link_under_the_pointer_is_underlined_and_the_scroll_thumb_stays() {
+    let mut s = session(40, 6, Settings::default());
+    let now = Instant::now();
+    for i in 0..12 {
+        s.ingest(StreamEvent::Data(format!("line {i}\r\n").into_bytes()), now);
+    }
+    s.ingest(StreamEvent::Data(b"see https://example.com/a and src/main.rs:12 now\r\n$ ".to_vec()), now);
+    let f = s.frame();
+    let mut r = Renderer::new(fonts(), 13.0, SCALE);
+    let m = r.glyphs.metrics();
+    let pad = 8;
+    let (w, h) = (f.cols as u32 * m.cell_w + 2 * pad, f.rows as u32 * m.cell_h + 2 * pad);
+    let hover = f.cells.iter().find(|c| c.link > 0).map_or(0, |c| c.link);
+    assert!(hover > 0, "a link is in the frame");
+    let view = View { width: w, height: h, origin: (pad as i32, pad as i32), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: hover, scrollbar: true, scale: SCALE };
+    check("hover-scrollbar", &r.draw(&f, &view));
+}
+
+#[test]
+fn a_wider_cell_keeps_the_text_centred_and_stretches_box_drawing() {
+    let mut s = session(24, 5, Settings::default());
+    s.ingest(StreamEvent::Data("┌──┬──┐ wide\r\n│ab│cd│ cell\r\n└──┴──┘ width\r\n$ ".as_bytes().to_vec()), Instant::now());
+    let f = s.frame();
+    let mut r = Renderer::new(fonts(), 13.0, SCALE);
+    r.glyphs.set_cell_width(1.5);
+    let m = r.glyphs.metrics();
+    let pad = 8;
+    let (w, h) = (f.cols as u32 * m.cell_w + 2 * pad, f.rows as u32 * m.cell_h + 2 * pad);
+    let view = View { width: w, height: h, origin: (pad as i32, pad as i32), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale: SCALE };
+    check("cell-width", &r.draw(&f, &view));
 }

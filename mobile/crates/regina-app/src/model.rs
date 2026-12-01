@@ -317,7 +317,7 @@ impl Status {
 }
 
 /// What runs in a terminal, for its icon tile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AppKind {
     ClaudeCode,
     Codex,
@@ -325,6 +325,7 @@ pub enum AppKind {
     Git,
     Neovim,
     Shell,
+    #[default]
     Generic,
 }
 

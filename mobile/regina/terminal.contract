@@ -54,6 +54,18 @@ shape TermFrame
   // Text the view puts on the clipboard (a copy shortcut or the Copy menu on a host whose
   // clipboard is Exact's own); "" when none, or when the data crate copied it itself (Linux).
   copy: string
+  // The find bar of this terminal (regina-terminal's session): open, its query and flags, the number of
+  // matches, the one the bar is on (from 1, 0 none), and why the query cannot be searched.
+  findOpen: bool
+  findText: string
+  findCase: bool
+  findRegex: bool
+  findTotal: number
+  findIndex: number
+  findError: string
+  // The link under the last secondary click, and whether the program has the mouse (a secondary click is then its own).
+  ctxLink: string
+  mouse: bool
 
 component TerminalCanvas
   props
@@ -75,13 +87,22 @@ component TerminalCanvas
     predictionUnderline: bool
     scrollbackLines: number
     bellHaptic: bool
+    programMouse: bool
+    padding: number
+    paddingY: number
+    cellWidth: number
+    scrollbar: bool
   action heard(t: string)
     onMessage(t)
+  // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
+  action menu(e: PointerEvent)
+    if programMouse and not e.shiftKey
+      preventDefault()
   view
     if frame != ""
-      canvas surface=terminal(frame=frame, font=fontSize, padding=4, focused=true) message=heard flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      canvas surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
-      scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+      scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row
           row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
             for sp in l.spans key=sp.col
@@ -112,13 +133,22 @@ component PaneCanvas
     predictionUnderline: bool
     scrollbackLines: number
     bellHaptic: bool
+    programMouse: bool
+    padding: number
+    paddingY: number
+    cellWidth: number
+    scrollbar: bool
   action heard(t: string)
     onMessage(terminalKey, t)
+  // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
+  action menu(e: PointerEvent)
+    if programMouse and not e.shiftKey
+      preventDefault()
   view
     if frame != ""
-      canvas surface=terminal(frame=frame, font=fontSize, padding=4, focused=focused) message=heard flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      canvas surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
-      scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+      scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row
           row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
             for sp in l.spans key=sp.col
