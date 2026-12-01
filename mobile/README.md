@@ -875,7 +875,7 @@ so the machine needs a Vulkan driver (Mesa's `vulkan-swrast` makes a plain VM
 work); without one the terminal area stays blank (Exact reports `no suitable
 graphics adapter`). The package carries `libregina_gpu.so` beside the host,
 where Exact looks for it. Exact has no Linux release profile: the binary is
-its `host-dev` build (optimized, not stripped of Exact's agent), and the secret
+its `host-dev` build (optimized, development update trust), and the secret
 store is a `0600` file. Windows is "early" in Exact and has no `--variant`
 builds. Nothing here signs or uploads anything.
 
