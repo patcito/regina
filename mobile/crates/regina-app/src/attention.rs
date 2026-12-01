@@ -12,11 +12,8 @@
 //! turns notifications off.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-#[cfg(not(windows))]
 use std::process::Stdio;
-#[cfg(not(windows))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The sound to play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +49,10 @@ const BLOCKED: &[u8] = include_bytes!("../assets/sounds/blocked.mp3");
 /// Players that decode MP3, tried in order. Never a bare `aplay`, which plays
 /// MP3 bytes as noise.
 const PLAYERS: &[(&str, &[&str])] = &[
+    // Windows: the .NET MediaPlayer of PowerShell (WPF's presentationCore), which decodes MP3 and
+    // ships with Windows. It reads the file from the environment, so a path with spaces needs no quoting.
+    #[cfg(windows)]
+    ("powershell", &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", WINDOWS_SCRIPT]),
     #[cfg(target_os = "macos")]
     ("afplay", &[]),
     ("paplay", &[]),
@@ -61,16 +62,19 @@ const PLAYERS: &[(&str, &[&str])] = &[
     ("mpv", &["--no-video", "--really-quiet"]),
 ];
 
+/// The PowerShell that plays `$env:REGINA_SOUND_FILE` to its end (at most five seconds of waiting for it to load).
+#[cfg(windows)]
+const WINDOWS_SCRIPT: &str = "Add-Type -AssemblyName presentationCore; $p = New-Object System.Windows.Media.MediaPlayer; \
+$p.Open([Uri]$env:REGINA_SOUND_FILE); $p.Play(); $t = 0; \
+while (-not $p.NaturalDuration.HasTimeSpan -and $t -lt 50) { Start-Sleep -Milliseconds 100; $t++ }; \
+if ($p.NaturalDuration.HasTimeSpan) { Start-Sleep -Milliseconds ([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 200) }; \
+$p.Close()";
+
 /// How long one player gets before it counts as hung.
 const PLAYER_LIMIT: Duration = Duration::from_secs(15);
 
 /// How often a running player is checked for having finished.
-#[cfg(not(windows))]
 const POLL: Duration = Duration::from_millis(10);
-
-/// What a player is told when this platform has none yet.
-#[cfg(windows)]
-const NO_PLAYER: &str = "no player on this platform yet";
 
 /// Play an attention sound off the caller's thread.
 ///
@@ -118,7 +122,6 @@ pub fn play_file_with(players: &[(&str, &[&str])], path: &Path) -> Result<(), St
 }
 
 /// [`play_file_with`] with the limit spelled out, so a test can be quick.
-#[cfg(not(windows))]
 fn play_file_within(players: &[(&str, &[&str])], path: &Path, limit: Duration) -> Result<(), String> {
     let mut errors = Vec::new();
     for (program, args) in players {
@@ -130,19 +133,15 @@ fn play_file_within(players: &[(&str, &[&str])], path: &Path, limit: Duration) -
     Err(format!("no MP3 player worked ({})", errors.join(", ")))
 }
 
-/// Windows has no player wired up yet: MCI needs the `windows_sys` dependency
-/// this crate does not carry, so the caller hears the bundled sound fail here.
-#[cfg(windows)]
-fn play_file_within(_players: &[(&str, &[&str])], _path: &Path, _limit: Duration) -> Result<(), String> {
-    Err(NO_PLAYER.into())
-}
-
 /// One player, killed if it outlasts the limit.
-#[cfg(not(windows))]
 fn run_within(program: &str, args: &[&str], path: &Path, limit: Duration) -> Result<(), String> {
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .arg(path)
+    let mut command = std::process::Command::new(program);
+    command.args(args).env("REGINA_SOUND_FILE", path);
+    // PowerShell takes the file from the environment; the others from the last argument.
+    if program != "powershell" {
+        command.arg(path);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

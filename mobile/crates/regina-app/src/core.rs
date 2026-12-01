@@ -21,7 +21,7 @@ use crate::real::{RealBackend, UnlinkedClient};
 use crate::screen::Screen;
 
 mod pane_ops;
-pub use pane_ops::{PaneDivider, PaneLayoutView, PanePlace};
+pub use pane_ops::{FloatView, PaneDivider, PaneLayoutView, PanePlace};
 
 const LOG_LINES: usize = 400;
 /// The generation of the previous (desktop) app's import this build knows. A
@@ -1854,7 +1854,7 @@ impl AppCore {
             }
             l.doc.spaces.iter().find_map(|s| {
                 s.tabs.iter().find_map(|t| {
-                    let (pane, _) = crate::panes::panes(&t.root).into_iter().find(|(_, term)| term == &key.terminal)?;
+                    let (pane, _) = crate::floats::all_panes(t).into_iter().find(|(_, term)| term == &key.terminal)?;
                     (t.terminals().len() > 1).then(|| LayoutOp::RemovePane { space: s.id.clone(), tab: t.id.clone(), pane })
                 })
             })

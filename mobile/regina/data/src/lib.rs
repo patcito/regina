@@ -51,7 +51,7 @@ mod shapes {
 }
 use shapes::{
     About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
+    FloatWin, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -240,46 +240,61 @@ fn percent(f: f64) -> String {
 const GRAB: f64 = 9.0;
 
 fn empty_pane_layout() -> PaneLayout {
-    PaneLayout { host: String::new(), space: String::new(), tab: String::new(), count: 0.0, zoomed: false, panes: vec![], dividers: vec![], keys: vec![] }
+    PaneLayout { host: String::new(), space: String::new(), tab: String::new(), count: 0.0, zoomed: false, panes: vec![], dividers: vec![], floats: vec![], keys: vec![] }
 }
 
 /// The open terminal's tab as the view draws it: CSS places in percent of the area, and for each
 /// divider a strip centred on the border.
 fn pane_layout_value(core: &AppCore, key: &str) -> PaneLayout {
     let v = core.pane_layout(key);
+    let place = |p: regina_app::core::PanePlace| PanePlace {
+        key: p.key,
+        pane: p.pane,
+        left: percent(p.x),
+        top: percent(p.y),
+        width: percent(p.w),
+        height: percent(p.h),
+        name: p.name,
+        label: p.label,
+        icon: app_icon(p.app),
+        tile: p.app.tile().into(),
+    };
+    let divide = |d: regina_app::core::PaneDivider| {
+        let half = GRAB / 2.0;
+        let (left, top, width, height) = if d.vertical {
+            (format!("calc({} - {half}px)", percent(d.x)), percent(d.y), format!("{GRAB}px"), percent(d.h))
+        } else {
+            (percent(d.x), format!("calc({} - {half}px)", percent(d.y)), percent(d.w), format!("{GRAB}px"))
+        };
+        PaneDivider { id: d.id, container: d.container, index: d.index as f64, vertical: d.vertical, left, top, width, height, extent: d.extent }
+    };
     PaneLayout {
         host: v.host,
         space: v.space,
         tab: v.tab,
         count: v.count as f64,
         zoomed: v.zoomed,
-        panes: v
-            .panes
+        panes: v.panes.into_iter().map(place).collect(),
+        dividers: v.dividers.into_iter().map(divide).collect(),
+        floats: v
+            .floats
             .into_iter()
-            .map(|p| PanePlace {
-                key: p.key,
-                pane: p.pane,
-                left: percent(p.x),
-                top: percent(p.y),
-                width: percent(p.w),
-                height: percent(p.h),
-                name: p.name,
-                label: p.label,
-                icon: app_icon(p.app),
-                tile: p.app.tile().into(),
-            })
-            .collect(),
-        dividers: v
-            .dividers
-            .into_iter()
-            .map(|d| {
-                let half = GRAB / 2.0;
-                let (left, top, width, height) = if d.vertical {
-                    (format!("calc({} - {half}px)", percent(d.x)), percent(d.y), format!("{GRAB}px"), percent(d.h))
-                } else {
-                    (percent(d.x), format!("calc({} - {half}px)", percent(d.y)), percent(d.w), format!("{GRAB}px"))
-                };
-                PaneDivider { id: d.id, container: d.container, index: d.index as f64, vertical: d.vertical, left, top, width, height, extent: d.extent }
+            .map(|f| FloatWin {
+                key: f.panes.first().map(|p| p.key.clone()).unwrap_or_default(),
+                id: f.id,
+                left: percent(f.x),
+                top: percent(f.y),
+                width: percent(f.w),
+                height: percent(f.h),
+                x: f.x,
+                y: f.y,
+                w: f.w,
+                h: f.h,
+                minimized: f.minimized,
+                hidden: f.hidden,
+                title: f.title,
+                panes: f.panes.into_iter().map(place).collect(),
+                dividers: f.dividers.into_iter().map(divide).collect(),
             })
             .collect(),
         keys: v.keys,

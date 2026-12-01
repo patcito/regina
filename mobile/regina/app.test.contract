@@ -642,7 +642,8 @@ test "Ctrl+Shift+P opens the command palette, which lists the commands with thei
   expect tree has "cmd-app.settings"
   // A command the app does not run yet is not offered.
   expect tree has "cmd-pane.split:right"
-  expect tree missing "cmd-pane.float"
+  expect tree has "cmd-pane.float"
+  expect tree missing "cmd-pane.move"
   type "palette-input" "keys"
   clock data
   expect tree has "cmd-app.help"
@@ -699,8 +700,8 @@ test "Ctrl+, opens Settings and Ctrl+Shift+/ the keys dialog, which shows the li
   expect tree has "help-escape-hatch"
   expect text "help-t-title-ctrl-left" == "Send Esc b"
   expect text "help-t-keys-ctrl-left" == "Ctrl+Left"
-  // The keys of floating windows are not run yet, so the dialog does not list them.
-  expect tree missing "help-pane.float"
+  // A command that takes an argument no key can give (pane.move) is not listed.
+  expect tree missing "help-pane.move"
 
 test "Ctrl+=, Ctrl+- and Ctrl+0 zoom the terminal font"
   stored demoMode true
@@ -1237,3 +1238,47 @@ test "the phone layout has no machines page, sound settings or update banner"
   clock settle
   expect tree missing "set-sounds"
   expect tree missing "core-hint"
+
+test "a pane floats into a window over the tab, is minimized to the strip, restored and docked back"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+Shift+O"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree missing "float-strip"
+  tap "pane-title-demostudio~100" contextmenu
+  clock settle
+  tap "pmenu-float"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "float-demostudio~100"
+  expect tree has "canvas-demostudio~100"
+  tap "float-min-demostudio~100"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "float-strip"
+  expect tree missing "float-demostudio~100"
+  tap "float-restore-demostudio~100"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "float-demostudio~100"
+  tap "float-dock-demostudio~100"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree missing "float-demostudio~100"
+  expect tree has "pane-demostudio~100"

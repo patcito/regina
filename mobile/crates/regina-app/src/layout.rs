@@ -198,6 +198,14 @@ pub enum Op {
     SetWeights { space: String, tab: String, container: String, weights: Vec<(String, f64)> },
     /// Names a pane (an empty name: unnamed again).
     TitlePane { space: String, tab: String, pane: String, title: String },
+    /// Floats a pane: out of its tree into a window of its own over the tab, on top (`rect`: fractions of the tab).
+    FloatPane { space: String, tab: String, pane: String, rect: Option<[f64; 4]> },
+    /// Docks a window (its id, or one of its panes) back beside a tiled pane, keeping its splits.
+    DockFloat { space: String, tab: String, float: String, beside: Option<String>, container: String },
+    /// Changes a window: move/resize, minimize, hide, raise. Absent fields stay as they are.
+    SetFloat { space: String, tab: String, float: String, rect: Option<[f64; 4]>, minimized: Option<bool>, hidden: Option<bool>, raise: bool },
+    /// Moves a pane beside another pane of the tab, on one of its sides, into whichever tree holds the target.
+    MovePane { space: String, tab: String, pane: String, target: String, edge: crate::panes::Dir, container: String },
 }
 
 impl Document {
@@ -211,11 +219,16 @@ impl Document {
         self.space(space)?.tabs.iter().find(|found| found.id == tab)
     }
 
-    /// Runs `edit` on a tab's pane tree; whether it changed anything.
-    fn pane_edit(&mut self, space: &str, tab: &str, edit: impl FnOnce(&mut Value) -> bool) -> bool {
+    /// Runs `edit` on a tab; whether it changed anything.
+    fn tab_edit(&mut self, space: &str, tab: &str, edit: impl FnOnce(&mut Tab) -> bool) -> bool {
         let Some(space) = self.spaces.iter_mut().find(|found| found.id == space) else { return false };
         let Some(tab) = space.tabs.iter_mut().find(|found| found.id == tab) else { return false };
-        edit(&mut tab.root)
+        edit(tab)
+    }
+
+    /// Runs `edit` on the tree holding `pane`: the tab's tiled one, or a floating window's.
+    fn pane_edit(&mut self, space: &str, tab: &str, pane: &str, edit: impl FnOnce(&mut Value) -> bool) -> bool {
+        self.tab_edit(space, tab, |t| crate::floats::edit_tree(t, pane, edit))
     }
 
     /// Applies one change, answering whether the document changed.
@@ -304,15 +317,15 @@ impl Document {
                 true
             }
             Op::SplitPane { space, tab, target, axis, new_pane, terminal, container } => {
-                self.pane_edit(space, tab, |root| panes::split(root, target, *axis, new_pane, terminal, container))
+                self.pane_edit(space, tab, target, |root| panes::split(root, target, *axis, new_pane, terminal, container))
             }
-            Op::SwapPanes { space, tab, a, b, a_first } => self.pane_edit(space, tab, |root| panes::swap(root, a, b, *a_first)),
-            Op::TitlePane { space, tab, pane, title } => self.pane_edit(space, tab, |root| panes::set_title(root, pane, title)),
+            Op::SwapPanes { space, tab, a, b, a_first } => self.pane_edit(space, tab, a, |root| panes::swap(root, a, b, *a_first)),
+            Op::TitlePane { space, tab, pane, title } => self.pane_edit(space, tab, pane, |root| panes::set_title(root, pane, title)),
             Op::SetWeights { space, tab, container, weights } => {
-                self.pane_edit(space, tab, |root| panes::set_weights(root, container, weights))
+                self.tab_edit(space, tab, |t| crate::floats::edit_container(t, container, |root| panes::set_weights(root, container, weights)))
             }
             Op::RemovePane { space, tab, pane } => {
-                if !self.pane_edit(space, tab, |root| panes::remove(root, pane).is_some()) {
+                if !self.tab_edit(space, tab, |t| crate::floats::remove_pane(t, pane).is_some()) {
                     return false;
                 }
                 let empty = self.tab(space, tab).is_some_and(|t| !t.has_blocks());
@@ -320,6 +333,16 @@ impl Document {
                     self.apply(&Op::CloseTab { space: space.clone(), tab: tab.clone() });
                 }
                 true
+            }
+            Op::FloatPane { space, tab, pane, rect } => self.tab_edit(space, tab, |t| crate::floats::float_pane(t, pane, *rect)),
+            Op::DockFloat { space, tab, float, beside, container } => {
+                self.tab_edit(space, tab, |t| crate::floats::dock(t, float, beside.as_deref(), container))
+            }
+            Op::SetFloat { space, tab, float, rect, minimized, hidden, raise } => {
+                self.tab_edit(space, tab, |t| crate::floats::set(t, float, *rect, *minimized, *hidden, *raise))
+            }
+            Op::MovePane { space, tab, pane, target, edge, container } => {
+                self.tab_edit(space, tab, |t| crate::floats::move_pane(t, pane, target, *edge, container))
             }
             Op::MoveTab { space, tab, to } => {
                 let Some(target) = self.spaces.iter_mut().find(|found| &found.id == space) else {
