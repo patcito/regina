@@ -6,6 +6,10 @@
 //!   advance the backend to it. At `now == 0`, the state before the first tick
 //!   and the one the build bakes, they answer a "not ready" placeholder and
 //!   touch no storage, so nothing machine-specific is baked into the plan.
+//! - **`legacySettings`** is the one live source without a clock: the previous
+//!   (desktop) app's settings, read on this computer once at launch. It is
+//!   deferred at the bake (the build machine's own must never reach the plan),
+//!   and a phone answers "nothing found".
 //! - **One host store.** The host list (names, addresses, order) is a JSON
 //!   file in app storage, `app:/data/hosts.json`; tokens and certificate pins
 //!   are one secret (`secret.keep regina-hosts`: the iOS Keychain, an Android
@@ -13,7 +17,8 @@
 //!   request; a change is written by the request that made it. A build before
 //!   the integration also kept the transport's own `regina.hosts` secret: it is
 //!   read once and folded into this store (`AppCore::import_legacy`), then
-//!   dropped.
+//!   dropped. The previous (desktop) app's `machines.json`, core and
+//!   certificate are read once too, on desktop launches (`regina_app::legacy`).
 //! - **The network** is `regina_client::port::Network` (`wire.rs`), one
 //!   connection per paired host: the screens' `ClientPort`, and the canvas's
 //!   links to one attached terminal each.
@@ -43,8 +48,8 @@ mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    About, Card, Check, Choice, ContractValue, Diag, Hit, Home, HostBlock, HostRow, License, Line, Pairing, Reply,
-    Row, Section, Span, Switcher, Term, TermFrame, Theme,
+    About, Card, Check, Choice, ContractValue, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    Pairing, Reply, Row, Section, Span, Switcher, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -92,6 +97,9 @@ const SECRET: &str = "regina-hosts";
 /// The store a build before the integration kept (the transport's own): read
 /// once, folded into [`SECRET`] and the hosts file, then forgotten.
 const LEGACY_SECRET: &str = "regina.hosts";
+/// The previous (desktop) app's settings, read on the device once (the bake
+/// must not put the build machine's in the plan).
+const LEGACY_SETTINGS_SOURCE: &str = "legacySettings";
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (phase 2)");
 
 /// The app's data source.
@@ -738,8 +746,32 @@ impl Regina {
 
 impl Regina {
     fn needs_hosts(source: &str) -> bool {
-        !matches!(source, "logs" | "clearLogs")
+        !matches!(source, "logs" | "clearLogs" | LEGACY_SETTINGS_SOURCE)
     }
+}
+
+/// The previous (desktop) app's settings, mapped onto this app's: on this
+/// computer what it left is read (once, at launch); on a phone there is
+/// nothing to read, so it says nothing was found. Never the token, never a
+/// count of what the build machine happens to have.
+fn legacy_settings() -> Value {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let carry = regina_app::legacy::LegacySettings::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let carry = regina_app::legacy::Locations::from_env(&|k| std::env::var(k).ok(), cfg!(windows))
+        .map(|at| regina_app::legacy::settings_plan(&regina_app::legacy::OldStore::read(&at)))
+        .unwrap_or_default();
+    LegacySettings {
+        found: carry.found,
+        theme_id: carry.theme_id,
+        appearance: carry.appearance,
+        font_family: carry.font_family,
+        font_size: carry.font_size,
+        echo_prediction: carry.echo_prediction,
+        prediction_underline: carry.prediction_underline,
+        option_as_alt: carry.option_as_alt,
+    }
+    .to_value()
 }
 
 // ---- the terminal canvas (Lane B: data/src/terminal.rs) ----------------------
@@ -1030,6 +1062,14 @@ impl DataSource for Regina {
         if source == ENGINE {
             return engine();
         }
+        // The old app's settings are read on this computer, never on the
+        // build machine whose plan this is.
+        if source == LEGACY_SETTINGS_SOURCE {
+            return Err(DataError::DeferredAtBake {
+                message: "the previous version's settings are read on this computer".into(),
+                warning: false,
+            });
+        }
         // A live source asked without a host (the bake, a unit test): not ready.
         placeholder(source).ok_or_else(|| DataError::Unavailable(format!("{source} is answered at run time")))
     }
@@ -1043,6 +1083,9 @@ impl DataSource for Regina {
         }
         if source == ENGINE {
             return engine().map(Answer::Now);
+        }
+        if source == LEGACY_SETTINGS_SOURCE {
+            return Ok(Answer::Now(legacy_settings()));
         }
         if clock_of(source, args) == Some(0.0) {
             return placeholder(source).map(Answer::Now).ok_or_else(|| DataError::UnknownSource(source.into()));
@@ -1105,6 +1148,21 @@ impl DataSource for Regina {
                     // failed write keeps it for the next launch.
                     self.legacy_forget = true;
                     self.core.secrets_dirty = true;
+                }
+            }
+            // The previous (desktop) app's machines: looked for once, on this
+            // computer, so an upgrade keeps what the person had paired. A
+            // phone has none (and no old core there to reach). What is left
+            // out is in the log with its reason; the counts are the report.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if self.core.wants_old_import() {
+                let carry = regina_app::legacy::Locations::from_env(&|k| std::env::var(k).ok(), cfg!(windows))
+                    .map(|at| regina_app::legacy::OldStore::read(&at));
+                if let Some(old) = carry {
+                    let report = self.core.import_old_store(&old);
+                    if report.imported > 0 {
+                        self.core.secrets_dirty = true;
+                    }
                 }
             }
         }

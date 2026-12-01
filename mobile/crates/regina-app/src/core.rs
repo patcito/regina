@@ -187,6 +187,12 @@ struct HostsFile {
     version: u32,
     next_id: u64,
     hosts: Vec<HostEntry>,
+    /// The machines of the previous (desktop) app were looked for on this
+    /// computer, and what could be reached was imported (or there was
+    /// nothing). A first launch asks only while this is false or the host
+    /// list is empty again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    old_import_done: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -279,10 +285,22 @@ pub enum PairError {
     },
 }
 
+/// What [`AppCore::import_old_store`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// The hosts added by this import.
+    pub imported: usize,
+    /// Everything the import left out: machines reached over ssh only, the
+    /// local core without a listener or a token, and hosts already paired.
+    pub skipped: usize,
+}
+
 pub struct AppCore {
     hosts: Vec<HostConfig>,
     next_id: u64,
     pub loaded: bool,
+    /// The previous (desktop) app's machines were looked for on this launch.
+    old_import_done: bool,
     demo: bool,
     mock: MockBackend,
     real: Box<dyn Backend>,
@@ -336,6 +354,7 @@ impl AppCore {
             hosts: vec![],
             next_id: 1,
             loaded: false,
+            old_import_done: false,
             demo: false,
             mock: MockBackend::new(),
             real,
@@ -368,11 +387,13 @@ impl AppCore {
     /// One damaged entry is skipped and logged; it never drops the others.
     pub fn load(&mut self, hosts_json: Option<&str>, secrets_json: Option<&str>) {
         let mut next_id = 0;
+        let mut old_import_done = false;
         let mut entries: Vec<serde_json::Value> = Vec::new();
         if let Some(json) = hosts_json {
             match serde_json::from_str::<serde_json::Value>(json) {
                 Ok(serde_json::Value::Object(mut file)) => {
                     next_id = file.get("next_id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    old_import_done = file.get("old_import_done").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     entries = match file.remove("hosts") {
                         Some(serde_json::Value::Array(hosts)) => hosts,
                         _ => Vec::new(),
@@ -422,6 +443,7 @@ impl AppCore {
             });
         }
         self.hosts = hosts;
+        self.old_import_done = old_import_done;
         let max_id = self.hosts.iter().filter_map(|h| h.id.strip_prefix('h')?.parse::<u64>().ok()).max().unwrap_or(0);
         self.next_id = next_id.max(max_id + 1).max(1);
         self.loaded = true;
@@ -447,6 +469,7 @@ impl AppCore {
                     core_id: h.core_id.clone(),
                 })
                 .collect(),
+            old_import_done: self.old_import_done,
         };
         serde_json::to_string(&file).expect("serializable")
     }
@@ -491,6 +514,55 @@ impl AppCore {
             self.log(format!("kept {added} host(s) from the previous version"));
         }
         added
+    }
+
+    /// Whether this launch should look for the previous (desktop) app's
+    /// machines: once, on a first launch, and again only while the host list
+    /// is empty (the person removed every host).
+    pub fn wants_old_import(&self) -> bool {
+        self.loaded && (!self.old_import_done || self.hosts.is_empty())
+    }
+
+    /// Takes the machines of the previous (desktop) app that this app can
+    /// reach, from what [`crate::legacy::OldStore::read`] found. A host is
+    /// never overwritten or edited: one already paired by its address and
+    /// port, or by its core id, is left as it is and counted as skipped.
+    /// Everything left out is logged with its reason, and the import is
+    /// marked done when the old app had left anything at all, so a second
+    /// launch is a no-op (unless the host list is empty again).
+    pub fn import_old_store(&mut self, store: &crate::legacy::OldStore) -> ImportReport {
+        let plan = crate::legacy::plan(store);
+        let mut report = ImportReport { imported: 0, skipped: plan.skipped.len() };
+        let mut take: Vec<LegacyHost> = Vec::new();
+        for host in &plan.hosts {
+            let same_core = host
+                .core_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| self.hosts.iter().any(|h| h.core_id == id));
+            if same_core {
+                report.skipped += 1;
+                let name = if host.name.is_empty() { &host.address } else { &host.name };
+                self.log(format!("old Regina: skipped {name}: already paired"));
+                continue;
+            }
+            take.push(host.clone());
+        }
+        report.imported = self.import_legacy(&take);
+        // A planned host `import_legacy` refused (an address it cannot split)
+        // is a skip too, so the counts add up to what was planned.
+        report.skipped += take.len() - report.imported;
+        for skipped in &plan.skipped {
+            self.log(format!("old Regina: skipped {}: {}", skipped.what, skipped.why));
+        }
+        if report.imported > 0 {
+            self.log(format!("old Regina: imported {} machine(s)", report.imported));
+        }
+        if plan.found {
+            self.old_import_done = true;
+            self.hosts_dirty = true;
+        }
+        report
     }
 
     /// Tokens and pins, for the platform's secret store.

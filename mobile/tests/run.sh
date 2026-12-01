@@ -241,10 +241,12 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 35 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 43 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
+  expect "regina-app: the previous desktop app's machines and settings, from a real fixture on disk" 0 "test result: ok. 9 passed" -- \
+    wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test legacy_import
 fi
 
 if group client; then

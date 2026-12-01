@@ -1,0 +1,83 @@
+[
+  {
+    "name": "build-01",
+    "target": "can@build-01.lan",
+    "via": false,
+    "temporary": false,
+    "session": null,
+    "id": "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+    "host": "build-01",
+    "version": "0.1.30",
+    "keeps_running_after_logout": true,
+    "logout_linger_user": "can",
+    "quic_addr": "192.0.2.10:4433",
+    "quic_cert_sha256": "596c156c5152a7e9b4793b5fdf94f78b5c560df5af5933a0e56f9856f0a20882"
+  },
+  {
+    "name": "studio",
+    "target": "192.0.2.11",
+    "via": false,
+    "temporary": false,
+    "session": "work",
+    "id": "b2c3d4e5f6071829b2c3d4e5f6071829",
+    "host": "studio",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "quic_addr": "192.0.2.11:4433",
+    "quic_cert_sha256": "01B9C3E52607C88929DCFB0A86C4D35196E6F12C7A7AF37BE65DCB205C1F145E"
+  },
+  {
+    "name": "old-box",
+    "target": "can@old-box.lan",
+    "via": false,
+    "temporary": false,
+    "session": null,
+    "id": "c3d4e5f60718293ac3d4e5f60718293a",
+    "host": "old-box",
+    "version": "0.1.22",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null
+  },
+  {
+    "name": "lima",
+    "target": "limactl shell sandbox --",
+    "via": true,
+    "temporary": false,
+    "session": null,
+    "id": "d4e5f60718293ab4d4e5f60718293ab4",
+    "host": "sandbox",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null
+  },
+  {
+    "name": "task-sandbox",
+    "target": "can@192.0.2.12",
+    "via": false,
+    "temporary": true,
+    "session": null,
+    "id": "e5f60718293ab4c5e5f60718293ab4c5",
+    "host": "task-sandbox",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "quic_addr": "192.0.2.12:4433",
+    "quic_cert_sha256": "6f12ef926aab5373f4d49634b246e7bcc741e6eb5ac309af37d59fd7223cffdc"
+  },
+  {
+    "name": "bad-pin",
+    "target": "can@198.51.100.7",
+    "via": false,
+    "temporary": false,
+    "session": null,
+    "id": "f60718293ab4c5d6f60718293ab4c5d6",
+    "host": "bad-pin",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "quic_addr": "198.51.100.7:4433",
+    "quic_cert_sha256": "not-a-fingerprint"
+  },
+  "an entry a newer core wrote"
+]
