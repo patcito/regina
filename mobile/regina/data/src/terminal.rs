@@ -300,6 +300,11 @@ pub struct View {
     /// and an empty field gives the keyboard nothing to delete. "" when the
     /// field holds something.
     pub restock: String,
+    /// Text the view must put on the clipboard itself (`copyText`): a copy
+    /// chord or the Copy menu on a host whose clipboard is Exact's own. ""
+    /// when nothing is to be copied, or the data crate already did it
+    /// (`clipboard.rs`, the Linux desktop).
+    pub copy: String,
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
@@ -348,6 +353,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         generation: s.generation() as f64,
         reset: s.field_reset().unwrap_or_default(),
         restock: s.field_restock().unwrap_or_default(),
+        copy: String::new(),
     };
     Ok((out, view))
 }
@@ -433,9 +439,25 @@ pub fn frame(key: &str) -> Result<View, String> {
 /// A canvas message for `key`; answers the frame after it, and a URI to open
 /// when the message was a tap on a link.
 pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> {
+    // The Copy and Paste menu entries.
+    match text {
+        "copy" => return act(key, Act::Copy).map(|v| (v, None)),
+        "copy-all" => return act(key, Act::CopyAll).map(|v| (v, None)),
+        "paste" => return act(key, Act::Paste).map(|v| (v, None)),
+        _ => {}
+    }
     // Not the text itself: a key message carries what was typed.
     let msg = Msg::parse(text)
         .ok_or_else(|| format!("not a canvas message ({:?}...)", text.split(' ').next().unwrap_or_default()))?;
+    // A hardware key that is a Copy or Paste shortcut is the app's, not the program's.
+    if let Msg::Key { code, mods, action, .. } = &msg {
+        if let Some(act_for) = chord(code, *mods, &|| selecting(key)) {
+            if *action == regina_terminal::regina_frame::msg::KeyAction::Up {
+                return frame(key).map(|v| (v, None));
+            }
+            return act(key, act_for).map(|v| (v, None));
+        }
+    }
     let open = match &msg {
         Msg::Open(uri) => Some(uri.clone()),
         _ => None,
@@ -451,6 +473,67 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         }
     }
     out.map(|(_, v)| (v, open))
+}
+
+/// What a clipboard shortcut or menu entry does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// The selection to the clipboard.
+    Copy,
+    /// The whole screen and its history to the clipboard.
+    CopyAll,
+    /// The clipboard into the terminal.
+    Paste,
+}
+
+/// The desktop's clipboard shortcuts: Ctrl+Shift+C and Ctrl+Insert copy,
+/// Ctrl+Shift+V and Shift+Insert paste (what every desktop terminal does, so
+/// plain Ctrl+C and Ctrl+V still reach the program). Windows Terminal's habit
+/// on top: Ctrl+C with a selection copies it, with none interrupts.
+fn chord(code: &str, mods: u16, selecting: &dyn Fn() -> bool) -> Option<Act> {
+    use regina_terminal::regina_frame::msg::mods::{ALT, CTRL, SHIFT, SUPER};
+    if mods & ALT != 0 {
+        return None;
+    }
+    let (ctrl, shift, sup) = (mods & CTRL != 0, mods & SHIFT != 0, mods & SUPER != 0);
+    match code {
+        "KeyC" if (ctrl && shift) || (sup && !ctrl) => Some(Act::Copy),
+        "KeyC" if cfg!(windows) && ctrl && !shift && selecting() => Some(Act::Copy),
+        "Insert" if ctrl && !shift => Some(Act::Copy),
+        "KeyV" if (ctrl && shift) || (sup && !ctrl) => Some(Act::Paste),
+        "Insert" if shift && !ctrl => Some(Act::Paste),
+        _ => None,
+    }
+}
+
+/// The terminal has a selection (Ctrl+C then copies it, on Windows).
+fn selecting(key: &str) -> bool {
+    with(key, |s, _| s.selection_text().is_some_and(|t| !t.is_empty())).map(|(b, _)| b).unwrap_or(false)
+}
+
+/// Does what a clipboard shortcut or menu entry asks, and answers the frame.
+fn act(key: &str, what: Act) -> Result<View, String> {
+    match what {
+        Act::Copy | Act::CopyAll => {
+            let (text, mut view) = with(key, |s, _| match what {
+                Act::Copy => s.selection_text().unwrap_or_default(),
+                _ => s.all_text(),
+            })?;
+            if !text.is_empty() && !crate::clipboard::copy(&text) {
+                view.copy = text;
+            }
+            Ok(view)
+        }
+        Act::Paste => {
+            let text = crate::clipboard::paste();
+            with(key, |s, now| {
+                if let Some(t) = text.as_deref().filter(|t| !t.is_empty()) {
+                    s.paste(t, now);
+                }
+            })
+            .map(|(_, v)| v)
+        }
+    }
 }
 
 /// The soft keyboard's field for `key` changed.
@@ -514,6 +597,9 @@ pub fn modifier(key: &str, name: &str, lock: bool) -> Result<View, String> {
 /// A key the input field heard (a hardware keyboard, or a soft keyboard's
 /// named key): by `KeyboardEvent.code` and `.key`, with its modifiers.
 pub fn key(key: &str, code: &str, name: &str, mods: u16) -> Result<View, String> {
+    if let Some(a) = chord(code, mods, &|| selecting(key)) {
+        return act(key, a);
+    }
     with(key, |s, now| {
         s.key(code, name, mods, regina_terminal::regina_frame::msg::KeyAction::Down, now);
     })
@@ -536,6 +622,47 @@ mod tests {
     fn typed(key: &str, text: &str) -> Result<View, String> {
         let z = frame(key)?.reset;
         field(key, &format!("{z}{text}"), false)
+    }
+
+    #[test]
+    fn clipboard_shortcuts_are_the_desktops_and_plain_ctrl_c_is_the_programs() {
+        use regina_terminal::regina_frame::msg::mods::{ALT, CTRL, SHIFT};
+        let none = || false;
+        assert_eq!(chord("KeyC", CTRL | SHIFT, &none), Some(Act::Copy));
+        assert_eq!(chord("Insert", CTRL, &none), Some(Act::Copy));
+        assert_eq!(chord("KeyV", CTRL | SHIFT, &none), Some(Act::Paste));
+        assert_eq!(chord("Insert", SHIFT, &none), Some(Act::Paste));
+        // Ctrl+C and Ctrl+V are the program's (an interrupt, a quoted insert).
+        assert_eq!(chord("KeyC", CTRL, &none), None);
+        assert_eq!(chord("KeyV", CTRL, &none), None);
+        assert_eq!(chord("KeyC", CTRL | SHIFT | ALT, &none), None);
+        // Windows Terminal's habit: Ctrl+C with a selection copies it.
+        assert_eq!(chord("KeyC", CTRL, &|| true), if cfg!(windows) { Some(Act::Copy) } else { None });
+        assert_eq!(chord("KeyA", CTRL | SHIFT, &none), None);
+    }
+
+    #[test]
+    fn copy_with_nothing_selected_copies_nothing() {
+        let v = message("test-copy-none", "copy").unwrap().0;
+        assert_eq!(v.copy, "");
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn the_paste_shortcut_types_the_clipboard_into_the_terminal() {
+        let key = "test-paste-chord";
+        assert!(crate::clipboard::copy("pasted-from-clipboard"));
+        // Ctrl+Shift+V reaches the terminal as a hardware key message.
+        message(key, "size 60 10 20 40").unwrap();
+        let (v, _) = message(key, "key KeyV v 3 down").unwrap();
+        let f = regina_terminal::regina_frame::Frame::decode(&v.frame).unwrap();
+        let rows: Vec<String> = (0..f.rows).map(|r| f.row_text(r)).collect();
+        // The preview shows the paste at its prompt, and not the key as a letter.
+        assert!(rows.iter().any(|r| r.contains("pasted-from-clipboard")), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("pasted-from-clipboardv")), "{rows:?}");
+        // Copy with a selection: the menu entry answers with nothing to copy itself on Linux.
+        assert_eq!(message(key, "copy").unwrap().0.copy, "");
+        detach(key);
     }
 
     #[test]

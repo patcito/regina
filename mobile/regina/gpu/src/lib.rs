@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 
 use exact_gpu::wgpu;
-use exact_gpu::{Frame as GpuFrame, InputEvent, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
+use exact_gpu::{Frame as GpuFrame, InputEvent, PointerKind, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
 use regina_frame::gesture::{Gesture, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
 use regina_frame::msg::{KeyAction, Msg, mods};
@@ -205,6 +205,25 @@ impl Terminal {
         }
     }
 
+    fn mouse(&mut self, phase: PointerPhase, buttons: u32, held: u16, x: f32, y: f32, at: f64) {
+        // A mouse moving with no button down is a hover: nothing to do.
+        if buttons == 0 && phase == PointerPhase::Move {
+            return;
+        }
+        let frame = self.frame.clone();
+        let link = move |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
+        let Some(view) = self.gesture_view(&link) else { return };
+        let phase = match phase {
+            PointerPhase::Down => Phase::Down,
+            PointerPhase::Move => Phase::Move,
+            PointerPhase::Up => Phase::Up,
+            PointerPhase::Cancel => Phase::Cancel,
+        };
+        for m in self.gesture.mouse(&view, phase, buttons, held, x, y, at) {
+            self.post(m);
+        }
+    }
+
     fn key(&mut self, code: &str, key: &str, down: bool, repeat: bool) {
         let bit = match code {
             "ShiftLeft" | "ShiftRight" => mods::SHIFT,
@@ -220,6 +239,20 @@ impl Terminal {
             (true, false) => KeyAction::Down,
         };
         let held = self.held & !bit;
+        // Ctrl and plus, minus or zero zoom the font, as in a desktop terminal
+        // (they are not sent to the program).
+        if down && held & mods::CTRL != 0 && held & mods::ALT == 0 {
+            let zoom = match code {
+                "Equal" | "NumpadAdd" => Some(self.font + 1.0),
+                "Minus" | "NumpadSubtract" => Some(self.font - 1.0),
+                "Digit0" | "Numpad0" => Some(regina_frame::metrics::DEFAULT_FONT),
+                _ => None,
+            };
+            if let Some(f) = zoom {
+                self.post(Msg::Font(clamp_font(f)));
+                return;
+            }
+        }
         self.post(Msg::Key { code: code.into(), key: key.into(), mods: held, action });
     }
 }
@@ -315,6 +348,15 @@ impl Surface for Terminal {
 
     fn input(&mut self, event: &InputEvent) {
         match event {
+            InputEvent::Pointer { kind: PointerKind::Mouse, phase, x, y, at_ms, buttons, shift_key, ctrl_key, alt_key, meta_key, .. } => {
+                // A desktop mouse: selects, clicks, reports to a program that asked for it.
+                self.now_ms = self.now_ms.max(*at_ms);
+                let held = (*shift_key as u16 * mods::SHIFT)
+                    | (*ctrl_key as u16 * mods::CTRL)
+                    | (*alt_key as u16 * mods::ALT)
+                    | (*meta_key as u16 * mods::SUPER);
+                self.mouse(*phase, *buttons, held, *x, *y, *at_ms);
+            }
             InputEvent::Pointer { id, phase, x, y, at_ms, .. } => {
                 self.now_ms = self.now_ms.max(*at_ms);
                 self.pointer(*id, *phase, *x, *y, *at_ms);

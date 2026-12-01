@@ -58,7 +58,7 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
     wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 29 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 33 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls" 0 "test result: ok. 33 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
@@ -86,7 +86,7 @@ if group gpu; then
   # `bun exact.mjs lock` (or any build) writes it first. The data crate's
   # tests, the terminal sources among them, run in the contract group.
   if [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
-    expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 3 passed" -- \
+    expect "regina-gpu: WGSL validates, the canvas lays out and turns touches into messages" 0 "test result: ok. 4 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test'
   else
     echo "SKIP  gpu: run 'bun exact.mjs lock' in mobile/regina first"
@@ -325,7 +325,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 10 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 13 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -348,7 +348,7 @@ if group screens; then
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
-    expect "app.test.contract: every screen driven headless" 0 "^22 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^24 passed, 0 failed" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
     expect "screenshots of every screen, light and dark" 0 "^34$" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"
