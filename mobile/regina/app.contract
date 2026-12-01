@@ -8,6 +8,7 @@
 //   terminal      "/terminal/:id"            a terminal, full bleed and always dark: the GPU canvas
 //                                            (gpu/) drawing data/src/terminal.rs's session
 //   switcher      "/switcher"                live thumbnails of a host's terminals
+//   overview      "/overview"                the tab overview (desktop): every tab of every space as a live picture
 //   settings      "/settings"                the settings sheet and its search
 //   page          "/settings/:page"          one settings page
 //   host          "/settings/host/:id"       one paired host: rename, reorder, pin, remove
@@ -29,6 +30,7 @@ routes nav
   home "/"
     terminal "/terminal/:id"
     switcher "/switcher"
+    overview "/overview"
     connect "/connect"
     manual "/connect/manual"
     scan "/connect/scan"
@@ -265,6 +267,37 @@ shape Switcher
   hostName: string
   hosts: Choice[]
   cards: Card[]
+
+// The tab overview: a card per tab of a space, drawn as its panes sit in the tab.
+shape OvTile
+  key: string
+  x: number
+  y: number
+  w: number
+  h: number
+  background: string
+  lines: Line[]
+
+shape OvTab
+  id: string
+  key: string
+  label: string
+  active: bool
+  left: string
+  right: string
+  up: string
+  down: string
+  tiles: OvTile[]
+
+shape OvSpace
+  id: string
+  name: string
+  tabs: OvTab[]
+
+shape Overview
+  host: string
+  hostName: string
+  spaces: OvSpace[]
 
 shape Diag
   id: string
@@ -590,6 +623,16 @@ component Regina
   // The pane of the open tab that has the keyboard ("" or not in the tab: the route's terminal), and the
   // terminal area's size in px (a divider drag and a key resize turn px into a share of it).
   state paneFocus = ""
+  // The tab overview (desktop): the host and terminal it opened from, the card the arrows hold ("" = the open tab's),
+  // and the grid's width (for the arrows' columns). The tab bar's hover preview: the tab under the pointer, the one
+  // shown once it rested 400 ms, and where the pointer was.
+  state ovHost = ""
+  state ovActive = ""
+  state ovSel = ""
+  state ovW = 0
+  state hoverKey = ""
+  state previewKey = ""
+  state previewX = 12
   state areaW = 0
   state areaH = 0
   state wsDraft = ""
@@ -614,6 +657,8 @@ component Regina
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   resource paneFrames = paneFrames(paneKeys, now, themeId) when split as shape PaneFrame[] else empty() transient
+  resource ov = overview(ovHost, now, demoMode, themeId, ovActive, ovCols) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
+  resource tabPic = tabPicture(previewKey, now, demoMode, themeId) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
@@ -708,6 +753,11 @@ component Regina
   derive activeTabKey = match first(term.tabs.filter(t => t.active)) { case some(t) => t.key, case none => "" }
   derive hostSections = match first(home.hosts.filter(h => h.active)) { case some(h) => h.sections, case none => [] }
   derive spaceSections = hostSections.filter(s => s.space != "" and s.rows.length > 0)
+  derive onOverview = stack(nav).filter(e => e.name == "overview").length > 0
+  derive ovCols = max(1, floor((ovW - 12) / 252))
+  derive ovAll = ov.spaces.map(s => s.tabs).flat()
+  derive ovCur = ovSel != "" ? ovSel : ovAll.filter(t => t.active).map(t => t.key).join("")
+  derive ovAt = ovAll.filter(t => t.key == ovCur)
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
@@ -869,12 +919,15 @@ component Regina
   // knows a host's paste event.
   action shortcut(k: string, e: KeyboardEvent)
     let c = desktop and not e.isComposing ? chordOf(k, e) : ""
-    let th = termBinds.filter(b => termKey != "" and b.chord == c)
+    let th = termBinds.filter(b => termKey != "" and not onOverview and b.chord == c)
     let gh = globalBinds.filter(b => b.chord == c)
     let tk = th.map(b => b.kind).join("")
     let tc = th.map(b => b.command).join("")
     let gk = gh.map(b => b.kind).join("")
-    if c != "" and tk == "send"
+    if onOverview and not e.isComposing and (k == "Escape" or k == "Enter" or k == "ArrowLeft" or k == "ArrowRight" or k == "ArrowUp" or k == "ArrowDown" or k == "Tab" or k == "Home" or k == "End")
+      preventDefault()
+      overviewKey(k)
+    else if c != "" and tk == "send"
       preventDefault()
       send termSent = terminalSend(termKey, th.map(b => b.text).join(""))
     else if c != "" and not e.repeat and tk == "command" and tc != "terminal.copy" and tc != "terminal.paste"
@@ -924,6 +977,12 @@ component Regina
       send termSent = terminalMessage(termKey, "clear-selection")
     else if name == "terminal.adjust_selection" and termKey != ""
       send termSent = terminalMessage(termKey, `adjust ${arg}`)
+    else if name == "tab.overview" and desktop
+      if onOverview
+        if arg != "true"
+          nav = back(nav)
+      else if arg != "false"
+        openOverview()
     else if name == "space.new"
       wsDo("space.new", wsHostNow, "", "", arg)
     else if name == "tab.new"
@@ -1173,9 +1232,68 @@ component Regina
       // A pane of the open tab takes the keyboard where it is; any other terminal is a route of its own.
       if top(nav).name == "terminal" and paneKeys.includes(key)
         paneFocus = key
+      else if top(nav).name == "overview"
+        // The overview closes into the terminal it picked: in place of the terminal it was opened over.
+        paneFocus = ""
+        nav = top(back(nav)).name == "terminal" ? replace(back(nav), path("terminal", key)) : replace(nav, path("terminal", key))
       else
         paneFocus = ""
         nav = top(nav).name == "terminal" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
+  // ---- the tab overview and the tab bar's hover preview (desktop) ----
+  action openOverview
+    ovHost = wsHostNow
+    ovActive = termKey
+    ovSel = ""
+    previewKey = ""
+    hoverKey = ""
+    nav = push(nav, "/overview")
+  action ovResized(w: number, h: number)
+    ovW = w
+  action overviewPick(key: string)
+    if key != ""
+      showKey(key)
+  action overviewMove(key: string)
+    if key != ""
+      ovSel = key
+  action overviewKey(k: string)
+    if k == "Escape"
+      nav = back(nav)
+    else if k == "Enter"
+      overviewPick(ovCur)
+    else if k == "ArrowLeft"
+      overviewMove(ovAt.map(t => t.left).join(""))
+    else if k == "ArrowRight" or k == "Tab"
+      overviewMove(ovAt.map(t => t.right).join(""))
+    else if k == "ArrowUp"
+      overviewMove(ovAt.map(t => t.up).join(""))
+    else if k == "ArrowDown"
+      overviewMove(ovAt.map(t => t.down).join(""))
+    else if k == "Home"
+      match ovAll.at(0)
+        case some(t)
+          overviewMove(t.key)
+        case none
+          ovSel = ""
+    else if k == "End"
+      match ovAll.at(-1)
+        case some(t)
+          overviewMove(t.key)
+        case none
+          ovSel = ""
+  // The pointer rests on a tab for 400 ms: its picture shows under the tab bar (`previewShow`); it leaves, it goes.
+  action tabHover(key: string, on: bool)
+    if on
+      hoverKey = key
+    else if hoverKey == key
+      hoverKey = ""
+      previewKey = ""
+  action tabMove(key: string, e: PointerEvent)
+    if previewKey == "" and hoverKey == key
+      previewX = max(8, e.clientX - 40)
+  task previewWait when desktop and hoverKey != "" and previewKey != hoverKey key=hoverKey
+    after(400, previewShow)
+  action previewShow
+    previewKey = hoverKey
   action aimSpace(host: string, space: string, name: string)
     wsHost = host
     wsSpace = space
@@ -1900,10 +2018,12 @@ component Regina
                 scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center"
                     for t in term.tabs key=t.key
-                      button role="tab" aria-selected=t.active press=showKey(t.key) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
+                      button role="tab" aria-selected=t.active press=showKey(t.key) hover=tabHover(t.key) pointermove=tabMove(t.key) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
                         text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
                 button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
                   image "symbol:add" color="-exact-secondary-label"
+                button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
+                  image "symbol:layers" color="-exact-secondary-label"
             // Find in the terminal (desktop): over the focused pane, its matches drawn by the terminal itself.
             if desktop and tf.findOpen
               row gap=6 align-items="center" padding="4px 12px 8px" role="search" aria-label="Find in terminal" testId="find-bar"
@@ -2019,6 +2139,34 @@ component Regina
                           text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
                     button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
                       image "symbol:add" color="-exact-label"
+            if desktop and previewKey != "" and previewKey == hoverKey and tabPic.tiles.length > 0
+              column position="absolute" top="calc(88px + var(--exact-safe-area-inset-top))" left=previewX width=300 gap=6 padding=8 border-radius=12 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-secondary-background" testId="tab-preview"
+                view position="relative" width="100%" height=160 overflow="hidden" border-radius=6
+                  TabPicture(tab=tabPic, height=160)
+                text tabPic.label font="-exact-caption1" color="-exact-label" line-clamp=1
+        if e.name == "overview"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background" testId="route-overview"
+            header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
+              button id="back" press=back aria-label="Close Overview" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="overview-close"
+                image "symbol:close" color="-exact-label"
+              text "Tab Overview" role="heading" aria-level=1 flex=1 min-width=0 font="-exact-headline" color="-exact-label" line-clamp=1 testId="overview-title"
+              text (ov.hostName == "" ? "" : ov.hostName) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="overview-host"
+            scroll flex=1 min-height=0 resize=ovResized testId="overview-grid"
+              if ovAll.length == 0
+                EmptyState(symbol="symbol:layers", title="No Tabs", message="This host has no spaces with tabs yet.")
+              column gap=4 padding="4px 0 16px"
+                for sp in ov.spaces key=sp.id
+                  column gap=8 padding="8px 12px 4px" testId=`ov-space-${sp.id}`
+                    text sp.name font="-exact-subheadline" font-weight=600 color="-exact-secondary-label" line-clamp=1
+                    row flex-wrap="wrap" gap=12
+                      for t in sp.tabs key=t.key
+                        column width=240 gap=6 testId=`ov-card-${t.key}`
+                          button press=overviewPick(t.key) aria-label=`Show ${t.label}` appearance="none" display="block" padding=0 height=150 overflow="hidden" border-radius=10 border-width=2 border-style="solid" border-color=(t.key == ovCur ? "AccentColor" : (t.active ? "-exact-secondary-label" : "-exact-separator")) testId=`ov-pick-${t.key}`
+                            TabPicture(tab=t, height=146)
+                          row gap=6 align-items="center" min-width=0
+                            text t.label font="-exact-caption1" font-weight=(t.active ? 600 : 400) color="-exact-label" line-clamp=1 min-width=0
+                            if t.active
+                              text "Open" font="-exact-caption2" color="-exact-secondary-label" flex-shrink=0
         if e.name == "switcher"
           column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="-exact-background" testId="route-switcher"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
@@ -2943,6 +3091,20 @@ component Regina
 
 
 // A session's icon: Regina's own glyph for the program, white on its colour tile.
+// A tab as a picture: each pane's last rows where the pane sits in the tab (the overview's cards and the tab bar's hover preview).
+component TabPicture
+  props
+    tab: OvTab
+    height: number
+  view
+    view position="relative" width="100%" height=height overflow="hidden" background-color="#101114" aria-hidden=true
+      for t in tab.tiles key=t.key
+        column position="absolute" left=`${t.x * 100}%` top=`${t.y * 100}%` width=`${t.w * 100}%` height=`${t.h * 100}%` box-sizing="border-box" overflow="hidden" border-width=1 border-style="solid" border-color="#3a3b42" background-color=t.background
+          for l in t.lines key=l.row
+            row white-space="pre" overflow="hidden"
+              for sp in l.spans key=sp.col
+                text sp.text font-family="ui-monospace, monospace" font-size=5 line-height=1.2 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400)
+
 component SessionIcon
   props
     icon: string

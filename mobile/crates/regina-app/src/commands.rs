@@ -165,6 +165,7 @@ pub const READY: &[&str] = &[
     "float.show",
     "float.raise",
     "float.close",
+    "tab.overview",
     "space.new",
     "space.close",
     "space.rename",
