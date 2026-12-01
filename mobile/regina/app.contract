@@ -451,6 +451,9 @@ component Regina
   // A desktop window (Linux, Windows, macOS): a hardware keyboard and a mouse, no camera, no
   // soft keyboard to show or hide.
   derive desktop = layout == "desktop" or (layout == "auto" and (page.platform == "linux" or page.platform == "windows" or page.platform == "macos"))
+  // A host that paints its own buttons (Linux, Windows) puts a label's baseline up to a pixel above the
+  // button's middle; so the buttons below carry a one pixel padding nudge. The native hosts (iOS, Android, macOS) centre it themselves.
+  derive painted = page.platform == "linux" or page.platform == "windows"
   derive canScan = formats.tracks and formats.formats.includes("qr_code") and camera.available
   derive scanned = match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }
   derive filtering = statusFilter.length > 0 or hostFilter != ""
@@ -1065,10 +1068,16 @@ component Regina
             if home.ready and home.empty == "no-hosts"
               column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
                 EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message="Pair with a computer running Regina to see its sessions here.")
-                  button press=openConnect buttonStyle="filled" testId="empty-connect"
-                    text "Connect to Remote Host"
-                  button press=setDemo(true) testId="empty-demo"
-                    text "Try Demo Mode"
+                  if painted
+                    button press=openConnect buttonStyle="filled" padding-top=9 padding-bottom=7 testId="empty-connect"
+                      text "Connect to Remote Host"
+                    button press=setDemo(true) padding-top=8 padding-bottom=6 testId="empty-demo"
+                      text "Try Demo Mode"
+                  else
+                    button press=openConnect buttonStyle="filled" testId="empty-connect"
+                      text "Connect to Remote Host"
+                    button press=setDemo(true) testId="empty-demo"
+                      text "Try Demo Mode"
             else if home.ready and home.empty == "no-match"
               column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
                 EmptyState(symbol="symbol:search", title="No Matching Sessions", message="Try another search or clear the filters.")
@@ -1080,7 +1089,7 @@ component Regina
               EmptyState(symbol="symbol:layers", title="No Selection", message="Open a session to see its terminal here.")
             header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
               button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill"
-                image (home.activeName == "" ? "symbol:icon.host-desktop" : "symbol:icon.host-desktop")
+                image "assets/regina-logo.svg" alt="" width=28 height=28 object-fit="contain" aria-hidden=true testId="host-logo"
               text (home.activeName == "" ? "Regina" : home.activeName) role="heading" aria-level=2 testId="host-name"
               button popovertarget="home-menu" aria-label="More" testId="home-more"
                 image "symbol:more"
@@ -1260,8 +1269,12 @@ component Regina
             column gap=12 padding="8px 16px 16px" align-items="stretch" width="100%" max-width=560 align-self="center" testId="connect-sheet"
               text "Connect to Remote Host" role="heading" aria-level=2 text-align="center" testId="connect-title"
               text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote" testId="connect-note"
-              button press=openManual buttonStyle="bordered" testId="connect-manual"
-                text "Set Up Manually"
+              if painted
+                button press=openManual buttonStyle="bordered" padding-top=8 padding-bottom=6 testId="connect-manual"
+                  text "Set Up Manually"
+              else
+                button press=openManual buttonStyle="bordered" testId="connect-manual"
+                  text "Set Up Manually"
               if not desktop
                 button press=openScan buttonStyle="filled" testId="connect-qr"
                   image "symbol:icon.qr"
@@ -1270,8 +1283,12 @@ component Regina
                 text "Or paste the pairing link `rgn pair` prints." text-align="center" color="-exact-secondary-label" font="-exact-footnote"
                 row gap=8 align-items="center"
                   input value=pasteLink input=editPasteLink submit=openPasted placeholder="regina://pair?…" aria-label="Pairing Link" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop flex=1 min-width=0 testId="connect-link"
-                  button press=openPasted buttonStyle="filled" disabled=(not pasteOk) aria-label="Pair" testId="connect-link-pair"
-                    text "Pair"
+                  if painted
+                    button press=openPasted buttonStyle="filled" padding-top=9 padding-bottom=7 disabled=(not pasteOk) aria-label="Pair" testId="connect-link-pair"
+                      text "Pair"
+                  else
+                    button press=openPasted buttonStyle="filled" disabled=(not pasteOk) aria-label="Pair" testId="connect-link-pair"
+                      text "Pair"
         if e.name == "manual"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -1323,8 +1340,12 @@ component Regina
               text "Pair via QR Code" role="heading"
             if not canScan
               EmptyState(symbol="symbol:camera", title="No Camera Scanner", message="This device can't scan codes. Set the host up manually instead.")
-                button press=openManual buttonStyle="filled" testId="scan-manual"
-                  text "Set Up Manually"
+                if painted
+                  button press=openManual buttonStyle="filled" padding-top=9 padding-bottom=7 testId="scan-manual"
+                    text "Set Up Manually"
+                else
+                  button press=openManual buttonStyle="filled" testId="scan-manual"
+                    text "Set Up Manually"
             else if scanPayload == ""
               exact-camera srcObject=scanTrack aria-label="Viewfinder" object-fit="cover" flex=1 min-height=0 margin=16 border-radius=16 overflow="hidden" testId="scan-viewfinder"
               text "Point the camera at the code `rgn pair` shows on the host." text-align="center" padding=16 color="-exact-secondary-label" testId="scan-hint"
@@ -1475,8 +1496,12 @@ component Regina
                   row
                     row role="radiogroup" aria-label="Appearance" flex=1 testId="appearance"
                       for a in ["auto", "light", "dark"] key=a
-                        button role="radio" aria-checked=(appearance == a) press=setAppearance(a) flex=1 testId=`appearance-${a}`
-                          text appearanceLabel(a)
+                        if painted
+                          button role="radio" aria-checked=(appearance == a) press=setAppearance(a) flex=1 padding-top=5 padding-bottom=3 testId=`appearance-${a}`
+                            text appearanceLabel(a)
+                        else
+                          button role="radio" aria-checked=(appearance == a) press=setAppearance(a) flex=1 testId=`appearance-${a}`
+                            text appearanceLabel(a)
                   footer
                     text "Auto follows the system. The terminal keeps its own theme." testId="appearance-hint"
                 section
@@ -1485,8 +1510,12 @@ component Regina
                   row
                     row role="radiogroup" aria-label="Layout" flex=1 testId="layout"
                       for l in ["auto", "phone", "desktop"] key=l
-                        button role="radio" aria-checked=(layout == l) press=setLayout(l) flex=1 testId=`layout-${l}`
-                          text (l == "auto" ? "Auto" : (l == "phone" ? "Phone" : "Desktop"))
+                        if painted
+                          button role="radio" aria-checked=(layout == l) press=setLayout(l) flex=1 padding-top=5 padding-bottom=3 testId=`layout-${l}`
+                            text (l == "auto" ? "Auto" : (l == "phone" ? "Phone" : "Desktop"))
+                        else
+                          button role="radio" aria-checked=(layout == l) press=setLayout(l) flex=1 testId=`layout-${l}`
+                            text (l == "auto" ? "Auto" : (l == "phone" ? "Phone" : "Desktop"))
                   footer
                     text "Desktop has no keys bar or camera button and takes the keyboard as soon as a terminal opens. Auto picks it on Linux, Windows and macOS." testId="layout-hint"
               if e.params.page == "themes"
@@ -1524,8 +1553,12 @@ component Regina
                   row
                     row role="radiogroup" aria-label="Cursor Shape" flex=1
                       for c in ["block", "bar", "underline"] key=c
-                        button role="radio" aria-checked=(cursorShape == c) press=setCursor(c) flex=1 testId=`cursor-${c}`
-                          text (c == "block" ? "Block" : c == "bar" ? "Bar" : "Underline")
+                        if painted
+                          button role="radio" aria-checked=(cursorShape == c) press=setCursor(c) flex=1 padding-top=5 padding-bottom=3 testId=`cursor-${c}`
+                            text (c == "block" ? "Block" : c == "bar" ? "Bar" : "Underline")
+                        else
+                          button role="radio" aria-checked=(cursorShape == c) press=setCursor(c) flex=1 testId=`cursor-${c}`
+                            text (c == "block" ? "Block" : c == "bar" ? "Bar" : "Underline")
                   row
                     text "Blinking Cursor"
                     input type="checkbox" switch checked=cursorBlink change=setBlink aria-label="Blinking Cursor" testId="set-blink"
