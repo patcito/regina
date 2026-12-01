@@ -1,6 +1,6 @@
 # Maintainer: Patrick Aljord <patcito@gmail.com>
 pkgname=regina-app
-pkgver=0.1.31
+pkgver=0.1.32
 pkgrel=1
 pkgdesc="Regina desktop terminal for herdr-core hosts (Exact build; replaces the herdr-app GPUI app, which is no longer packaged)"
 arch=('x86_64')
