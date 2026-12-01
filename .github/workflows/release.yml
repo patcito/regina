@@ -53,7 +53,7 @@ jobs:
 
           expected=(
             "herdr-core-linux-x86_64.tar.gz"
-            "herdr-app-linux-x86_64.tar.gz"
+            "regina-exact-linux-x86_64.tar.gz"
             "regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
             "regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
           )
@@ -71,7 +71,7 @@ jobs:
           app_pkg="regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
 
           tar -xzf release-assets/herdr-core-linux-x86_64.tar.gz -C inspect herdr-core
-          tar -xzf release-assets/herdr-app-linux-x86_64.tar.gz -C inspect herdr-app/herdr-app
+          tar -xzf release-assets/regina-exact-linux-x86_64.tar.gz -C inspect --wildcards "*/bin/regina-linux"
 
           # The tarball carries the CLI's links; check they are there and point at the core.
           CLI=rgn
@@ -82,11 +82,11 @@ jobs:
           done
 
           core_bin_sha="$(sha256sum inspect/herdr-core | awk '{print $1}')"
-          app_bin_sha="$(sha256sum inspect/herdr-app/herdr-app | awk '{print $1}')"
+          app_bin_sha="$(sha256sum inspect/*/bin/regina-linux | awk '{print $1}')"
 
           (
             cd release-assets
-            sha256sum herdr-core-linux-x86_64.tar.gz herdr-app-linux-x86_64.tar.gz "$core_pkg" "$app_pkg" > SHA256SUMS.txt
+            sha256sum herdr-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz "$core_pkg" "$app_pkg" > SHA256SUMS.txt
           )
           sums_sha="$(sha256sum release-assets/SHA256SUMS.txt | awk '{print $1}')"
 
@@ -107,7 +107,7 @@ jobs:
             echo "| Binary | SHA-256 |"
             echo "| --- | --- |"
             echo "| \`herdr-core\` (static linux-x86_64 musl) | \`${core_bin_sha}\` |"
-            echo "| \`herdr-app\` (linux-x86_64) | \`${app_bin_sha}\` |"
+            echo "| \`regina-linux\` (Exact desktop host, linux-x86_64) | \`${app_bin_sha}\` |"
             echo ""
             echo "### Install"
             echo ""

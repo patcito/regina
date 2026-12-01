@@ -1,5 +1,13 @@
 # Herdr changelog
 
+## [0.1.30] - 2026-12-01
+
+### New
+- **Regina for Linux built with Exact.** A second desktop app, regina-exact (AUR: regina-exact-bin), opens herdr-core hosts from a pasted regina:// pairing link, with mouse selection and clipboard shortcuts. It installs next to the herdr-app desktop app and does not replace it.
+
+### Changed
+- **The phone app types faster and pairs on its own.** Scanning a code or opening a pairing link adds the host without extra taps, and one damaged host in the saved list no longer hides the others.
+
 ## [0.1.29] - 2026-11-30
 
 ### Changed

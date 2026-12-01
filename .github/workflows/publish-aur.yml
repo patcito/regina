@@ -50,6 +50,8 @@ jobs:
 
               VERSION="$(printf "%s" "${TAG#v}" | tr "-" "_")"
               DESKTOP_SHA256="$(sha256sum /work/packaging/arch/regina-app/regina.desktop | awk "{print \$1}")"
+              curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/regina-exact-linux-x86_64.tar.gz" -o /tmp/regina-exact.tar.gz
+              EXACT_SHA256="$(sha256sum /tmp/regina-exact.tar.gz | awk "{print \$1}")"
 
               id -u aurbuilder >/dev/null 2>&1 || useradd -m -U aurbuilder
               install -d -m 700 -o aurbuilder -g aurbuilder /home/aurbuilder/.ssh
@@ -110,6 +112,7 @@ jobs:
                   -e "s|@@VERSION@@|${VERSION}|g" \
                   -e "s|@@TAG@@|${TAG}|g" \
                   -e "s|@@DESKTOP_SHA256@@|${DESKTOP_SHA256}|g" \
+                  -e "s|@@EXACT_SHA256@@|${EXACT_SHA256}|g" \
                   "/work/packaging/arch/${base}/PKGBUILD.src.in" > "/tmp/aur-${base}/PKGBUILD"
                 if [ "$base" = "regina-app" ]; then
                   # Up to 0.1.28 the entry was herdr-app.desktop; drop it from the AUR repo.
