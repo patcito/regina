@@ -740,3 +740,127 @@ test "Settings > Keyboard has the desktop's shortcut entries"
   expect tree has "open-keys"
   expect tree has "open-palette"
   expect tree has "reset-shortcuts"
+
+// Spaces and tabs: the host's herdr-app document (the previous desktop app's), here the demo
+// hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
+test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "tab-bar"
+  expect tree has "tab-demostudio~1"
+  expect tree has "tab-demostudio~4"
+  expect tree missing "tab-demostudio~5"
+  type "terminal-input" key "Control+Shift+T"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  // The new tab's shell opens at once, beside the others.
+  expect state termKey == "demostudio~100"
+  expect tree has "tab-demostudio~100"
+  type "terminal-input" key "Control+1"
+  clock settle
+  expect state termKey == "demostudio~1"
+  type "terminal-input" key "Control+Tab"
+  clock settle
+  expect state termKey == "demostudio~2"
+  type "terminal-input" key "Control+Shift+Tab"
+  clock settle
+  expect state termKey == "demostudio~1"
+  tap "tab-demostudio~3"
+  clock settle
+  expect state termKey == "demostudio~3"
+  type "terminal-input" key "Control+Shift+W"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~4"
+  expect tree missing "tab-demostudio~3"
+  expect tree has "tab-demostudio~100"
+
+test "F2 renames the open tab, Shift+F2 its space, and Ctrl+Shift+N makes a space that opens at once"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "F2"
+  clock settle
+  type "ws-rename-field" "build"
+  tap "ws-rename-save"
+  clock settle
+  clock +1000
+  clock data
+  expect text "tab-demostudio~1" == "build"
+  type "terminal-input" key "Shift+F2"
+  clock settle
+  type "ws-rename-field" "shop"
+  tap "ws-rename-save"
+  clock settle
+  clock +1000
+  clock data
+  expect text "terminal-workspace" == "shop · Studio"
+  type "terminal-input" key "Control+Shift+N"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect state termKey == "demostudio~100"
+  // A new space has its one tab; the space shown before is still there, with its tabs.
+  expect tree has "tab-demostudio~100"
+  expect tree missing "tab-demostudio~1"
+  type "terminal-input" key "Alt+1"
+  clock settle
+  expect state termKey == "demostudio~1"
+  expect tree has "tab-demostudio~2"
+
+test "a section's menu moves and closes its space"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "space-more-demostudio~storefront"
+  tap "space-more-demostudio~storefront"
+  clock settle
+  expect tree has "smenu-new-tab"
+  expect disabled "smenu-up"
+  tap "smenu-down"
+  clock settle
+  clock +1000
+  clock data
+  tap "space-more-demostudio~storefront"
+  clock settle
+  expect enabled "smenu-up"
+  tap "smenu-close"
+  clock settle
+  tap "ws-close-confirm"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "section-demostudio~storefront"
+
+test "the phone layout has no space menu and no tab bar"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree missing "space-more-demostudio~design-system"
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-bar"

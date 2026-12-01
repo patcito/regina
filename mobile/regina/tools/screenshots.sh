@@ -61,4 +61,9 @@ drive_desktop palette 1100x720 "type app key Control+Shift+P" "clock settle" "cl
 drive_desktop palette-filtered 1100x720 "type app key Control+Shift+P" "clock settle" "clock data" "type palette-input theme" "clock data"
 drive_desktop keys 1100x720 "type app key Control+Shift+/" "clock settle" "clock data"
 drive_desktop keyboard-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle"
+# Spaces and tabs (desktop): the tab bar of the open terminal's space, a section's menu, the rename dialog, a new space.
+drive_desktop spaces 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data"
+drive_desktop spaces-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap space-more-demostudio~storefront" "clock settle"
+drive_desktop spaces-rename 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key F2" "clock settle"
+drive_desktop spaces-new 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+T" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+N" "clock settle" "clock +1000" "clock data"
 ls "$OUT" | wc -l

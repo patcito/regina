@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, BackendError, BackendEvent, Op, TermStream};
+use crate::backend::{Backend, BackendError, BackendEvent, NewIn, Op, TermStream};
+use crate::layout::{self, Op as LayoutOp};
 use crate::mock::{self, MockBackend};
 use crate::model::{
     AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, Transport, relative_time,
@@ -41,6 +42,9 @@ pub struct HomeView {
     /// The newest notification, and its sequence number (0: none yet).
     pub alert: Option<Alert>,
     pub alert_seq: u64,
+    /// A message about the spaces and tabs (a failed save), numbered like the alert.
+    pub note: String,
+    pub note_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +68,12 @@ pub struct WorkspaceSection {
     pub status: Status,
     pub count: usize,
     pub rows: Vec<SessionRow>,
+    /// The document space this section is (`""`: a plain folder group), and where it can move.
+    pub space: String,
+    /// Its place among the document's spaces (1 = first; 0 when not one).
+    pub pos: usize,
+    pub can_up: bool,
+    pub can_down: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +150,40 @@ pub struct TerminalView {
     /// A request to the core is in flight: `Attaching…`, `Closing…`, `Renaming…`,
     /// or a failure's reason (the terminal screen shows it under the header).
     pub pending: String,
+    /// The id of the document space the terminal is in (`""`: none), and that space's tabs.
+    pub space: String,
+    pub tabs: Vec<TabView>,
+    /// Where Tab Next/Previous and Space Next/Previous go (a terminal key; `""` when nowhere), wrapping around.
+    pub tab_prev: String,
+    pub tab_next: String,
+    pub space_prev: String,
+    pub space_next: String,
+}
+
+/// A space of the workspace document, as the tab bar and the lists show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceView {
+    pub id: String,
+    pub name: String,
+    pub folder: String,
+    pub tabs: Vec<TabView>,
+}
+
+/// A tab with a live terminal, or a terminal no tab holds (`loose`, with no id).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabView {
+    pub id: String,
+    pub label: String,
+    /// The name the person gave it (`""`: it is called by its number).
+    pub name: String,
+    /// `host~terminal` of the one a click opens (the tab's first).
+    pub key: String,
+    pub terminals: Vec<String>,
+    pub loose: bool,
+    /// Its place in the space's document (1 = first; 0 for a loose terminal) and where it can move.
+    pub pos: usize,
+    pub can_left: bool,
+    pub can_right: bool,
 }
 
 /// One card of the switcher.
@@ -319,6 +363,9 @@ pub struct AppCore {
     logs: VecDeque<String>,
     alert: Option<Alert>,
     alert_seq: u64,
+    /// What the person should be told about the workspace document (a write that failed), and its sequence number.
+    note: String,
+    note_seq: u64,
     attached: BTreeMap<String, bool>,
     /// Requests sent to the core and not answered yet, by terminal key.
     pending_attach: BTreeSet<String>,
@@ -366,6 +413,8 @@ impl AppCore {
             logs: VecDeque::new(),
             alert: None,
             alert_seq: 0,
+            note: String::new(),
+            note_seq: 0,
             attached: BTreeMap::new(),
             pending_attach: BTreeSet::new(),
             pending_close: BTreeSet::new(),
@@ -808,6 +857,7 @@ impl AppCore {
             }
         }
         let events = self.backend_mut().poll(now);
+        self.gather_notes();
         for e in events {
             match e {
                 BackendEvent::Log { host, line } => self.log(format!("{host}: {line}")),
@@ -1019,6 +1069,8 @@ impl AppCore {
             active_name: self.config(&active).map(|h| h.name).unwrap_or_default(),
             alert: self.alert.clone(),
             alert_seq: self.alert_seq,
+            note: self.note.clone(),
+            note_seq: self.note_seq,
             ..Default::default()
         };
         for h in self.ordered_hosts(&active) {
@@ -1036,6 +1088,7 @@ impl AppCore {
                 demo: Self::is_demo_host(&h.id),
                 workspaces: vec![],
             };
+            let in_doc: Vec<String> = self.backend().layout(&h.id).filter(|l| l.loaded).map(|l| l.doc.spaces.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
             for w in self.backend().workspaces(&h.id) {
                 let wkey = format!("{}{}{}", h.id, crate::model::KEY_SEP, w.id);
                 let all_rows: Vec<SessionRow> = w.terminals.iter().map(|t| self.row(&h, &w.name, t, clock)).collect();
@@ -1063,6 +1116,10 @@ impl AppCore {
                     status: w.status(),
                     count: rows.len(),
                     rows,
+                    space: if in_doc.contains(&w.id) { w.id.clone() } else { String::new() },
+                    pos: in_doc.iter().position(|d| d == &w.id).map_or(0, |i| i + 1),
+                    can_up: in_doc.iter().position(|d| d == &w.id).is_some_and(|i| i > 0),
+                    can_down: in_doc.iter().position(|d| d == &w.id).is_some_and(|i| i + 1 < in_doc.len()),
                 });
             }
             let filtering = !needle.is_empty() || !statuses.is_empty();
@@ -1111,6 +1168,36 @@ impl AppCore {
     }
 
     pub fn terminal(&self, key_text: &str) -> TerminalView {
+        let mut v = self.terminal_base(key_text);
+        if let Some(key) = TerminalKey::decode(key_text) {
+            let all = self.spaces(&key.host);
+            if let Some(at) = all.iter().position(|s| s.tabs.iter().any(|t| t.terminals.iter().any(|k| k == key_text))) {
+                // The neighbours wrap: the key after the last one is the first.
+                let around = |keys: &[String], at: usize, by: isize| -> String {
+                    if keys.len() < 2 {
+                        return String::new();
+                    }
+                    keys[(at as isize + by).rem_euclid(keys.len() as isize) as usize].clone()
+                };
+                let tab_at = all[at].tabs.iter().position(|t| t.terminals.iter().any(|k| k == key_text)).unwrap_or(0);
+                let tab_keys: Vec<String> = all[at].tabs.iter().map(|t| t.key.clone()).collect();
+                v.tab_prev = around(&tab_keys, tab_at, -1);
+                v.tab_next = around(&tab_keys, tab_at, 1);
+                let live: Vec<usize> = (0..all.len()).filter(|i| !all[*i].tabs.is_empty()).collect();
+                let space_keys: Vec<String> = live.iter().map(|i| all[*i].tabs[0].key.clone()).collect();
+                if let Some(here) = live.iter().position(|i| *i == at) {
+                    v.space_prev = around(&space_keys, here, -1);
+                    v.space_next = around(&space_keys, here, 1);
+                }
+                let s = &all[at];
+                v.space = s.id.clone();
+                v.tabs = s.tabs.clone();
+            }
+        }
+        v
+    }
+
+    fn terminal_base(&self, key_text: &str) -> TerminalView {
         let missing = |key: &str| TerminalView {
             key: key.to_string(),
             exists: false,
@@ -1126,6 +1213,12 @@ impl AppCore {
             screen: Screen::default(),
             echo_channel: false,
             pending: String::new(),
+            space: String::new(),
+            tabs: Vec::new(),
+            tab_prev: String::new(),
+            tab_next: String::new(),
+            space_prev: String::new(),
+            space_next: String::new(),
         };
         let Some(key) = TerminalKey::decode(key_text) else { return missing(key_text) };
         let state = self.backend().state(&key.host);
@@ -1150,6 +1243,12 @@ impl AppCore {
                 screen: self.backend().screen(&key).unwrap_or_default(),
                 echo_channel: *self.attached.get(key_text).unwrap_or(&false),
                 pending,
+                space: String::new(),
+                tabs: Vec::new(),
+                tab_prev: String::new(),
+                tab_next: String::new(),
+                space_prev: String::new(),
+                space_next: String::new(),
             },
             None => {
                 // Not in the list. A host that is away (reconnecting, a lost
@@ -1173,6 +1272,12 @@ impl AppCore {
                             screen: self.backend().screen(&key).unwrap_or_default(),
                             echo_channel: *self.attached.get(key_text).unwrap_or(&false),
                             pending,
+                            space: String::new(),
+                            tabs: Vec::new(),
+                            tab_prev: String::new(),
+                            tab_next: String::new(),
+                            space_prev: String::new(),
+                            space_next: String::new(),
                         };
                     }
                 }
@@ -1368,6 +1473,16 @@ impl AppCore {
 
     pub fn close_terminal(&mut self, key_text: &str) -> Result<(), BackendError> {
         let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
+        // A tab that held only this terminal goes with it, unless it is its space's last (the
+        // space stays, empty, as it did before spaces had tabs).
+        let emptied = self.backend().layout(&key.host).filter(|l| l.loaded).and_then(|l| {
+            let s = l.doc.spaces.iter().find(|s| s.tabs.len() > 1 && s.tabs.iter().any(|t| t.terminals() == [key.terminal.clone()]))?;
+            let t = s.tabs.iter().find(|t| t.terminals() == [key.terminal.clone()])?;
+            Some(LayoutOp::CloseTab { space: s.id.clone(), tab: t.id.clone() })
+        });
+        if let Some(op) = emptied {
+            let _ = self.backend_mut().layout_edit(&key.host, vec![op]);
+        }
         self.detach(key_text);
         self.backend_mut().close_terminal(&key)?;
         self.pending_close.insert(key_text.to_string());
@@ -1388,8 +1503,163 @@ impl AppCore {
         if self.pending_create.contains(&ws) {
             return Ok(());
         }
+        // A space the document has: the shell becomes a tab of it, so the desktop shows it too.
+        if self.backend().layout(host).is_some_and(|l| l.loaded && l.doc.space(&ws).is_some()) {
+            let folder = self.backend().workspaces(host).into_iter().find(|w| w.id == ws).map(|w| w.cwd).unwrap_or_default();
+            let plan = NewIn::Tab { space: ws.clone(), tab: layout::fresh_id("tb"), pane: layout::fresh_id("p"), name: String::new(), folder, at: None };
+            return self.create_plan(host, plan, now);
+        }
         self.backend_mut().create_terminal(host, &ws, now)?;
         self.pending_create.insert(ws);
+        Ok(())
+    }
+
+    /// The host's spaces with their tabs, from its workspace document: only spaces the
+    /// document has, and per space the tabs that still have a live terminal, then the
+    /// terminals no tab holds (made by the phone) one each. Empty while the document is
+    /// not read (or the host has none): the lists then show plain workspaces.
+    pub fn spaces(&self, host: &str) -> Vec<SpaceView> {
+        let Some(state) = self.backend().layout(host).filter(|l| l.loaded) else { return Vec::new() };
+        let workspaces = self.backend().workspaces(host);
+        let live: BTreeSet<&str> = workspaces.iter().flat_map(|w| w.terminals.iter().map(|t| t.id.as_str())).collect();
+        let key = |t: &str| TerminalKey::new(host, t).encode();
+        let mut out = Vec::new();
+        for w in &workspaces {
+            let Some(space) = state.doc.space(&w.id) else { continue };
+            let mut tabs = Vec::new();
+            let mut held: BTreeSet<String> = BTreeSet::new();
+            for (i, tab) in space.tabs.iter().enumerate() {
+                let all = tab.terminals();
+                held.extend(all.iter().cloned());
+                let terminals: Vec<String> = all.iter().filter(|t| live.contains(t.as_str())).map(|t| key(t)).collect();
+                if terminals.is_empty() {
+                    continue;
+                }
+                tabs.push(TabView {
+                    id: tab.id.clone(),
+                    label: tab.label(i),
+                    name: tab.name.trim().to_string(),
+                    key: terminals[0].clone(),
+                    terminals,
+                    loose: false,
+                    pos: i + 1,
+                    can_left: i > 0,
+                    can_right: i + 1 < space.tabs.len(),
+                });
+            }
+            for t in &w.terminals {
+                if !held.contains(&t.id) {
+                    tabs.push(TabView { id: String::new(), label: t.display_title(), name: String::new(), key: key(&t.id), terminals: vec![key(&t.id)], loose: true, pos: 0, can_left: false, can_right: false });
+                }
+            }
+            out.push(SpaceView { id: space.id.clone(), name: w.name.clone(), folder: w.cwd.clone(), tabs });
+        }
+        out
+    }
+
+    fn gather_notes(&mut self) {
+        for h in self.all_configs() {
+            let e = self.backend_mut().take_layout_error(&h.id);
+            if !e.is_empty() {
+                self.note = e;
+                self.note_seq += 1;
+            }
+        }
+    }
+
+    /// One edit of the spaces and tabs, as a command or a menu asks for it. `op` is
+    /// `space.new`, `space.rename`, `space.close`, `space.move`, `tab.new`, `tab.rename`,
+    /// `tab.close` or `tab.move`; `space` and `tab` are document ids (`tab` empty: a
+    /// terminal of the space no tab holds, then `arg` of `tab.close` is its key); `arg` is
+    /// a name, or the position (1 = first) of a move.
+    pub fn workspace_op(&mut self, op: &str, host: &str, space: &str, tab: &str, arg: &str) -> Result<(), BackendError> {
+        let now = self.now;
+        let state = self.backend().layout(host).filter(|l| l.loaded);
+        let unread = || BackendError::Refused("This host's layout is not loaded yet.".into());
+        match op {
+            "space.new" => {
+                let plan = NewIn::Space {
+                    space: layout::fresh_id("sp"),
+                    tab: layout::fresh_id("tb"),
+                    pane: layout::fresh_id("p"),
+                    name: arg.trim().to_string(),
+                    folder: self.backend().server_info(host).map(|i| i.home).unwrap_or_default(),
+                };
+                if state.is_none() {
+                    return self.new_terminal(host, "");
+                }
+                self.create_plan(host, plan, now)
+            }
+            "tab.new" => {
+                let Some(state) = state else { return self.new_terminal(host, "") };
+                let space = if state.doc.space(space).is_some() { space.to_string() } else { state.doc.spaces.first().map(|s| s.id.clone()).ok_or_else(|| BackendError::NotFound("a space".into()))? };
+                let folder = self.backend().workspaces(host).into_iter().find(|w| w.id == space).map(|w| w.cwd).unwrap_or_default();
+                let plan = NewIn::Tab {
+                    space,
+                    tab: layout::fresh_id("tb"),
+                    pane: layout::fresh_id("p"),
+                    name: arg.trim().to_string(),
+                    folder,
+                    at: None,
+                };
+                self.create_plan(host, plan, now)
+            }
+            "space.rename" => {
+                state.ok_or_else(unread)?;
+                self.backend_mut().layout_edit(host, vec![LayoutOp::RenameSpace { id: space.into(), name: arg.into() }])
+            }
+            "tab.rename" => {
+                state.ok_or_else(unread)?;
+                self.backend_mut().layout_edit(host, vec![LayoutOp::RenameTab { space: space.into(), tab: tab.into(), name: arg.into() }])
+            }
+            "space.move" => {
+                state.ok_or_else(unread)?;
+                let to = arg.trim().parse::<usize>().unwrap_or(1).max(1) - 1;
+                self.backend_mut().layout_edit(host, vec![LayoutOp::MoveSpace { id: space.into(), to }])
+            }
+            "tab.move" => {
+                state.ok_or_else(unread)?;
+                let to = arg.trim().parse::<usize>().unwrap_or(1).max(1) - 1;
+                self.backend_mut().layout_edit(host, vec![LayoutOp::MoveTab { space: space.into(), tab: tab.into(), to }])
+            }
+            "space.close" => {
+                let keys: Vec<String> = self.spaces(host).into_iter().filter(|s| s.id == space).flat_map(|s| s.tabs.into_iter().flat_map(|t| t.terminals)).collect();
+                if state.is_some() {
+                    self.backend_mut().layout_edit(host, vec![LayoutOp::CloseSpace { id: space.into() }])?;
+                }
+                for k in keys {
+                    self.close_terminal(&k)?;
+                }
+                Ok(())
+            }
+            "tab.close" => {
+                let keys: Vec<String> = self
+                    .spaces(host)
+                    .into_iter()
+                    .filter(|s| s.id == space)
+                    .flat_map(|s| s.tabs.into_iter().filter(|t| (tab.is_empty() && t.loose && t.key == arg) || (!tab.is_empty() && t.id == tab)).flat_map(|t| t.terminals))
+                    .collect();
+                if state.is_some() && !tab.is_empty() {
+                    self.backend_mut().layout_edit(host, vec![LayoutOp::CloseTab { space: space.into(), tab: tab.into() }])?;
+                }
+                for k in keys {
+                    self.close_terminal(&k)?;
+                }
+                Ok(())
+            }
+            other => Err(BackendError::Unsupported(format!("no workspace command {other}"))),
+        }
+    }
+
+    fn create_plan(&mut self, host: &str, plan: NewIn, now: f64) -> Result<(), BackendError> {
+        let key = match &plan {
+            NewIn::Space { space, .. } | NewIn::Tab { space, .. } => space.clone(),
+        };
+        if matches!(plan, NewIn::Tab { .. }) && self.pending_create.contains(&key) {
+            return Ok(());
+        }
+        self.backend_mut().create_in(host, plan, now)?;
+        self.pending_create.insert(key);
         Ok(())
     }
 
@@ -1426,6 +1696,102 @@ mod tests {
 
     fn logged(app: &AppCore, needle: &str) -> bool {
         app.logs().iter().any(|l| l.contains(needle))
+    }
+
+    fn demo_app() -> AppCore {
+        let mut a = app();
+        a.set_demo(true);
+        for ms in [1_000.0, 4_000.0, 8_000.0] {
+            a.tick(ms);
+        }
+        a
+    }
+
+    #[test]
+    fn a_hosts_spaces_come_from_its_document_with_a_tab_per_live_terminal() {
+        let a = demo_app();
+        let spaces = a.spaces("demostudio");
+        assert!(!spaces.is_empty());
+        for s in &spaces {
+            assert!(!s.tabs.is_empty(), "{s:?}");
+            for (i, t) in s.tabs.iter().enumerate() {
+                assert!(t.key.starts_with("demostudio~"));
+                assert_eq!(t.terminals.first(), Some(&t.key));
+                assert_eq!((t.pos, t.can_left, t.can_right), (i + 1, i > 0, i + 1 < s.tabs.len()));
+            }
+        }
+        // The open terminal knows its space, its tabs and where the next tab is.
+        let first = &spaces[0];
+        let v = a.terminal(&first.tabs[0].key);
+        assert_eq!(v.space, first.id);
+        assert_eq!(v.tabs.len(), first.tabs.len());
+        if first.tabs.len() > 1 {
+            assert_eq!(v.tab_next, first.tabs[1].key);
+            assert_eq!(v.tab_prev, first.tabs.last().unwrap().key, "wraps around");
+        }
+        // A host without a document has none.
+        assert!(a.spaces("nobody").is_empty());
+    }
+
+    #[test]
+    fn a_new_space_and_a_new_tab_are_added_to_the_document_with_their_terminal() {
+        let mut a = demo_app();
+        let before = a.spaces("demostudio").len();
+        a.workspace_op("space.new", "demostudio", "", "", "work").unwrap();
+        a.tick(9_000.0);
+        let spaces = a.spaces("demostudio");
+        assert_eq!(spaces.len(), before + 1);
+        let made = spaces.last().unwrap();
+        assert_eq!(made.name, "work");
+        assert_eq!(made.tabs.len(), 1);
+        assert_eq!(a.created(), made.tabs[0].key, "the terminal the screen opens");
+        a.workspace_op("tab.new", "demostudio", &made.id, "", "logs").unwrap();
+        a.tick(10_000.0);
+        let made = a.spaces("demostudio").pop().unwrap();
+        assert_eq!(made.tabs.len(), 2);
+        assert_eq!(made.tabs[1].label, "logs");
+    }
+
+    #[test]
+    fn rename_move_and_close_edit_the_document_and_closing_ends_the_terminals() {
+        let mut a = demo_app();
+        a.workspace_op("space.new", "demostudio", "", "", "").unwrap();
+        a.tick(9_000.0);
+        a.workspace_op("tab.new", "demostudio", &a.spaces("demostudio").last().unwrap().id, "", "").unwrap();
+        a.tick(10_000.0);
+        let s = a.spaces("demostudio").pop().unwrap();
+        let (first, second) = (s.tabs[0].clone(), s.tabs[1].clone());
+        a.workspace_op("tab.rename", "demostudio", &s.id, &first.id, " build ").unwrap();
+        a.workspace_op("tab.move", "demostudio", &s.id, &second.id, "1").unwrap();
+        let s = a.spaces("demostudio").pop().unwrap();
+        assert_eq!(s.tabs[1].label, "build");
+        assert_eq!(s.tabs[0].id, second.id);
+        // Closing a tab ends its terminal and drops it from the document.
+        a.workspace_op("tab.close", "demostudio", &s.id, &first.id, "").unwrap();
+        a.tick(11_000.0);
+        let s = a.spaces("demostudio").pop().unwrap();
+        assert_eq!(s.tabs.len(), 1);
+        assert!(!a.terminal_keys("demostudio").contains(&first.key));
+        // Closing the space ends what is left.
+        a.workspace_op("space.close", "demostudio", &s.id, "", "").unwrap();
+        a.tick(12_000.0);
+        assert!(a.spaces("demostudio").iter().all(|x| x.id != s.id));
+        assert!(!a.terminal_keys("demostudio").contains(&s.tabs[0].key));
+    }
+
+    #[test]
+    fn a_loose_terminal_is_its_own_tab_and_closing_the_last_terminal_of_a_tab_drops_the_tab() {
+        let mut a = demo_app();
+        let s = a.spaces("demostudio").remove(0);
+        a.workspace_op("tab.new", "demostudio", &s.id, "", "").unwrap();
+        a.tick(9_000.0);
+        let s = a.spaces("demostudio").remove(0);
+        let added = s.tabs.last().unwrap().clone();
+        let n = s.tabs.len();
+        // The phone's close button closes the terminal; its tab goes with it (the space has others).
+        a.close_terminal(&added.key).unwrap();
+        a.tick(10_000.0);
+        assert_eq!(a.spaces("demostudio").remove(0).tabs.len(), n - 1);
     }
 
     // One damaged entry (a port that is not a number) drops only itself.

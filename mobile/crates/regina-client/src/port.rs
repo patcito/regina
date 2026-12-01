@@ -52,6 +52,7 @@ pub enum Request {
     Create {
         cwd: Option<String>,
         space: Option<String>,
+        tab: Option<String>,
         cols: u16,
         rows: u16,
     },
@@ -65,6 +66,17 @@ pub enum Request {
     Complete {
         terminal: String,
         word: String,
+    },
+    /// Reads a core document; answered with `{"value":..,"version":n}` as JSON text.
+    DocGet {
+        name: String,
+    },
+    /// Writes it against `version`; answered `{"version":n}`, or `{"conflict":true,"value":..,"version":n}`
+    /// with what the core holds when someone wrote first. `value` is JSON text.
+    DocSet {
+        name: String,
+        version: u64,
+        value: String,
     },
 }
 
@@ -333,8 +345,8 @@ impl Network {
                     }
                 })
             }
-            Request::Create { cwd, space, cols, rows } => Box::new(move || {
-                let spec = NewTerminal { argv: Vec::new(), cwd, cols, rows, space };
+            Request::Create { cwd, space, tab, cols, rows } => Box::new(move || {
+                let spec = NewTerminal { argv: Vec::new(), cwd, cols, rows, space, tab };
                 reply(client.create_terminal(spec));
             }),
             Request::Close { terminal } => {
@@ -343,6 +355,23 @@ impl Network {
             Request::Rename { terminal, name } => Box::new(move || {
                 let r = client.call("terminal.rename", serde_json::json!({"terminal": terminal, "name": name}));
                 reply(r.map(|_| String::new()))
+            }),
+            Request::DocGet { name } => Box::new(move || {
+                let r = client.call("doc.get", serde_json::json!({"name": name}));
+                reply(r.map(|v| serde_json::json!({"value": v["value"], "version": v["version"]}).to_string()))
+            }),
+            Request::DocSet { name, version, value } => Box::new(move || {
+                let parsed: serde_json::Value = serde_json::from_str(&value).unwrap_or(serde_json::Value::Null);
+                match client.call("doc.set", serde_json::json!({"name": name, "version": version, "value": parsed})) {
+                    Ok(v) => reply(Ok(serde_json::json!({"version": v["version"]}).to_string())),
+                    Err(e) if matches!(&e.kind, ErrorKind::Rpc(k) if k == "conflict") => {
+                        match client.call("doc.get", serde_json::json!({"name": name})) {
+                            Ok(v) => reply(Ok(serde_json::json!({"conflict": true, "value": v["value"], "version": v["version"]}).to_string())),
+                            Err(e) => reply(Err(e)),
+                        }
+                    }
+                    Err(e) => reply(Err(e)),
+                }
             }),
             Request::Complete { terminal, word } => Box::new(move || {
                 let r = client.complete(&terminal, &word).map(|c| {

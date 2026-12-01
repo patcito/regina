@@ -50,7 +50,7 @@ mod shapes {
 }
 use shapes::{
     About, Card, Check, Choice, ContractValue, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    Pairing, Reply, Row, Section, Span, Switcher, Term, TermFrame, Theme,
+    Pairing, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -176,6 +176,7 @@ fn lines(screen: &Screen, theme: &themes::TerminalTheme, last: usize) -> Vec<Lin
 
 fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term {
     let v = core.terminal(key);
+    let key = key.to_string();
     let shown = v.screen.lines.len().min(200);
     let offset = v.screen.lines.len() - shown;
     let (cursor_col, cursor_row) = match v.screen.cursor {
@@ -203,6 +204,26 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         cursor_row,
         lines: lines(&v.screen, theme, shown),
         pending: v.pending,
+        space: v.space,
+        tabs: v
+            .tabs
+            .into_iter()
+            .map(|t| TabItem {
+                active: t.terminals.iter().any(|k| k == &key),
+                id: t.id,
+                label: t.label,
+                name: t.name,
+                key: t.key,
+                loose: t.loose,
+                pos: t.pos as f64,
+                can_left: t.can_left,
+                can_right: t.can_right,
+            })
+            .collect(),
+        tab_prev: v.tab_prev,
+        tab_next: v.tab_next,
+        space_prev: v.space_prev,
+        space_next: v.space_next,
     }
 }
 
@@ -264,6 +285,12 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 cursor_row: r as f64,
                 lines: lines(&screen, &theme, screen.lines.len()),
                 pending: String::new(),
+                space: String::new(),
+                tabs: vec![],
+                tab_prev: String::new(),
+                tab_next: String::new(),
+                space_prev: String::new(),
+                space_next: String::new(),
             }
             .to_value()
         }
@@ -370,6 +397,8 @@ fn placeholder(source: &str) -> Option<Value> {
             alert_body: String::new(),
             alert_url: String::new(),
             created: String::new(),
+            note: String::new(),
+            note_seq: 0.0,
         }
         .to_value(),
         "hosts" | "diagnostics" | "logs" => Value::list(vec![]),
@@ -394,6 +423,12 @@ fn placeholder(source: &str) -> Option<Value> {
             cursor_row: -1.0,
             lines: vec![],
             pending: String::new(),
+            space: String::new(),
+            tabs: vec![],
+            tab_prev: String::new(),
+            tab_next: String::new(),
+            space_prev: String::new(),
+            space_next: String::new(),
         }
         .to_value(),
         "switcher" => Switcher { host: String::new(), host_name: String::new(), hosts: vec![], cards: vec![] }.to_value(),
@@ -454,6 +489,10 @@ impl Regina {
                                     status: w.status.label().into(),
                                     status_symbol: format!("symbol:icon.status-{}", w.status.id()),
                                     count: w.count as f64,
+                                    space: w.space,
+                                    pos: w.pos as f64,
+                                    can_up: w.can_up,
+                                    can_down: w.can_down,
                                     rows: w
                                         .rows
                                         .into_iter()
@@ -489,6 +528,8 @@ impl Regina {
                     alert_title: alert.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
                     alert_body: alert.as_ref().map(|a| a.body.clone()).unwrap_or_default(),
                     alert_url: alert.map(|a| a.url).unwrap_or_default(),
+                    note: v.note,
+                    note_seq: v.note_seq as f64,
                     created: core.created().to_string(),
                 }
                 .to_value()
@@ -672,6 +713,14 @@ impl Regina {
                         terminal::detach(&key);
                         ok(key)
                     }
+                    Err(e) => refused(e),
+                }
+            }
+            "workspaceDo" => {
+                core.set_demo(flag(args, 5));
+                match core.workspace_op(&text(args, 0), &text(args, 1), &text(args, 2), &text(args, 3), &text(args, 4)) {
+                    // A new space or tab answers with its terminal later, as `AppCore::created`.
+                    Ok(()) => ok(""),
                     Err(e) => refused(e),
                 }
             }

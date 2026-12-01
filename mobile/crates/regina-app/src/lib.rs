@@ -9,6 +9,8 @@ pub mod keymap;
 pub mod settings_file;
 pub mod core;
 pub mod keys;
+pub mod layout;
+pub mod layout_sync;
 pub mod legacy;
 pub mod mock;
 pub mod model;
@@ -18,6 +20,6 @@ pub mod screen;
 pub mod settings;
 pub mod themes;
 
-pub use backend::{Attached, Backend, BackendError, BackendEvent, Op, ServerInfo, TermStream};
+pub use backend::{Attached, Backend, BackendError, BackendEvent, LayoutState, NewIn, Op, ServerInfo, TermStream};
 pub use core::{AppCore, ImportReport, LegacyHost};
 pub use model::{AppKind, ConnectionState, HostConfig, Status, TerminalKey};

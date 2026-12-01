@@ -143,12 +143,21 @@ pub const READY: &[&str] = &[
     "app.reset",
     "terminal.copy",
     "terminal.paste",
-    // A terminal is one route for now: a new tab or space is a new session on
-    // the active host, closing a tab or pane closes the open terminal.
-    "tab.new",
-    "space.new",
-    "tab.close",
+    // Spaces and tabs (the host's herdr-app document). A pane is a terminal for now (splits come
+    // with the pane tree): closing one closes the open terminal.
     "pane.close",
+    "space.new",
+    "space.close",
+    "space.rename",
+    "space.select",
+    "space.next",
+    "space.prev",
+    "tab.new",
+    "tab.close",
+    "tab.rename",
+    "tab.select",
+    "tab.next",
+    "tab.prev",
 ];
 
 /// Whether the Exact app runs `name` yet.

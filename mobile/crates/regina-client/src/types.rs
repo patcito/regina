@@ -407,6 +407,8 @@ pub struct NewTerminal {
     pub rows: u16,
     /// The desktop workspace to put it in (`herdr.space`).
     pub space: Option<String>,
+    /// The tab of that workspace it opens in (`herdr.tab`).
+    pub tab: Option<String>,
 }
 
 /// `terminal.complete`: what the shell's filename completion would offer.

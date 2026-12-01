@@ -15,7 +15,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo, TermStream};
+use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, LayoutState, NewIn, ServerInfo, TermStream};
+use crate::layout::{Document, Op as LayoutOp, Space, Tab};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, Terminal, TerminalKey, Transport, Workspace};
 use crate::screen::{Run, Screen};
 
@@ -121,6 +122,8 @@ struct MockHost {
     since: f64,
     workspaces: Vec<(String, String, String)>, // id, name, cwd
     terminals: Vec<(String, MockTerminal)>,    // workspace id, terminal
+    /// The workspace document: a space per workspace, a tab per terminal.
+    doc: Document,
     built: bool,
     attached: Vec<String>,
     seq: u64,
@@ -431,6 +434,25 @@ impl MockBackend {
         };
         h.workspaces = ws.into_iter().map(|(i, n, c)| (i.to_string(), n.to_string(), c)).collect();
         h.terminals = ts.into_iter().map(|(w, t)| (w.to_string(), t)).collect();
+        h.doc = Document {
+            spaces: h
+                .workspaces
+                .iter()
+                .map(|(id, name, cwd)| Space {
+                    id: id.clone(),
+                    name: name.clone(),
+                    folder: cwd.clone(),
+                    tabs: h
+                        .terminals
+                        .iter()
+                        .filter(|(w, _)| w == id)
+                        .map(|(_, t)| Tab::new(&format!("tb{id}-{}", t.term.id), &format!("p{id}-{}", t.term.id), &t.term.id))
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
     }
 
     fn terminal_mut(&mut self, key: &TerminalKey) -> Result<&mut MockTerminal, BackendError> {
@@ -552,6 +574,7 @@ impl Backend for MockBackend {
             since: now,
             workspaces: vec![],
             terminals: vec![],
+            doc: Document::default(),
             built: false,
             attached: vec![],
             seq: 0,
@@ -587,11 +610,14 @@ impl Backend for MockBackend {
         if !h.state.is_connected() {
             return vec![];
         }
-        h.workspaces
-            .iter()
+        // Like a real core: the document's spaces in its order, under the name it gives them.
+        let mut order: Vec<&(String, String, String)> = h.workspaces.iter().collect();
+        order.sort_by_key(|(id, _, _)| h.doc.spaces.iter().position(|s| &s.id == id).unwrap_or(usize::MAX));
+        order
+            .into_iter()
             .map(|(id, name, cwd)| Workspace {
                 id: id.clone(),
-                name: name.clone(),
+                name: h.doc.space(id).map(|s| s.name.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| name.clone()),
                 cwd: cwd.clone(),
                 terminals: h.terminals.iter().filter(|(w, _)| w == id).map(|(_, t)| t.term.clone()).collect(),
             })
@@ -712,6 +738,64 @@ impl Backend for MockBackend {
         ));
         self.events.push(BackendEvent::Topology { host: host.into() });
         self.events.push(BackendEvent::Created { host: host.into(), workspace: workspace.into(), key: TerminalKey::new(host, tid) });
+        Ok(())
+    }
+
+    fn layout(&self, host: &str) -> Option<LayoutState> {
+        let h = self.hosts.get(host).filter(|h| h.state.is_connected())?;
+        Some(LayoutState { doc: h.doc.clone(), loaded: true, problem: String::new() })
+    }
+
+    fn layout_edit(&mut self, host: &str, ops: Vec<LayoutOp>) -> Result<(), BackendError> {
+        let h = self.hosts.get_mut(host).ok_or_else(|| BackendError::NotConnected(host.into()))?;
+        for op in &ops {
+            h.doc.apply(op);
+            if let LayoutOp::CloseSpace { id } = op {
+                h.workspaces.retain(|(w, _, _)| w != id);
+            }
+        }
+        self.events.push(BackendEvent::Topology { host: host.into() });
+        Ok(())
+    }
+
+    fn create_in(&mut self, host: &str, plan: NewIn, now_ms: f64) -> Result<(), BackendError> {
+        let (space, ops) = {
+            let h = self.hosts.get_mut(host).ok_or_else(|| BackendError::NotConnected(host.into()))?;
+            if !h.state.is_connected() {
+                return Err(BackendError::NotConnected(host.into()));
+            }
+            match &plan {
+                NewIn::Space { space, name, folder, .. } => {
+                    let cwd = if folder.is_empty() { HOME.to_string() } else { folder.clone() };
+                    let label = if name.trim().is_empty() { "Space".to_string() } else { name.trim().to_string() };
+                    h.workspaces.push((space.clone(), label, cwd));
+                }
+                NewIn::Tab { space, .. } if !h.workspaces.iter().any(|(w, _, _)| w == space) => {
+                    return Err(BackendError::NotFound(format!("space {space}")));
+                }
+                NewIn::Tab { .. } => {}
+            }
+            let space = match &plan {
+                NewIn::Space { space, .. } | NewIn::Tab { space, .. } => space.clone(),
+            };
+            (space, plan)
+        };
+        self.create_terminal(host, &space, now_ms)?;
+        // The terminal just made is the last one of that workspace.
+        let tid = self.hosts[host].terminals.iter().rev().find(|(w, _)| *w == space).map(|(_, t)| t.term.id.clone()).unwrap_or_default();
+        let op = match ops {
+            NewIn::Space { space, tab, pane, name, folder } => {
+                LayoutOp::AddSpace { space: Space { id: space, name, folder, tabs: vec![Tab::new(&tab, &pane, &tid)], ..Default::default() } }
+            }
+            NewIn::Tab { space, tab, pane, name, at, .. } => {
+                let mut t = Tab::new(&tab, &pane, &tid);
+                if !name.trim().is_empty() {
+                    t.set_name(&name);
+                }
+                LayoutOp::AddTab { space, tab: t, at }
+            }
+        };
+        self.hosts.get_mut(host).expect("checked").doc.apply(&op);
         Ok(())
     }
 
