@@ -55,6 +55,19 @@ fi
 
 [ "$(git -C "$DEST" rev-parse HEAD)" = "$PIN" ] || die "checkout is not at $PIN"
 
+# Regina's patches to the SDK (mobile/patches/exact/*.patch: the macOS app built
+# on Linux). The pin does not move: each patch is applied to the working tree
+# once, and a tree that has it already is left alone.
+for patch in "$ROOT"/mobile/patches/exact/*.patch; do
+  [ -e "$patch" ] || continue
+  if git -C "$DEST" apply --check --reverse "$patch" >/dev/null 2>&1; then
+    echo "exact sdk patch already applied: $(basename "$patch")"
+  else
+    git -C "$DEST" apply --whitespace=nowarn "$patch" || die "cannot apply $patch to $DEST (the SDK is not at the pin it was written for?)"
+    echo "exact sdk patched: $(basename "$patch")"
+  fi
+done
+
 run_bun() { # <dir> <args...>: bun in <dir>, under safewrap where the machine has it
   local dir="$1"; shift
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null; then

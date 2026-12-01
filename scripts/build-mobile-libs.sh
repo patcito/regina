@@ -20,6 +20,8 @@
 #   android-x86_64   x86_64-linux-android      x86_64-linux-android   (emulator)
 #   ios-arm64        aarch64-ios               aarch64-apple-ios
 #   ios-sim-arm64    aarch64-ios-simulator     aarch64-apple-ios-sim
+#   macos-arm64      aarch64-macos             aarch64-apple-darwin   (Apple silicon)
+#   macos-x86_64     x86_64-macos              x86_64-apple-darwin    (Intel)
 #
 # Output per target: lib/libghostty-vt.a (the static library the app links),
 # lib/libghostty-vt.*.dylib|so (for a host-side smoke test only), include/ghostty
@@ -42,6 +44,16 @@
 # and builds with the small patch in mobile/patches/. Without an SDK the iOS
 # targets are reported BLOCKED, naming what is missing; they are never faked.
 #
+# macOS: no Apple SDK, no patch, no NDK. Zig 0.16 cross-compiles
+# libghostty-vt for aarch64-macos / x86_64-macos on any host, so the macos
+# targets are never BLOCKED, never read GHOSTTY_APPLE_SDK and never stage the
+# SDK; the archive is checked to be Mach-O for that architecture with
+# LC_BUILD_VERSION platform macos. A macOS slice builds from a SECOND, pristine
+# copy of the sources (mobile/.build/ghostty-src-pristine, no patches): the iOS
+# cross-SDK patch makes ghostty's apple_sdk addPaths run on a non-Darwin host
+# for any Apple target, and a macOS build then stops with "unable to find
+# libSystem system library". iOS and Android keep the patched copy.
+#
 # Exit status: 0 when every requested target that can be built was built and
 # verified. A BLOCKED target is not a failure unless --strict is given.
 #
@@ -59,7 +71,7 @@ GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT/app/vendor/ghostty}"
 PATCH_DIR="$ROOT/mobile/patches"
 ANDROID_API="${ANDROID_API:-29}"
 
-TARGETS=(android-arm64 android-x86_64 ios-arm64 ios-sim-arm64)
+TARGETS=(android-arm64 android-x86_64 ios-arm64 ios-sim-arm64 macos-arm64 macos-x86_64)
 # `host` (this Linux machine) is not built by default: it only exists for the
 # VT smoke test in mobile/tests, which links libghostty-vt natively.
 REQUESTED=()
@@ -120,6 +132,8 @@ target_zig() {
     android-x86_64) echo "x86_64-linux-android" ;;
     ios-arm64) echo "aarch64-ios" ;;
     ios-sim-arm64) echo "aarch64-ios-simulator" ;;
+    macos-arm64) echo "aarch64-macos" ;;
+    macos-x86_64) echo "x86_64-macos" ;;
     host) case "$(uname -m)" in aarch64|arm64) echo "aarch64-linux-gnu" ;; *) echo "x86_64-linux-gnu" ;; esac ;;
     *) return 1 ;;
   esac
@@ -131,6 +145,8 @@ target_rust() {
     android-x86_64) echo "x86_64-linux-android" ;;
     ios-arm64) echo "aarch64-apple-ios" ;;
     ios-sim-arm64) echo "aarch64-apple-ios-sim" ;;
+    macos-arm64) echo "aarch64-apple-darwin" ;;
+    macos-x86_64) echo "x86_64-apple-darwin" ;;
     host) case "$(uname -m)" in aarch64|arm64) echo "aarch64-unknown-linux-gnu" ;; *) echo "x86_64-unknown-linux-gnu" ;; esac ;;
     *) return 1 ;;
   esac
@@ -140,6 +156,7 @@ target_kind() {
   case "$1" in
     android-*) echo android ;;
     ios-*) echo ios ;;
+    macos-*) echo macos ;;
     host) echo host ;;
     *) return 1 ;;
   esac
@@ -295,6 +312,8 @@ verify_archive() { # <target> <archive>
     android-x86_64) want_file="ELF 64-bit LSB relocatable, x86-64" ;;
     ios-arm64) want_file="Mach-O 64-bit arm64 object"; want_platform=ios ;;
     ios-sim-arm64) want_file="Mach-O 64-bit arm64 object"; want_platform=iossimulator ;;
+    macos-arm64) want_file="Mach-O 64-bit arm64 object"; want_platform=macos ;;
+    macos-x86_64) want_file="Mach-O 64-bit x86_64 object"; want_platform=macos ;;
     host) case "$(uname -m)" in aarch64|arm64) want_file="ELF 64-bit LSB relocatable, ARM aarch64" ;; *) want_file="ELF 64-bit LSB relocatable, x86-64" ;; esac ;;
   esac
   dir="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
@@ -323,10 +342,12 @@ verify_archive() { # <target> <archive>
 
 # Mach-O: the archive bundles Zig's compiler_rt, whose memset Zig emits as a
 # strong definition there (weak on ELF), next to ghostty's own strong memset
-# (src/quirks_memset.zig). A linker that loads every member, as the iOS app
-# link does, stops with "duplicate symbol: memset". Every symbol compiler_rt.o
-# shares with another member is weakened, the ELF semantics ghostty relies on,
-# so ghostty's definition wins.
+# (src/quirks_memset.zig). A linker that loads every member, as the iOS and
+# macOS app links do, stops with "duplicate symbol: memset". Every symbol
+# compiler_rt.o shares with another member is weakened, the ELF semantics
+# ghostty relies on, so ghostty's definition wins. Both Darwin targets need it:
+# a native aarch64-macos build of libghostty-vt.a has memset defined strongly by
+# compiler_rt.o and by libghostty-vt-static_zcu.o, exactly as iOS does.
 NM_TOOL="$(llvm_tool llvm-nm || true)"
 OBJCOPY_TOOL="$(llvm_tool llvm-objcopy || true)"
 
@@ -340,7 +361,7 @@ strong_defs() { # <object> -> its non-weak external definitions, one per line
 
 weaken_darwin_compiler_rt() { # <archive>
   local archive="$1" dir shared sym args=() f
-  [ -n "$NM_TOOL" ] && [ -n "$OBJCOPY_TOOL" ] || { echo "  FAIL: llvm-nm and llvm-objcopy are needed for the iOS archives"; return 1; }
+  [ -n "$NM_TOOL" ] && [ -n "$OBJCOPY_TOOL" ] || { echo "  FAIL: llvm-nm and llvm-objcopy are needed for the Darwin archives"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/weaken.XXXXXX")"
   (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; return 1; }
   if [ ! -f "$dir/compiler_rt.o" ]; then rm -rf -- "$dir"; return 0; fi
@@ -378,44 +399,77 @@ verify_no_duplicates() { # <archive>
 }
 
 verify_target() { # <target> <libdir>
-  local target="$1" libdir="$2" so desc
+  local target="$1" libdir="$2" kind arch so desc
+  kind="$(target_kind "$target")"
+  case "$target" in
+    macos-arm64) arch=arm64 ;;
+    macos-x86_64) arch=x86_64 ;;
+    *) arch="" ;;
+  esac
   verify_archive "$target" "$libdir/libghostty-vt.a" || return 1
   so="$libdir/libghostty-vt.so.0.1.0"
-  case "$target" in
-    android-*|host)
+  case "$kind" in
+    android|host)
       [ -f "$so" ] || return 0
       desc="$(file -b "$so")"
       echo "  shared: $desc"
-      case "$target" in
-        android-*) case "$desc" in *"for Android"*) ;; *) echo "  FAIL: $so is not an Android object"; return 1 ;; esac ;;
+      case "$kind" in
+        android) case "$desc" in *"for Android"*) ;; *) echo "  FAIL: $so is not an Android object"; return 1 ;; esac ;;
         host) case "$desc" in *"for Android"*) echo "  FAIL: $so is an Android object"; return 1 ;; esac ;;
       esac
       ;;
+    macos)
+      # The dylib only exists for a host-side smoke test; the app links the .a.
+      so="$libdir/libghostty-vt.0.1.0.dylib"
+      if [ -f "$so" ]; then
+        desc="$(file -b "$so")"
+        echo "  shared: $desc"
+        case "$desc" in
+          "Mach-O 64-bit $arch dynamically linked shared library"*) ;;
+          *) echo "  FAIL: $so is not a Mach-O $arch dylib"; return 1 ;;
+        esac
+      fi
+      ;;
   esac
-  if [ "${target#ios-}" != "$target" ]; then
+  if [ "$kind" = ios ] || [ "$kind" = macos ]; then
     verify_no_duplicates "$libdir/libghostty-vt.a" || return 1
-  fi
-  if [ "${target#ios-}" != "$target" ] && [ -n "$OBJDUMP_TOOL" ]; then
-    local one
-    one="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
-    (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a")
-    echo "  minos: $("$OBJDUMP_TOOL" --macho --private-headers "$(ls -1 "$one"/* | head -1)" | awk '$1 == "minos" { print $2; exit }')"
-    rm -rf -- "$one"
+    if [ -n "$OBJDUMP_TOOL" ]; then
+      local one
+      one="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
+      (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a")
+      echo "  minos: $("$OBJDUMP_TOOL" --macho --private-headers "$(ls -1 "$one"/* | head -1)" | awk '$1 == "minos" { print $2; exit }')"
+      rm -rf -- "$one"
+    fi
   fi
 }
 
-stage_ghostty() {
-  local dst="$WORK_DIR/ghostty-src"
-  # The marker records the ghostty commit and the patch set it was staged
-  # with, so a new submodule commit or an edited patch restages from scratch.
-  local stamp
-  stamp="$(git -C "$GHOSTTY_SRC" rev-parse HEAD 2>/dev/null || echo tarball) $PATCH_SHA"
+stage_ghostty() { # [patched|pristine]
+  local variant="${1:-patched}" dst stamp
+  case "$variant" in
+    patched) dst="$WORK_DIR/ghostty-src" ;;
+    pristine) dst="$WORK_DIR/ghostty-src-pristine" ;;
+    *) die "unknown ghostty source variant: $variant" ;;
+  esac
+  # The marker records the ghostty commit (and, for the patched copy, the patch
+  # set it was staged with), so a new submodule commit or an edited patch
+  # restages from scratch. The pristine copy carries no patch, so its stamp is
+  # the commit alone.
+  stamp="$(git -C "$GHOSTTY_SRC" rev-parse HEAD 2>/dev/null || echo tarball)"
+  if [ "$variant" = patched ]; then stamp="$stamp $PATCH_SHA"; fi
   if [ -f "$dst/.regina-staged" ] && [ "$(cat "$dst/.regina-staged")" = "$stamp" ]; then return 0; fi
   if [ "$DRY_RUN" = 1 ]; then
-    note "dry-run: would stage ghostty sources into $dst and apply $PATCH_DIR/*.patch"
+    if [ "$variant" = pristine ]; then
+      note "dry-run: would stage pristine ghostty sources into $dst (no patches)"
+    else
+      note "dry-run: would stage ghostty sources into $dst and apply $PATCH_DIR/*.patch"
+    fi
     return 0
   fi
-  note "staging ghostty sources into $dst (the patches never touch app/vendor)"
+  if [ "$variant" = pristine ]; then
+    note "staging pristine ghostty sources into $dst (no patches: the macOS build needs the upstream tree)"
+  else
+    note "staging ghostty sources into $dst (the patches never touch app/vendor)"
+  fi
   rm -rf -- "$dst"
   mkdir -p "$dst"
   if [ -d "$GHOSTTY_SRC/.git" ]; then
@@ -424,12 +478,14 @@ stage_ghostty() {
     # A source tarball (no .git): copy everything but build output.
     tar -C "$GHOSTTY_SRC" --exclude=.git --exclude=zig-cache --exclude=.zig-cache --exclude=zig-out -cf - . | tar -x -C "$dst"
   fi
-  local patch
-  for patch in "$PATCH_DIR"/*.patch; do
-    [ -e "$patch" ] || continue
-    note "applying $(basename "$patch")"
-    patch -p1 -d "$dst" --batch --forward --silent -i "$patch" || die "cannot apply $patch to $dst"
-  done
+  if [ "$variant" = patched ]; then
+    local patch
+    for patch in "$PATCH_DIR"/*.patch; do
+      [ -e "$patch" ] || continue
+      note "applying $(basename "$patch")"
+      patch -p1 -d "$dst" --batch --forward --silent -i "$patch" || die "cannot apply $patch to $dst"
+    done
+  fi
   printf '%s\n' "$stamp" >"$dst/.regina-staged"
 }
 
@@ -533,6 +589,8 @@ echo
 
 need_android=0
 need_ios=0
+# macos is not in here on purpose: it needs no NDK and no Apple SDK, so it can
+# never be blocked.
 for t in "${REQUESTED[@]}"; do
   case "$(target_kind "$t")" in
     android) need_android=1 ;;
@@ -560,8 +618,20 @@ fi
 
 # Stage the sources whenever one requested target can still build: a blocked
 # iOS target must not leave an Android build without (or with stale) sources.
+# iOS and Android build the patched copy, macOS the pristine one.
 if [ "${#BLOCKED[@]}" -lt "${#REQUESTED[@]}" ]; then
-  stage_ghostty
+  need_patched=0
+  need_pristine=0
+  for t in "${REQUESTED[@]}"; do
+    blocked_target=0
+    for b in "${BLOCKED[@]}"; do
+      case "$b" in "$t: "*) blocked_target=1 ;; esac
+    done
+    if [ "$blocked_target" = 1 ]; then continue; fi
+    if [ "$(target_kind "$t")" = macos ]; then need_pristine=1; else need_patched=1; fi
+  done
+  if [ "$need_patched" = 1 ]; then stage_ghostty patched; fi
+  if [ "$need_pristine" = 1 ]; then stage_ghostty pristine; fi
 fi
 
 for t in "${REQUESTED[@]}"; do
@@ -577,6 +647,13 @@ for t in "${REQUESTED[@]}"; do
 
   out="$OUT_DIR/$t"
   cache="$WORK_DIR/cache-$t"
+  # Which staged source copy this target builds from: iOS and Android need the
+  # cross-SDK patch, macOS must not have it.
+  if [ "$kind" = macos ]; then
+    ghostty_dir="$WORK_DIR/ghostty-src-pristine"
+  else
+    ghostty_dir="$WORK_DIR/ghostty-src"
+  fi
 
   case "$kind" in
     android)
@@ -598,14 +675,18 @@ for t in "${REQUESTED[@]}"; do
       if [ "$t" = ios-arm64 ]; then env_args+=("GHOSTTY_APPLE_SDK=$APPLE_SDK_DIR")
       else env_args+=("GHOSTTY_APPLE_SDK=$APPLE_SIM_SDK_DIR"); fi
       ;;
+    macos) ;; # nothing extra: no SDK, no NDK, no patch for a macOS slice.
   esac
 
-  zig_cmd=("$ZIG" build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast
-    "-Dtarget=$zig_target" --prefix "$out" --cache-dir "$cache" --global-cache-dir "$ZIG_GLOBAL_CACHE")
+  zig_cmd=("$ZIG" build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast)
+  # macOS: baseline CPU, so the archive runs on every Mac of that architecture
+  # (this is the cross-compile invocation verified for these targets).
+  [ "$kind" = macos ] && zig_cmd+=("-Dcpu=baseline")
+  zig_cmd+=("-Dtarget=$zig_target" --prefix "$out" --cache-dir "$cache" --global-cache-dir "$ZIG_GLOBAL_CACHE")
   [ -n "$JOBS" ] && zig_cmd+=("-j$JOBS")
 
   if [ "$DRY_RUN" = 1 ]; then
-    printf '   dry-run: (cd %s &&' "$WORK_DIR/ghostty-src"
+    printf '   dry-run: (cd %s &&' "$ghostty_dir"
     printf ' %q' "${env_args[@]}" "${zig_cmd[@]}"
     printf ')\n'
     BUILT+=("$t")
@@ -615,7 +696,7 @@ for t in "${REQUESTED[@]}"; do
   # A dry run never touches existing output; a real build starts clean.
   rm -rf -- "$out"
   mkdir -p "$out"
-  if ! ( cd "$WORK_DIR/ghostty-src" && env "${env_args[@]}" "${zig_cmd[@]}" ); then
+  if ! ( cd "$ghostty_dir" && env "${env_args[@]}" "${zig_cmd[@]}" ); then
     FAILED+=("$t: zig build failed")
     rm -rf -- "$out"
     continue
@@ -623,14 +704,18 @@ for t in "${REQUESTED[@]}"; do
 
   # Headers: the C ABI the apps compile against.
   mkdir -p "$out/include"
-  cp -a "$WORK_DIR/ghostty-src/include/ghostty" "$out/include/"
+  cp -a "$ghostty_dir/include/ghostty" "$out/include/"
   [ -f "$out/lib/libghostty-vt.a" ] || { FAILED+=("$t: zig build produced no libghostty-vt.a"); continue; }
 
   echo "  verifying"
-  if [ "$kind" = ios ] && ! weaken_darwin_compiler_rt "$out/lib/libghostty-vt.a"; then
-    FAILED+=("$t: cannot adjust compiler_rt in the archive")
-    continue
-  fi
+  case "$kind" in
+    ios|macos)
+      if ! weaken_darwin_compiler_rt "$out/lib/libghostty-vt.a"; then
+        FAILED+=("$t: cannot adjust compiler_rt in the archive")
+        continue
+      fi
+      ;;
+  esac
   if ! verify_target "$t" "$out/lib"; then
     FAILED+=("$t: verification failed (see above)")
     continue
@@ -643,7 +728,7 @@ for t in "${REQUESTED[@]}"; do
     echo "zig:         $ZIG_VERSION"
     [ "$kind" = android ] && echo "ndk:         $NDK_PATH (r$NDK_VERSION)"
     [ "$kind" = ios ] && echo "apple sdk:   $( [ "$t" = ios-arm64 ] && echo "$APPLE_SDK_DIR" || echo "$APPLE_SIM_SDK_DIR" )"
-    echo "patches:     $PATCH_SHA"
+    echo "patches:     $( [ "$kind" = macos ] && echo none || echo "$PATCH_SHA" )"
     echo "archive:     $(sha256sum "$out/lib/libghostty-vt.a" | cut -d' ' -f1)"
     echo "built:       $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } >"$out/BUILDINFO.txt"

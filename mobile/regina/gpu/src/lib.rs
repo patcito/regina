@@ -240,8 +240,10 @@ impl Terminal {
         };
         let held = self.held & !bit;
         // Ctrl and plus, minus or zero zoom the font, as in a desktop terminal
-        // (they are not sent to the program).
-        if down && held & mods::CTRL != 0 && held & mods::ALT == 0 {
+        // (they are not sent to the program). On a Mac the same chords are on
+        // Command, which the host reports as `MetaLeft`/`MetaRight` (Exact's
+        // SUPER); Shift is ignored, so Cmd+Shift+Equal (the `+` key) works too.
+        if down && held & (mods::CTRL | mods::SUPER) != 0 && held & mods::ALT == 0 {
             let zoom = match code {
                 "Equal" | "NumpadAdd" => Some(self.font + 1.0),
                 "Minus" | "NumpadSubtract" => Some(self.font - 1.0),
@@ -366,7 +368,9 @@ impl Surface for Terminal {
                     // A trackpad pinch (or Ctrl+wheel): the font.
                     self.post(Msg::Font(clamp_font(self.font * (1.0 - dy / 200.0))));
                 } else if let Some(layout) = self.layout {
-                    let rows = (dy / layout.cell_h).round() as i32;
+                    // A wheel step is a line, a macOS trackpad many small pixel
+                    // deltas: the recognizer keeps the part row for the next one.
+                    let rows = self.gesture.wheel(*dy, layout.cell_h);
                     if rows != 0 {
                         if self.frame.mode(regina_frame::frame::modes::MOUSE) {
                             let (col, row) = layout.cell_at(*x, *y, 0.0);
@@ -667,3 +671,133 @@ pub static REGISTRY: Registry = Registry { surfaces: &[("terminal", 4, terminal)
 
 exact_gpu::module!(REGISTRY);
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_gpu::Surface;
+
+    fn press(t: &mut Terminal, code: &str, key: &str, down: bool) {
+        t.input(&InputEvent::Key {
+            code: code.into(),
+            key: key.into(),
+            down,
+            repeat: false,
+            at_ms: 0.0,
+        });
+    }
+
+    /// Presses `modifiers` then `code`, answering the font it settled on and the
+    /// messages the key's press posted: a zoom chord is the canvas's, never the
+    /// program's (the font itself is remembered, no key is sent).
+    fn chord(t: &mut Terminal, modifiers: &[&str], code: &str, key: &str) -> (f32, Vec<String>) {
+        let _ = t.messages();
+        for m in modifiers {
+            press(t, m, "", true);
+        }
+        let _ = t.messages();
+        press(t, code, key, true);
+        let msgs = t.messages();
+        press(t, code, key, false);
+        for m in modifiers.iter().rev() {
+            press(t, m, "", false);
+        }
+        (t.font, msgs)
+    }
+
+    /// What a zoom posts: the font to remember, and no key for the program.
+    fn zoomed(font: f32) -> (f32, Vec<String>) {
+        (font, vec![format!("font {font}")])
+    }
+
+    #[test]
+    fn control_and_command_zoom_the_font_and_send_nothing() {
+        // Ctrl as before, and Cmd (Exact's SUPER: the host reports the Mac's
+        // Command as MetaLeft/MetaRight) as on a Mac.
+        for modifier in ["ControlLeft", "MetaLeft", "MetaRight"] {
+            for (code, key, delta) in [
+                ("Equal", "=", 1.0),
+                ("NumpadAdd", "+", 1.0),
+                ("Minus", "-", -1.0),
+                ("NumpadSubtract", "-", -1.0),
+            ] {
+                let mut t = Terminal::default();
+                let before = t.font;
+                assert_eq!(
+                    chord(&mut t, &[modifier], code, key),
+                    zoomed(before + delta),
+                    "{modifier} and {code}"
+                );
+            }
+            for code in ["Digit0", "Numpad0"] {
+                let mut t = Terminal::default();
+                t.input(&InputEvent::Message {
+                    text: "font 20".into(),
+                    at_ms: 0.0,
+                });
+                let default = regina_frame::metrics::DEFAULT_FONT;
+                assert_eq!(
+                    chord(&mut t, &[modifier], code, "0"),
+                    zoomed(default),
+                    "{modifier} and {code} resets"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_shift_plus_zooms_too() {
+        // `+` on a Mac's keyboard is Shift+Equal: the chord ignores Shift.
+        let mut t = Terminal::default();
+        let before = t.font;
+        assert_eq!(
+            chord(&mut t, &["MetaLeft", "ShiftLeft"], "Equal", "+"),
+            zoomed(before + 1.0)
+        );
+        assert_eq!(
+            chord(&mut t, &["ControlLeft", "ShiftLeft"], "Equal", "+"),
+            zoomed(before + 2.0)
+        );
+    }
+
+    #[test]
+    fn option_keeps_the_chord_for_the_program() {
+        // Cmd+Option+plus is not a zoom: it is a key for the program.
+        let mut t = Terminal::default();
+        let before = t.font;
+        let (font, msgs) = chord(&mut t, &["MetaLeft", "AltLeft"], "Equal", "=");
+        assert_eq!(font, before);
+        assert_eq!(msgs, vec!["key Equal = 12 down".to_string()], "SUPER|ALT");
+    }
+
+    #[test]
+    fn a_small_wheel_delta_waits_until_it_makes_a_row() {
+        // A macOS trackpad sends many small pixel deltas: they add up, and none
+        // is rounded away (a mouse's line step still goes through whole).
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let cell_h = t.layout.unwrap().cell_h;
+        let _ = t.messages();
+        let mut rows = 0;
+        for _ in 0..16 {
+            let wheel = InputEvent::Wheel {
+                dx: 0.0,
+                dy: cell_h / 8.0,
+                x: 100.0,
+                y: 100.0,
+                shift_key: false,
+                ctrl_key: false,
+                alt_key: false,
+                meta_key: false,
+                at_ms: 0.0,
+            };
+            t.input(&wheel);
+            for m in t.messages() {
+                if let Some(n) = m.strip_prefix("scroll ") {
+                    rows += n.parse::<i32>().unwrap();
+                }
+            }
+        }
+        assert_eq!(rows, 2, "sixteen eighth-row deltas are two rows");
+    }
+}
