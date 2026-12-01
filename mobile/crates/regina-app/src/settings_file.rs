@@ -78,6 +78,14 @@ pub struct Prefs {
     pub padding_y: f64,
     /// The cell is this many times as wide as the font's advance.
     pub cell_width: f64,
+    /// Wheel and trackpad scroll multiplier (the old app's `terminal_scroll_speed`).
+    pub scroll_speed: f64,
+    /// Attention sounds on (`sounds.enabled`).
+    pub sounds_on: bool,
+    /// A sound file for `done` (`sounds.done`): absolute, or relative to the app's config folder; empty is the bundled one.
+    pub sound_done: String,
+    /// The same for `blocked` (`sounds.blocked`).
+    pub sound_blocked: String,
 }
 
 impl Default for Prefs {
@@ -104,6 +112,10 @@ impl Default for Prefs {
             padding_x: 4.0,
             padding_y: 4.0,
             cell_width: 1.0,
+            scroll_speed: 1.0,
+            sounds_on: true,
+            sound_done: String::new(),
+            sound_blocked: String::new(),
         }
     }
 }
@@ -132,7 +144,16 @@ pub const KEYS: &[(&str, &str)] = &[
     ("padding_x", "terminal_padding"),
     ("padding_y", "terminal_padding"),
     ("cell_width", "terminal_cell_width"),
+    ("scroll_speed", "terminal_scroll_speed"),
+    // A dotted key is inside an object of the file (`"sounds": {"enabled": ..}`): its other keys stay.
+    ("sounds_on", "sounds.enabled"),
+    ("sound_done", "sounds.done"),
+    ("sound_blocked", "sounds.blocked"),
 ];
+
+/// The scroll speed bounds (the old app's: 0.1 to 5).
+pub const SCROLL_SPEED: (f64, f64) = (0.1, 5.0);
+
 
 /// The padding bounds, points.
 pub const PADDING: (f64, f64) = (0.0, 64.0);
@@ -187,7 +208,7 @@ pub fn load(dir: &Path) -> Loaded {
         }
     };
     for (field, key) in KEYS {
-        if let Some(value) = object.get(*key).and_then(|v| decode(field, v)) {
+        if let Some(value) = get_path(&object, key).and_then(|v| decode(field, v)) {
             out.present.push((*field).to_string());
             assign(&mut out.prefs, field, &value);
         }
@@ -223,7 +244,7 @@ pub fn save(dir: &Path, prefs: &Prefs) -> Result<bool, String> {
     let mut changed = false;
     for (field, key) in KEYS {
         let want = pref_val(prefs, field);
-        match object.get(*key).and_then(|v| decode(field, v)) {
+        match get_path(&object, key).and_then(|v| decode(field, v)) {
             // A key the file has, in a form the app understands: rewrite it
             // only when the setting really differs ("left" stays "left" while
             // option-as-alt is on, "system" stays while appearance is auto).
@@ -234,7 +255,7 @@ pub fn save(dir: &Path, prefs: &Prefs) -> Result<bool, String> {
                     if let (true, Some(Value::String(_)), Value::Bool(on)) = (*field == "option_as_alt", object.get(*key), &value) {
                         value = Value::from(if *on { "on" } else { "off" });
                     }
-                    object.insert((*key).to_string(), value);
+                    set_path(&mut object, key, value);
                     changed = true;
                 }
             }
@@ -242,7 +263,7 @@ pub fn save(dir: &Path, prefs: &Prefs) -> Result<bool, String> {
             // when the setting is not the default anyway.
             None => {
                 if want != pref_val(&default, field) {
-                    object.insert((*key).to_string(), encode(prefs, field));
+                    set_path(&mut object, key, encode(prefs, field));
                     changed = true;
                 }
             }
@@ -255,6 +276,33 @@ pub fn save(dir: &Path, prefs: &Prefs) -> Result<bool, String> {
         .map_err(|e| format!("settings.json cannot be written: {e}"))?;
     write_atomic(&file, format!("{text}\n").as_bytes())?;
     Ok(true)
+}
+
+/// The value at `key`, which may be `outer.inner` for a key inside an object.
+fn get_path<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    match key.split_once('.') {
+        Some((outer, inner)) => object.get(outer)?.as_object()?.get(inner),
+        None => object.get(key),
+    }
+}
+
+/// Sets `key` (`outer.inner` for a key inside an object, which is made when the
+/// file has none and replaced when it holds something else).
+fn set_path(object: &mut Map<String, Value>, key: &str, value: Value) {
+    match key.split_once('.') {
+        Some((outer, inner)) => {
+            let slot = object.entry(outer.to_string()).or_insert_with(|| Value::Object(Map::new()));
+            if !slot.is_object() {
+                *slot = Value::Object(Map::new());
+            }
+            if let Some(inside) = slot.as_object_mut() {
+                inside.insert(inner.to_string(), value);
+            }
+        }
+        None => {
+            object.insert(key.to_string(), value);
+        }
+    }
 }
 
 /// The file's JSON object, or why it cannot be used.
@@ -319,7 +367,13 @@ fn decode(field: &str, value: &Value) -> Option<Val> {
             (crate::themes::by_id(id).id == id).then(|| Val::Text(id.to_string()))
         }
         "cursor_blink" | "echo_prediction" | "prediction_underline" | "notify" | "reconnect" | "confirm_close" | "copy_on_select"
-        | "clipboard_write" | "pane_scrollbars" => value.as_bool().map(Val::Flag),
+        | "clipboard_write" | "pane_scrollbars" | "sounds_on" => value.as_bool().map(Val::Flag),
+        // A sound file is a path: a blank one is the bundled sound.
+        "sound_done" | "sound_blocked" => value.as_str().map(|p| Val::Text(p.trim().to_string())),
+        "scroll_speed" => {
+            let n = value.as_f64().filter(|n| n.is_finite())?;
+            Some(Val::Num(n.clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)))
+        }
         "minimum_contrast" => {
             let n = value.as_f64().filter(|n| n.is_finite())?;
             Some(Val::Num(n.clamp(CONTRAST.0, CONTRAST.1)))
@@ -363,6 +417,10 @@ fn pref_val(prefs: &Prefs, field: &str) -> Val {
         "padding_x" => Val::Num(prefs.padding_x),
         "padding_y" => Val::Num(prefs.padding_y),
         "cell_width" => Val::Num(prefs.cell_width),
+        "scroll_speed" => Val::Num(prefs.scroll_speed),
+        "sounds_on" => Val::Flag(prefs.sounds_on),
+        "sound_done" => Val::Text(prefs.sound_done.clone()),
+        "sound_blocked" => Val::Text(prefs.sound_blocked.clone()),
         _ => Val::Flag(false),
     }
 }
@@ -390,6 +448,10 @@ fn assign(prefs: &mut Prefs, field: &str, value: &Val) {
         ("padding_x", Val::Num(n)) => prefs.padding_x = *n,
         ("padding_y", Val::Num(n)) => prefs.padding_y = *n,
         ("cell_width", Val::Num(n)) => prefs.cell_width = *n,
+        ("scroll_speed", Val::Num(n)) => prefs.scroll_speed = *n,
+        ("sounds_on", Val::Flag(b)) => prefs.sounds_on = *b,
+        ("sound_done", Val::Text(s)) => prefs.sound_done = s.clone(),
+        ("sound_blocked", Val::Text(s)) => prefs.sound_blocked = s.clone(),
         _ => {}
     }
 }
@@ -423,6 +485,10 @@ fn encode(prefs: &Prefs, field: &str) -> Value {
         "minimum_contrast" => number(prefs.minimum_contrast),
         "padding_x" | "padding_y" => Value::Array(vec![number(prefs.padding_x), number(prefs.padding_y)]),
         "cell_width" => number(prefs.cell_width),
+        "scroll_speed" => number(prefs.scroll_speed),
+        "sounds_on" => Value::from(prefs.sounds_on),
+        "sound_done" => Value::from(prefs.sound_done.as_str()),
+        "sound_blocked" => Value::from(prefs.sound_blocked.as_str()),
         _ => Value::Null,
     }
 }
@@ -579,8 +645,14 @@ mod tests {
                 "padding_x",
                 "padding_y",
                 "cell_width",
+                "scroll_speed",
+                "sounds_on",
+                "sound_done",
+                "sound_blocked",
             ]
         );
+        assert_eq!(KEYS[20].1, "terminal_scroll_speed");
+        assert_eq!(KEYS[21].1, "sounds.enabled");
         assert_eq!(KEYS[17].1, "terminal_padding");
         assert_eq!(KEYS[19].1, "terminal_cell_width");
         assert_eq!(KEYS[0].1, "font");
@@ -741,7 +813,14 @@ mod tests {
         dir.write(before);
         let old: Value = serde_json::from_str(before).unwrap();
         // copy_on_select is the app's own now: the file says false, so false it stays.
-        let prefs = Prefs { font_size: 17.0, cursor_blink: false, copy_on_select: false, ..Prefs::default() };
+        let prefs = Prefs {
+            font_size: 17.0,
+            cursor_blink: false,
+            copy_on_select: false,
+            sounds_on: false,
+            sound_done: "done.mp3".into(),
+            ..Prefs::default()
+        };
         assert_eq!(save(&dir.0, &prefs), Ok(true));
         let after = dir.json();
         for key in ["zoom", "theme", "colors", "sounds", "core", "copy_on_select", "telemetry"] {
@@ -752,6 +831,32 @@ mod tests {
         assert_eq!(after.as_object().unwrap().len(), old.as_object().unwrap().len() + 1);
         assert!(dir.text().ends_with('\n'));
         assert_eq!(load(&dir.0).prefs, prefs);
+    }
+
+    #[test]
+    fn the_sounds_object_loads_and_saves_key_by_key() {
+        let dir = TempDir::new("sounds");
+        dir.write(r#"{"sounds": {"enabled": false, "done": " /x/ding.mp3 ", "other": 7}, "terminal_scroll_speed": 40}"#);
+        let loaded = load(&dir.0);
+        let p = &loaded.prefs;
+        assert!(!p.sounds_on);
+        assert_eq!((p.sound_done.as_str(), p.sound_blocked.as_str()), ("/x/ding.mp3", ""));
+        assert_eq!(p.scroll_speed, 5.0, "numbers are clamped");
+        assert!(loaded.present.contains(&"sound_done".to_string()) && !loaded.present.contains(&"sound_blocked".to_string()));
+        // A save changes only the keys that differ and keeps the object's other keys.
+        let prefs = Prefs { sounds_on: true, sound_done: "/x/ding.mp3".into(), sound_blocked: "bell.mp3".into(), scroll_speed: 5.0, ..Prefs::default() };
+        assert_eq!(save(&dir.0, &prefs), Ok(true));
+        let json = dir.json();
+        assert_eq!(json["sounds"], serde_json::json!({"enabled": true, "done": " /x/ding.mp3 ", "other": 7, "blocked": "bell.mp3"}));
+        assert_eq!(json["terminal_scroll_speed"], serde_json::json!(40), "an out-of-range file value that clamps to the same setting is left as written");
+        // Defaults write nothing: a file with no sounds key stays without one.
+        let clean = TempDir::new("sounds-default");
+        clean.write("{}");
+        assert_eq!(save(&clean.0, &Prefs::default()), Ok(false));
+        // A sounds key holding something else is replaced by an object when a sound is set.
+        clean.write(r#"{"sounds": true}"#);
+        assert_eq!(save(&clean.0, &Prefs { sounds_on: false, ..Prefs::default() }), Ok(true));
+        assert_eq!(clean.json()["sounds"], serde_json::json!({"enabled": false}));
     }
 
     #[test]

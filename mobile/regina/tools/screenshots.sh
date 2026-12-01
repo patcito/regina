@@ -77,4 +77,7 @@ drive_desktop context-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock
 drive_desktop pane-titles 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~1 contextmenu" "clock settle" "tap pmenu-rename" "clock settle" "type pane-rename-field build server" "tap pane-rename-save" "clock settle" "clock +1000" "clock data"
 drive_desktop pane-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~1 contextmenu" "clock settle"
 drive_desktop terminal-settings-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-terminal" "clock settle"
+# Sounds and this computer's core (Settings > General), the machines of a host, and the update notice (desktop).
+drive_desktop general-desktop 1100x1100 "tap open-settings" "clock settle" "tap settings-general" "clock settle" "clock +1000" "clock data"
+drive_desktop machines 1100x900 "tap open-settings" "clock settle" "tap settings-machines" "clock settle" "clock +1000" "clock data" "clock +5000" "clock data" "tap machine-build-box" "clock settle" "type machine-target me@vps.example.com" "clock settle"
 ls "$OUT" | wc -l

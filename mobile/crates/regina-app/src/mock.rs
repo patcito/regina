@@ -138,6 +138,8 @@ pub struct MockBackend {
     events: Vec<BackendEvent>,
     now: f64,
     next_id: u64,
+    /// The machines the demo core "reaches": (name, target), changed by `rpc`.
+    machines: Vec<(String, String)>,
 }
 
 impl Default for MockBackend {
@@ -279,7 +281,13 @@ fn screen_for(program: &str, cwd: &str, title: &str) -> Screen {
 
 impl MockBackend {
     pub fn new() -> Self {
-        Self { hosts: BTreeMap::new(), events: Vec::new(), now: 0.0, next_id: 100 }
+        Self {
+            hosts: BTreeMap::new(),
+            events: Vec::new(),
+            now: 0.0,
+            next_id: 100,
+            machines: vec![("studio".into(), "can@10.0.0.7".into()), ("build-box".into(), "ci@build.example.com".into())],
+        }
     }
 
     fn log(&mut self, host: &str, line: impl Into<String>) {
@@ -923,6 +931,50 @@ impl Backend for MockBackend {
             }
         }
         std::mem::take(&mut self.events)
+    }
+
+    fn rpc(&mut self, host: &str, method: &str, params: String) -> Result<u64, BackendError> {
+        if !self.hosts.get(host).is_some_and(|h| h.state.is_connected()) {
+            return Err(BackendError::NotConnected(host.into()));
+        }
+        let p: serde_json::Value = serde_json::from_str(&params).unwrap_or_default();
+        let text = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        self.next_id += 1;
+        let token = self.next_id;
+        let result = match method {
+            "machine.list" => Ok(serde_json::json!({
+                "machines": self.machines.iter().enumerate().map(|(i, (name, target))| serde_json::json!({
+                    "name": name, "target": target, "via": false, "version": "0.1.31", "host": name,
+                    "state": if i == 0 { "connected" } else { "needs_login" },
+                })).collect::<Vec<_>>()
+            })
+            .to_string()),
+            "machine.add" => {
+                let target = if text("target").is_empty() { text("via") } else { text("target") };
+                let name = if text("name").is_empty() { target.rsplit('@').next().unwrap_or(&target).to_string() } else { text("name") };
+                if self.machines.iter().any(|(n, _)| *n == name) {
+                    Err(format!("machine {name} exists"))
+                } else {
+                    self.machines.push((name, target));
+                    Ok("{}".to_string())
+                }
+            }
+            "machine.rename" => match self.machines.iter_mut().find(|(n, _)| *n == text("machine")) {
+                Some(m) => {
+                    m.0 = text("new_name");
+                    Ok("{}".to_string())
+                }
+                None => Err("unknown machine".to_string()),
+            },
+            "machine.rm" => {
+                let before = self.machines.len();
+                self.machines.retain(|(n, _)| *n != text("machine"));
+                if self.machines.len() < before { Ok("{}".to_string()) } else { Err("unknown machine".to_string()) }
+            }
+            other => Err(format!("the demo core has no {other}")),
+        };
+        self.events.push(BackendEvent::Rpc { host: host.into(), token, result });
+        Ok(token)
     }
 
     fn kind(&self) -> &'static str {

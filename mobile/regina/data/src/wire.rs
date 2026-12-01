@@ -216,6 +216,7 @@ fn wire_request(request: PortRequest) -> WireRequest {
         PortRequest::Resize { terminal, cols, rows } => WireRequest::Resize { terminal, cols, rows },
         PortRequest::Focus { terminal, focused } => WireRequest::Focus { terminal, focused },
         PortRequest::Create { cwd, space, tab, cols, rows } => WireRequest::Create { cwd, space, tab, cols, rows },
+        PortRequest::Rpc { method, params } => WireRequest::Rpc { method, params },
         PortRequest::DocGet { name } => WireRequest::DocGet { name },
         PortRequest::DocSet { name, version, value } => WireRequest::DocSet { name, version, value },
         PortRequest::Close { terminal } => WireRequest::Close { terminal },

@@ -98,6 +98,10 @@ pub const INDEX: &[SettingEntry] = &[
     e("notify", "Notifications", "general", "General", "alerts blocked done banner"),
     e("reconnect", "Reconnect Automatically", "general", "General", "connection resume network"),
     e("confirm-close", "Confirm Before Closing", "general", "General", "close session ask"),
+    e("sounds", "Attention Sounds", "general", "General", "sound audio chime blocked done mp3 bell file"),
+    e("core", "This Computer's Core", "general", "General", "herdr-core install update start rgn local daemon"),
+    e("updates", "Updates", "general", "General", "release version available aur new"),
+    e("machines", "Machines", "machines", "Machines", "ssh add remote rgn host reach"),
     e("hosts", "Remote Hosts", "hosts", "Remote Hosts", "servers pair connect machines qr manual"),
     e("appearance", "Appearance", "interface", "Interface", "light dark auto mode system"),
     e("theme", "Terminal Theme", "themes", "Themes", "colors palette solarized gruvbox nord dracula light dark"),
@@ -113,6 +117,7 @@ pub const INDEX: &[SettingEntry] = &[
     e("scrollbar", "Scrollbar", "terminal", "Terminal", "scroll thumb position pane"),
     e("padding", "Padding", "terminal", "Terminal", "margin space edge gutter"),
     e("contrast", "Minimum Contrast", "terminal", "Terminal", "readable colours ratio accessibility"),
+    e("scroll-speed", "Scroll Speed", "terminal", "Terminal", "wheel trackpad multiplier fast slow"),
     e("cell-width", "Cell Width", "terminal", "Terminal", "character spacing letter width stretch"),
     e("prediction", "Echo Prediction", "terminal", "Terminal", "latency predict typing local echo"),
     e("prediction-underline", "Underline Predictions", "terminal", "Terminal", "predicted text underline"),
@@ -182,7 +187,7 @@ mod tests {
         // Every page an entry names is a page the settings screen has.
         for s in INDEX {
             assert!(
-                ["general", "hosts", "interface", "themes", "terminal", "keyboard", "developer", "about"]
+                ["general", "hosts", "machines", "interface", "themes", "terminal", "keyboard", "developer", "about"]
                     .contains(&s.page),
                 "{}",
                 s.id

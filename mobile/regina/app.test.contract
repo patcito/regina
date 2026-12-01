@@ -1136,3 +1136,104 @@ test "Settings > Terminal has the selection, clipboard and screen settings, whic
   expect state minimumContrast == 21
   expect state cellWidth == 1.4
   expect state paneScrollbars == false
+
+test "an alert plays its attention sound once, and the sound settings are kept"
+  stored demoMode true
+  prefer permission.notifications granted
+  clock +1000
+  clock data
+  expect state soundsOn == true
+  expect state chimedSeq == 0
+  clock +20000
+  clock data
+  clock +1000
+  expect state chimedSeq >= 1
+  expect state home.alertKind == "done"
+  tap "open-settings"
+  clock settle
+  tap "settings-general"
+  clock settle
+  expect tree has "set-sounds"
+  expect tree has "set-sound-done"
+  expect tree has "try-sound-blocked"
+  // A path commits when the field loses the focus: the next tap does.
+  type "set-sound-done" "/music/ding.mp3"
+  tap "set-sounds"
+  clock settle
+  expect state soundDone == "/music/ding.mp3"
+  expect state soundsOn == false
+
+test "Settings > General shows this computer's core and the updates"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-general"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "core-hint"
+  expect tree has "update-none"
+  expect tree has "update-hint"
+
+test "Settings > Machines lists the host's machines, adds, renames and removes one"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-machines"
+  clock settle
+  clock +1000
+  clock data
+  clock +5000
+  clock data
+  expect tree has "machine-studio"
+  expect tree has "machine-build-box"
+  expect text "machines-note" == "The machines this host's core reaches over ssh. A new space can run its terminals on one."
+  // An address is needed before the button works.
+  type "machine-target" "me@vps.example.com"
+  tap "machine-add"
+  clock settle
+  clock +1000
+  clock data
+  clock +5000
+  clock data
+  expect tree has "machine-vps.example.com"
+  expect text "machines-note" == "Added me@vps.example.com."
+  tap "machine-vps.example.com"
+  clock settle
+  type "machine-rename-input" "vps"
+  tap "machine-rename"
+  clock settle
+  clock +1000
+  clock data
+  clock +5000
+  clock data
+  expect tree has "machine-vps"
+  tap "machine-vps"
+  clock settle
+  tap "machine-remove"
+  clock settle
+  clock +1000
+  clock data
+  clock +5000
+  clock data
+  expect tree missing "machine-vps"
+  expect text "machines-note" == "Removed vps."
+
+test "the phone layout has no machines page, sound settings or update banner"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  expect tree missing "settings-machines"
+  tap "settings-general"
+  clock settle
+  expect tree missing "set-sounds"
+  expect tree missing "core-hint"

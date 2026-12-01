@@ -38,6 +38,10 @@ struct Instance {
     param: f32,
 }
 
+/// The strip at the canvas's right edge that takes a press as a grab of the scroll thumb, in points.
+const SCROLL_STRIP: f32 = 14.0;
+/// The thumb's least height in points (regina-render draws it four widths tall at least).
+const THUMB_MIN: f32 = 12.0;
 const INSTANCE_SIZE: u64 = std::mem::size_of::<Instance>() as u64;
 
 fn instances(quads: &[Quad]) -> Vec<u8> {
@@ -75,6 +79,10 @@ pub struct Terminal {
     padding_y: f32,
     /// The cell width setting (the `cell_width` input).
     cell_width: f32,
+    /// The wheel and trackpad multiplier (the `scroll_speed` input, the `terminal_scroll_speed` setting).
+    scroll_speed: f32,
+    /// A drag of the scroll thumb is in progress.
+    bar_drag: bool,
     focused: bool,
     /// The canvas in points, and device pixels per point.
     size: (f32, f32),
@@ -108,6 +116,8 @@ impl Default for Terminal {
             padding: 4.0,
             padding_y: 4.0,
             cell_width: 1.0,
+            scroll_speed: 1.0,
+            bar_drag: false,
             focused: true,
             size: (0.0, 0.0),
             scale: 0.0,
@@ -222,7 +232,54 @@ impl Terminal {
         }
     }
 
+    /// Whether a point is on the scroll thumb's strip (the canvas's right edge) while it is drawn.
+    fn on_scroll_strip(&self, x: f32) -> bool {
+        let s = self.frame.scroll;
+        let shown = self.scrollbar || self.frame.mode(regina_frame::frame::modes::SCROLLED);
+        let width = if self.scale > 0.0 { self.size.0 } else { 0.0 };
+        shown && s.total > s.len && s.len > 0 && width > 0.0 && x >= width - SCROLL_STRIP
+    }
+
+    /// Scrolls so the thumb's middle is at `y`: the thumb follows the pointer along the track.
+    fn scroll_thumb_to(&mut self, y: f32) {
+        let (s, Some(l)) = (self.frame.scroll, self.layout) else { return };
+        if s.total <= s.len || s.len == 0 {
+            return;
+        }
+        let track = (l.rows as f32 * l.cell_h).max(1.0);
+        let thumb = ((s.len as f64 / s.total as f64) as f32 * track).max(THUMB_MIN).min(track);
+        let span = (track - thumb).max(1.0);
+        let ratio = ((y - l.origin.1 - thumb / 2.0) / span).clamp(0.0, 1.0);
+        let target = (ratio as f64 * (s.total - s.len) as f64).round() as i64;
+        let delta = target - s.offset as i64;
+        if delta != 0 {
+            self.scrolled_at = self.now_ms;
+            self.post(Msg::Scroll(delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32));
+        }
+    }
+
     fn mouse(&mut self, phase: PointerPhase, buttons: u32, held: u16, x: f32, y: f32, at: f64) {
+        // The scroll thumb: a press on its strip takes the pointer until the button is up.
+        match phase {
+            PointerPhase::Down if buttons & 1 != 0 && self.on_scroll_strip(x) => {
+                self.bar_drag = true;
+                self.scroll_thumb_to(y);
+                return;
+            }
+            PointerPhase::Move if self.bar_drag && buttons & 1 != 0 => {
+                self.scroll_thumb_to(y);
+                return;
+            }
+            PointerPhase::Up | PointerPhase::Cancel if self.bar_drag => {
+                self.bar_drag = false;
+                return;
+            }
+            PointerPhase::Move if self.bar_drag => {
+                // The button went up where nothing saw it.
+                self.bar_drag = false;
+            }
+            _ => {}
+        }
         // A mouse moving with no button down is a hover: the link under it is underlined.
         if buttons == 0 && phase == PointerPhase::Move {
             let cell = self.layout.filter(|l| l.contains(x, y)).map(|l| l.cell_at(x, y, 0.0));
@@ -310,13 +367,15 @@ impl Surface for Terminal {
             ("scrollbar", Value::Bool(true)),
             ("padding_y", Value::Number(4.0)),
             ("cell_width", Value::Number(1.0)),
+            ("scroll_speed", Value::Number(1.0)),
         ]
     }
 
     fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        let [frame, font, padding, focused, scrollbar, padding_y, cell_width] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected 7 inputs, got {}", inputs.len())));
+        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed] = inputs else {
+            return Err(SurfaceError(format!("terminal: expected 8 inputs, got {}", inputs.len())));
         };
+        self.scroll_speed = number(scroll_speed, "scroll_speed")?.clamp(0.1, 5.0);
         let padding_y = number(padding_y, "padding_y")?.clamp(0.0, 64.0);
         let cell_width = number(cell_width, "cell_width")?.clamp(0.8, 2.0);
         self.scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
@@ -400,7 +459,7 @@ impl Surface for Terminal {
                 } else if let Some(layout) = self.layout {
                     // A wheel step is a line, a macOS trackpad many small pixel
                     // deltas: the recognizer keeps the part row for the next one.
-                    let rows = self.gesture.wheel(*dy, layout.cell_h);
+                    let rows = self.gesture.wheel(*dy * self.scroll_speed, layout.cell_h);
                     if rows != 0 {
                         if self.frame.mode(regina_frame::frame::modes::MOUSE) {
                             let (col, row) = layout.cell_at(*x, *y, 0.0);
@@ -832,5 +891,78 @@ mod tests {
             }
         }
         assert_eq!(rows, 2, "sixteen eighth-row deltas are two rows");
+    }
+
+    fn mouse_event(phase: PointerPhase, x: f32, y: f32, buttons: u32) -> InputEvent {
+        InputEvent::Pointer {
+            id: 0,
+            phase,
+            x,
+            y,
+            dx: 0.0,
+            dy: 0.0,
+            kind: PointerKind::Mouse,
+            buttons,
+            shift_key: false,
+            ctrl_key: false,
+            alt_key: false,
+            meta_key: false,
+            at_ms: 0.0,
+        }
+    }
+
+    fn scrolled_terminal() -> Terminal {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let rows = t.layout.unwrap().rows as u64;
+        t.frame.scroll = regina_frame::frame::ScrollInfo { total: 1000, offset: 800, len: rows };
+        let _ = t.messages();
+        t
+    }
+
+    #[test]
+    fn the_scroll_thumb_follows_a_drag_on_its_strip() {
+        let mut t = scrolled_terminal();
+        let l = t.layout.unwrap();
+        // A press on the strip at the top of the track scrolls to the oldest row, at once.
+        t.input(&mouse_event(PointerPhase::Down, 395.0, l.origin.1, 1));
+        let sent = t.messages();
+        assert_eq!(sent, vec![format!("scroll {}", -800)], "to the top from row 800");
+        // A drag to the bottom scrolls to the newest.
+        t.input(&mouse_event(PointerPhase::Move, 395.0, 299.0, 1));
+        let want = (1000 - l.rows as i64) - 800;
+        assert_eq!(t.messages(), vec![format!("scroll {want}")]);
+        // Released: the next press elsewhere is the terminal's own (a selection starts, no scroll).
+        t.input(&mouse_event(PointerPhase::Up, 395.0, 299.0, 0));
+        t.input(&mouse_event(PointerPhase::Down, 50.0, 50.0, 1));
+        assert!(t.messages().iter().all(|m| !m.starts_with("scroll")));
+    }
+
+    #[test]
+    fn a_press_beside_the_strip_or_with_nothing_to_scroll_is_not_a_thumb_grab() {
+        let mut t = scrolled_terminal();
+        t.input(&mouse_event(PointerPhase::Down, 200.0, 100.0, 1));
+        assert!(t.messages().iter().all(|m| !m.starts_with("scroll")), "the middle of the pane");
+        let mut t = scrolled_terminal();
+        t.frame.scroll.total = t.frame.scroll.len;
+        t.input(&mouse_event(PointerPhase::Down, 395.0, 100.0, 1));
+        assert!(t.messages().iter().all(|m| !m.starts_with("scroll")), "no scrollback: no thumb");
+        let mut t = scrolled_terminal();
+        t.scrollbar = false;
+        t.input(&mouse_event(PointerPhase::Down, 395.0, 100.0, 1));
+        assert!(t.messages().iter().all(|m| !m.starts_with("scroll")), "a hidden thumb is not grabbed");
+    }
+
+    #[test]
+    fn the_scroll_speed_multiplies_the_wheel() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let cell_h = t.layout.unwrap().cell_h;
+        t.scroll_speed = 3.0;
+        let _ = t.messages();
+        t.input(&InputEvent::Wheel { dx: 0.0, dy: cell_h, x: 100.0, y: 100.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: 0.0 });
+        assert_eq!(t.messages(), vec!["scroll 3".to_string()]);
     }
 }

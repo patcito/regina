@@ -197,6 +197,11 @@ pub enum PortRequest {
         terminal: String,
         name: String,
     },
+    /// A call without a typed request (`machine.list`): `params` and the answer are JSON text.
+    Rpc {
+        method: String,
+        params: String,
+    },
     DocGet {
         name: String,
     },
@@ -316,6 +321,7 @@ enum PendingOp {
     },
     DocGet,
     DocSet,
+    Rpc,
 }
 
 struct Link {
@@ -754,6 +760,16 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         Ok(())
     }
 
+    fn rpc(&mut self, host: &str, method: &str, params: String) -> Result<u64, BackendError> {
+        let (conn, _) = self.link_mut(host)?;
+        let n = self
+            .client
+            .request(conn, PortRequest::Rpc { method: method.into(), params })
+            .map_err(BackendError::Refused)?;
+        self.links.get_mut(host).expect("link_mut found it").pending.insert(n, PendingOp::Rpc);
+        Ok(n)
+    }
+
     fn screen(&self, _key: &TerminalKey) -> Option<Screen> {
         // A real terminal's screen is the VT engine's (Lane B's canvas over
         // regina-vt), fed by the Term events; styled runs here are the mock's.
@@ -861,6 +877,9 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                             if let Some(l) = self.links.get_mut(&host) {
                                 l.layout.wrote(Self::set_answer(result));
                             }
+                        }
+                        (Some(PendingOp::Rpc), result) => {
+                            self.events.push(BackendEvent::Rpc { host: host.clone(), token: request, result });
                         }
                         (Some(PendingOp::Close(_) | PendingOp::Rename(_)), Ok(_)) => {}
                         (None, _) => {}

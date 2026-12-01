@@ -930,6 +930,41 @@ screenshotted against a scratch herdr-core (`herdr-core pair --host 127.0.0.1`
 for the link). The agent's `type` replaces the field's whole value, so only its
 first line of typing in a session lands whole.
 
+### Sounds, the badge, this computer's core, machines and updates (desktop)
+
+The desktop derive only: the phone layout shows none of it.
+
+- **Attention sounds** (`sounds.enabled`, `sounds.done`, `sounds.blocked` in settings.json, Settings > General):
+  the built-in MP3s of the old app, or a file (absolute, or relative to the app's folder), played by the first of
+  `afplay`, `paplay`, `pw-play`, `ffplay`, `mpg123`, `mpv` that works, on a thread of its own
+  (`regina-app::attention`). Exact has no sound output on Linux and Windows (`ExactSound` is Apple and Android
+  only, and a contract `sound` needs the app to declare its files), so the data crate spawns the player as the old
+  app did. `REGINA_NO_SOUND` mutes. Windows has no player wired up yet.
+- **Notifications** stay `@exact/notifications` (macOS, iOS, Android). Exact has no notification module on Linux
+  or Windows, so on Linux the data crate runs `notify-send` for the same alert (`alertNotify`, `REGINA_NO_NOTIFY`).
+- **The app icon's badge** is `setAppBadge` of `@exact/notifications`: the number of blocked terminals on every
+  connected host, when `notificationStatus().badge` says the host has one (the Dock on a Mac). Linux and Windows
+  have none, as the matrix says.
+- **This computer's core** (`regina-app::core_local`, `data/src/setup.rs`): a desktop with no host looks for
+  `herdr-core` (the `core` setting, PATH, the login shell's PATH, `/usr/bin` where the Arch `regina-core` package
+  puts it, `~/.local/bin`, Homebrew, mise, Nix, cargo), starts it with `herdr-core server start`, and lists it as
+  "This computer". With none installed the empty state offers **Install herdr-core** (the core's own installer),
+  and Settings > General shows its version, **Start**, and **Update** (`herdr-core update`, terminals kept; a core
+  a package manager owns says which command to run). Only one of these steps runs at a time, on a thread, and the
+  screen follows its state.
+- **Machines** (Settings > Machines): the active host's `machine.list`, and add, rename and remove through the
+  core's own calls (`Backend::rpc`, one generic request that regina-client's port passes through). On this computer
+  an add goes through `herdr-core machine add` instead, because only the CLI can copy `rgn` to the machine
+  (`--install`). Logging in to a machine that asks for a password needs a terminal (`rgn machine login`).
+- **Updates**: GitHub's latest release is asked for at launch and every twelve hours; when it is newer than the
+  running version a banner and Settings > General say so with the command to run (the AUR helper on Arch, brew
+  on a Mac). Nothing is installed by the app. The running version is `REGINA_APP_VERSION` (set at build) or
+  pacman's record of `regina-app`; when neither is known there is no notice. `REGINA_NO_UPDATE_CHECK` turns it off.
+- **Scroll speed** (`terminal_scroll_speed`) multiplies the wheel, and the scroll thumb can be dragged. The
+  terminal opacity setting is not done: Exact's painted hosts have no translucent window. A `file:line` link opens
+  at its line when settings.json has an `editor` (for example `code -g {path}:{line}:{column}`): the old app gave the
+  line only to its JS link handlers, which Exact cannot run.
+
 ### The Mac app
 
 Exact's macOS host is a native AppKit app (Swift, `ExactMac`) around the same
