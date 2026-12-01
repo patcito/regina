@@ -214,7 +214,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 31 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings" 0 "test result: ok. 35 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -348,7 +348,7 @@ if group screens; then
       ) 9>"${REGINA_BUILD_LOCK:-/tmp/exact-rust-build.lock}"
     }
     expect "the Linux host builds (headless test host)" 0 "regina-linux" -- build_linux
-    expect "app.test.contract: every screen driven headless" 0 "^21 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^22 passed, 0 failed" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 bun --no-env-file exact.mjs test linux"
     expect "screenshots of every screen, light and dark" 0 "^34$" -- \
       wrap bash -c "cd regina && EXACT_FEEDBACK=0 tools/screenshots.sh"

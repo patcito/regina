@@ -117,9 +117,10 @@ in the platform keychain/keystore, never in plain app storage.
 fingerprint; each field says what is wrong as it is typed; Pair is disabled
 until the form is valid; the fingerprint is required: no trust on first
 use) and the scanner (the back camera in a rounded viewfinder; a scanned
-code shows its name, address and fingerprint to confirm before it is kept). A
-`regina://pair?…` link opens the same confirmation. Pairing an address
-again with another certificate asks before replacing it. The code is
+code pairs as it is read, showing its name, address and fingerprint while it
+pairs, and Try Again if it is refused). A `regina://pair?…` link pairs as it
+opens. Pairing an address again with another certificate asks before
+replacing it. The code is
 `rgn pair`'s format, carrying the core's token, read by regina-client's parser.
 Hosts are managed in Settings › Remote Hosts: rename, move up and down,
 connect or disconnect, the pinned fingerprint and how it was pinned, remove.

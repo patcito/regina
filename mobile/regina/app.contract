@@ -4,7 +4,7 @@
 //   connect       "/connect"                Connect to Remote Host (content-height sheet)
 //   manual        "/connect/manual"          the manual pairing form (sheet)
 //   scan          "/connect/scan"            the QR scanner (sheet)
-//   pair          "/pair"                    a regina://pair deep link, confirmed before it is kept
+//   pair          "/pair"                    a regina://pair deep link: kept when it opens
 //   terminal      "/terminal/:id"            a terminal, full bleed and always dark: the GPU canvas
 //                                            (gpu/) drawing data/src/terminal.rs's session
 //   switcher      "/switcher"                live thumbnails of a host's terminals
@@ -561,10 +561,16 @@ component Regina
     nav = back(nav)
   task useScan when scanned != "" and scanPayload == "" key=scanned
     after(1, takeScan)
+  // A pairing link pairs as it opens; a new link is a new key, so one already
+  // tried does not run again.
+  task useLink when deepPayload != "" and not pending(paired) key=deepPayload
+    after(1, pairLinked)
   action takeScan
     scanPayload = scanned
-    // The code is read: the camera goes off while the person checks it.
+    // The code is read: the camera goes off and the host pairs.
     endTrack()
+    if not pending(paired)
+      send paired = pairPayload(scanned, false, demoMode)
     if haptics
       haptic("success")
   action rescan
@@ -1498,7 +1504,8 @@ component ThemeRow
       if chosen
         image "symbol:checkmark"
 
-// The confirmation before a scanned or linked pairing is kept.
+// The pairing a code was read as: shown while it pairs, and the error with
+// Try Again when it is refused.
 component PairingSummary
   props
     p: Pairing

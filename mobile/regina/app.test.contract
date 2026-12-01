@@ -230,11 +230,10 @@ test "a host that cannot be reached says so in the banner, and Retry dials again
 test "a host paired again with another certificate asks before replacing it"
   stored demoMode true
   at "/pair?v=1&n=Lab&q=lab.local%3A4433&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tok=first-token-0123456789"
-  clock +1000
   clock data
   expect text "link-name" == "Lab"
   expect text "link-endpoint" == "lab.local:4433"
-  tap "link-confirm"
+  clock +1000
   clock data
   clock settle
   expect tree has "route-home"
@@ -424,8 +423,6 @@ test "paired hosts are kept across launches and managed in settings"
   at "/pair?v=1&n=Lab&q=lab.local%3A4433&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tok=first-token-0123456789"
   clock +1000
   clock data
-  tap "link-confirm"
-  clock data
   clock settle
   reload
   clock +1000
@@ -456,6 +453,28 @@ test "paired hosts are kept across launches and managed in settings"
   clock +1000
   clock data
   expect tree missing "hostrow-h1"
+
+test "a pairing link keeps the host after a restart"
+  stored demoMode true
+  at "/pair?v=1&n=Cabin&q=cabin.local%3A4433&pin=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc&tok=third-token-0123456789"
+  clock data
+  clock settle
+  clock data
+  expect tree has "route-home"
+  reload
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "hostrow-h1"
+  tap "hostrow-h1"
+  clock settle
+  clock data
+  expect text "hostdetail-title" == "Cabin"
 
 test "diagnostics export and the log"
   stored demoMode true
@@ -493,12 +512,11 @@ test "about names the version and the licenses"
 test "an rgn pair code opens, names its host and connects"
   stored demoMode true
   at "/pair?v=1&n=Studio%20Mini&id=c0ffee&q=mini.local%3A4433&q=10.0.0.9%3A4433&t=mini.local%3A4434&pin=5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060&tok=core-quic-auth-token-0123456789&later=1"
-  clock +1000
   clock data
   expect text "link-name" == "Studio Mini"
   expect text "link-endpoint" == "mini.local:4433"
   expect text "link-token" == "Included, kept in the secret store"
-  tap "link-confirm"
+  clock +1000
   clock data
   clock settle
   clock +1000
