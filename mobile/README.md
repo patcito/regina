@@ -806,12 +806,86 @@ the grid and tell the core.
 `screens` builds the Linux host, runs `app.test.contract` on it headless
 (every screen and flow, Demo Mode) and writes 34 screenshots (17 screens,
 light and dark) to `regina/.exact/shots` with `regina/tools/screenshots.sh`.
-The Linux host is in `app.json` for this only; it is not a shipped target.
+The Linux host is also the desktop build ([Desktop](#desktop-the-same-app-on-exacts-linux-and-windows-hosts)); the screens' tests run on it headless, where a drive (`EXACT_AGENT`) gets the text rows instead of the GPU canvas.
 
 Not verified here: anything on a device or a simulator (the camera scanner,
 notifications, the keychain and keystore, haptics, UIKit's and Material's
 own drawing of these controls); the iOS and Android builds are checked by
 building them and reading their contents.
+
+## Desktop: the same app on Exact's Linux and Windows hosts
+
+The Exact app in `mobile/regina` also builds for Exact's desktop hosts (a
+second client beside the GPUI desktop app in `app/`, which it does not
+replace). Same screens, same terminal canvas, same data crate: the host is
+chosen by the command (`bun exact.mjs linux`, `bun exact.mjs windows`), and
+the few differences are decided at run time from `page.platform` (the view's
+`desktop`) or from the input the host sends.
+
+| Host | State | How |
+|---|---|---|
+| Linux | **works, packaged** | `scripts/mobile/package-linux` builds Exact's Linux host and writes `regina-exact-linux-<sha8>.tar.gz` (+ `.sha256`, + a PKGBUILD with the real sum) to `~/apk-outbox` |
+| Windows | code paths in; **not built or run here** | `host.windows` in `app.json` (Cargo.lock has its crates). `bun exact.mjs windows` needs Windows with the MSVC toolchain and Zig (libghostty-vt is built from `core/vendor/ghostty` there, see `core/crates/ghostty-vt/build.rs`). From Linux only the pure crates type-check for `x86_64-pc-windows-msvc` (`regina-frame`, `-render`, `-terminal` against a Zig-built `ghostty-vt-static.lib`, `-app`); `regina-client` stops at `ring`'s C build (no MSVC CRT headers or `lib.exe`), which Exact itself reports for its own cross-builds |
+| Android phones, tablets, Chromebooks | existing build | the mouse, wheel, Ctrl+Shift+C/V, Ctrl+V and a Desktop layout (Settings › Interface) work the same; not run on a device here |
+
+The layout is chosen by `page.platform` (`desktop` in the view): Linux, Windows
+and macOS windows take the Desktop layout, a phone or tablet the Phone one, and
+Settings › Interface › Layout (Auto, Phone, Desktop) overrides it, so a tablet
+with a keyboard can ask for the Desktop one. The screens' tests run on the
+Linux host and pick Phone where they test the phone screens.
+
+What the desktop adds (all of it also harmless on a phone):
+
+- **Mouse** (`regina-frame::gesture::Gesture::mouse`, used when Exact's
+  `InputEvent::Pointer` says `PointerKind::Mouse`): left drag selects cells,
+  double click a word, triple click a line (a drag after either extends by
+  that unit), a click drops the selection, Ctrl+click opens a link. A program
+  that asked for the mouse gets every button's press, motion and release
+  (with Ctrl/Alt/Shift in the report); Shift hands the mouse back to the
+  terminal's selection, as in other terminals. Touch keeps its own gestures.
+- **Wheel** scrolls the scrollback (or reaches a program with the mouse);
+  Ctrl+wheel and Ctrl+plus, Ctrl+minus, Ctrl+0 change the font size.
+- **Keys**: every hardware key goes through libghostty's key encoder (the
+  existing path); a terminal that opens on the Desktop layout focuses its
+  input field at once (a `task` after the route's own focus). The accessory
+  bar and the keyboard button are not shown.
+- **Clipboard**: Ctrl+Shift+C / Ctrl+Insert copy the selection,
+  Ctrl+Shift+V / Shift+Insert paste (Ctrl+C and Ctrl+V stay the program's).
+  The Copy and Copy all menu entries go the same way. Exact's Linux host has
+  no clipboard of its own at the pinned commit, so on Linux the data crate
+  (`regina/data/src/clipboard.rs`) calls `wl-copy`/`wl-paste` (wl-clipboard),
+  or `xclip`/`xsel` on X11, and keeps an in-app copy when none is installed.
+  Windows, Android and macOS use Exact's own `copyText` and paste event
+  (Windows Terminal's habit: Ctrl+C with a selection copies it).
+- **Resize**: the canvas re-fits the grid on every window size and tells the
+  core (the existing `size` path). `home` is a split route, so a wide window
+  shows the session list beside the terminal.
+- **Pairing**: no camera on a desktop, so the connect sheet has a field for
+  the `regina://pair?...` link `rgn pair` prints (the QR button is hidden);
+  Set Up Manually stays.
+- **Host store**: Exact's secret store. Linux: a `0600` file under
+  `$XDG_DATA_HOME/exact/com.patcito.regina/secrets` (Exact's own Linux store;
+  not encrypted, and not libsecret). Windows: Exact keeps secrets in memory
+  only at the pinned commit, so a Windows build forgets paired hosts when it
+  quits until Exact stores them.
+
+Needs and limits: Exact's Linux host draws in a Wayland window (or on a
+DRM/KMS console), not in an X11 window. The terminal canvas is a wgpu surface,
+so the machine needs a Vulkan driver (Mesa's `vulkan-swrast` makes a plain VM
+work); without one the terminal area stays blank (Exact reports `no suitable
+graphics adapter`). The package carries `libregina_gpu.so` beside the host,
+where Exact looks for it. Exact has no Linux release profile: the binary is
+its `host-dev` build (optimized, not stripped of Exact's agent), and the secret
+store is a `0600` file. Windows is "early" in Exact and has no `--variant`
+builds. Nothing here signs or uploads anything.
+
+Checking it without a window: `bun exact.mjs agent linux` drives the host
+headless. A drive gets the text rows for the terminal; with
+`REGINA_NET_ON_HOST=1`, `EXACT_GPU_RENDER=1` and a Vulkan driver
+(`VK_DRIVER_FILES`) it draws the real canvas, which is how the desktop was
+screenshotted against a scratch herdr-core (`herdr-core pair --host 127.0.0.1`
+for the link). The agent's `type` replaces the field's whole value, so only its
+first line of typing in a session lands whole.
 
 ## Phase plan
 

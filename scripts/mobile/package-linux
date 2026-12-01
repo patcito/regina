@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# Packages Regina's Exact Linux host (mobile/regina) as a tarball to unpack and
+# run on any x86-64 Linux: Exact has no Linux release packager, so this one
+# wraps what `bun regina/exact.mjs linux` builds (a host-dev binary) in the few
+# files a desktop install needs.
+#
+#   scripts/mobile/package-linux                 # build the host, then package it
+#   scripts/mobile/package-linux --skip-build    # package the binary Exact already built
+#   scripts/mobile/package-linux --dry-run       # print what it would do
+#   scripts/mobile/package-linux --out DIR       # where to write (default ~/apk-outbox)
+#
+# Output, named after HEAD's short sha (inside: the tarball, the checksum and
+# the PKGBUILD that packages it):
+#   $OUT_DIR/regina-exact-linux-<sha8>.tar.gz
+#   $OUT_DIR/regina-exact-linux-<sha8>.tar.gz.sha256   sha256sum format, the file name only
+#   $OUT_DIR/regina-exact-linux-<sha8>.PKGBUILD        the tarball's own PKGBUILD with its sha256sums filled in
+#
+# The tarball, all owned root:root and sorted for reproducibility (mtime is the
+# commit's), under regina-exact-linux-<sha8>/:
+#   bin/regina-linux   the host, stripped
+#   bin/libregina_gpu.so   the terminal canvas module, which Exact opens from beside the host
+#   bin/regina         a launcher that sets EXACT_SIZE and warns off plain X11
+#   share/applications/com.patcito.regina.desktop
+#   share/icons/hicolor/1024x1024/apps/com.patcito.regina.png
+#   install.sh         ./install.sh [--prefix DIR] | --uninstall
+#   PKGBUILD           an Arch stub (its sha256sums is SKIP: it is the tarball's own hash)
+#   README.txt         how to run it and the keyboard shortcuts
+#
+# Environment:
+#   REGINA_LINUX_BINARY   package this file instead of asking Exact (no build at all)
+#   REGINA_OUT_DIR        default output directory (~/apk-outbox)
+#   REGINA_MIN_FREE_GB    free space required before starting (25)
+#
+# The build takes /tmp/exact-rust-build.lock (REGINA_BUILD_LOCK) so two Exact
+# Rust builds never run at once on a shared machine, and refuses to start with
+# less than REGINA_MIN_FREE_GB GB free. Nothing is signed, nothing goes over
+# the network, and only this script's own output files are written.
+set -euo pipefail
+# shellcheck source=scripts/mobile/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+OUT_DIR="${REGINA_OUT_DIR:-$HOME/apk-outbox}"
+SKIP_BUILD=0
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) [ "$#" -ge 2 ] || die "--out needs a directory"; OUT_DIR="$2"; shift 2 ;;
+    --out=*) OUT_DIR="${1#*=}"; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+
+sha8="$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null)" || die "no git checkout at $ROOT"
+[ -n "$sha8" ] || die "no HEAD commit in $ROOT"
+mtime="$(git -C "$ROOT" log -1 --format=%ct HEAD)"
+name="regina-exact-linux-$sha8"
+tar="$OUT_DIR/$name.tar.gz"
+sumfile="$tar.sha256"
+pkgbuild_out="$OUT_DIR/$name.PKGBUILD"
+icon="$APP_DIR/assets/icon.png"
+[ -f "$icon" ] || die "no app icon at $icon"
+exact_cmd=(bun --no-env-file regina/exact.mjs linux --json)
+
+members=(bin/regina-linux bin/libregina_gpu.so bin/regina "share/applications/$APP_ID.desktop"
+  "share/icons/hicolor/1024x1024/apps/$APP_ID.png" install.sh PKGBUILD README.txt)
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "dry-run: lock $BUILD_LOCK, need ${MIN_FREE_GB} GB free on $OUT_DIR"
+  if [ -n "${REGINA_LINUX_BINARY:-}" ]; then
+    echo "dry-run: binary $REGINA_LINUX_BINARY (REGINA_LINUX_BINARY: no build)"
+  else
+    [ "$SKIP_BUILD" = 1 ] && echo "dry-run: --skip-build: no fresh build; the command only reports the binary Exact has"
+    echo "dry-run: (cd mobile && ${exact_cmd[*]})  # host-dev build; the binary is the last stdout line's path"
+  fi
+  echo "dry-run: stage $name/ as root:root, mtime @$mtime"
+  for m in "${members[@]}"; do echo "dry-run:   $name/$m"; done
+  echo "dry-run: strip bin/regina-linux (when strip exists), chmod 755 bin/regina"
+  echo "dry-run: tar -C <stage> --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
+  echo "dry-run: sha256sum -> $sumfile"
+  echo "dry-run: verify tar tzf, file (ELF x86-64), ldd (no 'not found')"
+  echo "dry-run: -> $tar"
+  echo "dry-run: -> $pkgbuild_out (sha256sums of the tarball)"
+  exit 0
+fi
+
+mkdir -p "$OUT_DIR"
+gb="$(free_gb "$OUT_DIR")"
+[ "$gb" -ge "$MIN_FREE_GB" ] || die "only ${gb} GB free on $OUT_DIR, need ${MIN_FREE_GB} (REGINA_MIN_FREE_GB)"
+
+# The binary: Exact's, reported by the same command that builds it, or a file
+# the caller already has.
+binary=""
+if [ -n "${REGINA_LINUX_BINARY:-}" ]; then
+  dir="$(cd "$(dirname "$REGINA_LINUX_BINARY")" 2>/dev/null && pwd)" \
+    || die "REGINA_LINUX_BINARY=$REGINA_LINUX_BINARY is not a path this machine has"
+  binary="$dir/$(basename "$REGINA_LINUX_BINARY")"
+  [ -f "$binary" ] || die "REGINA_LINUX_BINARY=$REGINA_LINUX_BINARY is not a file"
+  note "packaging $binary (REGINA_LINUX_BINARY: no build)"
+else
+  exec 9>"$BUILD_LOCK"
+  note "waiting for $BUILD_LOCK"
+  flock -w 3600 9 || die "could not take $BUILD_LOCK within an hour"
+  log="$OUT_DIR/$name.exact.log"
+  export EXACT_FEEDBACK=0
+  if [ "$SKIP_BUILD" = 1 ]; then
+    # Exact has no "report the path only": the same command names the binary,
+    # and its cargo build relinks nothing while the sources are unchanged.
+    note "--skip-build: asking Exact for the binary it already built"
+  fi
+  note "bun regina/exact.mjs linux --json (log: $log)"
+  set +e
+  in_mobile EXACT_FEEDBACK -- bun --no-env-file regina/exact.mjs linux --json >"$log.json" 2>"$log"
+  status=$?
+  set -e
+  result="$(tail -n 1 "$log.json" 2>/dev/null || true)"
+  [ "$status" = 0 ] || die "exact linux failed ($status): ${result:-no JSON}; see $log"
+  binary="$(printf '%s' "$result" | bun -e 'const r = JSON.parse(await Bun.stdin.text()); if (!r.path) { console.error(r.error ?? "no path"); process.exit(1) } console.log(r.path)')" \
+    || die "exact printed no binary path: $result"
+  # Relative paths are the working directory's, which is mobile/.
+  case "$binary" in /*) ;; *) binary="$MOBILE/$binary" ;; esac
+  [ -f "$binary" ] || die "exact reported $binary, which does not exist"
+  rm -f "$log.json"
+  note "built $binary"
+  # Exact writes the app's desktop entry beside the binary with the build path
+  # as its Exec; this tarball generates its own, so that file is only reported.
+  [ -f "$(dirname "$binary")/$APP_ID.desktop" ] || note "no $APP_ID.desktop beside the binary (Exact writes one; this tarball generates its own anyway)"
+fi
+
+# Exact loads the terminal canvas (the GPU module) from beside the binary when
+# the window opens: without libregina_gpu.so the terminal draws nothing.
+gpu="$(dirname "$binary")/libregina_gpu.so"
+[ -f "$gpu" ] || die "no libregina_gpu.so beside $binary (Exact builds it with the Linux host; REGINA_LINUX_BINARY needs it too)"
+
+stage="$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+pkg="$stage/$name"
+mkdir -p "$pkg/bin" "$pkg/share/applications" "$pkg/share/icons/hicolor/1024x1024/apps"
+
+note "staging $name/"
+install -m 755 "$binary" "$pkg/bin/regina-linux"
+if command -v strip >/dev/null 2>&1; then
+  note "stripping bin/regina-linux"
+  strip --strip-unneeded "$pkg/bin/regina-linux" 2>/dev/null \
+    || strip "$pkg/bin/regina-linux" \
+    || note "strip failed; keeping the binary as built"
+fi
+chmod 755 "$pkg/bin/regina-linux"
+install -m 755 "$gpu" "$pkg/bin/libregina_gpu.so"
+if command -v strip >/dev/null 2>&1; then
+  strip --strip-unneeded "$pkg/bin/libregina_gpu.so" 2>/dev/null || note "strip failed on libregina_gpu.so; keeping it as built"
+fi
+
+# The launcher: the binary beside it, a window size, a Wayland warning, and
+# exec so Ctrl+C and window signals reach the terminal itself.
+cat >"$pkg/bin/regina" <<'EOF'
+#!/bin/sh
+# Regina: runs regina-linux, the Exact Linux host, from beside this script.
+# Everything given here is passed straight through.
+set -eu
+
+# This script's own directory, following symlinks (a link in ~/bin, /usr/bin).
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname -- "$self")/$link ;;
+  esac
+done
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+
+# The window Exact's host opens, as app.json declares it.
+[ -n "${EXACT_SIZE:-}" ] || export EXACT_SIZE=1100x720
+
+# Exact's Linux host draws through Wayland; on plain X11 it shows nothing, so
+# say why now rather than leaving an empty window on screen.
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
+  echo "regina: Exact's Linux host needs a Wayland session (DISPLAY=$DISPLAY, no WAYLAND_DISPLAY); it does not draw on plain X11." >&2
+fi
+
+exec "$here/regina-linux" "$@"
+EOF
+chmod 755 "$pkg/bin/regina"
+
+# The desktop entry is generated, not Exact's: its Exec has to be the name an
+# install puts in PATH, not the build path.
+cat >"$pkg/share/applications/$APP_ID.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Regina
+Comment=Terminal for herdr-core hosts
+Exec=regina %u
+Icon=$APP_ID
+Terminal=false
+Categories=System;TerminalEmulator;
+MimeType=x-scheme-handler/regina;
+StartupWMClass=$APP_ID
+EOF
+chmod 644 "$pkg/share/applications/$APP_ID.desktop"
+
+install -m 644 "$icon" "$pkg/share/icons/hicolor/1024x1024/apps/$APP_ID.png"
+
+cat >"$pkg/install.sh" <<'EOF'
+#!/bin/sh
+# Installs Regina for the current user, or anywhere with --prefix.
+#
+#   ./install.sh                  into $HOME/.local (bin, share/applications, share/icons)
+#   ./install.sh --prefix DIR     into DIR (e.g. /usr/local, as root)
+#   ./install.sh --uninstall      remove the files this script installs
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+prefix=${PREFIX:-$HOME/.local}
+uninstall=0
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --prefix) [ "$#" -ge 2 ] || { echo "install.sh: --prefix needs a directory" >&2; exit 2; }; prefix=$2; shift 2 ;;
+    --prefix=*) prefix=${1#*=}; shift ;;
+    --uninstall) uninstall=1; shift ;;
+    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "install.sh: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+case $prefix in
+  /*) ;;
+  *) prefix=$(pwd)/$prefix ;;
+esac
+bindir=$prefix/bin
+appsdir=$prefix/share/applications
+icondir=$prefix/share/icons/hicolor/1024x1024/apps
+entry=$appsdir/com.patcito.regina.desktop
+icon=$icondir/com.patcito.regina.png
+
+# The caches the desktop and icon themes keep, when this machine has the tools.
+refresh() {
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$appsdir" >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$prefix/share/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+}
+
+if [ "$uninstall" = 1 ]; then
+  rm -f "$bindir/regina" "$bindir/regina-linux" "$bindir/libregina_gpu.so" "$entry" "$icon"
+  refresh
+  echo "Removed Regina from $prefix"
+  exit 0
+fi
+
+mkdir -p "$bindir" "$appsdir" "$icondir"
+install -m 755 "$here/bin/regina-linux" "$bindir/regina-linux"
+# Exact opens the terminal canvas module from beside the binary.
+install -m 755 "$here/bin/libregina_gpu.so" "$bindir/libregina_gpu.so"
+install -m 755 "$here/bin/regina" "$bindir/regina"
+install -m 644 "$here/share/icons/hicolor/1024x1024/apps/com.patcito.regina.png" "$icon"
+# The entry's Exec becomes the launcher's absolute path. `%` is the Exec key's
+# field code (doubled), and the spec quotes an argument that holds anything but
+# plain characters (a prefix with a space or an &), so do that here.
+target=$bindir/regina
+target_exec=$(printf '%s' "$target" | sed 's/%/%%/g')
+case $target in
+  *[!A-Za-z0-9/._-]*)
+    target_exec=$(printf '%s' "$target_exec" | sed 's/[\\"$`]/\\&/g')
+    target_exec="\"$target_exec\""
+    ;;
+esac
+# sed's replacement: the backslashes above and any & or | kept literal.
+replacement=$(printf '%s' "$target_exec" | sed 's/[\\&|]/\\&/g')
+sed "s|^Exec=.*|Exec=$replacement %u|" "$here/share/applications/com.patcito.regina.desktop" >"$entry"
+chmod 644 "$entry"
+refresh
+
+echo "Installed Regina into $prefix"
+echo "  run it:         $bindir/regina"
+echo "  desktop entry:  $entry"
+case ":$PATH:" in
+  *":$bindir:"*) ;;
+  *) echo "  note: $bindir is not on your PATH; add it to run 'regina' from a shell." ;;
+esac
+echo "Regina needs a Wayland session; it does not draw on plain X11."
+EOF
+chmod 755 "$pkg/install.sh"
+
+# One template, two PKGBUILDs: inside the tarball the checksum cannot be its
+# own (SKIP), and the copy written beside the tarball carries the real one.
+cat >"$stage/PKGBUILD.in" <<'EOF'
+# Regina's Exact Linux host, from the tarball beside this file: nothing is
+# downloaded, so makepkg packages the local source as it is.
+#   makepkg -si
+pkgname=regina-exact-bin
+pkgver=@SHA8@
+pkgrel=1
+pkgdesc="Regina terminal host (Exact Linux build, for herdr-core hosts)"
+arch=('x86_64')
+url="https://github.com/patcito/regina"
+license=('Apache-2.0')
+depends=(
+  'glibc'
+  'wayland'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+)
+optdepends=(
+  'wl-clipboard: system clipboard copy and paste in the terminal'
+)
+_sha=@SHA8@
+source=("regina-exact-linux-${_sha}.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+  cd "${srcdir}/regina-exact-linux-${_sha}"
+  install -Dm755 bin/regina "${pkgdir}/usr/bin/regina"
+  install -Dm755 bin/regina-linux "${pkgdir}/usr/bin/regina-linux"
+  install -Dm755 bin/libregina_gpu.so "${pkgdir}/usr/bin/libregina_gpu.so"
+  install -Dm644 share/applications/com.patcito.regina.desktop \
+    "${pkgdir}/usr/share/applications/com.patcito.regina.desktop"
+  install -Dm644 share/icons/hicolor/1024x1024/apps/com.patcito.regina.png \
+    "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/com.patcito.regina.png"
+}
+EOF
+sed "s/@SHA8@/$sha8/g; s/@SHA256@/SKIP/g" "$stage/PKGBUILD.in" >"$pkg/PKGBUILD"
+chmod 644 "$pkg/PKGBUILD"
+
+cat >"$pkg/README.txt" <<EOF
+Regina $sha8 — the Exact Linux host of the Regina terminal
+========================================================
+
+This tarball is one app: bin/regina-linux, the terminal Exact built for Linux,
+with bin/regina, a launcher that runs it. It talks to a herdr-core host (rgn
+or herdr-core) running on a machine you own; on its own it shows the app and
+its Connect screen.
+
+Install it, or run it in place
+------------------------------
+  ./install.sh                    into \$HOME/.local (bin/ and share/)
+  ./install.sh --prefix /usr/local
+  ./bin/regina                    run it straight from this directory
+
+Installing puts the launcher in PREFIX/bin, the desktop entry in
+PREFIX/share/applications and the icon in PREFIX/share/icons, so the app shows
+up in your launcher. ./install.sh --uninstall removes them again.
+
+Requirements
+------------
+- A Wayland session. Exact's Linux host draws through Wayland and does not
+  draw on plain X11; under X11 you get an empty window. XWayland is not enough
+  either — run it in a Wayland session.
+- A Vulkan driver (Mesa's, or your GPU vendor's): the terminal canvas is drawn
+  by the GPU. On a machine with none (a plain VM) the terminal area stays
+  blank; Mesa's software Vulkan (Arch: vulkan-swrast) makes it work there.
+- wl-clipboard (optional): the wl-copy/wl-paste tools give the terminal the
+  system clipboard. Without them copy and paste stay inside the terminal.
+
+Connecting to a host
+--------------------
+Run "rgn pair" (or "herdr-core pair") on the machine with the sessions. It
+prints a QR code and a regina://pair?... link: paste that link into the app's
+Connect to Remote Host field, confirm, and the session list appears. The
+manual form (address, port, name, token, fingerprint) does the same by hand.
+
+Keyboard and mouse
+------------------
+  Ctrl+Shift+C              copy the selection
+  Ctrl+Shift+V, Shift+Insert  paste
+  Ctrl+plus / Ctrl+minus    larger / smaller font
+  Ctrl+0                    the default font size
+  mouse drag                select text
+  double click              select the word under the pointer
+  triple click              select the line
+  Shift + drag              select even while a program has the mouse
+  wheel                     scroll the scrollback
+
+Arch Linux
+----------
+PKGBUILD next to this README packages this tarball (it is its own source, no
+download). Put the two files in one directory and run "makepkg -si". The copy
+of the PKGBUILD beside the tarball has the tarball's real sha256sums; the one
+inside is a stub, since a file cannot contain its own hash.
+EOF
+chmod 644 "$pkg/README.txt"
+
+note "tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
+tar -C "$stage" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$mtime" -czf "$tar" "$name"
+sha="$(sha256sum "$tar" | awk '{print $1}')"
+( cd "$OUT_DIR" && printf '%s  %s\n' "$sha" "$name.tar.gz" >"$name.tar.gz.sha256" )
+sed "s/@SHA8@/$sha8/g; s/@SHA256@/$sha/g" "$stage/PKGBUILD.in" >"$pkgbuild_out"
+chmod 644 "$pkgbuild_out"
+
+note "verifying $tar"
+tar tzf "$tar" >/dev/null || die "tar tzf cannot read $tar"
+for m in "${members[@]}"; do
+  tar tzf "$tar" "$name/$m" >/dev/null 2>&1 || die "the tarball has no $name/$m"
+done
+( cd "$OUT_DIR" && sha256sum -c "$name.tar.gz.sha256" >/dev/null ) || die "$sumfile does not match $tar"
+# The staged copy is byte for byte what the tarball holds.
+file_out="$(file -b "$pkg/bin/regina-linux")"
+case "$file_out" in
+  *ELF*64-bit*x86-64*) ;;
+  *) die "bin/regina-linux is not an ELF x86-64 binary: $file_out" ;;
+esac
+ldd_out="$(ldd "$pkg/bin/regina-linux" 2>&1 || true)"
+case "$ldd_out" in
+  *"not found"*) die "bin/regina-linux needs libraries that are not installed:
+$ldd_out" ;;
+esac
+
+note "wrote $sumfile and $pkgbuild_out"
+printf '%s\n' "$tar"
+printf '%s  %s\n' "$sha" "$name.tar.gz"
