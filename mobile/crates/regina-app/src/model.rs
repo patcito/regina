@@ -79,6 +79,21 @@ pub struct HostConfig {
     /// different core answering at the address is refused.
     #[serde(default)]
     pub core_id: String,
+    /// A core on this very machine, at its own unix socket (or Windows named
+    /// pipe). A host that has one is only ever reached there: the socket names
+    /// exactly one core, and its own permissions are the authentication.
+    #[serde(default)]
+    pub local_socket: String,
+    /// A core reached over ssh: an ssh target (`user@host`, a config alias),
+    /// or, with `ssh_via`, a local command line that runs a shell line there.
+    #[serde(default)]
+    pub ssh_target: String,
+    /// `ssh_target` is a command line, not an ssh target (the old core's `via`).
+    #[serde(default)]
+    pub ssh_via: bool,
+    /// The core-side session to `connect` to over ssh (empty: its default).
+    #[serde(default)]
+    pub ssh_session: String,
 }
 
 impl std::fmt::Debug for HostConfig {
@@ -95,13 +110,49 @@ impl std::fmt::Debug for HostConfig {
             .field("tcp_candidates", &self.tcp_candidates)
             .field("last_good", &self.last_good)
             .field("core_id", &self.core_id)
+            .field("local_socket", &self.local_socket)
+            .field("ssh_target", &self.ssh_target)
+            .field("ssh_via", &self.ssh_via)
+            .field("ssh_session", &self.ssh_session)
             .finish()
     }
 }
 
 impl HostConfig {
-    /// `host:port`, bracketing an IPv6 literal.
+    /// Whether there is a network address to dial at all. A host with none is
+    /// reached only by its local socket or over ssh, and there is nothing to
+    /// race or fall back to.
+    pub fn has_direct(&self) -> bool {
+        !self.address.trim().is_empty()
+    }
+
+    /// How this host is reached, in one word: `local` (a socket on this
+    /// machine), `paired` (a pinned address, with ssh behind it when it has
+    /// one), or `ssh` (nothing but an ssh route).
+    pub fn route_kind(&self) -> &'static str {
+        if !self.local_socket.is_empty() {
+            "local"
+        } else if self.has_direct() {
+            "paired"
+        } else {
+            "ssh"
+        }
+    }
+
+    /// What the host list and the editor show for this host: the socket path
+    /// for a core on this machine, `ssh <target>` for one reachable only that
+    /// way, else `host:port` (bracketing an IPv6 literal).
     pub fn endpoint(&self) -> String {
+        if !self.local_socket.is_empty() {
+            return self.local_socket.clone();
+        }
+        if !self.has_direct() {
+            // Nothing to dial: name the way in instead of an empty `:0`.
+            if self.ssh_target.is_empty() {
+                return String::new();
+            }
+            return if self.ssh_via { format!("via {}", self.ssh_target) } else { format!("ssh {}", self.ssh_target) };
+        }
         if self.address.contains(':') {
             format!("[{}]:{}", self.address, self.port)
         } else {
@@ -118,7 +169,11 @@ impl HostConfig {
                 out.push(a.to_string());
             }
         };
-        push(&self.endpoint());
+        // A host with no address has no endpoint to add: its display text is
+        // its socket or its ssh target, which is not a QUIC address.
+        if self.has_direct() {
+            push(&self.endpoint());
+        }
         for a in &self.quic_candidates {
             push(a);
         }
@@ -141,11 +196,14 @@ impl HostConfig {
     }
 }
 
-/// Which wire a connection runs on (herdr-core's QUIC, or its pinned TLS-over-TCP fallback).
+/// Which wire a connection runs on (herdr-core's QUIC, its pinned TLS-over-TCP
+/// fallback, a socket on this machine, or `herdr-core connect`'s stdio over ssh).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transport {
     Quic,
     Tcp,
+    Local,
+    Ssh,
 }
 
 impl Transport {
@@ -153,6 +211,8 @@ impl Transport {
         match self {
             Transport::Quic => "QUIC",
             Transport::Tcp => "TCP+TLS",
+            Transport::Local => "Local socket",
+            Transport::Ssh => "SSH",
         }
     }
 }
@@ -604,5 +664,43 @@ mod tests {
         c.token = "a-secret-token-value".into();
         let shown = format!("{c:?}");
         assert!(!shown.contains("a-secret-token-value") && shown.contains("<20 bytes>"), "{shown}");
+    }
+
+    /// A host with no address is not a `host:port`: it shows the way in it
+    /// actually has (a socket path, an ssh target), and no QUIC candidate is
+    /// invented out of that text.
+    #[test]
+    fn a_host_without_an_address_shows_its_route() {
+        let mut c = HostConfig {
+            id: "h".into(),
+            name: "This computer".into(),
+            local_socket: "/run/user/1000/herdr-core/default.sock".into(),
+            ..Default::default()
+        };
+        assert_eq!(c.endpoint(), "/run/user/1000/herdr-core/default.sock");
+        assert_eq!(c.route_kind(), "local");
+        assert!(!c.has_direct());
+        assert!(c.quic_candidates().is_empty(), "{:?}", c.quic_candidates());
+        // An ssh route, by target and by command line.
+        c.local_socket.clear();
+        c.ssh_target = "can@build-01.lan".into();
+        assert_eq!(c.endpoint(), "ssh can@build-01.lan");
+        assert_eq!(c.route_kind(), "ssh");
+        c.ssh_target = "gh codespace ssh -c abc --".into();
+        c.ssh_via = true;
+        assert_eq!(c.endpoint(), "via gh codespace ssh -c abc --");
+        // A paired host keeps its endpoint and its socket's text is not dialled
+        // once it has an address: the address is the direct route.
+        c.ssh_via = false;
+        c.ssh_target = "can@build-01.lan".into();
+        c.address = "192.0.2.10".into();
+        c.port = 4433;
+        assert_eq!(c.endpoint(), "192.0.2.10:4433");
+        assert_eq!(c.route_kind(), "paired");
+        assert_eq!(c.quic_candidates(), ["192.0.2.10:4433"]);
+        // Nothing at all: nothing to show, and still no invented candidate.
+        let empty = HostConfig::default();
+        assert_eq!(empty.endpoint(), "");
+        assert!(empty.quic_candidates().is_empty());
     }
 }

@@ -79,5 +79,69 @@
     "quic_addr": "198.51.100.7:4433",
     "quic_cert_sha256": "not-a-fingerprint"
   },
+  {
+    "name": "box-example",
+    "target": "user@box.example",
+    "via": false,
+    "temporary": false,
+    "session": "work",
+    "id": "0718293ab4c5d6e70718293ab4c5d6e7",
+    "host": "box",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null
+  },
+  {
+    "name": "codespace",
+    "target": "gh codespace ssh -c abc --",
+    "via": true,
+    "temporary": false,
+    "session": null,
+    "id": "18293ab4c5d6e7f818293ab4c5d6e7f8",
+    "host": "codespace",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null
+  },
+  {
+    "name": "tmp-box",
+    "target": "user@tmp.example",
+    "via": false,
+    "temporary": true,
+    "session": null,
+    "id": "293ab4c5d6e7f809293ab4c5d6e7f809",
+    "host": "tmp-box",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null
+  },
+  {
+    "name": "lab-ssh-quic",
+    "target": "user@lab.example",
+    "via": false,
+    "temporary": false,
+    "session": "main",
+    "id": "3ab4c5d6e7f8091a3ab4c5d6e7f8091a",
+    "host": "lab",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "quic_addr": "198.51.100.20:4433",
+    "quic_cert_sha256": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+  },
+  {
+    "name": "damaged-pin",
+    "target": "",
+    "via": false,
+    "temporary": false,
+    "session": null,
+    "id": "4bc5d6e7f8091a2b4bc5d6e7f8091a2b",
+    "host": "damaged-pin",
+    "version": "0.1.30",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "quic_addr": "198.51.100.21:4433",
+    "quic_cert_sha256": "not-a-fingerprint"
+  },
   "an entry a newer core wrote"
 ]

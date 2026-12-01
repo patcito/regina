@@ -803,6 +803,49 @@ impl Regina {
     }
 }
 
+/// Starts this computer's core the way the old app did when nothing answered
+/// on its socket: `herdr-core server start`, the core's own idempotent start
+/// (it takes the core's lock, detaches, and returns once the core listens).
+/// Looks for `herdr-core` on PATH, then in `~/.local/bin` (where its installer
+/// puts it). Never installs anything and never waits long: a launch must not
+/// hang on a core that will not start. `true` when the command succeeded.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn start_core() -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let exe = if cfg!(windows) { "herdr-core.exe" } else { "herdr-core" };
+    let on_path = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|dir| dir.join(exe))
+        .find(|p| p.is_file());
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
+    let installed = home.map(|h| h.join(".local").join("bin").join(exe)).filter(|p| p.is_file());
+    let Some(bin) = on_path.or(installed) else { return false };
+    let mut cmd = Command::new(bin);
+    cmd.args(["server", "start"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A background start must not open a console of its own.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                // The core, if it started, is detached and keeps running.
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Where the previous (desktop) app left its files, from this process's
 /// environment. `REGINA_NO_OLD_IMPORT` (any value) turns the import off: the
 /// headless screen tests set it so a developer's own old files never change
@@ -1211,6 +1254,8 @@ impl DataSource for Regina {
                             cert_pin: h.cert_pin,
                             token: h.token,
                             core_id: h.core_id,
+                            // A transport store kept the direct routes only.
+                            ..Default::default()
                         })
                         .collect();
                     self.core.import_legacy(&hosts);
@@ -1222,18 +1267,33 @@ impl DataSource for Regina {
                     self.core.secrets_dirty = true;
                 }
             }
-            // The previous (desktop) app's machines: looked for once, on this
-            // computer, so an upgrade keeps what the person had paired. A
-            // phone has none (and no old core there to reach). What is left
-            // out is in the log with its reason; the counts are the report.
+            // The previous (desktop) app's machines, and its core on this
+            // computer: this computer only (a phone has none of it). What is
+            // left out is in the log with its reason; the counts are the report.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if self.core.wants_old_import() {
-                let carry = old_locations().map(|at| regina_app::legacy::OldStore::read(&at));
-                if let Some(old) = carry {
+            if let Some(at) = old_locations() {
+                let mut old = regina_app::legacy::OldStore::read(&at);
+                // The old app started its core when none answered: so does this
+                // one, when this computer has had a core (its state is there), a
+                // `herdr-core` is installed, and the person did not remove the
+                // host. `herdr-core server start` is the core's own idempotent
+                // start (it takes its own lock and detaches).
+                if old.local_socket.is_none() && !self.core.local_removed() && old.had_core() && start_core() {
+                    old = regina_app::legacy::OldStore::read(&at);
+                }
+                if self.core.wants_old_import() {
                     let report = self.core.import_old_store(&old);
                     if report.imported > 0 {
                         self.core.secrets_dirty = true;
                     }
+                }
+                // This computer's own core on every launch, not only the first:
+                // `rgn` starts it and stops it, so a core that answers later is
+                // picked up here. A person who removed it is not given it back
+                // (`remove_host` remembers that), and a host already listed for
+                // this core or this socket is never touched.
+                if let Some((socket, id)) = regina_app::legacy::local_core(&old) {
+                    self.core.ensure_local_core(&socket, id.as_deref());
                 }
             }
         }
