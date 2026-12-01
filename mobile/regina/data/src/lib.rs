@@ -744,13 +744,14 @@ impl Regina {
 
 // ---- the terminal canvas (Lane B: data/src/terminal.rs) ----------------------
 
+mod clipboard;
 mod terminal;
 pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest};
 
-/// Only a phone binary answers a terminal's frame: the bake (on the build
-/// machine) would otherwise compile one into the plan, and the headless
-/// Linux host draws `TerminalCanvas`'s text rows instead. A desktop
-/// development run with `REGINA_NET_ON_HOST=1` answers it too (`answers_here`).
+/// A running host (a phone, a desktop window) answers a terminal's frame; the
+/// bake (on the build machine) must not compile one into the plan, and the
+/// headless Linux host an agent drives draws `TerminalCanvas`'s text rows
+/// instead. A drive with `REGINA_NET_ON_HOST=1` answers it too (`answers_live`).
 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
@@ -776,16 +777,20 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         open: open.unwrap_or_default(),
         reset: v.reset,
         restock: v.restock,
+        copy: v.copy,
     }
     .to_value()
 }
 
-/// One of [`TERMINAL_SOURCES`], or `None` for any other name.
-fn terminal_source(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
+/// One of [`TERMINAL_SOURCES`], or `None` for any other name. `live`: asked by a
+/// running host (`DataSource::answer`), not by the bake (`DataSource::query`, run
+/// on the build machine, which must not compile a frame into the plan). A desktop
+/// host (Linux, Windows) answers its frame live like a phone does.
+fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Value, DataError>> {
     let unavailable = |e: String| DataError::Unavailable(e);
     Some(match source {
         "terminalFrame" => {
-            if !answers_here() {
+            if !live && !answers_here() {
                 return Some(Err(DataError::DeferredAtBake {
                     message: "a terminal's frame is answered on the device, never baked".into(),
                     warning: false,
@@ -972,7 +977,7 @@ impl Regina {
             }
         }
         self.sync_terminal(&key);
-        let answer = terminal_source(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())));
+        let answer = terminal_source(source, args, answers_live()).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())));
         self.sync_terminal(&key);
         answer.map(Answer::Now)
     }
@@ -994,6 +999,15 @@ fn answers_here() -> bool {
     cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("REGINA_NET_ON_HOST").is_some_and(|v| v == "1")
 }
 
+/// A running host answers the terminal's frame: a phone, and a desktop window
+/// (Linux, Windows) drawing the GPU canvas. Not an Exact agent's drive, the
+/// headless host `mobile/tests/run.sh` runs the screens on, which has no GPU
+/// to draw it and shows the text rows instead, unless it asks for the frame
+/// with `REGINA_NET_ON_HOST=1`.
+fn answers_live() -> bool {
+    answers_here() || std::env::var_os("EXACT_AGENT").is_none()
+}
+
 impl DataSource for Regina {
     fn grants(&self) -> &str {
         static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1007,7 +1021,7 @@ impl DataSource for Regina {
     }
 
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
-        if let Some(answer) = terminal_source(source, args) {
+        if let Some(answer) = terminal_source(source, args, false) {
             return answer;
         }
         if let Some(answer) = pure(source, args) {
@@ -1237,11 +1251,11 @@ mod tests {
         // its own any more: the one host store and the client are AppCore's.
         for &s in TERMINAL_SOURCES {
             assert!(pure(s, &[]).is_none() && placeholder(s).is_none(), "{s}");
-            assert!(terminal_source(s, &[]).is_some(), "{s}");
+            assert!(terminal_source(s, &[], false).is_some(), "{s}");
         }
         for s in ["reginaNet", "reginaPair", "reginaInput", "reginaAddHost"] {
             assert!(
-                terminal_source(s, &[]).is_none() && pure(s, &[]).is_none() && placeholder(s).is_none(),
+                terminal_source(s, &[], false).is_none() && pure(s, &[]).is_none() && placeholder(s).is_none(),
                 "{s} is still a source"
             );
         }

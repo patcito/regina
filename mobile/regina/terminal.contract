@@ -51,6 +51,9 @@ shape TermFrame
   // What the view must write back with `setRangeText` because the field holds no
   // sentinel at all (an empty field hears no Backspace): the stock, or "".
   restock: string
+  // Text the view puts on the clipboard (a copy shortcut or the Copy menu on a host whose
+  // clipboard is Exact's own); "" when none, or when the data crate copied it itself (Linux).
+  copy: string
 
 component TerminalCanvas
   props
