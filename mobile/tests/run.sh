@@ -241,7 +241,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. XX passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 90 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -354,7 +354,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 21 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 22 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
