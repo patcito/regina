@@ -811,6 +811,25 @@ component Regina
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit="split" navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
+            // An empty state is centred in the whole pane, as the split's "No Selection" beside it is
+            // (EmptyState centres in the space below the header, which sat it low). The header is
+            // after it, so it stays above it and its buttons stay reachable.
+            if home.ready and home.empty == "no-hosts"
+              column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
+                EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message="Pair with a computer running Regina to see its sessions here.")
+                  button press=openConnect buttonStyle="filled" testId="empty-connect"
+                    text "Connect to Remote Host"
+                  button press=setDemo(true) testId="empty-demo"
+                    text "Try Demo Mode"
+            else if home.ready and home.empty == "no-match"
+              column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
+                EmptyState(symbol="symbol:search", title="No Matching Sessions", message="Try another search or clear the filters.")
+                  button press=clearFilters testId="clear-filters"
+                    text "Clear Filters"
+            // The split's detail pane before a terminal opens: an EmptyState, centred in the pane
+            // by the same rule as the list's above (the host's own "No Selection" is centred apart).
+            column navigationSplit="placeholder" display="flex" position="absolute" inset=0 testId="detail-empty"
+              EmptyState(symbol="symbol:layers", title="No Selection", message="Open a session to see its terminal here.")
             header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
               button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill"
                 image (home.activeName == "" ? "symbol:icon.host-desktop" : "symbol:icon.host-desktop")
@@ -829,16 +848,9 @@ component Regina
                 if home.bannerKind == "failed" or home.bannerKind == "offline"
                   button press=connectHost(home.bannerHost) buttonStyle="bordered" testId="banner-retry"
                     text "Retry"
-            if home.ready and home.empty == "no-hosts"
-              EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message="Pair with a computer running Regina to see its sessions here.")
-                button press=openConnect buttonStyle="filled" testId="empty-connect"
-                  text "Connect to Remote Host"
-                button press=setDemo(true) testId="empty-demo"
-                  text "Try Demo Mode"
-            else if home.ready and home.empty == "no-match"
-              EmptyState(symbol="symbol:search", title="No Matching Sessions", message="Try another search or clear the filters.")
-                button press=clearFilters testId="clear-filters"
-                  text "Clear Filters"
+            if home.ready and home.empty != ""
+              // The empty states are drawn above, over the whole pane.
+              column flex=1 min-height=0
             else if not home.ready
               column flex=1 align-items="center" justify-content="center"
                 progress aria-label="Loading sessions" testId="loading"
