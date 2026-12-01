@@ -5,7 +5,14 @@ use std::process::Command;
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    if std::env::var_os("CARGO_FEATURE_PREBUILT").is_some() {
+    // `prebuilt` (the mobile apps) links a library built ahead of time. A Windows
+    // target has none of its own: unless GHOSTTY_VT_LIB_DIR names one, it is built
+    // from the submodule below, as the desktop app does (Zig finds the MSVC
+    // libc on a Windows machine, which a cross-build from Linux does not have).
+    let windows_target = std::env::var("TARGET").is_ok_and(|t| t.contains("windows"));
+    if std::env::var_os("CARGO_FEATURE_PREBUILT").is_some()
+        && !(windows_target && std::env::var_os("GHOSTTY_VT_LIB_DIR").is_none())
+    {
         return prebuilt(&manifest);
     }
     let src = manifest
@@ -102,7 +109,10 @@ fn prebuilt(manifest: &std::path::Path) {
             mobile.join("libs").join(name).join("lib")
         }
     };
-    let archive = dir.join("libghostty-vt.a");
+    // A Windows archive (GHOSTTY_VT_LIB_DIR) is Zig's static library, named as on Windows.
+    let windows = target.contains("windows");
+    let (file, link) = if windows { ("ghostty-vt-static.lib", "ghostty-vt-static") } else { ("libghostty-vt.a", "ghostty-vt") };
+    let archive = dir.join(file);
     println!("cargo:rerun-if-changed={}", archive.display());
     assert!(
         archive.is_file(),
@@ -121,7 +131,7 @@ fn prebuilt(manifest: &std::path::Path) {
         .unwrap_or_else(|| "prebuilt".into());
     println!("cargo:rustc-env=GHOSTTY_VERSION={version}");
     println!("cargo:rustc-link-search=native={}", dir.display());
-    println!("cargo:rustc-link-lib=static=ghostty-vt");
+    println!("cargo:rustc-link-lib=static={link}");
 }
 
 /// Cargo's target triple as Zig names it: `x86_64-unknown-linux-musl` ->
