@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, BackendError, BackendEvent, NewIn, Op, TermStream};
 use crate::layout::{self, Op as LayoutOp};
+use crate::machines::{self, MachineRow};
 use crate::mock::{self, MockBackend};
 use crate::model::{
     AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, Transport, relative_time,
@@ -56,6 +57,8 @@ pub struct HomeView {
     /// The newest notification, and its sequence number (0: none yet).
     pub alert: Option<Alert>,
     pub alert_seq: u64,
+    /// Terminals blocked waiting for the person, on every host: the app icon's badge.
+    pub attention: usize,
     /// A message about the spaces and tabs (a failed save), numbered like the alert.
     pub note: String,
     pub note_seq: u64,
@@ -104,6 +107,43 @@ pub struct SessionRow {
     pub host_name: String,
 }
 
+/// One host's machines, as its core last listed them, and the calls in flight.
+#[derive(Clone, Debug, Default)]
+struct MachineBook {
+    rows: Vec<MachineRow>,
+    /// A list came at least once.
+    listed: bool,
+    /// Why the last list failed ("" when it did not).
+    error: String,
+    /// What the last add, rename or remove said.
+    note: String,
+    /// The `machine.list` call in flight.
+    listing: Option<u64>,
+    /// Add, rename and remove calls in flight, with what to say when they end.
+    ops: BTreeMap<u64, (String, String)>,
+    /// When the list was last asked for (ms; 0: never).
+    asked_at: f64,
+}
+
+/// What the Machines screen shows for one host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MachinesView {
+    pub connected: bool,
+    pub listed: bool,
+    pub error: String,
+    pub note: String,
+    pub busy: bool,
+    pub rows: Vec<MachineRow>,
+}
+
+/// A change to a host's machines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachineOp {
+    Add { target: String, via: bool, name: String, temporary: bool },
+    Rename { name: String, new_name: String },
+    Remove { name: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alert {
     /// The notification's tag: a newer one for the same terminal replaces it.
@@ -112,6 +152,8 @@ pub struct Alert {
     pub body: String,
     /// The route a tap opens.
     pub url: String,
+    /// `blocked` (needs the person) or `done`: which attention sound it gets.
+    pub kind: String,
 }
 
 /// What the home screen asks for.
@@ -141,6 +183,8 @@ pub struct HostRow {
     pub demo: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
+    /// This computer's own core, reached over its socket.
+    pub local: bool,
 }
 
 /// The terminal screen's header and canvas input.
@@ -427,6 +471,10 @@ pub struct AppCore {
     created: String,
     /// Tabs shown zoomed (`host/tab`): the focused pane fills the area. A view choice, not part of the document.
     zoomed: BTreeSet<String>,
+    /// What each host's core says about the machines it reaches, while the Machines screen is open.
+    machine_books: BTreeMap<HostId, MachineBook>,
+    /// When the Machines screen last asked (ms), so the lists are only fetched while it is in use.
+    machines_wanted: f64,
     now: f64,
     /// The hosts file or the secrets changed and must be written.
     pub hosts_dirty: bool,
@@ -470,6 +518,8 @@ impl AppCore {
             last_rows: BTreeMap::new(),
             created: String::new(),
             zoomed: BTreeSet::new(),
+            machine_books: BTreeMap::new(),
+            machines_wanted: f64::NEG_INFINITY,
             now: 0.0,
             hosts_dirty: false,
             secrets_dirty: false,
@@ -1090,9 +1140,11 @@ impl AppCore {
                     self.stream.push((text, event));
                 }
                 BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),
+                BackendEvent::Rpc { host, token, result } => self.machine_answer(&host, token, result),
                 _ => {}
             }
         }
+        self.poll_machines(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
         // screen the VT engine never draws right again, and a dropped
         // `PtyState` an acknowledgement echo prediction waits for. The data
@@ -1154,6 +1206,107 @@ impl AppCore {
         &self.created
     }
 
+    // ---- machines -------------------------------------------------------------------
+
+    /// The Machines screen's view of `host`, and a note that it is in use (the
+    /// lists are fetched only while it is).
+    pub fn machines(&mut self, host: &str) -> MachinesView {
+        self.machines_wanted = self.now;
+        let connected = self.backend().state(host).is_connected();
+        match self.machine_books.get(host) {
+            Some(b) => MachinesView {
+                connected,
+                listed: b.listed,
+                error: b.error.clone(),
+                note: b.note.clone(),
+                busy: !b.ops.is_empty(),
+                rows: b.rows.clone(),
+            },
+            None => MachinesView { connected, ..Default::default() },
+        }
+    }
+
+    /// Asks every connected host for its machines now and then while the
+    /// screen is in use, one call at a time per host.
+    fn poll_machines(&mut self, now: f64) {
+        if now - self.machines_wanted > 15_000.0 {
+            return;
+        }
+        for c in self.all_configs() {
+            if !self.backend().state(&c.id).is_connected() {
+                continue;
+            }
+            let book = self.machine_books.entry(c.id.clone()).or_default();
+            if book.listing.is_some() || (book.asked_at > 0.0 && now - book.asked_at < 4_000.0) {
+                continue;
+            }
+            book.asked_at = now.max(1.0);
+            match self.backend_mut().rpc(&c.id, "machine.list", "{}".into()) {
+                Ok(token) => {
+                    if let Some(b) = self.machine_books.get_mut(&c.id) {
+                        b.listing = Some(token);
+                    }
+                }
+                Err(e) => {
+                    if let Some(b) = self.machine_books.get_mut(&c.id) {
+                        b.error = e.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    fn machine_answer(&mut self, host: &str, token: u64, result: Result<String, String>) {
+        let Some(book) = self.machine_books.get_mut(host) else { return };
+        if book.listing == Some(token) {
+            book.listing = None;
+            match result.and_then(|t| machines::parse_list(&t)) {
+                Ok(rows) => {
+                    book.rows = rows;
+                    book.listed = true;
+                    book.error.clear();
+                }
+                Err(e) => book.error = machines::explain(&e),
+            }
+        } else if let Some((done, failed)) = book.ops.remove(&token) {
+            book.note = match result {
+                Ok(_) => done,
+                Err(e) => format!("{failed}: {}", machines::explain(&e)),
+            };
+            // The list is asked again at once.
+            book.asked_at = 0.0;
+            let note = book.note.clone();
+            self.log(format!("{host}: {note}"));
+        }
+    }
+
+    /// Adds, renames or removes a machine of `host`'s core; what happened is
+    /// in the view's note once the core answered.
+    pub fn machine_op(&mut self, host: &str, op: MachineOp) -> Result<(), String> {
+        let (method, params, label) = match &op {
+            MachineOp::Add { target, via, name, temporary } => {
+                let shown = if name.trim().is_empty() { target.trim() } else { name.trim() };
+                let label = (format!("Added {shown}."), format!("Could not add {shown}"));
+                ("machine.add", machines::add_params(target, *via, name, *temporary)?, label)
+            }
+            MachineOp::Rename { name, new_name } => (
+                "machine.rename",
+                machines::rename_params(name, new_name)?,
+                (format!("Renamed {name} to {}.", new_name.trim()), format!("Could not rename {name}")),
+            ),
+            MachineOp::Remove { name } => (
+                "machine.rm",
+                machines::machine_params(name),
+                (format!("Removed {name}."), format!("Could not remove {name}")),
+            ),
+        };
+        let token = self.backend_mut().rpc(host, method, params.to_string()).map_err(|e| e.to_string())?;
+        let book = self.machine_books.entry(host.to_string()).or_default();
+        book.ops.insert(token, label);
+        book.note = String::new();
+        Ok(())
+    }
+
     fn raise(&mut self, key: &TerminalKey, to: Status) {
         let Some((row, _)) = self.find_row(key) else { return };
         self.alert_seq += 1;
@@ -1165,6 +1318,7 @@ impl AppCore {
             },
             body: if row.detail.is_empty() { format!("{} on {}", row.cwd, row.host_name) } else { row.detail.clone() },
             url: format!("/terminal/{}", key.encode()),
+            kind: if to == Status::Blocked { "blocked" } else { "done" }.into(),
         });
     }
 
@@ -1233,6 +1387,17 @@ impl AppCore {
         }
     }
 
+    /// How many terminals are blocked waiting for the person, on every host that is connected.
+    pub fn attention(&self) -> usize {
+        self.all_configs()
+            .iter()
+            .filter(|h| self.backend().state(&h.id).is_connected())
+            .map(|h| {
+                self.backend().workspaces(&h.id).iter().flat_map(|w| w.terminals.iter()).filter(|t| t.status == Status::Blocked).count()
+            })
+            .sum()
+    }
+
     /// Ages are relative to the last `tick`, whose time is the wall clock in
     /// epoch milliseconds (a core reports activity on that clock too).
     pub fn home(&self, q: &HomeQuery) -> HomeView {
@@ -1245,6 +1410,7 @@ impl AppCore {
             active_name: self.config(&active).map(|h| h.name).unwrap_or_default(),
             alert: self.alert.clone(),
             alert_seq: self.alert_seq,
+            attention: self.attention(),
             note: self.note.clone(),
             note_seq: self.note_seq,
             ..Default::default()
@@ -1355,6 +1521,7 @@ impl AppCore {
                     demo,
                     can_move_up: !demo && i > 0,
                     can_move_down: !demo && i + 1 < paired,
+                    local,
                 }
             })
             .collect()
@@ -2083,5 +2250,59 @@ mod tests {
         assert_eq!(broken.paired().len(), 1);
         assert!(logged(&broken, "host h1 has no stored credentials, pair it again"), "{:?}", broken.logs());
         assert!(!logged(&broken, "shared-test-token"), "no token in a log line");
+    }
+
+    #[test]
+    fn the_machines_screen_lists_adds_renames_and_removes_over_the_hosts_core() {
+        let mut a = demo_app();
+        // Nothing is asked until the screen is in use.
+        let first = a.machines("demostudio");
+        assert!(first.connected && !first.listed, "{first:?}");
+        for ms in [9_000.0, 10_000.0, 15_000.0] {
+            a.tick(ms);
+        }
+        let v = a.machines("demostudio");
+        assert!(v.listed && v.error.is_empty(), "{v:?}");
+        assert_eq!(v.rows.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["studio", "build-box"]);
+        assert_eq!(v.rows[0].state, "connected");
+        assert!(v.rows[1].detail.starts_with("Needs a login"));
+        // An add answers later, says so in the note, and the list is asked again at once.
+        a.machine_op("demostudio", MachineOp::Add { target: "me@vps.example.com".into(), via: false, name: String::new(), temporary: false }).unwrap();
+        assert!(a.machines("demostudio").busy);
+        a.tick(16_000.0);
+        let v = a.machines("demostudio");
+        assert_eq!(v.note, "Added me@vps.example.com.");
+        a.tick(17_000.0);
+        assert!(a.machines("demostudio").rows.iter().any(|m| m.name == "vps.example.com"));
+        a.machine_op("demostudio", MachineOp::Rename { name: "vps.example.com".into(), new_name: "vps".into() }).unwrap();
+        a.tick(18_000.0);
+        a.tick(23_000.0);
+        assert!(a.machines("demostudio").rows.iter().any(|m| m.name == "vps"));
+        a.machine_op("demostudio", MachineOp::Remove { name: "vps".into() }).unwrap();
+        a.tick(24_000.0);
+        a.tick(29_000.0);
+        let v = a.machines("demostudio");
+        assert!(v.rows.iter().all(|m| m.name != "vps"), "{v:?}");
+        // A failure is said with what to do, and a bad form never reaches the core.
+        a.machine_op("demostudio", MachineOp::Remove { name: "nobody".into() }).unwrap();
+        a.tick(30_000.0);
+        assert!(a.machines("demostudio").note.starts_with("Could not remove nobody"));
+        assert!(a.machine_op("demostudio", MachineOp::Add { target: " ".into(), via: false, name: String::new(), temporary: false }).is_err());
+        // A host that is not connected has no list.
+        assert!(!a.machines("nohost").connected);
+        assert!(a.machine_op("nohost", MachineOp::Remove { name: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn a_blocked_terminal_counts_for_the_badge_and_an_alert_says_which_sound() {
+        let mut a = demo_app();
+        let before = a.home(&HomeQuery::default()).attention;
+        assert_eq!(before, a.attention());
+        let key = a.all_configs().iter().find_map(|h| a.backend().workspaces(&h.id).into_iter().flat_map(|w| w.terminals).next().map(|t| TerminalKey::new(h.id.clone(), t.id)));
+        let key = key.expect("the demo has a terminal");
+        a.raise(&key, Status::Blocked);
+        assert_eq!(a.alert.as_ref().map(|x| x.kind.as_str()), Some("blocked"));
+        a.raise(&key, Status::Done);
+        assert_eq!(a.alert.as_ref().map(|x| x.kind.as_str()), Some("done"));
     }
 }

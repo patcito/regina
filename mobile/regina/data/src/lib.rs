@@ -43,13 +43,14 @@ use serde_json::json;
 
 pub mod wire;
 mod desk;
+mod setup;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    About, Card, Check, Choice, ContractValue, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
 };
 
@@ -117,6 +118,8 @@ pub struct Regina {
     /// Replies held while the hosts file their request changed is written,
     /// by the request they answer (two writes may be out at once).
     pending: Vec<(String, Value)>,
+    /// This computer's core answered at the last look (so it was offered as a host once).
+    local_seen: bool,
 }
 
 impl Default for Regina {
@@ -124,7 +127,7 @@ impl Default for Regina {
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new() }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false }
     }
 }
 
@@ -452,12 +455,40 @@ fn placeholder(source: &str) -> Option<Value> {
             alert_title: String::new(),
             alert_body: String::new(),
             alert_url: String::new(),
+            alert_kind: String::new(),
+            attention: 0.0,
             created: String::new(),
             note: String::new(),
             note_seq: 0.0,
         }
         .to_value(),
         "hosts" | "diagnostics" | "logs" => Value::list(vec![]),
+        "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
+        "coreStatus" => CoreStatus {
+            checked: false,
+            found: false,
+            bin: String::new(),
+            version: String::new(),
+            running: false,
+            latest: String::new(),
+            updatable: false,
+            managed: false,
+            hint: String::new(),
+            busy: false,
+            label: String::new(),
+            error: String::new(),
+            done: String::new(),
+        }
+        .to_value(),
+        "appUpdate" => AppUpdate {
+            available: false,
+            current: String::new(),
+            version: String::new(),
+            url: String::new(),
+            hint: String::new(),
+            checking: false,
+        }
+        .to_value(),
         "terminal" => Term {
             key: String::new(),
             exists: true,
@@ -585,10 +616,109 @@ impl Regina {
                     alert_tag: alert.as_ref().map(|a| a.tag.clone()).unwrap_or_default(),
                     alert_title: alert.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
                     alert_body: alert.as_ref().map(|a| a.body.clone()).unwrap_or_default(),
-                    alert_url: alert.map(|a| a.url).unwrap_or_default(),
+                    alert_url: alert.as_ref().map(|a| a.url.clone()).unwrap_or_default(),
+                    alert_kind: alert.map(|a| a.kind).unwrap_or_default(),
+                    attention: v.attention as f64,
                     note: v.note,
                     note_seq: v.note_seq as f64,
                     created: core.created().to_string(),
+                }
+                .to_value()
+            }
+            "machines" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let v = core.machines(&text(args, 0));
+                MachineList {
+                    connected: v.connected,
+                    listed: v.listed,
+                    error: v.error,
+                    note: v.note,
+                    busy: v.busy,
+                    rows: v
+                        .rows
+                        .into_iter()
+                        .map(|m| {
+                            Machine {
+                                warn: m.state != "connected" && m.state != "connecting",
+                                name: m.name,
+                                target: m.target,
+                                state: m.state,
+                                detail: m.detail,
+                                version: m.version,
+                                host: m.host,
+                                via: m.via,
+                                temporary: m.temporary,
+                                stops_at_logout: m.stops_at_logout,
+                            }
+                        })
+                        .collect(),
+                }
+                .to_value()
+            }
+            // Add, rename or remove a machine over the host's core (the answer is the list's note, later).
+            "machineDo" => {
+                core.set_demo(flag(args, 6));
+                let (name, a, b, c) = (text(args, 2), text(args, 3), text(args, 4), text(args, 5));
+                let op = match text(args, 1).as_str() {
+                    "add" => regina_app::core::MachineOp::Add { target: a, via: b == "via", name, temporary: c == "temp" },
+                    "rename" => regina_app::core::MachineOp::Rename { name, new_name: a },
+                    "remove" => regina_app::core::MachineOp::Remove { name },
+                    other => return Ok(Answer::Now(refused(format!("unknown machine step {other}")))),
+                };
+                match core.machine_op(&text(args, 0), op) {
+                    Ok(()) => ok(""),
+                    Err(e) => refused(e),
+                }
+            }
+            // This computer's core: installed, running, updatable, and the step in progress.
+            "coreStatus" => {
+                let (info, job) = setup::status();
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    if !info.running {
+                        self.local_seen = false;
+                    } else if !self.local_seen && !core.local_removed() {
+                        // It answers now (installed and started here, or from a shell): offer it as a host.
+                        self.local_seen = true;
+                        if let Some(at) = old_locations() {
+                            let old = regina_app::legacy::OldStore::read(&at);
+                            if let Some((socket, id)) = regina_app::legacy::local_core(&old) {
+                                core.ensure_local_core(&socket, id.as_deref());
+                            }
+                        }
+                    }
+                }
+                CoreStatus {
+                    checked: info.checked,
+                    found: info.found,
+                    bin: info.bin,
+                    version: info.version,
+                    running: info.running,
+                    latest: info.latest,
+                    updatable: info.updatable,
+                    managed: info.managed,
+                    hint: info.hint,
+                    busy: job.busy,
+                    label: job.label,
+                    error: job.error,
+                    done: job.done,
+                }
+                .to_value()
+            }
+            "coreJob" => match setup::start_job(&text(args, 0), &text(args, 1), &text(args, 2), &text(args, 3), &text(args, 4)) {
+                Ok(()) => ok(""),
+                Err(e) => refused(e),
+            },
+            "appUpdate" => {
+                let u = setup::update();
+                AppUpdate {
+                    available: u.available,
+                    current: u.current,
+                    version: u.version,
+                    url: u.url,
+                    hint: u.hint,
+                    checking: u.checking,
                 }
                 .to_value()
             }
@@ -610,6 +740,7 @@ impl Regina {
                                 demo: h.demo,
                                 can_move_up: h.can_move_up,
                                 can_move_down: h.can_move_down,
+                                local: h.local,
                             }
                             .to_value()
                         })
@@ -882,39 +1013,22 @@ impl Regina {
 /// hang on a core that will not start. `true` when the command succeeded.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn start_core() -> bool {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let exe = if cfg!(windows) { "herdr-core.exe" } else { "herdr-core" };
-    let on_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|dir| dir.join(exe))
-        .find(|p| p.is_file());
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
-    let installed = home.map(|h| h.join(".local").join("bin").join(exe)).filter(|p| p.is_file());
-    let Some(bin) = on_path.or(installed) else { return false };
-    let mut cmd = Command::new(bin);
-    cmd.args(["server", "start"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // A background start must not open a console of its own.
-        cmd.creation_flags(0x0800_0000);
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_default();
+    match regina_app::core_local::locate(setup::configured_core().as_deref(), &home) {
+        Some(found) => regina_app::core_local::start(&found.bin),
+        None => false,
     }
-    let Ok(mut child) = cmd.spawn() else { return false };
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                // The core, if it started, is detached and keeps running.
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+}
+
+/// Whether this computer's core answers on its socket right now.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn core_socket_live() -> bool {
+    old_locations().is_some_and(|at| regina_app::legacy::OldStore::read(&at).local_socket.is_some())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn core_socket_live() -> bool {
+    false
 }
 
 /// Where the previous (desktop) app left its files, from this process's
@@ -1002,17 +1116,17 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
     .to_value()
 }
 
-/// What a link a terminal printed opens. A URL (any scheme) opens as it is. A file path (the old
-/// app's pattern also finds `src/main.rs:12:3`) opens only when the file exists here, as a
-/// `file://` URL: `~` is the home folder, a relative path is the terminal's folder (`cwd`), and a
-/// `:line` or `:line:col` suffix is dropped when the whole text is no file. Nothing otherwise.
-fn resolve_link(cwd: &str, link: &str) -> String {
-    let has_scheme = link.split_once(':').is_some_and(|(s, rest)| {
+/// Whether `link` starts with a URL scheme (`https:`, `cursor:`, `mailto:`).
+fn has_scheme(link: &str) -> bool {
+    link.split_once(':').is_some_and(|(s, rest)| {
         s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && (rest.starts_with("//") || matches!(s, "mailto" | "tel" | "magnet" | "news"))
-    });
-    if has_scheme {
-        return link.to_string();
-    }
+    })
+}
+
+/// The file a link names, when it exists here, and the line and column it points at.
+/// `~` is the home folder, a relative path is the terminal's folder (`cwd`), and a `:line`,
+/// `:line:col` or `:first-last` suffix is dropped when the whole text is no file.
+fn link_file(cwd: &str, link: &str) -> Option<(std::path::PathBuf, Option<u32>, Option<u32>)> {
     let expand = |text: &str| -> Option<std::path::PathBuf> {
         let path = if let Some(rest) = text.strip_prefix("~/") {
             std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest)
@@ -1025,18 +1139,79 @@ fn resolve_link(cwd: &str, link: &str) -> String {
         };
         path.exists().then(|| std::fs::canonicalize(&path).unwrap_or(path))
     };
-    // The whole text, then without the last `:number` and the one before it.
+    // The whole text, then without the last `:number` and the one before it (the last one stripped first).
     let mut text = link;
+    let mut stripped: Vec<u32> = Vec::new();
     for _ in 0..3 {
         if let Some(path) = expand(text) {
-            return format!("file://{}", path.to_string_lossy().split('/').map(|part| part.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("/"));
+            let (line, column) = match stripped.as_slice() {
+                [] => (None, None),
+                [line] => (Some(*line), None),
+                [column, line, ..] => (Some(*line), Some(*column)),
+            };
+            return Some((path, line, column));
         }
         match text.rsplit_once(':') {
-            Some((head, tail)) if !head.is_empty() && tail.split('-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => text = head,
+            Some((head, tail)) if !head.is_empty() && tail.split('-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {
+                stripped.push(tail.split('-').next().and_then(|n| n.parse().ok()).unwrap_or(1));
+                text = head;
+            }
             _ => break,
         }
     }
-    String::new()
+    None
+}
+
+/// What a link a terminal printed opens. A URL (any scheme) opens as it is. A file path (the old
+/// app's pattern also finds `src/main.rs:12:3`) opens only when the file exists here, as a
+/// `file://` URL. Nothing otherwise.
+fn resolve_link(cwd: &str, link: &str) -> String {
+    if has_scheme(link) {
+        return link.to_string();
+    }
+    match link_file(cwd, link) {
+        Some((path, _, _)) => format!("file://{}", path.to_string_lossy().split('/').map(|part| part.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("/")),
+        None => String::new(),
+    }
+}
+
+/// The command line an `editor` setting makes for a file and a line: `code -g {path}:{line}:{column}`
+/// becomes `["code", "-g", "/a/b.rs:12:1"]`. Split at spaces, `{path}`, `{line}` and `{column}` replaced
+/// (the column is 1 when the link has none); no placeholder for the line means the template cannot jump.
+fn editor_command(template: &str, path: &str, line: u32, column: u32) -> Option<Vec<String>> {
+    if !template.contains("{line}") {
+        return None;
+    }
+    let argv: Vec<String> = template
+        .split_whitespace()
+        .map(|a| a.replace("{path}", path).replace("{line}", &line.to_string()).replace("{column}", &column.to_string()))
+        .collect();
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// A `file:line` link with an `editor` in settings.json opens in that editor at the line, as the old app's
+/// link handlers were given the line (Exact runs no user scripts, so one setting stands for them).
+/// `true` when it did, `false` when the link opens the usual way.
+fn open_in_editor(cwd: &str, link: &str) -> bool {
+    if has_scheme(link) {
+        return false;
+    }
+    let Some((path, Some(line), column)) = link_file(cwd, link) else { return false };
+    let dir = regina_app::settings_file::app_dir();
+    let template = std::fs::read_to_string(regina_app::settings_file::path(&dir))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("editor")?.as_str().map(str::to_owned));
+    let Some(argv) = template.and_then(|t| editor_command(&t, &path.to_string_lossy(), line, column.unwrap_or(1))) else { return false };
+    let spawned = std::thread::Builder::new().name("regina-editor".into()).spawn(move || {
+        let _ = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
+    spawned.is_ok()
 }
 
 /// One of [`TERMINAL_SOURCES`], or `None` for any other name. `live`: asked by a
@@ -1279,7 +1454,7 @@ impl Regina {
             let cwd = self.core.terminal(&key).cwd;
             (|| {
                 let m = arg_text(args, 1, source)?;
-                terminal::message(&key, &m).map(|(v, open)| term_frame(v, open.map(|o| resolve_link(&cwd, &o)))).map_err(DataError::Unavailable)
+                terminal::message(&key, &m).map(|(v, open)| term_frame(v, open.and_then(|o| if open_in_editor(&cwd, &o) { None } else { Some(resolve_link(&cwd, &o)) }))).map_err(DataError::Unavailable)
             })()
         } else {
             terminal_source(source, args, answers_live()).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())))
@@ -1293,7 +1468,8 @@ impl Regina {
 /// terminal or the switcher, whose first is what they show).
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
-        "home" | "hosts" | "diagnostics" | "logs" => Some(number(args, 0)),
+        "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" => Some(number(args, 0)),
+        "machines" => Some(number(args, 1)),
         "terminal" | "switcher" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
         _ => None,
     }
@@ -1443,7 +1619,11 @@ impl DataSource for Regina {
                 // `herdr-core` is installed, and the person did not remove the
                 // host. `herdr-core server start` is the core's own idempotent
                 // start (it takes its own lock and detaches).
-                if old.local_socket.is_none() && !self.core.local_removed() && old.had_core() && start_core() {
+                // A computer with no host at all and a core installed starts it too: it is
+                // how a desktop works with nothing set up (Settings > General offers the
+                // install when there is none).
+                let fresh = self.core.all_configs().is_empty();
+                if old.local_socket.is_none() && !self.core.local_removed() && (old.had_core() || fresh) && start_core() {
                     old = regina_app::legacy::OldStore::read(&at);
                 }
                 if self.core.wants_old_import() {
@@ -1541,6 +1721,17 @@ mod tests {
         assert_eq!(super::resolve_link(&cwd, "src/missing.rs:3"), "");
         assert_eq!(super::resolve_link("", "src/main.rs"), "");
         assert_eq!(super::resolve_link("remote:folder", "src/main.rs"), "");
+        // The place a link points at: a line, a column, the first line of a range, none.
+        let at = |link: &str| super::link_file(&cwd, link).map(|(_, l, c)| (l, c));
+        assert_eq!(at("src/main.rs"), Some((None, None)));
+        assert_eq!(at("src/main.rs:12"), Some((Some(12), None)));
+        assert_eq!(at("./src/main.rs:12:3"), Some((Some(12), Some(3))));
+        assert_eq!(at("src/main.rs:7-9"), Some((Some(7), None)));
+        assert_eq!(at("src/missing.rs:3"), None);
+        assert_eq!(super::editor_command("code -g {path}:{line}:{column}", "/a/b.rs", 12, 1), Some(vec!["code".into(), "-g".into(), "/a/b.rs:12:1".into()]));
+        assert_eq!(super::editor_command("nvim +{line} {path}", "/a/b.rs", 7, 3), Some(vec!["nvim".into(), "+7".into(), "/a/b.rs".into()]));
+        assert_eq!(super::editor_command("gedit {path}", "/a/b.rs", 7, 1), None, "no {{line}}: it cannot jump, the file opens as before");
+        assert_eq!(super::editor_command("", "/a/b.rs", 7, 1), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

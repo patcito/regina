@@ -1,5 +1,14 @@
 # Regina changelog
 
+## [Unreleased]
+
+### New
+- **Attention sounds, a Linux desktop notification and the app badge.** A blocked or finished session plays a sound (the old app's, or a file named in `settings.json`), shows a notification on Linux too, and counts on the badge where the system has one.
+- **This computer's core.** A desktop with `herdr-core` installed starts it and lists it as "This computer" on its own. With none, the empty state offers to install it, and Settings > General can start and update it.
+- **Machines.** Settings > Machines lists, adds, renames and removes the machines a host reaches over ssh.
+- **Update notice.** A newer release is announced in the app, with the command to run. Nothing is installed by the app.
+- **Scroll speed and a draggable scroll thumb.** `terminal_scroll_speed` in `settings.json`. An `editor` setting opens `file:line` links at their line.
+
 ## [0.1.31] - 2026-12-01
 
 ### New

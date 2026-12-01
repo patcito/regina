@@ -13,8 +13,13 @@
 //! - `settingsFile(now)` and `settingsSave(..)`: the preferences the Exact app
 //!   has, read from and written to the file, everything else in it left alone.
 //! - `keysReset()`: the escape hatch, the old keys file set aside.
+//! - `soundPlay(kind, file)` and `alertNotify(title, body)`: an attention sound
+//!   (the built-in one, or the file the settings name) and, on Linux, the
+//!   desktop's own notification (Exact has no notification module there). Both
+//!   return at once: the work is on a thread.
 
 use exact_runner::{DataError, Value};
+use regina_app::attention;
 use regina_app::keymap::{self, Action, Binding, Chord};
 use regina_app::settings_file::{self, Prefs};
 use regina_app::{commands, themes};
@@ -23,7 +28,8 @@ use serde_json::Value as Json;
 use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, Reply};
 use crate::{flag, number, text};
 
-pub const SOURCES: &[&str] = &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset"];
+pub const SOURCES: &[&str] =
+    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "soundPlay", "alertNotify"];
 
 /// Whether the source reads or writes the files (the bake must not).
 pub fn is_source(source: &str) -> bool {
@@ -105,6 +111,10 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
                 padding_x: number(args, 17),
                 padding_y: number(args, 18),
                 cell_width: number(args, 19),
+                scroll_speed: number(args, 20),
+                sounds_on: flag(args, 21),
+                sound_done: text(args, 22),
+                sound_blocked: text(args, 23),
             };
             if !settings_on() {
                 return Some(Ok(reply(true, "")));
@@ -113,6 +123,15 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
                 Ok(_) => reply(true, ""),
                 Err(e) => reply(false, &e),
             }
+        }
+        "soundPlay" => {
+            let kind = if text(args, 0) == "blocked" { attention::Kind::Blocked } else { attention::Kind::Done };
+            attention::play(kind, Some(text(args, 1).as_str()), &dir);
+            reply(true, "")
+        }
+        "alertNotify" => {
+            attention::desktop_notify(&text(args, 0), &text(args, 1));
+            reply(true, "")
         }
         "keysReset" => match keymap::reset(&dir) {
             Ok(()) => reply(true, ""),
@@ -159,6 +178,10 @@ fn file_settings(l: &settings_file::Loaded, dir: String) -> Value {
         padding_x: p.padding_x,
         padding_y: p.padding_y,
         cell_width: p.cell_width,
+        sounds_on: p.sounds_on,
+        sound_done: p.sound_done.clone(),
+        sound_blocked: p.sound_blocked.clone(),
+        scroll_speed: p.scroll_speed,
     }
     .to_value()
 }
@@ -493,6 +516,8 @@ mod tests {
                 Value::str("System Mono"), Value::Number(18.0), Value::str("block"), Value::Bool(true), Value::Number(10000.0),
                 Value::Bool(false), Value::Bool(false), Value::str("auto"), Value::Bool(true), Value::Bool(true),
                 Value::Bool(true), Value::Bool(true), Value::str(regina_app::themes::DEFAULT),
+                Value::Bool(true), Value::Bool(true), Value::Bool(true), Value::Number(1.0), Value::Number(4.0),
+                Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(true), Value::str(""), Value::str(""),
             ];
             assert_eq!(at(&ask("settingsSave", &args), 0).as_bool(), Some(true));
             let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();

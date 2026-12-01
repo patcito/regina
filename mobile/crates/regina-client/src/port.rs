@@ -17,6 +17,9 @@ use std::time::Duration;
 
 pub type ConnId = u64;
 
+/// How long a [`Request::Rpc`] waits for the core: adding a machine may copy `rgn` there.
+const RPC_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// What the UI asks of one connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -66,6 +69,13 @@ pub enum Request {
     Complete {
         terminal: String,
         word: String,
+    },
+    /// A call the network has no typed request for (`machine.list`, `machine.add`):
+    /// `params` is JSON text, the answer the core's result as JSON text. It waits as long as
+    /// an install over ssh may take.
+    Rpc {
+        method: String,
+        params: String,
     },
     /// Reads a core document; answered with `{"value":..,"version":n}` as JSON text.
     DocGet {
@@ -355,6 +365,11 @@ impl Network {
             Request::Rename { terminal, name } => Box::new(move || {
                 let r = client.call("terminal.rename", serde_json::json!({"terminal": terminal, "name": name}));
                 reply(r.map(|_| String::new()))
+            }),
+            Request::Rpc { method, params } => Box::new(move || {
+                let parsed: serde_json::Value = serde_json::from_str(&params).unwrap_or(serde_json::Value::Null);
+                let r = client.call_timeout(&method, parsed, RPC_TIMEOUT);
+                reply(r.map(|v| v.to_string()))
             }),
             Request::DocGet { name } => Box::new(move || {
                 let r = client.call("doc.get", serde_json::json!({"name": name}));

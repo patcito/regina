@@ -567,3 +567,42 @@ fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
     let labels = got.to_string();
     assert!(labels.contains("herdr.space") && labels.contains("sp1") && labels.contains("herdr.tab") && labels.contains("tb1"), "{labels}");
 }
+
+/// A call the port has no typed request for (`machine.list`, `machine.add`, ...) goes to the core as
+/// it is and comes back as JSON text, or as the core's own refusal.
+#[test]
+fn the_port_passes_a_machine_call_to_the_core_and_returns_its_answer_or_its_refusal() {
+    use regina_client::port::{Network, PortEvent, Request};
+    let core = Core::start();
+    let net = Network::new(quick());
+    let conn = net.dial(core.host());
+    let mut seen = Vec::new();
+    let mut wait = |what: &str, pred: &dyn Fn(&PortEvent) -> bool| -> PortEvent {
+        until(what, LONG, || {
+            seen.extend(net.drain().into_iter().map(|(_, e)| e));
+            let at = seen.iter().position(pred)?;
+            Some(seen.remove(at))
+        })
+    };
+    wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
+    let mut call = |method: &str, params: serde_json::Value| -> std::result::Result<serde_json::Value, String> {
+        let n = net.request(conn, Request::Rpc { method: method.into(), params: params.to_string() }).unwrap();
+        let PortEvent::Reply { result, .. } = wait("reply", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == n)) else {
+            unreachable!()
+        };
+        result.map(|text| serde_json::from_str(&text).unwrap()).map_err(|e| e.message)
+    };
+    // A new core reaches no machine.
+    let listed = call("machine.list", serde_json::json!({})).unwrap();
+    assert_eq!(listed["machines"], serde_json::json!([]));
+    // Unknown names are the core's own refusal, with its words.
+    let missing = call("machine.rm", serde_json::json!({"machine": "nobody"})).unwrap_err();
+    assert!(missing.contains("nobody"), "{missing}");
+    let renamed = call("machine.rename", serde_json::json!({"machine": "nobody", "new_name": "x"})).unwrap_err();
+    assert!(renamed.contains("nobody"), "{renamed}");
+    // An address ssh cannot reach is refused and nothing is added.
+    let added = call("machine.add", serde_json::json!({"target": "no-such-host.invalid", "name": "ghost"}));
+    assert!(added.is_err(), "{added:?}");
+    assert_eq!(call("machine.list", serde_json::json!({})).unwrap()["machines"], serde_json::json!([]));
+    assert!(call("machine.nope", serde_json::json!({})).is_err());
+}

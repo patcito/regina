@@ -22,7 +22,7 @@
 use EmptyState, Badge from "exact:content"
 use getSupportedFormats, detectedBarcodes, BarcodeFormats, BarcodeScan from "@exact/barcode-detection"
 use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, CameraStatus, MediaTrackConstraints from "@exact/media-capture"
-use showNotification, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
+use showNotification, setAppBadge, clearAppBadge, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
 use TerminalCanvas, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
 
 routes nav
@@ -106,6 +106,10 @@ shape Home
   alertTitle: string
   alertBody: string
   alertUrl: string
+  // `blocked` or `done`: which attention sound the newest alert gets.
+  alertKind: string
+  // Terminals blocked waiting for the person, on every host: the app icon's badge.
+  attention: number
   // A message about the spaces and tabs (a save that failed), numbered like the alert.
   note: string
   noteSeq: number
@@ -185,6 +189,8 @@ shape HostRow
   demo: bool
   canMoveUp: bool
   canMoveDown: bool
+  // This computer's own core (reached over its socket): its machines can be added with rgn's installer.
+  local: bool
 
 shape Term
   key: string
@@ -319,6 +325,57 @@ shape FileSettings
   paddingX: number
   paddingY: number
   cellWidth: number
+  soundsOn: bool
+  soundDone: string
+  soundBlocked: string
+  scrollSpeed: number
+
+// What the core on this computer is (herdr-core): installed, running, updatable, and the
+// step (install, start, update, add a machine) in progress or just done.
+shape CoreStatus
+  checked: bool
+  found: bool
+  bin: string
+  version: string
+  running: bool
+  latest: string
+  updatable: bool
+  managed: bool
+  hint: string
+  busy: bool
+  label: string
+  error: string
+  done: string
+
+// A newer release of the app than the one running (never installed by the app).
+shape AppUpdate
+  available: bool
+  current: string
+  version: string
+  url: string
+  hint: string
+  checking: bool
+
+// One machine a host's core reaches (`machine.list`).
+shape Machine
+  name: string
+  target: string
+  state: string
+  detail: string
+  version: string
+  host: string
+  via: bool
+  temporary: bool
+  warn: bool
+  stopsAtLogout: bool
+
+shape MachineList
+  connected: bool
+  listed: bool
+  error: string
+  note: string
+  busy: bool
+  rows: Machine[]
 
 shape License
   name: string
@@ -365,7 +422,7 @@ shape LegacySettings
   predictionUnderline: string
   optionAsAlt: string
 
-fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
+fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "machines" ? "Machines" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
 fn appearanceLabel(a: string): string = a == "light" ? "Light" : a == "dark" ? "Dark" : "Auto"
 fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
 fn keySymbol(k: string): string = k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : k == "down" ? "symbol:icon.key-down" : ""
@@ -422,6 +479,11 @@ component Regina
   state paddingX = 4 persist
   state paddingY = 4 persist
   state cellWidth = 1 persist
+  state scrollSpeed = 1 persist
+  // Attention sounds (settings.json: sounds.enabled, sounds.done, sounds.blocked): empty is the built-in sound.
+  state soundsOn = true persist
+  state soundDone = "" persist
+  state soundBlocked = "" persist
   state cardOrder: string[] = [] persist
   // The previous (desktop) app's settings were applied (or it had none): done once.
   state legacySettingsApplied = false persist
@@ -442,6 +504,18 @@ component Regina
   state renameDraft = ""
   state hostDraft = ""
   state notifiedSeq = 0
+  state chimedSeq = 0
+  // The Machines page: the machine picked, the new name typed, and the add form.
+  state machSel = ""
+  state machDraft = ""
+  state machTarget = ""
+  state machName = ""
+  state machVia = false
+  state machInstall = true
+  state machTemp = false
+  // The release the update banner was dismissed for.
+  state updateDismissed = ""
+  state badged = 0
   // The New Session answer last opened (the core answers a create later).
   state openedCreated = ""
   // The terminal's input field holds a stock of zero-width sentinels between
@@ -520,6 +594,10 @@ component Regina
   resource helpTerminal = keysHelp(keysState.rev, "terminal") when desktop and onKeys as shape Cmd[] else empty()
   resource palette = commandList(keysState.rev, paletteQuery) when desktop and onPalette as shape Cmd[] else empty()
   resource sf = settingsFile(now) when desktop and now > 0 as shape FileSettings else empty(rev="", dir="", problem="", present=[])
+  // This computer's core (installed, running, updatable, the step in progress) and the app's own newer release.
+  resource coreSt = coreStatus(now) when desktop and now > 0 as shape CoreStatus else empty(checked=false, found=false, bin="", version="", running=false, latest="", updatable=false, managed=false, hint="", busy=false, label="", error="", done="") transient
+  resource appupd = appUpdate(now) when desktop and now > 0 as shape AppUpdate else empty(available=false, current="", version="", url="", hint="", checking=false) transient
+  resource mach = machines(home.activeHost, now, demoMode) when desktop and onPage == "machines" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource themeList = themes() as shape Theme[] else empty()
   resource preview = themePreview(themeId) as shape Term else empty(background="#101114", foreground="#e4e4e8")
   resource hits = settingsSearch(settingsQuery) as shape Hit[] else empty()
@@ -552,6 +630,10 @@ component Regina
   mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
   mutation settingsSaved as shape Reply refreshes sf
   mutation cleared as shape Reply refreshes logLines
+  mutation chimed as shape Reply
+  mutation stepped as shape Reply refreshes coreSt then afterStep
+  mutation machined as shape Reply refreshes mach then afterMachine
+  mutation notified as shape Reply
   mutation asked as shape NotificationStatus refreshes permission
   mutation opened as shape MediaStream then arm
   mutation stopped as shape MediaStreamTrack
@@ -584,7 +666,7 @@ component Regina
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
-  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}`
+  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}`
   // The keys the desktop runs (ready ones), by chord, for the global capture below.
   derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
   derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
@@ -609,6 +691,7 @@ component Regina
   derive filtering = statusFilter.length > 0 or hostFilter != ""
   derive aimedHost = match first(hostList.filter(h => h.id == aimed)) { case some(h) => h.name, case none => "" }
   derive backCamera = MediaTrackConstraints(deviceId=none, groupId=none, facingMode=some("environment"), width=none, height=none, aspectRatio=none, frameRate=none, resizeMode=none, zoom=none, torch=none, sampleRate=none, sampleSize=none, channelCount=none, echoCancellation=none, autoGainControl=none, noiseSuppression=none, latency=none)
+  derive hostIsLocal = match first(hostList.filter(h => h.id == home.activeHost)) { case some(h) => h.local, case none => false }
   derive pageCount = max(1, ceil(sw.cards.length / 6))
   derive pageCards = sw.cards.slice(min(switcherPage, pageCount - 1) * 6, min(switcherPage, pageCount - 1) * 6 + 6)
   derive activeCard = match first(sw.cards.filter(c => c.key == aimed)) { case some(c) => c.title, case none => match first(sw.cards) { case some(c) => c.title, case none => "No terminals" } }
@@ -631,7 +714,28 @@ component Regina
   action postAlert
     if home.alertSeq > notifiedSeq and home.alertTitle != ""
       showNotification(title=home.alertTitle, body=home.alertBody, tag=home.alertTag, silent=false, navigate=home.alertUrl)
+      // Linux has no notification module: the data crate raises the desktop's own (a no-op elsewhere).
+      if desktop
+        send notified = alertNotify(home.alertTitle, home.alertBody)
     notifiedSeq = home.alertSeq
+
+  // ---- a status change plays its attention sound once (a desktop with a speaker) ----
+  task chime when soundsOn and desktop and home.alertSeq > chimedSeq key=home.alertSeq
+    after(1, playAlert)
+  action playAlert
+    if home.alertSeq > chimedSeq and home.alertKind != ""
+      send chimed = soundPlay(home.alertKind, home.alertKind == "done" ? soundDone : soundBlocked)
+    chimedSeq = home.alertSeq
+
+  // ---- the app icon's badge: how many terminals are blocked waiting for you (macOS Dock, iOS, Android; Linux and Windows have none) ----
+  task badge when permission.badge and home.attention != badged key=home.attention
+    after(1, setBadgeNow)
+  action setBadgeNow
+    if home.attention > 0
+      setAppBadge(contents=home.attention)
+    else
+      clearAppBadge()
+    badged = home.attention
 
   // A desktop window has a hardware keyboard: a terminal that opens takes the keys at once, without
   // a click (the route's own focus lands on its heading, so this waits for it).
@@ -712,12 +816,20 @@ component Regina
         paddingY = sf.paddingY
       if sf.present.includes("cellWidth")
         cellWidth = sf.cellWidth
+      if sf.present.includes("scrollSpeed")
+        scrollSpeed = sf.scrollSpeed
+      if sf.present.includes("soundsOn")
+        soundsOn = sf.soundsOn
+      if sf.present.includes("soundDone")
+        soundDone = sf.soundDone
+      if sf.present.includes("soundBlocked")
+        soundBlocked = sf.soundBlocked
       appliedRev = sf.rev
   task saveFile when desktop and appliedRev != "" and sig != savedSig key=sig
     after(250, saveFileNow)
   action saveFileNow
     savedSig = sig
-    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth)
+    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked)
 
   // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
   // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
@@ -1473,6 +1585,61 @@ component Regina
     paddingX = match parseNumber(v) { case some(n) => max(0, min(64, round(n))), case none => paddingX }
   action setPaddingY(v: string)
     paddingY = match parseNumber(v) { case some(n) => max(0, min(64, round(n))), case none => paddingY }
+  action afterStep
+    if reply(stepped) != ""
+      toast = reply(stepped)
+  action afterMachine
+    if reply(machined) != ""
+      toast = reply(machined)
+  action installCore
+    send stepped = coreJob("install", "", "", "", "")
+  action startCore
+    send stepped = coreJob("start", "", "", "", "")
+  action updateCore
+    send stepped = coreJob("update", "", "", "", "")
+  action dismissUpdate
+    updateDismissed = appupd.version
+  action openRelease
+    openURL(appupd.url)
+  action selectMachine(n: string)
+    machSel = machSel == n ? "" : n
+    machDraft = n
+  action setMachDraft(v: string)
+    machDraft = v
+  action setMachTarget(v: string)
+    machTarget = v
+  action setMachName(v: string)
+    machName = v
+  action setMachVia(on: bool)
+    machVia = on
+  action setMachInstall(on: bool)
+    machInstall = on
+  action setMachTemp(on: bool)
+    machTemp = on
+  action addMachine
+    // This computer's own core: its CLI, which can also copy rgn to the machine. Another host: the core's own call.
+    if hostIsLocal and coreSt.found
+      send stepped = coreJob("add-machine", machTarget, machVia ? "via" : "", machName, machInstall ? "install" : "")
+    else
+      send machined = machineDo(home.activeHost, "add", machName, machTarget, machVia ? "via" : "", machTemp ? "temp" : "", demoMode)
+  action renameMachine
+    send machined = machineDo(home.activeHost, "rename", machSel, machDraft, "", "", demoMode)
+    machSel = ""
+  action removeMachine
+    send machined = machineDo(home.activeHost, "remove", machSel, "", "", "", demoMode)
+    machSel = ""
+  action setSoundsOn(on: bool)
+    soundsOn = on
+  action setSoundDone(v: string)
+    soundDone = v
+  action setSoundBlocked(v: string)
+    soundBlocked = v
+  action tryDone
+    send chimed = soundPlay("done", soundDone)
+  action tryBlocked
+    send chimed = soundPlay("blocked", soundBlocked)
+  action setScrollSpeed(v: string)
+    scrollSpeed = match parseNumber(v) { case some(n) => max(0.1, min(5, n)), case none => scrollSpeed }
   action setCellWidth(v: string)
     cellWidth = match parseNumber(v) { case some(n) => max(0.8, min(2, n)), case none => cellWidth }
   action exportDiagnostics
@@ -1495,7 +1662,17 @@ component Regina
             // after it, so it stays above it and its buttons stay reachable.
             if home.ready and home.empty == "no-hosts"
               column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
-                EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message="Pair with a computer running Regina to see its sessions here.")
+                EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message=(desktop and coreSt.checked and not coreSt.found ? "herdr-core runs the terminals on this computer, and it is not installed. Install it, or pair with another computer running Regina." : "Pair with a computer running Regina to see its sessions here."))
+                  if desktop and coreSt.checked and coreSt.busy
+                    text coreSt.label color="-exact-secondary-label" testId="core-busy"
+                  if desktop and coreSt.checked and not coreSt.busy and not coreSt.found
+                    button press=installCore buttonStyle="filled" padding-top=9 padding-bottom=7 testId="core-install"
+                      text "Install herdr-core"
+                  if desktop and coreSt.checked and not coreSt.busy and coreSt.found and not coreSt.running
+                    button press=startCore buttonStyle="filled" padding-top=9 padding-bottom=7 testId="core-start"
+                      text "Start herdr-core"
+                  if desktop and coreSt.error != "" and not coreSt.busy
+                    text coreSt.error color="-exact-system-red" testId="core-error"
                   if painted
                     button press=openConnect buttonStyle="filled" padding-top=9 padding-bottom=7 testId="empty-connect"
                       text "Connect to Remote Host"
@@ -1523,6 +1700,12 @@ component Regina
                 image "symbol:more"
               if searching
                 input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
+            if desktop and appupd.available and updateDismissed != appupd.version
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="update-banner"
+                image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
+                text `Regina ${appupd.version} is available. ${appupd.hint}` flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="update-banner-text"
+                button press=dismissUpdate buttonStyle="bordered" testId="update-dismiss"
+                  text "Dismiss"
             if home.bannerKind != ""
               row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="banner"
                 if home.bannerKind == "connecting" or home.bannerKind == "reconnecting"
@@ -1661,12 +1844,12 @@ component Regina
                           SessionIcon(icon=p.icon, tile=p.tile, size=14)
                           text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars)
+                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
                   if not paneLay.zoomed
                     for d in paneLay.dividers key=d.id
                       view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
               else
-                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars)
+                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -1902,6 +2085,8 @@ component Regina
                 section
                   SettingLink(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", value="")
                   SettingLink(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", value=`${hostList.length}`)
+                  if desktop
+                    SettingLink(page="machines", icon="symbol:icon.set-hosts", tile="#64d2ff", label="Machines", value="")
                 section
                   SettingLink(page="interface", icon="symbol:icon.set-interface", tile="#0a84ff", label="Interface", value=appearanceLabel(appearance))
                   SettingLink(page="themes", icon="symbol:icon.set-themes", tile="#ff375f", label="Themes", value=preview.title)
@@ -1939,6 +2124,67 @@ component Regina
                   row
                     text "Confirm Before Closing"
                     input type="checkbox" switch checked=confirmClose change=setConfirmClose aria-label="Confirm Before Closing" testId="set-confirm-close"
+              if e.params.page == "general" and desktop
+                section
+                  header
+                    text "Sounds"
+                  row
+                    text "Attention Sounds"
+                    input type="checkbox" switch checked=soundsOn change=setSoundsOn aria-label="Attention Sounds" testId="set-sounds"
+                  row
+                    text "Done Sound"
+                    input type="text" value=soundDone change=setSoundDone placeholder="Built in" disabled=(not soundsOn) aria-label="Done Sound" testId="set-sound-done" width=340 flex-shrink=0
+                  row
+                    text "Blocked Sound"
+                    input type="text" value=soundBlocked change=setSoundBlocked placeholder="Built in" disabled=(not soundsOn) aria-label="Blocked Sound" testId="set-sound-blocked" width=340 flex-shrink=0
+                  row
+                    button press=tryDone aria-label="Play Done Sound" testId="try-sound-done"
+                      text "Play Done Sound"
+                    button press=tryBlocked aria-label="Play Blocked Sound" testId="try-sound-blocked"
+                      text "Play Blocked Sound"
+                  footer
+                    text "A sound when a session needs you or finishes. A file is an absolute path, or one in the app's folder (an MP3 plays through paplay, pw-play, ffplay, mpg123 or mpv). Empty is the built-in sound."
+              if e.params.page == "general" and desktop
+                section
+                  header
+                    text "This Computer's Core"
+                  if not coreSt.checked
+                    row
+                      text "Looking for herdr-core" color="-exact-secondary-label"
+                  else if coreSt.found
+                    DiagRow(label="herdr-core", value=`${coreSt.version}${coreSt.running ? ", running" : ", stopped"}`, id="core-version")
+                    DiagRow(label="Where", value=coreSt.bin, id="core-bin")
+                  else
+                    row
+                      text "herdr-core is not installed." color="-exact-secondary-label" testId="core-missing"
+                  if coreSt.busy
+                    row
+                      progress aria-label="Working"
+                      text coreSt.label flex=1 min-width=0 testId="core-busy"
+                  if coreSt.checked and not coreSt.busy and not coreSt.found
+                    button press=installCore testId="core-install"
+                      text "Install herdr-core"
+                  if coreSt.checked and not coreSt.busy and coreSt.found and not coreSt.running
+                    button press=startCore testId="core-start"
+                      text "Start herdr-core"
+                  if coreSt.checked and not coreSt.busy and coreSt.updatable and not coreSt.managed
+                    button press=updateCore testId="core-update"
+                      text `Update to ${coreSt.latest}`
+                  footer
+                    text (coreSt.error != "" ? coreSt.error : coreSt.done != "" ? coreSt.done : coreSt.updatable and coreSt.managed ? `${coreSt.latest} is available. ${coreSt.hint}` : coreSt.hint != "" ? coreSt.hint : "herdr-core keeps your terminals running when this app closes. Updating it keeps them.") color=(coreSt.error != "" ? "-exact-system-red" : "-exact-secondary-label") testId="core-hint"
+              if e.params.page == "general" and desktop
+                section
+                  header
+                    text "Updates"
+                  if appupd.available
+                    DiagRow(label="Available", value=appupd.version, id="update-version")
+                    button press=openRelease testId="update-open"
+                      text "Open the Release Page"
+                  else
+                    row
+                      text (appupd.checking ? "Checking for a new release" : "Regina is up to date.") color="-exact-secondary-label" testId="update-none"
+                  footer
+                    text (appupd.available ? appupd.hint : "A newer release is looked for at launch and twice a day. The app never installs one: your package manager does.") testId="update-hint"
               if e.params.page == "general" and desktop
                 section
                   footer
@@ -1993,7 +2239,7 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false)
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1)
                 section
                   header
                     text "Dark"
@@ -2054,7 +2300,7 @@ component Regina
                       text "Programs May Copy Text"
                       input type="checkbox" switch checked=clipboardWrite change=setClipboardWrite aria-label="Programs May Copy Text" testId="set-clipboard-write"
                     footer
-                      text "Copy on Select puts a mouse selection on the clipboard when you let go. Programs May Copy Text lets a program (over SSH too) put text there with OSC 52."
+                      text "Copy on Select puts a mouse selection on the clipboard when you let go. Programs May Copy Text lets a program (over SSH too) put text there with OSC 52. A file:line link in the terminal opens at its line when settings.json has an editor, for example code -g {path}:{line}:{column}."
                   section
                     header
                       text "Screen"
@@ -2073,6 +2319,9 @@ component Regina
                     row
                       text "Cell Width"
                       input type="number" value=`${cellWidth}` change=setCellWidth min=0.8 max=2 step=0.1 aria-label="Cell Width" testId="set-cell-width"
+                    row
+                      text "Scroll Speed"
+                      input type="number" value=`${scrollSpeed}` change=setScrollSpeed min=0.1 max=5 step=0.1 aria-label="Scroll Speed" testId="set-scroll-speed"
                     footer
                       text "Minimum Contrast moves text colours until they reach that ratio (1 leaves them as the program drew them). Cell Width stretches or narrows each cell around the font's own."
                 section
@@ -2167,10 +2416,64 @@ component Regina
                 section
                   button press=clearLogs destructive=true testId="logs-clear"
                     text "Clear Log"
+              if e.params.page == "machines"
+                section
+                  header
+                    text (home.activeName == "" ? "Machines" : `Machines of ${home.activeName}`)
+                  if not mach.connected
+                    row
+                      text "Connect a host to see the machines it reaches." color="-exact-secondary-label" testId="machines-offline"
+                  else if not mach.listed and mach.error == ""
+                    row
+                      progress aria-label="Loading machines"
+                  else if mach.rows.length == 0 and mach.error == ""
+                    row
+                      text "No machines yet." color="-exact-secondary-label" testId="machines-none"
+                  if mach.error != ""
+                    row
+                      text mach.error color="-exact-system-red" testId="machines-error"
+                  for m in mach.rows key=m.name
+                    button press=selectMachine(m.name) appearance="none" width="100%" testId=`machine-${m.name}`
+                      column flex=1 min-width=0 align-items="flex-start"
+                        text m.name
+                        text `${m.via ? "Command: " : ""}${m.target}${m.version != "" ? `  rgn ${m.version}` : ""}` font="-exact-footnote" color="-exact-secondary-label"
+                        text (m.stopsAtLogout and not m.warn ? "Connected. Its programs stop when the last login there ends." : m.detail) font="-exact-footnote" color=(m.warn or m.stopsAtLogout ? "-exact-system-orange" : "-exact-secondary-label")
+                  footer
+                    text (coreSt.busy ? coreSt.label : coreSt.error != "" ? coreSt.error : mach.note != "" ? mach.note : coreSt.done != "" ? coreSt.done : mach.busy ? "Working" : "The machines this host's core reaches over ssh. A new space can run its terminals on one.") testId="machines-note"
+                if machSel != ""
+                  section
+                    header
+                      text machSel
+                    row
+                      input type="text" value=machDraft input=setMachDraft aria-label="New name" testId="machine-rename-input" flex=1 min-width=0
+                    button press=renameMachine testId="machine-rename"
+                      text "Rename"
+                    button press=removeMachine testId="machine-remove"
+                      text "Remove Machine"
+                section
+                  header
+                    text "Add a Machine"
+                  row
+                    input type="text" value=machTarget input=setMachTarget placeholder=(machVia ? "Command that reaches it" : "user@host or an ssh name") aria-label="Machine address" testId="machine-target" flex=1 min-width=0
+                  row
+                    input type="text" value=machName input=setMachName placeholder="Name (optional)" aria-label="Machine name" testId="machine-name" flex=1 min-width=0
+                  row
+                    text "Reach It With a Command"
+                    input type="checkbox" switch checked=machVia change=setMachVia aria-label="Reach It With a Command" testId="machine-via"
+                  if hostIsLocal and coreSt.found
+                    row
+                      text "Copy rgn There if Missing"
+                      input type="checkbox" switch checked=machInstall change=setMachInstall aria-label="Copy rgn There if Missing" testId="machine-install"
+                  button press=addMachine disabled=(machTarget.trim() == "" or not mach.connected or coreSt.busy) testId="machine-add"
+                    text "Add Machine"
+                  footer
+                    text "Uses your own ssh config, agent and known hosts. A machine that asks for a password needs one login in a terminal (rgn machine login). On another host the machine must already have rgn."
               if e.params.page == "about"
                 section
                   DiagRow(label="Version", value=about.version, id="about-version")
                   DiagRow(label="Terminal Engine", value=(engine == "" ? about.engine : engine), id="about-engine")
+                  if desktop and appupd.available
+                    DiagRow(label="Update", value=`${appupd.version} is available`, id="about-update")
                   DiagRow(label="Backend", value=about.backend, id="about-backend")
                 section
                   link href=path("page", "licenses") testId="open-licenses"

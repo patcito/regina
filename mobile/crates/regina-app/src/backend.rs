@@ -201,6 +201,12 @@ pub enum BackendEvent {
         key: TerminalKey,
         event: TermStream,
     },
+    /// A core call made with [`Backend::rpc`] was answered (the result is JSON text).
+    Rpc {
+        host: HostId,
+        token: u64,
+        result: Result<String, String>,
+    },
     /// A line for the connection log.
     Log {
         host: HostId,
@@ -256,6 +262,12 @@ pub trait Backend {
     /// core answered; [`BackendEvent::Created`] follows.
     fn create_in(&mut self, _host: &str, _plan: NewIn, _now_ms: f64) -> Result<(), BackendError> {
         Err(BackendError::Unsupported("This host does not keep spaces and tabs.".into()))
+    }
+    /// Calls a core method the seam has no typed request for (`machine.list`,
+    /// `machine.add`); `params` is JSON text. The answer arrives later as
+    /// [`BackendEvent::Rpc`] with the token this returns.
+    fn rpc(&mut self, _host: &str, _method: &str, _params: String) -> Result<u64, BackendError> {
+        Err(BackendError::Unsupported("This host cannot be asked for machines.".into()))
     }
     /// A write that failed, once (shown as a toast).
     fn take_layout_error(&mut self, _host: &str) -> String {
