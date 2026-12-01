@@ -1,4 +1,8 @@
-//! The app's data source against a real herdr-core: the screens' own sources
+    let settled = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < settled {
+        app.home(now());
+        std::thread::sleep(Duration::from_millis(100));
+    }//! The app's data source against a real herdr-core: the screens' own sources
 //! (pair, connect, list, create, attach, type, read) answered through
 //! `Regina`, with the real client, the canvas's sessions and the one host
 //! store. The Exact runtime is left out: the test asks the sources itself,
@@ -467,4 +471,149 @@ fn an_unreadable_old_secret_is_left_alone() {
     let mut app = App::new(vec![("regina.hosts".to_string(), b"not json".to_vec())]);
     app.home(now());
     assert_eq!(app.store.get("regina.hosts"), Some("not json"));
+}
+
+/// The keys of the panes the layout source answers for `key`'s tab, in tree order, and the places:
+/// (left, top, width, height) as CSS percents.
+fn pane_layout(app: &mut App, key: &str) -> (Vec<String>, Vec<(String, String, String, String)>, usize) {
+    let l = app.ask("paneLayout", &[s(key), Value::Number(now()), Value::Bool(false)]);
+    let keys = list(field(&l, 7)).iter().map(text).collect();
+    let places = list(field(&l, 5))
+        .iter()
+        .map(|p| (text(field(p, 2)), text(field(p, 3)), text(field(p, 4)), text(field(p, 5))))
+        .collect();
+    (keys, places, list(field(&l, 6)).len())
+}
+
+/// A pane's screen rows, from the one answer that carries every pane's frame.
+fn pane_rows(app: &mut App, keys: &[String], key: &str) -> Vec<String> {
+    let all = app.ask("paneFrames", &[Value::list(keys.iter().map(|k| s(k)).collect()), Value::Number(now()), s("graphite")]);
+    let mine = list(&all).into_iter().find(|f| text(field(f, 0)) == key).expect("a frame for the pane");
+    frame_rows(&Value::Record(vec![field(&mine, 1).clone()].into()))
+}
+
+#[test]
+fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() {
+    let core = Core::start();
+    let mut app = App::first_launch();
+    let uri = core.run(&["pair", "--host", "127.0.0.1"])["uri"].as_str().unwrap().to_string();
+    let paired = app.ask("pairPayload", &[s(&uri), Value::Bool(false), Value::Bool(false)]);
+    let host = text(field(&paired, 3));
+    until("connected", || (App::host_state(&app.home(now())) == "online").then_some(()));
+
+    // A space with its first tab and terminal, in the host's layout document.
+    until("a space", || {
+        let v = app.ask("workspaceDo", &[s("space.new"), s(&host), s(""), s(""), s("work"), Value::Bool(false)]);
+        (field(&v, 0) == &Value::Bool(true)).then_some(())
+    });
+    let (first, _) = until("its terminal", || App::first_row(&app.home(now())));
+    until("the document", || (pane_layout(&mut app, &first).0.len() == 1).then_some(()));
+
+    // Split right, then the new pane down: three panes, two borders.
+    let r = app.ask("paneDo", &[s("split"), s(&first), s("right"), Value::Bool(false)]);
+    assert_eq!(field(&r, 0), &Value::Bool(true), "{r:?}");
+    let keys = until("two panes", || {
+        app.home(now());
+        let (k, _, _) = pane_layout(&mut app, &first);
+        (k.len() == 2).then_some(k)
+    });
+    let second = keys[1].clone();
+    let r = app.ask("paneDo", &[s("split"), s(&second), s("down"), Value::Bool(false)]);
+    assert_eq!(field(&r, 0), &Value::Bool(true), "{r:?}");
+    let (keys, places, borders) = until("three panes", || {
+        app.home(now());
+        let l = pane_layout(&mut app, &first);
+        (l.0.len() == 3).then_some(l)
+    });
+    assert_eq!(borders, 2);
+    assert_eq!((places[0].2.as_str(), places[1].2.as_str(), places[2].2.as_str()), ("50.00%", "50.00%", "50.00%"));
+    assert_eq!((places[1].1.as_str(), places[2].1.as_str(), places[2].3.as_str()), ("0.00%", "50.00%", "50.00%"));
+
+    // Each pane is its own terminal: it reports its own size, attaches, and takes its own typing.
+    for (i, k) in keys.iter().enumerate() {
+        app.ask("terminalMessage", &[s(k), s(&format!("size {} 20 8 16", 40 + i))]);
+        until("attached", || {
+            app.ask("paneFrames", &[Value::list(keys.iter().map(|k| s(k)).collect()), Value::Number(now()), s("graphite")]);
+            app.r.core().terminal(k).echo_channel.then_some(())
+        });
+        app.type_text(k, &format!("echo pane-{i}-$((6*7))"));
+        app.ask("terminalKey", &[s(k), s("Enter"), s("Enter"), Value::Bool(false), Value::Bool(false), Value::Bool(false), Value::Bool(false)]);
+    }
+    for (i, k) in keys.iter().enumerate() {
+        until("each pane's own output", || {
+            let rows = pane_rows(&mut app, &keys, k);
+            rows.iter().any(|l| l.trim_end() == format!("pane-{i}-42")).then_some(())
+        });
+        // and none of the others'
+        let rows = pane_rows(&mut app, &keys, k);
+        assert!(!rows.iter().any(|l| l.contains(&format!("pane-{}-42", (i + 1) % 3)) && !l.contains("echo")), "{rows:?}");
+        // Each canvas's size reached its own terminal.
+        assert_eq!(app.r.core().terminal(k).screen.cols as usize, 40 + i, "pane {i} resized to its own size");
+    }
+    // Several live canvases at once stay cheap: one answer carries every pane's frame, and the answer
+    // for three panes costs about what one terminal's frame does, times three, never more.
+    let all: Vec<Value> = keys.iter().map(|k| s(k)).collect();
+    let time = |app: &mut App, f: &dyn Fn(&mut App)| {
+        let t = Instant::now();
+        for _ in 0..100 {
+            f(app);
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / 100.0
+    };
+    let one = time(&mut app, &|a| {
+        a.ask("terminalFrame", &[s(&keys[0]), Value::Number(now())]);
+    });
+    let three = time(&mut app, &|a| {
+        a.ask("paneFrames", &[Value::list(all.clone()), Value::Number(now()), s("graphite")]);
+    });
+    eprintln!("frame answer: one terminal {one:.3} ms, three panes {three:.3} ms");
+    assert!(three < one * 6.0 + 2.0 && three < 16.0, "three panes {three:.3} ms against one {one:.3} ms");
+
+    // The layout is the core's: the borders move there too.
+    let id = {
+        let l = app.ask("paneLayout", &[s(&first), Value::Number(now()), Value::Bool(false)]);
+        let d = list(field(&l, 6)).remove(0);
+        format!("{}:{}", text(field(&d, 1)), field(&d, 2).as_number().unwrap() as usize)
+    };
+    app.ask("paneDo", &[s("drag"), s(&first), s(&format!("{id}:0.1")), Value::Bool(false)]);
+    let (_, moved, _) = until("the border moved", || {
+        let l = pane_layout(&mut app, &first);
+        (l.1[0].2 != "50.00%").then_some(l)
+    });
+    assert_eq!(moved[0].2, "60.00%");
+    // Let the document reach the core before the app goes.
+    let settled = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < settled {
+        app.home(now());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A restart: a new app (nothing in memory) pairs again with the same core. The terminals ran on, and the
+    // arrangement is the document's.
+    drop(app);
+    let mut app = App::first_launch();
+    let uri = core.run(&["pair", "--host", "127.0.0.1"])["uri"].as_str().unwrap().to_string();
+    app.ask("pairPayload", &[s(&uri), Value::Bool(false), Value::Bool(false)]);
+    until("connected again", || (App::host_state(&app.home(now())) == "online").then_some(()));
+    let (again, _) = until("its terminals", || App::first_row(&app.home(now())));
+    let (keys2, places2, borders2) = until("the layout again", || {
+        app.home(now());
+        let l = pane_layout(&mut app, &again);
+        (l.0.len() == 3).then_some(l)
+    });
+    assert_eq!(borders2, 2);
+    assert_eq!(places2[0].2, "60.00%", "the dragged border is where it was left");
+    assert_eq!((places2[1].1.as_str(), places2[2].1.as_str()), ("0.00%", "50.00%"));
+    // The terminals kept their screens: each pane still shows what was typed in it.
+    for (i, k) in keys2.iter().enumerate() {
+        app.ask("terminalMessage", &[s(k), s("size 80 24 8 16")]);
+        until("attached after the restart", || {
+            app.ask("paneFrames", &[Value::list(keys2.iter().map(|k| s(k)).collect()), Value::Number(now()), s("graphite")]);
+            app.r.core().terminal(k).echo_channel.then_some(())
+        });
+        until("the screen came back", || {
+            let rows = pane_rows(&mut app, &keys2, k);
+            rows.iter().any(|l| l.trim_end() == format!("pane-{i}-42")).then_some(())
+        });
+    }
 }

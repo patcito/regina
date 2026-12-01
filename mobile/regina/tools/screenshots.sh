@@ -66,4 +66,8 @@ drive_desktop spaces 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000
 drive_desktop spaces-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap space-more-demostudio~storefront" "clock settle"
 drive_desktop spaces-rename 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key F2" "clock settle"
 drive_desktop spaces-new 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+T" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+N" "clock settle" "clock +1000" "clock data"
+# Panes (desktop): one canvas per pane of the open tab, with the focused one ringed. 1, 2 and 4 panes.
+drive_desktop panes-1 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data"
+drive_desktop panes-2 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
+drive_desktop panes-4 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+E" "clock settle" "clock +1000" "clock data" "type terminal-input key Alt+h" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+E" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 ls "$OUT" | wc -l

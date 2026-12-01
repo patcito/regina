@@ -559,6 +559,8 @@ mod tests {
         let new = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-t").unwrap();
         assert_eq!((new.kind.as_str(), new.command.as_str(), new.ready), ("command", "tab.new", true));
         let split = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-o").unwrap();
-        assert!(!split.ready);
+        assert!(split.ready, "a split runs now");
+        let float = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-u").unwrap();
+        assert!(!float.ready);
     }
 }
