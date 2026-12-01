@@ -45,10 +45,10 @@ OUT_DIR="${ROOT}/dist/${TAG}"
 mkdir -p "$OUT_DIR"
 
 # The version is written in several files (scripts/bump-version.sh sets them
-# all): the core, the app and the packages must all say this tag.
+# all): the core and the packages must all say this tag.
 check_versions() {
   local want="${TAG#v}" bad=0 got f
-  for f in core/crates/herdr-core/Cargo.toml app/Cargo.toml; do
+  for f in core/crates/herdr-core/Cargo.toml; do
     got="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT}/${f}" | head -1)"
     [ "$got" = "$want" ] || { echo "${f} says ${got}, not ${want}" >&2; bad=1; }
   done
@@ -63,15 +63,15 @@ check_versions
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-# core/scripts/package and app/scripts/package default TMPDIR to /var/tmp,
+# core/scripts/package defaults TMPDIR to /var/tmp,
 # which does not exist inside safewrap. Fall back to our own stage dir.
 if [ -z "${TMPDIR:-}" ] && ! { [ -d /var/tmp ] && [ -w /var/tmp ]; }; then
   export TMPDIR="$STAGE"
 fi
 
-# Builds the core and app tarballs into OUT_DIR (skipped with --package-only).
+# Builds the core tarball into OUT_DIR (skipped with --package-only).
 build_tarballs() {
-# Resolve Zig 0.16.0 (needed by ghostty-vt and ghostty-sys; mise on vm-ft has
+# Resolve Zig 0.16.0 (needed by ghostty-vt; mise on vm-ft has
 # no global zig shim default).
 if [ -z "${ZIG:-}" ]; then
   if command -v mise >/dev/null 2>&1 && zig_dir="$(mise where zig@0.16.0 2>/dev/null)" && [ -x "${zig_dir}/zig" ]; then

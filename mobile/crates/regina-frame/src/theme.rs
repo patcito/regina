@@ -1,9 +1,7 @@
-//! Terminal themes: the desktop app's presets (app/src/settings.rs
-//! `GRAPHITE`, `INK`, `MOSS`, `PAPER`) and its shipped `atom-one-dark`
-//! (app/defaults/themes), with the same colours, so a session looks the same
-//! on the phone as on the desk. The desktop picks `graphite` for a dark
-//! appearance and `paper` for a light one (`DEFAULT_DARK`, `DEFAULT_LIGHT`);
-//! [`Theme::for_appearance`] does the same.
+//! Terminal themes: the presets `graphite`, `ink`, `moss`, `paper` and the
+//! shipped `atom-one-dark`, with the colours the Regina apps have always used
+//! (the former GPUI desktop app's), so a session looks the same everywhere.
+//! [`Theme::for_appearance`] picks between them.
 //!
 //! As on the desktop, a theme sets the default foreground, background and
 //! cursor and the first 16 palette entries; entries 16 to 255 are xterm's
@@ -179,43 +177,6 @@ pub fn xterm_palette() -> [Rgb; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The colours are the desktop's: read straight from app/src/settings.rs
-    /// and app/defaults/themes, so a desktop change that is not copied here fails.
-    #[test]
-    fn presets_match_the_desktop_sources() {
-        let settings = include_str!("../../../../app/src/settings.rs");
-        for t in [&GRAPHITE, &INK, &MOSS, &PAPER] {
-            let start = settings.find(&format!("const {}: Palette", t.name.to_uppercase())).expect(t.name);
-            let body = &settings[start..start + settings[start..].find("};").unwrap()];
-            let hex = |key: &str| {
-                let at = body.find(&format!("{key}: 0x")).unwrap_or_else(|| panic!("{}: {key}", t.name)) + key.len() + 4;
-                Rgb::hex24(u32::from_str_radix(&body[at..at + 6], 16).unwrap())
-            };
-            assert_eq!(t.bg, hex("background"), "{}", t.name);
-            assert_eq!(t.fg, hex("foreground"), "{}", t.name);
-            assert_eq!(t.selection, hex("selection"), "{}", t.name);
-            // The desktop's cursor is the theme's, or its foreground (settings.rs `resolve`).
-            let marker = "cursor: Some(0x";
-            let cursor = body
-                .find(marker)
-                .map(|at| Rgb::hex24(u32::from_str_radix(&body[at + marker.len()..at + marker.len() + 6], 16).unwrap()))
-                .unwrap_or(t.fg);
-            assert_eq!(t.cursor, cursor, "{}", t.name);
-            let ansi_at = body.find("ansi: [").unwrap() + 7;
-            let ansi: Vec<Rgb> = body[ansi_at..body[ansi_at..].find(']').unwrap() + ansi_at]
-                .split(',')
-                .filter_map(|v| v.trim().strip_prefix("0x"))
-                .map(|v| Rgb::hex24(u32::from_str_radix(v, 16).unwrap()))
-                .collect();
-            assert_eq!(ansi, t.ansi.to_vec(), "{}", t.name);
-        }
-        let atom = include_str!("../../../../app/defaults/themes/atom-one-dark.json");
-        let colours: Vec<Rgb> = atom.split('"').filter_map(Rgb::parse).collect();
-        assert_eq!(colours[..4], [ATOM_ONE_DARK.bg, ATOM_ONE_DARK.fg, ATOM_ONE_DARK.selection, ATOM_ONE_DARK.cursor]);
-        assert_eq!(colours[4..20], ATOM_ONE_DARK.ansi);
-        assert!(settings.contains("DEFAULT_DARK: &str = \"graphite\"") && settings.contains("DEFAULT_LIGHT: &str = \"paper\""));
-    }
 
     #[test]
     fn appearance_light_and_lookup() {

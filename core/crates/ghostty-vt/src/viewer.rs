@@ -142,7 +142,7 @@ impl Terminal {
     }
 
     /// Answers queries as a viewer of a core's terminal does, the way the
-    /// desktop app's own terminal (app/src/vt.rs) answers them: with
+    /// the former GPUI desktop app's terminal answers them: with
     /// libghostty's built-in replies (no device-attributes, XTVERSION or
     /// colour-scheme callbacks; the core's own terminal has those, with the
     /// facts the viewer tells it). The viewer sends what it answers as

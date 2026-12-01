@@ -1,8 +1,0 @@
-{
-  "place": "none",
-  "title": "Forwarded ports",
-  "overlay": { "kind": "popup", "at": "top", "offset": 60, "width": 620, "height": 0.7 },
-  "palette": [
-    { "title": "Forwarded ports", "command": "mod.open", "args": { "name": "forwards" }, "group": "Space", "words": "port forward tunnel localhost dev server remote connections" }
-  ]
-}

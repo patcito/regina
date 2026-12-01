@@ -38,7 +38,7 @@ expect() {
 
 wrap() { # in mobile/, under safewrap when present; the sandbox is started at the
   # repository root and sees the whole checkout (the mobile crates build on
-  # core/crates/regina-wire and app/crates/regina-echo)
+  # core/crates/regina-wire and shared/echo-predict)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
     (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
@@ -77,8 +77,8 @@ fi
 
 if group echo && command -v mise >/dev/null 2>&1; then
   # The desktop's prediction tests, in the crate the app and the phone share.
-  expect "regina-echo: the desktop's echo prediction tests" 0 "test result: ok. 68 passed" -- \
-    wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../app/Cargo.toml -p regina-echo
+  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 68 passed" -- \
+    wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../shared/Cargo.toml -p regina-echo
 fi
 
 if group gpu; then
@@ -107,9 +107,9 @@ if group libs; then
   expect "build-mobile-libs --stage-sdk-only stops without an SDK" 1 "nothing to stage" -- \
     env -u GHOSTTY_APPLE_SDK -u EXACT_APPLE_SDK PATH=/usr/bin:/bin WORK_DIR="$T/stage-work" "$B" --stage-sdk-only
   expect "the iOS patch applies to the pinned ghostty" 0 "" -- \
-    patch -p1 --dry-run --batch --forward -d "$ROOT/app/vendor/ghostty" -i "$ROOT/mobile/patches/0001-ios-cross-sdk.patch"
-  expect "app/vendor/ghostty is untouched" 0 "" -- \
-    bash -c "[ -z \"\$(git -C '$ROOT/app/vendor/ghostty' status --porcelain)\" ]"
+    patch -p1 --dry-run --batch --forward -d "$ROOT/shared/vendor/ghostty" -i "$ROOT/mobile/patches/0001-ios-cross-sdk.patch"
+  expect "shared/vendor/ghostty is untouched" 0 "" -- \
+    bash -c "[ -z \"\$(git -C '$ROOT/shared/vendor/ghostty' status --porcelain)\" ]"
   for t in host android-arm64 android-x86_64 ios-arm64 ios-sim-arm64 macos-arm64 macos-x86_64; do
     if [ -f "$ROOT/mobile/libs/$t/lib/libghostty-vt.a" ]; then
       expect "libghostty-vt $t: every object has the right architecture" 0 "all '" -- "$B" --verify-only --target "$t"

@@ -88,7 +88,7 @@ fn main() {
 }
 
 /// The `prebuilt` feature: link mobile/libs/<target>/lib/libghostty-vt.a, which
-/// scripts/build-mobile-libs.sh cross-compiles from app/vendor/ghostty, and
+/// scripts/build-mobile-libs.sh cross-compiles from shared/vendor/ghostty, and
 /// compile nothing. GHOSTTY_VT_LIB_DIR names another directory holding the
 /// archive. The version is the one in that tree's build.zig.zon.
 fn prebuilt(manifest: &std::path::Path) {
@@ -121,7 +121,7 @@ fn prebuilt(manifest: &std::path::Path) {
         "ghostty-vt (prebuilt): {} is missing; build it with scripts/build-mobile-libs.sh (mobile/README.md)",
         archive.display()
     );
-    let zon = manifest.join("../../../app/vendor/ghostty/build.zig.zon");
+    let zon = manifest.join("../../../shared/vendor/ghostty/build.zig.zon");
     let version = std::fs::read_to_string(&zon)
         .ok()
         .and_then(|zon| {

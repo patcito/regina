@@ -34,9 +34,8 @@ sha256sums=(
 noextract=("regina-exact-linux-x86_64.tar.gz")
 
 package() {
-  # Regina's desktop app is the Exact build (the herdr-app GPUI app is still in
-  # the repo under app/ but is no longer packaged). The release tarball has one
-  # top folder, regina-exact-linux-<sha8>.
+  # Regina's desktop app is the Exact build (the old herdr-app GPUI app is gone).
+  # The release tarball has one top folder, regina-exact-linux-<sha8>.
   bsdtar -xf "${srcdir}/regina-exact-linux-x86_64.tar.gz" -C "${srcdir}" --strip-components=1
   cd "${srcdir}"
   # The host opens libregina_gpu.so from beside itself, so the three stay together.

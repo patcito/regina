@@ -16,7 +16,7 @@ name = "regina_terminal"
 [dependencies]
 regina-vt = { path = "../regina-vt" }
 regina-frame = { path = "../regina-frame" }
-# The desktop's echo prediction and sequenced input, shared.
-regina-echo = { path = "../../../app/crates/echo-predict" }
+# Echo prediction and sequenced input, shared (shared/echo-predict).
+regina-echo = { path = "../../../shared/echo-predict" }
 serde_json = "1"
 
