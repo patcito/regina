@@ -1,0 +1,410 @@
+//! Panes of a tab on the desktop: the tree of the open terminal's tab laid out
+//! as rectangles (what the view draws, one canvas per pane) and the commands
+//! that edit it (`pane.split`, `pane.close`, `pane.go`, `pane.swap`,
+//! `pane.zoom`, `pane.resize`, a divider drag). The tree lives in the host's
+//! workspace document (`layout`), shared with the old desktop app; focus and
+//! zoom are this screen's own and never written to it.
+
+use super::*;
+use crate::layout::Tab as DocTab;
+use crate::panes::{self, Axis, Dir};
+
+/// The share a pane keeps at least when a border is moved (of its container's weight).
+const MIN_SHARE: f64 = 0.08;
+
+/// One pane, placed in the unit square of the terminal area.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PanePlace {
+    /// `host~terminal`.
+    pub key: String,
+    /// The pane's id in the tree.
+    pub pane: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// A border between two panes the person can drag: a thin line in the unit square.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PaneDivider {
+    /// `container:index`, stable while the tree does not change.
+    pub id: String,
+    pub container: String,
+    pub index: usize,
+    /// A vertical line (between side by side panes) rather than a horizontal one.
+    pub vertical: bool,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// The container's size along the drag, as a fraction of the area.
+    pub extent: f64,
+}
+
+/// The open terminal's tab as panes.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PaneLayoutView {
+    pub host: String,
+    pub space: String,
+    pub tab: String,
+    /// Panes the tab has with a live terminal (also when zoomed, when one is drawn).
+    pub count: usize,
+    pub zoomed: bool,
+    pub panes: Vec<PanePlace>,
+    pub dividers: Vec<PaneDivider>,
+    /// Every pane with a live terminal, in tree order: `host~terminal`.
+    pub keys: Vec<String>,
+}
+
+impl AppCore {
+    /// The space id and tab holding the terminal `key`, from the host's loaded document.
+    fn tab_of_terminal(&self, key: &TerminalKey) -> Option<(String, DocTab)> {
+        let state = self.backend().layout(&key.host).filter(|l| l.loaded)?;
+        state.doc.spaces.iter().find_map(|s| {
+            s.tabs
+                .iter()
+                .find(|t| panes::panes(&t.root).iter().any(|(_, term)| term == &key.terminal))
+                .map(|t| (s.id.clone(), t.clone()))
+        })
+    }
+
+    /// The tab's tree without the panes whose terminal is gone, and each pane's terminal.
+    fn live_root(&self, host: &str, tab: &DocTab) -> serde_json::Value {
+        let live: BTreeSet<String> = self.backend().workspaces(host).iter().flat_map(|w| w.terminals.iter().map(|t| t.id.clone())).collect();
+        let mut root = tab.root.clone();
+        for (pane, terminal) in panes::panes(&tab.root) {
+            if !live.contains(&terminal) {
+                panes::remove(&mut root, &pane);
+            }
+        }
+        root
+    }
+
+    fn zoom_id(host: &str, tab: &str) -> String {
+        format!("{host}/{tab}")
+    }
+
+    /// The panes of the tab holding the terminal `key_text`, laid out in the unit square. Empty when the host has no document, or no tab holds it (a phone's loose terminal).
+    pub fn pane_layout(&self, key_text: &str) -> PaneLayoutView {
+        let Some(key) = TerminalKey::decode(key_text) else { return PaneLayoutView::default() };
+        let Some((space, tab)) = self.tab_of_terminal(&key) else { return PaneLayoutView::default() };
+        let root = self.live_root(&key.host, &tab);
+        let all = panes::panes(&root);
+        let zoomed = all.len() > 1 && self.zoomed.contains(&Self::zoom_id(&key.host, &tab.id));
+        let layout = panes::layout(&root, None);
+        let to_key = |t: &str| TerminalKey::new(key.host.as_str(), t).encode();
+        let view = PaneLayoutView {
+            host: key.host.clone(),
+            space,
+            tab: tab.id.clone(),
+            count: all.len(),
+            zoomed,
+            panes: layout
+                .leaves
+                .iter()
+                .map(|l| PanePlace {
+                    key: to_key(&l.terminal),
+                    pane: l.pane.clone(),
+                    x: l.rect.x,
+                    y: l.rect.y,
+                    w: l.rect.w,
+                    h: l.rect.h,
+                })
+                .collect(),
+            dividers: layout
+                .dividers
+                .iter()
+                .map(|d| PaneDivider {
+                    id: format!("{}:{}", d.container, d.index),
+                    container: d.container.clone(),
+                    index: d.index,
+                    vertical: d.axis == Axis::Row,
+                    x: d.rect.x,
+                    y: d.rect.y,
+                    w: d.rect.w,
+                    h: d.rect.h,
+                    extent: d.extent,
+                })
+                .collect(),
+            keys: all.iter().map(|(_, t)| to_key(t)).collect(),
+        };
+        view
+    }
+
+    /// One pane command on the pane holding `key_text` (the focused one). `op`: `split` (arg `right` or `down`),
+    /// `close`, `go` (arg a direction, `next` or `prev`), `focus` (arg a terminal key), `swap` (arg a direction), `zoom`,
+    /// `resize` (arg `direction:fraction` of the area), `drag` (arg `container:index:fraction`). Answers the key the
+    /// focus moves to (`""`: it stays).
+    pub fn pane_do(&mut self, op: &str, key_text: &str, arg: &str) -> Result<String, BackendError> {
+        let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
+        let (space, tab) = self.tab_of_terminal(&key).ok_or_else(|| BackendError::Refused("This terminal is not in a tab.".into()))?;
+        let root = self.live_root(&key.host, &tab);
+        let all = panes::panes(&root);
+        let me = all.iter().find(|(_, t)| t == &key.terminal).map(|(p, _)| p.clone()).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
+        let to_key = |t: &str| TerminalKey::new(key.host.as_str(), t).encode();
+        let edit = |this: &mut Self, ops: Vec<LayoutOp>| this.backend_mut().layout_edit(&key.host, ops);
+        let layout = panes::layout(&root, None);
+        match op {
+            "split" => {
+                let axis = match arg {
+                    "right" => Axis::Row,
+                    "down" => Axis::Column,
+                    other => return Err(BackendError::Refused(format!("Split right or down, not {other:?}."))),
+                };
+                let folder = self.backend().workspaces(&key.host).into_iter().find(|w| w.id == space).map(|w| w.cwd).unwrap_or_default();
+                let plan = NewIn::Pane {
+                    space,
+                    tab: tab.id.clone(),
+                    target: me,
+                    axis,
+                    pane: layout::fresh_id("p"),
+                    container: layout::fresh_id("s"),
+                    folder,
+                };
+                self.zoomed.remove(&Self::zoom_id(&key.host, &tab.id));
+                self.create_plan(&key.host, plan, self.now)?;
+                Ok(String::new())
+            }
+            "close" => {
+                let next = panes::after_close(&all, &me).and_then(|p| all.iter().find(|(q, _)| *q == p).map(|(_, t)| to_key(t)));
+                self.close_terminal(key_text)?;
+                Ok(next.unwrap_or_default())
+            }
+            "go" => {
+                let target = match arg {
+                    "next" | "prev" => panes::cycle(&root, &me, arg == "next"),
+                    other => {
+                        let dir = Dir::parse(other).ok_or_else(|| BackendError::Refused(format!("No direction {other:?}.")))?;
+                        panes::neighbor(&layout.leaves, &me, dir)
+                    }
+                };
+                Ok(target.and_then(|p| all.iter().find(|(q, _)| *q == p).map(|(_, t)| to_key(t))).unwrap_or_default())
+            }
+            "focus" => {
+                let wanted = TerminalKey::decode(arg).map(|k| k.terminal).unwrap_or_else(|| arg.to_string());
+                Ok(all.iter().find(|(p, t)| *t == wanted || *p == wanted).map(|(_, t)| to_key(t)).unwrap_or_default())
+            }
+            "swap" => {
+                let dir = Dir::parse(arg).ok_or_else(|| BackendError::Refused(format!("No direction {arg:?}.")))?;
+                let Some(other) = panes::neighbor(&layout.leaves, &me, dir) else { return Ok(String::new()) };
+                let a_first = all.iter().position(|(p, _)| *p == me) < all.iter().position(|(p, _)| *p == other);
+                edit(self, vec![LayoutOp::SwapPanes { space, tab: tab.id.clone(), a: me, b: other, a_first }])?;
+                Ok(String::new())
+            }
+            "zoom" => {
+                let id = Self::zoom_id(&key.host, &tab.id);
+                if !self.zoomed.remove(&id) && all.len() > 1 {
+                    self.zoomed.insert(id);
+                }
+                Ok(String::new())
+            }
+            "resize" => {
+                let (dir, fraction) = arg.split_once(':').ok_or_else(|| BackendError::Refused("resize needs direction:fraction".into()))?;
+                let dir = Dir::parse(dir).ok_or_else(|| BackendError::Refused(format!("No direction {dir:?}.")))?;
+                let delta = fraction.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0).ok_or_else(|| BackendError::Refused("resize needs a positive amount".into()))?;
+                if let Some((container, weights)) = panes::resize_toward(&root, &me, dir, delta.min(1.0), MIN_SHARE) {
+                    edit(self, vec![LayoutOp::SetWeights { space, tab: tab.id.clone(), container, weights }])?;
+                }
+                Ok(String::new())
+            }
+            "drag" => {
+                let mut parts = arg.rsplitn(3, ':');
+                let fraction = parts.next().and_then(|p| p.parse::<f64>().ok()).filter(|d| d.is_finite());
+                let index = parts.next().and_then(|p| p.parse::<usize>().ok());
+                let container = parts.next();
+                let (Some(delta), Some(index), Some(container)) = (fraction, index, container) else {
+                    return Err(BackendError::Refused("drag needs container:index:fraction".into()));
+                };
+                if let Some(weights) = panes::drag_divider(&root, container, index, delta, MIN_SHARE) {
+                    edit(self, vec![LayoutOp::SetWeights { space, tab: tab.id.clone(), container: container.to_string(), weights }])?;
+                }
+                Ok(String::new())
+            }
+            other => Err(BackendError::Unsupported(format!("no pane command {other}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_app() -> AppCore {
+        let mut a = AppCore::default();
+        a.load(None, None);
+        a.set_demo(true);
+        for ms in [1_000.0, 4_000.0, 8_000.0] {
+            a.tick(ms);
+        }
+        a
+    }
+
+    /// A fresh tab with one terminal in the demo's first space, and its key.
+    fn one_tab(a: &mut AppCore) -> String {
+        let s = a.spaces("demostudio").remove(0);
+        a.workspace_op("tab.new", "demostudio", &s.id, "", "").unwrap();
+        a.tick(9_000.0);
+        a.spaces("demostudio").remove(0).tabs.last().unwrap().key.clone()
+    }
+
+    fn settle(a: &mut AppCore, ms: f64) {
+        a.tick(ms);
+    }
+
+    fn keys_in_order(a: &AppCore, key: &str) -> Vec<String> {
+        a.pane_layout(key).keys
+    }
+
+    #[test]
+    fn splitting_right_then_down_lays_out_three_panes_with_two_borders() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        assert_eq!(a.pane_layout(&first).count, 1);
+        assert!(a.pane_layout(&first).dividers.is_empty());
+
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        let two = a.pane_layout(&first);
+        assert_eq!((two.count, two.panes.len(), two.dividers.len()), (2, 2, 1));
+        assert_eq!((two.panes[0].x, two.panes[0].w, two.panes[1].x, two.panes[1].w), (0.0, 0.5, 0.5, 0.5));
+        assert!(two.dividers[0].vertical && (two.dividers[0].x - 0.5).abs() < 1e-9);
+
+        let second = two.panes[1].key.clone();
+        assert_ne!(second, first, "a pane of its own: another terminal");
+        a.pane_do("split", &second, "down").unwrap();
+        settle(&mut a, 11_000.0);
+        let three = a.pane_layout(&second);
+        assert_eq!((three.count, three.panes.len(), three.dividers.len()), (3, 3, 2));
+        let area: f64 = three.panes.iter().map(|p| p.w * p.h).sum();
+        assert!((area - 1.0).abs() < 1e-9, "the panes tile the area: {area}");
+        // The same tab seen from any of its panes.
+        assert_eq!(keys_in_order(&a, &first), keys_in_order(&a, &second));
+        // A tab is still one tab in the tab bar, whatever its panes.
+        let s = a.spaces("demostudio").remove(0);
+        assert!(s.tabs.iter().any(|t| t.terminals.len() == 3));
+    }
+
+    #[test]
+    fn focus_moves_by_direction_and_around_and_swap_trades_places() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        let second = a.pane_layout(&first).panes[1].key.clone();
+        a.pane_do("split", &second, "down").unwrap();
+        settle(&mut a, 11_000.0);
+        let keys = keys_in_order(&a, &first);
+        let (left, top_right, bottom_right) = (keys[0].clone(), keys[1].clone(), keys[2].clone());
+        assert_eq!(left, first);
+
+        assert_eq!(a.pane_do("go", &left, "right").unwrap(), top_right);
+        assert_eq!(a.pane_do("go", &top_right, "down").unwrap(), bottom_right);
+        assert_eq!(a.pane_do("go", &bottom_right, "left").unwrap(), left);
+        assert_eq!(a.pane_do("go", &bottom_right, "down").unwrap(), "", "nothing below: stays");
+        assert_eq!(a.pane_do("go", &left, "next").unwrap(), top_right);
+        assert_eq!(a.pane_do("go", &left, "prev").unwrap(), bottom_right);
+        assert_eq!(a.pane_do("focus", &left, &bottom_right).unwrap(), bottom_right);
+        assert!(a.pane_do("go", &left, "sideways").is_err());
+
+        // Swap with the pane on the right: the places trade, the terminals stay the same.
+        a.pane_do("swap", &left, "right").unwrap();
+        settle(&mut a, 12_000.0);
+        let after = a.pane_layout(&left);
+        let at = |k: &str| after.panes.iter().find(|p| p.key == k).unwrap().x;
+        assert_eq!((at(&left), at(&top_right)), (0.5, 0.0));
+        assert_eq!(after.count, 3);
+    }
+
+    #[test]
+    fn zoom_toggles_and_a_lone_pane_does_not_zoom() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        a.pane_do("zoom", &first, "").unwrap();
+        assert!(!a.pane_layout(&first).zoomed, "one pane has nothing to zoom");
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        a.pane_do("zoom", &first, "").unwrap();
+        let z = a.pane_layout(&first);
+        assert!(z.zoomed && z.panes.len() == 2, "the view hides the others, the layout is still whole");
+        a.pane_do("zoom", &first, "").unwrap();
+        assert!(!a.pane_layout(&first).zoomed);
+        // A split while zoomed shows the whole tab again.
+        a.pane_do("zoom", &first, "").unwrap();
+        a.pane_do("split", &first, "down").unwrap();
+        assert!(!a.pane_layout(&first).zoomed);
+    }
+
+    #[test]
+    fn dragging_a_border_and_resizing_by_key_move_weights_inside_the_limits() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        let id = {
+            let d = &a.pane_layout(&first).dividers[0];
+            format!("{}:{}", d.container, d.index)
+        };
+        a.pane_do("drag", &first, &format!("{id}:0.25")).unwrap();
+        let l = a.pane_layout(&first);
+        assert!((l.panes[0].w - 0.75).abs() < 1e-9 && (l.panes[1].w - 0.25).abs() < 1e-9, "{:?}", l.panes);
+        // Far past the edge: the other pane keeps its minimum.
+        a.pane_do("drag", &first, &format!("{id}:9")).unwrap();
+        let l = a.pane_layout(&first);
+        assert!((l.panes[1].w - MIN_SHARE).abs() < 1e-9, "{:?}", l.panes);
+        a.pane_do("resize", &first, "left:0.2").unwrap();
+        let l = a.pane_layout(&first);
+        assert!(l.panes[0].w < 1.0 - MIN_SHARE - 0.1, "the first pane's right border moved left: {:?}", l.panes);
+        assert!(a.pane_do("resize", &first, "left").is_err());
+        assert!(a.pane_do("drag", &first, "nonsense").is_err());
+        // A drag of nothing, or of a border the tab has not, changes nothing and says nothing.
+        assert!(a.pane_do("drag", &first, "nope:0:0.1").is_ok());
+    }
+
+    #[test]
+    fn closing_a_pane_ends_its_terminal_and_the_focus_goes_to_the_one_before() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        let second = a.pane_layout(&first).panes[1].key.clone();
+        let s = a.spaces("demostudio").remove(0);
+        let tabs_before = s.tabs.len();
+        let next = a.pane_do("close", &second, "").unwrap();
+        assert_eq!(next, first, "the pane before it");
+        settle(&mut a, 12_000.0);
+        let l = a.pane_layout(&first);
+        assert_eq!((l.count, l.panes.len(), l.dividers.len()), (1, 1, 0));
+        assert_eq!((l.panes[0].w, l.panes[0].h), (1.0, 1.0), "the survivor fills the area again");
+        assert_eq!(a.spaces("demostudio").remove(0).tabs.len(), tabs_before, "the tab stays");
+        assert!(!a.terminal(&second).exists, "its terminal ended");
+    }
+
+    #[test]
+    fn a_pane_whose_terminal_is_gone_takes_no_area_and_the_document_is_left_alone() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        let second = a.pane_layout(&first).panes[1].key.clone();
+        // The shell exits by itself: the host drops the terminal, nobody edits the document.
+        let key = TerminalKey::decode(&second).unwrap();
+        a.backend_mut().close_terminal(&key).unwrap();
+        settle(&mut a, 12_000.0);
+        let l = a.pane_layout(&first);
+        assert_eq!((l.count, l.panes.len(), l.dividers.len()), (1, 1, 0));
+        assert_eq!(l.panes[0].w, 1.0);
+        let tab = a.tab_of_terminal(&TerminalKey::decode(&first).unwrap()).unwrap().1;
+        assert_eq!(tab.terminals().len(), 2, "still in the document: a host that is only slow to list it keeps its panes");
+    }
+
+    #[test]
+    fn a_terminal_no_tab_holds_has_no_panes_and_commands_say_so() {
+        let a = demo_app();
+        assert_eq!(a.pane_layout("demostudio~nope"), PaneLayoutView::default());
+        assert_eq!(a.pane_layout("garbage"), PaneLayoutView::default());
+        let mut a = a;
+        assert!(a.pane_do("split", "demostudio~nope", "right").is_err());
+        assert!(a.pane_do("fly", &a.terminal_keys("demostudio")[0].clone(), "").is_err());
+    }
+}

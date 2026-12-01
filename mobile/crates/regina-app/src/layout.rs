@@ -8,6 +8,8 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 use serde::{Deserialize, Serialize};
+
+use crate::panes::{self, Axis};
 use serde_json::{Map, Value};
 
 /// The pane tree of a tab that has none yet: one empty row.
@@ -87,6 +89,19 @@ impl Tab {
             collect_terminals(floating, &mut found);
         }
         found
+    }
+
+    /// Whether anything is left in the tab: a block in the tree, or a floating window.
+    pub fn has_blocks(&self) -> bool {
+        fn blocks(value: &Value) -> bool {
+            let Value::Object(map) = value else { return false };
+            if map.get("type").and_then(Value::as_str) == Some("block") {
+                return true;
+            }
+            map.get("children").and_then(Value::as_array).is_some_and(|c| c.iter().any(blocks))
+        }
+        let floating = self.rest.get("floating").and_then(Value::as_array).is_some_and(|f| !f.is_empty());
+        blocks(&self.root) || floating
     }
 
     /// Whether the user named this tab by hand (so the desktop app keeps it).
@@ -173,6 +188,14 @@ pub enum Op {
     CloseTab { space: String, tab: String },
     MoveSpace { id: String, to: usize },
     MoveTab { space: String, tab: String, to: usize },
+    /// Splits a pane of a tab's tree: `new_pane` holding `terminal` goes after `target` along `axis`.
+    SplitPane { space: String, tab: String, target: String, axis: Axis, new_pane: String, terminal: String, container: String },
+    /// Takes a pane out of the tree (the tab closes with its last pane, the space with its last tab).
+    RemovePane { space: String, tab: String, pane: String },
+    /// Swaps two panes' places. `a_first`: `a` came before `b` when the edit was made (a replay on a tree that already has it is a no-op).
+    SwapPanes { space: String, tab: String, a: String, b: String, a_first: bool },
+    /// Sets children's weights (absolute, so a replay lands the same).
+    SetWeights { space: String, tab: String, container: String, weights: Vec<(String, f64)> },
 }
 
 impl Document {
@@ -184,6 +207,13 @@ impl Document {
     /// The tab with this id, if both it and its space are there.
     pub fn tab(&self, space: &str, tab: &str) -> Option<&Tab> {
         self.space(space)?.tabs.iter().find(|found| found.id == tab)
+    }
+
+    /// Runs `edit` on a tab's pane tree; whether it changed anything.
+    fn pane_edit(&mut self, space: &str, tab: &str, edit: impl FnOnce(&mut Value) -> bool) -> bool {
+        let Some(space) = self.spaces.iter_mut().find(|found| found.id == space) else { return false };
+        let Some(tab) = space.tabs.iter_mut().find(|found| found.id == tab) else { return false };
+        edit(&mut tab.root)
     }
 
     /// Applies one change, answering whether the document changed.
@@ -269,6 +299,23 @@ impl Document {
                 }
                 let space = self.spaces.remove(from);
                 self.spaces.insert(to, space);
+                true
+            }
+            Op::SplitPane { space, tab, target, axis, new_pane, terminal, container } => {
+                self.pane_edit(space, tab, |root| panes::split(root, target, *axis, new_pane, terminal, container))
+            }
+            Op::SwapPanes { space, tab, a, b, a_first } => self.pane_edit(space, tab, |root| panes::swap(root, a, b, *a_first)),
+            Op::SetWeights { space, tab, container, weights } => {
+                self.pane_edit(space, tab, |root| panes::set_weights(root, container, weights))
+            }
+            Op::RemovePane { space, tab, pane } => {
+                if !self.pane_edit(space, tab, |root| panes::remove(root, pane).is_some()) {
+                    return false;
+                }
+                let empty = self.tab(space, tab).is_some_and(|t| !t.has_blocks());
+                if empty {
+                    self.apply(&Op::CloseTab { space: space.clone(), tab: tab.clone() });
+                }
                 true
             }
             Op::MoveTab { space, tab, to } => {
@@ -640,5 +687,86 @@ mod tests {
             assert!(tail.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
             assert!(first.starts_with(prefix));
         }
+    }
+
+    fn split_op(target: &str, axis: Axis, pane: &str, terminal: &str, container: &str) -> Op {
+        Op::SplitPane {
+            space: "sp1".into(),
+            tab: "tb1".into(),
+            target: target.into(),
+            axis,
+            new_pane: pane.into(),
+            terminal: terminal.into(),
+            container: container.into(),
+        }
+    }
+
+    #[test]
+    fn pane_ops_edit_the_tree_and_keep_every_other_key() {
+        let mut doc = fixture_document();
+        assert!(doc.apply(&split_op("p1", Axis::Column, "p9", "t9", "s9")));
+        let tab = doc.tab("sp1", "tb1").unwrap();
+        let mut found = tab.terminals();
+        found.sort();
+        assert_eq!(found, vec!["t1", "t2", "t3", "t9"]);
+        assert_eq!(tab.rest["floating"], fixture_value()["spaces"][0]["tabs"][0]["floating"]);
+        assert_eq!(tab.rest["scrollback_cache"], serde_json::json!(64));
+        assert_eq!(doc.to_value()["spaces"][0]["color"], serde_json::json!("teal"));
+
+        assert!(doc.apply(&Op::SwapPanes { space: "sp1".into(), tab: "tb1".into(), a: "p1".into(), b: "p3".into(), a_first: true }));
+        assert_eq!(panes::panes(&doc.tab("sp1", "tb1").unwrap().root).iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), vec!["p3", "p9", "p2", "p1"]);
+
+        assert!(doc.apply(&Op::SetWeights {
+            space: "sp1".into(),
+            tab: "tb1".into(),
+            container: "s9".into(),
+            weights: vec![("p3".into(), 3.0)],
+        }));
+        assert_eq!(doc.tab("sp1", "tb1").unwrap().root["children"][0]["children"][0]["size"], serde_json::json!({"weight": 3.0}));
+
+        assert!(doc.apply(&Op::RemovePane { space: "sp1".into(), tab: "tb1".into(), pane: "p9".into() }));
+        assert!(!doc.tab("sp1", "tb1").unwrap().terminals().contains(&"t9".to_string()));
+    }
+
+    #[test]
+    fn replaying_pane_ops_on_a_reread_document_is_a_no_op() {
+        let ops = vec![
+            split_op("p1", Axis::Row, "p9", "t9", "s9"),
+            split_op("p9", Axis::Column, "p8", "t8", "s8"),
+            Op::SwapPanes { space: "sp1".into(), tab: "tb1".into(), a: "p1".into(), b: "p2".into(), a_first: true },
+            Op::SetWeights { space: "sp1".into(), tab: "tb1".into(), container: "tb1".into(), weights: vec![("p2".into(), 2.5)] },
+            Op::RemovePane { space: "sp1".into(), tab: "tb1".into(), pane: "p3".into() },
+        ];
+        let mut doc = fixture_document();
+        for op in &ops {
+            assert!(doc.apply(op), "{op:?}");
+        }
+        let mut again = Document::from_value(&doc.to_value()).unwrap();
+        for op in &ops {
+            assert!(!again.apply(op), "a replay changes nothing: {op:?}");
+        }
+        assert_eq!(again, doc);
+    }
+
+    #[test]
+    fn removing_the_last_pane_closes_the_tab_and_then_the_space() {
+        let mut doc = Document::from_value(&serde_json::json!({"spaces": [
+            {"id": "a", "tabs": [{"id": "x", "root": {"id": "x", "type": "row", "children": [
+                {"id": "p", "type": "block", "content": {"terminal": "t"}}]}}]},
+            {"id": "b", "tabs": [
+                {"id": "y", "root": {"id": "y", "type": "row", "children": [
+                    {"id": "q", "type": "block", "content": {"terminal": "u"}}]}},
+                {"id": "z", "root": {"id": "z", "type": "row", "children": [
+                    {"id": "r", "type": "block", "content": {"terminal": "v"}}], },
+                 "floating": [{"pane": {"id": "f", "type": "block", "content": {"terminal": "w"}}}]}]}]}))
+        .unwrap();
+        assert!(doc.apply(&Op::RemovePane { space: "b".into(), tab: "y".into(), pane: "q".into() }));
+        assert!(doc.tab("b", "y").is_none() && doc.space("b").is_some(), "the tab goes, its sibling stays");
+        // A tab whose floating window still holds a terminal is not empty.
+        assert!(doc.apply(&Op::RemovePane { space: "b".into(), tab: "z".into(), pane: "r".into() }));
+        assert!(doc.tab("b", "z").is_some());
+        assert!(doc.apply(&Op::RemovePane { space: "a".into(), tab: "x".into(), pane: "p".into() }));
+        assert!(doc.space("a").is_none(), "the space went with its last tab");
+        assert!(!doc.apply(&Op::RemovePane { space: "a".into(), tab: "x".into(), pane: "p".into() }));
     }
 }

@@ -50,7 +50,7 @@ mod shapes {
 }
 use shapes::{
     About, Card, Check, Choice, ContractValue, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    Pairing, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
+    Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -224,6 +224,51 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         tab_next: v.tab_next,
         space_prev: v.space_prev,
         space_next: v.space_next,
+    }
+}
+
+/// A fraction of the area as a CSS percent (`33.33%`), never in exponent form.
+fn percent(f: f64) -> String {
+    let p = (f * 10000.0).round() / 100.0;
+    format!("{p:.2}%")
+}
+
+/// The width of the strip a divider drag grabs, px.
+const GRAB: f64 = 9.0;
+
+fn empty_pane_layout() -> PaneLayout {
+    PaneLayout { host: String::new(), space: String::new(), tab: String::new(), count: 0.0, zoomed: false, panes: vec![], dividers: vec![], keys: vec![] }
+}
+
+/// The open terminal's tab as the view draws it: CSS places in percent of the area, and for each
+/// divider a strip centred on the border.
+fn pane_layout_value(core: &AppCore, key: &str) -> PaneLayout {
+    let v = core.pane_layout(key);
+    PaneLayout {
+        host: v.host,
+        space: v.space,
+        tab: v.tab,
+        count: v.count as f64,
+        zoomed: v.zoomed,
+        panes: v
+            .panes
+            .into_iter()
+            .map(|p| PanePlace { key: p.key, pane: p.pane, left: percent(p.x), top: percent(p.y), width: percent(p.w), height: percent(p.h) })
+            .collect(),
+        dividers: v
+            .dividers
+            .into_iter()
+            .map(|d| {
+                let half = GRAB / 2.0;
+                let (left, top, width, height) = if d.vertical {
+                    (format!("calc({} - {half}px)", percent(d.x)), percent(d.y), format!("{GRAB}px"), percent(d.h))
+                } else {
+                    (percent(d.x), format!("calc({} - {half}px)", percent(d.y)), percent(d.w), format!("{GRAB}px"))
+                };
+                PaneDivider { id: d.id, container: d.container, index: d.index as f64, vertical: d.vertical, left, top, width, height, extent: d.extent }
+            })
+            .collect(),
+        keys: v.keys,
     }
 }
 
@@ -432,6 +477,8 @@ fn placeholder(source: &str) -> Option<Value> {
         }
         .to_value(),
         "switcher" => Switcher { host: String::new(), host_name: String::new(), hosts: vec![], cards: vec![] }.to_value(),
+        "paneLayout" => empty_pane_layout().to_value(),
+        "paneFrames" => Value::list(vec![]),
         _ => return None,
     })
 }
@@ -562,6 +609,19 @@ impl Regina {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
                 term_value(core, &text(args, 0), &themes::by_id(&text(args, 3))).to_value()
+            }
+            "paneLayout" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                pane_layout_value(core, &text(args, 0)).to_value()
+            }
+            "paneDo" => {
+                core.set_demo(flag(args, 3));
+                match core.pane_do(&text(args, 0), &text(args, 1), &text(args, 2)) {
+                    // The key the focus moves to, or "".
+                    Ok(next) => ok(next),
+                    Err(e) => refused(e),
+                }
             }
             "switcher" => {
                 core.set_demo(flag(args, 2));
@@ -1109,6 +1169,42 @@ impl Regina {
         }
     }
 
+    /// `paneFrames(keys, now, themeId)`: the frame of every pane of the open tab, in one answer, so a
+    /// split draws all its canvases from one request a tick. Each key is synced to the backend like
+    /// a single terminal's frame is. Where no GPU draws the frame (the headless host) each pane
+    /// answers its text rows instead.
+    fn pane_frames(&mut self, store: &mut Store, args: &[Value]) -> Result<Answer, DataError> {
+        if number(args, 1) == 0.0 {
+            return Ok(Answer::Now(Value::list(vec![])));
+        }
+        store.observe_topic(wire::TOPIC_SCREEN);
+        store.observe_topic(wire::TOPIC_NET);
+        self.core.tick(number(args, 1));
+        let theme = themes::by_id(&text(args, 2));
+        let live = answers_live();
+        let mut out = Vec::new();
+        for key in texts(args, 0) {
+            self.sync_terminal(&key);
+            let view = terminal::frame(&key).map_err(DataError::Unavailable)?;
+            self.sync_terminal(&key);
+            let rows = if live { None } else { Some(term_value(&self.core, &key, &theme)) };
+            out.push(
+                PaneFrame {
+                    key,
+                    frame: if live { view.frame } else { String::new() },
+                    background: theme.bg.clone(),
+                    foreground: theme.fg.clone(),
+                    cursor: theme.cursor.clone(),
+                    cursor_col: rows.as_ref().map_or(-1.0, |t| t.cursor_col),
+                    cursor_row: rows.as_ref().map_or(-1.0, |t| t.cursor_row),
+                    lines: rows.map(|t| t.lines).unwrap_or_default(),
+                }
+                .to_value(),
+            );
+        }
+        Ok(Answer::Now(Value::list(out)))
+    }
+
     fn terminal_answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let key = arg_text(args, 0, source)?;
         if source == "terminalFrame" {
@@ -1132,7 +1228,7 @@ impl Regina {
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" => Some(number(args, 0)),
-        "terminal" | "switcher" => Some(number(args, 1)),
+        "terminal" | "switcher" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
         _ => None,
     }
 }
@@ -1189,6 +1285,9 @@ impl DataSource for Regina {
     fn answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         if TERMINAL_SOURCES.contains(&source) {
             return self.terminal_answer(store, source, args);
+        }
+        if source == "paneFrames" {
+            return self.pane_frames(store, args);
         }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);

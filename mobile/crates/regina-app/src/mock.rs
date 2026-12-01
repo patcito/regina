@@ -773,10 +773,10 @@ impl Backend for MockBackend {
                 NewIn::Tab { space, .. } if !h.workspaces.iter().any(|(w, _, _)| w == space) => {
                     return Err(BackendError::NotFound(format!("space {space}")));
                 }
-                NewIn::Tab { .. } => {}
+                NewIn::Tab { .. } | NewIn::Pane { .. } => {}
             }
             let space = match &plan {
-                NewIn::Space { space, .. } | NewIn::Tab { space, .. } => space.clone(),
+                NewIn::Space { space, .. } | NewIn::Tab { space, .. } | NewIn::Pane { space, .. } => space.clone(),
             };
             (space, plan)
         };
@@ -793,6 +793,9 @@ impl Backend for MockBackend {
                     t.set_name(&name);
                 }
                 LayoutOp::AddTab { space, tab: t, at }
+            }
+            NewIn::Pane { space, tab, target, axis, pane, container, .. } => {
+                LayoutOp::SplitPane { space, tab, target, axis, new_pane: pane, terminal: tid, container }
             }
         };
         self.hosts.get_mut(host).expect("checked").doc.apply(&op);

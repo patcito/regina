@@ -86,7 +86,19 @@ impl Sync {
     }
 
     pub fn push(&mut self, ops: impl IntoIterator<Item = Op>) {
-        self.queue.extend(ops);
+        for op in ops {
+            // A divider drag sends a new set of weights per move: the unsent one before it is stale.
+            if let (Some(Op::SetWeights { space, tab, container, weights }), Op::SetWeights { space: s, tab: t, container: c, weights: w }) =
+                (self.queue.last_mut(), &op)
+            {
+                let ids = |w: &Vec<(String, f64)>| w.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+                if space == s && tab == t && container == c && ids(weights) == ids(w) {
+                    *weights = w.clone();
+                    continue;
+                }
+            }
+            self.queue.push(op);
+        }
     }
 
     /// Whether the document was read (an edit never goes out before that).
