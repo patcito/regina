@@ -231,9 +231,18 @@ impl Field {
     }
 
     /// The field stopped composing without an edit of its own (an input
-    /// method committed in place, the action key committed it): what it
-    /// composed is the field's text now. Answers its edits, as
+    /// method committed in place, a key ended the word the keyboard held):
+    /// what it composed is the field's text now. Answers its edits, as
     /// [`Field::input`] would for that value; none when nothing composes.
+    ///
+    /// Exact tells the end of a composition, committed or cancelled, as
+    /// `fieldComposing`, before the edit that ended it; one that ended
+    /// without changing the field's text brings no `input` event, so a word
+    /// the action key commits reaches the terminal only through here. Since
+    /// the pin 15638b7a the action key ends the composition in place
+    /// (`clearComposingText` and `updateSelection`, where it removed the
+    /// composing spans and restarted the keyboard); either way no edit of
+    /// the field follows it.
     pub fn commit_held(&mut self) -> Vec<Edit> {
         if !self.composing() {
             // A live composition was sent as it was typed: nothing is held,
