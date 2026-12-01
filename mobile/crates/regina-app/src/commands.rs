@@ -157,6 +157,14 @@ pub const READY: &[&str] = &[
     "pane.go",
     "pane.swap",
     "pane.resize",
+    "pane.float",
+    "pane.dock",
+    "float.minimize",
+    "float.restore",
+    "float.hide",
+    "float.show",
+    "float.raise",
+    "float.close",
     "space.new",
     "space.close",
     "space.rename",
@@ -311,7 +319,7 @@ mod tests {
         for name in READY {
             assert!(find(name).is_some(), "{name} is ready but not a command");
         }
-        assert!(ready("app.palette") && ready("pane.split") && !ready("pane.float") && !ready("nope"));
+        assert!(ready("app.palette") && ready("pane.split") && ready("pane.float") && ready("float.close") && !ready("pane.move") && !ready("nope"));
         // The terminal PR: find, selection by command and pane names run; the rest of the group does not yet.
         for name in ["terminal.search", "terminal.select_all", "terminal.clear_selection", "terminal.adjust_selection", "pane.rename"] {
             assert!(ready(name), "{name}");

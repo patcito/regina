@@ -80,4 +80,7 @@ drive_desktop terminal-settings-desktop 1100x720 "tap open-settings" "clock sett
 # Sounds and this computer's core (Settings > General), the machines of a host, and the update notice (desktop).
 drive_desktop general-desktop 1100x1100 "tap open-settings" "clock settle" "tap settings-general" "clock settle" "clock +1000" "clock data"
 drive_desktop machines 1100x900 "tap open-settings" "clock settle" "tap settings-machines" "clock settle" "clock +1000" "clock data" "clock +5000" "clock data" "tap machine-build-box" "clock settle" "type machine-target me@vps.example.com" "clock settle"
+# A pane floated into a window over its tab, and the same window minimized to the strip.
+drive_desktop float 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~100 contextmenu" "clock settle" "tap pmenu-float" "clock settle" "clock +1000" "clock data" "clock settle"
+drive_desktop float-minimized 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~100 contextmenu" "clock settle" "tap pmenu-float" "clock settle" "clock +1000" "clock data" "tap float-min-demostudio~100" "clock settle" "clock +1000" "clock data"
 ls "$OUT" | wc -l

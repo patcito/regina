@@ -203,7 +203,8 @@ else
   fi
   note "bun exact host/apple/build.mjs . --distribution --unsigned --json ($triple; log: $log)"
   set +e
-  in_mobile EXACT_FEEDBACK EXACT_APPLE_SDK EXACT_APPLE_CODESIGN ZIG EXACT_MAC_TARGET EXACT_VERSION EXACT_BUILD_NUMBER \
+  REGINA_APP_VERSION="$(regina_version)"; export REGINA_APP_VERSION
+  in_mobile EXACT_FEEDBACK EXACT_APPLE_SDK EXACT_APPLE_CODESIGN ZIG EXACT_MAC_TARGET EXACT_VERSION EXACT_BUILD_NUMBER REGINA_APP_VERSION \
     -- bash -c 'cd regina && exec bun --no-env-file .vendor/exact/host/apple/build.mjs . "$@"' bash --distribution --unsigned --json \
     >"$log.json" 2>"$log"
   status=$?

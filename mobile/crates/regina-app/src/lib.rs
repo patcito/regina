@@ -13,6 +13,7 @@ pub mod commands;
 pub mod keymap;
 pub mod settings_file;
 pub mod core;
+pub mod floats;
 pub mod keys;
 pub mod layout;
 pub mod layout_sync;

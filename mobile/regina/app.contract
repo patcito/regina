@@ -155,6 +155,25 @@ shape PaneDivider
   // The container's size along the drag, as a fraction of the area (a drag of dx px moves dx / (extent * area px) of it).
   extent: number
 
+// A floating window over the tab: where it sits (CSS percent of the area; x, y, w, h the same as fractions for a drag) and its own panes and borders.
+shape FloatWin
+  id: string
+  // Its first pane's key, which names it in tests.
+  key: string
+  left: string
+  top: string
+  width: string
+  height: string
+  x: number
+  y: number
+  w: number
+  h: number
+  minimized: bool
+  hidden: bool
+  title: string
+  panes: PanePlace[]
+  dividers: PaneDivider[]
+
 // The open terminal's tab as panes (desktop). `count` is the panes the tab has, `zoomed` that one fills the area.
 shape PaneLayout
   host: string
@@ -164,7 +183,9 @@ shape PaneLayout
   zoomed: bool
   panes: PanePlace[]
   dividers: PaneDivider[]
-  // Every pane of the tab with a live terminal (also the ones a zoom hides), in tree order.
+  // The floating windows over the tab, bottom first (the last is on top).
+  floats: FloatWin[]
+  // Every pane of the tab with a live terminal (also the ones a zoom hides), tiled ones first then each window's.
   keys: string[]
 
 // A pane's encoded frame, as the canvas binds it; the text rows and colours stand in where no GPU draws it (the headless host).
@@ -548,6 +569,15 @@ component Regina
   state findRegex = false
   state findWant = 0
   // The pane a title bar's menu or pane.rename aims at (its terminal key), and the name being typed.
+  // A floating window being moved or sized: its id, "move" or "size", and how far the pointer went since the press (px).
+  state floatId = ""
+  state floatMode = ""
+  state floatDX = 0
+  state floatDY = 0
+  // A pane being dragged by its title bar to another pane's edge.
+  state paneDragging = ""
+  state floatAim = ""
+  state floatAimTitle = ""
   state paneAim = ""
   state paneDraft = ""
   // The space or tab a menu or dialog is about (host, space id, tab id; a loose terminal has no tab id, its key is wsKey), its name, and the name being typed.
@@ -582,7 +612,7 @@ component Regina
   resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
-  resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], keys=[]) transient
+  resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   resource paneFrames = paneFrames(paneKeys, now, themeId) when split as shape PaneFrame[] else empty() transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
@@ -642,9 +672,10 @@ component Regina
   // The route's terminal names the open tab; the pane with the keyboard is the one the person chose in it.
   derive routeKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
   derive paneKeys = paneLay.keys
+  derive topFloatId = match paneLay.floats.filter(f => not f.minimized and not f.hidden).at(-1) { case some(f) => f.id, case none => "" }
   derive termKey = desktop and paneFocus != "" and paneKeys.includes(paneFocus) ? paneFocus : routeKey
   // A tab with several panes draws one canvas each (desktop).
-  derive split = desktop and paneLay.panes.length > 1
+  derive split = desktop and (paneLay.panes.length > 1 or paneLay.floats.length > 0)
   // The pane that takes the keyboard when the one that has it closes: the one before it, else the one after.
   derive paneAfter = afterOf(paneKeys, termKey)
   derive openLink = match termSent { case some(r) => r.open, case none => "" }
@@ -921,6 +952,26 @@ component Regina
       paneRun("focus", arg)
     else if name == "pane.swap" and termKey != ""
       paneRun("swap", arg)
+    else if name == "pane.float" and termKey != ""
+      paneRun("float", arg)
+    else if name == "pane.dock" and termKey != ""
+      paneRun("dock", arg)
+    else if name == "pane.move" and termKey != ""
+      paneRun("move", arg)
+    else if name == "float.minimize" and termKey != ""
+      paneRun("fminimize", arg)
+    else if name == "float.restore" and termKey != ""
+      paneRun("frestore", arg)
+    else if name == "float.hide" and termKey != ""
+      paneRun("fhide", arg)
+    else if name == "float.show" and termKey != ""
+      paneRun("fshow", arg)
+    else if name == "float.raise" and termKey != ""
+      paneRun("fraise", arg)
+    else if name == "float.move" and termKey != ""
+      paneRun("fmove", arg)
+    else if name == "float.close" and termKey != ""
+      paneRun("fclose", arg)
     else if name == "pane.resize" and termKey != "" and areaW > 0 and areaH > 0
       paneRun("resize", `${arg}:${40 / (arg == "left" or arg == "right" ? areaW : areaH)}`)
     else if name == "space.close" and term.space != ""
@@ -1351,6 +1402,55 @@ component Regina
     paneDraft = v
   action paneRenameSave
     paneRunOn("rename", paneDraft.trim())
+  // ---- floating windows ----
+  // A window command acts on the window asked for (its id), not the pane with the keyboard.
+  action floatRun(op: string, id: string)
+    send paneEdited = paneDo(op, termKey, id, demoMode)
+  // A press in a window brings it to the front (when it is not already) and gives its pane the keyboard.
+  action floatDown(id: string)
+    if topFloatId != id
+      send paneEdited = paneDo("fraise", termKey, id, demoMode)
+  // Moving or sizing a window follows the pointer on the screen alone, and is written once on release.
+  action floatPan(id: string, mode: string, dx: number, dy: number)
+    if floatId != id or floatMode != mode
+      floatId = id
+      floatMode = mode
+      floatDX = 0
+      floatDY = 0
+    floatDX = floatDX + dx
+    floatDY = floatDY + dy
+  action floatRelease(id: string, mode: string, a: number, b: number)
+    match first(paneLay.floats.filter(f => f.id == id))
+      case some(f)
+        if floatId == id and areaW > 0 and areaH > 0
+          let fx = floatDX / areaW
+          let fy = floatDY / areaH
+          if mode == "move"
+            send paneEdited = paneDo("fmove", termKey, `${id}:${f.x + fx}:${f.y + fy}:${f.w}:${f.h}`, demoMode)
+          else
+            send paneEdited = paneDo("fmove", termKey, `${id}:${f.x}:${f.y}:${f.w + fx}:${f.h + fy}`, demoMode)
+      case none
+        toast = ""
+    floatId = ""
+    floatMode = ""
+    floatDX = 0
+    floatDY = 0
+  action askCloseFloat(id: string, title: string)
+    floatAim = id
+    floatAimTitle = title
+    showModal("float-close")
+  action floatClose
+    floatRun("fclose", floatAim)
+  action paneDragStart(key: string)
+    paneDragging = key
+  action paneDragEnd
+    paneDragging = ""
+  // Dropped on an edge of another pane: this pane goes beside it on that side.
+  action paneDropped(target: string, edge: string)
+    let moved = paneDragging
+    paneDragging = ""
+    if moved != "" and moved != target
+      send paneEdited = paneDo("move", moved, `${target}:${edge}`, demoMode)
   // A command answers the pane the keyboard moves to (a direction, the one before a closed pane).
   action afterPane
     if reply(paneEdited) != ""
@@ -1840,7 +1940,7 @@ component Regina
                     if not paneLay.zoomed or p.key == termKey
                       column position="absolute" display="flex" box-sizing="border-box" left=(paneLay.zoomed ? "0%" : p.left) top=(paneLay.zoomed ? "0%" : p.top) width=(paneLay.zoomed ? "100%" : p.width) height=(paneLay.zoomed ? "100%" : p.height) border-width=1 border-style="solid" border-color=(p.key == termKey ? "AccentColor" : "-exact-separator") background-color=term.background pointerdown=focusPane(p.key) testId=`pane-${p.key}`
                         // The title bar: the pane's own name, else what its terminal is called, with its program's icon.
-                        row gap=6 align-items="center" padding="0 8px" height=24 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
+                        row gap=6 align-items="center" padding="0 8px" height=24 flex-shrink=0 overflow="hidden" draggable=true dataTransfer=DataTransfer(text=p.key) dragstart=paneDragStart(p.key) dragend=paneDragEnd contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
                           SessionIcon(icon=p.icon, tile=p.tile, size=14)
                           text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
@@ -1848,6 +1948,45 @@ component Regina
                   if not paneLay.zoomed
                     for d in paneLay.dividers key=d.id
                       view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
+                  // Floating windows over the tiled panes, bottom first so the last is on top: a title bar to drag by, the
+                  // buttons that put it away, its own panes and borders, and a corner to size it by.
+                  if not paneLay.zoomed
+                    for fw in paneLay.floats key=fw.id
+                      if not fw.minimized and not fw.hidden
+                        column position="absolute" display="flex" box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? "AccentColor" : "-exact-separator") background-color=term.background left=(floatId == fw.id and floatMode == "move" ? `calc(${fw.left} + ${floatDX}px)` : fw.left) top=(floatId == fw.id and floatMode == "move" ? `calc(${fw.top} + ${floatDY}px)` : fw.top) width=(floatId == fw.id and floatMode == "size" ? `calc(${fw.width} + ${floatDX}px)` : fw.width) height=(floatId == fw.id and floatMode == "size" ? `calc(${fw.height} + ${floatDY}px)` : fw.height) pointerdown=floatDown(fw.id) testId=`float-${fw.key}`
+                          row gap=4 align-items="center" padding="0 4px 0 8px" height=26 flex-shrink=0 touch-action="none" pan=floatPan(fw.id, "move") panrelease=floatRelease(fw.id, "move") background-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? "-exact-tertiary-fill" : "transparent") testId=`float-title-${fw.key}`
+                            text fw.title font="-exact-caption1" font-weight=600 color="-exact-label" line-clamp=1 flex=1 min-width=0
+                            button press=floatRun("fminimize", fw.id) aria-label="Minimize Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-min-${fw.key}`
+                              image "symbol:icon.chevron-down" color="-exact-secondary-label"
+                            button press=floatRun("dock", fw.id) aria-label="Dock Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-dock-${fw.key}`
+                              image "symbol:icon.updown" color="-exact-secondary-label"
+                            button press=askCloseFloat(fw.id, fw.title) aria-label="Close Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-close-${fw.key}`
+                              image "symbol:close" color="-exact-secondary-label"
+                          column flex=1 min-height=0 position="relative"
+                            for p in fw.panes key=p.key
+                              column position="absolute" display="flex" box-sizing="border-box" left=p.left top=p.top width=p.width height=p.height border-width=(fw.panes.length > 1 ? 1 : 0) border-style="solid" border-color=(p.key == termKey ? "AccentColor" : "-exact-separator") pointerdown=focusPane(p.key) testId=`pane-${p.key}`
+                                if fw.panes.length > 1
+                                  row gap=6 align-items="center" padding="0 8px" height=22 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
+                                    text (p.name != "" ? p.name : p.label) font="-exact-caption1" color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0
+                                for f in paneFrames.filter(f => f.key == p.key) key=f.key
+                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
+                            for d in fw.dividers key=d.id
+                              view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent * (d.vertical ? fw.w : fw.h)) aria-label="Resize Panes" testId=`float-divider-${fw.key}-${d.index}`
+                          view position="absolute" right=0 bottom=0 width=16 height=16 touch-action="none" pan=floatPan(fw.id, "size") panrelease=floatRelease(fw.id, "size") aria-label="Resize Window" testId=`float-size-${fw.key}`
+                  // Windows put away sit in a strip along the bottom of the area; one click brings it back on top.
+                  if paneLay.floats.filter(f => f.minimized).length > 0
+                    row position="absolute" left=0 right=0 bottom=0 gap=6 padding="4px 8px" background-color="-exact-secondary-background" testId="float-strip"
+                      for fw in paneLay.floats.filter(f => f.minimized) key=fw.id
+                        button press=floatRun("frestore", fw.id) appearance="none" padding="3px 10px" border-radius=8 background-color="-exact-tertiary-fill" testId=`float-restore-${fw.key}`
+                          text fw.title font="-exact-caption1" color="-exact-label" line-clamp=1 max-width="12rem"
+                  // Dragging a pane by its title bar over another pane shows its four edges to drop on: the pane lands beside it on that side.
+                  if paneDragging != ""
+                    for p in paneLay.panes.filter(p => p.key != paneDragging) key=p.key
+                      view position="absolute" left=p.left top=p.top width=p.width height=p.height testId=`drop-zone-${p.key}`
+                        view position="absolute" left=0 top=0 width="25%" height="100%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "left") testId=`drop-${p.key}-left`
+                        view position="absolute" right=0 top=0 width="25%" height="100%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "right") testId=`drop-${p.key}-right`
+                        view position="absolute" left="25%" top=0 width="50%" height="25%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "top") testId=`drop-${p.key}-top`
+                        view position="absolute" left="25%" bottom=0 width="50%" height="25%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "bottom") testId=`drop-${p.key}-bottom`
               else
                 TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
               // Never "loading for ever": a host that is away says why, with a
@@ -2667,6 +2806,14 @@ component Regina
         button press=paneRunOn("split", "down") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-split-down"
           image "symbol:icon.key-down"
           text "Split Down"
+        if paneLay.floats.filter(f => f.panes.filter(p => p.key == paneAim).length > 0).length > 0
+          button press=paneRunOn("dock", "") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-dock"
+            image "symbol:icon.updown"
+            text "Dock Pane"
+        else
+          button press=paneRunOn("float", "") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-float"
+            image "symbol:icon.updown"
+            text "Float Pane"
         button press=paneRunOn("zoom", "") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-zoom"
           image "symbol:icon.updown"
           text (paneLay.zoomed ? "Show All Panes" : "Zoom Pane")
@@ -2761,6 +2908,12 @@ component Regina
         button press=paneRenameSave commandfor="pane-rename" command="close" testId="pane-rename-save"
           text "Rename"
         button commandfor="pane-rename" command="close" testId="pane-rename-cancel"
+          text "Cancel"
+      dialog id="float-close" role="alertdialog" aria-label=`Close ${floatAimTitle}?`
+        text "Its programs are ended on the host." testId="float-close-message"
+        button press=floatClose destructive=true commandfor="float-close" command="close" testId="float-close-confirm"
+          text "Close"
+        button commandfor="float-close" command="close" testId="float-close-cancel"
           text "Cancel"
       dialog id="ws-close" role="alertdialog" aria-label=(wsTab != "" or wsKey != "" ? `Close ${wsName}?` : `Close the space ${wsName}?`)
         text (wsTab != "" or wsKey != "" ? "Its programs are ended on the host." : "Every tab in it is closed and its programs are ended on the host.") testId="ws-close-message"

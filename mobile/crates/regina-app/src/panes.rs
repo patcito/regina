@@ -461,7 +461,7 @@ fn all_pane_ids(node: &Value, out: &mut Vec<String>) {
 // ---------------------------------------------------------------------- split
 
 /// Inserts `new_block` after `target` under whatever container holds it.
-fn split_in(node: &mut Value, target: &str, axis: Axis, new_block: &Value, container: &str) -> bool {
+fn split_in(node: &mut Value, target: &str, axis: Axis, new_block: &Value, container: &str, before: bool) -> bool {
     let kind = match kind_of(node) {
         Some(kind) => kind.to_string(),
         None => return false,
@@ -479,14 +479,14 @@ fn split_in(node: &mut Value, target: &str, axis: Axis, new_block: &Value, conta
             }
             let mut block = new_block.clone();
             set_weight(&mut block, half);
-            children.insert(index + 1, block);
+            children.insert(if before { index } else { index + 1 }, block);
         } else {
             let mut old = std::mem::replace(&mut children[index], Value::Null);
             let size = old.as_object_mut().and_then(|object| object.remove("size"));
             let mut wrapper = serde_json::json!({
                 "id": container,
                 "type": axis.kind(),
-                "children": [old, new_block.clone()],
+                "children": if before { vec![new_block.clone(), old] } else { vec![old, new_block.clone()] },
             });
             if let Some(size) = size {
                 wrapper["size"] = size;
@@ -497,7 +497,7 @@ fn split_in(node: &mut Value, target: &str, axis: Axis, new_block: &Value, conta
     }
     // The target is deeper: the first child that holds it does the edit.
     for child in children.iter_mut() {
-        if split_in(child, target, axis, new_block, container) {
+        if split_in(child, target, axis, new_block, container, before) {
             return true;
         }
     }
@@ -521,7 +521,64 @@ pub fn split(root: &mut Value, target: &str, axis: Axis, new_pane: &str, termina
         "type": "block",
         "content": { "terminal": terminal },
     });
-    split_in(root, target, axis, &block, container)
+    split_in(root, target, axis, &block, container, false)
+}
+
+/// Puts `node` (a block, or a whole row or column that keeps its splits) beside `target` on the side `edge`
+/// names (`Left` and `Up` before it, `Right` and `Down` after), splitting the target's share in halves, or
+/// wrapping the target in `container` when its container runs the other way. False when the target is not
+/// a pane of the tree or an id the node brings is already in it.
+pub fn insert_beside(root: &mut Value, target: &str, edge: Dir, node: &Value, container: &str) -> bool {
+    if container.is_empty() || pane_terminal(root, target).is_none() || find_by_id(root, container).is_some() {
+        return false;
+    }
+    let mut ids = Vec::new();
+    all_ids(node, &mut ids);
+    if ids.iter().any(|id| find_by_id(root, id).is_some()) {
+        return false;
+    }
+    let axis = if edge.horizontal() { Axis::Row } else { Axis::Column };
+    split_in(root, target, axis, node, container, !edge.forward())
+}
+
+/// Whether `root` has a pane (a block with a terminal) of this id.
+pub fn has_pane(root: &Value, id: &str) -> bool {
+    pane_path(root, id).is_some()
+}
+
+/// Whether the tree has a node (a container or a pane) with this id.
+pub fn has_container(root: &Value, id: &str) -> bool {
+    find_by_id(root, id).is_some()
+}
+
+/// Whether the node is a pane block.
+pub fn is_block(node: &Value) -> bool {
+    is_pane(node)
+}
+
+/// The node's id, or `""`.
+pub fn node_id(node: &Value) -> &str {
+    id_of(node).unwrap_or("")
+}
+
+/// The node's children (none for a block).
+pub fn node_children(node: &Value) -> &[Value] {
+    children_of(node)
+}
+
+/// A node's `size` taken away (a pane moved out of its place keeps no px share of the old one).
+pub fn clear_size(node: &mut Value) {
+    set_size(node, None);
+}
+
+/// Every id of a subtree, containers and panes.
+fn all_ids(node: &Value, out: &mut Vec<String>) {
+    if let Some(id) = id_of(node) {
+        out.push(id.to_string());
+    }
+    for child in children_of(node) {
+        all_ids(child, out);
+    }
 }
 
 // --------------------------------------------------------------------- remove
