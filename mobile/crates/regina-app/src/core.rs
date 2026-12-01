@@ -20,6 +20,17 @@ use crate::real::{RealBackend, UnlinkedClient};
 use crate::screen::Screen;
 
 const LOG_LINES: usize = 400;
+/// The generation of the previous (desktop) app's import this build knows. A
+/// store marked with an older one is asked again once: the first import could
+/// carry QUIC machines only, so this computer's socket and the ssh machines
+/// were left out and have to be looked for. A newer one is never asked below.
+pub const LEGACY_IMPORT_VERSION: u32 = 2;
+/// The version the marker had while it was a boolean (`old_import_done`): that
+/// import ran and carried the QUIC machines, and nothing else.
+const LEGACY_IMPORT_V1: u32 = 1;
+/// A core on this computer is imported under this name (the plan's and the
+/// launch's own name for it).
+const LOCAL_HOST_NAME: &str = "This computer";
 /// Attached terminals' frames held for a caller that has not taken them
 /// (`take_stream`). The app takes them after every tick; this only bounds a
 /// caller that never does.
@@ -231,12 +242,16 @@ struct HostsFile {
     version: u32,
     next_id: u64,
     hosts: Vec<HostEntry>,
-    /// The machines of the previous (desktop) app were looked for on this
-    /// computer, and what could be reached was imported (or there was
-    /// nothing). A first launch asks only while this is false or the host
-    /// list is empty again.
+    /// Which generation of the previous (desktop) app's import ran on this
+    /// computer (0: none, 1: the one that could carry QUIC machines only, 2:
+    /// the one that also carries this computer's socket and the ssh machines).
+    /// A launch asks while it is below [`LEGACY_IMPORT_VERSION`], or while the
+    /// host list is empty again.
+    old_import_version: u32,
+    /// A core on this computer was removed by the person: it is not put back
+    /// on the next launch (off the file until it is true).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    old_import_done: bool,
+    local_removed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -258,6 +273,16 @@ struct HostEntry {
     last_good: Option<crate::model::LastGood>,
     #[serde(default)]
     core_id: String,
+    /// A core on this computer, at its socket: no address and no secrets.
+    #[serde(default)]
+    local_socket: String,
+    /// A core reached over ssh, and how (a target, or a `via` command line).
+    #[serde(default)]
+    ssh_target: String,
+    #[serde(default)]
+    ssh_via: bool,
+    #[serde(default)]
+    ssh_session: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -272,12 +297,18 @@ struct HostSecret {
 #[derive(Clone, PartialEq, Default)]
 pub struct LegacyHost {
     pub name: String,
-    /// `host:port`.
+    /// `host:port` (empty: an ssh-only or local host).
     pub address: String,
     pub tcp_address: Option<String>,
     pub cert_pin: String,
     pub token: String,
     pub core_id: Option<String>,
+    /// A core on this computer, at its socket path.
+    pub local_socket: Option<String>,
+    /// A core reached over ssh: an ssh target, or (`ssh_via`) a command line.
+    pub ssh_target: Option<String>,
+    pub ssh_via: bool,
+    pub ssh_session: Option<String>,
 }
 
 // Never the token, as `HostConfig` and `ClientHost` print it.
@@ -290,6 +321,10 @@ impl std::fmt::Debug for LegacyHost {
             .field("cert_pin", &self.cert_pin)
             .field("token", &format_args!("<{} bytes>", self.token.len()))
             .field("core_id", &self.core_id)
+            .field("local_socket", &self.local_socket)
+            .field("ssh_target", &self.ssh_target)
+            .field("ssh_via", &self.ssh_via)
+            .field("ssh_session", &self.ssh_session)
             .finish()
     }
 }
@@ -334,8 +369,9 @@ pub enum PairError {
 pub struct ImportReport {
     /// The hosts added by this import.
     pub imported: usize,
-    /// Everything the import left out: machines reached over ssh only, the
-    /// local core without a listener or a token, and hosts already paired.
+    /// Everything the import left out: the machines it could not use, this
+    /// computer's listener when its socket is used instead, and hosts already
+    /// paired.
     pub skipped: usize,
 }
 
@@ -343,8 +379,12 @@ pub struct AppCore {
     hosts: Vec<HostConfig>,
     next_id: u64,
     pub loaded: bool,
-    /// The previous (desktop) app's machines were looked for on this launch.
-    old_import_done: bool,
+    /// Which generation of the previous (desktop) app's import has run here
+    /// ([`LEGACY_IMPORT_VERSION`]: this build's).
+    old_import_version: u32,
+    /// A core on this computer was removed by the person: the launch code adds
+    /// it back only while this is false.
+    local_removed: bool,
     demo: bool,
     mock: MockBackend,
     real: Box<dyn Backend>,
@@ -401,7 +441,8 @@ impl AppCore {
             hosts: vec![],
             next_id: 1,
             loaded: false,
-            old_import_done: false,
+            old_import_version: 0,
+            local_removed: false,
             demo: false,
             mock: MockBackend::new(),
             real,
@@ -436,13 +477,23 @@ impl AppCore {
     /// One damaged entry is skipped and logged; it never drops the others.
     pub fn load(&mut self, hosts_json: Option<&str>, secrets_json: Option<&str>) {
         let mut next_id = 0;
-        let mut old_import_done = false;
+        let mut old_import_version = 0;
+        let mut local_removed = false;
         let mut entries: Vec<serde_json::Value> = Vec::new();
         if let Some(json) = hosts_json {
             match serde_json::from_str::<serde_json::Value>(json) {
                 Ok(serde_json::Value::Object(mut file)) => {
                     next_id = file.get("next_id").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    old_import_done = file.get("old_import_done").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    old_import_version =
+                        file.get("old_import_version").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+                    // A build before the ssh routes carried a boolean: it means
+                    // the first import ran, which could not carry them.
+                    if old_import_version == 0
+                        && file.get("old_import_done").and_then(serde_json::Value::as_bool).unwrap_or(false)
+                    {
+                        old_import_version = LEGACY_IMPORT_V1;
+                    }
+                    local_removed = file.get("local_removed").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     entries = match file.remove("hosts") {
                         Some(serde_json::Value::Array(hosts)) => hosts,
                         _ => Vec::new(),
@@ -473,7 +524,11 @@ impl AppCore {
                 continue;
             }
             let secret = secrets.get(&entry.id);
-            if secret.is_none() {
+            // A socket and ssh authenticate themselves (the socket's own
+            // permissions, the person's keys): a host reached that way has no
+            // stored secret and nothing to pair again.
+            let needs_secret = entry.local_socket.is_empty() && entry.ssh_target.is_empty();
+            if secret.is_none() && needs_secret {
                 self.log(format!("host {} has no stored credentials, pair it again", entry.id));
             }
             let kept = secret.cloned().unwrap_or_default();
@@ -489,10 +544,15 @@ impl AppCore {
                 tcp_candidates: entry.tcp_candidates,
                 last_good: entry.last_good,
                 core_id: entry.core_id,
+                local_socket: entry.local_socket,
+                ssh_target: entry.ssh_target,
+                ssh_via: entry.ssh_via,
+                ssh_session: entry.ssh_session,
             });
         }
         self.hosts = hosts;
-        self.old_import_done = old_import_done;
+        self.old_import_version = old_import_version;
+        self.local_removed = local_removed;
         let max_id = self.hosts.iter().filter_map(|h| h.id.strip_prefix('h')?.parse::<u64>().ok()).max().unwrap_or(0);
         self.next_id = next_id.max(max_id + 1).max(1);
         self.loaded = true;
@@ -516,44 +576,84 @@ impl AppCore {
                     tcp_candidates: h.tcp_candidates.clone(),
                     last_good: h.last_good.clone(),
                     core_id: h.core_id.clone(),
+                    local_socket: h.local_socket.clone(),
+                    ssh_target: h.ssh_target.clone(),
+                    ssh_via: h.ssh_via,
+                    ssh_session: h.ssh_session.clone(),
                 })
                 .collect(),
-            old_import_done: self.old_import_done,
+            old_import_version: self.old_import_version,
+            local_removed: self.local_removed,
         };
         serde_json::to_string(&file).expect("serializable")
     }
 
     /// Takes hosts from the one store a build before the integration kept
     /// (the transport's own `regina.hosts` secret, full `Host` records).
-    /// A host already paired by its address and port is left alone; every
-    /// other one is added, so an upgrade keeps what the person paired.
+    /// A host already known — the same socket, the same ssh route, the same
+    /// address and port, or the same core id — is left alone; every other one
+    /// is added after the ones here, so an upgrade keeps what the person had.
     /// Answers how many were added.
     pub fn import_legacy(&mut self, hosts: &[LegacyHost]) -> usize {
         let mut added = 0;
         for h in hosts {
-            let Some((address, port)) = split_endpoint(&h.address) else { continue };
-            if address.is_empty() || h.cert_pin.is_empty() || h.token.is_empty() {
+            let local_socket = h.local_socket.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let ssh_target = h.ssh_target.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            // The QUIC half is only usable whole: an address, a pin and a token.
+            let quic = split_endpoint(&h.address)
+                .filter(|(a, _)| !a.is_empty() && !h.cert_pin.is_empty() && !h.token.is_empty());
+            // A host needs one way in. Without a socket, an ssh route, or the
+            // whole QUIC record, there is nothing to dial.
+            if local_socket.is_none() && ssh_target.is_none() && quic.is_none() {
                 continue;
             }
-            if self.hosts.iter().any(|o| o.address.eq_ignore_ascii_case(&address) && o.port == port) {
+            let core_id = h.core_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let known = self.hosts.iter().any(|o| {
+                (local_socket.is_some() && o.local_socket == local_socket.unwrap_or_default())
+                    || (ssh_target.is_some()
+                        && o.ssh_target == ssh_target.unwrap_or_default()
+                        && o.ssh_via == h.ssh_via)
+                    || (quic.as_ref().is_some_and(|(a, p)| o.address.eq_ignore_ascii_case(a) && o.port == *p))
+                    || (core_id.is_some() && o.core_id == core_id.unwrap_or_default())
+            });
+            if known {
                 continue;
             }
+            let (address, port) = quic.clone().unwrap_or_default();
             let id = format!("h{}", self.next_id);
             self.next_id += 1;
-            let name = if h.name.trim().is_empty() { address.clone() } else { h.name.trim().to_string() };
+            let name = if !h.name.trim().is_empty() {
+                h.name.trim().to_string()
+            } else if !address.is_empty() {
+                address.clone()
+            } else if let Some(target) = ssh_target {
+                target.to_string()
+            } else {
+                LOCAL_HOST_NAME.to_string()
+            };
             self.hosts.push(HostConfig {
                 id,
                 name,
                 address,
                 port,
-                cert_sha256: h.cert_pin.to_ascii_lowercase(),
-                token: h.token.clone(),
+                cert_sha256: if quic.is_some() { h.cert_pin.to_ascii_lowercase() } else { String::new() },
+                token: if quic.is_some() { h.token.clone() } else { String::new() },
                 tcp_address: h.tcp_address.clone().unwrap_or_default(),
                 // The old store had one address per transport: that is what it dials.
                 quic_candidates: Vec::new(),
                 tcp_candidates: Vec::new(),
                 last_good: None,
-                core_id: h.core_id.clone().unwrap_or_default(),
+                core_id: core_id.unwrap_or_default().to_string(),
+                local_socket: local_socket.unwrap_or_default().to_string(),
+                ssh_target: ssh_target.unwrap_or_default().to_string(),
+                ssh_via: h.ssh_via && ssh_target.is_some(),
+                ssh_session: h
+                    .ssh_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_string(),
             });
             added += 1;
         }
@@ -566,40 +666,102 @@ impl AppCore {
     }
 
     /// Whether this launch should look for the previous (desktop) app's
-    /// machines: once, on a first launch, and again only while the host list
-    /// is empty (the person removed every host).
+    /// machines: on a first launch, once more when a build before this one ran
+    /// that import (it could not carry the ssh machines or this computer's
+    /// socket), and again only while the host list is empty (the person
+    /// removed every host). It never overwrites anything, so running it once
+    /// more is safe.
     pub fn wants_old_import(&self) -> bool {
-        self.loaded && (!self.old_import_done || self.hosts.is_empty())
+        self.loaded && (self.old_import_version < LEGACY_IMPORT_VERSION || self.hosts.is_empty())
+    }
+
+    /// Whether the person removed the core on this computer: the launch code
+    /// does not add it back once they did.
+    pub fn local_removed(&self) -> bool {
+        self.local_removed
+    }
+
+    /// Adds this computer's own core as a host, on the socket it answers on.
+    /// Called on every launch (the core is started by the old app's `rgn` and
+    /// comes and goes), so a core that appears later is picked up without a
+    /// relaunch. Never touches a host that is there: a host on this socket, or
+    /// one with this core's id (an earlier import of it over the loopback),
+    /// means this computer is already listed, and a host the person removed
+    /// stays removed.
+    pub fn ensure_local_core(&mut self, socket: &str, core_id: Option<&str>) -> bool {
+        let socket = socket.trim();
+        let core_id = core_id.map(str::trim).filter(|id| !id.is_empty());
+        if socket.is_empty() || self.local_removed {
+            return false;
+        }
+        if self.hosts.iter().any(|h| h.local_socket == socket) {
+            return false;
+        }
+        if core_id.is_some_and(|id| self.hosts.iter().any(|h| !h.core_id.is_empty() && h.core_id == id)) {
+            return false;
+        }
+        let id = format!("h{}", self.next_id);
+        self.next_id += 1;
+        self.hosts.push(HostConfig {
+            id,
+            name: LOCAL_HOST_NAME.to_string(),
+            local_socket: socket.to_string(),
+            // The core's id travels with the host: a later launch (another
+            // socket path, the same core) and an old loopback import of this
+            // core both see it as this computer, not as a second one.
+            core_id: core_id.unwrap_or_default().to_string(),
+            ..Default::default()
+        });
+        self.hosts_dirty = true;
+        self.secrets_dirty = true;
+        self.log(format!("this computer's core answers at {socket}"));
+        true
     }
 
     /// Takes the machines of the previous (desktop) app that this app can
     /// reach, from what [`crate::legacy::OldStore::read`] found. A host is
-    /// never overwritten or edited: one already paired by its address and
-    /// port, or by its core id, is left as it is and counted as skipped.
-    /// Everything left out is logged with its reason, and the import is
-    /// marked done when the old app had left anything at all, so a second
-    /// launch is a no-op (unless the host list is empty again).
+    /// never overwritten or edited: one already paired by its socket, its ssh
+    /// route, its address and port, or by its core id, is left as it is and
+    /// counted as skipped. Everything left out is logged with its reason, and
+    /// the import is marked done at this build's version when the old app had
+    /// left anything at all, so a second launch is a no-op (unless the host
+    /// list is empty again).
     pub fn import_old_store(&mut self, store: &crate::legacy::OldStore) -> ImportReport {
         let plan = crate::legacy::plan(store);
         let mut report = ImportReport { imported: 0, skipped: plan.skipped.len() };
         let mut take: Vec<LegacyHost> = Vec::new();
         for host in &plan.hosts {
+            let name = if host.name.is_empty() { &host.address } else { &host.name };
+            // A core on this computer that the person removed stays removed,
+            // even on the launch that starts the import again over an empty
+            // host list: `ensure_local_core` would not put it back either.
+            let local_removed =
+                self.local_removed && host.local_socket.as_deref().is_some_and(|path| !path.is_empty());
+            if local_removed {
+                report.skipped += 1;
+                self.log(format!("old Regina: skipped {name}: it was removed on this computer"));
+                continue;
+            }
             let same_core = host
                 .core_id
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .is_some_and(|id| self.hosts.iter().any(|h| h.core_id == id));
-            if same_core {
+            let same_socket = host
+                .local_socket
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .is_some_and(|p| self.hosts.iter().any(|h| h.local_socket == p));
+            if same_core || same_socket {
                 report.skipped += 1;
-                let name = if host.name.is_empty() { &host.address } else { &host.name };
                 self.log(format!("old Regina: skipped {name}: already paired"));
                 continue;
             }
             take.push(host.clone());
         }
         report.imported = self.import_legacy(&take);
-        // A planned host `import_legacy` refused (an address it cannot split)
-        // is a skip too, so the counts add up to what was planned.
+        // A planned host `import_legacy` refused (nothing it can dial) is a
+        // skip too, so the counts add up to what was planned.
         report.skipped += take.len() - report.imported;
         for skipped in &plan.skipped {
             self.log(format!("old Regina: skipped {}: {}", skipped.what, skipped.why));
@@ -608,7 +770,7 @@ impl AppCore {
             self.log(format!("old Regina: imported {} machine(s)", report.imported));
         }
         if plan.found {
-            self.old_import_done = true;
+            self.old_import_version = LEGACY_IMPORT_VERSION;
             self.hosts_dirty = true;
         }
         report
@@ -744,6 +906,9 @@ impl AppCore {
             tcp_candidates: info.tcp,
             last_good: None,
             core_id: info.core_id,
+            // A pairing code names addresses on the network: a socket or an
+            // ssh route is never in one.
+            ..Default::default()
         };
         self.log(format!("paired {} as {}", config.endpoint(), config.name));
         self.hosts.push(config);
@@ -767,10 +932,15 @@ impl AppCore {
     }
 
     pub fn remove_host(&mut self, id: &str) -> Result<(), String> {
-        let before = self.hosts.len();
-        self.hosts.retain(|h| h.id != id);
-        if self.hosts.len() == before {
+        let Some(at) = self.hosts.iter().position(|h| h.id == id) else {
             return Err("That host is no longer paired.".into());
+        };
+        let removed = self.hosts.remove(at);
+        // The core on this computer is added back by the launch code whenever
+        // it answers on its socket: a person who removed it must not see it
+        // return on the next launch, so the removal is kept with the hosts.
+        if !removed.local_socket.is_empty() {
+            self.local_removed = true;
         }
         self.backend_mut().forget(id);
         self.mock.forget(id);
@@ -1143,6 +1313,9 @@ impl AppCore {
         view
     }
 
+    /// What the host list shows. The fingerprint is the certificate a paired
+    /// host pins; a host reached over a socket or ssh has none to show and
+    /// says what it trusts instead.
     pub fn host_rows(&self) -> Vec<HostRow> {
         let all = self.all_configs();
         let paired = self.hosts.len();
@@ -1151,12 +1324,26 @@ impl AppCore {
             .map(|(i, h)| {
                 let state = self.backend().state(&h.id);
                 let demo = Self::is_demo_host(&h.id);
+                let local = !h.local_socket.is_empty();
+                let ssh_only = !local && !h.has_direct() && !h.ssh_target.is_empty();
                 HostRow {
                     id: h.id.clone(),
                     name: h.name.clone(),
                     endpoint: h.endpoint(),
-                    fingerprint: pairing::display_fingerprint(&h.cert_sha256),
-                    trust: "pinned".into(),
+                    fingerprint: if local {
+                        "no certificate: local socket".into()
+                    } else if ssh_only {
+                        "no certificate: your ssh keys".into()
+                    } else {
+                        pairing::display_fingerprint(&h.cert_sha256)
+                    },
+                    trust: if local {
+                        "local socket".into()
+                    } else if ssh_only {
+                        "ssh".into()
+                    } else {
+                        "pinned".into()
+                    },
                     state_kind: state.kind().into(),
                     state_label: state.label(),
                     demo,
@@ -1365,14 +1552,24 @@ impl AppCore {
                 let d = self.backend().diagnostics(&h.id);
                 let state = self.backend().state(&h.id);
                 let echo = d.server.features.iter().any(|f| f == "regina_echo");
+                let local = !h.local_socket.is_empty();
+                let ssh_only = !local && !h.has_direct() && !h.ssh_target.is_empty();
                 HostDiagnostics {
                     endpoint: h.endpoint(),
                     state: state.label(),
                     transport: d.transport.map(|t| t.label().to_string()).unwrap_or_else(|| "—".into()),
-                    fallback: if d.fallback_reason.is_empty() {
-                        "QUIC over UDP first; pinned TCP+TLS if UDP is blocked or degraded".into()
-                    } else {
+                    fallback: if !d.fallback_reason.is_empty() {
                         d.fallback_reason.clone()
+                    } else if local {
+                        "Local core over its socket".into()
+                    } else if ssh_only {
+                        format!("ssh to {} using your ssh config, agent and known_hosts", h.ssh_target)
+                    } else if !h.ssh_target.is_empty() {
+                        // Both ways in: the direct path leads, ssh is behind it.
+                        "QUIC over UDP first; pinned TCP+TLS if UDP is blocked or degraded (ssh if UDP and TCP fail)"
+                            .into()
+                    } else {
+                        "QUIC over UDP first; pinned TCP+TLS if UDP is blocked or degraded".into()
                     },
                     rtt: d.rtt_ms.map(|r| format!("{r:.0} ms")).unwrap_or_else(|| "—".into()),
                     traffic: format!("{} in, {} out", bytes(d.bytes_in), bytes(d.bytes_out)),

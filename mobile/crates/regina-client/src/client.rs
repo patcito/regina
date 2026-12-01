@@ -31,9 +31,19 @@ pub struct Options {
     pub quic_budget: Duration,
     /// The pinned TLS-over-TCP budget per address.
     pub tcp_budget: Duration,
+    /// The budget of a dial to a core on this machine (its socket answers at
+    /// once, or nothing is there).
+    pub local_budget: Duration,
+    /// The budget of an ssh dial: the whole handshake, login banner and all.
+    /// Never capped by `connect_timeout` (ssh may have to start, resolve and
+    /// run a shell first).
+    pub ssh_budget: Duration,
     /// QUIC starts first; TCP joins this long after, if QUIC has not finished
     /// (happy eyeballs: a black-holed UDP path costs a fraction of a second).
     pub tcp_head_start: Duration,
+    /// How long ssh waits behind a direct (QUIC or TCP) path before it starts,
+    /// when the host has both: a reachable direct path should not pay for ssh.
+    pub ssh_delay: Duration,
     /// Between one address of the link and the next.
     pub candidate_stagger: Duration,
     /// First and largest wait between attempts.
@@ -56,7 +66,10 @@ impl Default for Options {
             connect_timeout: Duration::from_secs(6),
             quic_budget: Duration::from_secs(3),
             tcp_budget: Duration::from_secs(4),
+            local_budget: Duration::from_secs(2),
+            ssh_budget: Duration::from_secs(25),
             tcp_head_start: Duration::from_millis(400),
+            ssh_delay: Duration::from_secs(4),
             candidate_stagger: Duration::from_millis(250),
             backoff_initial: Duration::from_millis(500),
             backoff_max: Duration::from_secs(30),
@@ -524,8 +537,18 @@ impl Choice {
     /// The transport this attempt prefers: it starts, and the other one gets
     /// the head start behind it.
     fn preferred(&self, host: &Host, forced: Option<Transport>) -> Transport {
+        // A core on this machine is only ever reached there (its plan is one
+        // local dial): saying otherwise would name a transport the attempt
+        // never used. There is nothing to race and nothing to fall back to.
+        if host.local().is_some() {
+            return Transport::Local;
+        }
+        if !host.direct() && host.ssh.is_some() {
+            return Transport::Ssh;
+        }
         let has_tcp = !host.tcp().is_empty();
         match forced {
+            // A forced transport only means something where there are two.
             Some(Transport::TcpTls) if has_tcp => Transport::TcpTls,
             Some(_) => Transport::Quic,
             None if !has_tcp => Transport::Quic,
@@ -540,7 +563,20 @@ impl Choice {
 /// transport, the preferred transport leading and the other a head start
 /// behind, one address every stagger (so a dead first address costs its own
 /// short budget, not the attempt), and the address that worked last first.
+/// A core on this machine, or one over ssh, is one attempt with no address to
+/// resolve.
 fn plan(host: &Host, options: &Options, preferred: Transport) -> Vec<conn::Plan> {
+    // A host with a local socket is only ever local: a socket path names one
+    // core, and mixing in a network candidate would connect somewhere else.
+    if let Some(path) = host.local() {
+        return vec![conn::Plan {
+            delay: Duration::ZERO,
+            transport: Transport::Local,
+            addr: path.to_string(),
+            timeout: options.local_budget,
+            ssh: None,
+        }];
+    }
     let quic_budget = options.quic_budget.min(options.connect_timeout);
     let tcp_budget = options.tcp_budget.min(options.connect_timeout);
     let (quic, tcp) = (host.quic(), host.tcp());
@@ -549,12 +585,36 @@ fn plan(host: &Host, options: &Options, preferred: Transport) -> Vec<conn::Plan>
         let start = options.candidate_stagger.mul_f64(i as f64);
         if let Some(addr) = quic.get(i) {
             let delay = if preferred == Transport::Quic { start } else { start + options.tcp_head_start };
-            plans.push(conn::Plan { delay, transport: Transport::Quic, addr: addr.clone(), timeout: quic_budget });
+            plans.push(conn::Plan {
+                delay,
+                transport: Transport::Quic,
+                addr: addr.clone(),
+                timeout: quic_budget,
+                ssh: None,
+            });
         }
         if let Some(addr) = tcp.get(i) {
             let delay = if preferred == Transport::TcpTls { start } else { start + options.tcp_head_start };
-            plans.push(conn::Plan { delay, transport: Transport::TcpTls, addr: addr.clone(), timeout: tcp_budget });
+            plans.push(conn::Plan {
+                delay,
+                transport: Transport::TcpTls,
+                addr: addr.clone(),
+                timeout: tcp_budget,
+                ssh: None,
+            });
         }
+    }
+    // ssh is the last way in, not the first: behind a direct path by
+    // `ssh_delay`, and at once when there is no direct path to wait for.
+    if let Some(route) = &host.ssh {
+        let delay = if host.direct() { options.ssh_delay } else { Duration::ZERO };
+        plans.push(conn::Plan {
+            delay,
+            transport: Transport::Ssh,
+            addr: route.target.clone(),
+            timeout: options.ssh_budget,
+            ssh: Some(route.clone()),
+        });
     }
     if let Some(good) = &host.last_good {
         for p in plans.iter_mut() {
@@ -882,7 +942,10 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     async fn run(shared: &'a Arc<Shared>, link: Link, rx: &mut tmpsc::UnboundedReceiver<Cmd>, host: &Host) -> End {
-        let Link { transport, mut reader, mut writer, leftover, hello, quic, _endpoint, mixed, addr: _ } = link;
+        let Link { transport, mut reader, mut writer, leftover, hello, quic, _endpoint, guard, mixed, addr: _ } = link;
+        // The ssh child (when there is one) must outlive the whole session: its
+        // stdio is the connection.
+        let _guard = guard;
         let features = features_of(&hello, mixed);
 
         // Writer: frames go out in order; a stalled socket never blocks the session.
@@ -997,8 +1060,14 @@ impl<'a> Session<'a> {
                         break End::Lost(Error::new(ErrorKind::Lost, "nothing heard from the core: the line is dead"));
                     }
                     if let Some(end) = s.health() { break end }
-                    // On the TCP fallback, see now and then whether QUIC gets through again.
-                    if s.transport == Transport::TcpTls && last_probe.elapsed() >= shared.options.quic_probe_every && probe.is_none() {
+                    // On the TCP fallback, or an ssh line to a core that also
+                    // has QUIC, see now and then whether QUIC gets through.
+                    let quic_again = match s.transport {
+                        Transport::TcpTls => true,
+                        Transport::Ssh => !host.quic().is_empty(),
+                        _ => false,
+                    };
+                    if quic_again && last_probe.elapsed() >= shared.options.quic_probe_every && probe.is_none() {
                         last_probe = Instant::now();
                         let host = host.clone();
                         let options = shared.options.clone();
@@ -1529,5 +1598,95 @@ mod tests {
         let old = json!({"version": "0.1.19", "core": {"id": "c1", "name": "box"}, "features": ["framed", "attach"]});
         let f = features_of(&old, false);
         assert!(!f.regina_echo && !f.terminal_complete && !f.automatic_input && !f.key_datagrams);
+    }
+
+    fn ssh_route(target: &str) -> SshRoute {
+        SshRoute { target: target.into(), ..SshRoute::default() }
+    }
+
+    /// A socket path names exactly one core: nothing else is dialled, and no
+    /// forced transport can send it to the network.
+    #[test]
+    fn a_local_host_is_only_local() {
+        let o = Options::default();
+        let host = Host {
+            name: "here".into(),
+            address: "100.64.0.7:4433".into(),
+            tcp_address: Some("100.64.0.7:4434".into()),
+            local_socket: Some("/run/herdr/core.sock".into()),
+            ssh: Some(ssh_route("can@rohan")),
+            ..Host::default()
+        };
+        assert!(host.direct(), "the candidates are still there, they are just not used");
+        assert_eq!(host.local(), Some("/run/herdr/core.sock"));
+        let p = plan(&host, &o, Transport::Local);
+        assert_eq!(p.len(), 1, "nothing else is planned: {:?}", p.iter().map(|p| p.transport).collect::<Vec<_>>());
+        assert_eq!(p[0].transport, Transport::Local);
+        assert_eq!(p[0].addr, "/run/herdr/core.sock");
+        assert_eq!(p[0].delay, Duration::ZERO);
+        assert_eq!(p[0].timeout, o.local_budget);
+        assert!(p[0].ssh.is_none());
+        let mut c = Choice { quic_failures: 0, on_tcp_since: None };
+        assert_eq!(c.preferred(&host, None), Transport::Local);
+        assert_eq!(
+            c.preferred(&host, Some(Transport::TcpTls)),
+            Transport::Local,
+            "a forced transport means nothing here"
+        );
+        // A host with a direct path but no local socket keeps the old rule.
+        let host = Host { local_socket: None, ..host };
+        c.quic_failures = 2;
+        assert_eq!(c.preferred(&host, None), Transport::TcpTls);
+        // An empty socket path is no socket at all.
+        let host = Host { local_socket: Some(String::new()), ..host };
+        assert_eq!(plan(&host, &o, Transport::Quic)[0].transport, Transport::Quic);
+    }
+
+    /// A host with only ssh has nothing to race: ssh starts at once and keeps
+    /// its own budget (ssh may have to start, resolve and run a shell first).
+    #[test]
+    fn an_ssh_only_host_starts_ssh_at_once() {
+        let o = Options::default();
+        let host = Host { name: "box".into(), ssh: Some(ssh_route("can@rohan")), ..Host::default() };
+        assert!(!host.direct());
+        let p = plan(&host, &o, Transport::Ssh);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].transport, p[0].addr.as_str()), (Transport::Ssh, "can@rohan"));
+        assert_eq!(p[0].delay, Duration::ZERO);
+        assert_eq!(p[0].timeout, o.ssh_budget);
+        assert!(o.ssh_budget > o.connect_timeout, "ssh is not capped by the direct budget");
+        assert_eq!(p[0].ssh.as_ref().expect("the route rides with the plan").target, "can@rohan");
+        let c = Choice { quic_failures: 0, on_tcp_since: None };
+        assert_eq!(c.preferred(&host, None), Transport::Ssh);
+        assert_eq!(c.preferred(&host, Some(Transport::Quic)), Transport::Ssh);
+    }
+
+    /// A host with both keeps its direct path first and lets ssh start only
+    /// after the direct path had its chance.
+    #[test]
+    fn ssh_waits_behind_a_direct_path() {
+        let o = Options::default();
+        let host = Host {
+            name: "box".into(),
+            address: "100.64.0.7:4433".into(),
+            tcp_address: Some("100.64.0.7:4434".into()),
+            ssh: Some(ssh_route("can@rohan")),
+            ..Host::default()
+        };
+        let p = plan(&host, &o, Transport::Quic);
+        assert!(p[0].transport == Transport::Quic && p[0].delay == Duration::ZERO, "the direct path still leads");
+        let ssh = p.iter().find(|p| p.transport == Transport::Ssh).expect("ssh is still a way in");
+        assert_eq!(ssh.delay, o.ssh_delay);
+        assert_eq!(ssh.timeout, o.ssh_budget);
+        // It is last: an attempt that gets through directly never starts it.
+        assert_eq!(p.last().map(|p| p.transport), Some(Transport::Ssh));
+        let c = Choice { quic_failures: 0, on_tcp_since: None };
+        assert_eq!(c.preferred(&host, None), Transport::Quic);
+        // The way in that worked last starts at once.
+        let mut host = host;
+        host.last_good = Some(LastGood { address: "can@rohan".into(), transport: Transport::Ssh });
+        let p = plan(&host, &o, Transport::Quic);
+        let ssh = p.iter().find(|p| p.transport == Transport::Ssh).unwrap();
+        assert_eq!(ssh.delay, Duration::ZERO);
     }
 }

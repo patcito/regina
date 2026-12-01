@@ -28,6 +28,13 @@ pub struct Host {
     /// Every TLS-over-TCP candidate the link named (`tcp_address` is one of them).
     #[serde(default)]
     pub tcp_candidates: Vec<String>,
+    /// A core on this very machine: a unix socket path, or a Windows named
+    /// pipe (`\\.\pipe\...`). A host that has one is only ever reached there.
+    #[serde(default)]
+    pub local_socket: Option<String>,
+    /// A core reached over ssh: `herdr-core connect`'s own stdio is the line.
+    #[serde(default)]
+    pub ssh: Option<SshRoute>,
     /// Where the last handshake completed, tried first next time.
     #[serde(default)]
     pub last_good: Option<LastGood>,
@@ -39,6 +46,21 @@ pub struct Host {
     /// The core's permanent id (`hello.core.id`) once known: a different core
     /// answering on the same address is refused.
     pub core_id: Option<String>,
+}
+
+/// How to reach a core over ssh: `herdr-core connect`'s own stdio is the line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRoute {
+    /// An ssh target (`user@host`, `ssh://u@h:2222`, a config alias), or (with
+    /// `via`) a local command line that runs a shell line on a remote given as
+    /// its last argument: the old core's `via` machines.
+    pub target: String,
+    /// `target` is a local command line, not an ssh target.
+    #[serde(default)]
+    pub via: bool,
+    /// The core-side session to `connect` to (empty: the core's own default).
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 impl Host {
@@ -53,6 +75,18 @@ impl Host {
     pub fn tcp(&self) -> Vec<String> {
         let last = self.last_good.as_ref().filter(|g| g.transport == Transport::TcpTls);
         ordered(self.tcp_address.as_deref(), &self.tcp_candidates, last)
+    }
+
+    /// Whether there is any network candidate at all (QUIC or TCP). A host
+    /// with none is reached only by its local socket or over ssh, and there is
+    /// nothing to race or fall back to.
+    pub fn direct(&self) -> bool {
+        !self.quic().is_empty() || !self.tcp().is_empty()
+    }
+
+    /// The local socket path, if this is a core on this machine.
+    pub fn local(&self) -> Option<&str> {
+        self.local_socket.as_deref().filter(|p| !p.is_empty())
     }
 }
 
@@ -87,6 +121,8 @@ impl std::fmt::Debug for Host {
             .field("tcp_address", &self.tcp_address)
             .field("quic_candidates", &self.quic_candidates)
             .field("tcp_candidates", &self.tcp_candidates)
+            .field("local_socket", &self.local_socket)
+            .field("ssh", &self.ssh)
             .field("last_good", &self.last_good)
             .field("cert_pin", &self.cert_pin)
             .field("token", &format_args!("<{} bytes>", self.token.len()))
@@ -100,6 +136,10 @@ impl std::fmt::Debug for Host {
 pub enum Transport {
     Quic,
     TcpTls,
+    /// A core on this machine, over its unix socket (or Windows named pipe).
+    Local,
+    /// `herdr-core connect`'s stdio on the other end of ssh.
+    Ssh,
 }
 
 /// What the core said it supports (`hello`).
@@ -134,6 +174,9 @@ pub enum ErrorKind {
     Incompatible,
     /// A different core (by id) answered at that address. Not retried.
     WrongCore,
+    /// The ssh login would need a person (a password, a code, a host key to
+    /// accept, or no usable key). Not retried: retrying only hammers sshd.
+    NeedsLogin,
     /// The connection dropped after it was up: retried.
     Lost,
     /// The core answered an error (its JSON-RPC `data.kind`).
@@ -167,6 +210,7 @@ impl Error {
                 | ErrorKind::AuthRejected
                 | ErrorKind::Incompatible
                 | ErrorKind::WrongCore
+                | ErrorKind::NeedsLogin
                 | ErrorKind::BadPairing
         )
     }
@@ -289,6 +333,8 @@ pub fn transport_label(transport: Transport) -> &'static str {
     match transport {
         Transport::Quic => "QUIC",
         Transport::TcpTls => "TCP+TLS",
+        Transport::Local => "local socket",
+        Transport::Ssh => "ssh",
     }
 }
 

@@ -323,8 +323,9 @@ what this app can reach into its one host store and its settings:
 
 | Old app | Read from | Becomes |
 | --- | --- | --- |
-| machines it reached over QUIC | `<state>/herdr-core/<session>/machines.json`, each machine's `quic_addr` + `quic_cert_sha256` | a paired host (name, address, pinned certificate), with the local core's `quic_auth_token` |
-| this computer's own core | `<state>/herdr-core/<session>/core.json` (name, id), `quic-cert.der` (pin), `<config>/herdr-core/config.toml` (`quic_listen`, `tcp_listen`, `quic_auth_token`) | a paired host called by the core's name, dialled on the loopback when the listener is a wildcard bind |
+| every machine it reached over ssh (including `via` command machines, and a `session`) | `<state>/herdr-core/<session>/machines.json`: `target`, `via`, `session` | a host that connects through `ssh <target>` (or the `via` command line) running `herdr-core connect` there, with your ssh config, agent and known_hosts: no password is ever asked or stored by the app |
+| machines it reached over QUIC | the same file, `quic_addr` + `quic_cert_sha256` | a pinned QUIC host (with the local core's `quic_auth_token`), tried first; its ssh route stays behind it as the fallback |
+| this computer's own core | its unix socket (Windows: named pipe): `HC_SOCKET`, `socket` in `<config>/herdr-core/config.toml`, the path in `<state>/core.lock`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` | the host "This computer", over the socket: no pairing, no token, no certificate. Looked for on **every** launch, so a core started later appears; started for you with `herdr-core server start` when it is not running, this computer has had a core, and `herdr-core` is installed. Removing the host keeps it removed. When no socket answers, its loopback QUIC listener is imported as before (`core.json`, `quic-cert.der`, `config.toml`) |
 | look and terminal | `<config>/herdr-app/settings.json` (or `$HERDR_APP_HOME`) | theme (its dark presets and the ones both apps ship), appearance, font, font size, echo prediction, prediction underline, Option-as-Alt |
 
 `<state>` is `$XDG_STATE_HOME` else `~/.local/state` (`%LOCALAPPDATA%` on
@@ -334,14 +335,10 @@ Windows) plus `herdr-core/<session>`, where the session is `$HC_SESSION`
 
 What is **not** carried, and why:
 
-- a machine the old core reached over **ssh only** (`via`, or no QUIC address
-  and pin): this app speaks only pinned QUIC and pinned TLS over TCP with a
-  token. Pair it once with `rgn pair`; the import logs it by name.
 - **temporary** machines (sandboxes), and anything the old app could not dial:
   a bad address or a pin that is not a SHA-256 fingerprint.
-- this computer's core when its config has **no direct listener**, no
-  `quic_auth_token`, or no certificate yet: the old app showed it over a unix
-  socket with no pairing, which this app has no transport for.
+- an ssh machine that needs a person to log in (a password, a code, a host key not accepted yet, no usable key): the app never asks for a password. The host row says so (run `ssh <target>` once in a terminal) and stops retrying. A Windows remote needs its `herdr-core` on PATH.
+- this computer's core when it is not running and cannot be started (no `herdr-core` installed): nothing is offered until a core answers.
 - sounds (this app has haptics and notifications, a different thing), the app
   zoom, `ui_font`, font weights, ligatures, line height, cell width, scroll
   speed, keybindings (this app has no remappable keys), custom colours and
@@ -352,8 +349,7 @@ its address and port, or one whose core id is already here (it moved, the
 person re-paired it), is left exactly as it is. Tokens and pins go to the
 platform's secret store (Keychain, Keystore) through the hosts store; no token
 is ever written to the app's files, the log, or the diagnostics report. It
-runs once: the hosts file carries `old_import_done`, and a launch asks again
-only when the host list is empty (every host removed). Nothing of the old app
+runs once per import generation: the hosts file carries `old_import_version` (2 here), so a launch of a build that could not carry the ssh machines and this computer's socket asks once more, and again only when the host list is empty (every host removed). Nothing of the old app
 is modified or deleted. `REGINA_NO_OLD_IMPORT=1` turns the whole import off (the
 headless screen tests set it, so a developer's own old files never change what
 they drive).

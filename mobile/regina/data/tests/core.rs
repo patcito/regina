@@ -135,6 +135,10 @@ impl App {
     fn new(seed: Vec<(String, Vec<u8>)>) -> App {
         // A desktop development run: the canvas's frame answers here too.
         std::env::set_var("REGINA_NET_ON_HOST", "1");
+        // This machine as it is, not as the app thinks it is: nothing of the
+        // previous (desktop) app here, and no core on this computer picked up
+        // from its socket (both are read on every launch of a desktop app).
+        std::env::set_var("REGINA_NO_OLD_IMPORT", "1");
         let grants = Regina::default().grants().to_string();
         App { r: Regina::default(), store: Store::new(&grants, seed), writes: Vec::new(), field: SENTINEL.to_string() }
     }

@@ -241,11 +241,11 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 115 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 120 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
-  expect "regina-app: the previous desktop app's machines and settings, from a real fixture on disk" 0 "test result: ok. 9 passed" -- \
+  expect "regina-app: the previous desktop app's machines and settings, from a real fixture on disk" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test legacy_import
 fi
 
@@ -257,10 +257,14 @@ if group client; then
     wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
   expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
     wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 14 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 31 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
   expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
+  expect "regina-client vs herdr-core over its unix socket and the ssh stdio proxy (via command): shell, restart, QUIC then ssh fallback, login refusals" 0 "test result: ok. 6 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
+  expect "regina-client over a REAL scratch sshd and the real ssh: shell on the core behind it (scratch keys, never the user's)" 0 "test result: ok. 1 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test ssh_real
   # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
   old="$ROOT/mobile/.build/old-core/herdr-core"
   if [ ! -x "$old" ]; then
@@ -274,6 +278,8 @@ if group client; then
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
     expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close" 0 "test result: ok. 5 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
+    expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \
+      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
   else
     echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"
   fi

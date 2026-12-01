@@ -57,6 +57,14 @@ pub struct ClientHost {
     pub token: String,
     /// `Host::core_id`: a different core at the address is refused.
     pub core_id: Option<String>,
+    /// `Host::local_socket`: a core on this machine, at its own socket.
+    pub local_socket: Option<String>,
+    /// `Host::ssh`: a core reached over ssh (`herdr-core connect`'s stdio).
+    pub ssh_target: Option<String>,
+    /// `ssh_target` is a command line, not an ssh target (`SshRoute::via`).
+    pub ssh_via: bool,
+    /// The core-side session to `connect` to (empty: the core's default one).
+    pub ssh_session: Option<String>,
 }
 
 impl std::fmt::Debug for ClientHost {
@@ -71,6 +79,10 @@ impl std::fmt::Debug for ClientHost {
             .field("cert_pin", &self.cert_pin)
             .field("token", &format_args!("<{} bytes>", self.token.len()))
             .field("core_id", &self.core_id)
+            .field("local_socket", &self.local_socket)
+            .field("ssh_target", &self.ssh_target)
+            .field("ssh_via", &self.ssh_via)
+            .field("ssh_session", &self.ssh_session)
             .finish()
     }
 }
@@ -469,13 +481,20 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         let client_host = ClientHost {
             id: host.id.clone(),
             name: host.name.clone(),
-            address: host.endpoint(),
+            // An ssh-only or local host has no address: the dial's `address`
+            // stays empty rather than carrying the endpoint's display text
+            // (a socket path or `ssh <target>`) as if it were a host:port.
+            address: if host.has_direct() { host.endpoint() } else { String::new() },
             tcp_address: (!host.tcp_address.is_empty()).then(|| host.tcp_address.clone()),
             quic_candidates: host.quic_candidates(),
             tcp_candidates: host.tcp_candidates(),
             cert_pin: host.cert_sha256.clone(),
             token: host.token.clone(),
             core_id: (!host.core_id.is_empty()).then(|| host.core_id.clone()),
+            local_socket: (!host.local_socket.is_empty()).then(|| host.local_socket.clone()),
+            ssh_target: (!host.ssh_target.is_empty()).then(|| host.ssh_target.clone()),
+            ssh_via: host.ssh_via,
+            ssh_session: (!host.ssh_session.is_empty()).then(|| host.ssh_session.clone()),
         };
         let conn = self.client.dial(&client_host);
         let link = Link {
@@ -1398,6 +1417,57 @@ mod tests {
         let shared2 = client2.0.clone();
         RealBackend::new(client2).connect(&host(), 0.0);
         assert_eq!(shared2.borrow().dialled[0].core_id, None, "no id named: none sent");
+    }
+
+    /// A host on this machine, and one reached over ssh, hand the client their
+    /// route; their display text (a socket path, `ssh <target>`) never becomes
+    /// the dial's address.
+    #[test]
+    fn a_local_or_ssh_host_keeps_its_route_and_no_invented_address() {
+        let client = FakeClient::default();
+        let shared = client.0.clone();
+        let mut b = RealBackend::new(client);
+        let local = HostConfig {
+            id: "h1".into(),
+            name: "This computer".into(),
+            local_socket: "/run/user/1000/herdr-core/default.sock".into(),
+            ..Default::default()
+        };
+        b.connect(&local, 0.0);
+        let ssh = HostConfig {
+            id: "h2".into(),
+            name: "build".into(),
+            ssh_target: "can@build-01.lan".into(),
+            ssh_session: "work".into(),
+            ..Default::default()
+        };
+        b.connect(&ssh, 0.0);
+        let via = HostConfig {
+            id: "h3".into(),
+            name: "codespace".into(),
+            ssh_target: "gh codespace ssh -c abc --".into(),
+            ssh_via: true,
+            ..Default::default()
+        };
+        b.connect(&via, 0.0);
+        let dialled = shared.borrow().dialled.clone();
+        assert_eq!(dialled[0].address, "", "a socket path is not a host:port");
+        assert_eq!(dialled[0].local_socket.as_deref(), Some("/run/user/1000/herdr-core/default.sock"));
+        assert!(dialled[0].quic_candidates.is_empty() && dialled[0].tcp_candidates.is_empty());
+        assert_eq!(dialled[1].address, "", "`ssh <target>` is display text, not an address");
+        assert_eq!(dialled[1].ssh_target.as_deref(), Some("can@build-01.lan"));
+        assert_eq!(dialled[1].ssh_session.as_deref(), Some("work"));
+        assert!(!dialled[1].ssh_via);
+        assert!(dialled[2].ssh_via, "a via machine is a command line");
+        assert_eq!(dialled[2].local_socket, None);
+        // A paired host that also has ssh keeps its address first and its route beside it.
+        let paired = HostConfig { id: "h4".into(), ssh_target: "can@build-01.lan".into(), ..host() };
+        b.connect(&paired, 0.0);
+        let opened = shared.borrow().dialled[3].clone();
+        assert_eq!(opened.address, "10.0.0.2:4433");
+        assert_eq!(opened.ssh_target.as_deref(), Some("can@build-01.lan"));
+        assert_eq!(opened.ssh_session, None);
+        assert!(format!("{opened:?}").contains("can@build-01.lan"), "{opened:?}");
     }
 
     /// A paired host on the fake client, through AppCore, connected.

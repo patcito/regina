@@ -32,7 +32,7 @@ use regina_app::real::{
 use regina_client::port::{ConnId, Network, PortEvent as WireEvent, Request as WireRequest};
 use regina_client::Remote;
 use regina_client::{
-    ConnectionState as WireState, Error, Host as WireHost, Status as WireStatus, TermEvent as WireTerm,
+    ConnectionState as WireState, Error, Host as WireHost, SshRoute, Status as WireStatus, TermEvent as WireTerm,
     Transport as WireTransport, Workspace as WireWorkspace,
 };
 use regina_terminal::{Link, LinkDown};
@@ -109,6 +109,20 @@ impl Wire {
 
 impl ClientPort for Wire {
     fn dial(&mut self, host: &ClientHost) -> Connection {
+        // A core on this machine is reached at its socket; one over ssh by
+        // `herdr-core connect`'s stdio on the other end. A host can carry both
+        // a socket and a route (an old ssh import of this computer): the client
+        // dials the socket and nothing else, because a socket path names one
+        // core.
+        let ssh = host
+            .ssh_target
+            .as_deref()
+            .filter(|target| !target.is_empty())
+            .map(|target| SshRoute {
+                target: target.to_string(),
+                via: host.ssh_via,
+                session: host.ssh_session.clone().filter(|s| !s.is_empty()),
+            });
         let conn = self.with(|net| {
             net.dial(WireHost {
                 name: host.name.clone(),
@@ -116,6 +130,8 @@ impl ClientPort for Wire {
                 tcp_address: host.tcp_address.clone(),
                 quic_candidates: host.quic_candidates.clone(),
                 tcp_candidates: host.tcp_candidates.clone(),
+                local_socket: host.local_socket.clone().filter(|path| !path.is_empty()),
+                ssh,
                 cert_pin: host.cert_pin.clone(),
                 token: host.token.clone(),
                 core_id: host.core_id.clone(),
@@ -263,6 +279,8 @@ fn transport_(t: WireTransport) -> Transport {
     match t {
         WireTransport::Quic => Transport::Quic,
         WireTransport::TcpTls => Transport::Tcp,
+        WireTransport::Local => Transport::Local,
+        WireTransport::Ssh => Transport::Ssh,
     }
 }
 
