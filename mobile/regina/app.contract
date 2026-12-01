@@ -11,6 +11,8 @@
 //   settings      "/settings"                the settings sheet and its search
 //   page          "/settings/:page"          one settings page
 //   host          "/settings/host/:id"       one paired host: rename, reorder, pin, remove
+//   palette       "/palette"                 the command palette (desktop): every command by name, with its key
+//   keys          "/keys"                    the keys dialog (desktop): the live keymap
 //
 // The data is mobile/regina/data (Rust): it answers from regina-app's AppCore,
 // over the mock backend in Demo Mode and the regina-client adapter otherwise.
@@ -34,6 +36,8 @@ routes nav
     settings "/settings"
     page "/settings/:page"
     host "/settings/host/:id"
+    palette "/palette"
+    keys "/keys"
 
 shape Time
   epochAtZero: number
@@ -185,6 +189,52 @@ shape Hit
   page: string
   pageTitle: string
 
+// The desktop's key table (data/src/desk.rs, regina-app's keymap.rs): keys.json in the app's
+// folder, the old app's format. `rev` changes when the file does.
+shape KeysRev
+  rev: string
+  problem: string
+
+shape Bind
+  section: string
+  chord: string
+  display: string
+  label: string
+  kind: string
+  command: string
+  arg: string
+  text: string
+  ready: bool
+
+shape Cmd
+  id: string
+  name: string
+  title: string
+  about: string
+  keys: string
+  arg: string
+
+// The desktop's settings.json (the old app's file, same keys): `present` names the settings
+// the file holds, so only those overwrite the app's own.
+shape FileSettings
+  rev: string
+  dir: string
+  problem: string
+  present: string[]
+  fontFamily: string
+  fontSize: number
+  cursorShape: string
+  cursorBlink: bool
+  scrollback: number
+  echoPrediction: bool
+  predictionUnderline: bool
+  appearance: string
+  optionAsAlt: bool
+  notify: bool
+  reconnect: bool
+  confirmClose: bool
+  themeId: string
+
 shape License
   name: string
   license: string
@@ -236,6 +286,10 @@ fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == 
 fn keySymbol(k: string): string = k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : k == "down" ? "symbol:icon.key-down" : ""
 // The accessory bar's names for regina-terminal's keys (regina-terminal/src/keys.rs `BAR`, `MORE`).
 fn accName(k: string): string = k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k
+// A key event as the name keys.json's chords use (regina-app's keymap.rs chord_of_event): "" for a
+// modifier alone or a dead key.
+fn keyName(k: string): string = k == " " ? "space" : k == "ArrowLeft" ? "left" : k == "ArrowRight" ? "right" : k == "ArrowUp" ? "up" : k == "ArrowDown" ? "down" : k == "Control" or k == "Shift" or k == "Alt" or k == "Meta" or k == "Dead" or k == "Process" or k == "Unidentified" ? "" : k.toLowerCase()
+fn chordOf(k: string, e: KeyboardEvent): string = keyName(k) == "" ? "" : `${e.ctrlKey ? "ctrl-" : ""}${e.altKey ? "alt-" : ""}${e.shiftKey ? "shift-" : ""}${e.metaKey ? "cmd-" : ""}${keyName(k)}`
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
 fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
@@ -274,6 +328,10 @@ component Regina
   state cardOrder: string[] = [] persist
   // The previous (desktop) app's settings were applied (or it had none): done once.
   state legacySettingsApplied = false persist
+  // The desktop's settings file (settings.json) was last applied at this revision, and the
+  // settings it was last written for: a change in the app's own states is written back.
+  state appliedRev = ""
+  state savedSig = ""
 
   // ---- screen state ----
   state now = 0
@@ -298,6 +356,10 @@ component Regina
   state switcherHost = ""
   state switcherPage = 0
   state settingsQuery = ""
+  state paletteQuery = ""
+  state paletteSel = 0
+  state queuedName = ""
+  state queuedArg = ""
   state mAddress = ""
   state mPort = ""
   state mFingerprint = ""
@@ -322,6 +384,13 @@ component Regina
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
+  // The desktop's files: keys.json and settings.json in the app's folder (herdr-app's, so an old install's keep working).
+  resource keysState = keysRev(now) when desktop and now > 0 as shape KeysRev else empty(rev="", problem="")
+  resource keymap = keymap(keysState.rev) when desktop and keysState.rev != "" as shape Bind[] else empty()
+  resource helpGlobal = keysHelp(keysState.rev, "global") when desktop and onKeys as shape Cmd[] else empty()
+  resource helpTerminal = keysHelp(keysState.rev, "terminal") when desktop and onKeys as shape Cmd[] else empty()
+  resource palette = commandList(keysState.rev, paletteQuery) when desktop and onPalette as shape Cmd[] else empty()
+  resource sf = settingsFile(now) when desktop and now > 0 as shape FileSettings else empty(rev="", dir="", problem="", present=[])
   resource themeList = themes() as shape Theme[] else empty()
   resource preview = themePreview(themeId) as shape Term else empty(background="#101114", foreground="#e4e4e8")
   resource hits = settingsSearch(settingsQuery) as shape Hit[] else empty()
@@ -347,6 +416,8 @@ component Regina
   mutation created as shape Reply refreshes home then afterCreate
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
+  mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
+  mutation settingsSaved as shape Reply refreshes sf
   mutation cleared as shape Reply refreshes logLines
   mutation asked as shape NotificationStatus refreshes permission
   mutation opened as shape MediaStream then arm
@@ -365,6 +436,15 @@ component Regina
   // no frame is drawn (the headless Linux host).
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
   derive altOn = tframe.frame != "" ? tframe.alt : match termSent { case some(r) => r.alt, case none => false }
+  derive onPalette = top(nav).name == "palette"
+  derive onKeys = top(nav).name == "keys"
+  derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
+  derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
+  // What the settings file would say about the app's own states, to write them back when one changes.
+  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}`
+  // The keys the desktop runs (ready ones), by chord, for the global capture below.
+  derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
+  derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
@@ -431,6 +511,137 @@ component Regina
     if legacy.optionAsAlt != ""
       optionAsAlt = legacy.optionAsAlt == "on"
     legacySettingsApplied = true
+
+  // ---- the desktop's settings file: settings.json, read live ----
+  // A file that holds a setting overwrites the app's own; every change of the app's own is
+  // written back (only what differs, the rest of the file untouched).
+  task applyFile when desktop and sf.rev != "" and sf.rev != appliedRev key=sf.rev
+    after(1, applyFileNow)
+  action applyFileNow
+    if sf.rev != appliedRev
+      if sf.present.includes("fontFamily")
+        fontFamily = sf.fontFamily
+      if sf.present.includes("fontSize")
+        fontSize = sf.fontSize
+      if sf.present.includes("cursorShape")
+        cursorShape = sf.cursorShape
+      if sf.present.includes("cursorBlink")
+        cursorBlink = sf.cursorBlink
+      if sf.present.includes("scrollback")
+        scrollback = sf.scrollback
+      if sf.present.includes("echoPrediction")
+        echoPrediction = sf.echoPrediction
+      if sf.present.includes("predictionUnderline")
+        predictionUnderline = sf.predictionUnderline
+      if sf.present.includes("appearance")
+        appearance = sf.appearance
+      if sf.present.includes("optionAsAlt")
+        optionAsAlt = sf.optionAsAlt
+      if sf.present.includes("notify")
+        notifyOn = sf.notify
+      if sf.present.includes("reconnect")
+        reconnect = sf.reconnect
+      if sf.present.includes("confirmClose")
+        confirmClose = sf.confirmClose
+      if sf.present.includes("themeId")
+        themeId = sf.themeId
+      appliedRev = sf.rev
+  task saveFile when desktop and appliedRev != "" and sig != savedSig key=sig
+    after(250, saveFileNow)
+  action saveFileNow
+    savedSig = sig
+    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId)
+
+  // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
+  // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
+  // other key goes on to the terminal as it always did. The clipboard chords of the terminal
+  // (Ctrl+Shift+C/V, Ctrl+Insert, Shift+Insert) stay with the terminal's own handler, which also
+  // knows a host's paste event.
+  action shortcut(k: string, e: KeyboardEvent)
+    let c = desktop and not e.isComposing ? chordOf(k, e) : ""
+    let th = termBinds.filter(b => termKey != "" and b.chord == c)
+    let gh = globalBinds.filter(b => b.chord == c)
+    let tk = th.map(b => b.kind).join("")
+    let tc = th.map(b => b.command).join("")
+    let gk = gh.map(b => b.kind).join("")
+    if c != "" and tk == "send"
+      preventDefault()
+      send termSent = terminalSend(termKey, th.map(b => b.text).join(""))
+    else if c != "" and not e.repeat and tk == "command" and tc != "terminal.copy" and tc != "terminal.paste"
+      preventDefault()
+      runCommand(tc, th.map(b => b.arg).join(""))
+    else if c != "" and not e.repeat and tk == "" and gk == "command"
+      preventDefault()
+      runCommand(gh.map(b => b.command).join(""), gh.map(b => b.arg).join(""))
+  action runCommand(name: string, arg: string)
+    if name == "app.palette"
+      if onPalette
+        nav = back(nav)
+      else
+        paletteQuery = ""
+        paletteSel = 0
+        nav = push(nav, "/palette")
+    else if name == "app.help"
+      if onKeys
+        nav = back(nav)
+      else
+        nav = push(nav, "/keys")
+    else if name == "app.settings"
+      openSettings()
+    else if name == "app.theme"
+      match first(themeList.filter(t => t.id == arg or t.name == arg))
+        case some(t)
+          themeId = t.id
+        case none
+          toast = `No theme named ${arg}`
+    else if name == "app.zoom_in"
+      fontBigger()
+    else if name == "app.zoom_out"
+      fontSmaller()
+    else if name == "app.zoom_reset"
+      fontSize = 13
+    else if name == "app.reset"
+      send keysDone = keysReset()
+    else if name == "terminal.copy" and termKey != ""
+      copySelection()
+    else if name == "terminal.paste" and termKey != ""
+      send termSent = terminalMessage(termKey, "paste")
+    else if name == "tab.new" or name == "space.new"
+      newSession(home.activeHost, "")
+    else if (name == "tab.close" or name == "pane.close") and termKey != ""
+      askClose(termKey, term.title)
+  action afterKeysReset
+    toast = replyCode(keysDone) == "" ? "Keys reset to the defaults" : reply(keysDone)
+
+  // ---- the palette ----
+  action paletteEdit(v: string)
+    paletteQuery = v
+    paletteSel = 0
+  action paletteKey(k: string, e: KeyboardEvent)
+    if not e.isComposing
+      if k == "ArrowDown"
+        preventDefault()
+        paletteSel = min(paletteSel + 1, max(0, palette.length - 1))
+      else if k == "ArrowUp"
+        preventDefault()
+        paletteSel = max(0, paletteSel - 1)
+      else if k == "Escape"
+        preventDefault()
+        nav = back(nav)
+      else if k == "Enter"
+        preventDefault()
+        paletteRun(selName, selArg)
+  // The palette closes first; the command runs once that has landed (it may open a route of its own).
+  action paletteRun(name: string, arg: string)
+    nav = back(nav)
+    queuedName = name
+    queuedArg = arg
+  task runQueued when queuedName != "" key=queuedName
+    after(1, runQueuedNow)
+  action runQueuedNow
+    let n = queuedName
+    queuedName = ""
+    runCommand(n, queuedArg)
 
   // ---- navigation ----
   action back
@@ -844,7 +1055,7 @@ component Regina
     send cleared = clearLogs()
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="app" width="100%" height="100%"
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut testId="app" width="100%" height="100%"
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit="split" navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
@@ -1126,6 +1337,55 @@ component Regina
                 image "symbol:close"
               text "Pair Host" role="heading"
             PairingSummary(p=deepPairing, pairing=pending(paired), error=(replyCode(paired) == "pin-changed" ? "" : reply(paired)), confirm=pairLinked, retry=back, prefix="link")
+        if e.name == "palette"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="palette-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-palette"
+            header display="flex" align-items="center" gap=8 padding="8px 16px"
+              input type="search" id="palette-input" value=paletteQuery input=paletteEdit key=paletteKey placeholder="Type a command" aria-label="Command Palette" autofocus=true flex=1 min-width=0 testId="palette-input"
+              button id="back" press=back aria-label="Close" testId="palette-close"
+                image "symbol:close"
+            head title="Command Palette"
+            list id="palette-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="palette-list"
+              section
+                if palette.length == 0
+                  row
+                    text "No commands match." color="-exact-secondary-label" testId="palette-empty"
+                for c, i in palette key=c.id
+                  button press=paletteRun(c.name, c.arg) appearance="none" display="flex" align-items="center" gap=12 padding="8px 12px" box-sizing="border-box" width="100%" background-color=(i == paletteSel ? "-exact-tertiary-fill" : "transparent") aria-selected=(i == paletteSel) testId=`cmd-${c.id}`
+                    column flex=1 min-width=0 align-items="flex-start"
+                      text c.title
+                      text c.about font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                    if c.keys != ""
+                      text c.keys font="-exact-footnote" color="-exact-secondary-label" testId=`cmd-keys-${c.id}`
+        if e.name == "keys"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="keys-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-keys"
+            header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+              text "Keyboard Shortcuts" role="heading"
+              button id="back" press=back aria-label="Close" testId="keys-close"
+                image "symbol:close"
+            list id="keys-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="keys-list"
+              section
+                header
+                  text "Anywhere"
+                for c in helpGlobal key=c.id
+                  row testId=`help-${c.id}`
+                    column flex=1 min-width=0
+                      text c.title line-clamp=1 testId=`help-title-${c.id}`
+                      text c.about font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                    text c.keys color="-exact-secondary-label" text-align="right" max-width="50%" testId=`help-keys-${c.id}`
+              section
+                header
+                  text "In a terminal"
+                for c in helpTerminal key=c.id
+                  row testId=`help-t-${c.id}`
+                    text c.title flex=1 min-width=0 line-clamp=1 testId=`help-t-title-${c.id}`
+                    text c.keys color="-exact-secondary-label" testId=`help-t-keys-${c.id}`
+              section
+                footer
+                  text `Edit keys.json in ${sf.dir} and the keys change at once. Keys for spaces, tabs and panes are listed there too and start working with those features.` testId="keys-hint"
+              if keysState.problem != ""
+                section
+                  footer
+                    text keysState.problem color="-exact-system-red" testId="keys-problem"
         if e.name == "settings"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-settings"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -1186,6 +1446,10 @@ component Regina
                   row
                     text "Confirm Before Closing"
                     input type="checkbox" switch checked=confirmClose change=setConfirmClose aria-label="Confirm Before Closing" testId="set-confirm-close"
+              if e.params.page == "general" and desktop
+                section
+                  footer
+                    text `Kept in ${sf.dir}/settings.json, the file the earlier desktop app used. Edit it by hand and the app follows.${sf.problem != "" ? ` ${sf.problem}` : ""}` color=(sf.problem != "" ? "-exact-system-red" : "-exact-secondary-label") testId="settings-file-hint"
               if e.params.page == "hosts"
                 section
                   if hostList.length == 0
@@ -1312,6 +1576,18 @@ component Regina
                   row
                     text "Key Haptics"
                     input type="checkbox" switch checked=keyHaptics change=setKeyHaptics aria-label="Key Haptics" testId="set-key-haptics"
+              if e.params.page == "keyboard" and desktop
+                section
+                  header
+                    text "Shortcuts"
+                  button press=runCommand("app.help", "") testId="open-keys"
+                    text "Keyboard Shortcuts"
+                  button press=runCommand("app.palette", "") testId="open-palette"
+                    text "Command Palette"
+                  button press=runCommand("app.reset", "") destructive=true testId="reset-shortcuts"
+                    text "Reset Shortcuts"
+                  footer
+                    text "Shortcuts live in keys.json next to settings.json. Reset keeps your file as keys.json.old."
               if e.params.page == "developer"
                 section
                   row

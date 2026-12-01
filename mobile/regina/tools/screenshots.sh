@@ -8,6 +8,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=.exact/shots
+# The desktop's files (keys.json, settings.json) are a scratch folder's, never the person's own.
+export HERDR_APP_HOME="${HERDR_APP_HOME:-$PWD/.exact/app-home-shots}"
+export REGINA_SETTINGS_FILE=off
+rm -rf "$HERDR_APP_HOME"
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
@@ -18,6 +22,17 @@ drive() {
   bun --no-env-file exact.mjs agent linux --reset-storage --size 390x844 --epoch 2027-01-15T10:00:00Z \
     "clock +1000" "tap empty-demo" "clock +1000" "clock data" "clock +1000" "clock data" \
     "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "tap layout-phone" "back" "clock settle" "back" "clock settle" \
+    "$@" "clock settle" "clock data" \
+    "prefer prefers-color-scheme light" "clock settle" "screenshot $OUT/$name-light.png" \
+    "prefer prefers-color-scheme dark" "clock settle" "screenshot $OUT/$name-dark.png" >/dev/null
+  echo "shot $name"
+}
+
+# drive_desktop <name> <size> <steps...>: the same, in the desktop layout at a window's size.
+drive_desktop() {
+  local name="$1" size="$2"; shift 2
+  bun --no-env-file exact.mjs agent linux --reset-storage --size "$size" --epoch 2027-01-15T10:00:00Z \
+    "clock +1000" "tap empty-demo" "clock +1000" "clock data" "clock +1000" "clock data" \
     "$@" "clock settle" "clock data" \
     "prefer prefers-color-scheme light" "clock settle" "screenshot $OUT/$name-light.png" \
     "prefer prefers-color-scheme dark" "clock settle" "screenshot $OUT/$name-dark.png" >/dev/null
@@ -41,4 +56,9 @@ drive host "tap open-settings" "clock settle" "tap settings-hosts" "clock settle
 drive filter "tap open-filter"
 drive search "tap toggle-search" "type search code" "clock data"
 drive pair-link "tap home-more" "tap menu-connect" "tap connect-qr" "clock settle"
+# The desktop's command palette and keys dialog (Ctrl+Shift+P, Ctrl+Shift+/), in a desktop window.
+drive_desktop palette 1100x720 "type app key Control+Shift+P" "clock settle" "clock data"
+drive_desktop palette-filtered 1100x720 "type app key Control+Shift+P" "clock settle" "clock data" "type palette-input theme" "clock data"
+drive_desktop keys 1100x720 "type app key Control+Shift+/" "clock settle" "clock data"
+drive_desktop keyboard-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle"
 ls "$OUT" | wc -l

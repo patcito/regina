@@ -42,6 +42,7 @@ use regina_app::{keys, settings, themes, AppKind, Status};
 use serde_json::json;
 
 pub mod wire;
+mod desk;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
@@ -348,6 +349,9 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
 
 /// A live source's "not ready yet" answer (the first frame, and the bake's).
 fn placeholder(source: &str) -> Option<Value> {
+    if let Some(v) = desk::placeholder(source) {
+        return Some(v);
+    }
     Some(match source {
         "home" => Home {
             ready: false,
@@ -800,7 +804,7 @@ pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
 const TERMINAL_SOURCES: &[&str] =
-    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste"];
+    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend"];
 
 fn arg_text(args: &[Value], i: usize, source: &str) -> Result<String, DataError> {
     args.get(i).and_then(Value::as_str).map(str::to_string).ok_or_else(|| DataError::BadArguments(source.into()))
@@ -859,6 +863,10 @@ fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Va
             let bit = |i: usize, b: u16| if flag(args, i) { b } else { 0 };
             let mods = bit(3, 1) | bit(4, 2) | bit(5, 4) | bit(6, 8);
             terminal::key(&k, &code, &name, mods).map(|v| term_frame(v, None)).map_err(unavailable)
+        })(),
+        "terminalSend" => (|| {
+            let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
+            terminal::send(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
         })(),
         "terminalPaste" => (|| {
             let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
@@ -1092,6 +1100,9 @@ impl DataSource for Regina {
         }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);
+        }
+        if desk::is_source(source) {
+            return desk::answer(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into()))).map(Answer::Now);
         }
         if source == ENGINE {
             return engine().map(Answer::Now);

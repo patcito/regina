@@ -437,6 +437,12 @@ impl<L: Link> TerminalSession<L> {
         changed
     }
 
+    /// Bytes a key binding sends as they are (`keys.json`'s `send:`): not
+    /// predicted, since they are a command to the program, not typed text.
+    pub fn send_bytes(&mut self, bytes: &[u8], now: Instant) -> Changed {
+        self.send(bytes, false, now)
+    }
+
     /// Human input: sequenced and predicted as the desktop's `send`.
     fn send(&mut self, bytes: &[u8], predict: bool, now: Instant) -> Changed {
         if bytes.is_empty() {

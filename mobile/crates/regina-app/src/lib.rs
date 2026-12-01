@@ -4,6 +4,9 @@
 //! which the Exact data crate (mobile/regina/data) answers the screens from.
 
 pub mod backend;
+pub mod commands;
+pub mod keymap;
+pub mod settings_file;
 pub mod core;
 pub mod keys;
 pub mod legacy;
