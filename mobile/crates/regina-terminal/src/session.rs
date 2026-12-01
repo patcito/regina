@@ -21,6 +21,7 @@ use crate::field::{Edit, Field};
 use crate::history::{self, HistoryLoad};
 use crate::keys::{self, Accessory, Sticky};
 use crate::link::{Link, LinkDown, StreamEvent};
+use crate::search::{self, Match, Query};
 use crate::selection::{Point, Selection};
 use crate::urls;
 
@@ -86,6 +87,60 @@ impl Changed {
     }
 }
 
+/// How long new output waits before the matches are searched again: a scan
+/// reads the whole scrollback, so a busy program is not scanned per chunk.
+const FIND_REFRESH: Duration = Duration::from_millis(400);
+
+/// Background of a match, and of the one the bar is on.
+const FIND_MATCH_BG: Rgb = Rgb::new(0xf2, 0xcc, 0x60);
+const FIND_CURRENT_BG: Rgb = Rgb::new(0xff, 0x96, 0x32);
+const FIND_FG: Rgb = Rgb::new(0x14, 0x14, 0x14);
+
+/// A terminal's find state: the query stays with the terminal when the bar closes.
+struct Find {
+    open: bool,
+    query: Query,
+    matches: Vec<Match>,
+    current: Option<usize>,
+    error: String,
+    /// Output arrived since the last scan.
+    dirty: bool,
+    scanned: Option<Instant>,
+}
+
+impl Default for Find {
+    fn default() -> Self {
+        Find {
+            open: false,
+            query: Query { text: String::new(), case_sensitive: false, regex: false },
+            matches: Vec::new(),
+            current: None,
+            error: String::new(),
+            dirty: false,
+            scanned: None,
+        }
+    }
+}
+
+/// What the find bar shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindState {
+    /// The bar is open (its matches are drawn).
+    pub open: bool,
+    /// The query text.
+    pub text: String,
+    /// Case sensitive.
+    pub case_sensitive: bool,
+    /// The query is a regular expression.
+    pub regex: bool,
+    /// Matches found.
+    pub total: usize,
+    /// The one the bar is on, from 1; 0 when none.
+    pub index: usize,
+    /// Why the query cannot be searched ("" when it can).
+    pub error: String,
+}
+
 /// One attached terminal.
 pub struct TerminalSession<L: Link> {
     term: regina_vt::Terminal,
@@ -115,6 +170,12 @@ pub struct TerminalSession<L: Link> {
     held_since: Option<Instant>,
     /// The frame from just before the hold began.
     held_frame: Option<Frame>,
+    /// Find in the terminal (the screen and the scrollback).
+    find: Find,
+    /// The link under the last secondary click (`""` when it was not on one).
+    context_link: String,
+    /// What a program last asked to put on the clipboard (OSC 52), until the app takes it.
+    clipboard_write: Option<String>,
 }
 
 impl<L: Link> TerminalSession<L> {
@@ -141,6 +202,9 @@ impl<L: Link> TerminalSession<L> {
             title: String::new(),
             held_since: None,
             held_frame: None,
+            find: Find::default(),
+            context_link: String::new(),
+            clipboard_write: None,
         };
         s.start_attachment();
         Ok(s)
@@ -278,6 +342,7 @@ impl<L: Link> TerminalSession<L> {
             }
             StreamEvent::Data(bytes) => {
                 self.write_output(&bytes, now);
+                self.find.dirty = true;
                 if self.predictor.is_enabled() {
                     let ctx = self.predict_context();
                     let TerminalSession { predictor, term, .. } = self;
@@ -289,6 +354,11 @@ impl<L: Link> TerminalSession<L> {
                 if !replies.is_empty() {
                     self.predictor.invalidate();
                     self.link.send_automatic(&replies);
+                }
+                // A program's clipboard write (OSC 52): kept for the app, which decides whether it may.
+                let [standard, primary] = self.term.vt_mut().take_clipboard();
+                if let Some(text) = standard.or(primary) {
+                    self.clipboard_write = Some(text);
                 }
                 if self.term.vt_mut().take_title_changed() {
                     self.title = self.term.vt().title();
@@ -733,6 +803,7 @@ impl<L: Link> TerminalSession<L> {
         }
         self.cell_px = cell_px;
         self.term.vt_mut().resize_cells(cols, rows, cell_px);
+        self.find.dirty = true;
         self.predictor.invalidate();
         self.selection = None;
         // A frame of the old size is no use to the canvas: draw what there is.
@@ -757,16 +828,18 @@ impl<L: Link> TerminalSession<L> {
         if self.predictor.expire(now) {
             changed = changed.or(self.bump());
         }
+        if self.find.open && self.find.dirty && self.find.scanned.is_none_or(|t| now.saturating_duration_since(t) >= FIND_REFRESH) {
+            self.find_rescan(now);
+            changed = changed.or(self.bump());
+        }
         changed
     }
 
     /// When [`TerminalSession::tick`] next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
         let hold = self.held_since.map(|since| since + MAX_HOLD);
-        match (self.predictor.next_deadline(), hold) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let find = (self.find.open && self.find.dirty).then(|| self.find.scanned.map_or_else(Instant::now, |t| t + FIND_REFRESH));
+        [self.predictor.next_deadline(), hold, find].into_iter().flatten().min()
     }
 
     /// A Tab listing came back (`terminal.complete`); `None` when it failed.
@@ -912,7 +985,31 @@ impl<L: Link> TerminalSession<L> {
             }
             Msg::Key { code, key, mods, action } => self.key(code, key, *mods, *action, now),
             Msg::Focus(on) => self.focus(*on),
+            Msg::Context { col, row } => {
+                self.context_link = self.link_at(*col, *row).unwrap_or_default();
+                Changed::default()
+            }
         }
+    }
+
+    /// The link under a cell of the viewport: one the program marked (OSC 8), else one in the text.
+    pub fn link_at(&self, col: u16, row: u16) -> Option<String> {
+        if let Some(uri) = self.term.hyperlink_at(col, row) {
+            return Some(uri);
+        }
+        let (cells, _) = self.term.screen_row(self.term.scrollbar().offset + row as u64)?;
+        let texts: Vec<&str> = cells.iter().map(String::as_str).collect();
+        urls::find_all(&texts).into_iter().find(|(a, b, _)| *a <= col && col <= *b).map(|(_, _, uri)| uri)
+    }
+
+    /// The text a program asked to put on the clipboard (OSC 52) since the last call.
+    pub fn take_clipboard_write(&mut self) -> Option<String> {
+        self.clipboard_write.take()
+    }
+
+    /// The link under the last secondary click, `""` when none.
+    pub fn context_link(&self) -> &str {
+        &self.context_link
     }
 
     /// Selects everything (scrollback and screen).
@@ -926,6 +1023,41 @@ impl<L: Link> TerminalSession<L> {
         self.bump()
     }
 
+    /// Moves the selection's moving end by `direction` (left, right, up, down,
+    /// page_up, page_down, home, end, line_start or line_end) and scrolls to
+    /// keep it in view. Does nothing without a selection or for another word.
+    pub fn adjust_selection(&mut self, direction: &str) -> Changed {
+        let Some(head) = self.selection.as_ref().map(|s| s.head()) else { return Changed::default() };
+        let sb = self.term.scrollbar();
+        let (cols, rows) = self.term.size();
+        let last = sb.total.saturating_sub(1);
+        let right = cols.saturating_sub(1);
+        let to = match direction {
+            "left" if head.col > 0 => Point::new(head.row, head.col - 1),
+            "left" => Point::new(head.row.saturating_sub(1), right),
+            "right" if head.col < right => Point::new(head.row, head.col + 1),
+            "right" => Point::new((head.row + 1).min(last), 0),
+            "up" => Point::new(head.row.saturating_sub(1), head.col),
+            "down" => Point::new((head.row + 1).min(last), head.col),
+            "page_up" => Point::new(head.row.saturating_sub(rows as u64), head.col),
+            "page_down" => Point::new((head.row + rows as u64).min(last), head.col),
+            "home" => Point::new(0, 0),
+            "end" => Point::new(last, right),
+            "line_start" => Point::new(head.row, 0),
+            "line_end" => Point::new(head.row, right),
+            _ => return Changed::default(),
+        };
+        if let Some(s) = self.selection.as_mut() {
+            s.extend(to);
+        }
+        if to.row < sb.offset {
+            self.term.scroll(ScrollTo::Row(to.row as usize));
+        } else if to.row >= sb.offset + rows as u64 {
+            self.term.scroll(ScrollTo::Row((to.row + 1 - rows as u64) as usize));
+        }
+        self.bump()
+    }
+
     /// The selected text, when there is a selection.
     pub fn selection_text(&self) -> Option<String> {
         self.selection.as_ref().map(|s| s.text(&self.term))
@@ -935,6 +1067,111 @@ impl<L: Link> TerminalSession<L> {
     /// "Copy all").
     pub fn all_text(&self) -> String {
         self.term.vt().plain_text()
+    }
+
+    /// What the find bar shows.
+    pub fn find_state(&self) -> FindState {
+        let f = &self.find;
+        FindState {
+            open: f.open,
+            text: f.query.text.clone(),
+            case_sensitive: f.query.case_sensitive,
+            regex: f.query.regex,
+            total: f.matches.len(),
+            index: f.current.map_or(0, |i| i + 1),
+            error: f.error.clone(),
+        }
+    }
+
+    /// Opens the find bar: the query this terminal had is searched again.
+    pub fn find_open(&mut self, now: Instant) -> Changed {
+        self.find.open = true;
+        self.find_rescan(now);
+        self.bump()
+    }
+
+    /// Closes the find bar and its highlights; the query stays with the terminal.
+    pub fn find_close(&mut self) -> Changed {
+        if !self.find.open {
+            return Changed::default();
+        }
+        self.find.open = false;
+        self.find.matches.clear();
+        self.find.current = None;
+        self.bump()
+    }
+
+    /// A new query: searched at once, and the view goes to the first match at
+    /// or after the top of what is shown.
+    pub fn find_set(&mut self, text: &str, case_sensitive: bool, regex: bool, now: Instant) -> Changed {
+        self.find.query = Query { text: text.to_string(), case_sensitive, regex };
+        self.find.open = true;
+        self.find.current = None;
+        self.find_rescan(now);
+        let from = Point::new(self.term.scrollbar().offset, 0);
+        self.find.current = search::nearest(&self.find.matches, from, false);
+        self.find_reveal();
+        self.bump()
+    }
+
+    /// The next (or previous) match, wrapping around the ends; the view goes to it.
+    pub fn find_step(&mut self, backwards: bool, now: Instant) -> Changed {
+        if self.find.dirty {
+            self.find_rescan(now);
+        }
+        if self.find.matches.is_empty() {
+            return Changed::default();
+        }
+        let n = self.find.matches.len();
+        self.find.current = Some(match (self.find.current, backwards) {
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+            (None, false) => search::nearest(&self.find.matches, Point::new(self.term.scrollbar().offset, 0), false).unwrap_or(0),
+            (None, true) => search::nearest(&self.find.matches, Point::new(self.term.scrollbar().offset, 0), true).unwrap_or(n - 1),
+        });
+        self.find_reveal();
+        self.bump()
+    }
+
+    /// Searches the whole screen and scrollback again, keeping the match the bar is on.
+    fn find_rescan(&mut self, now: Instant) {
+        self.find.dirty = false;
+        self.find.scanned = Some(now);
+        if self.find.query.text.is_empty() {
+            self.find.matches.clear();
+            self.find.current = None;
+            self.find.error.clear();
+            return;
+        }
+        let kept = self.find.current.and_then(|i| self.find.matches.get(i)).map(|m| m.start);
+        let total = self.term.scrollbar().total;
+        match search::find_all(&self.term, total, &self.find.query) {
+            Ok(matches) => {
+                self.find.matches = matches;
+                self.find.error.clear();
+            }
+            Err(e) => {
+                self.find.matches.clear();
+                self.find.error = e;
+            }
+        }
+        self.find.current = match kept {
+            Some(p) => search::nearest(&self.find.matches, p, false),
+            None => None,
+        };
+    }
+
+    /// Scrolls so the current match is on screen (centred when it was not).
+    fn find_reveal(&mut self) {
+        let Some(m) = self.find.current.and_then(|i| self.find.matches.get(i)).copied() else { return };
+        let sb = self.term.scrollbar();
+        let rows = self.term.size().1 as u64;
+        if self.term.vt().alt_screen() || (m.start.row >= sb.offset && m.end.row < sb.offset + rows) {
+            return;
+        }
+        let top = m.start.row.saturating_sub(rows / 2);
+        self.term.scroll(ScrollTo::Row(top as usize));
+        self.predictor.invalidate();
     }
 
     /// The viewport, ready to draw. While the program holds the screen
@@ -1092,6 +1329,26 @@ impl<L: Link> TerminalSession<L> {
         frame
     }
 
+    /// The matches on one row of the whole screen, as (first column, last
+    /// column, is the one the bar is on). Matches are sorted and never overlap.
+    fn find_cols(&self, abs: u64, cols: u16) -> Vec<(u16, u16, bool)> {
+        let f = &self.find;
+        if !f.open || f.matches.is_empty() {
+            return Vec::new();
+        }
+        let first = f.matches.partition_point(|m| m.end.row < abs);
+        let mut out = Vec::new();
+        for (i, m) in f.matches.iter().enumerate().skip(first) {
+            if m.start.row > abs {
+                break;
+            }
+            let a = if m.start.row == abs { m.start.col } else { 0 };
+            let b = if m.end.row == abs { m.end.col } else { cols.saturating_sub(1) };
+            out.push((a, b, f.current == Some(i)));
+        }
+        out
+    }
+
     /// The prediction to draw, as the desktop's `predict_over`: none unless
     /// the cursor shows, and none (the prediction dropped) when a cell it
     /// would cover cannot be compared (wide, combining, concealed).
@@ -1120,6 +1377,8 @@ impl<L: Link> TerminalSession<L> {
         find_links: bool,
     ) -> Vec<FrameCell> {
         let selected = |col: u16| selection.is_some_and(|(a, b)| a <= Point::new(abs, col) && Point::new(abs, col) <= b);
+        let finds = self.find_cols(abs, grid.cols);
+        let found = |col: u16| finds.iter().find(|(a, b, _)| *a <= col && col <= *b).map(|(_, _, current)| *current);
         let mut out: Vec<FrameCell> = row
             .iter()
             .enumerate()
@@ -1136,6 +1395,9 @@ impl<L: Link> TerminalSession<L> {
                 let sel = selected(col);
                 if sel {
                     bg = theme.selection;
+                } else if let Some(current) = found(col) {
+                    bg = if current { FIND_CURRENT_BG } else { FIND_MATCH_BG };
+                    fg = FIND_FG;
                 }
                 fg = theme.contrasted(fg, bg);
                 let mut attrs = Attrs::default();
@@ -1173,7 +1435,7 @@ impl<L: Link> TerminalSession<L> {
             .collect();
         if find_links {
             let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
-            for (a, b, uri) in urls::find(&texts) {
+            for (a, b, uri) in urls::find_all(&texts) {
                 if (a..=b).any(|col| out[col as usize].link != 0) {
                     continue;
                 }

@@ -132,6 +132,11 @@ shape PanePlace
   top: string
   width: string
   height: string
+  // The pane's own name (pane.rename, "" when none), the terminal's title, and its program's icon, for the title bar.
+  name: string
+  label: string
+  icon: string
+  tile: string
 
 // A border between two panes, as the strip a drag grabs (CSS lengths) and what a drag moves.
 shape PaneDivider
@@ -307,6 +312,13 @@ shape FileSettings
   reconnect: bool
   confirmClose: bool
   themeId: string
+  copyOnSelect: bool
+  clipboardWrite: bool
+  paneScrollbars: bool
+  minimumContrast: number
+  paddingX: number
+  paddingY: number
+  cellWidth: number
 
 shape License
   name: string
@@ -402,6 +414,14 @@ component Regina
   state notifyOn = true persist
   state reconnect = true persist
   state confirmClose = true persist
+  // Terminal behaviour (settings.json: copy_on_select, clipboard_write, pane_scrollbars, minimum_contrast, terminal_padding, terminal_cell_width).
+  state copyOnSelect = true persist
+  state clipboardWrite = true persist
+  state paneScrollbars = true persist
+  state minimumContrast = 1 persist
+  state paddingX = 4 persist
+  state paddingY = 4 persist
+  state cellWidth = 1 persist
   state cardOrder: string[] = [] persist
   // The previous (desktop) app's settings were applied (or it had none): done once.
   state legacySettingsApplied = false persist
@@ -447,6 +467,15 @@ component Regina
   state scanPayload = ""
   state pasteLink = ""
   state toast = ""
+  // Find in the terminal (desktop): the query is the terminal session's own (data/src/terminal.rs); these
+  // are the bar's draft of it while it is edited.
+  state findQuery = ""
+  state findCase = false
+  state findRegex = false
+  state findWant = 0
+  // The pane a title bar's menu or pane.rename aims at (its terminal key), and the name being typed.
+  state paneAim = ""
+  state paneDraft = ""
   // The space or tab a menu or dialog is about (host, space id, tab id; a loose terminal has no tab id, its key is wsKey), its name, and the name being typed.
   state wsHost = ""
   state wsSpace = ""
@@ -476,7 +505,7 @@ component Regina
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="") transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], keys=[]) transient
@@ -545,6 +574,9 @@ component Regina
   derive keyboardUp = keypad.keyboardHeight >= 120
   // The accessory bar's latches: the frame's on a phone, the last reply's where
   // no frame is drawn (the headless Linux host).
+  // The terminal's find state and context link: the live frame's, or (a host that answers no frame, the headless one)
+  // the last answer's.
+  derive tf = tframe.frame != "" ? tframe : (match termSent { case some(r) => r, case none => tframe })
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
   derive altOn = tframe.frame != "" ? tframe.alt : match termSent { case some(r) => r.alt, case none => false }
   derive onPalette = top(nav).name == "palette"
@@ -552,7 +584,7 @@ component Regina
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
-  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}`
+  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}`
   // The keys the desktop runs (ready ones), by chord, for the global capture below.
   derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
   derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
@@ -666,12 +698,26 @@ component Regina
         confirmClose = sf.confirmClose
       if sf.present.includes("themeId")
         themeId = sf.themeId
+      if sf.present.includes("copyOnSelect")
+        copyOnSelect = sf.copyOnSelect
+      if sf.present.includes("clipboardWrite")
+        clipboardWrite = sf.clipboardWrite
+      if sf.present.includes("paneScrollbars")
+        paneScrollbars = sf.paneScrollbars
+      if sf.present.includes("minimumContrast")
+        minimumContrast = sf.minimumContrast
+      if sf.present.includes("paddingX")
+        paddingX = sf.paddingX
+      if sf.present.includes("paddingY")
+        paddingY = sf.paddingY
+      if sf.present.includes("cellWidth")
+        cellWidth = sf.cellWidth
       appliedRev = sf.rev
   task saveFile when desktop and appliedRev != "" and sig != savedSig key=sig
     after(250, saveFileNow)
   action saveFileNow
     savedSig = sig
-    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId)
+    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth)
 
   // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
   // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
@@ -727,6 +773,14 @@ component Regina
       copySelection()
     else if name == "terminal.paste" and termKey != ""
       send termSent = terminalMessage(termKey, "paste")
+    else if name == "terminal.search" and termKey != ""
+      openFind()
+    else if name == "terminal.select_all" and termKey != ""
+      send termSent = terminalMessage(termKey, "select-all")
+    else if name == "terminal.clear_selection" and termKey != ""
+      send termSent = terminalMessage(termKey, "clear-selection")
+    else if name == "terminal.adjust_selection" and termKey != ""
+      send termSent = terminalMessage(termKey, `adjust ${arg}`)
     else if name == "space.new"
       wsDo("space.new", wsHostNow, "", "", arg)
     else if name == "tab.new"
@@ -743,6 +797,12 @@ component Regina
       paneRun("split", arg)
     else if name == "pane.zoom" and termKey != ""
       paneRun("zoom", "")
+    else if name == "pane.rename" and termKey != "" and split
+      if arg != ""
+        paneRun("rename", arg)
+      else
+        aimPane(termKey, paneLay.panes.filter(p => p.key == termKey).map(p => p.name).join(""))
+        showModal("pane-rename")
     else if name == "pane.go" and termKey != ""
       paneRun("go", arg)
     else if name == "pane.focus" and termKey != ""
@@ -1167,6 +1227,18 @@ component Regina
     focus("term-input")
   action paneRun(op: string, arg: string)
     send paneEdited = paneDo(op, termKey, arg, demoMode)
+  // The title bar's menu acts on the pane it was opened on, not on the one with the keyboard.
+  action aimPane(key: string, name: string)
+    paneAim = key
+    paneDraft = name
+  action paneRunOn(op: string, arg: string)
+    send paneEdited = paneDo(op, paneAim, arg, demoMode)
+  action askPaneRename
+    showModal("pane-rename")
+  action editPaneDraft(v: string)
+    paneDraft = v
+  action paneRenameSave
+    paneRunOn("rename", paneDraft.trim())
   // A command answers the pane the keyboard moves to (a direction, the one before a closed pane).
   action afterPane
     if reply(paneEdited) != ""
@@ -1185,10 +1257,56 @@ component Regina
       onCanvas(t)
     else
       send paneSent = terminalMessage(key, t)
+  action openContextLink
+    send termSent = terminalMessage(termKey, "open-context")
+  action copyContextLink
+    send termSent = terminalMessage(termKey, "copy-link")
+    toast = "Copied"
+  action pasteClipboard
+    send termSent = terminalMessage(termKey, "paste")
   action afterPaneMsg
     let link = match paneSent { case some(r) => r.open, case none => "" }
     if link != ""
       openURL(link)
+  // ---- find in the terminal (desktop): the bar over the focused pane ----
+  // The query and flags stay with each terminal's session; opening the bar loads them back into the draft.
+  action openFind
+    findQuery = tf.findText
+    findCase = tf.findCase
+    findRegex = tf.findRegex
+    findWant = findWant + 1
+    send termSent = terminalMessage(termKey, "find-open")
+  task focusFind when findWant > 0 and tf.findOpen key=findWant
+    after(1, focusFindNow)
+  action focusFindNow
+    focus("find-input")
+  action findEdited(v: string)
+    findQuery = v
+    sendFind(v, findCase, findRegex)
+  action sendFind(v: string, c: bool, r: bool)
+    send termSent = terminalMessage(termKey, `find ${c ? "1" : "0"}${r ? "1" : "0"} ${v}`)
+  action toggleFindCase
+    let c = not findCase
+    findCase = c
+    sendFind(findQuery, c, findRegex)
+  action toggleFindRegex
+    let r = not findRegex
+    findRegex = r
+    sendFind(findQuery, findCase, r)
+  action findStep(back: bool)
+    send termSent = terminalMessage(termKey, back ? "find-prev" : "find-next")
+  action closeFind
+    findWant = 0
+    send termSent = terminalMessage(termKey, "find-close")
+    focus("term-input")
+  action findKey(k: string, e: KeyboardEvent)
+    if not e.isComposing
+      if k == "Enter"
+        preventDefault()
+        findStep(e.shiftKey)
+      else if k == "Escape"
+        preventDefault()
+        closeFind()
   // ---- terminal ----
   // The attachment is the data crate's (data/src/terminal.rs): the canvas
   // reports its size in its first message, and the session attaches at it.
@@ -1343,6 +1461,20 @@ component Regina
     reconnect = on
   action setConfirmClose(on: bool)
     confirmClose = on
+  action setCopyOnSelect(on: bool)
+    copyOnSelect = on
+  action setClipboardWrite(on: bool)
+    clipboardWrite = on
+  action setPaneScrollbars(on: bool)
+    paneScrollbars = on
+  action setContrast(v: string)
+    minimumContrast = match parseNumber(v) { case some(n) => max(1, min(21, n)), case none => minimumContrast }
+  action setPaddingX(v: string)
+    paddingX = match parseNumber(v) { case some(n) => max(0, min(64, round(n))), case none => paddingX }
+  action setPaddingY(v: string)
+    paddingY = match parseNumber(v) { case some(n) => max(0, min(64, round(n))), case none => paddingY }
+  action setCellWidth(v: string)
+    cellWidth = match parseNumber(v) { case some(n) => max(0.8, min(2, n)), case none => cellWidth }
   action exportDiagnostics
     send exported = exportDiagnostics(about.version, demoMode)
   action afterExport
@@ -1489,6 +1621,21 @@ component Regina
                         text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
                 button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
                   image "symbol:add" color="-exact-secondary-label"
+            // Find in the terminal (desktop): over the focused pane, its matches drawn by the terminal itself.
+            if desktop and tf.findOpen
+              row gap=6 align-items="center" padding="4px 12px 8px" role="search" aria-label="Find in terminal" testId="find-bar"
+                input id="find-input" type="search" value=findQuery input=findEdited key=findKey placeholder="Find in terminal" aria-label="Find in terminal" flex=1 min-width=0 max-width=420 testId="find-input"
+                text (tf.findError != "" ? "Invalid pattern" : (findQuery == "" ? "" : (tf.findTotal == 0 ? "No matches" : `${tf.findIndex} of ${tf.findTotal}`))) role="status" font="-exact-footnote" color="-exact-secondary-label" flex-shrink=0 testId="find-count"
+                button press=toggleFindCase aria-label="Match Case" aria-pressed=findCase appearance="none" padding="4px 8px" border-radius=8 flex-shrink=0 background-color=(findCase ? "AccentColor" : "-exact-tertiary-fill") testId="find-case"
+                  text "Aa" font="-exact-footnote" font-weight=600 color=(findCase ? "ink.on-tile" : "-exact-label")
+                button press=toggleFindRegex aria-label="Regular Expression" aria-pressed=findRegex appearance="none" padding="4px 8px" border-radius=8 flex-shrink=0 background-color=(findRegex ? "AccentColor" : "-exact-tertiary-fill") testId="find-regex"
+                  text ".*" font="-exact-footnote" font-weight=600 color=(findRegex ? "ink.on-tile" : "-exact-label")
+                button press=findStep(true) aria-label="Previous Match" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" background-color="-exact-tertiary-fill" testId="find-prev"
+                  image "symbol:icon.key-up" color="-exact-label"
+                button press=findStep(false) aria-label="Next Match" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" background-color="-exact-tertiary-fill" testId="find-next"
+                  image "symbol:icon.key-down" color="-exact-label"
+                button press=closeFind aria-label="Close Find" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="find-close"
+                  image "symbol:close" color="-exact-secondary-label"
             if not term.exists and term.offline != ""
               column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty"
                 image "symbol:icon.offline" font-size=36 color="-exact-secondary-label"
@@ -1509,13 +1656,17 @@ component Regina
                   for p in paneLay.panes key=p.key
                     if not paneLay.zoomed or p.key == termKey
                       column position="absolute" display="flex" box-sizing="border-box" left=(paneLay.zoomed ? "0%" : p.left) top=(paneLay.zoomed ? "0%" : p.top) width=(paneLay.zoomed ? "100%" : p.width) height=(paneLay.zoomed ? "100%" : p.height) border-width=1 border-style="solid" border-color=(p.key == termKey ? "AccentColor" : "-exact-separator") background-color=term.background pointerdown=focusPane(p.key) testId=`pane-${p.key}`
+                        // The title bar: the pane's own name, else what its terminal is called, with its program's icon.
+                        row gap=6 align-items="center" padding="0 8px" height=24 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
+                          SessionIcon(icon=p.icon, tile=p.tile, size=14)
+                          text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
+                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars)
                   if not paneLay.zoomed
                     for d in paneLay.dividers key=d.id
                       view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
               else
-                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic)
+                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -1842,7 +1993,7 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false)
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false)
                 section
                   header
                     text "Dark"
@@ -1892,6 +2043,38 @@ component Regina
                   row
                     text "Bell Haptic"
                     input type="checkbox" switch checked=bellHaptic change=setBell aria-label="Bell Haptic" testId="set-bell"
+                if desktop
+                  section
+                    header
+                      text "Selection and Clipboard"
+                    row
+                      text "Copy on Select"
+                      input type="checkbox" switch checked=copyOnSelect change=setCopyOnSelect aria-label="Copy on Select" testId="set-copy-on-select"
+                    row
+                      text "Programs May Copy Text"
+                      input type="checkbox" switch checked=clipboardWrite change=setClipboardWrite aria-label="Programs May Copy Text" testId="set-clipboard-write"
+                    footer
+                      text "Copy on Select puts a mouse selection on the clipboard when you let go. Programs May Copy Text lets a program (over SSH too) put text there with OSC 52."
+                  section
+                    header
+                      text "Screen"
+                    row
+                      text "Scrollbar"
+                      input type="checkbox" switch checked=paneScrollbars change=setPaneScrollbars aria-label="Scrollbar" testId="set-scrollbars"
+                    row
+                      text "Padding Sides"
+                      input type="number" value=`${paddingX}` change=setPaddingX min=0 max=64 step=1 aria-label="Padding Sides" testId="set-padding-x"
+                    row
+                      text "Padding Top and Bottom"
+                      input type="number" value=`${paddingY}` change=setPaddingY min=0 max=64 step=1 aria-label="Padding Top and Bottom" testId="set-padding-y"
+                    row
+                      text "Minimum Contrast"
+                      input type="number" value=`${minimumContrast}` change=setContrast min=1 max=21 step=0.5 aria-label="Minimum Contrast" testId="set-contrast"
+                    row
+                      text "Cell Width"
+                      input type="number" value=`${cellWidth}` change=setCellWidth min=0.8 max=2 step=0.1 aria-label="Cell Width" testId="set-cell-width"
+                    footer
+                      text "Minimum Contrast moves text colours until they reach that ratio (1 leaves them as the program drew them). Cell Width stretches or narrows each cell around the font's own."
                 section
                   header
                     text "Echo Prediction"
@@ -2130,6 +2313,64 @@ component Regina
         button press=askWsClose destructive=true popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-close"
           image "symbol:close"
           text (wsTab != "" ? "Close Tab" : "Close Session")
+      // The terminal's context menu (a secondary click): what is under the pointer first, then the pane.
+      column id="term-ctx" popover="auto" role="menu" aria-label="Terminal"
+        if tf.ctxLink != ""
+          button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-link"
+            image "symbol:open-app"
+            text "Open Link"
+          button press=copyContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy-link"
+            image "symbol:copy"
+            text "Copy Link"
+          hr
+        if tframe.selection != ""
+          button press=copySelection popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy"
+            image "symbol:copy"
+            text "Copy"
+        button press=pasteClipboard popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste"
+          image "symbol:add"
+          text "Paste"
+        button press=runCommand("terminal.select_all", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-select-all"
+          image "symbol:list"
+          text "Select All"
+        button press=runCommand("terminal.search", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-find"
+          image "symbol:search"
+          text "Find…"
+        if desktop
+          hr
+          button press=paneRun("split", "right") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-split-right"
+            image "symbol:icon.key-right"
+            text "Split Right"
+          button press=paneRun("split", "down") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-split-down"
+            image "symbol:icon.key-down"
+            text "Split Down"
+          if split
+            button press=paneRun("zoom", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-zoom"
+              image "symbol:icon.updown"
+              text (paneLay.zoomed ? "Show All Panes" : "Zoom Pane")
+            button press=runCommand("pane.rename", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-rename-pane"
+              image "symbol:pencil"
+              text "Rename Pane"
+          button press=askClose(termKey, term.title) destructive=true popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-close"
+            image "symbol:close"
+            text (split ? "Close Pane" : "Close Session")
+      column id="pane-menu" popover="auto" role="menu" aria-label="Pane"
+        button press=askPaneRename popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-rename"
+          image "symbol:pencil"
+          text "Rename Pane"
+        button press=paneRunOn("split", "right") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-split-right"
+          image "symbol:icon.key-right"
+          text "Split Right"
+        button press=paneRunOn("split", "down") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-split-down"
+          image "symbol:icon.key-down"
+          text "Split Down"
+        button press=paneRunOn("zoom", "") popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-zoom"
+          image "symbol:icon.updown"
+          text (paneLay.zoomed ? "Show All Panes" : "Zoom Pane")
+        hr
+        button press=askClose(paneAim, "Pane") destructive=true popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-close"
+          image "symbol:close"
+          text "Close Pane"
       column id="terminal-menu" popover="auto" role="menu"
         button press=askRename(termKey, term.title) popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-rename"
           image "symbol:pencil"
@@ -2211,6 +2452,12 @@ component Regina
         button press=wsRenameSave commandfor="ws-rename" command="close" testId="ws-rename-save"
           text "Rename"
         button commandfor="ws-rename" command="close" testId="ws-rename-cancel"
+          text "Cancel"
+      dialog id="pane-rename" role="alertdialog" aria-label="Rename Pane" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+        input value=paneDraft input=editPaneDraft aria-label="Name" placeholder="Name (empty: unnamed)" autofocus=true width="18rem" max-width="100%" testId="pane-rename-field"
+        button press=paneRenameSave commandfor="pane-rename" command="close" testId="pane-rename-save"
+          text "Rename"
+        button commandfor="pane-rename" command="close" testId="pane-rename-cancel"
           text "Cancel"
       dialog id="ws-close" role="alertdialog" aria-label=(wsTab != "" or wsKey != "" ? `Close ${wsName}?` : `Close the space ${wsName}?`)
         text (wsTab != "" or wsKey != "" ? "Its programs are ended on the host." : "Every tab in it is closed and its programs are ended on the host.") testId="ws-close-message"

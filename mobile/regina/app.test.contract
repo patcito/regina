@@ -952,3 +952,187 @@ test "dragging the border between two panes moves it and the panes follow"
   clock data
   // Dragged back past the start, the first pane is the narrower one.
   expect layout "pane-demostudio~1" width <= layout "pane-demostudio~100" width
+
+test "Ctrl+Shift+F opens find over the terminal, which counts the matches, steps through them and closes with Escape"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "find-bar"
+  type "terminal-input" key "Control+Shift+F"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "find-bar"
+  expect tree has "find-input"
+  type "find-input" "PAYMENT"
+  clock settle
+  clock +1000
+  clock data
+  expect state findQuery == "PAYMENT"
+  // The match case does not matter until it is asked to: the first match at or after the top of the view.
+  expect text "find-count" == "1 of 3"
+  type "find-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "2 of 3"
+  type "find-input" key "Shift+Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "1 of 3"
+  type "find-input" key "Shift+Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "3 of 3"
+  // Case and regex are toggles, and a pattern that does not parse is said.
+  tap "find-case"
+  clock settle
+  clock +1000
+  clock data
+  expect state findCase == true
+  expect text "find-count" == "No matches"
+  tap "find-regex"
+  type "find-input" "pay("
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "Invalid pattern"
+  // Escape closes the bar and gives the terminal its keyboard back; opening again finds the query again.
+  type "find-input" key "Escape"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "find-bar"
+  type "terminal-input" key "Control+Shift+F"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "find-bar"
+  expect state findQuery == "pay("
+
+test "the palette lists Find and the selection commands"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  type "app" key "Control+Shift+P"
+  clock settle
+  clock data
+  expect tree has "cmd-terminal.search"
+  expect text "cmd-keys-terminal.search" == "Ctrl+Shift+F"
+  expect tree has "cmd-terminal.select_all"
+  expect tree has "cmd-terminal.adjust_selection:page_down"
+  expect tree has "cmd-pane.rename"
+
+test "a pane's title bar names it, Rename Pane changes the name and an empty name gives the terminal's own back"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  // One pane has no title bar; two have one each, with the terminal's own name.
+  expect tree missing "pane-title-demostudio~1"
+  type "terminal-input" key "Control+Shift+O"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "pane-title-demostudio~1"
+  expect tree has "pane-title-demostudio~100"
+  expect text "pane-name-demostudio~1" == "Claude Code"
+  // The title bar's own menu renames the pane it was opened on.
+  tap "pane-title-demostudio~1" contextmenu
+  clock settle
+  tap "pmenu-rename"
+  clock settle
+  expect tree has "pane-rename-field"
+  type "pane-rename-field" "build server"
+  tap "pane-rename-save"
+  clock settle
+  clock +1000
+  clock data
+  expect text "pane-name-demostudio~1" == "build server"
+  expect text "pane-name-demostudio~100" == "Shell"
+  // An empty name is unnamed again.
+  tap "pane-title-demostudio~1" contextmenu
+  clock settle
+  tap "pmenu-rename"
+  clock settle
+  type "pane-rename-field" ""
+  tap "pane-rename-save"
+  clock settle
+  clock +1000
+  clock data
+  expect text "pane-name-demostudio~1" == "Claude Code"
+
+test "a secondary click on a terminal opens its menu, whose Find opens the bar and whose Split makes a pane"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  tap "canvas-demostudio~1" contextmenu
+  clock settle
+  expect tree has "ctx-paste"
+  expect tree has "ctx-select-all"
+  expect tree has "ctx-find"
+  expect tree has "ctx-split-right"
+  tap "ctx-find"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "find-bar"
+  tap "canvas-demostudio~1" contextmenu
+  clock settle
+  tap "ctx-split-right"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "pane-area"
+
+test "Settings > Terminal has the selection, clipboard and screen settings, which are kept and found by search"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-terminal"
+  clock settle
+  expect tree has "set-copy-on-select"
+  expect tree has "set-clipboard-write"
+  expect tree has "set-scrollbars"
+  expect state copyOnSelect == true
+  expect state paneScrollbars == true
+  tap "set-copy-on-select"
+  clock settle
+  expect state copyOnSelect == false
+  // A number field commits when it loses the focus: the next one's typing does.
+  type "set-padding-x" "12"
+  type "set-contrast" "99"
+  type "set-cell-width" "1.4"
+  tap "set-scrollbars"
+  clock settle
+  expect state paddingX == 12
+  expect state minimumContrast == 21
+  expect state cellWidth == 1.4
+  expect state paneScrollbars == false

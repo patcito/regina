@@ -51,6 +51,40 @@ mod ffi {
     pub const OPT_WRITE_PTY: i32 = 1;
     pub const OPT_XTVERSION: i32 = 4;
     pub const OPT_TITLE_CHANGED: i32 = 5;
+    pub const OPT_CLIPBOARD_WRITE: i32 = 26;
+    pub const OPT_CLIPBOARD_WRITE_MAX_BYTES: i32 = 39;
+    pub const CLIPBOARD_STANDARD: i32 = 0;
+    pub const CLIPBOARD_PRIMARY: i32 = 2;
+    pub const CLIPBOARD_WRITE_SUCCESS: i32 = 0;
+
+    /// `GhosttyClipboardContent`: one MIME representation of a clipboard write.
+    #[repr(C)]
+    pub struct ClipboardContent {
+        pub mime: Str,
+        pub data: Str,
+    }
+
+    /// `GhosttyClipboardWriteReply`.
+    #[repr(C)]
+    pub struct ClipboardWriteReply {
+        pub size: usize,
+        pub result: i32,
+        pub remember: bool,
+    }
+
+    /// `GhosttyClipboardWrite`: a program's clipboard write (OSC 52, OSC 1337 Copy, OSC 5522).
+    #[repr(C)]
+    pub struct ClipboardWrite {
+        pub size: usize,
+        pub location: i32,
+        pub contents: *const ClipboardContent,
+        pub contents_len: usize,
+        pub name: Str,
+        pub granted: bool,
+        pub can_remember: bool,
+        pub ctx: *const c_void,
+        pub reply: Option<unsafe extern "C" fn(*const ClipboardWrite, *const ClipboardWriteReply)>,
+    }
     pub const OPT_PROGRAM_STATUS: i32 = 46;
     pub const OPT_SIZE: i32 = 6;
     pub const OPT_COLOR_SCHEME: i32 = 7;
@@ -348,7 +382,12 @@ pub struct StatusReport {
 }
 
 /// What the terminal answers on the program's behalf, set by the core.
+/// The most a program may put on the clipboard in one write.
+pub const MAX_CLIPBOARD_BYTES: usize = 1 << 20;
+
 struct Hooks {
+    /// The last write to the standard clipboard and to the primary selection since they were taken (OSC 52).
+    clipboard: [Option<String>; 2],
     responses: Vec<u8>,
     statuses: Vec<StatusReport>,
     title_changed: bool,
@@ -424,6 +463,50 @@ extern "C" fn on_program_status(_: ffi::Terminal, ud: *mut c_void, r: *const ffi
     });
 }
 
+/// A program's clipboard write: plain text to the standard clipboard (or, on Linux, the primary selection),
+/// the last one of each kept until [`Terminal::take_clipboard`]; any other kind is refused.
+extern "C" fn on_clipboard_write(_t: ffi::Terminal, ud: *mut c_void, request: *const ffi::ClipboardWrite) {
+    let hooks = unsafe { &mut *ud.cast::<Hooks>() };
+    let request = unsafe { &*request };
+    if request.size < std::mem::size_of::<ffi::ClipboardWrite>() {
+        return;
+    }
+    let slot = match request.location {
+        ffi::CLIPBOARD_STANDARD => 0,
+        ffi::CLIPBOARD_PRIMARY if cfg!(target_os = "linux") => 1,
+        _ => return,
+    };
+    let text = if request.contents_len == 0 {
+        ""
+    } else {
+        if request.contents_len != 1 || request.contents.is_null() {
+            return;
+        }
+        let content = unsafe { &*request.contents };
+        if content.mime.ptr.is_null() || content.data.len > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        let mime = unsafe { std::slice::from_raw_parts(content.mime.ptr, content.mime.len) };
+        if mime != b"text/plain" {
+            return;
+        }
+        let bytes = if content.data.len == 0 {
+            &[][..]
+        } else if content.data.ptr.is_null() {
+            return;
+        } else {
+            unsafe { std::slice::from_raw_parts(content.data.ptr, content.data.len) }
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else { return };
+        text
+    };
+    hooks.clipboard[slot] = Some(text.to_owned());
+    if let Some(reply) = request.reply {
+        let result = ffi::ClipboardWriteReply { size: std::mem::size_of::<ffi::ClipboardWriteReply>(), result: ffi::CLIPBOARD_WRITE_SUCCESS, remember: false };
+        unsafe { reply(request, &result) };
+    }
+}
+
 extern "C" fn on_title_changed(_: ffi::Terminal, ud: *mut c_void) {
     unsafe { (*ud.cast::<Hooks>()).title_changed = true };
 }
@@ -478,6 +561,7 @@ impl Terminal {
 
     fn wrap(raw: ffi::Terminal, scrollback_bytes: usize) -> Terminal {
         let hooks = Box::new(Hooks {
+            clipboard: [None, None],
             responses: Vec::new(),
             statuses: Vec::new(),
             title_changed: false,
@@ -503,6 +587,9 @@ impl Terminal {
             set(ffi::OPT_DEVICE_ATTRIBUTES, on_device_attributes as *const c_void);
             set(ffi::OPT_PROGRAM_STATUS, on_program_status as *const c_void);
             set(ffi::OPT_TITLE_CHANGED, on_title_changed as *const c_void);
+            set(ffi::OPT_CLIPBOARD_WRITE, on_clipboard_write as *const c_void);
+            let max = MAX_CLIPBOARD_BYTES;
+            set(ffi::OPT_CLIPBOARD_WRITE_MAX_BYTES, (&raw const max).cast());
         }
         let mut term = term;
         term.set_display(Some(DEFAULT_FG), Some(DEFAULT_BG), Some(DEFAULT_FG), None);
@@ -548,6 +635,12 @@ impl Terminal {
     /// OSC 7501 reports received since the last call, in order.
     pub fn take_status_reports(&mut self) -> Vec<StatusReport> {
         std::mem::take(&mut self.hooks.statuses)
+    }
+
+    /// The text programs wrote to the clipboard (OSC 52) since the last call: the last write to the standard
+    /// clipboard, then the last to the primary selection.
+    pub fn take_clipboard(&mut self) -> [Option<String>; 2] {
+        std::mem::take(&mut self.hooks.clipboard)
     }
 
     /// Whether the title changed since the last call.

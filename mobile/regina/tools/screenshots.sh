@@ -70,4 +70,11 @@ drive_desktop spaces-new 1100x720 "tap row-demostudio~1" "clock settle" "clock +
 drive_desktop panes-1 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data"
 drive_desktop panes-2 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 drive_desktop panes-4 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+E" "clock settle" "clock +1000" "clock data" "type terminal-input key Alt+h" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+E" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
+# Find in the terminal (Ctrl+Shift+F): the bar over the terminal, its count, stepped to a match.
+drive_desktop find 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+F" "clock settle" "type find-input payment" "clock settle" "clock +1000" "clock data" "type find-input key Enter" "clock settle" "clock +1000" "clock data"
+# The terminal's context menu (a secondary click), the title bars of two panes with one named, and the pane rename dialog.
+drive_desktop context-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap canvas-demostudio~1 contextmenu" "clock settle"
+drive_desktop pane-titles 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~1 contextmenu" "clock settle" "tap pmenu-rename" "clock settle" "type pane-rename-field build server" "tap pane-rename-save" "clock settle" "clock +1000" "clock data"
+drive_desktop pane-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~1 contextmenu" "clock settle"
+drive_desktop terminal-settings-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-terminal" "clock settle"
 ls "$OUT" | wc -l

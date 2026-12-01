@@ -65,6 +65,11 @@ impl Selection {
         Selection { anchor: span, head: at, unit, placing: true }
     }
 
+    /// The moving end.
+    pub fn head(&self) -> Point {
+        self.head
+    }
+
     /// Rows were put in above the scrollback: the text moved down by `rows`.
     pub fn shift(&mut self, rows: u64) {
         self.anchor.0.row += rows;
@@ -201,7 +206,7 @@ fn expand(rows: &dyn Rows, at: Point, unit: SelectUnit) -> (Point, Point) {
 }
 
 /// Whether a cell's text is a double-width character (its tail follows).
-fn is_wide_lead(s: &str) -> bool {
+pub(crate) fn is_wide_lead(s: &str) -> bool {
     s.chars().next().is_some_and(|c| {
         let c = c as u32;
         (0x1100..=0x115F).contains(&c)

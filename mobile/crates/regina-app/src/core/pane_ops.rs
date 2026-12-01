@@ -23,6 +23,12 @@ pub struct PanePlace {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// The name the person gave the pane (`pane.rename`), or `""`.
+    pub name: String,
+    /// What the terminal is called when the pane has no name of its own.
+    pub label: String,
+    /// The program the terminal runs, for the title bar's icon.
+    pub app: AppKind,
 }
 
 /// A border between two panes the person can drag: a thin line in the unit square.
@@ -93,6 +99,7 @@ impl AppCore {
         let all = panes::panes(&root);
         let zoomed = all.len() > 1 && self.zoomed.contains(&Self::zoom_id(&key.host, &tab.id));
         let layout = panes::layout(&root, None);
+        let terminals: Vec<crate::model::Terminal> = self.backend().workspaces(&key.host).into_iter().flat_map(|w| w.terminals).collect();
         let to_key = |t: &str| TerminalKey::new(key.host.as_str(), t).encode();
         let view = PaneLayoutView {
             host: key.host.clone(),
@@ -103,13 +110,19 @@ impl AppCore {
             panes: layout
                 .leaves
                 .iter()
-                .map(|l| PanePlace {
-                    key: to_key(&l.terminal),
-                    pane: l.pane.clone(),
-                    x: l.rect.x,
-                    y: l.rect.y,
-                    w: l.rect.w,
-                    h: l.rect.h,
+                .map(|l| {
+                    let terminal = terminals.iter().find(|t| t.id == l.terminal);
+                    PanePlace {
+                        key: to_key(&l.terminal),
+                        pane: l.pane.clone(),
+                        x: l.rect.x,
+                        y: l.rect.y,
+                        w: l.rect.w,
+                        h: l.rect.h,
+                        name: panes::title_of(&root, &l.pane),
+                        label: terminal.map(|t| t.display_title()).unwrap_or_default(),
+                        app: terminal.map(|t| t.app()).unwrap_or(AppKind::Generic),
+                    }
                 })
                 .collect(),
             dividers: layout
@@ -192,6 +205,10 @@ impl AppCore {
                 edit(self, vec![LayoutOp::SwapPanes { space, tab: tab.id.clone(), a: me, b: other, a_first }])?;
                 Ok(String::new())
             }
+            "rename" => {
+                edit(self, vec![LayoutOp::TitlePane { space, tab: tab.id.clone(), pane: me, title: arg.to_string() }])?;
+                Ok(String::new())
+            }
             "zoom" => {
                 let id = Self::zoom_id(&key.host, &tab.id);
                 if !self.zoomed.remove(&id) && all.len() > 1 {
@@ -254,6 +271,27 @@ mod tests {
 
     fn keys_in_order(a: &AppCore, key: &str) -> Vec<String> {
         a.pane_layout(key).keys
+    }
+
+    #[test]
+    fn a_pane_is_renamed_and_its_title_bar_has_the_name_or_the_terminals_own() {
+        let mut a = demo_app();
+        let first = one_tab(&mut a);
+        a.pane_do("split", &first, "right").unwrap();
+        settle(&mut a, 10_000.0);
+        let before = a.pane_layout(&first);
+        assert!(before.panes.iter().all(|p| p.name.is_empty() && !p.label.is_empty()), "unnamed: the terminal's own label");
+        let label = before.panes[0].label.clone();
+        a.pane_do("rename", &first, "  build  ").unwrap();
+        settle(&mut a, 11_000.0);
+        let named = a.pane_layout(&first);
+        assert_eq!(named.panes[0].name, "build", "trimmed, on the pane asked");
+        assert_eq!(named.panes[0].label, label, "the terminal keeps its own name");
+        assert_eq!(named.panes[1].name, "");
+        // It is the document's: the tab seen again has it, and an empty name clears it.
+        a.pane_do("rename", &first, "").unwrap();
+        settle(&mut a, 12_000.0);
+        assert_eq!(a.pane_layout(&first).panes[0].name, "");
     }
 
     #[test]

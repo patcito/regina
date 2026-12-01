@@ -98,6 +98,13 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
                 reconnect: flag(args, 10),
                 confirm_close: flag(args, 11),
                 theme_id: text(args, 12),
+                copy_on_select: flag(args, 13),
+                clipboard_write: flag(args, 14),
+                pane_scrollbars: flag(args, 15),
+                minimum_contrast: number(args, 16),
+                padding_x: number(args, 17),
+                padding_y: number(args, 18),
+                cell_width: number(args, 19),
             };
             if !settings_on() {
                 return Some(Ok(reply(true, "")));
@@ -145,6 +152,13 @@ fn file_settings(l: &settings_file::Loaded, dir: String) -> Value {
         reconnect: p.reconnect,
         confirm_close: p.confirm_close,
         theme_id: p.theme_id.clone(),
+        copy_on_select: p.copy_on_select,
+        clipboard_write: p.clipboard_write,
+        pane_scrollbars: p.pane_scrollbars,
+        minimum_contrast: p.minimum_contrast,
+        padding_x: p.padding_x,
+        padding_y: p.padding_y,
+        cell_width: p.cell_width,
     }
     .to_value()
 }
@@ -329,6 +343,7 @@ fn argument_rows(name: &str) -> Option<&'static [&'static str]> {
         "pane.split" => Some(&["right", "down"]),
         "pane.go" => Some(&["left", "right", "up", "down", "next", "prev"]),
         "pane.swap" | "pane.resize" => Some(&["left", "right", "up", "down"]),
+        "terminal.adjust_selection" => Some(&["left", "right", "up", "down", "page_up", "page_down", "home", "end", "line_start", "line_end"]),
         _ => None,
     }
 }

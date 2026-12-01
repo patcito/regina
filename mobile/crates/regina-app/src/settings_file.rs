@@ -65,6 +65,19 @@ pub struct Prefs {
     pub reconnect: bool,
     pub confirm_close: bool,
     pub theme_id: String,
+    /// A mouse selection is copied to the clipboard when the button is released.
+    pub copy_on_select: bool,
+    /// A program (OSC 52) may put text on the clipboard.
+    pub clipboard_write: bool,
+    /// A scroll position thumb at a pane's right edge while the scrollback is not all in view.
+    pub pane_scrollbars: bool,
+    /// Terminal text is moved to this contrast ratio against its background (1: as the program drew it).
+    pub minimum_contrast: f64,
+    /// The space between a terminal's edge and its text, in points: the sides, then top and bottom.
+    pub padding_x: f64,
+    pub padding_y: f64,
+    /// The cell is this many times as wide as the font's advance.
+    pub cell_width: f64,
 }
 
 impl Default for Prefs {
@@ -84,6 +97,13 @@ impl Default for Prefs {
             reconnect: true,
             confirm_close: true,
             theme_id: crate::themes::DEFAULT.into(),
+            copy_on_select: true,
+            clipboard_write: true,
+            pane_scrollbars: true,
+            minimum_contrast: 1.0,
+            padding_x: 4.0,
+            padding_y: 4.0,
+            cell_width: 1.0,
         }
     }
 }
@@ -104,7 +124,22 @@ pub const KEYS: &[(&str, &str)] = &[
     ("reconnect", "reconnect"),
     ("confirm_close", "confirm_close"),
     ("theme_id", "regina_theme"),
+    ("copy_on_select", "copy_on_select"),
+    ("clipboard_write", "clipboard_write"),
+    ("pane_scrollbars", "pane_scrollbars"),
+    ("minimum_contrast", "minimum_contrast"),
+    // The old app's `terminal_padding` is one key holding [x, y].
+    ("padding_x", "terminal_padding"),
+    ("padding_y", "terminal_padding"),
+    ("cell_width", "terminal_cell_width"),
 ];
+
+/// The padding bounds, points.
+pub const PADDING: (f64, f64) = (0.0, 64.0);
+/// The contrast ratio bounds (1: off).
+pub const CONTRAST: (f64, f64) = (1.0, 21.0);
+/// The cell width multiplier bounds.
+pub const CELL_WIDTH: (f64, f64) = (0.8, 2.0);
 
 /// What one load found: the preferences, which of them the file set, the
 /// file's revision, and why it cannot be used (empty when it can).
@@ -158,6 +193,19 @@ pub fn load(dir: &Path) -> Loaded {
         }
     }
     out
+}
+
+/// A colour the file overrides by name (`"colors": {"selection": "#264f78"}`, as the old app's
+/// `colors` map), as red, green, blue. `None` when the file has none, or not a `#rrggbb` one.
+pub fn color_override(dir: &Path, name: &str) -> Option<(u8, u8, u8)> {
+    let text = std::fs::read_to_string(path(dir)).ok()?;
+    let object = serde_json::from_str::<Value>(&text).ok()?;
+    let hex = object.get("colors")?.get(name)?.as_str()?.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let part = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some((part(0)?, part(2)?, part(4)?))
 }
 
 /// Writes `prefs` into settings.json in `dir`, changing only what differs from
@@ -270,8 +318,23 @@ fn decode(field: &str, value: &Value) -> Option<Val> {
             let id = value.as_str()?;
             (crate::themes::by_id(id).id == id).then(|| Val::Text(id.to_string()))
         }
-        "cursor_blink" | "echo_prediction" | "prediction_underline" | "notify" | "reconnect" | "confirm_close" => {
-            value.as_bool().map(Val::Flag)
+        "cursor_blink" | "echo_prediction" | "prediction_underline" | "notify" | "reconnect" | "confirm_close" | "copy_on_select"
+        | "clipboard_write" | "pane_scrollbars" => value.as_bool().map(Val::Flag),
+        "minimum_contrast" => {
+            let n = value.as_f64().filter(|n| n.is_finite())?;
+            Some(Val::Num(n.clamp(CONTRAST.0, CONTRAST.1)))
+        }
+        "cell_width" => {
+            let n = value.as_f64().filter(|n| n.is_finite())?;
+            Some(Val::Num(n.clamp(CELL_WIDTH.0, CELL_WIDTH.1)))
+        }
+        // A number (all four sides) or [x, y].
+        "padding_x" | "padding_y" => {
+            let n = match value {
+                Value::Array(pair) => pair.get(usize::from(field == "padding_y"))?.as_f64()?,
+                other => other.as_f64()?,
+            };
+            n.is_finite().then(|| Val::Num(n.clamp(PADDING.0, PADDING.1)))
         }
         _ => None,
     }
@@ -293,6 +356,13 @@ fn pref_val(prefs: &Prefs, field: &str) -> Val {
         "reconnect" => Val::Flag(prefs.reconnect),
         "confirm_close" => Val::Flag(prefs.confirm_close),
         "theme_id" => Val::Text(prefs.theme_id.clone()),
+        "copy_on_select" => Val::Flag(prefs.copy_on_select),
+        "clipboard_write" => Val::Flag(prefs.clipboard_write),
+        "pane_scrollbars" => Val::Flag(prefs.pane_scrollbars),
+        "minimum_contrast" => Val::Num(prefs.minimum_contrast),
+        "padding_x" => Val::Num(prefs.padding_x),
+        "padding_y" => Val::Num(prefs.padding_y),
+        "cell_width" => Val::Num(prefs.cell_width),
         _ => Val::Flag(false),
     }
 }
@@ -313,6 +383,13 @@ fn assign(prefs: &mut Prefs, field: &str, value: &Val) {
         ("reconnect", Val::Flag(b)) => prefs.reconnect = *b,
         ("confirm_close", Val::Flag(b)) => prefs.confirm_close = *b,
         ("theme_id", Val::Text(s)) => prefs.theme_id = s.clone(),
+        ("copy_on_select", Val::Flag(b)) => prefs.copy_on_select = *b,
+        ("clipboard_write", Val::Flag(b)) => prefs.clipboard_write = *b,
+        ("pane_scrollbars", Val::Flag(b)) => prefs.pane_scrollbars = *b,
+        ("minimum_contrast", Val::Num(n)) => prefs.minimum_contrast = *n,
+        ("padding_x", Val::Num(n)) => prefs.padding_x = *n,
+        ("padding_y", Val::Num(n)) => prefs.padding_y = *n,
+        ("cell_width", Val::Num(n)) => prefs.cell_width = *n,
         _ => {}
     }
 }
@@ -340,6 +417,12 @@ fn encode(prefs: &Prefs, field: &str) -> Value {
         "reconnect" => Value::from(prefs.reconnect),
         "confirm_close" => Value::from(prefs.confirm_close),
         "theme_id" => Value::from(prefs.theme_id.as_str()),
+        "copy_on_select" => Value::from(prefs.copy_on_select),
+        "clipboard_write" => Value::from(prefs.clipboard_write),
+        "pane_scrollbars" => Value::from(prefs.pane_scrollbars),
+        "minimum_contrast" => number(prefs.minimum_contrast),
+        "padding_x" | "padding_y" => Value::Array(vec![number(prefs.padding_x), number(prefs.padding_y)]),
+        "cell_width" => number(prefs.cell_width),
         _ => Value::Null,
     }
 }
@@ -471,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_name_the_thirteen_fields_in_order() {
+    fn keys_name_the_fields_in_order() {
         let fields: Vec<&str> = KEYS.iter().map(|(field, _)| *field).collect();
         assert_eq!(
             fields,
@@ -489,8 +572,17 @@ mod tests {
                 "reconnect",
                 "confirm_close",
                 "theme_id",
+                "copy_on_select",
+                "clipboard_write",
+                "pane_scrollbars",
+                "minimum_contrast",
+                "padding_x",
+                "padding_y",
+                "cell_width",
             ]
         );
+        assert_eq!(KEYS[17].1, "terminal_padding");
+        assert_eq!(KEYS[19].1, "terminal_cell_width");
         assert_eq!(KEYS[0].1, "font");
         assert_eq!(KEYS[4].1, "scrollback_lines");
         assert_eq!(KEYS[6].1, "echo_prediction_underline");
@@ -648,7 +740,8 @@ mod tests {
 }"##;
         dir.write(before);
         let old: Value = serde_json::from_str(before).unwrap();
-        let prefs = Prefs { font_size: 17.0, cursor_blink: false, ..Prefs::default() };
+        // copy_on_select is the app's own now: the file says false, so false it stays.
+        let prefs = Prefs { font_size: 17.0, cursor_blink: false, copy_on_select: false, ..Prefs::default() };
         assert_eq!(save(&dir.0, &prefs), Ok(true));
         let after = dir.json();
         for key in ["zoom", "theme", "colors", "sounds", "core", "copy_on_select", "telemetry"] {
@@ -659,6 +752,40 @@ mod tests {
         assert_eq!(after.as_object().unwrap().len(), old.as_object().unwrap().len() + 1);
         assert!(dir.text().ends_with('\n'));
         assert_eq!(load(&dir.0).prefs, prefs);
+    }
+
+    #[test]
+    fn the_terminal_behaviour_keys_load_clamp_and_save_as_the_old_app_wrote_them() {
+        let dir = TempDir::new("behaviour");
+        // The old app's names: a padding of [x, y], contrast and cell width as numbers.
+        dir.write(r#"{"copy_on_select": false, "clipboard_write": false, "pane_scrollbars": false,
+            "minimum_contrast": 40, "terminal_padding": [10, 6], "terminal_cell_width": 0.1, "zoom": 1.2}"#);
+        let loaded = load(&dir.0);
+        let p = &loaded.prefs;
+        assert!(!p.copy_on_select && !p.clipboard_write && !p.pane_scrollbars);
+        assert_eq!((p.minimum_contrast, p.padding_x, p.padding_y, p.cell_width), (21.0, 10.0, 6.0, 0.8), "numbers are clamped");
+        assert_eq!(loaded.present.len(), 7);
+        // A lone number is every side; the wrong type is as good as absent.
+        dir.write(r#"{"terminal_padding": 12, "minimum_contrast": "high", "copy_on_select": "yes"}"#);
+        let p = load(&dir.0).prefs;
+        assert_eq!((p.padding_x, p.padding_y, p.minimum_contrast, p.copy_on_select), (12.0, 12.0, 1.0, true));
+        // Saving a padding writes the old app's [x, y] and keeps the rest of the file.
+        let prefs = Prefs { padding_x: 8.0, padding_y: 2.0, minimum_contrast: 4.5, cell_width: 1.1, ..Prefs::default() };
+        assert_eq!(save(&dir.0, &prefs), Ok(true));
+        let json = dir.json();
+        assert_eq!(json["terminal_padding"], serde_json::json!([8, 2]));
+        assert_eq!(json["minimum_contrast"], serde_json::json!(4.5));
+        assert_eq!(load(&dir.0).prefs.padding_y, 2.0);
+    }
+
+    #[test]
+    fn a_colour_the_file_overrides_is_read_by_name() {
+        let dir = TempDir::new("colours");
+        dir.write(r##"{"colors": {"selection": "#264f78", "bad": "#12", "cursor": 5}}"##);
+        assert_eq!(color_override(&dir.0, "selection"), Some((0x26, 0x4f, 0x78)));
+        assert_eq!(color_override(&dir.0, "bad"), None);
+        assert_eq!(color_override(&dir.0, "cursor"), None);
+        assert_eq!(color_override(&dir.0, "missing"), None);
     }
 
     #[test]

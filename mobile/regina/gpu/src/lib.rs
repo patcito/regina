@@ -71,6 +71,10 @@ pub struct Terminal {
     frame: Frame,
     font: f32,
     padding: f32,
+    /// The space above and below the grid (the `padding_y` input); `padding` is the sides'.
+    padding_y: f32,
+    /// The cell width setting (the `cell_width` input).
+    cell_width: f32,
     focused: bool,
     /// The canvas in points, and device pixels per point.
     size: (f32, f32),
@@ -84,6 +88,11 @@ pub struct Terminal {
     now_ms: f64,
     /// When the last scroll happened (the indicator fades after it).
     scrolled_at: f64,
+    /// The cell under a mouse with no button down, and when it moved there (a link under it is underlined).
+    hover: Option<(u16, u16)>,
+    hovered_at: f64,
+    /// The scroll position thumb stays (the `scrollbar` input, the `pane_scrollbars` setting).
+    scrollbar: bool,
     gpu: Option<Gpu>,
     waker: Option<SurfaceWaker>,
     published: Option<String>,
@@ -97,6 +106,8 @@ impl Default for Terminal {
             frame: Frame::blank(80, 24, Rgb::hex24(0xd2d4d9), Rgb::hex24(0x17191d)),
             font: regina_frame::metrics::DEFAULT_FONT,
             padding: 4.0,
+            padding_y: 4.0,
+            cell_width: 1.0,
             focused: true,
             size: (0.0, 0.0),
             scale: 0.0,
@@ -107,6 +118,9 @@ impl Default for Terminal {
             held: 0,
             now_ms: 0.0,
             scrolled_at: f64::NEG_INFINITY,
+            hover: None,
+            hovered_at: f64::NEG_INFINITY,
+            scrollbar: true,
             gpu: None,
             waker: None,
             published: None,
@@ -136,9 +150,12 @@ impl Terminal {
             Some(r) => r.glyphs.set_size(px),
             None => self.renderer = Some(Renderer::new(Fonts::shared(), font, self.scale)),
         }
+        if let Some(r) = self.renderer.as_mut() {
+            r.glyphs.set_cell_width(self.cell_width);
+        }
         let r = self.renderer.as_ref().unwrap();
         let (w, h) = ((self.size.0 * self.scale).round() as u32, (self.size.1 * self.scale).round() as u32);
-        let layout = r.layout(w, h, Insets::all(self.padding), self.scale);
+        let layout = r.layout(w, h, Insets { top: self.padding_y, right: self.padding, bottom: self.padding_y, left: self.padding }, self.scale);
         self.layout = Some(layout);
         let m = r.glyphs.metrics();
         // While pinching the grid previews the size; the terminal hears the size it settles on.
@@ -206,8 +223,13 @@ impl Terminal {
     }
 
     fn mouse(&mut self, phase: PointerPhase, buttons: u32, held: u16, x: f32, y: f32, at: f64) {
-        // A mouse moving with no button down is a hover: nothing to do.
+        // A mouse moving with no button down is a hover: the link under it is underlined.
         if buttons == 0 && phase == PointerPhase::Move {
+            let cell = self.layout.filter(|l| l.contains(x, y)).map(|l| l.cell_at(x, y, 0.0));
+            if cell != self.hover {
+                self.hover = cell;
+                self.hovered_at = at;
+            }
             return;
         }
         let frame = self.frame.clone();
@@ -285,13 +307,19 @@ impl Surface for Terminal {
             ("font", Value::Number(regina_frame::metrics::DEFAULT_FONT as f64)),
             ("padding", Value::Number(4.0)),
             ("focused", Value::Bool(true)),
+            ("scrollbar", Value::Bool(true)),
+            ("padding_y", Value::Number(4.0)),
+            ("cell_width", Value::Number(1.0)),
         ]
     }
 
     fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        let [frame, font, padding, focused] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected 4 inputs, got {}", inputs.len())));
+        let [frame, font, padding, focused, scrollbar, padding_y, cell_width] = inputs else {
+            return Err(SurfaceError(format!("terminal: expected 7 inputs, got {}", inputs.len())));
         };
+        let padding_y = number(padding_y, "padding_y")?.clamp(0.0, 64.0);
+        let cell_width = number(cell_width, "cell_width")?.clamp(0.8, 2.0);
+        self.scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
         let font = clamp_font(number(font, "font")?);
         let padding = number(padding, "padding")?.clamp(0.0, 64.0);
         let focused = focused.as_bool().ok_or_else(|| SurfaceError("terminal.focused: expected a boolean".into()))?;
@@ -305,7 +333,9 @@ impl Surface for Terminal {
                 self.scrolled_at = self.now_ms;
             }
         }
-        let relayout = font != self.font || padding != self.padding;
+        let relayout = font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width;
+        self.padding_y = padding_y;
+        self.cell_width = cell_width;
         self.font = font;
         self.padding = padding;
         if focused != self.focused {
@@ -329,7 +359,7 @@ impl Surface for Terminal {
 
     fn max_fps(&self) -> u32 {
         // Only a blinking cursor animating: a few frames a second are enough.
-        if self.gesture.animating() || self.gesture.zoom().is_some() || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5 {
+        if self.gesture.animating() || self.gesture.zoom().is_some() || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5 || self.now_ms - self.hovered_at < 300.0 {
             0
         } else {
             5
@@ -453,7 +483,10 @@ impl Surface for Terminal {
         let origin = ((layout.origin.0 * self.scale).round() as i32, (layout.origin.1 * self.scale).round() as i32);
         let since_scroll = frame.now_ms - self.scrolled_at;
         let indicator = if since_scroll < INDICATOR_MS { 1.0 } else { (1.0 - (since_scroll - INDICATOR_MS) / 400.0).max(0.0) as f32 };
+        let hover_link = self.hover.and_then(|(c, r)| self.frame.cell(c, r)).map_or(0, |cell| cell.link);
         let view = View {
+            hover_link,
+            scrollbar: self.scrollbar,
             width: w,
             height: h,
             origin,

@@ -16,6 +16,7 @@ pub mod field;
 pub mod history;
 pub mod keys;
 pub mod link;
+pub mod search;
 pub mod selection;
 mod session;
 pub mod urls;

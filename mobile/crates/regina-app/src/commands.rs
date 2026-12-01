@@ -143,10 +143,16 @@ pub const READY: &[&str] = &[
     "app.reset",
     "terminal.copy",
     "terminal.paste",
+    // Find in the terminal, and selection by command.
+    "terminal.search",
+    "terminal.select_all",
+    "terminal.clear_selection",
+    "terminal.adjust_selection",
     // Spaces and tabs and the panes of a tab (the host's herdr-app document). Closing a pane ends its terminal.
     "pane.close",
     "pane.split",
     "pane.zoom",
+    "pane.rename",
     "pane.focus",
     "pane.go",
     "pane.swap",
@@ -306,6 +312,11 @@ mod tests {
             assert!(find(name).is_some(), "{name} is ready but not a command");
         }
         assert!(ready("app.palette") && ready("pane.split") && !ready("pane.float") && !ready("nope"));
+        // The terminal PR: find, selection by command and pane names run; the rest of the group does not yet.
+        for name in ["terminal.search", "terminal.select_all", "terminal.clear_selection", "terminal.adjust_selection", "pane.rename"] {
+            assert!(ready(name), "{name}");
+        }
+        assert!(!ready("terminal.scroll") && !ready("terminal.paste_image"));
     }
 
     #[test]
