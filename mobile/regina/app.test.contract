@@ -865,19 +865,21 @@ test "a section's menu moves and closes its space"
   clock data
   expect tree missing "section-demostudio~storefront"
 
-test "the phone layout has no space menu and no tab bar"
+test "the phone layout has the space menu, the tab bar, new tab and new space, and no tab overview"
   stored layout "phone"
   stored demoMode true
   clock +1000
   clock data
   clock +1000
   clock data
-  expect tree missing "space-more-demostudio~design-system"
+  expect tree has "space-more-demostudio~design-system"
   tap "row-demostudio~1"
   clock settle
   clock +1000
   clock data
-  expect tree missing "tab-bar"
+  expect tree has "tab-bar"
+  expect tree has "tab-new"
+  expect tree missing "tab-overview"
 
 test "Ctrl+Shift+O and Ctrl+Shift+E split the open tab, Alt+h and Alt+l move between its panes, Ctrl+Shift+Z zooms and Ctrl+Shift+X closes one"
   stored demoMode true
@@ -1296,14 +1298,14 @@ test "Settings > Machines lists the host's machines, adds, renames and removes o
   expect tree missing "machine-vps"
   expect text "machines-note" == "Removed vps."
 
-test "the phone layout has no machines page, sound settings or update banner"
+test "the phone layout has the machines page but no sound settings or update banner"
   stored layout "phone"
   stored demoMode true
   clock +1000
   clock data
   tap "open-settings"
   clock settle
-  expect tree missing "settings-machines"
+  expect tree has "settings-machines"
   tap "settings-general"
   clock settle
   expect tree missing "set-sounds"
@@ -1686,7 +1688,7 @@ test "Alt+Down and Alt+Up show the next and the previous agent in the sidebar's 
   // A tab is draggable: dropped on another tab it takes its place (the menus' Move Left and Right as a drag).
   expect drag "tab-demostudio~2" has "text/plain" == "2"
 
-test "the phone layout has no tab settling"
+test "the phone layout has a tab bar but no tab settling"
   stored layout "phone"
   stored demoMode true
   clock +1000
@@ -1696,7 +1698,7 @@ test "the phone layout has no tab settling"
   tap "row-demostudio~1"
   clock settle
   expect tree missing "tab-settled"
-  expect tree missing "tab-bar"
+  expect tree has "tab-bar"
 
 test "the phone sends a photo or a file to the terminal from its menus and its key bar"
   stored layout "phone"
