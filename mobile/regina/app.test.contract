@@ -1740,6 +1740,17 @@ test "the phone sends a photo or a file to the terminal from its menus and its k
   tap "tmenu-send-photo"
   clock settle
   pick "send-photo" cancel
+  // A file of the terminal's machine is downloaded through the share sheet: the menu asks for a path first.
+  tap "terminal-more"
+  expect tree has "tmenu-download"
+  tap "tmenu-download"
+  clock settle
+  expect tree has "download-field"
+  expect state dlVerb == "download-share"
+  type "download-field" "/srv/app/out.log"
+  expect state dlDraft == "/srv/app/out.log"
+  tap "download-cancel"
+  clock settle
   clock settle
   expect tree has "route-terminal"
 

@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 pub const MAX_PUT: usize = 8 << 20;
 /// Bytes one `file.read_bytes` gives.
 pub const PIECE: usize = 1 << 20;
+/// The most a phone keeps of a downloaded file to hand it to the share sheet (written back in pieces).
+pub const MAX_KEEP: usize = 24 << 20;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -275,6 +277,8 @@ pub struct Done {
     pub paste: Vec<String>,
     /// A line for the person: what landed, or why it did not.
     pub notice: String,
+    /// A file kept in memory for the share sheet (a phone has no Downloads folder): its name and bytes.
+    pub file: Option<(String, Vec<u8>)>,
 }
 
 #[cfg(test)]

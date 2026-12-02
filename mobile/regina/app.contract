@@ -786,6 +786,8 @@ component Regina
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
+  // A file downloaded for the share sheet (a phone): its path, name and a stamp, once it is written.
+  resource dlReady = downloadReady(now) when termKey != "" and not desktop as shape string[] else empty() transient
   resource paneFrames = paneFrames(paneKeys, now, themeNow) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when desktop and machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
@@ -931,6 +933,8 @@ component Regina
   derive painted = page.platform == "linux" or page.platform == "windows"
   // A phone layout (a phone, an iPad) sends a photo or a file with Exact's pickers; the desktop layout drops or pastes it.
   derive canSend = not desktop
+  // A desktop saves a download into its Downloads folder; a phone has none, so it reads the file and hands it to the share sheet.
+  derive dlVerb = desktop ? "download" : "download-share"
   derive canScan = formats.tracks and formats.formats.includes("qr_code") and camera.available
   derive scanned = match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }
   derive filtering = statusFilter.length > 0 or hostFilter != ""
@@ -1021,6 +1025,10 @@ component Regina
 
   task noticeShow when tframe.notice != "" key=tframe.notice
     after(1, showNotice)
+  task dlShare when dlReady.length > 2 key=nth(dlReady, 2)
+    after(1, shareDownload)
+  action shareDownload
+    share(title=nth(dlReady, 1), files=[nth(dlReady, 0)])
   action showNotice
     toast = tframe.notice
 
@@ -1197,7 +1205,7 @@ component Regina
       send termSent = terminalMessage(termKey, "paste-image")
     else if name == "terminal.download" and termKey != ""
       if arg != ""
-        send termSent = terminalMessage(termKey, `download ${arg}`)
+        send termSent = terminalMessage(termKey, `${dlVerb} ${arg}`)
       else
         dlDraft = tframe.selection.trim() != "" and tframe.selection.split("\n").length == 1 ? tframe.selection.trim() : ""
         showModal("file-download")
@@ -1906,7 +1914,7 @@ component Regina
     dlDraft = v
   action dlSave
     if dlDraft.trim() != ""
-      send termSent = terminalMessage(termKey, `download ${dlDraft.trim()}`)
+      send termSent = terminalMessage(termKey, `${dlVerb} ${dlDraft.trim()}`)
   // Files dragged in from the desktop: their paths are typed into the terminal (copied there first when it is on another machine).
   action termDropped(e: DragEvent)
     if termKey != "" and e.files.length > 0
@@ -3690,6 +3698,9 @@ component Regina
           button press=sendFile popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-send-file"
             image "symbol:open-app"
             text "Send File"
+          button press=runCommand("terminal.download", "") popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-download"
+            image "symbol:share"
+            text "Download File"
           button press=pasteImage popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-paste-image"
             image "symbol:add"
             text "Paste Image"
@@ -3801,7 +3812,7 @@ component Regina
             button press=wtCreate buttonStyle="filled" disabled=(not wt.ready or wt.busy or wtText.trim() == "") testId="wt-create"
               text (wt.busy ? "Creating…" : "Create")
       dialog id="file-download" role="alertdialog" aria-label="Download File" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
-        text "Save a file of this terminal's machine into Downloads." font="-exact-footnote" color="-exact-secondary-label"
+        text (desktop ? "Save a file of this terminal's machine into Downloads." : "Get a file of this terminal's machine: pick where to save it in the share sheet.") font="-exact-footnote" color="-exact-secondary-label"
         input value=dlDraft input=editDlDraft aria-label="Path" placeholder="Path (relative: from the terminal's folder)" autofocus=true width="24rem" max-width="100%" testId="download-field"
         button press=dlSave commandfor="file-download" command="close" testId="download-save"
           text "Download"

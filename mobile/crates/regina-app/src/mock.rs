@@ -1138,6 +1138,23 @@ impl Backend for MockBackend {
                 self.machines.retain(|(n, _)| *n != text("machine"));
                 if self.machines.len() < before { Ok("{}".to_string()) } else { Err("unknown machine".to_string()) }
             }
+            // A file of the demo machine: `demo.bin` is 2.5 MiB of a counting pattern, `huge.bin` 30 MiB of zeros.
+            "file.read_bytes" => {
+                let size: usize = match text("path").as_str() {
+                    "demo.bin" => 5 << 19,
+                    "huge.bin" => 30 << 20,
+                    _ => 0,
+                };
+                let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(1 << 20) as usize;
+                let end = size.min(offset + limit);
+                let bytes: Vec<u8> = (offset..end).map(|i| if size == 30 << 20 { 0 } else { (i % 251) as u8 }).collect();
+                if size == 0 {
+                    Err("no such file".to_string())
+                } else {
+                    Ok(serde_json::json!({"data": crate::transfer::b64_encode(&bytes), "eof": end >= size, "size": size}).to_string())
+                }
+            }
             other => Err(format!("the demo core has no {other}")),
         };
         self.events.push(BackendEvent::Rpc { host: host.into(), token, result });
@@ -1163,6 +1180,7 @@ impl Backend for MockBackend {
     fn kind(&self) -> &'static str {
         "mock"
     }
+
 }
 
 impl MockBackend {
