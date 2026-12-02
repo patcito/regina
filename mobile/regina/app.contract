@@ -789,7 +789,7 @@ component Regina
   // A file downloaded for the share sheet (a phone): its path, name and a stamp, once it is written.
   resource dlReady = downloadReady(now) when termKey != "" and not desktop as shape string[] else empty() transient
   resource paneFrames = paneFrames(paneKeys, now, themeNow) when split as shape PaneFrame[] else empty() transient
-  resource machPick = machines(machFor, now, demoMode) when desktop and machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
+  resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
   resource tabPic = tabPicture(previewKey, now, demoMode, themeNow) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
   resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder) when onSwitcher as shape Switcher else empty() transient
@@ -810,7 +810,7 @@ component Regina
   // This computer's core (installed, running, updatable, the step in progress) and the app's own newer release.
   resource coreSt = coreStatus(now) when desktop and now > 0 as shape CoreStatus else empty(checked=false, found=false, bin="", version="", running=false, latest="", updatable=false, managed=false, hint="", busy=false, label="", error="", done="") transient
   resource appupd = appUpdate(now) when desktop and now > 0 as shape AppUpdate else empty(available=false, current="", version="", url="", hint="", checking=false) transient
-  resource mach = machines(home.activeHost, now, demoMode) when desktop and onPage == "machines" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
+  resource mach = machines(home.activeHost, now, demoMode) when onPage == "machines" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   // The system's appearance ("light" or "dark"): what a light/dark theme pair follows when Appearance is Auto.
   resource sysApp = systemAppearance(now) when desktop and now > 0 as shape string else empty()
   resource themeList = themes() as shape Theme[] else empty()
@@ -2511,7 +2511,7 @@ component Regina
                             image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
                             button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
                               image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
-                            if desktop and s.space != ""
+                            if s.space != ""
                               button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" padding=4 testId=`space-more-${s.key}`
                                 image "symbol:more" color="-exact-secondary-label" font="-exact-footnote"
                             button press=fold(s.key) aria-label=(s.collapsed ? `Expand ${s.name}` : `Collapse ${s.name}`) aria-expanded=(not s.collapsed) appearance="none" padding=4 testId=`fold-${s.key}`
@@ -2579,7 +2579,7 @@ component Regina
               button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                 image "symbol:more" color="-exact-label"
             // The tabs of the open terminal's space (desktop): the document's, plus the terminals no tab holds.
-            if desktop and term.space != "" and lay.tabsShown and not lay.tabsVertical
+            if term.space != "" and (not desktop or (lay.tabsShown and not lay.tabsVertical))
               row gap=6 align-items="center" padding="0 12px 6px" testId="tab-bar"
                 scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center"
@@ -2592,8 +2592,9 @@ component Regina
                   button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="2px 8px" height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
                     image "symbol:icon.chevron-down" color="-exact-secondary-label"
                     text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color="-exact-secondary-label"
-                button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
-                  image "symbol:layers" color="-exact-secondary-label"
+                if desktop
+                  button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
+                    image "symbol:layers" color="-exact-secondary-label"
             // Find in the terminal (desktop): over the focused pane, its matches drawn by the terminal itself.
             if desktop and tf.findOpen
               row gap=6 align-items="center" padding="4px 12px 8px" role="search" aria-label="Find in terminal" testId="find-bar"
@@ -2956,8 +2957,7 @@ component Regina
                 section
                   SettingLink(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", value="")
                   SettingLink(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", value=`${hostList.length}`)
-                  if desktop
-                    SettingLink(page="machines", icon="symbol:icon.set-hosts", tile="#64d2ff", label="Machines", value="")
+                  SettingLink(page="machines", icon="symbol:icon.set-hosts", tile="#64d2ff", label="Machines", value="")
                 section
                   SettingLink(page="interface", icon="symbol:icon.set-interface", tile="#0a84ff", label="Interface", value=appearanceLabel(appearance))
                   SettingLink(page="themes", icon="symbol:icon.set-themes", tile="#ff375f", label="Themes", value=preview.title)
@@ -3505,10 +3505,9 @@ component Regina
         button press=pullRefresh popovertarget="home-menu" popovertargetaction="hide" testId="menu-refresh"
           image "symbol:refresh"
           text "Reconnect All"
-        if desktop
-          button press=wsDo("space.new", home.activeHost, "", "", "") popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-new-space"
-            image "symbol:add"
-            text "New Space"
+        button press=wsDo("space.new", home.activeHost, "", "", "") popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-new-space"
+          image "symbol:add"
+          text "New Space"
         button press=openPage("hosts") popovertarget="home-menu" popovertargetaction="hide" testId="menu-hosts"
           image "symbol:icon.host-desktop"
           text "Manage Hosts"
@@ -3537,11 +3536,10 @@ component Regina
           image "symbol:add"
           text "New Session"
         // One entry per machine of the host's core (desktop): a new space runs its terminals there, in the machine's own document.
-        if desktop
-          for m in machPick.rows key=m.name
-            button press=newSpaceOn(m.name) popovertarget="hostblock-menu" popovertargetaction="hide" disabled=(aimedKind != "online" or m.state != "connected") testId=`hmenu-new-space-on-${m.name}`
-              image "symbol:icon.host-desktop"
-              text `New Space on ${m.name}`
+        for m in machPick.rows key=m.name
+          button press=newSpaceOn(m.name) popovertarget="hostblock-menu" popovertargetaction="hide" disabled=(aimedKind != "online" or m.state != "connected") testId=`hmenu-new-space-on-${m.name}`
+            image "symbol:icon.host-desktop"
+            text `New Space on ${m.name}`
         button press=openHost(aimed) popovertarget="hostblock-menu" popovertargetaction="hide" testId="hmenu-settings"
           image "symbol:settings"
           text "Host Settings"
