@@ -2,14 +2,16 @@
 //! view is a compile error here rather than a record built one position off.
 //!
 //! Also bakes the release version into the binary as `REGINA_APP_VERSION`
-//! (read by `setup::app_version` for the update notice). Exact runs cargo with
-//! an environment of its own, so a variable set by the packaging script never
-//! reached this crate (the binary of a package-linux build carried no version):
-//! the build reads it where it already lives instead, the core's version that
-//! `scripts/bump-version.sh` writes (the same number as the PKGBUILD pkgver). A
-//! `REGINA_APP_VERSION` in the environment still wins. A checkout without the
-//! core (a source tarball of the app alone) bakes nothing: the notice then asks
-//! the package manager, or stays silent.
+//! (read by `setup::app_version` for the update notice). A `REGINA_APP_VERSION`
+//! in the environment wins: package-linux and package-macos export it and it
+//! does reach Exact's cargo (checked by behaviour: a binary built with 0.1.99
+//! in the environment is up to date against a 0.1.40 release, the notice shows
+//! no update). When it is not set (a build by hand, CI, an Arch build) the
+//! version is read where it already lives, the core's Cargo.toml that
+//! `scripts/bump-version.sh` writes (the PKGBUILD's pkgver), so the notice
+//! still knows what it runs. A checkout without the core (a source tarball of
+//! the app alone) bakes nothing: the notice then asks the package manager, or
+//! stays silent.
 
 fn main() {
     contract::build_rust(std::path::Path::new("../app.contract")).expect("contract rust");

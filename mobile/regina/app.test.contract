@@ -1544,3 +1544,84 @@ test "the phone layout has no New Space on Machine"
   clock settle
   expect tree has "hmenu-new"
   expect tree missing "hmenu-new-space-on-studio"
+
+test "a tab is put away from its menu, leaves the tab bar and the Tab walk, and comes back when it is shown"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "tab-demostudio~3"
+  expect tree missing "tab-settled"
+  tap "tab-demostudio~3" contextmenu
+  clock settle
+  tap "tmenu-tab-settle"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-demostudio~3"
+  expect tree has "tab-settled"
+  expect tree has "tab-demostudio~4"
+  // Ctrl+Tab from the second tab goes past the settled third one.
+  tap "tab-demostudio~2"
+  clock settle
+  type "terminal-input" key "Control+Tab"
+  clock settle
+  expect state termKey == "demostudio~4"
+  // The overview still shows it, as settled.
+  type "terminal-input" key "Control+Shift+A"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "ov-settled-demostudio~3"
+  type "overview-grid" key "Escape"
+  clock settle
+  // Showing it brings it back.
+  tap "tab-settled"
+  clock settle
+  tap "settled-demostudio~3"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect state termKey == "demostudio~3"
+  expect tree has "tab-demostudio~3"
+  expect tree missing "tab-settled"
+
+test "Alt+Down and Alt+Up show the next and the previous agent in the sidebar's order, and a tab carries a drag"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Alt+ArrowDown"
+  clock settle
+  expect state termKey == "demostudio~2"
+  type "terminal-input" key "Alt+ArrowDown"
+  clock settle
+  expect state termKey == "demostudio~3"
+  type "terminal-input" key "Alt+ArrowUp"
+  clock settle
+  expect state termKey == "demostudio~2"
+  // A tab is draggable: dropped on another tab it takes its place (the menus' Move Left and Right as a drag).
+  expect drag "tab-demostudio~2" has "text/plain" == "2"
+
+test "the phone layout has no tab settling"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  expect tree missing "tab-settled"
+  expect tree missing "tab-bar"

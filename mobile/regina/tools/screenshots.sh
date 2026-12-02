@@ -87,4 +87,6 @@ drive_desktop overview 1100x720 "tap row-demostudio~1" "clock settle" "clock +10
 drive_desktop tab-preview 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap tab-demostudio~3 hover" "clock +600" "clock data" "clock settle"
 drive_desktop machine-pick 1100x720 "tap host-more-demostudio" "clock settle" "clock +1000" "clock data" "clock +5000" "clock data"
 drive_desktop machine-space 1100x720 "tap host-more-demostudio" "clock settle" "clock +1000" "clock data" "clock +5000" "clock data" "tap hmenu-new-space-on-studio" "clock settle" "clock +1000" "clock data" "clock settle"
+drive_desktop settled 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap tab-demostudio~3 contextmenu" "clock settle" "tap tmenu-tab-settle" "clock settle" "clock +1000" "clock data"
+drive_desktop settled-menu 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap tab-demostudio~3 contextmenu" "clock settle" "tap tmenu-tab-settle" "clock settle" "clock +1000" "clock data" "tap tab-settled" "clock settle"
 ls "$OUT" | wc -l

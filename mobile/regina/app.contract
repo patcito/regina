@@ -131,6 +131,10 @@ shape TabItem
   pos: number
   canLeft: bool
   canRight: bool
+  // Put away on this screen (still running, out of the lists and the Tab Next/Previous walk).
+  settled: bool
+  // A terminal of the tab is waiting for the person: the tab stays in the lists whatever the person settled.
+  blocked: bool
 
 // One pane of the open terminal's tab and the place it takes in the terminal area (CSS lengths, percent of the area).
 shape PanePlace
@@ -286,6 +290,7 @@ shape OvTab
   key: string
   label: string
   active: bool
+  settled: bool
   left: string
   right: string
   up: string
@@ -548,6 +553,10 @@ component Regina
   state soundDone = "" persist
   state soundBlocked = "" persist
   state cardOrder: string[] = [] persist
+  // Tabs put away on this screen (tab.settle): ids, a view choice kept with the app, never in the host's document.
+  state settledTabs: string[] = [] persist
+  // A tab being dragged to a new place (its id), "" when none.
+  state tabDragging = ""
   // The previous (desktop) app's settings were applied (or it had none): done once.
   state legacySettingsApplied = false persist
   // The desktop's settings file (settings.json) was last applied at this revision, and the
@@ -663,7 +672,7 @@ component Regina
   resource page = exactPage() as shape Page
   resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect) as shape Home else empty(ready=false) transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
-  resource term = terminal(termKey, now, demoMode, themeId) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
+  resource term = terminal(termKey, now, demoMode, themeId, settledTabs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
   resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
@@ -671,7 +680,7 @@ component Regina
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   resource paneFrames = paneFrames(paneKeys, now, themeId) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when desktop and machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
-  resource ov = overview(ovHost, now, demoMode, themeId, ovActive, ovCols) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
+  resource ov = overview(ovHost, now, demoMode, themeId, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
   resource tabPic = tabPicture(previewKey, now, demoMode, themeId) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
@@ -766,6 +775,8 @@ component Regina
   // The host a space or tab command is about: the open terminal's, else the first one shown.
   derive wsHostNow = termKey != "" ? term.host : home.activeHost
   // The open terminal's tab (none for a terminal no tab holds), and the active host's spaces that have terminals.
+  // The agents in the order the sidebar lists them (every session of the active host, spaces in order).
+  derive agentKeys = hostSections.map(s => s.rows).flat().map(r => r.key)
   derive activeTabId = match first(term.tabs.filter(t => t.active)) { case some(t) => t.id, case none => "" }
   derive activeTabKey = match first(term.tabs.filter(t => t.active)) { case some(t) => t.key, case none => "" }
   derive hostSections = match first(home.hosts.filter(h => h.active)) { case some(h) => h.sections, case none => [] }
@@ -1003,6 +1014,12 @@ component Regina
           nav = back(nav)
       else if arg != "false"
         openOverview()
+    else if name == "agent.next" or name == "agent.prev" or name == "agent.select"
+      agentGo(name, arg)
+    else if name == "tab.settle" and desktop
+      settleTab(arg != "" ? arg : activeTabId)
+    else if name == "tab.unsettle" and desktop
+      unsettleTab(arg)
     else if name == "space.new"
       wsDo("space.new", wsHostNow, "", "", arg)
     else if name == "tab.new"
@@ -1330,10 +1347,48 @@ component Regina
   action tabMove(key: string, e: PointerEvent)
     if previewKey == "" and hoverKey == key
       previewX = max(8, e.clientX - 40)
+  // A tab put away comes back when it is shown (its agent needing the person is the core's: it reports the tab as not settled).
+  task unsettleShown when desktop and activeTabId != "" and settledTabs.includes(activeTabId) key=activeTabId
+    after(1, unsettleShownNow)
+  action unsettleShownNow
+    settledTabs = settledTabs.filter(x => x != activeTabId)
   task previewWait when desktop and hoverKey != "" and previewKey != hoverKey key=hoverKey
     after(400, previewShow)
   action previewShow
     previewKey = hoverKey
+  // tab.settle: put a tab away (it is out of the tab bar and the Tab Next/Previous walk, still running). The shown tab hands
+  // over to the next one first; the only tab left stays.
+  action settleTab(id: string)
+    if id != "" and not settledTabs.includes(id)
+      if id == activeTabId
+        if term.tabNext != "" and term.tabNext != termKey
+          settledTabs = settledTabs.concat([id])
+          showKey(term.tabNext)
+      else
+        settledTabs = settledTabs.concat([id])
+  // agent.next, agent.prev and agent.select <position>: show the neighbour in the sidebar's order, wrapping round.
+  action agentGo(name: string, arg: string)
+    let n = agentKeys.length
+    let i = agentKeys.indexOf(termKey)
+    let j = name == "agent.select" ? numArg(arg) - 1 : (name == "agent.next" ? (i + 1 >= n ? 0 : i + 1) : (i <= 0 ? n - 1 : i - 1))
+    match agentKeys.at(j)
+      case some(k)
+        showKey(k)
+      case none
+        toast = `No agent ${arg}`
+  action unsettleTab(id: string)
+    settledTabs = id == "" ? settledTabs.filter(x => not term.tabs.map(t => t.id).includes(x)) : settledTabs.filter(x => x != id)
+  // A tab dragged onto another tab's place takes it (the 1-based position the menus' Move entries use). A space cannot be
+  // dragged: Exact refuses `draggable` inside a grouped list's rows (lower-draggable-grouped), so spaces move from their menu.
+  action tabDragStart(id: string)
+    tabDragging = id
+  action tabDragEnd
+    tabDragging = ""
+  action tabDropped(target: string, pos: number)
+    let moved = tabDragging
+    tabDragging = ""
+    if moved != "" and target != "" and moved != target and pos > 0
+      wsDo("tab.move", term.host, term.space, moved, `${pos}`)
   action aimSpace(host: string, space: string, name: string)
     wsHost = host
     wsSpace = space
@@ -2061,11 +2116,15 @@ component Regina
               row gap=6 align-items="center" padding="0 12px 6px" testId="tab-bar"
                 scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center"
-                    for t in term.tabs key=t.key
-                      button role="tab" aria-selected=t.active press=showKey(t.key) hover=tabHover(t.key) pointermove=tabMove(t.key) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
+                    for t in term.tabs.filter(t => not t.settled) key=t.key
+                      button role="tab" aria-selected=t.active press=showKey(t.key) hover=tabHover(t.key) pointermove=tabMove(t.key) draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
                         text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
                 button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
                   image "symbol:add" color="-exact-secondary-label"
+                if term.tabs.filter(t => t.settled).length > 0
+                  button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="2px 8px" height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
+                    image "symbol:icon.chevron-down" color="-exact-secondary-label"
+                    text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color="-exact-secondary-label"
                 button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
                   image "symbol:layers" color="-exact-secondary-label"
             // Find in the terminal (desktop): over the focused pane, its matches drawn by the terminal itself.
@@ -2208,9 +2267,11 @@ component Regina
                           button press=overviewPick(t.key) aria-label=`Show ${t.label}` appearance="none" display="block" padding=0 height=150 overflow="hidden" border-radius=10 border-width=2 border-style="solid" border-color=(t.key == ovCur ? "AccentColor" : (t.active ? "-exact-secondary-label" : "-exact-separator")) testId=`ov-pick-${t.key}`
                             TabPicture(tab=t, height=146)
                           row gap=6 align-items="center" min-width=0
-                            text t.label font="-exact-caption1" font-weight=(t.active ? 600 : 400) color="-exact-label" line-clamp=1 min-width=0
+                            text t.label font="-exact-caption1" font-weight=(t.active ? 600 : 400) color=(t.settled ? "-exact-secondary-label" : "-exact-label") line-clamp=1 min-width=0
                             if t.active
                               text "Open" font="-exact-caption2" color="-exact-secondary-label" flex-shrink=0
+                            else if t.settled
+                              text "Settled" font="-exact-caption2" color="-exact-secondary-label" flex-shrink=0 testId=`ov-settled-${t.key}`
         if e.name == "switcher"
           column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="-exact-background" testId="route-switcher"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
@@ -3006,9 +3067,19 @@ component Regina
           button press=wsDo("tab.move", wsHost, wsSpace, wsTab, wsArgDown) popovertarget="tab-menu" popovertargetaction="hide" disabled=(not wsCanDown) testId="tmenu-right"
             image "symbol:icon.key-right"
             text "Move Right"
+        if wsTab != ""
+          button press=settleTab(wsTab) popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-settle"
+            image "symbol:icon.chevron-down"
+            text "Settle Tab"
         button press=askWsClose destructive=true popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-close"
           image "symbol:close"
           text (wsTab != "" ? "Close Tab" : "Close Session")
+      // The tabs put away: a pick shows the tab (which brings it back).
+      column id="settled-menu" popover="auto" role="menu" aria-label="Settled Tabs"
+        for t in term.tabs.filter(t => t.settled) key=t.key
+          button press=showKey(t.key) popovertarget="settled-menu" popovertargetaction="hide" testId=`settled-${t.key}`
+            image "symbol:icon.key-up"
+            text t.label
       // The terminal's context menu (a secondary click): what is under the pointer first, then the pane.
       column id="term-ctx" popover="auto" role="menu" aria-label="Terminal"
         if tf.ctxLink != ""

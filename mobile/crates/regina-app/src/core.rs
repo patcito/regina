@@ -250,6 +250,12 @@ pub struct TabView {
     pub pos: usize,
     pub can_left: bool,
     pub can_right: bool,
+    /// Put away on this screen ([`AppCore::set_settled`]): still running, out of
+    /// the tab lists and the Tab Next/Previous walk. Never a loose terminal.
+    pub settled: bool,
+    /// A terminal of the tab is waiting for the person (`Status::Blocked`): the
+    /// tab stays in the lists and the walk, whatever the person settled.
+    pub blocked: bool,
 }
 
 /// One card of the switcher.
@@ -295,6 +301,8 @@ pub struct OverviewTab {
     pub label: String,
     /// The tab holding the active terminal.
     pub active: bool,
+    /// The [`TabView::settled`] of the tab: put away on this screen.
+    pub settled: bool,
     pub tiles: Vec<OverviewTile>,
     /// Keys of the neighbouring cards for the arrow keys (`""`: stay).
     pub left: String,
@@ -563,6 +571,10 @@ pub struct AppCore {
     created: String,
     /// Tabs shown zoomed (`host/tab`): the focused pane fills the area. A view choice, not part of the document.
     zoomed: BTreeSet<String>,
+    /// The tabs put away on this screen (document tab ids): out of the lists,
+    /// still running. A view choice like `zoomed`, not part of the document; a
+    /// tab whose agent needs the person comes back on its own.
+    settled: BTreeSet<String>,
     /// What each host's core says about the machines it reaches, while the Machines screen is open.
     machine_books: BTreeMap<HostId, MachineBook>,
     /// When the Machines screen last asked (ms), so the lists are only fetched while it is in use.
@@ -610,6 +622,7 @@ impl AppCore {
             last_rows: BTreeMap::new(),
             created: String::new(),
             zoomed: BTreeSet::new(),
+            settled: BTreeSet::new(),
             machine_books: BTreeMap::new(),
             machines_wanted: f64::NEG_INFINITY,
             now: 0.0,
@@ -1641,9 +1654,18 @@ impl AppCore {
                     keys[(at as isize + by).rem_euclid(keys.len() as isize) as usize].clone()
                 };
                 let tab_at = all[at].tabs.iter().position(|t| t.terminals.iter().any(|k| k == key_text)).unwrap_or(0);
-                let tab_keys: Vec<String> = all[at].tabs.iter().map(|t| t.key.clone()).collect();
-                v.tab_prev = around(&tab_keys, tab_at, -1);
-                v.tab_next = around(&tab_keys, tab_at, 1);
+                // The walk skips the tabs put away, but never the one the
+                // terminal is in: a settled tab shown still has its neighbours.
+                let tab_keys: Vec<String> = all[at]
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| !t.settled || *i == tab_at)
+                    .map(|(_, t)| t.key.clone())
+                    .collect();
+                let here = tab_keys.iter().position(|k| *k == all[at].tabs[tab_at].key).unwrap_or(0);
+                v.tab_prev = around(&tab_keys, here, -1);
+                v.tab_next = around(&tab_keys, here, 1);
                 let live: Vec<usize> = (0..all.len()).filter(|i| !all[*i].tabs.is_empty()).collect();
                 let space_keys: Vec<String> = live.iter().map(|i| all[*i].tabs[0].key.clone()).collect();
                 if let Some(here) = live.iter().position(|i| *i == at) {
@@ -1845,6 +1867,7 @@ impl AppCore {
                         key: tab.key.clone(),
                         label: tab.label.clone(),
                         active: !active_key.is_empty() && tab.terminals.iter().any(|k| k == active_key),
+                        settled: tab.settled,
                         tiles: self.tab_tiles(&id, space, tab),
                         left: String::new(),
                         right: String::new(),
@@ -1892,6 +1915,7 @@ impl AppCore {
                     key: tab.key.clone(),
                     label: tab.label.clone(),
                     active: true,
+                    settled: tab.settled,
                     tiles: self.tab_tiles(&key.host, &space, tab),
                     left: String::new(),
                     right: String::new(),
@@ -2116,6 +2140,13 @@ impl AppCore {
         Ok(())
     }
 
+    /// The tabs put away on this screen (document tab ids), replacing the set
+    /// as the app has it. A view choice, kept here and never written to the
+    /// host's document: the app's own record of what it settled.
+    pub fn set_settled(&mut self, ids: &[String]) {
+        self.settled = ids.iter().filter(|id| !id.is_empty()).cloned().collect();
+    }
+
     /// The host's spaces with their tabs, from its workspace document: only spaces the
     /// document has, and per space the tabs that still have a live terminal, then the
     /// terminals no tab holds (made by the phone) one each. Empty while the document is
@@ -2124,6 +2155,10 @@ impl AppCore {
         let Some(state) = self.backend().layout(host).filter(|l| l.loaded) else { return Vec::new() };
         let workspaces = self.backend().workspaces(host);
         let live: BTreeSet<&str> = workspaces.iter().flat_map(|w| w.terminals.iter().map(|t| t.id.as_str())).collect();
+        // The status the host last reported per terminal: a tab whose live
+        // terminal is blocked has an agent waiting for the person.
+        let statuses: BTreeMap<&str, Status> =
+            workspaces.iter().flat_map(|w| w.terminals.iter().map(|t| (t.id.as_str(), t.status))).collect();
         let key = |t: &str| TerminalKey::new(host, t).encode();
         let mut out = Vec::new();
         for w in &workspaces {
@@ -2133,25 +2168,41 @@ impl AppCore {
             for (i, tab) in space.tabs.iter().enumerate() {
                 let all = tab.terminals();
                 held.extend(all.iter().cloned());
-                let terminals: Vec<String> = all.iter().filter(|t| live.contains(t.as_str())).map(|t| key(t)).collect();
-                if terminals.is_empty() {
+                let live_terms: Vec<&String> = all.iter().filter(|t| live.contains(t.as_str())).collect();
+                if live_terms.is_empty() {
                     continue;
                 }
+                let blocked = live_terms.iter().any(|t| statuses.get(t.as_str()) == Some(&Status::Blocked));
                 tabs.push(TabView {
                     id: tab.id.clone(),
                     label: tab.label(i),
                     name: tab.name.trim().to_string(),
-                    key: terminals[0].clone(),
-                    terminals,
+                    key: key(live_terms[0]),
+                    terminals: live_terms.iter().map(|t| key(t)).collect(),
                     loose: false,
                     pos: i + 1,
                     can_left: i > 0,
                     can_right: i + 1 < space.tabs.len(),
+                    // An agent that needs the person brings the tab back.
+                    settled: !blocked && self.settled.contains(&tab.id),
+                    blocked,
                 });
             }
             for t in &w.terminals {
                 if !held.contains(&t.id) {
-                    tabs.push(TabView { id: String::new(), label: t.display_title(), name: String::new(), key: key(&t.id), terminals: vec![key(&t.id)], loose: true, pos: 0, can_left: false, can_right: false });
+                    tabs.push(TabView {
+                        id: String::new(),
+                        label: t.display_title(),
+                        name: String::new(),
+                        key: key(&t.id),
+                        terminals: vec![key(&t.id)],
+                        loose: true,
+                        pos: 0,
+                        can_left: false,
+                        can_right: false,
+                        settled: false,
+                        blocked: t.status == Status::Blocked,
+                    });
                 }
             }
             out.push(SpaceView { id: space.id.clone(), name: w.name.clone(), folder: w.cwd.clone(), machine: space.machine().unwrap_or_default().to_string(), tabs });
@@ -2641,6 +2692,49 @@ mod tests {
         // A host that is not connected has no list.
         assert!(!a.machines("nohost").connected);
         assert!(a.machine_op("nohost", MachineOp::Remove { name: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn the_tab_walk_skips_the_tabs_put_away_and_a_blocked_one_comes_back() {
+        // Ticked past the demo Codex terminal's first prompt: it is running, so
+        // its tab can be settled (a blocked one never is).
+        let mut a = demo_app();
+        a.tick(30_000.0);
+        let spaces = a.spaces("demostudio");
+        let first = &spaces[0];
+        assert!(first.tabs.len() > 2, "{first:?}");
+        let second = first.tabs[1].id.clone();
+        let second_key = first.tabs[1].key.clone();
+        a.set_settled(&[second.clone()]);
+        // Out of the Tab Next/Previous walk of the others: the first tab's next
+        // is the third, the third's previous is the first, and the last tab's
+        // next wraps to the first.
+        let v = a.terminal(&first.tabs[0].key);
+        assert_eq!(v.tab_next, first.tabs[2].key);
+        assert_eq!(a.terminal(&first.tabs[2].key).tab_prev, first.tabs[0].key);
+        assert_eq!(a.terminal(&first.tabs.last().unwrap().key).tab_next, first.tabs[0].key);
+        // The tab itself says so, and so do the overview's card for it.
+        let tabs = a.spaces("demostudio")[0].tabs.clone();
+        assert!(tabs[1].settled && !tabs[1].blocked, "{:?}", tabs[1]);
+        let settled: Vec<usize> = tabs.iter().enumerate().filter(|(_, t)| t.settled).map(|(i, _)| i).collect();
+        assert_eq!(settled, vec![1], "{tabs:?}");
+        assert!(a.tab_picture(&second_key).unwrap().settled);
+        let ov = a.overview("demostudio", &second_key, 3);
+        assert!(ov.spaces[0].tabs[1].settled && !ov.spaces[0].tabs[0].settled);
+        // Shown anyway, it still has its neighbours around it.
+        let v = a.terminal(&second_key);
+        assert_eq!((v.tab_prev.as_str(), v.tab_next.as_str()), (first.tabs[0].key.as_str(), first.tabs[2].key.as_str()));
+        // An agent that needs the person brings the tab back: the Codex terminal
+        // of the second tab asks again, and the tab is settled no more, blocked.
+        a.tick(50_000.0);
+        let tabs = a.spaces("demostudio")[0].tabs.clone();
+        assert!(tabs[1].blocked && !tabs[1].settled, "{:?}", tabs[1]);
+        assert_eq!(a.terminal(&first.tabs[0].key).tab_next, second_key, "blocked: back in the walk");
+        // Clearing the set puts every tab back.
+        a.set_settled(&[]);
+        let tabs = a.spaces("demostudio")[0].tabs.clone();
+        assert!(tabs.iter().all(|t| !t.settled), "{tabs:?}");
+        assert_eq!(a.terminal(&first.tabs[0].key).tab_next, first.tabs[1].key);
     }
 
     #[test]
