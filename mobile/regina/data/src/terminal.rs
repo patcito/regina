@@ -767,6 +767,13 @@ pub fn key(key: &str, code: &str, name: &str, mods: u16) -> Result<View, String>
     })
     .map(|(_, v)| v)
 }
+/// Ctrl+V as the program asked for keys (the key encoder, so a program in the kitty keyboard mode hears it as it expects).
+pub fn ctrl_v(key: &str) -> Result<View, String> {
+    with(key, |s, now| {
+        s.key("KeyV", "v", regina_terminal::regina_frame::msg::mods::CTRL, regina_terminal::regina_frame::msg::KeyAction::Down, now);
+    })
+    .map(|(_, v)| v)
+}
 /// Text a key binding sends to `key`'s program as it is (`keys.json`'s `send:`).
 pub fn send(key: &str, text: &str) -> Result<View, String> {
     with(key, |s, now| {

@@ -1666,7 +1666,7 @@ impl Regina {
                 return;
             }
         }
-        let _ = terminal::send(key, "\u{16}");
+        let _ = terminal::ctrl_v(key);
     }
 
     /// Files dropped on, or copied into, a terminal: their paths typed in,
