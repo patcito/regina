@@ -722,14 +722,15 @@ test "Ctrl+=, Ctrl+- and Ctrl+0 zoom the terminal font"
   clock settle
   clock +1000
   clock data
-  expect state fontSize == 13
-  type "terminal-input" key "Control+="
+  // A desktop starts at 0.1.27's 14 (no settings file names a size).
   expect state fontSize == 14
+  type "terminal-input" key "Control+="
+  expect state fontSize == 15
   type "terminal-input" key "Control+-"
   type "terminal-input" key "Control+-"
-  expect state fontSize == 12
-  type "terminal-input" key "Control+0"
   expect state fontSize == 13
+  type "terminal-input" key "Control+0"
+  expect state fontSize == 14
 
 test "the phone layout takes no window keys"
   stored layout "phone"

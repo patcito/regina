@@ -27,6 +27,17 @@ use showNotification, setAppBadge, clearAppBadge, requestNotificationPermission,
 use ClipboardItem from "@exact/clipboard"
 use TerminalCanvas, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
 
+// The desktop's text font, as 0.1.27's (`ui_font` Geist, shipped with the app; the file is its own, byte for byte,
+// OFL-1.1 in assets/fonts/OFL-Geist.txt). One static face: 0.1.27 drew every weight with it too.
+font "Geist" = "assets/fonts/Geist.ttf"
+
+// 0.1.27's Working spinner (mods/agents: `svg("spinner.svg").spin(900)`): one turn every 900 ms, turned on a
+// 100 ms wake (`wake_view_after(100ms)`), so it steps nine times a turn. The steps also keep the window from
+// repainting every display frame while an agent works.
+keyframes workingSpin
+  from rotate=0
+  to rotate=360
+
 routes nav
   home "/"
     terminal "/terminal/:id"
@@ -602,6 +613,9 @@ component Regina
   state themeId = "regina-dark" persist
   state fontFamily = "System Mono" persist
   state fontSize = 13 persist
+  // The desktop's terminal text starts at 0.1.27's 14 (13 suits a phone): set once, when the settings file names
+  // no size and the size is still the phone's default (`applyFileNow`); an old app's own size wins (`applyLegacy`).
+  state deskFontSeeded = false persist
   state lineHeight = 1.2 persist
   state cursorShape = "block" persist
   state cursorBlink = true persist
@@ -869,6 +883,9 @@ component Regina
 
   derive themeAll = themeList.concat(themeExtra)
   derive darkNow = appearance == "dark" or (appearance == "auto" and sysApp == "dark")
+  // 0.1.27's `working` status colour: paper's and graphite's (the dark presets'), by the scheme the sidebar is drawn in
+  // (the system's: the Appearance setting picks the terminal's theme, not the window's colours).
+  derive workingInk = "light-dark(#9a6700, #e5c07b)"
   derive themeNow = darkNow ? (themeDark != "" ? themeDark : themeId) : (themeLight != "" ? themeLight : themeId)
   derive current = top(nav)
   // The route's terminal names the open tab; the pane with the keyboard is the one the person chose in it.
@@ -1074,6 +1091,7 @@ component Regina
       fontFamily = legacy.fontFamily
     if legacy.fontSize > 0
       fontSize = legacy.fontSize
+      deskFontSeeded = true
     if legacy.echoPrediction != ""
       echoPrediction = legacy.echoPrediction == "on"
     if legacy.predictionUnderline != ""
@@ -1145,6 +1163,10 @@ component Regina
         themeDark = sf.themeDark
       if sf.present.includes("tray")
         trayOn = sf.tray
+      if not deskFontSeeded
+        if not sf.present.includes("fontSize") and fontSize == 13
+          fontSize = 14
+        deskFontSeeded = true
       appliedRev = sf.rev
   task saveFile when desktop and appliedRev != "" and sig != savedSig key=sig
     after(250, saveFileNow)
@@ -1239,7 +1261,8 @@ component Regina
     else if name == "app.zoom_out"
       fontSmaller()
     else if name == "app.zoom_reset"
-      fontSize = 13
+      // The size a terminal starts at: 0.1.27's 14 on a desktop, 13 on a phone.
+      fontSize = desktop ? 14 : 13
     else if name == "app.reset"
       send keysDone = keysReset()
     else if name == "terminal.copy" and termKey != ""
@@ -2347,7 +2370,7 @@ component Regina
     send cleared = clearLogs()
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%"
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui")
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? (desktop ? sideSplit : "split") : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
@@ -2515,7 +2538,7 @@ component Regina
                           column flex-shrink=0
                             column flex-shrink=0
                               button press=fold(`ag-${g}`) aria-expanded=(not collapsed.includes(`ag-${g}`)) appearance="none" display="flex" align-items="center" gap=6 height=26 padding="0 8px" width="100%" testId=`agents-group-${g}`
-                                text (g == "blocked" ? "Needs you" : (g == "done" ? "Done" : (g == "running" ? "Working" : "Idle"))) font-size=11.5 font-weight=500 color=(g == "blocked" ? "-exact-system-red" : (g == "done" ? "-exact-system-blue" : (g == "running" ? "-exact-system-orange" : "-exact-secondary-label")))
+                                text (g == "blocked" ? "Needs you" : (g == "done" ? "Done" : (g == "running" ? "Working" : "Idle"))) font-size=11.5 font-weight=500 color=(g == "blocked" ? "-exact-system-red" : (g == "done" ? "-exact-system-blue" : (g == "running" ? workingInk : "-exact-secondary-label")))
                                 text `${agentRows.filter(r => r.status == g).length}` font-size=11.5 color="-exact-tertiary-label"
                                 column flex=1
                                 if collapsed.includes(`ag-${g}`)
@@ -2529,7 +2552,7 @@ component Regina
                                   text r.hostName font-size=10.5 color="-exact-tertiary-label" line-clamp=1 flex-shrink=0 max-width=80
                                   text r.ago font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
                                   if r.status == "running"
-                                    progress aria-label="Working" width=12 height=12
+                                    image "assets/icons/spinner.svg" alt="" aria-label="Working" color=workingInk -exact-tint-color=workingInk width=12 height=12 margin="0 1px" object-fit="contain" flex-shrink=0 animation="workingSpin 900ms steps(9) infinite" testId=`agent-spin-${r.key}`
                                   else if r.status == "blocked"
                                     text "!" font-size=10.5 font-weight=700 color="-exact-system-red" width=14 text-align="center" flex-shrink=0
                                   else if r.status == "done"
@@ -2729,7 +2752,11 @@ component Regina
                         view position="absolute" left="25%" top=0 width="50%" height="25%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "top") testId=`drop-${p.key}-top`
                         view position="absolute" left="25%" bottom=0 width="50%" height="25%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "bottom") testId=`drop-${p.key}-bottom`
               else
-                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
+                // One canvas per terminal: a new terminal's session attaches when its canvas reports its size, which a
+                // canvas does when it is made. A desktop click replaces the terminal route (#93), and a canvas kept
+                // with only its key changed never said a size again: the terminal stayed a blank preview, keys lost.
+                for k in [termKey] key=k
+                  TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -3258,7 +3285,7 @@ component Regina
                   row
                     text "Font"
                     select value=fontFamily change=setFontFamily aria-label="Font" testId="set-font"
-                      for f in (fontChoices.length > 0 ? fontChoices : ["System Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Menlo"]) key=f
+                      for f in (fontChoices.length > 0 ? fontChoices : ["System Mono", "JetBrains Mono", "Geist Mono", "Fira Code", "Iosevka", "Menlo"]) key=f
                         option f value=f
                   row
                     text `Size ${fontSize} pt` flex-shrink=0 testId="font-size-label"

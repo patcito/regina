@@ -21,7 +21,7 @@ pub struct TerminalSettings {
     pub theme: String,
 }
 
-pub const FONT_FAMILIES: &[&str] = &["System Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Menlo"];
+pub const FONT_FAMILIES: &[&str] = &["System Mono", "JetBrains Mono", "Geist Mono", "Fira Code", "Iosevka", "Menlo"];
 
 /// Whether `name` can be a font family: any installed font may be named (the canvas keeps the bundled font for one it does
 /// not find), but not an empty name, a long one or one with control characters.
