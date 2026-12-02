@@ -279,7 +279,7 @@ fn the_polled_port_carries_a_session_without_blocking_its_caller() {
     };
     wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
     let create =
-        net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, tab: None, cols: 80, rows: 24 }).unwrap();
+        net.request(conn, Request::Create { cwd: Some("/tmp".into()), space: None, tab: None, cols: 80, rows: 24, on: None }).unwrap();
     let PortEvent::Reply { result: Ok(address), .. } =
         wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == create))
     else {
@@ -351,7 +351,7 @@ fn an_undrained_port_holds_a_bounded_amount_of_output() {
         })
     };
     until("connected", LONG, || matches!(net.state(conn), Some(ConnectionState::Connected { .. })).then_some(()));
-    let create = net.request(conn, Request::Create { cwd: Some("/".into()), space: None, tab: None, cols: 80, rows: 24 }).unwrap();
+    let create = net.request(conn, Request::Create { cwd: Some("/".into()), space: None, tab: None, cols: 80, rows: 24, on: None }).unwrap();
     let address = reply(create).unwrap();
     let attach =
         net.request(conn, Request::Attach { terminal: address.clone(), cols: 80, rows: 24, history: 0 }).unwrap();
@@ -541,22 +541,22 @@ fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
         serde_json::from_str(&result.unwrap()).unwrap()
     };
     let name = "herdr-app".to_string();
-    let first = reply(Request::DocGet { name: name.clone() });
+    let first = reply(Request::DocGet { name: name.clone(), on: None });
     assert!(first["value"].is_null());
     let v0 = first["version"].as_u64().unwrap();
     let doc = serde_json::json!({"spaces": [{"id": "sp1", "name": "work", "folder": "/w", "tabs": [], "color": "teal"}]});
-    let written = reply(Request::DocSet { name: name.clone(), version: v0, value: doc.to_string() });
+    let written = reply(Request::DocSet { name: name.clone(), version: v0, value: doc.to_string(), on: None });
     let v1 = written["version"].as_u64().unwrap();
     assert!(v1 > v0 && written["conflict"].is_null());
     // The same old version again: refused, with what the core holds.
     let other = serde_json::json!({"spaces": [{"id": "sp2", "tabs": []}]});
-    let refused = reply(Request::DocSet { name: name.clone(), version: v0, value: other.to_string() });
+    let refused = reply(Request::DocSet { name: name.clone(), version: v0, value: other.to_string(), on: None });
     assert_eq!(refused["conflict"], true);
     assert_eq!(refused["version"].as_u64(), Some(v1));
     assert_eq!(refused["value"], doc, "nothing of ours was written, and nothing of theirs lost");
     // A shell made for that space and tab carries both labels.
     let created = net
-        .request(conn, Request::Create { cwd: Some("/tmp".into()), space: Some("sp1".into()), tab: Some("tb1".into()), cols: 80, rows: 24 })
+        .request(conn, Request::Create { cwd: Some("/tmp".into()), space: Some("sp1".into()), tab: Some("tb1".into()), cols: 80, rows: 24, on: None })
         .unwrap();
     let PortEvent::Reply { result: Ok(address), .. } =
         wait("created", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == created))

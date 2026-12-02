@@ -273,7 +273,10 @@ fn pair_connect_create_a_terminal_type_and_see_the_output() {
     let sized = app.ask("terminalMessage", &[s(&key), s("size 100 30 8 16")]);
     assert!(field(&sized, 0).as_str().is_some_and(|f| !f.is_empty()), "a frame was drawn");
     let pending = app.ask("terminal", &[s(&key), Value::Number(now()), Value::Bool(false), s("graphite")]);
-    assert!(text(field(&pending, 13)).contains("Attaching"), "the request is pending: {pending:?}");
+    // The attach is asked for here, so it shows as pending unless the core already answered (a fast attach
+    // lands before this look, which is not a failure: the next step waits for it either way).
+    let shown = text(field(&pending, 13));
+    assert!(shown.contains("Attaching") || shown.is_empty(), "the request is pending or done: {pending:?}");
     until("attached", || {
         app.ask("terminalFrame", &[s(&key), Value::Number(now())]);
         app.r.core().terminal(&key).echo_channel.then_some(())

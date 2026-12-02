@@ -455,6 +455,8 @@ pub struct NewTerminal {
     pub space: Option<String>,
     /// The tab of that workspace it opens in (`herdr.tab`).
     pub tab: Option<String>,
+    /// The machine to make it on (`terminal.run`'s `on`); None: the core itself.
+    pub on: Option<String>,
 }
 
 /// `terminal.complete`: what the shell's filename completion would offer.

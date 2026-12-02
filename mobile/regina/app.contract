@@ -81,6 +81,8 @@ shape Section
   pos: number
   canUp: bool
   canDown: bool
+  // The machine whose document holds this section ("" for the host core's own).
+  machine: string
 
 shape HostBlock
   id: string
@@ -238,8 +240,9 @@ shape Term
   cursorCol: number
   cursorRow: number
   lines: Line[]
-  // The id of the document space the terminal is in ("" when none) and that space's tabs.
+  // The id of the document space the terminal is in ("" when none) and the machine it lives on ("" for the host core's own) and that space's tabs.
   space: string
+  machine: string
   tabs: TabItem[]
   // Where Tab Next, Previous, Space Next and Previous go (a terminal key, "" when there is nowhere), and where each space begins.
   tabPrev: string
@@ -632,6 +635,8 @@ component Regina
   // The tab overview (desktop): the host and terminal it opened from, the card the arrows hold ("" = the open tab's),
   // and the grid's width (for the arrows' columns). The tab bar's hover preview: the tab under the pointer, the one
   // shown once it rested 400 ms, and where the pointer was.
+  // "New Space on <machine>": the host whose machines its menu lists ("" until a host menu was opened).
+  state machFor = ""
   state ovHost = ""
   state ovActive = ""
   state ovSel = ""
@@ -665,6 +670,7 @@ component Regina
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   resource paneFrames = paneFrames(paneKeys, now, themeId) when split as shape PaneFrame[] else empty() transient
+  resource machPick = machines(machFor, now, demoMode) when desktop and machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeId, ovActive, ovCols) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
   resource tabPic = tabPicture(previewKey, now, demoMode, themeId) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
   resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
@@ -1190,6 +1196,7 @@ component Regina
     send refreshed = refreshHosts(demoMode)
   action aimHost(id: string, name: string, kind: string)
     aimed = id
+    machFor = id
     aimedTitle = name
     aimedKind = kind
   action connectAimed
@@ -1250,6 +1257,8 @@ component Regina
       openTerminal(home.created)
   // ---- spaces and tabs (the document herdr-app: shared with the previous desktop app) ----
   // Every edit is one request; a new space or tab opens its terminal when the host answers (openNew).
+  action newSpaceOn(machine: string)
+    wsDo("space.new_on", aimed, machine, "", "")
   action wsDo(op: string, host: string, space: string, tab: string, arg: string)
     send workspaceEdited = workspaceDo(op, host, space, tab, arg, demoMode)
   action afterWorkspace
@@ -1993,6 +2002,8 @@ component Regina
                       header
                         row gap=6 align-items="center" testId=`section-${s.key}`
                           text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color="-exact-secondary-label" testId=`section-name-${s.key}`
+                          if s.machine != ""
+                            text s.machine font="-exact-caption2" color="-exact-secondary-label" line-clamp=1 flex-shrink=0 max-width="40%" testId=`section-machine-${s.key}`
                           image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
                           button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
                             image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
@@ -2042,7 +2053,7 @@ component Regina
                 row gap=6 align-items="baseline" min-width=0 overflow="hidden"
                   text term.title role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
                   text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
-                text (term.workspace == "" ? term.hostName : `${term.workspace} · ${term.hostName}`) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
+                text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
               button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                 image "symbol:more" color="-exact-label"
             // The tabs of the open terminal's space (desktop): the document's, plus the terminals no tab holds.
@@ -2951,6 +2962,12 @@ component Regina
         button press=newSession(aimed, "") popovertarget="hostblock-menu" popovertargetaction="hide" disabled=(aimedKind != "online") testId="hmenu-new"
           image "symbol:add"
           text "New Session"
+        // One entry per machine of the host's core (desktop): a new space runs its terminals there, in the machine's own document.
+        if desktop
+          for m in machPick.rows key=m.name
+            button press=newSpaceOn(m.name) popovertarget="hostblock-menu" popovertargetaction="hide" disabled=(aimedKind != "online" or m.state != "connected") testId=`hmenu-new-space-on-${m.name}`
+              image "symbol:icon.host-desktop"
+              text `New Space on ${m.name}`
         button press=openHost(aimed) popovertarget="hostblock-menu" popovertargetaction="hide" testId="hmenu-settings"
           image "symbol:settings"
           text "Host Settings"

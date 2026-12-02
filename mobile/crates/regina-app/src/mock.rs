@@ -792,8 +792,13 @@ impl Backend for MockBackend {
         // The terminal just made is the last one of that workspace.
         let tid = self.hosts[host].terminals.iter().rev().find(|(w, _)| *w == space).map(|(_, t)| t.term.id.clone()).unwrap_or_default();
         let op = match ops {
-            NewIn::Space { space, tab, pane, name, folder } => {
-                LayoutOp::AddSpace { space: Space { id: space, name, folder, tabs: vec![Tab::new(&tab, &pane, &tid)], ..Default::default() } }
+            NewIn::Space { space, tab, pane, name, folder, machine } => {
+                let mut s = Space { id: space, name, folder, tabs: vec![Tab::new(&tab, &pane, &tid)], ..Default::default() };
+                // A demo of a machine's space says which machine it is on.
+                if let Some(m) = machine {
+                    s.rest.insert("machine".into(), serde_json::Value::String(m));
+                }
+                LayoutOp::AddSpace { space: s }
             }
             NewIn::Tab { space, tab, pane, name, at, .. } => {
                 let mut t = Tab::new(&tab, &pane, &tid);

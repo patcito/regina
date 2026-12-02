@@ -1508,3 +1508,39 @@ test "a narrow desktop window shows the settings sections as tabs above the page
   clock settle
   expect tree has "route-home"
   expect tree missing "route-page-terminal"
+
+test "a space is made on one of the host's machines, and its terminal says where it runs"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "host-more-demostudio"
+  clock settle
+  clock +1000
+  clock data
+  clock +5000
+  clock data
+  expect tree has "hmenu-new-space-on-studio"
+  expect tree has "hmenu-new-space-on-build-box"
+  // A machine that needs a login cannot run a space yet.
+  expect disabled "hmenu-new-space-on-build-box"
+  tap "hmenu-new-space-on-studio"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect text "terminal-workspace" == "Space · studio · Studio"
+  expect tree has "tab-bar"
+
+test "the phone layout has no New Space on Machine"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "host-more-demostudio"
+  clock settle
+  expect tree has "hmenu-new"
+  expect tree missing "hmenu-new-space-on-studio"

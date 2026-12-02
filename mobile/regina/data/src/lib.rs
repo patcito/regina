@@ -289,6 +289,7 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         lines: lines(&v.screen, theme, shown),
         pending: v.pending,
         space: v.space,
+        machine: v.machine,
         tabs: v
             .tabs
             .into_iter()
@@ -441,6 +442,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 lines: lines(&screen, &theme, screen.lines.len()),
                 pending: String::new(),
                 space: String::new(),
+                machine: String::new(),
                 tabs: vec![],
                 tab_prev: String::new(),
                 tab_next: String::new(),
@@ -607,6 +609,7 @@ fn placeholder(source: &str) -> Option<Value> {
             lines: vec![],
             pending: String::new(),
             space: String::new(),
+            machine: String::new(),
             tabs: vec![],
             tab_prev: String::new(),
             tab_next: String::new(),
@@ -691,6 +694,7 @@ impl Regina {
                                     pos: w.pos as f64,
                                     can_up: w.can_up,
                                     can_down: w.can_down,
+                                    machine: w.machine,
                                     rows: w
                                         .rows
                                         .into_iter()

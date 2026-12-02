@@ -291,7 +291,8 @@ pub struct LayoutState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewIn {
     /// A new space with its first tab, named `name` ("": by its folder), in `folder` ("": the core's default).
-    Space { space: String, tab: String, pane: String, name: String, folder: String },
+    /// `machine`: the machine the space is made on (its terminal's `on` and its own document), or `None` for the host core itself.
+    Space { space: String, tab: String, pane: String, name: String, folder: String, machine: Option<String> },
     /// A new tab of `space`, at `at` (the end when none).
     Tab { space: String, tab: String, pane: String, name: String, folder: String, at: Option<usize> },
     /// A new pane beside `target` in `tab` of `space`: `pane` is its id in the tree, `container` the id a wrapper gets.
