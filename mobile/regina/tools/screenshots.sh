@@ -21,7 +21,7 @@ drive() {
   local name="$1"; shift
   bun --no-env-file exact.mjs agent linux --reset-storage --size 390x844 --epoch 2027-01-15T10:00:00Z \
     "clock +1000" "tap empty-demo" "clock +1000" "clock data" "clock +1000" "clock data" \
-    "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "tap layout-phone" "back" "clock settle" "back" "clock settle" \
+    "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "tap layout-phone" "back" "clock settle" \
     "$@" "clock settle" "clock data" \
     "prefer prefers-color-scheme light" "clock settle" "screenshot $OUT/$name-light.png" \
     "prefer prefers-color-scheme dark" "clock settle" "screenshot $OUT/$name-dark.png" >/dev/null

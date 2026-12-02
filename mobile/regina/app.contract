@@ -477,6 +477,12 @@ shape LegacySettings
   optionAsAlt: string
 
 fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "machines" ? "Machines" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
+// The settings routes (a window of their own on the desktop: a section list beside one page, with a Close).
+fn isSettingsRoute(n: string): bool = n == "settings" or n == "page" or n == "host"
+// The section a page belongs to in the list beside it (a sub-page lights its parent).
+fn navPage(p: string): string = p == "licenses" ? "about" : p == "logs" ? "developer" : p
+// The routes a desktop window leaves with Escape: a dialog or a settings page. (The palette, the overview and a terminal hear Escape themselves.)
+fn isDialogRoute(n: string): bool = isSettingsRoute(n) or n == "connect" or n == "manual" or n == "pair" or n == "keys" or n == "switcher"
 fn appearanceLabel(a: string): string = a == "light" ? "Light" : a == "dark" ? "Dark" : "Auto"
 fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
 fn keySymbol(k: string): string = k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : k == "down" ? "symbol:icon.key-down" : ""
@@ -635,6 +641,8 @@ component Regina
   state previewX = 12
   state areaW = 0
   state areaH = 0
+  // The width of the open settings page's pane: the section list sits beside the page when there is room, else above it as tabs.
+  state pageW = 0
   state wsDraft = ""
   // Where the aimed space or tab can move: its target positions (1 = first) and whether it can.
   state wsArg = ""
@@ -737,6 +745,9 @@ component Regina
   derive tf = tframe.frame != "" ? tframe : (match termSent { case some(r) => r, case none => tframe })
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
   derive altOn = tframe.frame != "" ? tframe.alt : match termSent { case some(r) => r.alt, case none => false }
+  // How many settings routes are open on top (a page, a sub-page and a host: up to three).
+  derive wideSettings = pageW == 0 or pageW >= 560
+  derive settingsDepth = stack(nav).length - stack(nav).filter(e => not isSettingsRoute(e.name)).length
   derive onPalette = top(nav).name == "palette"
   derive onKeys = top(nav).name == "keys"
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
@@ -924,7 +935,10 @@ component Regina
     let tk = th.map(b => b.kind).join("")
     let tc = th.map(b => b.command).join("")
     let gk = gh.map(b => b.kind).join("")
-    if onOverview and not e.isComposing and (k == "Escape" or k == "Enter" or k == "ArrowLeft" or k == "ArrowRight" or k == "ArrowUp" or k == "ArrowDown" or k == "Tab" or k == "Home" or k == "End")
+    if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
+      preventDefault()
+      closeDialog()
+    else if onOverview and not e.isComposing and (k == "Escape" or k == "Enter" or k == "ArrowLeft" or k == "ArrowRight" or k == "ArrowUp" or k == "ArrowDown" or k == "Tab" or k == "Home" or k == "End")
       preventDefault()
       overviewKey(k)
     else if c != "" and tk == "send"
@@ -1112,9 +1126,26 @@ component Regina
     nav = back(nav)
   action follow(url: string)
     nav = go(nav, url)
+  // The desktop's settings are one window: a section list beside a page, shown as a page route from the start.
   action openSettings
-    settingsQuery = ""
-    nav = push(nav, "/settings")
+    if desktop and settingsDepth > 0
+      closeSettings()
+    else
+      settingsQuery = ""
+      nav = desktop ? push(nav, path("page", "general")) : push(nav, "/settings")
+  // Leaves every settings route (the page, a sub-page, a host) at once; what was under them stays.
+  action closeSettings
+    let d = settingsDepth
+    nav = d >= 3 ? back(back(back(nav))) : d == 2 ? back(back(nav)) : back(nav)
+  // A section of the list beside the page replaces the page shown (the stack does not grow).
+  action showPage(p: string)
+    nav = top(nav).name == "page" ? replace(nav, path("page", p)) : push(nav, path("page", p))
+  // Escape on a desktop dialog or settings page.
+  action closeDialog
+    if isSettingsRoute(top(nav).name)
+      closeSettings()
+    else
+      nav = back(nav)
   action openPage(p: string)
     nav = push(nav, path("page", p))
   action openSwitcher
@@ -1502,6 +1533,8 @@ component Regina
   action areaSized(w: number, h: number)
     areaW = w
     areaH = h
+  action pageSized(w: number, h: number)
+    pageW = w
   action focusPane(key: string)
     if key != termKey
       paneFocus = key
@@ -2209,6 +2242,10 @@ component Regina
         if e.name == "connect"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect"
             column gap=12 padding="8px 16px 16px" align-items="stretch" width="100%" max-width=560 align-self="center" testId="connect-sheet"
+              if desktop
+                row justify-content="flex-end"
+                  button press=back aria-label="Close" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="connect-close"
+                    image "symbol:close" color="-exact-label"
               text "Connect to Remote Host" role="heading" aria-level=2 text-align="center" testId="connect-title"
               text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote" testId="connect-note"
               if painted
@@ -2387,13 +2424,59 @@ component Regina
             row padding="8px 16px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
               input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
         if e.name == "page"
-          column navigationKey=`${e.id}` navigationScroll="page-list" position="absolute" inset=0 display="flex" flex-direction="column" testId=`route-page-${e.params.page}`
-            header display="flex" align-items="center" padding="8px 16px"
-              text pageTitle(e.params.page) role="heading" aria-level=2 testId="page-title"
+          column navigationKey=`${e.id}` navigationScroll="page-list" position="absolute" inset=0 display="flex" flex-direction="column" padding-left=(desktop and wideSettings ? 241 : 0) background-color=(desktop ? "-exact-background" : "transparent") testId=`route-page-${e.params.page}`
+            if desktop
+              view position="absolute" inset=0 resize=pageSized aria-hidden=true testId="settings-measure"
+            if desktop and wideSettings
+              column position="absolute" left=0 top=0 bottom=0 width=240 display="flex" flex-direction="column" background-color="-exact-secondary-background" testId="settings-nav"
+                text "Settings" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" padding="14px 16px 6px" testId="settings-nav-title"
+                row padding="4px 12px 8px"
+                  input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
+                scroll flex=1 min-height=0
+                  column gap=2 padding="0 8px 12px"
+                    if settingsQuery.trim() != ""
+                      if hits.length == 0
+                        text `No settings match “${settingsQuery.trim()}”.` color="-exact-secondary-label" font="-exact-footnote" padding="8px" testId="settings-no-hits"
+                      for h in hits key=h.id
+                        button press=showPage(h.page) appearance="none" display="flex" flex-direction="column" align-items="flex-start" padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(navPage(e.params.page) == h.page ? "-exact-tertiary-fill" : "transparent") testId=`hit-${h.id}`
+                          text h.title color="-exact-label" line-clamp=1
+                          text h.pageTitle font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                    else
+                      SettingsNavItem(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", current=(navPage(e.params.page) == "general"), onPick=showPage)
+                      SettingsNavItem(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", current=(navPage(e.params.page) == "hosts"), onPick=showPage)
+                      SettingsNavItem(page="machines", icon="symbol:icon.set-hosts", tile="#64d2ff", label="Machines", current=(navPage(e.params.page) == "machines"), onPick=showPage)
+                      SettingsNavItem(page="interface", icon="symbol:icon.set-interface", tile="#0a84ff", label="Interface", current=(navPage(e.params.page) == "interface"), onPick=showPage)
+                      SettingsNavItem(page="themes", icon="symbol:icon.set-themes", tile="#ff375f", label="Themes", current=(navPage(e.params.page) == "themes"), onPick=showPage)
+                      SettingsNavItem(page="terminal", icon="symbol:icon.set-terminal", tile="#30d158", label="Terminal", current=(navPage(e.params.page) == "terminal"), onPick=showPage)
+                      SettingsNavItem(page="keyboard", icon="symbol:icon.set-keyboard", tile="#636366", label="Keyboard", current=(navPage(e.params.page) == "keyboard"), onPick=showPage)
+                      SettingsNavItem(page="developer", icon="symbol:icon.set-developer", tile="#5e5ce6", label="Developer", current=(navPage(e.params.page) == "developer"), onPick=showPage)
+                      SettingsNavItem(page="about", icon="symbol:icon.set-about", tile="#ff9f0a", label="About", current=(navPage(e.params.page) == "about"), onPick=showPage)
+            if desktop and wideSettings
+              view position="absolute" left=240 top=0 bottom=0 width=1 background-color="-exact-separator" testId="settings-nav-divider"
+            header display="flex" align-items="center" gap=(desktop ? 8 : 0) padding="8px 16px"
+              if desktop and settingsDepth > 1
+                button press=back aria-label="Back" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-back"
+                  image "symbol:back" color="-exact-label"
+              text pageTitle(e.params.page) role="heading" aria-level=2 flex-grow=(desktop ? 1 : 0) min-width=0 testId="page-title"
               if e.params.page == "hosts"
                 button press=openConnect aria-label="Add Host" testId="hosts-add"
                   image "symbol:add"
-            list id="page-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              if desktop
+                button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-close"
+                  image "symbol:close" color="-exact-label"
+            if desktop and not wideSettings
+              scroll display="flex" overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" flex-shrink=0 testId="settings-tabs"
+                row gap=6 padding="0 12px 8px"
+                  SettingsTab(page="general", label="General", current=(navPage(e.params.page) == "general"), onPick=showPage)
+                  SettingsTab(page="hosts", label="Remote Hosts", current=(navPage(e.params.page) == "hosts"), onPick=showPage)
+                  SettingsTab(page="machines", label="Machines", current=(navPage(e.params.page) == "machines"), onPick=showPage)
+                  SettingsTab(page="interface", label="Interface", current=(navPage(e.params.page) == "interface"), onPick=showPage)
+                  SettingsTab(page="themes", label="Themes", current=(navPage(e.params.page) == "themes"), onPick=showPage)
+                  SettingsTab(page="terminal", label="Terminal", current=(navPage(e.params.page) == "terminal"), onPick=showPage)
+                  SettingsTab(page="keyboard", label="Keyboard", current=(navPage(e.params.page) == "keyboard"), onPick=showPage)
+                  SettingsTab(page="developer", label="Developer", current=(navPage(e.params.page) == "developer"), onPick=showPage)
+                  SettingsTab(page="about", label="About", current=(navPage(e.params.page) == "about"), onPick=showPage)
+            list id="page-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 width="100%" max-width=720 align-self="center"
               if e.params.page == "general"
                 section
                   row
@@ -2775,8 +2858,14 @@ component Regina
         if e.name == "host"
           column navigationKey=`${e.id}` navigationScroll="host-detail" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-host"
             for h in hostList.filter(x => x.id == e.params.id) key=h.id
-              header display="flex" align-items="center" padding="8px 16px"
-                text h.name role="heading" aria-level=2 testId="hostdetail-title"
+              header display="flex" align-items="center" gap=8 padding="8px 16px"
+                if desktop
+                  button press=back aria-label="Back" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hostdetail-back"
+                    image "symbol:back" color="-exact-label"
+                text h.name role="heading" aria-level=2 flex-grow=(desktop ? 1 : 0) min-width=0 testId="hostdetail-title"
+                if desktop
+                  button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hostdetail-close"
+                    image "symbol:close" color="-exact-label"
               list id="host-detail" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
                 section
                   DiagRow(label="Address", value=h.endpoint, id="hostdetail-endpoint")
@@ -3113,6 +3202,35 @@ component SessionIcon
   view
     view width=size height=size border-radius=(size * 0.26) background-color=tile display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
       image icon color="ink.on-tile" font-size=(size * 0.6)
+
+// One section of the desktop settings window's list (beside the page): its icon and name, lit when its page is open.
+component SettingsNavItem
+  props
+    page: string
+    icon: string
+    tile: string
+    label: string
+    current: bool
+    onPick: action
+  action picked
+    onPick(page)
+  view
+    button press=picked appearance="none" display="flex" align-items="center" gap=10 padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(current ? "-exact-tertiary-fill" : "transparent") aria-current=current testId=`settings-${page}`
+      SessionIcon(icon=icon, tile=tile, size=24)
+      text label flex=1 min-width=0 color="-exact-label" font-weight=(current ? 600 : 400) text-align="left" line-clamp=1
+
+// A section of the desktop settings window when the pane is too narrow for the list beside the page: a tab above it.
+component SettingsTab
+  props
+    page: string
+    label: string
+    current: bool
+    onPick: action
+  action picked
+    onPick(page)
+  view
+    button press=picked appearance="none" padding="5px 12px" border-radius=14 flex-shrink=0 background-color=(current ? "-exact-tertiary-fill" : "transparent") aria-current=current testId=`settings-${page}`
+      text label color="-exact-label" font-weight=(current ? 600 : 400) line-clamp=1
 
 // A settings row: coloured icon, label, grey value, chevron.
 component SettingLink
