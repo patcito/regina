@@ -13,17 +13,17 @@ index 6e40cdf6..ff87c3b4 100644
  
      /// Where the pointer is drawn (`None` draws none).
 diff --git a/host/painted/src/presenter/present_tests.rs b/host/painted/src/presenter/present_tests.rs
-index 1d3c6a14..19ea17d3 100644
+index 1d3c6a14..2654c44f 100644
 --- a/host/painted/src/presenter/present_tests.rs
 +++ b/host/painted/src/presenter/present_tests.rs
-@@ -280,3 +280,30 @@ fn a_hold_created_while_painting_ahead_waits_for_the_serial_picture() {
+@@ -280,3 +280,33 @@ fn a_hold_created_while_painting_ahead_waits_for_the_serial_picture() {
      assert!(p.panel_complete(&e));
      assert!(p.panel_complete(&f), "settled lists admit an ahead frame");
  }
 +
-+/// A GPU canvas whose argument changes and no node with it (a terminal's
-+/// frame from a resource) owes a picture: the host draws on `dirty()`, and
-+/// the new inputs were bound only at the next input's paint.
++/// A GPU canvas whose argument changes with no node changing (a terminal's
++/// frame from a resource, here a timer) owes a picture: a host draws when
++/// `dirty()` says so, and the new input was bound only at the next input's paint.
 +#[test]
 +fn a_canvas_argument_change_alone_owes_a_picture() {
 +    let mut p = display_of(
@@ -31,18 +31,21 @@ index 1d3c6a14..19ea17d3 100644
 +  state n = 0
 +  action bump
 +    n = n + 1
++  task later mount
++    after(50, bump)
 +  view
-+    column
-+      button "Bump" press=bump testId="bump"
-+      canvas surface=term(n) width=40 height=40 testId="term"
++    canvas surface=term(n) width=40 height=40 testId="term"
 +"#,
 +    );
++    // What a display host's picture does first (`submitted_picture`).
++    p.sync_surfaces();
 +    p.frame();
++    assert!(!p.host.runner().has_surface_updates(), "the first inputs were taken");
 +    assert!(!p.dirty(), "nothing is owed once it has painted");
-+    let id = named(&p, "bump");
-+    assert_eq!(p.host.dispatch_at(id, Event::Press, 100.), None);
++    assert_eq!(p.advance(100.), None);
 +    assert!(p.host.runner().has_surface_updates(), "the canvas's argument changed");
 +    assert!(p.dirty(), "its new input is owed a picture");
++    p.sync_surfaces();
 +    p.frame();
 +    assert!(!p.host.runner().has_surface_updates(), "the picture took it");
 +    assert!(!p.dirty());
