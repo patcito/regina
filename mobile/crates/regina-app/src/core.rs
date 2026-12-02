@@ -23,6 +23,8 @@ use crate::screen::Screen;
 mod pane_ops;
 pub use pane_ops::{FloatView, PaneDivider, PaneLayoutView, PanePlace};
 
+/// A task goes to a new program this long after it started (it needs a moment to listen).
+const TASK_DELAY_MS: f64 = 4000.0;
 const LOG_LINES: usize = 400;
 /// The generation of the previous (desktop) app's import this build knows. A
 /// store marked with an older one is asked again once: the first import could
@@ -587,6 +589,20 @@ pub struct AppCore {
     transfers: BTreeMap<(HostId, u64), Transfer>,
     transfer_done: Vec<crate::transfer::Done>,
     transfer_seq: u64,
+    /// What a script asked for with a new space or tab, in the order the creates were sent (a core answers in order).
+    run_on_create: VecDeque<RunOnCreate>,
+    /// Text to send to a terminal at a time (ms): a task for a program that needs a moment to start.
+    sends_due: Vec<(f64, HostId, String, String)>,
+    /// Calls made for [`Self::send_line`], waiting for nothing: their tokens.
+    line_calls: BTreeSet<(HostId, u64)>,
+}
+
+/// What to do when a new space or tab's terminal exists: start a program in it, send it a task, and whether to show it.
+#[derive(Clone, Debug, Default)]
+pub struct RunOnCreate {
+    pub argv: Vec<String>,
+    pub task: String,
+    pub focus: bool,
 }
 
 /// One call of a put or a download waiting for its answer.
@@ -641,6 +657,9 @@ impl AppCore {
             transfers: BTreeMap::new(),
             transfer_done: Vec::new(),
             transfer_seq: 0,
+            run_on_create: VecDeque::new(),
+            sends_due: Vec::new(),
+            line_calls: BTreeSet::new(),
         }
     }
 
@@ -1225,8 +1244,21 @@ impl AppCore {
                 }
                 BackendEvent::Created { key, workspace, .. } => {
                     self.pending_create.remove(&workspace);
-                    self.created = key.encode();
-                    self.log(format!("opened {} in {workspace}", self.created));
+                    let opts = self.run_on_create.pop_front();
+                    // A script that asked not to move the person leaves the new terminal unshown.
+                    if opts.as_ref().is_none_or(|o| o.focus) {
+                        self.created = key.encode();
+                    }
+                    self.log(format!("opened {} in {workspace}", key.encode()));
+                    if let Some(o) = opts {
+                        if !o.argv.is_empty() {
+                            let line = format!("exec {}", crate::transfer::shell_words(&o.argv));
+                            self.send_line(&key.host, &key.terminal, &line);
+                        }
+                        if !o.task.is_empty() {
+                            self.sends_due.push((now + TASK_DELAY_MS, key.host.clone(), key.terminal.clone(), o.task));
+                        }
+                    }
                 }
                 BackendEvent::Failed { key, op, error } => {
                     if let Some(key) = key {
@@ -1261,6 +1293,8 @@ impl AppCore {
                 BackendEvent::Rpc { host, token, result } => {
                     if self.transfers.contains_key(&(host.clone(), token)) {
                         self.transfer_answer(&host, token, result);
+                    } else if self.line_calls.remove(&(host.clone(), token)) {
+                        self.line_answered(&host, token, result);
                     } else {
                         self.machine_answer(&host, token, result);
                     }
@@ -1269,6 +1303,7 @@ impl AppCore {
             }
         }
         self.poll_machines(now);
+        self.send_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
         // screen the VT engine never draws right again, and a dropped
         // `PtyState` an acknowledgement echo prediction waits for. The data
@@ -1502,6 +1537,13 @@ impl AppCore {
         }
     }
 
+    fn line_answered(&mut self, host: &str, token: u64, result: Result<String, String>) {
+        if let Err(e) = result {
+            self.log(format!("{host}: a script's text was not sent: {e}"));
+        }
+        let _ = token;
+    }
+
     fn transfer_answer(&mut self, host: &str, token: u64, result: Result<String, String>) {
         let Some(job) = self.transfers.remove(&(host.to_string(), token)) else { return };
         match job {
@@ -1553,6 +1595,86 @@ impl AppCore {
     /// What puts and downloads finished since the last call.
     pub fn take_transfers(&mut self) -> Vec<crate::transfer::Done> {
         std::mem::take(&mut self.transfer_done)
+    }
+
+
+    // ---- what a script (the control socket) asks of the workspace ------------
+
+    /// A new space, as `space.new` with its options: `folder` (default: the host's home), `machine`
+    /// (default: the host core itself), and what to run in its first shell.
+    pub fn create_space_with(&mut self, host: &str, name: &str, folder: Option<&str>, machine: Option<&str>, run: RunOnCreate) -> Result<(), BackendError> {
+        let now = self.now;
+        let machine = machine.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+        let folder = match (folder.map(str::trim).filter(|f| !f.is_empty()), &machine) {
+            (Some(f), _) => f.to_string(),
+            (None, None) => self.backend().server_info(host).map(|i| i.home).unwrap_or_default(),
+            (None, Some(_)) => String::new(),
+        };
+        if self.backend().layout(host).filter(|l| l.loaded).is_none() {
+            return Err(BackendError::Refused("This host's layout is not loaded yet.".into()));
+        }
+        let plan = NewIn::Space { space: layout::fresh_id("sp"), tab: layout::fresh_id("tb"), pane: layout::fresh_id("p"), name: name.trim().to_string(), folder, machine };
+        self.create_plan(host, plan, now)?;
+        self.run_on_create.push_back(run);
+        Ok(())
+    }
+
+    /// A new tab of `space` (the first one when none is named).
+    pub fn create_tab_with(&mut self, host: &str, space: &str, name: &str, folder: Option<&str>, run: RunOnCreate) -> Result<(), BackendError> {
+        let now = self.now;
+        let state = self.backend().layout(host).filter(|l| l.loaded).ok_or_else(|| BackendError::Refused("This host's layout is not loaded yet.".into()))?;
+        let space = if space.is_empty() {
+            state.doc.spaces.first().map(|s| s.id.clone())
+        } else {
+            state.doc.space(space).map(|s| s.id.clone())
+        }
+        .ok_or_else(|| BackendError::NotFound(if space.is_empty() { "a space".into() } else { format!("space {space}") }))?;
+        let folder = match folder.map(str::trim).filter(|f| !f.is_empty()) {
+            Some(f) => f.to_string(),
+            None => self.backend().workspaces(host).into_iter().find(|w| w.id == space).map(|w| w.cwd).unwrap_or_default(),
+        };
+        let plan = NewIn::Tab { space, tab: layout::fresh_id("tb"), pane: layout::fresh_id("p"), name: name.trim().to_string(), folder, at: None };
+        self.create_plan(host, plan, now)?;
+        self.run_on_create.push_back(run);
+        Ok(())
+    }
+
+    /// `text` typed into a terminal and Enter, by the core (`terminal.send`): a program started with `exec <line>`.
+    fn send_line(&mut self, host: &str, terminal: &str, text: &str) {
+        let params = serde_json::json!({"terminal": terminal, "text": text, "force": true});
+        match self.backend_mut().rpc(host, "terminal.send", params.to_string()) {
+            Ok(token) => {
+                self.line_calls.insert((host.to_string(), token));
+            }
+            Err(e) => self.log(format!("{host}: could not send to {terminal}: {e}")),
+        }
+    }
+
+    /// Texts whose time has come.
+    fn send_due(&mut self, now: f64) {
+        if self.sends_due.is_empty() {
+            return;
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sends_due).into_iter().partition(|(at, ..)| *at <= now);
+        self.sends_due = later;
+        for (_, host, terminal, text) in due {
+            self.send_line(&host, &terminal, &text);
+        }
+    }
+
+    /// A terminal's address as a script gives it: `host~t7` as the app names it, or the core's `t7`
+    /// (then on `host`).
+    pub fn terminal_key_for(&self, host: &str, id: &str) -> String {
+        if TerminalKey::decode(id).is_some_and(|k| !k.host.is_empty()) && id.contains('~') {
+            id.to_string()
+        } else {
+            TerminalKey::new(host, id).encode()
+        }
+    }
+
+    /// The tab id's space (a tab id is only known within its space's document).
+    pub fn space_of_tab(&self, host: &str, tab: &str) -> Option<String> {
+        self.spaces(host).into_iter().find(|s| s.tabs.iter().any(|t| t.id == tab)).map(|s| s.id)
     }
 
     fn raise(&mut self, key: &TerminalKey, to: Status) {

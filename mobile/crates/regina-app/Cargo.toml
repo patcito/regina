@@ -13,6 +13,10 @@ description = "Regina mobile: the app's state and its Backend seam (hosts, conne
 [lib]
 name = "regina_app"
 
+[[bin]]
+name = "regina-app"
+path = "src/bin/regina-app.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

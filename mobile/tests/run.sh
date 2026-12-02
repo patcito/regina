@@ -246,9 +246,10 @@ FAKE
     cp "$T/pkg/libregina_gpu.so" "$T/pkg/stripped.so"; strip --strip-unneeded "$T/pkg/stripped.so" 2>/dev/null || true
     if ! cmp -s "$T/pkg/libregina_gpu.so" "$T/pkg/stripped.so"; then
       expect "package-linux ships the GPU module byte for byte and the assets the host reads" 0 "wrote " -- \
-        env REGINA_LINUX_BINARY="$T/pkg/regina-linux" REGINA_MIN_FREE_GB=1 "$S/package-linux" --out "$T/pkg/out"
+        env REGINA_LINUX_BINARY="$T/pkg/regina-linux" REGINA_APP_CLI="$(type -P true)" REGINA_MIN_FREE_GB=1 "$S/package-linux" --out "$T/pkg/out"
       mkdir -p "$T/pkg/x" && tar -xzf "$T/pkg"/out/regina-exact-linux-*.tar.gz -C "$T/pkg/x" --strip-components=1
       if [ "$(sha256sum <"$T/pkg/x/bin/libregina_gpu.so")" = "$(sha256sum <"$T/pkg/libregina_gpu.so")" ]; then ok "the packaged GPU module is the built one (not stripped)"; else no "the packaged GPU module differs from the built one: the host would refuse it"; fi
+      if [ -x "$T/pkg/x/bin/regina-app" ]; then ok "the package carries the regina-app command line"; else no "the package has no bin/regina-app"; fi
       if [ -s "$T/pkg/x/bin/assets/regina-logo.svg" ]; then ok "the package carries assets/regina-logo.svg beside the host"; else no "the package has no assets/regina-logo.svg"; fi
       printf '#!/bin/sh\nenv | grep "^EXACT_" | sort\n' >"$T/pkg/x/bin/regina-linux"; chmod +x "$T/pkg/x/bin/regina-linux"
       expect "the launcher turns the GPU canvases on and points EXACT_ASSETS at the assets" 0 "EXACT_ASSETS=$T/pkg/x/bin" -- \
@@ -257,7 +258,7 @@ FAKE
       # A module that is not the one the host names is refused at packaging, not after the release.
       printf 'x' >>"$T/pkg/libregina_gpu.so"
       expect "package-linux refuses a GPU module the host does not name" 1 "is not the GPU module" -- \
-        env REGINA_LINUX_BINARY="$T/pkg/regina-linux" REGINA_MIN_FREE_GB=1 "$S/package-linux" --out "$T/pkg/out2"
+        env REGINA_LINUX_BINARY="$T/pkg/regina-linux" REGINA_APP_CLI="$(type -P true)" REGINA_MIN_FREE_GB=1 "$S/package-linux" --out "$T/pkg/out2"
     else
       echo "SKIP  package-linux GPU module checks: this strip leaves the probe library unchanged"
     fi
@@ -274,7 +275,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 229 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 238 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -319,6 +320,8 @@ if group client; then
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
     expect "regina-data: a file dropped on another machine's terminal is copied there (terminal.put) and its path typed in, a big file there downloads in pieces into Downloads, never over another (real scratch core)" 0 "test result: ok. 1 passed" -- 
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test transfer 2>&1'
+    expect "regina-data: the control socket against a real core: a script makes, lists, renames and closes a space with a program in it, the view hears its own commands, a refused one is refused" 0 "test result: ok. 1 passed" -- 
+      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test control 2>&1'
   else
     echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"
   fi
@@ -399,7 +402,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 33 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 35 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"

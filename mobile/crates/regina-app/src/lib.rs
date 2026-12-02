@@ -12,6 +12,7 @@ pub mod app_update;
 pub mod commands;
 pub mod keymap;
 pub mod settings_file;
+pub mod control;
 pub mod core;
 pub mod floats;
 pub mod keys;

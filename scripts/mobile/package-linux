@@ -66,7 +66,7 @@ icon="$APP_DIR/assets/icon.png"
 [ -f "$icon" ] || die "no app icon at $icon"
 exact_cmd=(bun --no-env-file regina/exact.mjs linux --json)
 
-members=(bin/regina-linux bin/libregina_gpu.so bin/regina bin/assets/regina-logo.svg "share/applications/$APP_ID.desktop"
+members=(bin/regina-linux bin/libregina_gpu.so bin/regina bin/regina-app bin/assets/regina-logo.svg "share/applications/$APP_ID.desktop"
   "share/icons/hicolor/1024x1024/apps/$APP_ID.png" install.sh PKGBUILD README.txt)
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -138,6 +138,18 @@ fi
 gpu="$(dirname "$binary")/libregina_gpu.so"
 [ -f "$gpu" ] || die "no libregina_gpu.so beside $binary (Exact builds it with the Linux host; REGINA_LINUX_BINARY needs it too)"
 
+# The command line (regina-app do, ls, commands, status, check): a small binary of its own, built by cargo.
+cli=""
+if [ -n "${REGINA_APP_CLI:-}" ]; then
+  cli="$REGINA_APP_CLI"
+else
+  note "cargo build --release --bin regina-app (the command line)"
+  in_mobile -- cargo build --release --manifest-path crates/regina-app/Cargo.toml --bin regina-app >"$OUT_DIR/$name.cli.log" 2>&1 \
+    || die "building regina-app failed; see $OUT_DIR/$name.cli.log"
+  cli="$MOBILE/crates/regina-app/target/release/regina-app"
+fi
+[ -f "$cli" ] || die "no regina-app command line at $cli"
+
 stage="$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 pkg="$stage/$name"
@@ -158,6 +170,8 @@ chmod 755 "$pkg/bin/regina-linux"
 # module draws nothing: the terminal area stays blank (0.1.32 shipped it
 # stripped). Checked just below, and again after the tarball is written.
 install -m 755 "$gpu" "$pkg/bin/libregina_gpu.so"
+install -m 755 "$cli" "$pkg/bin/regina-app"
+command -v strip >/dev/null 2>&1 && strip --strip-unneeded "$pkg/bin/regina-app" 2>/dev/null || true
 gpu_sha="$(sha256sum "$gpu" | awk '{print $1}')"
 grep -aqF "\"sha256\":\"$gpu_sha\"" "$binary" \
   || die "$gpu (sha256 $gpu_sha) is not the GPU module $binary names: the host would refuse it and draw no terminal. Rebuild both together (bun exact.mjs linux twice)."
@@ -276,7 +290,7 @@ refresh() {
 }
 
 if [ "$uninstall" = 1 ]; then
-  rm -f "$bindir/regina" "$bindir/regina-linux" "$bindir/libregina_gpu.so" "$entry" "$icon"
+  rm -f "$bindir/regina" "$bindir/regina-app" "$bindir/regina-linux" "$bindir/libregina_gpu.so" "$entry" "$icon"
   rm -rf "$prefix/share/regina/assets"
   rmdir "$prefix/share/regina" 2>/dev/null || true
   refresh
@@ -289,6 +303,7 @@ install -m 755 "$here/bin/regina-linux" "$bindir/regina-linux"
 # Exact opens the terminal canvas module from beside the binary.
 install -m 755 "$here/bin/libregina_gpu.so" "$bindir/libregina_gpu.so"
 install -m 755 "$here/bin/regina" "$bindir/regina"
+install -m 755 "$here/bin/regina-app" "$bindir/regina-app"
 # The files the app names by path (the logo); the launcher points EXACT_ASSETS here.
 rm -rf "$prefix/share/regina/assets"
 mkdir -p "$prefix/share/regina"
@@ -353,6 +368,7 @@ sha256sums=('@SHA256@')
 package() {
   cd "${srcdir}/regina-exact-linux-${_sha}"
   install -Dm755 bin/regina "${pkgdir}/usr/bin/regina"
+  install -Dm755 bin/regina-app "${pkgdir}/usr/bin/regina-app"
   install -Dm755 bin/regina-linux "${pkgdir}/usr/bin/regina-linux"
   install -Dm755 bin/libregina_gpu.so "${pkgdir}/usr/bin/libregina_gpu.so"
   install -d "${pkgdir}/usr/share/regina"
@@ -414,6 +430,13 @@ Keyboard and mouse
   triple click              select the line
   Shift + drag              select even while a program has the mouse
   wheel                     scroll the scrollback
+
+Command line
+------------
+bin/regina-app drives a running window: regina-app ls, regina-app do space.new
+--name api, regina-app commands, regina-app status, regina-app check, and
+regina-app --skill (the agent skill). It talks to the window over
+\$HERDR_APP_HOME/herdr-app.sock, as herdr-app did.
 
 Arch Linux
 ----------
