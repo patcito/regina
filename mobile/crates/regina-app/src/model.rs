@@ -423,6 +423,12 @@ pub struct Terminal {
     pub cwd: String,
     /// The foreground process (argv0).
     pub program: String,
+    /// What an agent in it reported itself as (OSC 7501 `app`, `claude-code`), or empty.
+    #[serde(default)]
+    pub agent: String,
+    /// The foreground process's whole argv, when the core gave it.
+    #[serde(default)]
+    pub argv: Vec<String>,
     pub status: Status,
     /// Epoch milliseconds of the last output or input.
     pub last_activity_ms: f64,
@@ -433,6 +439,35 @@ pub struct Terminal {
 impl Terminal {
     pub fn app(&self) -> AppKind {
         AppKind::detect(&self.program, &self.title)
+    }
+
+    /// How 0.1.27 showed it ([`crate::programs::of`]): the agent's report, else its argv (else its
+    /// program's name). An agent this app knows by its title alone (one run through node) keeps
+    /// that agent's logo.
+    pub fn shown(&self) -> crate::programs::Program {
+        let argv: Vec<String> = if !self.argv.is_empty() {
+            self.argv.clone()
+        } else if !self.program.trim().is_empty() {
+            vec![self.program.trim().to_string()]
+        } else {
+            Vec::new()
+        };
+        let p = crate::programs::of(Some(self.agent.trim()).filter(|a| !a.is_empty()), &argv);
+        if p.agent || crate::programs::is_agent_key(&p.key) {
+            return p;
+        }
+        match self.app() {
+            AppKind::ClaudeCode => crate::programs::of(None, &["claude".into()]),
+            AppKind::Codex => crate::programs::of(None, &["codex".into()]),
+            AppKind::Gemini => crate::programs::of(None, &["gemini".into()]),
+            _ => p,
+        }
+    }
+
+    /// An agent, for the desktop's Agents panel: it reported itself, or it runs a program 0.1.27's table lists as one.
+    pub fn is_agent(&self) -> bool {
+        let p = self.shown();
+        p.agent || crate::programs::is_agent_key(&p.key)
     }
 
     /// The row's bold title: the person's name for it, else the program's display name.
@@ -589,6 +624,8 @@ mod tests {
             custom_title: String::new(),
             cwd: "/home/a/code".into(),
             program: "claude".into(),
+            agent: String::new(),
+            argv: Vec::new(),
             status: Status::Running,
             last_activity_ms: 0.0,
             cols: 80,
@@ -637,6 +674,8 @@ mod tests {
             custom_title: String::new(),
             cwd: String::new(),
             program: "zsh".into(),
+            agent: String::new(),
+            argv: Vec::new(),
             status: s,
             last_activity_ms: 0.0,
             cols: 80,

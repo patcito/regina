@@ -337,6 +337,9 @@ pub struct LayoutView {
     /// The tabs stand in a column (`tabs` with `vertical: true`) instead of a bar.
     pub tabs_vertical: bool,
     pub tabs_px: f64,
+    /// The Agents panel's share of the sidebar's lists: the `agents` node's weight over its and the
+    /// `spaces` node's (a weight a node does not give is 1; 0.5 in 0.1.27's main), kept within 0.15..0.85.
+    pub agents_share: f64,
     /// `light` and `dark` theme ids the layout names ("": the person's own).
     pub theme_light: String,
     pub theme_dark: String,
@@ -384,6 +387,23 @@ fn theme_pair(tree: &Value) -> (String, String) {
     }
 }
 
+/// A node's weight in its column (1 when it gives a px or nothing).
+fn weight_of(n: Option<&Value>) -> f64 {
+    n.and_then(|n| n.get("size")?.get("weight")?.as_f64()).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(1.0)
+}
+
+/// See [`LayoutView::agents_share`].
+fn agents_share(t: &Value) -> f64 {
+    let (s, a) = (weight_of(find(t, "spaces")), weight_of(find(t, "agents")));
+    (a / (s + a)).clamp(0.15, 0.85)
+}
+
+/// The `agents` weight that gives the panel `share` of the lists beside the `spaces` node's own weight.
+pub fn agents_weight_for(tree: &Value, share: f64) -> f64 {
+    let share = share.clamp(0.15, 0.85);
+    weight_of(find(tree, "spaces")) * share / (1.0 - share)
+}
+
 pub fn view(e: &Effective) -> LayoutView {
     let t = &e.tree;
     let sidebar = find(t, "sidebar").or_else(|| node_with_mod(t, &["spaces", "agents"]));
@@ -402,6 +422,7 @@ pub fn view(e: &Effective) -> LayoutView {
         tabs_shown: shown(tabs),
         tabs_vertical: vertical,
         tabs_px: tabs.and_then(px_of).unwrap_or(0.0),
+        agents_share: agents_share(t),
         theme_light,
         theme_dark,
         font_size: t.get("font_size").and_then(Value::as_f64).unwrap_or(0.0),
@@ -674,6 +695,13 @@ mod tests {
         assert_eq!(view(&load(&home, "main")).sidebar_px, 320.0);
         resize(&home, "main", "sidebar", Some(9000.0), None).unwrap();
         assert_eq!(view(&load(&home, "main")).sidebar_px, 480.0, "kept in the node's own max");
+        // The Agents panel's share: half in 0.1.27's main, what a drag wrote after, within its bounds.
+        assert_eq!(view(&load(&home, "main")).agents_share, 0.5);
+        let w = agents_weight_for(&load(&home, "main").tree, 0.3);
+        resize(&home, "main", "agents", None, Some(w)).unwrap();
+        assert!((view(&load(&home, "main")).agents_share - 0.3).abs() < 1e-9);
+        resize(&home, "main", "agents", None, Some(1000.0)).unwrap();
+        assert_eq!(view(&load(&home, "main")).agents_share, 0.85);
         assert!(resize(&home, "main", "sidebar", None, None).is_err());
         assert!(visibility(&home, "main", "nope", None).unwrap_err().contains("no node"));
         // A parent hides what is under it.

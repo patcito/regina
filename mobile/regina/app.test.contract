@@ -1888,7 +1888,7 @@ test "the desktop sidebar lists a slim row per space under its machine, and the 
   clock settle
   expect state termKey == "demostudio~2"
 
-test "a machine folds, and its space has a right-click menu with Rename, the worktree items (not available yet) and Close"
+test "a machine folds, and its space has a right-click menu with Rename, the worktree items and Close"
   stored demoMode true
   clock +1000
   clock data
@@ -1903,6 +1903,198 @@ test "a machine folds, and its space has a right-click menu with Rename, the wor
   tap "space-demostudio~storefront" contextmenu
   clock settle
   expect tree has "smenu-rename"
-  expect disabled "smenu-new-worktree"
-  expect disabled "smenu-open-worktree"
+  expect enabled "smenu-new-worktree"
+  expect enabled "smenu-open-worktree"
   expect tree has "smenu-close"
+
+// The sidebar's git (machine.exec of git on each visible space's machine; the demo core answers from its own repos):
+// the branch when the name does not say it, ahead/behind, and a worktree drawn under its main checkout.
+test "the desktop sidebar shows each space's branch, its ahead and behind, and nests a worktree under its repo"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "section-note-demostudio~storefront" == "checkout-v2"
+  expect text "section-ahead-demostudio~storefront" == "↑2"
+  expect tree missing "section-behind-demostudio~storefront"
+  expect text "section-behind-demostudio~design-system" == "↓213"
+  expect text "section-note-demostudio~design-system" == ""
+  expect text "section-tree-demostaging~tls-rotation" == "└─"
+  expect tree missing "section-tree-demostaging~api"
+  expect state home.hosts.2.sections.1.name == "tls-rotation"
+  expect state home.hosts.2.sections.2.name == "deploys"
+
+test "New Worktree makes the branch's checkout on the space's machine and opens it, or says what git said"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront" contextmenu
+  clock settle
+  tap "smenu-new-worktree"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "wt-dialog"
+  expect text "wt-title" == "New Worktree of storefront"
+  expect text "wt-detail" == "A new space on a checkout in ~/.herdr/worktrees/storefront/. A branch that exists is checked out; a new one starts from here."
+  // The field starts as the space's branch, which another checkout has: git refuses it, in the dialog.
+  expect state wtText == "checkout-v2"
+  tap "wt-create"
+  clock +1000
+  clock data
+  expect text "wt-error" == "fatal: 'checkout-v2' is already used by worktree at '/home/dev/code/storefront'"
+  type "wt-field" "fix/receipt-email"
+  tap "wt-create"
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  // The worktree's space opens at once and the dialog closes (its job is over: wtSeq is cleared by wtFinish).
+  expect state termKey == "demostudio~100"
+  expect state term.workspace == "fix-receipt-email"
+  expect state wtSeq == ""
+
+test "Open Worktree lists the repo's checkouts, filters them and opens the space already on one"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostaging~api" contextmenu
+  clock settle
+  tap "smenu-open-worktree"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "wt-title" == "Open Worktree of infra"
+  expect text "wt-count" == "2 checkouts"
+  expect text "wt-note-main" == "main checkout"
+  expect text "wt-note-tls-rotation" == "open"
+  type "wt-field" "nothing-like-it"
+  clock +1000
+  clock data
+  expect tree has "wt-none"
+  expect text "wt-count" == "0/2 checkouts"
+  type "wt-field" "tls"
+  clock +1000
+  clock data
+  expect tree missing "wt-row-main"
+  tap "wt-row-tls-rotation"
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  expect state termKey == "demostaging~3"
+  expect state wtSeq == ""
+
+test "Open Worktree outside a repository says so"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostaging~deploys" contextmenu
+  clock settle
+  tap "smenu-open-worktree"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "wt-detail" == "~/deploys is not in a git repository."
+  expect tree missing "wt-field"
+  tap "wt-cancel"
+  clock settle
+  expect state wtSeq == ""
+
+// 0.1.27's logos by its program table: the demo has one agent of every program it lists.
+test "the Agents panel draws every agent with 0.1.27's logo for its program"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "agent-demostudio~1"
+  expect text "agent-title-demostaging~13" == "Antigravity"
+  expect text "agent-title-demostaging~6" == "OpenCode"
+  expect text "agent-title-demostaging~22" == "Prime"
+  expect text "agent-title-demostaging~25" == "my-bot"
+  expect state agentRows.length == 27
+  // A shell and an editor are no agents.
+  expect tree missing "agent-demostudio~4"
+  expect tree missing "agent-demoair~2"
+
+// The sidebar's right edge and the Agents panel's top edge are dragged; each is written to the layout file
+// (layout.resize) on release and read back from it. Both are put back, for the tests after (one app folder).
+test "dragging the sidebar's edge sizes it and dragging the Agents panel's edge moves its share, both kept in the layout"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // An earlier test left the terminals layout (no sidebar) shown in the shared app folder: main again.
+  tap "open-settings"
+  clock settle
+  tap "settings-interface"
+  clock settle
+  clock +1000
+  clock data
+  tap "window-layout-main"
+  clock settle
+  clock +1000
+  clock data
+  tap "page-close"
+  clock settle
+  clock +1000
+  clock data
+  expect state lay.name == "main"
+  expect state lay.sidebarPx == 268
+  expect state lay.agentsShare == 0.5
+  tap "side-resize" drag 60 0 mouse
+  clock +1000
+  clock data
+  clock settle
+  expect state lay.sidebarPx == 328
+  expect state sideHeld == 0
+  tap "side-resize" drag 400 0 mouse
+  clock +1000
+  clock data
+  clock settle
+  expect state lay.sidebarPx == 480
+  tap "side-resize" drag -212 0 mouse
+  clock +1000
+  clock data
+  clock settle
+  expect state lay.sidebarPx == 268
+  tap "agents-resize" drag 0 60 mouse
+  clock +1000
+  clock data
+  clock settle
+  expect state lay.agentsShare <= 0.45
+  expect state agentsDrag == 0
+  tap "agents-resize" drag 0 -60 mouse
+  clock +1000
+  clock data
+  clock settle
+  expect state lay.agentsShare >= 0.49
+  expect state lay.agentsShare <= 0.51

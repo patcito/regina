@@ -116,7 +116,20 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
         }
         "layoutDo" => {
             let name = text(args, 0);
-            let given = regina_app::commands::find(&name).map(|c| regina_app::commands::shorthand(c, &text(args, 1))).unwrap_or(serde_json::Value::Null);
+            // An argument as JSON (`{"id":"sidebar","px":300}`, a drag's) is the command's whole arguments; any other text its first.
+            let arg = text(args, 1);
+            let given = match serde_json::from_str::<serde_json::Value>(&arg) {
+                Ok(v @ serde_json::Value::Object(_)) => v,
+                _ => regina_app::commands::find(&name).map(|c| regina_app::commands::shorthand(c, &arg)).unwrap_or(serde_json::Value::Null),
+            };
+            // The Agents panel's drag gives its share of the lists: the `agents` weight beside the `spaces` one.
+            let given = match given.get("share").and_then(serde_json::Value::as_f64) {
+                Some(share) => {
+                    let tree = regina_app::layouts::load(&dir, &regina_app::layouts::active(&dir)).tree;
+                    serde_json::json!({ "id": given["id"].clone(), "weight": regina_app::layouts::agents_weight_for(&tree, share) })
+                }
+                None => given,
+            };
             match regina_app::layouts::run(&dir, &name, &given) {
                 Ok(o) => Reply { ok: true, error: String::new(), code: String::new(), id: o.shown }.to_value(),
                 Err(e) => reply(false, &e),
@@ -687,6 +700,7 @@ fn layout_view(e: &regina_app::layouts::Effective) -> Value {
         tabs_shown: v.tabs_shown,
         tabs_vertical: v.tabs_vertical,
         tabs_px: v.tabs_px,
+        agents_share: v.agents_share,
         theme_light: v.theme_light,
         theme_dark: v.theme_dark,
         font_size: v.font_size,

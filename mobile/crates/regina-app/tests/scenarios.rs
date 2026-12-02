@@ -76,8 +76,25 @@ fn demo_mode_shows_three_hosts_grouped_by_workspace() {
     assert_eq!(rows[3].app, AppKind::Neovim);
     assert_eq!(rows[3].ago, "15m");
     assert_eq!(studio.workspaces[0].status, Status::Blocked, "a section shows its most urgent status");
-    assert_eq!(home.total, 10);
-    assert_eq!(home.shown, 10);
+    // Ten sessions, a worktree's shell and the agent zoo on staging-1 (one agent of every program 0.1.27's table lists).
+    assert_eq!(home.total, 33);
+    assert_eq!(home.shown, 33);
+}
+
+#[test]
+fn the_demo_has_an_agent_of_every_program_and_each_shows_its_own_logo() {
+    let app = demo();
+    let home = app.home(&HomeQuery::default());
+    let rows: Vec<_> = home.hosts.iter().flat_map(|h| h.workspaces.iter().flat_map(|w| w.rows.iter())).collect();
+    for key in regina_app::programs::agent_keys() {
+        let row = rows.iter().find(|r| r.program.key == *key).unwrap_or_else(|| panic!("no demo agent shows as {key}"));
+        assert!(row.agent, "{key} is in the Agents panel");
+        assert!(!row.program.icon.is_empty(), "{key} has a logo");
+    }
+    let agy = rows.iter().find(|r| r.program.key == "antigravity").unwrap();
+    assert_eq!((agy.title.as_str(), agy.program.icon.as_str(), agy.program.tint), ("Antigravity", "antigravity.svg", false));
+    // A shell and an editor are not agents.
+    assert!(rows.iter().filter(|r| r.program.key == "shell" || r.program.key == "nvim").all(|r| !r.agent));
 }
 
 #[test]

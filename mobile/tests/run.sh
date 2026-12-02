@@ -294,9 +294,9 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 261 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 281 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
-  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 20 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
   expect "regina-app: the previous desktop app's machines and settings, from a real fixture on disk" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test legacy_import
@@ -312,9 +312,9 @@ if group client; then
     wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
   expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
     wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 32 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 36 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
-  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists" 0 "test result: ok. 12 passed" -- \
+  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 13 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
   expect "regina-client vs herdr-core over its unix socket and the ssh stdio proxy (via command): shell, restart, QUIC then ssh fallback, login refusals" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
@@ -355,7 +355,7 @@ if group netem; then
     if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
   done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
-    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 12 passed" -- \
+    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 13 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
   else
     echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
@@ -421,7 +421,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 40 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 41 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -450,7 +450,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^68 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^74 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
@@ -460,7 +460,7 @@ if group screens; then
     }
     expect "files.test.contract: settings.json seeds the app and a change is written back, the other keys kept" 0 '^2 passed, 0 failed' -- files_test
     expect "settings.json after the run: font_size written back, zoom and theme untouched" 0 '"font_size": 18' -- files_test_result
-    expect "screenshots of every screen, light and dark" 0 "^104$" -- \
+    expect "screenshots of every screen, light and dark" 0 "^110$" -- \
       wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"

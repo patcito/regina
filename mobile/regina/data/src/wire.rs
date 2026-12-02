@@ -223,6 +223,15 @@ fn wire_request(request: PortRequest) -> WireRequest {
         PortRequest::DocSet { name, version, value, on } => WireRequest::DocSet { name, version, value, on },
         PortRequest::Close { terminal } => WireRequest::Close { terminal },
         PortRequest::Rename { terminal, name } => WireRequest::Rename { terminal, name },
+        PortRequest::Exec(c) => WireRequest::Exec(regina_client::exec::ExecCall {
+            argv: c.argv,
+            line: c.line,
+            on: c.on,
+            cwd: c.cwd,
+            env: c.env,
+            timeout_secs: c.timeout_secs,
+            input: c.input,
+        }),
     }
 }
 
@@ -309,6 +318,13 @@ fn workspace(w: WireWorkspace) -> Workspace {
                 title: t.title,
                 custom_title: t.name,
                 cwd: t.foreground_cwd.unwrap_or(t.cwd),
+                // An agent's own report (OSC 7501 `app`) and what runs in front, as 0.1.27 read them
+                // for the program table (`regina_app::programs`).
+                agent: t.raw["status"]["app"].as_str().unwrap_or_default().to_string(),
+                argv: t.raw["foreground"]["argv"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
                 program: t.foreground.unwrap_or_default(),
                 status: status(t.status),
                 last_activity_ms: t.last_activity_ms as f64,

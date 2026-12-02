@@ -93,6 +93,9 @@ pub enum Request {
         value: String,
         on: Option<String>,
     },
+    /// `machine.exec` (typed): answered with [`crate::exec::ExecOutput::to_json_text`], its
+    /// output decoded on the worker thread. It waits for the run's own timeout and a little more.
+    Exec(crate::exec::ExecCall),
 }
 
 /// What happened, per connection, in order.
@@ -375,6 +378,16 @@ impl Network {
                 let parsed: serde_json::Value = serde_json::from_str(&params).unwrap_or(serde_json::Value::Null);
                 let r = client.call_timeout(&method, parsed, RPC_TIMEOUT);
                 reply(r.map(|v| v.to_string()))
+            }),
+            Request::Exec(call) => Box::new(move || {
+                let r = call.params().map_err(|e| Error::new(ErrorKind::Rpc("invalid_params".into()), e)).and_then(|params| {
+                    let secs = u64::from(call.timeout_secs.unwrap_or(60).clamp(1, crate::exec::MAX_TIMEOUT_SECS));
+                    let v = client.call_timeout(crate::exec::METHOD, params, Duration::from_secs(secs + 15))?;
+                    crate::exec::ExecOutput::from_reply(&v)
+                        .map(|o| o.to_json_text())
+                        .map_err(|e| Error::new(ErrorKind::Rpc("bad_reply".into()), e))
+                });
+                reply(r)
             }),
             Request::DocGet { name, on } => Box::new(move || {
                 let mut params = serde_json::json!({"name": name});

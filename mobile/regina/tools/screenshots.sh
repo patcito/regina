@@ -76,6 +76,11 @@ drive_desktop sidebar-menu 1100x720 "tap section-demostudio~storefront hover" "c
 drive_desktop sidebar-search 1100x720 "tap toggle-search" "type search code" "clock data"
 drive_desktop spaces 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data"
 drive_desktop spaces-menu 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap section-demostudio~storefront hover" "tap space-more-demostudio~storefront" "clock settle"
+# The sidebar's git (branch, ahead/behind, a worktree under its repo) and the agents of every program 0.1.27 lists, with their logos;
+# New Worktree and Open Worktree from a space's menu.
+drive_desktop sidebar-git 1100x900 "clock +1000" "clock data" "clock +1000" "clock data"
+drive_desktop worktree-new 1100x720 "clock +1000" "clock data" "tap space-demostudio~storefront contextmenu" "clock settle" "tap smenu-new-worktree" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
+drive_desktop worktree-open 1100x720 "clock +1000" "clock data" "tap space-demostaging~api contextmenu" "clock settle" "tap smenu-open-worktree" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 drive_desktop spaces-rename 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key F2" "clock settle"
 drive_desktop spaces-new 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+T" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+N" "clock settle" "clock +1000" "clock data"
 # Panes (desktop): one canvas per pane of the open tab, with the focused one ringed. 1, 2 and 4 panes.

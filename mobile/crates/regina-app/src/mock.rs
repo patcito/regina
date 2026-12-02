@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, LayoutState, NewIn, ServerInfo, TermStream};
 use crate::layout::{Document, Op as LayoutOp, Space, Tab};
 use crate::model::{ConnectionState, HostConfig, HostId, Status, Terminal, TerminalKey, Transport, Workspace};
+use crate::exec::{ExecCall, ExecOutput};
 use crate::screen::{Run, Screen};
 
 const CONNECT_MS: f64 = 600.0;
@@ -131,6 +132,8 @@ struct MockHost {
     bytes_in: u64,
     bytes_out: u64,
     last_error: String,
+    /// Its repos and checkouts, for `machine.exec` of git.
+    git: MockGit,
 }
 
 pub struct MockBackend {
@@ -140,6 +143,8 @@ pub struct MockBackend {
     next_id: u64,
     /// The machines the demo core "reaches": (name, target), changed by `rpc`.
     machines: Vec<(String, String)>,
+    /// `exec` tokens.
+    exec_seq: u64,
 }
 
 impl Default for MockBackend {
@@ -149,6 +154,127 @@ impl Default for MockBackend {
 }
 
 const HOME: &str = "/home/dev";
+
+/// The demo hosts' git: checkouts by folder, each repo's branches (with their last commit's
+/// time), and the counts against an upstream. `machine.exec` of `git` (the sidebar's look, the
+/// worktree dialogs) answers from it as git would, and `git worktree add` changes it.
+#[derive(Clone, Debug, Default)]
+struct MockGit {
+    /// (folder, the repo's git folder, branch, ahead and behind its upstream when it has one).
+    checkouts: Vec<(String, String, String, Option<(u32, u32)>)>,
+    /// The repo's git folder -> its branches and their last commit (unix seconds).
+    branches: BTreeMap<String, Vec<(String, u64)>>,
+}
+
+/// One process of every agent in 0.1.27's table besides the demo's claude, codex and gemini, as it runs
+/// (`run` or `match`): each resolves to its own entry (`crate::programs`).
+const ZOO: [&str; 21] = [
+    "pi", "pig", "opencode", "cursor-agent", "copilot", "amp", "grok", "dsh-tui", "goose", "agy", "kimi", "kiro-cli", "hermes",
+    "mastracode", "qodercli", "muse", "crush", "command-code", "prime-agent", "ollama", "omp",
+];
+
+/// The demo's clock for branch dates: 2027-01-15T10:00:00Z, the screenshots' epoch.
+const GIT_NOW: u64 = 1_800_007_200;
+
+impl MockGit {
+    fn demo(host: &str) -> Self {
+        let mut g = MockGit::default();
+        let mut repo = |main: &str, branches: &[(&str, u64)]| {
+            let common = format!("{main}/.git");
+            g.branches.insert(common.clone(), branches.iter().map(|(b, ago)| (b.to_string(), GIT_NOW - ago)).collect());
+            common
+        };
+        let code = |p: &str| format!("{HOME}/code/{p}");
+        let wt = |repo: &str, b: &str| format!("{HOME}/.herdr/worktrees/{repo}/{b}");
+        match host {
+            "demostudio" => {
+                let sf = repo(&code("storefront"), &[("main", 7_200), ("checkout-v2", 600), ("apple-pay", 3_000), ("old-cart", 40 * 86_400)]);
+                let ds = repo(&code("design-system"), &[("main", 86_400)]);
+                g.checkouts.push((code("storefront"), sf.clone(), "checkout-v2".into(), Some((2, 0))));
+                g.checkouts.push((wt("storefront", "apple-pay"), sf, "apple-pay".into(), Some((3, 1))));
+                g.checkouts.push((code("design-system"), ds, "main".into(), Some((0, 213))));
+            }
+            "demoair" => {
+                let m = repo(&code("marketing"), &[("main", 3_600)]);
+                g.checkouts.push((code("marketing"), m, "main".into(), Some((0, 0))));
+            }
+            "demostaging" => {
+                let infra = repo(&format!("{HOME}/infra"), &[("main", 5 * 86_400), ("tls-rotation", 1_800)]);
+                g.checkouts.push((format!("{HOME}/infra"), infra.clone(), "main".into(), Some((0, 4))));
+                g.checkouts.push((wt("infra", "tls-rotation"), infra, "tls-rotation".into(), None));
+            }
+            _ => {}
+        }
+        g
+    }
+
+    /// The checkout a folder is in (the deepest).
+    fn at(&self, cwd: &str) -> Option<&(String, String, String, Option<(u32, u32)>)> {
+        let cwd = cwd.trim_end_matches('/');
+        self.checkouts
+            .iter()
+            .filter(|(p, ..)| cwd == p || cwd.starts_with(&format!("{p}/")))
+            .max_by_key(|(p, ..)| p.len())
+    }
+
+    fn run(&mut self, args: &[String], cwd: &str) -> ExecOutput {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some((top, common, branch, counts)) = self.at(cwd).cloned() else {
+            return ExecOutput::failed(128, "fatal: not a git repository (or any of the parent directories): .git\n");
+        };
+        match a.as_slice() {
+            ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--abbrev-ref", "HEAD"] => {
+                ExecOutput::done(0, &format!("{top}\n{common}\n{branch}\n"))
+            }
+            ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"] => match counts {
+                Some((ahead, behind)) => ExecOutput::done(0, &format!("{ahead}\t{behind}\n")),
+                None => ExecOutput::failed(128, &format!("fatal: no upstream configured for branch '{branch}'\n")),
+            },
+            ["worktree", "list", "--porcelain"] => {
+                let mut mine: Vec<_> = self.checkouts.iter().filter(|c| c.1 == common).collect();
+                // The main checkout first, as git lists it.
+                mine.sort_by_key(|c| format!("{}/.git", c.0) != c.1);
+                let text: Vec<String> = mine.iter().map(|(p, _, b, _)| format!("worktree {p}\nHEAD 0123456789abcdef\nbranch refs/heads/{b}\n")).collect();
+                ExecOutput::done(0, &text.join("\n"))
+            }
+            ["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)", "refs/heads"] => {
+                let refs = self.branches.get(&common).cloned().unwrap_or_default();
+                ExecOutput::done(0, &refs.iter().map(|(b, at)| format!("{b}\t{at}\n")).collect::<String>())
+            }
+            ["show-ref", "--verify", "--quiet", r] => {
+                let b = r.strip_prefix("refs/heads/").unwrap_or(r);
+                let has = self.branches.get(&common).is_some_and(|l| l.iter().any(|(x, _)| x == b));
+                if has { ExecOutput::done(0, "") } else { ExecOutput::failed(1, "") }
+            }
+            ["worktree", "add", rest @ ..] => {
+                let (new_branch, path, b) = match rest {
+                    ["-b", b, path, "HEAD"] => (true, *path, *b),
+                    [path, b] => (false, *path, *b),
+                    _ => return ExecOutput::failed(129, "usage: git worktree add [<options>] <path> [<commit-ish>]\n"),
+                };
+                if self.checkouts.iter().any(|c| c.0 == path) {
+                    return ExecOutput::failed(128, &format!("fatal: '{path}' already exists\n"));
+                }
+                let has = self.branches.get(&common).is_some_and(|l| l.iter().any(|(x, _)| x == b));
+                if new_branch && has {
+                    return ExecOutput::failed(255, &format!("fatal: a branch named '{b}' already exists\n"));
+                }
+                if !new_branch && !has {
+                    return ExecOutput::failed(128, &format!("fatal: invalid reference: {b}\n"));
+                }
+                if let Some(at) = self.checkouts.iter().find(|c| c.1 == common && c.2 == b) {
+                    return ExecOutput::failed(128, &format!("fatal: '{b}' is already used by worktree at '{}'\n", at.0));
+                }
+                if new_branch {
+                    self.branches.entry(common.clone()).or_default().push((b.to_string(), GIT_NOW));
+                }
+                self.checkouts.push((path.to_string(), common, b.to_string(), None));
+                ExecOutput::failed(0, &format!("Preparing worktree (new branch '{b}')\nHEAD is now at 0123456 demo\n"))
+            }
+            _ => ExecOutput::failed(1, &format!("git: '{}' is not something the demo core runs\n", a.join(" "))),
+        }
+    }
+}
 
 fn line(runs: Vec<Run>) -> Vec<Run> {
     runs
@@ -287,6 +413,7 @@ impl MockBackend {
             now: 0.0,
             next_id: 100,
             machines: vec![("studio".into(), "can@10.0.0.7".into()), ("build-box".into(), "ci@build.example.com".into())],
+            exec_seq: 0,
         }
     }
 
@@ -314,6 +441,7 @@ impl MockBackend {
             return;
         }
         h.built = true;
+        h.git = MockGit::demo(&h.config.id);
         let term = |id: &str, program: &str, title: &str, cwd: &str, script: Script, age_ms: f64| MockTerminal {
             term: Terminal {
                 id: id.into(),
@@ -321,6 +449,8 @@ impl MockBackend {
                 custom_title: String::new(),
                 cwd: cwd.into(),
                 program: program.into(),
+                agent: String::new(),
+                argv: Vec::new(),
                 status: script.at(0.0),
                 last_activity_ms: now - age_ms,
                 cols: COLS,
@@ -416,8 +546,16 @@ impl MockBackend {
                 ],
             ),
             "demostaging" => (
-                vec![("api", "api", format!("{HOME}/infra")), ("deploys", "deploys", format!("{HOME}/deploys"))],
                 vec![
+                    ("api", "api", format!("{HOME}/infra")),
+                    ("deploys", "deploys", format!("{HOME}/deploys")),
+                    // A worktree of infra (the sidebar draws it under api), and one agent of every program
+                    // 0.1.27's table lists (the Agents panel shows each logo).
+                    ("tls-rotation", "tls-rotation", format!("{HOME}/.herdr/worktrees/infra/tls-rotation")),
+                    ("agents", "agents", format!("{HOME}/agents")),
+                ],
+                {
+                    let mut v = vec![
                     (
                         "api",
                         term(
@@ -429,8 +567,21 @@ impl MockBackend {
                             840_000.0,
                         ),
                     ),
-                    ("deploys", term("2", "bash", "", &format!("{HOME}/deploys"), Script::fixed(Idle), 2_400_000.0)),
-                ],
+                        ("deploys", term("2", "bash", "", &format!("{HOME}/deploys"), Script::fixed(Idle), 2_400_000.0)),
+                        ("tls-rotation", term("3", "bash", "", &format!("{HOME}/.herdr/worktrees/infra/tls-rotation"), Script::fixed(Idle), 1_200_000.0)),
+                    ];
+                    for (i, process) in ZOO.iter().enumerate() {
+                        let shown = crate::programs::of(None, &[process.to_string()]);
+                        let mut t = term(&(4 + i).to_string(), *process, &shown.name, &format!("{HOME}/agents"), Script::fixed(Idle), 3_600_000.0 + i as f64 * 60_000.0);
+                        t.term.argv = vec![process.to_string()];
+                        v.push(("agents", t));
+                    }
+                    // An agent nobody listed, known by its own report (OSC 7501 `app`): the generic glyph.
+                    let mut t = term(&(4 + ZOO.len()).to_string(), "node", "my-bot", &format!("{HOME}/agents"), Script::fixed(Idle), 7_200_000.0);
+                    t.term.agent = "my-bot".into();
+                    v.push(("agents", t));
+                    v
+                },
             ),
             _ => (
                 vec![("home", "home", HOME.to_string())],
@@ -590,6 +741,7 @@ impl Backend for MockBackend {
             bytes_in: 0,
             bytes_out: 0,
             last_error: String::new(),
+            git: MockGit::default(),
         });
         entry.config = host.clone();
         entry.behavior = behavior;
@@ -732,6 +884,8 @@ impl Backend for MockBackend {
                     custom_title: String::new(),
                     cwd: cwd.clone(),
                     program: "zsh".into(),
+                    agent: String::new(),
+                    argv: Vec::new(),
                     status: Status::Idle,
                     last_activity_ms: now_ms,
                     cols: COLS,
@@ -775,7 +929,15 @@ impl Backend for MockBackend {
             match &plan {
                 NewIn::Space { space, name, folder, .. } => {
                     let cwd = if folder.is_empty() { HOME.to_string() } else { folder.clone() };
-                    let label = if name.trim().is_empty() { "Space".to_string() } else { name.trim().to_string() };
+                    // An unnamed space goes by its folder (a new worktree's, say), as the core names one.
+                    let folder_name = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+                    let label = if !name.trim().is_empty() {
+                        name.trim().to_string()
+                    } else if !folder.is_empty() && !folder_name.is_empty() {
+                        folder_name
+                    } else {
+                        "Space".to_string()
+                    };
                     h.workspaces.push((space.clone(), label, cwd));
                 }
                 NewIn::Tab { space, .. } if !h.workspaces.iter().any(|(w, _, _)| w == space) => {
@@ -982,8 +1144,31 @@ impl Backend for MockBackend {
         Ok(token)
     }
 
+    fn exec(&mut self, host: &str, call: ExecCall) -> Result<u64, BackendError> {
+        let h = self.hosts.get_mut(host).filter(|h| h.state.is_connected()).ok_or_else(|| BackendError::NotConnected(host.into()))?;
+        let out = match (call.argv.first().map(String::as_str), &call.line) {
+            // The machine's home, from its shell.
+            (Some("sh"), None) if call.argv.get(2).is_some_and(|l| l.contains("$HOME")) => ExecOutput::done(0, HOME),
+            (Some("git"), None) => h.git.run(&call.argv[1..], call.cwd.as_deref().unwrap_or(HOME)),
+            (Some(p), None) => ExecOutput::failed(127, &format!("{p}: not something the demo core runs\n")),
+            _ => ExecOutput::failed(127, "the demo core runs no shell lines\n"),
+        };
+        // Its own numbers, far from the terminals' (a run must not change the next terminal's id).
+        self.exec_seq += 1;
+        let token = 1_000_000_000 + self.exec_seq;
+        self.events.push(BackendEvent::Rpc { host: host.into(), token, result: Ok(out.to_text()) });
+        Ok(token)
+    }
+
     fn kind(&self) -> &'static str {
         "mock"
+    }
+}
+
+impl MockBackend {
+    /// How many `exec` runs the demo answered (tests).
+    pub fn exec_count(&self) -> u64 {
+        self.exec_seq
     }
 }
 
@@ -1011,6 +1196,8 @@ mod tests {
                 custom_title: String::new(),
                 cwd: "/home/dev/x".into(),
                 program: "zsh".into(),
+                agent: String::new(),
+                argv: Vec::new(),
                 status: Status::Idle,
                 last_activity_ms: 0.0,
                 cols: 80,

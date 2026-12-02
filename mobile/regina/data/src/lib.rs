@@ -41,7 +41,7 @@ pub mod modules {
 use exact_data::storage;
 use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
 
-use regina_app::core::{AppCore, HomeQuery, LegacyHost, OverviewTab, PairError, PairOutcome};
+use regina_app::core::{AppCore, HomeQuery, LegacyHost, OverviewTab, PairError, PairOutcome, WorkspaceSection};
 use regina_app::pairing::{self, ManualForm, PairingInfo, PayloadParser};
 use regina_app::real::RealBackend;
 use regina_app::screen::{paint_line, Screen};
@@ -63,6 +63,7 @@ mod shapes {
 use shapes::{
     About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
+    Worktree, WtRow,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -250,6 +251,106 @@ fn space_note(name: &str, machine: &str, cwd: &str) -> String {
     let folder = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let folder = if folder.is_empty() || folder == "~" || folder.eq_ignore_ascii_case(name.trim()) { "" } else { folder };
     [machine, folder].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+fn empty_worktree() -> Worktree {
+    Worktree {
+        seq: 0.0,
+        mode: String::new(),
+        title: String::new(),
+        detail: String::new(),
+        loading: false,
+        busy: false,
+        ready: false,
+        error: String::new(),
+        first: String::new(),
+        rows: vec![],
+        count: String::new(),
+        finished: false,
+        open_key: String::new(),
+    }
+}
+
+/// settings.json's `worktrees.directory` (0.1.27's setting; "" when it is not set, or the file is off).
+fn worktree_setting() -> String {
+    if std::env::var("REGINA_SETTINGS_FILE").is_ok_and(|v| v == "off") {
+        return String::new();
+    }
+    let path = regina_app::settings_file::app_dir().join("settings.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("worktrees")?.get("directory")?.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The spaces the desktop sidebar shows: those of every machine that is not folded (`host-<id>`).
+fn git_visible(hosts: &[regina_app::core::HostBlock], collapsed: &[String]) -> Vec<(String, String)> {
+    hosts
+        .iter()
+        .filter(|h| !collapsed.iter().any(|c| *c == format!("host-{}", h.id)))
+        .flat_map(|h| h.workspaces.iter().filter(|w| !w.space.is_empty()).map(|w| (h.id.clone(), w.space.clone())))
+        .collect()
+}
+
+/// A host's sections as the screens list them. On the desktop a worktree is drawn under its repo's
+/// main checkout (0.1.27's sidebar), without moving anything in the document; the phone keeps the core's order.
+fn sections(ws: Vec<WorkspaceSection>, desktop: bool) -> Vec<Section> {
+    let order: Vec<(usize, &str)> = if desktop {
+        regina_app::git::nest(&ws.iter().map(|w| (w.machine.clone(), w.git.clone())).collect::<Vec<_>>())
+    } else {
+        (0..ws.len()).map(|i| (i, "")).collect()
+    };
+    let mut slots: Vec<Option<WorkspaceSection>> = ws.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|(i, tree)| slots.get_mut(i)?.take().map(|w| section(w, tree))).collect()
+}
+
+fn section(w: WorkspaceSection, tree: &str) -> Section {
+    let note = match &w.git {
+        // In a repo: the machine, then what the name does not say of the repo and branch (0.1.27's tail).
+        Some(g) => [w.machine.as_str(), &regina_app::git::tail(g, &w.name, !tree.is_empty())].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} "),
+        None => space_note(&w.name, &w.machine, w.rows.first().map(|r| r.cwd.as_str()).unwrap_or("")),
+    };
+    Section {
+        letter: space_letter(&w.name),
+        tint: space_tint(&w.key).into(),
+        note,
+        ahead: w.git.as_ref().map_or(0.0, |g| f64::from(g.ahead)),
+        behind: w.git.as_ref().map_or(0.0, |g| f64::from(g.behind)),
+        tree: tree.to_string(),
+        key: w.key,
+        name: w.name,
+        collapsed: w.collapsed,
+        status: w.status.label().into(),
+        status_symbol: format!("symbol:icon.status-{}", w.status.id()),
+        count: w.count as f64,
+        space: w.space,
+        pos: w.pos as f64,
+        can_up: w.can_up,
+        can_down: w.can_down,
+        machine: w.machine,
+        rows: w
+            .rows
+            .into_iter()
+            .map(|r| Row {
+                key: r.key,
+                title: r.title,
+                cwd: r.cwd,
+                detail: r.detail,
+                app: r.app.id().into(),
+                icon: app_icon(r.app),
+                tile: r.app.tile().into(),
+                status: r.status.id().into(),
+                chip: chip(r.status),
+                ago: r.ago,
+                workspace: r.workspace,
+                host_name: r.host_name,
+                logo: r.program.icon,
+                logo_tint: r.program.tint,
+                agent: r.agent,
+            })
+            .collect(),
+    }
 }
 
 fn chip(status: Status) -> String {
@@ -703,6 +804,7 @@ fn placeholder(source: &str) -> Option<Value> {
         .to_value(),
         "paneLayout" => empty_pane_layout().to_value(),
         "paneFrames" => Value::list(vec![]),
+        "worktreeView" => empty_worktree().to_value(),
         _ => return None,
     })
 }
@@ -736,6 +838,10 @@ impl Regina {
                     active: text(args, 6),
                 };
                 let v = core.home(&q);
+                // The desktop sidebar reads the git of the spaces it shows (a folded machine's are not shown);
+                // the phone's list shows none, and asks nothing.
+                let desktop = flag(args, 8);
+                core.set_git_visible(if desktop { git_visible(&v.hosts, &q.collapsed) } else { Vec::new() });
                 let alert = v.alert.clone();
                 Home {
                     ready: true,
@@ -750,44 +856,7 @@ impl Regina {
                             state_label: h.state_label,
                             active: h.active,
                             demo: h.demo,
-                            sections: h
-                                .workspaces
-                                .into_iter()
-                                .map(|w| Section {
-                                    letter: space_letter(&w.name),
-                                    tint: space_tint(&w.key).into(),
-                                    note: space_note(&w.name, &w.machine, w.rows.first().map(|r| r.cwd.as_str()).unwrap_or("")),
-                                    key: w.key,
-                                    name: w.name,
-                                    collapsed: w.collapsed,
-                                    status: w.status.label().into(),
-                                    status_symbol: format!("symbol:icon.status-{}", w.status.id()),
-                                    count: w.count as f64,
-                                    space: w.space,
-                                    pos: w.pos as f64,
-                                    can_up: w.can_up,
-                                    can_down: w.can_down,
-                                    machine: w.machine,
-                                    rows: w
-                                        .rows
-                                        .into_iter()
-                                        .map(|r| Row {
-                                            key: r.key,
-                                            title: r.title,
-                                            cwd: r.cwd,
-                                            detail: r.detail,
-                                            app: r.app.id().into(),
-                                            icon: app_icon(r.app),
-                                            tile: r.app.tile().into(),
-                                            status: r.status.id().into(),
-                                            chip: chip(r.status),
-                                            ago: r.ago,
-                                            workspace: r.workspace,
-                                            host_name: r.host_name,
-                                        })
-                                        .collect(),
-                                })
-                                .collect(),
+                            sections: sections(h.workspaces, desktop),
                         })
                         .collect(),
                     banner_kind: v.banner_kind,
@@ -1167,6 +1236,56 @@ impl Regina {
                     hub.ack(seq, if toast.is_empty() { json!({ "ok": true }) } else { json!({ "ok": true, "toast": toast }) });
                 }
                 ok("")
+            }
+            // New Worktree and Open Worktree (regina_app::core::worktrees): (op, seq, host, space, arg, demo).
+            "worktreeDo" => {
+                core.set_demo(flag(args, 5));
+                let seq = text(args, 1).parse::<u64>().unwrap_or(0);
+                match text(args, 0).as_str() {
+                    "start" => match core.worktree_start(&text(args, 2), &text(args, 3), text(args, 4) == "open", &worktree_setting()) {
+                        Ok(n) => ok(n.to_string()),
+                        Err(e) => refused(e),
+                    },
+                    "create" => match core.worktree_create(seq, &text(args, 4)) {
+                        Ok(()) => ok(""),
+                        Err(e) => refused(e),
+                    },
+                    "open" => match core.worktree_open(seq, &text(args, 4)) {
+                        Ok(()) => ok(""),
+                        Err(e) => refused(e),
+                    },
+                    "close" => {
+                        core.worktree_close();
+                        ok("")
+                    }
+                    other => refused(format!("no worktree step {other}")),
+                }
+            }
+            // (seq, now, demo, filter): the dialog of job `seq` (empty for another one).
+            "worktreeView" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let v = core.worktree_view(&text(args, 3));
+                if v.seq.to_string() != text(args, 0) {
+                    empty_worktree().to_value()
+                } else {
+                    Worktree {
+                        seq: v.seq as f64,
+                        mode: v.mode,
+                        title: v.title,
+                        detail: v.detail,
+                        loading: v.loading,
+                        busy: v.busy,
+                        ready: v.ready,
+                        error: v.error,
+                        first: v.first,
+                        rows: v.rows.into_iter().map(|r| WtRow { path: r.path, shown: r.shown, branch: r.branch, note: r.note, open: r.open }).collect(),
+                        count: v.count,
+                        finished: v.finished,
+                        open_key: v.open_key,
+                    }
+                    .to_value()
+                }
             }
             "workspaceDo" => {
                 core.set_demo(flag(args, 5));
@@ -1919,7 +2038,7 @@ impl Regina {
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
-        "machines" => Some(number(args, 1)),
+        "machines" | "worktreeView" => Some(number(args, 1)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
         _ => None,
     }
@@ -2168,6 +2287,51 @@ fn decode_base64(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_desktop_sidebar_nests_worktrees_and_shows_branch_counts_and_logos_the_phone_keeps_its_order() {
+        let mut core = super::AppCore::default();
+        core.set_demo(true);
+        let t0 = 1_800_007_200_000.0;
+        core.tick(t0);
+        core.tick(t0 + 1_000.0);
+        let q = super::HomeQuery::default();
+        // The desktop asks for the visible spaces' git; the answers land on the next ticks.
+        let v = core.home(&q);
+        core.set_git_visible(super::git_visible(&v.hosts, &q.collapsed));
+        for i in 2..8 {
+            core.tick(t0 + 1_000.0 * f64::from(i));
+        }
+        let v = core.home(&q);
+        let host = |id: &str| v.hosts.iter().find(|h| h.id == id).unwrap().workspaces.clone();
+        // staging-1: the infra worktree is drawn under api (its main checkout), nothing moved in the document.
+        let desk: Vec<(String, String)> = super::sections(host("demostaging"), true).into_iter().map(|s| (s.name, s.tree)).collect();
+        assert_eq!(
+            desk,
+            [("api", ""), ("tls-rotation", "\u{2514}\u{2500}"), ("deploys", ""), ("agents", "")].map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+        let phone: Vec<String> = super::sections(host("demostaging"), false).into_iter().map(|s| s.name).collect();
+        assert_eq!(phone, ["api", "deploys", "tls-rotation", "agents"]);
+        // The studio: the branch when it says more than the name, and the counts.
+        let studio = super::sections(host("demostudio"), true);
+        let sf = studio.iter().find(|s| s.name == "storefront").unwrap();
+        assert_eq!((sf.note.as_str(), sf.ahead, sf.behind), ("checkout-v2", 2.0, 0.0));
+        let ds = studio.iter().find(|s| s.name == "design-system").unwrap();
+        assert_eq!((ds.note.as_str(), ds.behind), ("", 213.0));
+        // Not a repo: the folder note as before.
+        let deploys = super::sections(host("demostaging"), true).into_iter().find(|s| s.name == "deploys").unwrap();
+        assert_eq!((deploys.ahead, deploys.behind), (0.0, 0.0));
+        // The rows carry 0.1.27's logos: Antigravity a picture, OpenCode a glyph, a shell no agent.
+        let rows: Vec<_> = super::sections(host("demostaging"), true).into_iter().flat_map(|s| s.rows).collect();
+        let agy = rows.iter().find(|r| r.title == "Antigravity").unwrap();
+        assert_eq!((agy.logo.as_str(), agy.logo_tint, agy.agent), ("antigravity.svg", false, true));
+        let oc = rows.iter().find(|r| r.title == "OpenCode").unwrap();
+        assert_eq!((oc.logo.as_str(), oc.logo_tint), ("opencode.svg", true));
+        assert!(rows.iter().filter(|r| r.logo == "shell.svg").all(|r| !r.agent));
+        // A folded machine's spaces are not read.
+        let folded = super::git_visible(&v.hosts, &["host-demostudio".to_string()]);
+        assert!(folded.iter().all(|(h, _)| h != "demostudio") && !folded.is_empty());
+    }
+
     #[test]
     fn a_space_avatar_has_a_stable_colour_a_letter_and_a_note_that_adds_to_its_name() {
         // One of the old app's six hues, the same every time for one key, and not one hue for every key.

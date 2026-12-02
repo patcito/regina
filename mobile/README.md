@@ -847,7 +847,7 @@ the grid and tell the core.
 `cargo test`); `contract` compiles the view and runs the data crate's tests
 (the screens' and the terminal canvas's); `gpu` the GPU module's;
 `screens` builds the Linux host, runs `app.test.contract` on it headless
-(every screen and flow, Demo Mode) and writes 102 screenshots (51 screens,
+(every screen and flow, Demo Mode) and writes 110 screenshots (55 screens,
 light and dark) to `regina/.exact/shots` with `regina/tools/screenshots.sh`.
 The Linux host is also the desktop build ([Desktop](#desktop-the-same-app-on-exacts-linux-and-windows-hosts)); the screens' tests run on it headless, where a drive (`EXACT_AGENT`) gets the text rows instead of the GPU canvas.
 
@@ -974,14 +974,51 @@ What the desktop adds (all of it also harmless on a phone):
   old app's machine headers: a small host icon and name, a `+` for a new space there, a status dot, a chevron that
   folds it, a right-click or hover `...` for the host's menu) holding one slim row per space: a rounded-square avatar
   (the first letter or emoji, one of the old app's six hues chosen by a hash of the space key, so it is stable),
-  its name, a grey note (the machine and the folder of its first terminal, when they say more than the name) and, on
-  the right, a red `!n` for terminals blocked, a blue dot for done ones, or the terminal count. A click opens the
-  space's first terminal (its tab bar has the rest); a right-click or the hover `...` opens the space menu (New Tab,
-  Rename, Move, Close). A host with no spaces lists its terminals as slim rows. Docked below, the *Agents* panel
-  (every Claude, Codex or Gemini terminal of every host) groups them Needs you, Done, Working and Idle, each row an
-  icon, name, the title after a dot, host, age and a status mark (dot, spinner ring, `!`); a click opens the
-  terminal. The footer has Settings, the status Filter, the Tab Overview and the More menu. Built from `list`
-  `listStyle="sidebar"`, `link`, `section`, `progress` and the data crate's `Section.letter|tint|note`.
+  its name, a grey note and, on the right, a red `!n` for terminals blocked, a blue dot for done ones, or the
+  terminal count. A click opens the space's first terminal (its tab bar has the rest); a right-click or the hover
+  `...` opens the space menu (New Tab, Rename, New Worktree, Open Worktree, Move, Close). A host with no spaces lists
+  its terminals as slim rows. Docked below, the *Agents* panel groups the agents of every host Needs you, Done, Working
+  and Idle, each row 0.1.27's logo, name, the title after a dot, host, age and a status mark (dot, spinner ring, `!`);
+  a click opens the terminal. The footer has Settings, the status Filter, the Tab Overview and the More menu. Built
+  from `link`, `scroll`, `progress`, popover menus and the data crate's `Section.letter|tint|note|ahead|behind|tree`.
+  - **A space's git** (0.1.27's `spaces` mod). Every space the sidebar shows (a folded machine's are not) is read with
+    `machine.exec` on the space's own machine (`on`): `git rev-parse --path-format=absolute --show-toplevel
+    --git-common-dir --abbrev-ref HEAD` in the folder of its first terminal (one run: top, repo, branch), then
+    `git rev-list --left-right --count HEAD...@{upstream}`. When it is first shown, when its folder changes, when one of
+    its terminals is opened, and every 45 s after (`regina_app::git::REFRESH_MS`; 0.1.27's was 60 s); at most six per
+    host at a time. The runs are asynchronous requests (`Backend::exec`, answered on a later tick; the network decodes
+    the output on its worker thread), so the view never waits for git; a run that fails keeps what was shown (only
+    git's own "not a git repository" clears it). The note is then the machine, the repo (unless the name says it) and
+    the branch (unless the name says it, or it is `main`/`master`), 0.1.27's tail; after it `↑n` (green) and `↓n`
+    (red), ahead and behind. A linked worktree whose main checkout has a space on the same machine is drawn under that
+    space with 0.1.27's `├─`/`└─`. That is a grouping of the sidebar's rows only: 0.1.27 moved the spaces in the
+    document (`space.move`), this app does not, and the phone's list keeps the core's order.
+  - **New Worktree / Open Worktree** (0.1.27's `worktree` mod), from the space menu, in a dialog. New: the field starts as
+    the space's branch; Create runs `git show-ref --verify --quiet refs/heads/<branch>` in the main checkout, then
+    `git worktree add <path> <branch>` (it exists) or `git worktree add -b <branch> <path> HEAD` in the space's
+    checkout (600 s), at `<worktrees.directory>/<repo>/<slug(branch)>` (settings.json's `worktrees.directory`, default
+    `~/.herdr/worktrees`; `~` is that machine's `$HOME`, from its own `sh -c 'printf %s "$HOME"'`, or the host core's
+    home for its own spaces), then opens an unnamed space there on the same machine (`space.new`'s path). Open: `git
+    worktree list --porcelain` and `git for-each-ref` (the branches' dates), the main checkout first then the newest,
+    filtered by the field; a pick opens the space that already shows that checkout (the deepest), else a new space in
+    it. What git says (not a repository, a branch another worktree has, a folder that exists) is shown in the dialog.
+    The pure parts (slug, the porcelain list, the counts, the paths, the home) are `regina_app::git`; the job is
+    `AppCore::worktree_*`; the demo core answers git from its own repos (`mock.rs`, `MockGit`). The typed call is
+    `regina_client::exec` (`ExecCall`, `ExecOutput`; `port::Request::Exec`), mirrored by `regina_app::exec`.
+  - **Agent logos** are 0.1.27's: `regina-app/defaults/programs.json` is its `app/defaults/programs.json` byte for byte,
+    `regina_app::programs::of` its `resolve` (an agent's own OSC 7501 `app` report first, then the foreground argv
+    through the shells and interpreters that run it, a `match` alias, the generic `agent` that yields to Cursor's
+    `agent`, the `program` glyph for anything else), with its tests ported, and `assets/icons/programs` its 128 icons
+    byte for byte. The core's terminal record gives the report (`status.app`) and the argv (`foreground.argv`). A
+    one-colour glyph (`tint`) is drawn in the text colour and a picture as it is, as 0.1.27's agents panel did; the
+    Agents panel lists a terminal whose program is one of the table's agents (`claude` through `agent`) or that
+    reported itself. Demo Mode has one agent of each (staging-1's `agents` space).
+  - **Resizing.** The sidebar's right edge drags (200 to 480 px) and the Agents panel's top edge moves the border between
+    the two lists (15 % to 85 %). Both follow the pointer on screen alone (Exact's `pan`/`panrelease`, the floating
+    windows' way) and are written once on release to the layout's clicks: `layout.resize sidebar px`, and
+    `layout.resize agents weight` (beside `spaces`' weight, 1:1 in 0.1.27's `main`); `LayoutView` reads them back
+    (`sidebarPx`, `agentsShare`). Exact has no resizable-split primitive (its `navigationSplit` takes a width, not a
+    drag); on Linux the host ignores `cursor`, so the edges show no resize cursor there (macOS and the web do).
 - **Layout files** (`regina-app::layouts`, 0.1.27's): `layouts/<name>.json` in the app's folder
   (`$HERDR_APP_HOME`) are the old app's files, byte for byte: `main`, `vertical`, `terminals` and
   `win98` are written on first use (never over a file that is there), the person's own are read
@@ -997,8 +1034,7 @@ What the desktop adds (all of it also harmless on a phone):
   and the terminal fills the window, back to the list with Back or Ctrl+Shift+B), and the tab
   bar (shown or hidden; `tabs` with `vertical: true` hides the bar, the tabs are the sidebar's
   lists). The sidebar's width is the layout's (`sidebar` size, 268 by default, as the old app's: the home
-  route's `navigationSplit` takes it as pixels, clamped to 200-480). Not drawn, and named in `status`: a drag of
-  the edge (`layout.resize` is kept in the clicks and read by `status`; the host's split edge does not drag), JavaScript mods (`win98`),
+  route's `navigationSplit` takes it as pixels, clamped to 200-480; the sidebar's edge drags it, see above). Not drawn, and named in `status`: JavaScript mods (`win98`),
   the side panel (`files`, `changes`), the status bar, floating blocks and a pane's frame look.
   A layout's `theme`, `font_size` and the other look fields are read (`LayoutView`) and not
   applied yet.

@@ -22,6 +22,8 @@ use crate::screen::Screen;
 
 mod pane_ops;
 pub use pane_ops::{FloatView, PaneDivider, PaneLayoutView, PanePlace};
+mod worktrees;
+pub use worktrees::{WorktreeRow, WorktreeView};
 
 /// A task goes to a new program this long after it started (it needs a moment to listen).
 const TASK_DELAY_MS: f64 = 4000.0;
@@ -97,6 +99,8 @@ pub struct WorkspaceSection {
     pub pos: usize,
     pub can_up: bool,
     pub can_down: bool,
+    /// Its git as the desktop sidebar last read it (`None`: not a repo, not read yet, or not a space).
+    pub git: Option<crate::git::GitInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +115,9 @@ pub struct SessionRow {
     pub ago: String,
     pub workspace: String,
     pub host_name: String,
+    /// What it runs as 0.1.27 showed it (its logo), and whether the Agents panel lists it.
+    pub program: crate::programs::Program,
+    pub agent: bool,
 }
 
 /// One host's machines, as its core last listed them, and the calls in flight.
@@ -595,6 +602,13 @@ pub struct AppCore {
     sends_due: Vec<(f64, HostId, String, String)>,
     /// Calls made for [`Self::send_line`], waiting for nothing: their tokens.
     line_calls: BTreeSet<(HostId, u64)>,
+    /// Each sidebar space's git (`host~space`), the `machine.exec` runs in flight for it and the
+    /// worktree dialog, the spaces the sidebar shows, and the dialog's job ([`worktrees`]).
+    git_book: BTreeMap<String, worktrees::GitSlot>,
+    git_calls: BTreeMap<(HostId, u64), worktrees::GitCall>,
+    git_visible: Vec<(HostId, String)>,
+    worktree: Option<worktrees::WorktreeJob>,
+    worktree_seq: u64,
 }
 
 /// What to do when a new space or tab's terminal exists: start a program in it, send it a task, and whether to show it.
@@ -660,6 +674,11 @@ impl AppCore {
             run_on_create: VecDeque::new(),
             sends_due: Vec::new(),
             line_calls: BTreeSet::new(),
+            git_book: BTreeMap::new(),
+            git_calls: BTreeMap::new(),
+            git_visible: Vec::new(),
+            worktree: None,
+            worktree_seq: 0,
         }
     }
 
@@ -1293,6 +1312,8 @@ impl AppCore {
                 BackendEvent::Rpc { host, token, result } => {
                     if self.transfers.contains_key(&(host.clone(), token)) {
                         self.transfer_answer(&host, token, result);
+                    } else if self.git_calls.contains_key(&(host.clone(), token)) {
+                        self.git_answer(&host, token, result);
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
                     } else {
@@ -1303,6 +1324,7 @@ impl AppCore {
             }
         }
         self.poll_machines(now);
+        self.poll_git(now);
         self.send_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
         // screen the VT engine never draws right again, and a dropped
@@ -1726,6 +1748,8 @@ impl AppCore {
             ago: relative_time(now_epoch, t.last_activity_ms),
             workspace: ws_name.to_string(),
             host_name: h.name.clone(),
+            program: t.shown(),
+            agent: t.is_agent(),
         }
     }
 
@@ -1829,6 +1853,8 @@ impl AppCore {
                     .map(|d| d.spaces.iter().filter(|s| s.machine().unwrap_or_default() == machine).map(|s| s.id.as_str()).collect())
                     .unwrap_or_default();
                 let at = group.iter().position(|d| *d == w.id);
+                let cwd = w.terminals.iter().map(|t| t.cwd.trim()).find(|c| !c.is_empty()).unwrap_or(&w.cwd);
+                let git = self.git_at(&h.id, &w.id, Some(machine.as_str()).filter(|m| !m.is_empty()), cwd);
                 block.workspaces.push(WorkspaceSection {
                     collapsed: !filtering && q.collapsed.contains(&wkey),
                     key: wkey,
@@ -1841,6 +1867,7 @@ impl AppCore {
                     pos: at.map_or(0, |i| i + 1),
                     can_up: at.is_some_and(|i| i > 0),
                     can_down: at.is_some_and(|i| i + 1 < group.len()),
+                    git,
                 });
             }
             let filtering = !needle.is_empty() || !statuses.is_empty();
@@ -2313,6 +2340,7 @@ impl AppCore {
 
     pub fn attach(&mut self, key_text: &str, cols: u16, rows: u16) -> Result<(), BackendError> {
         let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
+        self.git_opened(&key);
         let a = self.backend_mut().attach(&key, cols, rows)?;
         self.failed.remove(key_text);
         if a.pending {

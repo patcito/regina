@@ -269,6 +269,12 @@ pub trait Backend {
     fn rpc(&mut self, _host: &str, _method: &str, _params: String) -> Result<u64, BackendError> {
         Err(BackendError::Unsupported("This host cannot be asked for machines.".into()))
     }
+    /// Runs a program (or a shell line) on the host's core or a machine it reaches (`machine.exec`). The
+    /// answer arrives later as [`BackendEvent::Rpc`] with the token this returns, its output decoded to
+    /// text ([`crate::exec::ExecOutput::parse`]). Nothing waits for it here.
+    fn exec(&mut self, _host: &str, _call: crate::exec::ExecCall) -> Result<u64, BackendError> {
+        Err(BackendError::Unsupported("This host cannot run commands.".into()))
+    }
     /// A write that failed, once (shown as a toast).
     fn take_layout_error(&mut self, _host: &str) -> String {
         String::new()
