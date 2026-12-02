@@ -84,7 +84,7 @@ if group tray; then
 fi
 
 if group render; then
-  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 20 passed" -- \
+  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 23 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --lib
   expect "regina-render: golden images" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --test golden
@@ -268,6 +268,12 @@ FAKE
       expect "the launcher turns the GPU canvases on and points EXACT_ASSETS at the assets" 0 "EXACT_ASSETS=$T/pkg/x/bin" -- \
         env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w "$T/pkg/x/bin/regina"
       expect "the launcher sets EXACT_GPU_RENDER=1" 0 "EXACT_GPU_RENDER=1" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w "$T/pkg/x/bin/regina"
+      # The window opens at the size it had (window.json), a size given in the environment wins, a damaged file is ignored.
+      mkdir -p "$T/pkg/home" && printf '{\n  "state": "windowed",\n  "bounds": [0.0, 0.0, 1333.4, 777.0]\n}\n' >"$T/pkg/home/window.json"
+      expect "the launcher opens the window at the size window.json keeps" 0 "EXACT_SIZE=1333x777" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w HERDR_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
+      expect "a size in the environment wins over window.json" 0 "EXACT_SIZE=900x600" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w EXACT_SIZE=900x600 HERDR_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
+      printf '{ nope' >"$T/pkg/home/window.json"
+      expect "a window.json that is not JSON leaves the default size" 0 "EXACT_SIZE=1100x720" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w HERDR_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
       # A module that is not the one the host names is refused at packaging, not after the release.
       printf 'x' >>"$T/pkg/libregina_gpu.so"
       expect "package-linux refuses a GPU module the host does not name" 1 "is not the GPU module" -- \
@@ -288,7 +294,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 250 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 258 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 19 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -415,7 +421,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 36 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 39 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -444,7 +450,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^62 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^63 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
@@ -454,7 +460,7 @@ if group screens; then
     }
     expect "files.test.contract: settings.json seeds the app and a change is written back, the other keys kept" 0 '^2 passed, 0 failed' -- files_test
     expect "settings.json after the run: font_size written back, zoom and theme untouched" 0 '"font_size": 18' -- files_test_result
-    expect "screenshots of every screen, light and dark" 0 "^92$" -- \
+    expect "screenshots of every screen, light and dark" 0 "^94$" -- \
       wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"

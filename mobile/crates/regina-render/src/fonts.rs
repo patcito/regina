@@ -119,6 +119,39 @@ impl Fonts {
         }
     }
 
+    /// The fonts of the family a person picked (settings.json `font_family`): that installed font as the terminal's
+    /// upright face (and its italic), the bundled symbols and the system fallbacks as ever. A family that is not
+    /// installed, "", "System Mono" and "JetBrains Mono" are [`Fonts::shared`]. Built once per family name.
+    pub fn for_family(family: &str) -> &'static Fonts {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static FAMILIES: Mutex<Option<HashMap<String, &'static Fonts>>> = Mutex::new(None);
+        let family = family.trim();
+        if family.is_empty() {
+            return Self::shared();
+        }
+        let mut map = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
+        if let Some(f) = map.get(family) {
+            return f;
+        }
+        let fonts: &'static Fonts = Self::build_family(family).map(|f| &*Box::leak(Box::new(f))).unwrap_or_else(Self::shared);
+        map.insert(family.to_string(), fonts);
+        fonts
+    }
+
+    fn build_family(family: &str) -> Option<Fonts> {
+        let found = crate::system_fonts::find(family)?;
+        let face = |path: &std::path::Path| -> Option<Face> {
+            let data: &'static [u8] = Box::leak(std::fs::read(path).ok()?.into_boxed_slice());
+            Face::new(data, 0)
+        };
+        let mono = face(&found.regular)?;
+        let italic = found.italic.as_deref().and_then(face).unwrap_or(mono);
+        let shared = Self::shared();
+        Some(Fonts { mono, italic, symbols: shared.symbols, fallbacks: shared.fallbacks.clone() })
+    }
+
     /// The process's fonts, loaded once.
     pub fn shared() -> &'static Fonts {
         static FONTS: OnceLock<Fonts> = OnceLock::new();
@@ -181,6 +214,20 @@ mod tests {
         let (face, _) = f.face_for('\u{f07b}', Style::Regular, false).expect("nerd font glyph");
         assert_eq!(face.key(), f.symbols.key());
         assert!(!f.mono.color && !f.symbols.color);
+    }
+
+    #[test]
+    fn an_installed_family_is_the_terminals_font_and_the_bundled_one_stays_for_the_rest() {
+        let shared = Fonts::shared();
+        assert_eq!(Fonts::for_family("").mono.key(), shared.mono.key());
+        assert_eq!(Fonts::for_family("JetBrains Mono").mono.key(), shared.mono.key());
+        assert_eq!(Fonts::for_family("No Such Family 12345").mono.key(), shared.mono.key(), "not installed: the bundled font");
+        let Some(name) = crate::system_fonts::monospace_families().into_iter().find(|n| !n.contains("JetBrains") && !n.contains("Nerd") && crate::system_fonts::find(n).is_some()) else { return };
+        let f = Fonts::for_family(&name);
+        assert_ne!(f.mono.key(), shared.mono.key(), "{name} is installed and is the upright face");
+        assert_eq!(f.symbols.key(), shared.symbols.key(), "the Nerd symbols stay");
+        assert!(std::ptr::eq(Fonts::for_family(&name), f), "built once");
+        assert!(f.mono.glyph('a').is_some());
     }
 
     #[test]

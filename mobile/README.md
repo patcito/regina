@@ -967,6 +967,29 @@ What the desktop adds (all of it also harmless on a phone):
   the side panel (`files`, `changes`), the status bar, floating blocks and a pane's frame look.
   A layout's `theme`, `font_size` and the other look fields are read (`LayoutView`) and not
   applied yet.
+- **Font family, theme files, a light/dark pair, window size** (parity with 0.1.27's look settings).
+  The font family in Settings > Terminal (and `font` in settings.json) is applied by the terminal
+  canvas: the installed font of that name (found with fontconfig's `fc-match`, or by name in the
+  font folders) is the upright face, its italic the italic one, bold is the variable weight or an
+  embolden as ever, and the bundled Nerd symbols and the system fallbacks stay behind it. A family
+  that is not installed, `System Mono` and `JetBrains Mono` keep the bundled JetBrains Mono. The Font
+  list shows the installed monospace families (`fc-list`, refreshed every 30 s) plus the one the file
+  names. The theme picked (a built-in one, a file of `themes/`, the pair) now reaches the terminal canvas
+  itself, which used to draw graphite whatever was picked (the default theme keeps graphite).
+  `themes/<name>.json` in the app's folder are 0.1.27's theme files (`background`, `foreground`,
+  `selection`, an optional `cursor`, 16 `ansi` colours as `#rrggbb`; the old `colors` table for the
+  old chrome is left alone): each is a theme named after the file in the Themes page and for
+  `regina_theme`; `atom-one-dark` and `win98` are written on first use (never over a file), and
+  0.1.27's `graphite`, `ink`, `moss` and `paper` presets are built in so a settings.json that names one
+  still finds it. `theme: {"light": "...", "dark": "..."}` in settings.json (0.1.27's pair, also two
+  selects on the Themes page) shows the light theme in the system's light appearance and the dark one
+  in its dark: Interface > Appearance picks (`Auto` follows the system, which the data crate asks of
+  the freedesktop portal or GNOME's gsettings on Linux, `defaults` on macOS, the registry on Windows,
+  every few seconds on a thread of its own; `REGINA_SYSTEM_APPEARANCE=light|dark` overrides). The window
+  size is kept in `window.json` (0.1.27's file, same shape) a moment after a resize and the `regina`
+  launcher opens the next window at it (`EXACT_SIZE` wins). Exact's hosts take a size and give an app no
+  call to place or move its window (a Wayland client cannot place itself, and 0.1.27 centred it there too),
+  so the position and the maximized state are not remembered, and macOS and Windows open at app.json's size.
 - **Resize**: the canvas re-fits the grid on every window size and tells the
   core (the existing `size` path). `home` is a split route, so a wide window
   shows the session list beside the terminal.

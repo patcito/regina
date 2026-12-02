@@ -176,6 +176,8 @@ struct Registry {
     behaviour: Behaviour,
     /// When settings.json was last read (at most once a second).
     behaviour_read: Option<Instant>,
+    /// The id of the app theme the canvases were last given ([`set_theme`]).
+    theme_id: String,
 }
 
 /// What settings.json says about terminals: the settings behind the selection and clipboard.
@@ -251,6 +253,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
         plain: Settings::default(),
         behaviour: Behaviour::default(),
         behaviour_read: None,
+        theme_id: String::new(),
     }));
     // A panic in one call must not take every terminal down with it.
     r.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -347,6 +350,33 @@ pub fn detach(key: &str) {
     let mut r = registry();
     r.sessions.remove(key);
     r.previews.remove(key);
+}
+
+/// The app's theme as the canvas's: the colours of a theme picked in Themes, a file of themes/ or the light/dark pair, hex
+/// strings turned into the frame's own. The default theme keeps the canvas's graphite, as before.
+fn frame_theme(t: &regina_app::themes::TerminalTheme) -> regina_terminal::regina_frame::Theme {
+    use regina_terminal::regina_frame::Rgb;
+    let rgb = |s: &str| {
+        let h = s.trim_start_matches('#');
+        let n = u32::from_str_radix(h, 16).unwrap_or(0);
+        Rgb::new((n >> 16) as u8, (n >> 8) as u8, n as u8)
+    };
+    let mut ansi = [Rgb::new(0, 0, 0); 16];
+    for (i, c) in t.palette.iter().enumerate() {
+        ansi[i] = rgb(c);
+    }
+    regina_terminal::regina_frame::Theme { name: t.id, bg: rgb(&t.bg), fg: rgb(&t.fg), selection: rgb(&t.selection), cursor: rgb(&t.cursor), ansi, minimum_contrast: 1.0 }
+}
+
+/// The theme every canvas draws with (the app's theme now; a change reaches the sessions at once).
+pub fn set_theme(theme: &regina_app::themes::TerminalTheme) {
+    let mut r = registry();
+    if r.theme_id == theme.id {
+        return;
+    }
+    r.theme_id = theme.id.to_string();
+    r.plain.theme = if theme.id == regina_app::themes::DEFAULT { regina_terminal::regina_frame::theme::GRAPHITE.clone() } else { frame_theme(theme) };
+    apply_behaviour(&mut r);
 }
 
 /// New settings for every session (theme, prediction).
@@ -928,6 +958,26 @@ mod tests {
         // Copy with a selection: the menu entry answers with nothing to copy itself on Linux.
         assert_eq!(message(key, "copy").unwrap().0.copy, "");
         detach(key);
+    }
+
+    /// The theme is one per process: tests that change it take turns.
+    static THEME_TURN: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_apps_theme_is_the_canvases_colours_and_the_default_keeps_graphite() {
+        let _turn = THEME_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "test-theme";
+        let bg = |key: &str| regina_terminal::regina_frame::Frame::decode(&frame(key).unwrap().frame).unwrap().bg;
+        set_theme(&regina_app::themes::by_id(regina_app::themes::DEFAULT));
+        let graphite = bg(key);
+        assert_eq!(graphite, regina_terminal::regina_frame::theme::GRAPHITE.bg, "the default theme keeps the canvas's own colours");
+        set_theme(&regina_app::themes::by_id("nord"));
+        let nord = bg(key);
+        assert_eq!((nord.r, nord.g, nord.b), (0x2e, 0x34, 0x40), "a theme picked reaches a session already running");
+        set_theme(&regina_app::themes::by_id("paper"));
+        assert_eq!(bg(key).r, 0xff);
+        set_theme(&regina_app::themes::by_id(regina_app::themes::DEFAULT));
+        assert_eq!(bg(key), graphite);
     }
 
     #[test]

@@ -200,6 +200,15 @@ while [ -L "$self" ]; do
 done
 here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
 
+# The size the window had last time: window.json in the app's folder (the app writes it a moment
+# after a resize). Exact's hosts take a size and no place, and a Wayland client cannot place itself.
+if [ -z "${EXACT_SIZE:-}" ]; then
+  appdir=${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/herdr-app}
+  if [ -r "$appdir/window.json" ]; then
+    kept=$(tr -d ' \n\r\t' <"$appdir/window.json" | sed -n 's/.*"bounds":\[[^,]*,[^,]*,\([0-9][0-9]*\)\(\.[0-9]*\)\{0,1\},\([0-9][0-9]*\)\(\.[0-9]*\)\{0,1\}\].*/\1x\3/p')
+    [ -z "$kept" ] || export EXACT_SIZE=$kept
+  fi
+fi
 # The window Exact's host opens, as app.json declares it.
 [ -n "${EXACT_SIZE:-}" ] || export EXACT_SIZE=1100x720
 

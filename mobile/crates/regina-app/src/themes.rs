@@ -189,6 +189,63 @@ const RAW: &[Raw] = &[
             "#e45649", "#50a14f", "#c18401", "#4078f2", "#a626a4", "#0184bc", "#fafafa",
         ],
     },
+    // 0.1.27's four presets, so a settings.json that names one (`"theme": "graphite"`) still finds it.
+    Raw {
+        id: "graphite",
+        name: "Graphite",
+        light: false,
+        bg: "#17191d",
+        fg: "#d2d4d9",
+        dim: "#818793",
+        cursor: "#d2d4d9",
+        selection: "#394454",
+        palette: [
+            "#45484f", "#dc8c95", "#a6bd91", "#d8be87", "#96b2d7", "#b5a2ce", "#8cbdc3", "#d2d4d9", "#818793",
+            "#f0a5ad", "#bad5a2", "#ead2a1", "#b0cbef", "#cbb7e6", "#a4d5db", "#f0f0f2",
+        ],
+    },
+    Raw {
+        id: "ink",
+        name: "Ink",
+        light: false,
+        bg: "#111720",
+        fg: "#cdd6e4",
+        dim: "#7f91a7",
+        cursor: "#cdd6e4",
+        selection: "#344861",
+        palette: [
+            "#414b5a", "#e58c9a", "#89c5aa", "#d9be82", "#91b6ee", "#b9a0e2", "#85c4d0", "#cdd6e4", "#7f91a7",
+            "#f5a5b2", "#a5dec3", "#edd39c", "#accbfa", "#d0b7f4", "#a0dce5", "#f0f5fc",
+        ],
+    },
+    Raw {
+        id: "moss",
+        name: "Moss",
+        light: false,
+        bg: "#151c19",
+        fg: "#cdd7ce",
+        dim: "#82968a",
+        cursor: "#cdd7ce",
+        selection: "#354a40",
+        palette: [
+            "#435248", "#df978d", "#a0c4a2", "#d4bc8b", "#99b9cd", "#bba4c8", "#8bbdb5", "#cdd7ce", "#82968a",
+            "#f1afa3", "#b8dab9", "#e9d2a5", "#b1d0e2", "#d1bddc", "#a4d6ca", "#eff5ee",
+        ],
+    },
+    Raw {
+        id: "paper",
+        name: "Paper",
+        light: true,
+        bg: "#ffffff",
+        fg: "#25272c",
+        dim: "#7b7e87",
+        cursor: "#25272c",
+        selection: "#cfdcf5",
+        palette: [
+            "#25272c", "#c62a2a", "#1a7f37", "#8f5d00", "#1f62d0", "#7a45c8", "#0f6f74", "#5f6068", "#7b7e87",
+            "#d1242f", "#1f883d", "#9a6700", "#0969da", "#8250df", "#1b7c83", "#111214",
+        ],
+    },
 ];
 
 /// The default theme's id.
@@ -208,15 +265,26 @@ fn build(raw: &Raw) -> TerminalTheme {
     }
 }
 
-/// Every theme, in the order the Themes screen lists them.
+/// The theme files of the app's folder (`themes/<name>.json`), those whose name no built-in theme has.
+pub fn custom() -> Vec<TerminalTheme> {
+    crate::theme_files::load(&crate::settings_file::app_dir()).into_iter().filter(|t| !RAW.iter().any(|r| r.id == t.id)).collect()
+}
+
+/// Every theme, in the order the Themes screen lists them: the built-in ones, then the files of `themes/`.
 pub fn all() -> Vec<TerminalTheme> {
-    RAW.iter().map(build).collect()
+    RAW.iter().map(build).chain(custom()).collect()
 }
 
 /// The theme with `id`, or the default for an unknown one (a kept setting from
 /// a build that had a theme this one lacks).
 pub fn by_id(id: &str) -> TerminalTheme {
-    RAW.iter().find(|r| r.id == id).or_else(|| RAW.iter().find(|r| r.id == DEFAULT)).map(build).expect("default theme")
+    if let Some(r) = RAW.iter().find(|r| r.id == id) {
+        return build(r);
+    }
+    if let Some(t) = custom().into_iter().find(|t| t.id == id) {
+        return t;
+    }
+    RAW.iter().find(|r| r.id == DEFAULT).map(build).expect("default theme")
 }
 
 /// What the Themes page previews: a short session using every ANSI colour.

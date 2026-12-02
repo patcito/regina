@@ -47,7 +47,7 @@ fn the_shader_draws_what_the_cpu_compositor_draws() {
     };
     let mut t = Terminal::default();
     let coded = frame_string();
-    t.bind(&[Value::str(&coded), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false)], None).unwrap();
+    t.bind(&[Value::str(&coded), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")], None).unwrap();
     let (w, h, scale) = (360.0, 240.0, 2.0);
     t.size(w, h);
     let f = gpu_frame(w, h, scale);
@@ -90,7 +90,7 @@ fn the_shader_draws_what_the_cpu_compositor_draws() {
 #[test]
 fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
     let mut t = Terminal::default();
-    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false)], None).unwrap();
+    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")], None).unwrap();
     // No size yet: nothing to tell. A size in points at a scale gives cells.
     assert!(t.messages().is_empty());
     t.size(390.0, 600.0);
@@ -130,7 +130,7 @@ fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
 #[test]
 fn a_desktop_mouse_selects_and_the_keyboard_zooms() {
     let mut t = Terminal::default();
-    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false)], None).unwrap();
+    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")], None).unwrap();
     t.size(390.0, 600.0);
     t.set_scale(3.0);
     t.messages();

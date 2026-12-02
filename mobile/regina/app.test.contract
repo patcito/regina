@@ -1727,3 +1727,29 @@ test "Settings > Interface lists the layouts, and a layout picked there is the s
   clock +1000
   clock data
   expect tree has "window-layout-hint"
+
+test "Themes lists the theme files of the app's folder, and a light and a dark theme can be set for the system's two appearances"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-themes"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "theme-graphite"
+  expect tree has "theme-atom-one-dark"
+  expect tree has "theme-win98"
+  expect tree has "set-theme-light"
+  expect tree has "set-theme-dark"
+  type "set-theme-light" "paper"
+  type "set-theme-dark" "nord"
+  expect state themeLight == "paper"
+  expect state themeDark == "nord"
+  type "set-theme-dark" ""
+  expect state themeDark == ""

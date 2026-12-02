@@ -773,7 +773,8 @@ fn theme_named(name: &str) -> String {
 fn font_of(value: Option<&Value>) -> String {
     let Some(name) = value.and_then(Value::as_str) else { return String::new() };
     let wanted = name.trim().to_lowercase();
-    settings::FONT_FAMILIES.iter().find(|f| f.to_lowercase() == wanted).map(|f| f.to_string()).unwrap_or_default()
+    // The spelling this app has for one it ships, else the name as the old file gave it.
+    settings::FONT_FAMILIES.iter().find(|f| f.to_lowercase() == wanted).map(|f| f.to_string()).or_else(|| settings::plausible_family(name).then(|| name.trim().to_string())).unwrap_or_default()
 }
 
 fn on_off(value: Option<&Value>) -> String {
@@ -1191,7 +1192,8 @@ mod tests {
         assert_eq!(s("{\"appearance\":\"dark\"}").appearance, "dark");
         assert_eq!(s("{\"appearance\":\"purple\"}").appearance, "");
         assert_eq!(s("{\"font\":\"jetbrains mono\"}").font_family, "JetBrains Mono");
-        assert_eq!(s("{\"font\":\"Comic Sans\"}").font_family, "");
+        assert_eq!(s("{\"font\":\"\"}").font_family, "");
+        assert_eq!(s("{\"font\":\"Comic Sans\"}").font_family, "Comic Sans", "any installed family may be named");
         assert_eq!(s("{\"font_size\":15.4}").font_size, 15.0);
         assert_eq!(s("{\"font_size\":99}").font_size, settings::FONT_SIZE.1);
         assert_eq!(s("{\"font_size\":\"big\"}").font_size, 0.0);

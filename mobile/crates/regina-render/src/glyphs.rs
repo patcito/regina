@@ -256,6 +256,16 @@ impl Glyphs {
         self.reset();
     }
 
+    /// Another set of fonts (a font family picked in Settings): the cell is measured again and the atlas starts over.
+    pub fn set_fonts(&mut self, fonts: &'static Fonts) {
+        if std::ptr::eq(self.fonts, fonts) {
+            return;
+        }
+        self.fonts = fonts;
+        self.metrics = self.scaled(CellMetrics::of(fonts, self.metrics.px));
+        self.reset();
+    }
+
     fn reset(&mut self) {
         self.sprites.clear();
         self.clusters.clear();

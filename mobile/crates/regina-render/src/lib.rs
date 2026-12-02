@@ -11,6 +11,7 @@ pub mod fonts;
 pub mod glyphs;
 pub mod raster;
 pub mod scene;
+pub mod system_fonts;
 
 use regina_frame::Frame;
 use regina_frame::metrics::{Insets, Layout};
