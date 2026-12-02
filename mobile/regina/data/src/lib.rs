@@ -120,9 +120,18 @@ pub struct Regina {
     pending: Vec<(String, Value)>,
     /// This computer's core answered at the last look (so it was offered as a host once).
     local_seen: bool,
+    /// Files dropped on a terminal, their `doc:` handles being turned into paths one at a time.
+    drop_job: Option<DropJob>,
 }
 
-/// What Exact's Linux window needs in its environment, set before the host reads it, for a run that did not
+/// A drop waiting for its files' paths.
+struct DropJob {
+    key: String,
+    todo: Vec<String>,
+    paths: Vec<String>,
+}
+
+/// What Exact.s Linux window needs in its environment, set before the host reads it, for a run that did not
 /// come through the `regina` launcher (which sets the same). Pure so a test can check it: given how the
 /// environment answers, the variables to set.
 ///
@@ -160,7 +169,7 @@ impl Default for Regina {
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None }
     }
 }
 
@@ -1236,7 +1245,7 @@ pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
 const TERMINAL_SOURCES: &[&str] =
-    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend"];
+    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend", "terminalDrop"];
 
 fn arg_text(args: &[Value], i: usize, source: &str) -> Result<String, DataError> {
     args.get(i).and_then(Value::as_str).map(str::to_string).ok_or_else(|| DataError::BadArguments(source.into()))
@@ -1266,6 +1275,7 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         find_index: v.find_index,
         find_error: v.find_error,
         ctx_link: v.ctx_link,
+        notice: v.notice,
         mouse: v.mouse,
     }
     .to_value()
@@ -1407,6 +1417,7 @@ fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Va
             let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
             terminal::send(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
         })(),
+        "terminalDrop" => Err(DataError::Unavailable("a drop is answered by the data source, after the host gave the paths".into())),
         "terminalPaste" => (|| {
             let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
             terminal::paste(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
@@ -1592,8 +1603,139 @@ impl Regina {
         Ok(Answer::Now(Value::list(out)))
     }
 
+    /// What a paste, a drop or a download does that the terminal alone cannot:
+    /// files and images on the clipboard, a file dropped, a file of the
+    /// terminal's machine saved here. `None`: the terminal's own handling.
+    fn files_message(&mut self, key: &str, m: &str) -> Option<Result<terminal::View, String>> {
+        if terminal::is_paste_chord(m) || m == "paste" {
+            // Copied files go as if dropped; text as a paste; an image alone as Ctrl+V pastes it.
+            let files = clipboard::files();
+            if !files.is_empty() {
+                self.dropped(key, files);
+                return Some(terminal::frame(key));
+            }
+            if clipboard::paste().is_none_or(|t| t.is_empty()) && clipboard::image().is_some() {
+                self.paste_image(key);
+                return Some(terminal::frame(key));
+            }
+            return None;
+        }
+        if m == "paste-image" {
+            self.paste_image(key);
+            return Some(terminal::frame(key));
+        }
+        if let Some(path) = m.strip_prefix("download ") {
+            let note = match self.core.download_file(key, path, false) {
+                Ok(()) => format!("Downloading {}...", regina_app::transfer::name(path)),
+                Err(why) => why,
+            };
+            terminal::set_notice(&note);
+            return Some(terminal::frame(key));
+        }
+        if let Some(paths) = m.strip_prefix("drop ") {
+            let paths: Vec<String> = paths.split('\n').map(str::to_string).filter(|p| !p.is_empty()).collect();
+            self.dropped(key, paths);
+            return Some(terminal::frame(key));
+        }
+        None
+    }
+
+    /// Ctrl+V: a terminal on another machine gets the clipboard's image as a
+    /// file there and its path pasted (an agent there cannot read this
+    /// computer's clipboard); one on this computer gets the key itself, and
+    /// reads the clipboard on its own.
+    fn paste_image(&mut self, key: &str) {
+        if self.core.terminal_is_remote(key) {
+            // Copied files go over as a drop would send them.
+            let files = clipboard::files();
+            if !files.is_empty() {
+                return self.dropped(key, files);
+            }
+            if let Some((ext, bytes)) = clipboard::image() {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let name = format!("paste-{stamp}.{ext}");
+                match self.core.put_file(key, &name, &bytes) {
+                    Ok(()) => terminal::set_notice("Sending image..."),
+                    Err(why) => terminal::set_notice(&why),
+                }
+                return;
+            }
+            // No image: a text paste, as the desktop terminals do for Ctrl+V.
+            if let Some(text) = clipboard::paste().filter(|t| !t.is_empty()) {
+                let _ = terminal::paste(key, &text);
+                return;
+            }
+        }
+        let _ = terminal::ctrl_v(key);
+    }
+
+    /// Files dropped on, or copied into, a terminal: their paths typed in,
+    /// quoted (agents read a dropped image that way). A terminal on another
+    /// machine gets each file copied there first, and its path there.
+    fn dropped(&mut self, key: &str, paths: Vec<String>) {
+        if let Err(why) = regina_app::transfer::validate(&paths) {
+            return terminal::set_notice(why);
+        }
+        if !self.core.terminal_is_remote(key) {
+            if let Ok(text) = regina_app::transfer::quote_paths(&paths) {
+                let _ = terminal::paste(key, &text);
+            }
+            return;
+        }
+        let (mut sent, mut refused) = (0, Vec::new());
+        for p in &paths {
+            let path = std::path::Path::new(p);
+            let name = regina_app::transfer::name(p).to_string();
+            if path.is_dir() {
+                refused.push(format!("{name} is a folder: copying folders to another machine is not supported"));
+                continue;
+            }
+            match std::fs::read(path) {
+                Ok(bytes) => match self.core.put_file(key, &name, &bytes) {
+                    Ok(()) => sent += 1,
+                    Err(why) => refused.push(why),
+                },
+                Err(e) => refused.push(format!("Couldn't read {name}: {e}")),
+            }
+        }
+        if let Some(why) = refused.first() {
+            terminal::set_notice(why);
+        } else if sent > 0 {
+            terminal::set_notice(if sent == 1 { "Sending file..." } else { "Sending files..." });
+        }
+    }
+
+    /// The next file of a drop: its handle's path is asked of the host, and
+    /// once every one is known they are typed into the terminal.
+    fn drop_next(&mut self) -> Result<Answer, DataError> {
+        let Some(job) = self.drop_job.as_mut() else { return Ok(Answer::Now(Value::str(""))) };
+        if let Some(handle) = job.todo.first().cloned() {
+            return Ok(Answer::Later(storage::request("fs.realpath", json!({"path": handle}))));
+        }
+        let job = self.drop_job.take().expect("a job");
+        self.dropped(&job.key, job.paths);
+        terminal::frame(&job.key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable)
+    }
+
+    /// Puts and downloads that finished: their paths pasted, what happened said.
+    fn finish_transfers(&mut self) {
+        for done in self.core.take_transfers() {
+            if !done.notice.is_empty() {
+                terminal::set_notice(&done.notice);
+            }
+            if let Ok(text) = regina_app::transfer::quote_paths(&done.paste) {
+                let _ = terminal::paste(&done.key, &text);
+            }
+        }
+    }
+
     fn terminal_answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let key = arg_text(args, 0, source)?;
+        if source == "terminalDrop" {
+            let handles = arg_text(args, 1, source)?;
+            self.drop_job = Some(DropJob { key: key.clone(), todo: handles.split('\n').filter(|h| !h.is_empty()).map(str::to_string).collect(), paths: Vec::new() });
+            return self.drop_next();
+        }
         if source == "terminalFrame" {
             // The frame is asked on every tick and on the network's wake-up:
             // advance the clock so a request's answer, or output, is in it.
@@ -1602,6 +1744,7 @@ impl Regina {
             if let Some(now) = args.get(1).and_then(Value::as_number) {
                 self.core.tick(now);
             }
+            self.finish_transfers();
         }
         self.sync_terminal(&key);
         let answer = if source == "terminalMessage" {
@@ -1609,6 +1752,9 @@ impl Regina {
             let cwd = self.core.terminal(&key).cwd;
             (|| {
                 let m = arg_text(args, 1, source)?;
+                if let Some(r) = self.files_message(&key, &m) {
+                    return r.map(|v| term_frame(v, None)).map_err(DataError::Unavailable);
+                }
                 terminal::message(&key, &m).map(|(v, open)| term_frame(v, open.and_then(|o| if open_in_editor(&cwd, &o) { None } else { Some(resolve_link(&cwd, &o)) }))).map_err(DataError::Unavailable)
             })()
         } else {
@@ -1649,7 +1795,7 @@ impl DataSource for Regina {
     fn grants(&self) -> &str {
         static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         GRANTS.get_or_init(|| {
-            "fs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
+            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
         })
     }
 
@@ -1709,6 +1855,16 @@ impl DataSource for Regina {
 
     fn parse(&mut self, store: &mut Store, source: &str, args: &[Value], outcome: Outcome) -> Result<Answer, DataError> {
         let result = storage::response(outcome);
+        if source == "terminalDrop" {
+            if let Some(job) = self.drop_job.as_mut() {
+                let handle = if job.todo.is_empty() { String::new() } else { job.todo.remove(0) };
+                match result.ok().and_then(|v| v.as_str().map(str::to_string)) {
+                    Some(path) => job.paths.push(path),
+                    None => terminal::set_notice(&format!("Couldn't read the dropped file {handle}")),
+                }
+            }
+            return self.drop_next();
+        }
         if source == "exportDiagnostics" {
             return Ok(Answer::Now(match result {
                 Ok(_) => ok(REPORT_FILE),

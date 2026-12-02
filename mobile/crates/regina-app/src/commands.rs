@@ -143,6 +143,8 @@ pub const READY: &[&str] = &[
     "app.reset",
     "terminal.copy",
     "terminal.paste",
+    "terminal.paste_image",
+    "terminal.download",
     // Find in the terminal, and selection by command.
     "terminal.search",
     "terminal.select_all",
@@ -330,7 +332,7 @@ mod tests {
         for name in ["terminal.search", "terminal.select_all", "terminal.clear_selection", "terminal.adjust_selection", "pane.rename"] {
             assert!(ready(name), "{name}");
         }
-        assert!(!ready("terminal.scroll") && !ready("terminal.paste_image"));
+        assert!(!ready("terminal.scroll") && ready("terminal.paste_image") && ready("terminal.download"));
     }
 
     #[test]

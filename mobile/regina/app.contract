@@ -634,6 +634,8 @@ component Regina
   state floatAimTitle = ""
   state paneAim = ""
   state paneDraft = ""
+  // The path asked for by Download File (terminal.download).
+  state dlDraft = ""
   // The space or tab a menu or dialog is about (host, space id, tab id; a loose terminal has no tab id, its key is wsKey), its name, and the name being typed.
   state wsHost = ""
   state wsSpace = ""
@@ -677,7 +679,7 @@ component Regina
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeId, settledTabs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", mouse=false) transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", notice="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
@@ -856,6 +858,11 @@ component Regina
   action focusTermInput
     focus("term-input")
 
+  task noticeShow when tframe.notice != "" key=tframe.notice
+    after(1, showNotice)
+  action showNotice
+    toast = tframe.notice
+
   task toastOff when toast != "" key=toast
     after(2500, hideToast)
   action hideToast
@@ -1005,6 +1012,14 @@ component Regina
       copySelection()
     else if name == "terminal.paste" and termKey != ""
       send termSent = terminalMessage(termKey, "paste")
+    else if name == "terminal.paste_image" and termKey != ""
+      send termSent = terminalMessage(termKey, "paste-image")
+    else if name == "terminal.download" and termKey != ""
+      if arg != ""
+        send termSent = terminalMessage(termKey, `download ${arg}`)
+      else
+        dlDraft = tframe.selection.trim() != "" and tframe.selection.split("\n").length == 1 ? tframe.selection.trim() : ""
+        showModal("file-download")
     else if name == "terminal.search" and termKey != ""
       openFind()
     else if name == "terminal.select_all" and termKey != ""
@@ -1618,6 +1633,15 @@ component Regina
     send paneEdited = paneDo(op, paneAim, arg, demoMode)
   action askPaneRename
     showModal("pane-rename")
+  action editDlDraft(v: string)
+    dlDraft = v
+  action dlSave
+    if dlDraft.trim() != ""
+      send termSent = terminalMessage(termKey, `download ${dlDraft.trim()}`)
+  // Files dragged in from the desktop: their paths are typed into the terminal (copied there first when it is on another machine).
+  action termDropped(e: DragEvent)
+    if termKey != "" and e.files.length > 0
+      send termSent = terminalDrop(termKey, e.files.join("\n"))
   action editPaneDraft(v: string)
     paneDraft = v
   action paneRenameSave
@@ -2106,7 +2130,7 @@ component Regina
               button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher"
                 image "symbol:layers"
         if e.name == "terminal"
-          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color=term.background testId="route-terminal"
+          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color=term.background drop=termDropped testId="route-terminal"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
                 image "symbol:back" color="-exact-label"
@@ -3237,6 +3261,13 @@ component Regina
         button press=wsRenameSave commandfor="ws-rename" command="close" testId="ws-rename-save"
           text "Rename"
         button commandfor="ws-rename" command="close" testId="ws-rename-cancel"
+          text "Cancel"
+      dialog id="file-download" role="alertdialog" aria-label="Download File" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
+        text "Save a file of this terminal's machine into Downloads." font="-exact-footnote" color="-exact-secondary-label"
+        input value=dlDraft input=editDlDraft aria-label="Path" placeholder="Path (relative: from the terminal's folder)" autofocus=true width="24rem" max-width="100%" testId="download-field"
+        button press=dlSave commandfor="file-download" command="close" testId="download-save"
+          text "Download"
+        button commandfor="file-download" command="close" testId="download-cancel"
           text "Cancel"
       dialog id="pane-rename" role="alertdialog" aria-label="Rename Pane" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
         input value=paneDraft input=editPaneDraft aria-label="Name" placeholder="Name (empty: unnamed)" autofocus=true width="18rem" max-width="100%" testId="pane-rename-field"

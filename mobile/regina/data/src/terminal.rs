@@ -415,6 +415,8 @@ pub struct View {
     pub find_error: String,
     /// The link under the last secondary click ("" when none): the context menu's Open Link.
     pub ctx_link: String,
+    /// What a paste, drop or download wants said, for a few seconds after (a toast).
+    pub notice: String,
     /// The program asked for the mouse (a secondary click is its own, unless Shift is held).
     pub mouse: bool,
 }
@@ -477,6 +479,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         find_index: fs.index as f64,
         find_error: fs.error,
         ctx_link: s.context_link().to_string(),
+        notice: notice(),
         mouse: frame.mode(modes::MOUSE),
     };
     Ok((out, view))
@@ -764,6 +767,13 @@ pub fn key(key: &str, code: &str, name: &str, mods: u16) -> Result<View, String>
     })
     .map(|(_, v)| v)
 }
+/// Ctrl+V as the program asked for keys (the key encoder, so a program in the kitty keyboard mode hears it as it expects).
+pub fn ctrl_v(key: &str) -> Result<View, String> {
+    with(key, |s, now| {
+        s.key("KeyV", "v", regina_terminal::regina_frame::msg::mods::CTRL, regina_terminal::regina_frame::msg::KeyAction::Down, now);
+    })
+    .map(|(_, v)| v)
+}
 /// Text a key binding sends to `key`'s program as it is (`keys.json`'s `send:`).
 pub fn send(key: &str, text: &str) -> Result<View, String> {
     with(key, |s, now| {
@@ -771,6 +781,29 @@ pub fn send(key: &str, text: &str) -> Result<View, String> {
     })
     .map(|(_, v)| v)
 }
+/// Says `text` to the person (a toast) for a few seconds.
+pub fn set_notice(text: &str) {
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), text.to_string()));
+}
+
+static NOTICE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+fn notice() -> String {
+    match NOTICE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some((at, text)) if at.elapsed() < std::time::Duration::from_secs(4) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Whether a canvas message is the paste chord (Ctrl+Shift+V, Shift+Insert) going down.
+pub fn is_paste_chord(text: &str) -> bool {
+    use regina_terminal::regina_frame::msg::KeyAction;
+    match Msg::parse(text) {
+        Some(Msg::Key { code, mods, action, .. }) => action != KeyAction::Up && chord(&code, mods, &|| false) == Some(Act::Paste),
+        _ => false,
+    }
+}
+
 /// The clipboard's text pasted into `key`.
 pub fn paste(key: &str, text: &str) -> Result<View, String> {
     with(key, |s, now| {

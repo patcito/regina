@@ -64,6 +64,8 @@ shape TermFrame
   findIndex: number
   findError: string
   // The link under the last secondary click, and whether the program has the mouse (a secondary click is then its own).
+  // What a paste, a drop or a download wants said (sending, saved, refused): shown as a toast.
+  notice: string
   ctxLink: string
   mouse: bool
 
