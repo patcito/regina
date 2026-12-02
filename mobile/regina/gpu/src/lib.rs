@@ -83,6 +83,8 @@ pub struct Terminal {
     scroll_speed: f32,
     /// Programming ligatures (the `ligatures` input, the `font_ligatures` setting), on the phone renderer too: it shares the crate.
     ligatures: bool,
+    /// The font family asked for (the `family` input, the `font_family` setting): "" and the bundled names are JetBrains Mono.
+    family: String,
     /// A drag of the scroll thumb is in progress.
     bar_drag: bool,
     focused: bool,
@@ -120,6 +122,7 @@ impl Default for Terminal {
             cell_width: 1.0,
             scroll_speed: 1.0,
             ligatures: false,
+            family: String::new(),
             bar_drag: false,
             focused: true,
             size: (0.0, 0.0),
@@ -160,8 +163,11 @@ impl Terminal {
         let font = self.font_now();
         let px = font * self.scale;
         match self.renderer.as_mut() {
-            Some(r) => r.glyphs.set_size(px),
-            None => self.renderer = Some(Renderer::new(Fonts::shared(), font, self.scale)),
+            Some(r) => {
+                r.glyphs.set_fonts(Fonts::for_family(&self.family));
+                r.glyphs.set_size(px);
+            }
+            None => self.renderer = Some(Renderer::new(Fonts::for_family(&self.family), font, self.scale)),
         }
         if let Some(r) = self.renderer.as_mut() {
             r.glyphs.set_cell_width(self.cell_width);
@@ -373,15 +379,17 @@ impl Surface for Terminal {
             ("cell_width", Value::Number(1.0)),
             ("scroll_speed", Value::Number(1.0)),
             ("ligatures", Value::Bool(false)),
+            ("family", Value::str("")),
         ]
     }
 
     fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected 9 inputs, got {}", inputs.len())));
+        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures, family] = inputs else {
+            return Err(SurfaceError(format!("terminal: expected 10 inputs, got {}", inputs.len())));
         };
         self.scroll_speed = number(scroll_speed, "scroll_speed")?.clamp(0.1, 5.0);
         let ligatures = ligatures.as_bool().ok_or_else(|| SurfaceError("terminal.ligatures: expected a boolean".into()))?;
+        let family = family.as_str().ok_or_else(|| SurfaceError("terminal.family: expected a string".into()))?.to_string();
         let padding_y = number(padding_y, "padding_y")?.clamp(0.0, 64.0);
         let cell_width = number(cell_width, "cell_width")?.clamp(0.8, 2.0);
         self.scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
@@ -398,8 +406,9 @@ impl Surface for Terminal {
                 self.scrolled_at = self.now_ms;
             }
         }
-        let relayout = font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures;
+        let relayout = font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
         self.ligatures = ligatures;
+        self.family = family;
         self.padding_y = padding_y;
         self.cell_width = cell_width;
         self.font = font;
@@ -974,15 +983,37 @@ mod tests {
     }
 
     #[test]
+    fn the_family_input_picks_the_font_and_an_unknown_family_keeps_the_bundled_one() {
+        let mut t = Terminal::default();
+        assert_eq!(Terminal::default().arguments().last().map(|(n, v)| (*n, v.clone())), Some(("family", Value::str(""))));
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let bundled = t.renderer.as_ref().unwrap().glyphs.metrics();
+        let bind = |t: &mut Terminal, family: &str| {
+            t.bind(
+                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(family)],
+                None,
+            )
+            .unwrap()
+        };
+        bind(&mut t, "A Family That Is Surely Not Installed 12345");
+        assert_eq!(t.renderer.as_ref().unwrap().glyphs.metrics(), bundled, "not installed: JetBrains Mono stays");
+        bind(&mut t, "JetBrains Mono");
+        assert_eq!(t.renderer.as_ref().unwrap().glyphs.metrics(), bundled);
+        bind(&mut t, "");
+        assert_eq!(t.renderer.as_ref().unwrap().glyphs.metrics(), bundled);
+    }
+
+    #[test]
     fn the_ligatures_input_reaches_the_renderer_and_defaults_off() {
         let mut t = Terminal::default();
-        assert_eq!(Terminal::default().arguments().last().map(|(n, v)| (*n, v.clone())), Some(("ligatures", Value::Bool(false))));
+        assert_eq!(Terminal::default().arguments().iter().find(|(n, _)| *n == "ligatures").map(|(n, v)| (*n, v.clone())), Some(("ligatures", Value::Bool(false))));
         t.set_scale(1.0);
         t.size(400.0, 300.0);
         assert!(!t.renderer.as_ref().unwrap().glyphs.ligatures(), "off unless the setting asks");
         let bind = |t: &mut Terminal, on: bool| {
             t.bind(
-                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(on)],
+                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(on), Value::str("")],
                 None,
             )
             .unwrap()

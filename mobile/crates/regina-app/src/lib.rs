@@ -15,6 +15,7 @@ pub mod settings_file;
 pub mod control;
 pub mod core;
 pub mod floats;
+pub mod fonts;
 pub mod keys;
 pub mod layouts;
 pub mod layout;
@@ -28,6 +29,7 @@ pub mod pairing;
 pub mod real;
 pub mod screen;
 pub mod settings;
+pub mod theme_files;
 pub mod themes;
 pub mod transfer;
 

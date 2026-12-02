@@ -393,6 +393,8 @@ shape FileSettings
   scrollSpeed: number
   fontLigatures: bool
   tray: bool
+  themeLight: string
+  themeDark: string
 
 // What the core on this computer is (herdr-core): installed, running, updatable, and the
 // step (install, start, update, add a machine) in progress or just done.
@@ -585,6 +587,12 @@ component Regina
   state scrollSpeed = 1 persist
   // Programming ligatures in terminal text (settings.json: font_ligatures; off as in the old app).
   state fontLigatures = false persist
+  // The theme for the system's light and for its dark appearance (settings.json theme.light and theme.dark; "" = the theme above).
+  // The window's size now (logical pixels), kept in window.json a moment after it settles (the launcher opens the next window at it).
+  state winW = 0
+  state winH = 0
+  state themeLight = "" persist
+  state themeDark = "" persist
   // The system tray icon (Linux; settings.json: tray). On unless turned off.
   state trayOn = true persist
   state traySeen = 0
@@ -714,17 +722,17 @@ component Regina
   resource page = exactPage() as shape Page
   resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect) as shape Home else empty(ready=false) transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
-  resource term = terminal(termKey, now, demoMode, themeId, settledTabs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
+  resource term = terminal(termKey, now, demoMode, themeNow, settledTabs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
   resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", notice="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
-  resource paneFrames = paneFrames(paneKeys, now, themeId) when split as shape PaneFrame[] else empty() transient
+  resource paneFrames = paneFrames(paneKeys, now, themeNow) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when desktop and machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
-  resource ov = overview(ovHost, now, demoMode, themeId, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
-  resource tabPic = tabPicture(previewKey, now, demoMode, themeId) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
-  resource sw = switcher(switcherHost, now, demoMode, themeId, cardOrder) when onSwitcher as shape Switcher else empty() transient
+  resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
+  resource tabPic = tabPicture(previewKey, now, demoMode, themeNow) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
+  resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
   // The desktop's files: keys.json and settings.json in the app's folder (herdr-app's, so an old install's keep working).
@@ -743,7 +751,13 @@ component Regina
   resource coreSt = coreStatus(now) when desktop and now > 0 as shape CoreStatus else empty(checked=false, found=false, bin="", version="", running=false, latest="", updatable=false, managed=false, hint="", busy=false, label="", error="", done="") transient
   resource appupd = appUpdate(now) when desktop and now > 0 as shape AppUpdate else empty(available=false, current="", version="", url="", hint="", checking=false) transient
   resource mach = machines(home.activeHost, now, demoMode) when desktop and onPage == "machines" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
+  // The system's appearance ("light" or "dark"): what a light/dark theme pair follows when Appearance is Auto.
+  resource sysApp = systemAppearance(now) when desktop and now > 0 as shape string else empty()
   resource themeList = themes() as shape Theme[] else empty()
+  // The monospace families installed here (fontconfig), for Settings > Terminal > Font.
+  resource fontChoices = fontFamilies(now, fontFamily) when desktop and now > 0 as shape string[] else empty()
+  // The files of themes/ in the app's folder, after the built-in ones.
+  resource themeExtra = themeFiles(now) when desktop and now > 0 as shape Theme[] else empty()
   resource preview = themePreview(themeId) as shape Term else empty(background="#101114", foreground="#e4e4e8")
   resource hits = settingsSearch(settingsQuery) as shape Hit[] else empty()
   resource about = about() as shape About else empty()
@@ -772,6 +786,7 @@ component Regina
   mutation paneSent as shape TermFrame queue refreshes paneFrames then afterPaneMsg
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
+  mutation windowSaved as shape Reply
   mutation layoutSent as shape Reply refreshes lay, layList then afterLayout
   mutation ctlDone as shape Reply refreshes ctl
   mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
@@ -787,6 +802,9 @@ component Regina
   mutation opened as shape MediaStream then arm
   mutation stopped as shape MediaStreamTrack
 
+  derive themeAll = themeList.concat(themeExtra)
+  derive darkNow = appearance == "dark" or (appearance == "auto" and sysApp == "dark")
+  derive themeNow = darkNow ? (themeDark != "" ? themeDark : themeId) : (themeLight != "" ? themeLight : themeId)
   derive current = top(nav)
   // The route's terminal names the open tab; the pane with the keyboard is the one the person chose in it.
   derive routeKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
@@ -819,7 +837,7 @@ component Regina
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
-  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}|${fontLigatures}|${trayOn}`
+  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}|${fontLigatures}|${trayOn}|${themeLight}|${themeDark}`
   // The keys the desktop runs (ready ones), by chord, for the global capture below.
   derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
   derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
@@ -1035,6 +1053,10 @@ component Regina
         soundBlocked = sf.soundBlocked
       if sf.present.includes("fontLigatures")
         fontLigatures = sf.fontLigatures
+      if sf.present.includes("themeLight")
+        themeLight = sf.themeLight
+      if sf.present.includes("themeDark")
+        themeDark = sf.themeDark
       if sf.present.includes("tray")
         trayOn = sf.tray
       appliedRev = sf.rev
@@ -1042,7 +1064,7 @@ component Regina
     after(250, saveFileNow)
   action saveFileNow
     savedSig = sig
-    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked, fontLigatures, trayOn)
+    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked, fontLigatures, trayOn, themeLight, themeDark)
 
   // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
   // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
@@ -1087,7 +1109,7 @@ component Regina
     else if name == "app.settings"
       openSettings()
     else if name == "app.theme"
-      match first(themeList.filter(t => t.id == arg or t.name == arg))
+      match first(themeAll.filter(t => t.id == arg or t.name == arg))
         case some(t)
           themeId = t.id
         case none
@@ -1727,6 +1749,17 @@ component Regina
     send paneEdited = paneDo(op, paneAim, arg, demoMode)
   action askPaneRename
     showModal("pane-rename")
+  action windowSized(w: number, h: number)
+    winW = w
+    winH = h
+  task windowSave when desktop and winW > 0 key=`${winW}x${winH}`
+    after(900, saveWindowNow)
+  action saveWindowNow
+    send windowSaved = windowSave(winW, winH)
+  action setThemeLight(v: string)
+    themeLight = v
+  action setThemeDark(v: string)
+    themeDark = v
   action editDlDraft(v: string)
     dlDraft = v
   action dlSave
@@ -2095,7 +2128,7 @@ component Regina
     send cleared = clearLogs()
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut testId="app" width="100%" height="100%"
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut resize=windowSized testId="app" width="100%" height="100%"
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? "split" : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
@@ -2829,13 +2862,30 @@ component Regina
                 section
                   header
                     text "Dark"
-                  for t in themeList.filter(t => not t.light) key=t.id
+                  for t in themeAll.filter(t => not t.light) key=t.id
                     ThemeRow(t=t, chosen=(themeId == t.id), pick=setTheme(t.id))
                 section
                   header
                     text "Light"
-                  for t in themeList.filter(t => t.light) key=t.id
+                  for t in themeAll.filter(t => t.light) key=t.id
                     ThemeRow(t=t, chosen=(themeId == t.id), pick=setTheme(t.id))
+                section
+                  header
+                    text "Light and Dark"
+                  row
+                    text "Light" flex=1
+                    select value=themeLight change=setThemeLight aria-label="Theme for the light appearance" testId="set-theme-light"
+                      option "Same as above" value=""
+                      for t in themeAll key=t.id
+                        option t.name value=t.id
+                  row
+                    text "Dark" flex=1
+                    select value=themeDark change=setThemeDark aria-label="Theme for the dark appearance" testId="set-theme-dark"
+                      option "Same as above" value=""
+                      for t in themeAll key=t.id
+                        option t.name value=t.id
+                  footer
+                    text "A theme for each appearance of the system, as 0.1.27's theme.light and theme.dark. Interface > Appearance picks which one shows: Auto follows the system." testId="theme-pair-hint"
               if e.params.page == "terminal"
                 section
                   header
@@ -2843,7 +2893,7 @@ component Regina
                   row
                     text "Font"
                     select value=fontFamily change=setFontFamily aria-label="Font" testId="set-font"
-                      for f in ["System Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Menlo"] key=f
+                      for f in (fontChoices.length > 0 ? fontChoices : ["System Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Menlo"]) key=f
                         option f value=f
                   row
                     text `Size ${fontSize} pt` flex-shrink=0 testId="font-size-label"

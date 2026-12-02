@@ -64,6 +64,7 @@ drive_desktop layout-hidden 1100x720 "tap row-demostudio~1" "clock settle" "cloc
 # That drive hid the sidebar: the clicks on the layout are kept in the (scratch) app folder, so they go before the next drive.
 rm -rf "$HERDR_APP_HOME/layouts/.state"
 drive_desktop settings-layout 1100x720 "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "clock +1000" "clock data"
+drive_desktop settings-themes-pair 1100x720 "tap open-settings" "clock settle" "tap settings-themes" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 drive_desktop keys 1100x720 "type app key Control+Shift+/" "clock settle" "clock data"
 drive_desktop keyboard-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle"
 # Spaces and tabs (desktop): the tab bar of the open terminal's space, a section's menu, the rename dialog, a new space.

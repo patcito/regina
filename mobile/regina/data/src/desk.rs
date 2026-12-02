@@ -25,11 +25,11 @@ use regina_app::settings_file::{self, Prefs};
 use regina_app::{commands, themes};
 use serde_json::Value as Json;
 
-use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply};
+use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply, Theme};
 use crate::{flag, number, text};
 
 pub const SOURCES: &[&str] =
-    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "soundPlay", "alertNotify", "layoutView", "layoutList", "layoutDo"];
+    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "soundPlay", "alertNotify", "fontFamilies", "windowSave", "themeFiles", "systemAppearance", "layoutView", "layoutList", "layoutDo"];
 
 /// Whether the source reads or writes the files (the bake must not).
 pub fn is_source(source: &str) -> bool {
@@ -41,6 +41,10 @@ pub fn placeholder(source: &str) -> Option<Value> {
     Some(match source {
         "keysRev" => KeysRev { rev: String::new(), problem: String::new() }.to_value(),
         "keymap" | "keysHelp" | "commandList" => Value::list(vec![]),
+        "systemAppearance" => Value::str(""),
+        "fontFamilies" => Value::list(vec![]),
+        "windowSave" => reply(true, ""),
+        "themeFiles" => Value::list(vec![]),
         "layoutView" => layout_view(&regina_app::layouts::Effective { name: "main".into(), tree: serde_json::from_str(regina_app::layouts::SHIPPED[0].1).expect("valid"), problem: String::new() }),
         "layoutList" => Value::list(vec![]),
         "settingsFile" => file_settings(&settings_file::Loaded { prefs: Prefs::default(), present: vec![], rev: String::new(), problem: String::new() }, String::new()),
@@ -58,6 +62,33 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
             // The file is made (the defaults) or migrated on the first read.
             let (map, rev) = keymap::load(&dir);
             KeysRev { rev, problem: map.problems.join("; ") }.to_value()
+        }
+        "fontFamilies" => Value::list(regina_app::fonts::choices(&text(args, 1)).into_iter().map(|n| Value::str(n.as_str())).collect()),
+        "windowSave" => match crate::window::save(number(args, 0), number(args, 1)) {
+            Ok(()) => reply(true, ""),
+            Err(e) => reply(false, &e),
+        },
+        "themeFiles" => {
+            if number(args, 0) == 0.0 {
+                return placeholder(source).map(Ok);
+            }
+            let _ = regina_app::theme_files::install(&dir);
+            Value::list(
+                themes::custom()
+                    .into_iter()
+                    .map(|t| {
+                        let mut swatches = vec![t.fg.clone()];
+                        swatches.extend([1, 2, 3, 4, 5, 6].iter().map(|&i| t.palette[i].clone()));
+                        Theme { id: t.id.into(), name: t.name.into(), light: t.light, background: t.bg.clone(), foreground: t.fg.clone(), swatches }.to_value()
+                    })
+                    .collect(),
+            )
+        }
+        "systemAppearance" => {
+            if number(args, 0) == 0.0 {
+                return placeholder(source).map(Ok);
+            }
+            Value::str(if crate::appearance::system_dark() { "dark" } else { "light" })
         }
         "layoutView" => {
             if number(args, 0) == 0.0 {
@@ -151,6 +182,8 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
                 sound_blocked: text(args, 23),
                 font_ligatures: flag(args, 24),
                 tray: flag(args, 25),
+                theme_light: text(args, 26),
+                theme_dark: text(args, 27),
             };
             if !settings_on() {
                 return Some(Ok(reply(true, "")));
@@ -220,6 +253,8 @@ fn file_settings(l: &settings_file::Loaded, dir: String) -> Value {
         scroll_speed: p.scroll_speed,
         font_ligatures: p.font_ligatures,
         tray: p.tray,
+        theme_light: p.theme_light.clone(),
+        theme_dark: p.theme_dark.clone(),
     }
     .to_value()
 }

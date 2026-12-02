@@ -65,6 +65,9 @@ pub struct Prefs {
     pub reconnect: bool,
     pub confirm_close: bool,
     pub theme_id: String,
+    /// The theme for the system's light appearance and for its dark one (`theme.light` and `theme.dark` of the old app's pair, "" when the pair is not set): each is used where the appearance is that one, else `theme_id`.
+    pub theme_light: String,
+    pub theme_dark: String,
     /// A mouse selection is copied to the clipboard when the button is released.
     pub copy_on_select: bool,
     /// A program (OSC 52) may put text on the clipboard.
@@ -109,6 +112,8 @@ impl Default for Prefs {
             reconnect: true,
             confirm_close: true,
             theme_id: crate::themes::DEFAULT.into(),
+            theme_light: String::new(),
+            theme_dark: String::new(),
             copy_on_select: true,
             clipboard_write: true,
             pane_scrollbars: true,
@@ -157,6 +162,9 @@ pub const KEYS: &[(&str, &str)] = &[
     ("sound_blocked", "sounds.blocked"),
     ("font_ligatures", "font_ligatures"),
     ("tray", "tray"),
+    // The old app's `theme` is a name or a {light, dark} pair: the pair is read and written here (a plain name there is left as it is).
+    ("theme_light", "theme.light"),
+    ("theme_dark", "theme.dark"),
 ];
 
 /// The scroll speed bounds (the old app's: 0.1 to 5).
@@ -336,7 +344,7 @@ fn decode(field: &str, value: &Value) -> Option<Val> {
     match field {
         "font_family" => {
             let name = value.as_str()?;
-            crate::settings::FONT_FAMILIES.contains(&name).then(|| Val::Text(name.to_string()))
+            crate::settings::plausible_family(name).then(|| Val::Text(name.trim().to_string()))
         }
         "font_size" => {
             let n = value.as_f64().filter(|n| n.is_finite())?;
@@ -373,6 +381,11 @@ fn decode(field: &str, value: &Value) -> Option<Val> {
         "theme_id" => {
             let id = value.as_str()?;
             (crate::themes::by_id(id).id == id).then(|| Val::Text(id.to_string()))
+        }
+        // A pair's half: a theme that exists (a built-in one or a file of themes/), or "" for none.
+        "theme_light" | "theme_dark" => {
+            let id = value.as_str()?;
+            (id.is_empty() || crate::themes::by_id(id).id == id).then(|| Val::Text(id.to_string()))
         }
         "cursor_blink" | "echo_prediction" | "prediction_underline" | "notify" | "reconnect" | "confirm_close" | "copy_on_select"
         | "clipboard_write" | "pane_scrollbars" | "sounds_on" | "font_ligatures" | "tray" => value.as_bool().map(Val::Flag),
@@ -418,6 +431,8 @@ fn pref_val(prefs: &Prefs, field: &str) -> Val {
         "reconnect" => Val::Flag(prefs.reconnect),
         "confirm_close" => Val::Flag(prefs.confirm_close),
         "theme_id" => Val::Text(prefs.theme_id.clone()),
+        "theme_light" => Val::Text(prefs.theme_light.clone()),
+        "theme_dark" => Val::Text(prefs.theme_dark.clone()),
         "copy_on_select" => Val::Flag(prefs.copy_on_select),
         "clipboard_write" => Val::Flag(prefs.clipboard_write),
         "pane_scrollbars" => Val::Flag(prefs.pane_scrollbars),
@@ -451,6 +466,8 @@ fn assign(prefs: &mut Prefs, field: &str, value: &Val) {
         ("reconnect", Val::Flag(b)) => prefs.reconnect = *b,
         ("confirm_close", Val::Flag(b)) => prefs.confirm_close = *b,
         ("theme_id", Val::Text(s)) => prefs.theme_id = s.clone(),
+        ("theme_light", Val::Text(s)) => prefs.theme_light = s.clone(),
+        ("theme_dark", Val::Text(s)) => prefs.theme_dark = s.clone(),
         ("copy_on_select", Val::Flag(b)) => prefs.copy_on_select = *b,
         ("clipboard_write", Val::Flag(b)) => prefs.clipboard_write = *b,
         ("pane_scrollbars", Val::Flag(b)) => prefs.pane_scrollbars = *b,
@@ -491,6 +508,8 @@ fn encode(prefs: &Prefs, field: &str) -> Value {
         "reconnect" => Value::from(prefs.reconnect),
         "confirm_close" => Value::from(prefs.confirm_close),
         "theme_id" => Value::from(prefs.theme_id.as_str()),
+        "theme_light" => Value::from(prefs.theme_light.as_str()),
+        "theme_dark" => Value::from(prefs.theme_dark.as_str()),
         "copy_on_select" => Value::from(prefs.copy_on_select),
         "clipboard_write" => Value::from(prefs.clipboard_write),
         "pane_scrollbars" => Value::from(prefs.pane_scrollbars),
@@ -665,6 +684,8 @@ mod tests {
                 "sound_blocked",
                 "font_ligatures",
                 "tray",
+                "theme_light",
+                "theme_dark",
             ]
         );
         assert_eq!(KEYS[20].1, "terminal_scroll_speed");
@@ -755,7 +776,7 @@ mod tests {
         let dir = TempDir::new("unusable");
         dir.write(
             r#"{
-  "font": "Comic Sans",
+  "font": "Bad\u0007Font",
   "font_size": "big",
   "cursor_shape": "heart",
   "cursor_blink": "yes",
@@ -1001,5 +1022,50 @@ mod tests {
         assert_eq!(save(&dir.0, &load(&dir.0).prefs), Ok(false));
         assert_eq!(std::fs::read(&file).unwrap(), before);
         assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    fn home(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("regina-pair-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_light_and_dark_pair_is_read_from_the_old_apps_theme_key_and_a_plain_name_is_left_alone() {
+        let d = home("read");
+        std::fs::write(path(&d), r#"{"theme":{"light":"paper","dark":"graphite"},"zoom":1.5}"#).unwrap();
+        let l = load(&d);
+        assert_eq!((l.prefs.theme_light.as_str(), l.prefs.theme_dark.as_str()), ("paper", "graphite"));
+        assert!(l.present.contains(&"theme_light".to_string()));
+        // A theme the app has not got is absent, not an error.
+        std::fs::write(path(&d), r#"{"theme":{"light":"no-such-theme","dark":"nord"}}"#).unwrap();
+        let l = load(&d);
+        assert_eq!((l.prefs.theme_light.as_str(), l.prefs.theme_dark.as_str()), ("", "nord"));
+        // A plain name is the old app's single theme: not a pair, and a save that changes nothing leaves it.
+        std::fs::write(path(&d), r#"{"theme":"graphite"}"#).unwrap();
+        let l = load(&d);
+        assert_eq!(l.prefs.theme_light, "");
+        assert_eq!(save(&d, &l.prefs), Ok(false));
+        assert!(std::fs::read_to_string(path(&d)).unwrap().contains("\"graphite\""));
+    }
+
+    #[test]
+    fn choosing_a_pair_writes_it_where_the_old_app_reads_it_and_keeps_the_other_keys() {
+        let d = home("write");
+        std::fs::write(path(&d), r##"{"zoom":1.5,"colors":{"selection":"#264f78"}}"##).unwrap();
+        let prefs = Prefs { theme_light: "paper".into(), theme_dark: "nord".into(), ..Prefs::default() };
+        assert_eq!(save(&d, &prefs), Ok(true));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path(&d)).unwrap()).unwrap();
+        assert_eq!((v["theme"]["light"].as_str(), v["theme"]["dark"].as_str()), (Some("paper"), Some("nord")));
+        assert_eq!(v["zoom"], 1.5);
+        assert_eq!(v["colors"]["selection"], "#264f78");
+        let back = load(&d).prefs;
+        assert_eq!((back.theme_light.as_str(), back.theme_dark.as_str()), ("paper", "nord"));
     }
 }

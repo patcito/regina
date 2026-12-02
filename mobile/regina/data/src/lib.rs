@@ -42,7 +42,9 @@ use regina_app::{keys, settings, themes, AppKind, Status};
 use serde_json::json;
 
 pub mod wire;
+mod appearance;
 mod ctl;
+mod window;
 mod desk;
 mod tray;
 mod setup;
@@ -882,7 +884,9 @@ impl Regina {
                 core.tick(number(args, 1));
                 // The tabs the app put away on this screen: its own record, passed with the request.
                 core.set_settled(&texts(args, 4));
-                term_value(core, &text(args, 0), &themes::by_id(&text(args, 3))).to_value()
+                let theme = themes::by_id(&text(args, 3));
+                terminal::set_theme(&theme);
+                term_value(core, &text(args, 0), &theme).to_value()
             }
             "paneLayout" => {
                 core.set_demo(flag(args, 2));

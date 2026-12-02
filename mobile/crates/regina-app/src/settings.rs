@@ -22,6 +22,13 @@ pub struct TerminalSettings {
 }
 
 pub const FONT_FAMILIES: &[&str] = &["System Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Menlo"];
+
+/// Whether `name` can be a font family: any installed font may be named (the canvas keeps the bundled font for one it does
+/// not find), but not an empty name, a long one or one with control characters.
+pub fn plausible_family(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n.chars().count() <= 100 && !n.chars().any(char::is_control)
+}
 pub const CURSOR_SHAPES: &[&str] = &["block", "bar", "underline"];
 pub const FONT_SIZE: (f64, f64) = (8.0, 28.0);
 pub const LINE_HEIGHT: (f64, f64) = (1.0, 1.6);
@@ -49,7 +56,7 @@ impl TerminalSettings {
     /// default, a number its nearest bound.
     pub fn clamped(mut self) -> Self {
         let d = Self::default();
-        if !FONT_FAMILIES.contains(&self.font_family.as_str()) {
+        if !plausible_family(&self.font_family) {
             self.font_family = d.font_family;
         }
         if !CURSOR_SHAPES.contains(&self.cursor_shape.as_str()) {
@@ -156,7 +163,7 @@ mod tests {
     #[test]
     fn clamping_keeps_values_in_range() {
         let s = TerminalSettings {
-            font_family: "Comic Sans".into(),
+            font_family: "Bad\u{7}Font".into(),
             font_size: 99.0,
             line_height: 0.2,
             cursor_shape: "heart".into(),
