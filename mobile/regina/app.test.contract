@@ -1159,6 +1159,38 @@ test "Settings > Terminal has the selection, clipboard and screen settings, whic
   expect state cellWidth == 1.4
   expect state paneScrollbars == false
 
+test "the phone's Settings > Terminal has the screen settings, ligatures among them, and keeps them (the mouse's selection settings stay on the desktop)"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-terminal"
+  clock settle
+  expect tree has "set-ligatures"
+  expect tree has "set-scrollbars"
+  expect tree has "set-scroll-speed"
+  expect tree has "set-contrast"
+  expect tree has "set-cell-width"
+  expect tree has "set-padding-x"
+  expect tree missing "set-copy-on-select"
+  expect tree missing "set-clipboard-write"
+  // Off unless asked for, as on the desktop and in the old app.
+  expect state fontLigatures == false
+  tap "set-ligatures"
+  clock settle
+  expect state fontLigatures == true
+  type "set-scroll-speed" "2"
+  type "set-cell-width" "1.2"
+  // A number field commits when it loses the focus: the next field's typing does.
+  type "set-padding-x" "6"
+  clock settle
+  expect state scrollSpeed == 2
+  expect state cellWidth == 1.2
+
 test "Settings > General has the system tray switch on Linux, on by default, and it is kept"
   stored demoMode true
   clock +1000
