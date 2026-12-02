@@ -1,0 +1,71 @@
+Painted desktop hosts (Linux, macOS, Windows): a commit that only changes a
+GPU canvas's arguments asks for a frame.
+
+The window loop redraws when `Presenter::dirty()` says so, and the canvas gets
+its new arguments only inside a frame (`sync_surfaces` in `display_frame`).
+A data source's announced topic re-asks a resource and commits off any input
+event; when that commit changes nothing but a canvas's arguments (a terminal's
+new screen), nothing was dirty, so the canvas kept its old picture until some
+other redraw (the next keystroke, a timer). Android draws canvases from its
+own per-canvas `frame_dirty` and is not affected.
+
+diff --git a/host/painted/src/presenter.rs b/host/painted/src/presenter.rs
+index 6e40cdf6..eb7da3d7 100644
+--- a/host/painted/src/presenter.rs
++++ b/host/painted/src/presenter.rs
+@@ -900,6 +900,9 @@ impl<D: DataSource> Presenter<D> {
+             || self.host.holds_uncarried()
+             || self.host.press_picture_owed()
+             || self.host.runner().canvas_owed(&|_| true)
++            // A GPU canvas's new arguments (a terminal's output) reach it only
++            // in a frame: a commit that changed nothing else must ask for one.
++            || self.host.runner().has_surface_updates()
+     }
+ 
+     /// Where the pointer is drawn (`None` draws none).
+diff --git a/runner/src/runner.rs b/runner/src/runner.rs
+index 1b00d138..ab3ea709 100644
+--- a/runner/src/runner.rs
++++ b/runner/src/runner.rs
+@@ -1404,6 +1404,13 @@ impl<D: DataSource> Runner<D> {
+         std::mem::take(&mut self.surfaces)
+     }
+ 
++    /// Whether a commit left surface inputs for the host to hand over: a
++    /// canvas whose arguments changed owes a frame even when nothing else on
++    /// the page did.
++    pub fn has_surface_updates(&self) -> bool {
++        !self.surfaces.is_empty()
++    }
++
+     /// The commands actions emitted since the last take, and the runner's
+     /// own scroll to a fragment once its route's content has arrived.
+     pub fn take_commands(&mut self) -> Vec<Command> {
+diff --git a/runner/src/runner/theme_tests.rs b/runner/src/runner/theme_tests.rs
+index 833cad8e..f308a1da 100644
+--- a/runner/src/runner/theme_tests.rs
++++ b/runner/src/runner/theme_tests.rs
+@@ -573,3 +573,23 @@ fn an_unresolved_surface_retries_at_the_same_place() {
+     runner.refresh_surface_colors();
+     assert!(runner.take_surface_updates().is_empty());
+ }
++
++/// A canvas's changed arguments are owed to the host until it takes them, so
++/// a desktop host that only repaints when something is owed draws them in the
++/// next frame (a commit that changed nothing but a canvas's input).
++#[test]
++fn changed_surface_inputs_are_owed_until_taken() {
++    let mut r = boot(plan(
++        "surface-owed",
++        "component App\n  state n = 0\n  action change(v: number)\n    n = v\n  view\n    canvas surface=board(n)\n",
++    ));
++    assert!(r.has_surface_updates());
++    assert_eq!(r.take_surface_updates().len(), 1);
++    assert!(!r.has_surface_updates());
++    r.act("change", vec![Value::Number(1.)]).unwrap();
++    assert!(r.has_surface_updates(), "the new argument is owed");
++    assert_eq!(r.take_surface_updates().len(), 1);
++    assert!(!r.has_surface_updates());
++    r.act("change", vec![Value::Number(1.)]).unwrap();
++    assert!(!r.has_surface_updates(), "an unchanged argument owes nothing");
++}
