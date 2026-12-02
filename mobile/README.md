@@ -847,7 +847,7 @@ the grid and tell the core.
 `cargo test`); `contract` compiles the view and runs the data crate's tests
 (the screens' and the terminal canvas's); `gpu` the GPU module's;
 `screens` builds the Linux host, runs `app.test.contract` on it headless
-(every screen and flow, Demo Mode) and writes 34 screenshots (17 screens,
+(every screen and flow, Demo Mode) and writes 102 screenshots (51 screens,
 light and dark) to `regina/.exact/shots` with `regina/tools/screenshots.sh`.
 The Linux host is also the desktop build ([Desktop](#desktop-the-same-app-on-exacts-linux-and-windows-hosts)); the screens' tests run on it headless, where a drive (`EXACT_AGENT`) gets the text rows instead of the GPU canvas.
 

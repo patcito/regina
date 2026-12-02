@@ -460,7 +460,7 @@ if group screens; then
     }
     expect "files.test.contract: settings.json seeds the app and a change is written back, the other keys kept" 0 '^2 passed, 0 failed' -- files_test
     expect "settings.json after the run: font_size written back, zoom and theme untouched" 0 '"font_size": 18' -- files_test_result
-    expect "screenshots of every screen, light and dark" 0 "^96$" -- \
+    expect "screenshots of every screen, light and dark" 0 "^104$" -- \
       wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"
