@@ -65,6 +65,10 @@ const icons = {
   'host-laptop': rect(4, 4.5, 16, 11, 2) + hole(6, 6.5, 12, 7, 1) + rect(1.5, 16.5, 21, 2.5, 1.2),
   'host-server': rect(3, 3, 18, 7.5, 2) + hole(4.8, 4.8, 14.4, 3.9, 1) + rect(3, 13.5, 18, 7.5, 2) + hole(4.8, 15.3, 14.4, 3.9, 1) + circle(16.5, 6.75, 1.1) + circle(16.5, 17.25, 1.1),
   offline: ring(12, 12, 9.5, 2) + stroke([[6, 6], [18, 18]], 2),
+  // The desktop sidebar: its toggle (a window with a left column) and the agents panel's history.
+  sidebar: rect(3, 4.5, 18, 15, 3) + hole(4.8, 6.3, 14.4, 11.4, 1.4) + rect(8.6, 4.5, 1.8, 15),
+  history: ring(12, 12, 9, 2) + stroke([[12, 7], [12, 12], [15.6, 14.2]], 2),
+  branch: stroke([[7, 5], [7, 14]], 2) + circle(7, 5, 2.2) + circle(17, 8, 2.2) + circle(7, 18, 2.2) + stroke([[17, 10], [17, 12.5], [7, 15]], 1.8),
   // Small controls.
   'chevron-right': stroke([[9, 5.5], [15.5, 12], [9, 18.5]], 2.4),
   'chevron-down': stroke([[5.5, 9], [12, 15.5], [18.5, 9]], 2.4),

@@ -968,6 +968,20 @@ What the desktop adds (all of it also harmless on a phone):
   compositor's screenshot). The socket is Unix only; `REGINA_NO_CONTROL=1` turns it off, and a
   second window on the same home leaves it to the first. Not carried over: user JS mods
   (`check <mod folder>`), a second launch raising the first window (the host's).
+- **The desktop sidebar** (the desktop derive only; the phone keeps its list). It is 0.1.27's: a head with the
+  logo, a search and the sidebar's toggle (`layout.toggle sidebar`; a hidden sidebar leaves a Show Sidebar button in
+  the terminal's header); a *Spaces* list with a `+` (a new space on the active host); under it a group per host (the
+  old app's machine headers: a small host icon and name, a `+` for a new space there, a status dot, a chevron that
+  folds it, a right-click or hover `...` for the host's menu) holding one slim row per space: a rounded-square avatar
+  (the first letter or emoji, one of the old app's six hues chosen by a hash of the space key, so it is stable),
+  its name, a grey note (the machine and the folder of its first terminal, when they say more than the name) and, on
+  the right, a red `!n` for terminals blocked, a blue dot for done ones, or the terminal count. A click opens the
+  space's first terminal (its tab bar has the rest); a right-click or the hover `...` opens the space menu (New Tab,
+  Rename, Move, Close). A host with no spaces lists its terminals as slim rows. Docked below, the *Agents* panel
+  (every Claude, Codex or Gemini terminal of every host) groups them Needs you, Done, Working and Idle, each row an
+  icon, name, the title after a dot, host, age and a status mark (dot, spinner ring, `!`); a click opens the
+  terminal. The footer has Settings, the status Filter, the Tab Overview and the More menu. Built from `list`
+  `listStyle="sidebar"`, `link`, `section`, `progress` and the data crate's `Section.letter|tint|note`.
 - **Layout files** (`regina-app::layouts`, 0.1.27's): `layouts/<name>.json` in the app's folder
   (`$HERDR_APP_HOME`) are the old app's files, byte for byte: `main`, `vertical`, `terminals` and
   `win98` are written on first use (never over a file that is there), the person's own are read
@@ -982,8 +996,9 @@ What the desktop adds (all of it also harmless on a phone):
   sidebar (shown or hidden: the home route is the host's split, hidden it is a single column
   and the terminal fills the window, back to the list with Back or Ctrl+Shift+B), and the tab
   bar (shown or hidden; `tabs` with `vertical: true` hides the bar, the tabs are the sidebar's
-  lists). Not drawn, and named in `status`: the sidebar's width (the host's split has a fixed
-  one: `layout.resize` is kept in the clicks and read by `status`), JavaScript mods (`win98`),
+  lists). The sidebar's width is the layout's (`sidebar` size, 268 by default, as the old app's: the home
+  route's `navigationSplit` takes it as pixels, clamped to 200-480). Not drawn, and named in `status`: a drag of
+  the edge (`layout.resize` is kept in the clicks and read by `status`; the host's split edge does not drag), JavaScript mods (`win98`),
   the side panel (`files`, `changes`), the status bar, floating blocks and a pane's frame look.
   A layout's `theme`, `font_size` and the other look fields are read (`LayoutView`) and not
   applied yet.
