@@ -760,7 +760,7 @@ test "a click on a sidebar row or a tab gives the keyboard back to the terminal"
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
