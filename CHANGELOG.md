@@ -2,9 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-02
+
 ### New
 - **Programming ligatures** (`font_ligatures` in `settings.json`, or Settings > Terminal > Ligatures; off by default as before). `=>`, `->`, `!=`, `>=`, `===`, `</>` and the rest of JetBrains Mono's draw as one glyph, except under the cursor and across a selection edge or a colour change.
 - **A system tray icon on Linux.** The Regina logo in the panel's tray with a dot while sessions are blocked, and a menu with New Session, the sessions waiting for you, Settings and Quit. `tray` in `settings.json` (on by default). It needs a desktop with a tray (KDE, or GNOME with the AppIndicator extension). Showing and hiding the window from the tray, and closing to the tray, are not possible yet.
+- **Tab overview** (Ctrl+Shift+A) and a preview of a tab when you hover it.
+- **Spaces on a machine.** A space can live on a machine your host reaches over ssh, in that machine's own document.
+- **Settle and unsettle a tab, drag a tab to reorder it, and agent keys** (next, previous, select) on the desktop.
+- **Paste an image or files into a terminal, drop files on it, and `terminal.download`.**
+- **A control socket and the `regina-app` command line**: `do`, `ls`, `commands`, `status` and `check`.
+- **Layout files** and every `layout.*` command.
+- **Font family, theme files, a light and dark theme pair, and the window size remembered** between runs.
 
 ## [0.1.33] - 2026-12-02
 
