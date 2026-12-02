@@ -129,6 +129,31 @@ pub fn local_name(path: &str) -> String {
     }
 }
 
+/// The files a phone's picker chose: one `name<TAB>app path` per line. The
+/// name is what the person knows the file by (the copy at the path is named
+/// after nothing), made safe to make on the other machine and to type into a
+/// shell; a line with no path is dropped.
+pub fn parse_picked(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (name, path) = l.split_once('\t')?;
+            let path = path.trim();
+            if path.is_empty() || path.chars().any(char::is_control) {
+                return None;
+            }
+            Some((local_name(name), path.to_string()))
+        })
+        .collect()
+}
+
+/// A picked file's bytes from `fs.readFile`'s answer (`{"base64": ...}`), or why not.
+pub fn picked_bytes(result: Result<String, String>) -> Result<Vec<u8>, String> {
+    let text = result?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let data = v.get("base64").and_then(Value::as_str).ok_or("the file could not be read")?;
+    b64_decode(data).ok_or_else(|| "the file's bytes are not base64".to_string())
+}
+
 /// The Downloads folder here: `XDG_DOWNLOAD_DIR` (the environment, then
 /// `user-dirs.dirs`) on Linux, else `~/Downloads`.
 pub fn downloads_folder() -> PathBuf {
@@ -293,6 +318,27 @@ mod tests {
         assert_eq!(image_ext(&[0xff, 0xd8, 0xff, 0xe0]), Some("jpg"));
         assert_eq!(image_ext(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
         assert_eq!(image_ext(b"not an image"), None);
+    }
+
+    #[test]
+    fn a_pickers_files_are_named_as_the_person_knows_them() {
+        let lines = "IMG 0042.jpg\tapp:/tmp/picked/3-1.jpg\n../../evil.sh\tapp:/tmp/picked/3-2.sh\nno path\n\tapp:/tmp/picked/3-3.bin\nbad\tapp:/tmp/x\u{1b}y";
+        let got = parse_picked(lines);
+        assert_eq!(
+            got,
+            vec![
+                ("IMG 0042.jpg".to_string(), "app:/tmp/picked/3-1.jpg".to_string()),
+                ("evil.sh".to_string(), "app:/tmp/picked/3-2.sh".to_string()),
+                ("download".to_string(), "app:/tmp/picked/3-3.bin".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_picked_files_bytes_come_from_the_storage_answer() {
+        assert_eq!(picked_bytes(Ok(format!(r#"{{"base64":"{}"}}"#, b64_encode(b"photo")))).unwrap(), b"photo");
+        assert!(picked_bytes(Ok("{}".into())).is_err());
+        assert!(picked_bytes(Err("denied".into())).is_err());
     }
 
     #[test]

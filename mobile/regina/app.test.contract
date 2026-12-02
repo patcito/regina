@@ -1652,6 +1652,64 @@ test "the phone layout has no tab settling"
   expect tree missing "tab-settled"
   expect tree missing "tab-bar"
 
+test "the phone sends a photo or a file to the terminal from its menus and its key bar"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-terminal"
+  expect tree has "send-photo-input"
+  expect tree has "send-file-input"
+  tap "key-attach"
+  clock settle
+  expect tree has "attach-photo"
+  expect tree has "attach-file"
+  tap "attach-photo"
+  clock settle
+  pick "send-photo" "assets/icon.png"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-terminal"
+  tap "terminal-more"
+  expect tree has "tmenu-send-photo"
+  expect tree has "tmenu-send-file"
+  tap "tmenu-send-file"
+  clock settle
+  pick "send-file" "assets/icon.png"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-terminal"
+  // Cancelling a picker changes nothing.
+  tap "terminal-more"
+  tap "tmenu-send-photo"
+  clock settle
+  pick "send-photo" cancel
+  clock settle
+  expect tree has "route-terminal"
+
+test "the desktop layout has no photo or file picker (it drops and pastes)"
+  stored layout "desktop"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-terminal"
+  expect tree missing "send-photo-input"
+  expect tree missing "key-attach"
+
 test "Download File asks for a path, and Ctrl+V and a file dropped on the terminal are the terminal's own"
   stored demoMode true
   clock +1000
