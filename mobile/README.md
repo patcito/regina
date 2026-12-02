@@ -923,6 +923,26 @@ What the desktop adds (all of it also harmless on a phone):
   (`name-2.ext`). A toast says what landed or why not. Where Exact has no
   clipboard reader (Windows, macOS, phones) the image and file clipboard is not
   read: dropping files works on every host that delivers drops.
+- **Photos and files from a phone** (the phone layout, `terminalUpload` in
+  `regina/data/src/lib.rs`, `transfer::parse_picked`). A phone has no drop and no
+  readable clipboard image, so the terminal's `...` menu (Send Photo, Send File)
+  and a button at the end of the key bar open Exact's own pickers: an
+  `input type="file"` opened with `showPicker`. Android shows the system Photo
+  Picker for photos (`accept="image/*,video/*"`) and the document picker for any
+  other file; iOS uses its own system pickers (not run here); neither asks for a
+  permission, and a chosen file is copied under `app:/tmp/picked/` before
+  `change` fires. The contract sends `name<TAB>path` per file to the data crate
+  (grant `fs.read app:/tmp/picked`), which reads each (`fs.readFile`), sends it
+  beside the terminal with `terminal.put` and types the path it landed at, as a
+  dropped file is (at most 8 MB each, a toast says why a file was refused). The
+  name is the one the picker reports (Android's Photo Picker names a photo by its
+  library id, `1000000016.png`). The key bar scrolls sideways on a narrow phone.
+  Not yet on the phone: pasting an image from the clipboard (Exact's
+  `@exact/clipboard` read is data-code-only and this app has no `app.ts`),
+  `terminal.download` through the share sheet, and receiving a share from another
+  app (`share_target`). Checked on an Android 14 x86_64 emulator against a
+  scratch herdr-core: a gallery photo and a document landed byte for byte in the
+  terminal's folder on the host and their paths were typed in.
 - **Control socket and command line** (`regina-app::control`, `regina/data/src/ctl.rs`,
   `bin/regina-app`), 0.1.27's `herdr-app do / ls / commands / status / check`. The
   window serves `$HERDR_APP_HOME/herdr-app.sock` (0600; one JSON line each way, the

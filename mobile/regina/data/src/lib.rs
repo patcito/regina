@@ -126,6 +126,14 @@ pub struct Regina {
     local_seen: bool,
     /// Files dropped on a terminal, their `doc:` handles being turned into paths one at a time.
     drop_job: Option<DropJob>,
+    /// Files a phone's picker chose, read from the app's temporary folder one at a time and sent to the terminal's machine.
+    upload_job: Option<UploadJob>,
+}
+
+/// Files a picker chose, waiting to be read: their names and the `app:/tmp/picked` copies.
+struct UploadJob {
+    key: String,
+    todo: Vec<(String, String)>,
 }
 
 /// A drop waiting for its files' paths.
@@ -173,7 +181,7 @@ impl Default for Regina {
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None }
     }
 }
 
@@ -1277,7 +1285,7 @@ pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
 const TERMINAL_SOURCES: &[&str] =
-    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend", "terminalDrop"];
+    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend", "terminalDrop", "terminalUpload"];
 
 fn arg_text(args: &[Value], i: usize, source: &str) -> Result<String, DataError> {
     args.get(i).and_then(Value::as_str).map(str::to_string).ok_or_else(|| DataError::BadArguments(source.into()))
@@ -1450,6 +1458,7 @@ fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Va
             terminal::send(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
         })(),
         "terminalDrop" => Err(DataError::Unavailable("a drop is answered by the data source, after the host gave the paths".into())),
+        "terminalUpload" => Err(DataError::Unavailable("an upload is answered by the data source, after the host copied the files".into())),
         "terminalPaste" => (|| {
             let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
             terminal::paste(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
@@ -1749,6 +1758,32 @@ impl Regina {
         terminal::frame(&job.key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable)
     }
 
+    /// The next picked file: its copy in the app's temporary folder is read,
+    /// then sent beside the terminal (`terminal.put`); the path it lands at is
+    /// typed in by `finish_transfers`, as for a dropped file.
+    fn upload_next(&mut self) -> Result<Answer, DataError> {
+        let Some(job) = self.upload_job.as_ref() else { return Ok(Answer::Now(Value::str(""))) };
+        if let Some((_, path)) = job.todo.first() {
+            return Ok(Answer::Later(storage::request("fs.readFile", json!({"path": path}))));
+        }
+        let job = self.upload_job.take().expect("a job");
+        terminal::frame(&job.key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable)
+    }
+
+    /// A picked file was read (or refused): send it, and go on to the next.
+    fn uploaded(&mut self, result: Result<serde_json::Value, String>) -> Result<Answer, DataError> {
+        if let Some(job) = self.upload_job.as_mut() {
+            let (name, _) = job.todo.remove(0);
+            let key = job.key.clone();
+            let sent = regina_app::transfer::picked_bytes(result.map(|v| v.to_string())).and_then(|bytes| self.core.put_file(&key, &name, &bytes));
+            match sent {
+                Ok(()) => terminal::set_notice(&format!("Sending {name}...")),
+                Err(why) => terminal::set_notice(&format!("Couldn't send {name}: {why}")),
+            }
+        }
+        self.upload_next()
+    }
+
     /// Puts and downloads that finished: their paths pasted, what happened said.
     fn finish_transfers(&mut self) {
         for done in self.core.take_transfers() {
@@ -1763,6 +1798,15 @@ impl Regina {
 
     fn terminal_answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let key = arg_text(args, 0, source)?;
+        if source == "terminalUpload" {
+            let picked = regina_app::transfer::parse_picked(&arg_text(args, 1, source)?);
+            if picked.is_empty() {
+                terminal::set_notice("Nothing to send");
+                return terminal::frame(&key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable);
+            }
+            self.upload_job = Some(UploadJob { key: key.clone(), todo: picked });
+            return self.upload_next();
+        }
         if source == "terminalDrop" {
             let handles = arg_text(args, 1, source)?;
             self.drop_job = Some(DropJob { key: key.clone(), todo: handles.split('\n').filter(|h| !h.is_empty()).map(str::to_string).collect(), paths: Vec::new() });
@@ -1827,7 +1871,7 @@ impl DataSource for Regina {
     fn grants(&self) -> &str {
         static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         GRANTS.get_or_init(|| {
-            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
+            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp/picked\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
         })
     }
 
@@ -1890,6 +1934,9 @@ impl DataSource for Regina {
 
     fn parse(&mut self, store: &mut Store, source: &str, args: &[Value], outcome: Outcome) -> Result<Answer, DataError> {
         let result = storage::response(outcome);
+        if source == "terminalUpload" {
+            return self.uploaded(result);
+        }
         if source == "terminalDrop" {
             if let Some(job) = self.drop_job.as_mut() {
                 let handle = if job.todo.is_empty() { String::new() } else { job.todo.remove(0) };

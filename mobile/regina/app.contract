@@ -864,6 +864,8 @@ component Regina
   // A host that paints its own buttons (Linux, Windows) puts a label's baseline up to a pixel above the
   // button's middle; so the buttons below carry a one pixel padding nudge. The native hosts (iOS, Android, macOS) centre it themselves.
   derive painted = page.platform == "linux" or page.platform == "windows"
+  // A phone layout (a phone, an iPad) sends a photo or a file with Exact's pickers; the desktop layout drops or pastes it.
+  derive canSend = not desktop
   derive canScan = formats.tracks and formats.formats.includes("qr_code") and camera.available
   derive scanned = match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }
   derive filtering = statusFilter.length > 0 or hostFilter != ""
@@ -1769,6 +1771,15 @@ component Regina
   action termDropped(e: DragEvent)
     if termKey != "" and e.files.length > 0
       send termSent = terminalDrop(termKey, e.files.join("\n"))
+  // A photo or a file chosen on a phone (Exact's photo and document pickers, no permission prompt): each is copied
+  // beside the terminal on its machine and its path typed in, as a file dropped on the desktop is.
+  action sendPhoto
+    showPicker("send-photo")
+  action sendFile
+    showPicker("send-file")
+  action filesPicked(files: Picked[])
+    if termKey != "" and files.length > 0
+      send termSent = terminalUpload(termKey, files.map(f => `${f.name}\t${f.path}`).join("\n"))
   action editPaneDraft(v: string)
     paneDraft = v
   action paneRenameSave
@@ -2389,19 +2400,27 @@ component Regina
               // keys; data/src/terminal.rs, regina-terminal's field.rs).
               column position="relative" padding="0 12px 8px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
                 input id="term-input" value=field input=fieldEdited key=fieldKey submit=submitted paste=pasted aria-label="Terminal Input" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop enterkeyhint="send" disabled=(not term.connected) position="absolute" left=0 bottom=0 width=1 height=1 opacity=0 caret-color="transparent" color="transparent" background-color="transparent" border-width=0 padding=0 font-size=1 testId="terminal-input"
+                if canSend
+                  input type="file" multiple id="send-photo" accept="image/*,video/*" display="none" change=filesPicked aria-label="Choose Photos" testId="send-photo-input"
+                  input type="file" multiple id="send-file" display="none" change=filesPicked aria-label="Choose Files" testId="send-file-input"
                 if not desktop
-                  row role="group" aria-label="Keys" gap=6 align-self="center" padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
-                    button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
-                      image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
-                    for k in accessoryKeys key=k
-                      if keySymbol(k) != ""
-                        button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
-                          image keySymbol(k) color="-exact-label"
-                      else
-                        button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
-                          text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
-                    button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
-                      image "symbol:add" color="-exact-label"
+                  // A narrow phone scrolls the keys sideways rather than cutting the ends off.
+                  scroll display="flex" align-self="center" min-width=0 max-width="100%" overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" border-radius=20 testId="accessory-scroll"
+                    row role="group" aria-label="Keys" gap=6 flex-shrink=0 padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                      button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
+                        image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
+                      if canSend
+                        button popovertarget="attach-menu" retainFocus=true aria-label="Send a Photo or File" appearance="none" padding="6px 10px" testId="key-attach"
+                          image "symbol:open-app" color="-exact-label"
+                      for k in accessoryKeys key=k
+                        if keySymbol(k) != ""
+                          button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
+                            image keySymbol(k) color="-exact-label"
+                        else
+                          button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
+                            text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
+                      button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
+                        image "symbol:add" color="-exact-label"
             if desktop and previewKey != "" and previewKey == hoverKey and tabPic.tiles.length > 0
               column position="absolute" top="calc(88px + var(--exact-safe-area-inset-top))" left=previewX width=300 gap=6 padding=8 border-radius=12 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-secondary-background" testId="tab-preview"
                 view position="relative" width="100%" height=160 overflow="hidden" border-radius=6
@@ -3357,6 +3376,13 @@ component Regina
         button press=shareScreen popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-share"
           image "symbol:share"
           text "Share"
+        if canSend
+          button press=sendPhoto popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-send-photo"
+            image "symbol:camera"
+            text "Send Photo"
+          button press=sendFile popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-send-file"
+            image "symbol:open-app"
+            text "Send File"
         button press=fontBigger popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-bigger"
           image "symbol:add"
           text "Larger Text"
@@ -3367,6 +3393,13 @@ component Regina
         button press=askClose(termKey, term.title) destructive=true popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-close"
           image "symbol:close"
           text "Close Session"
+      column id="attach-menu" popover="auto" role="menu" aria-label="Send to the Terminal"
+        button press=sendPhoto popovertarget="attach-menu" popovertargetaction="hide" testId="attach-photo"
+          image "symbol:camera"
+          text "Photo"
+        button press=sendFile popovertarget="attach-menu" popovertargetaction="hide" testId="attach-file"
+          image "symbol:open-app"
+          text "File"
       column id="more-keys" popover="auto" role="menu" aria-label="More Keys"
         for k in ["home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"] key=k
           button press=key(k) retainFocus=true popovertarget="more-keys" popovertargetaction="hide" testId=`more-${k}`

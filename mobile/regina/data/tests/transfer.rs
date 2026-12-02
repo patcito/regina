@@ -239,6 +239,37 @@ fn a_file_dropped_on_a_machines_terminal_is_copied_there_and_a_file_there_is_dow
     let copy = std::fs::read_dir(state.join("files")).unwrap().flatten().flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).find(|e| e.file_name().to_string_lossy().contains("my_shot"));
     assert_eq!(std::fs::read(copy.expect("the core kept the file").path()).unwrap(), b"\x89PNG\r\n\x1a\nlocal");
 
+    // A phone's picker: two files chosen, copied under app:/tmp/picked by the host. The data crate reads each
+    // (fs.readFile, answered here with the bytes as the host does), sends it beside rohan's terminal and types
+    // the path in; the person's name for it, not the picker's counter, is the file's name.
+    let photo: Vec<u8> = b"\xff\xd8\xff\xe0 a photo from the phone's library".to_vec();
+    let notes = b"plain notes\n".to_vec();
+    let replies = [photo.clone(), notes.clone()];
+    let args = [s(&there), s("IMG 0042.jpg\tapp:/tmp/picked/7-1.jpg\nnotes.txt\tapp:/tmp/picked/7-2.txt\n")];
+    let mut answer = app.r.answer(&mut app.store, "terminalUpload", &args).unwrap();
+    let mut reads = 0;
+    while let Answer::Later(_) = answer {
+        let reply = format!(r#"{{"base64":"{}"}}"#, regina_app::transfer::b64_encode(&replies[reads]));
+        reads += 1;
+        answer = app.r.parse(&mut app.store, "terminalUpload", &args, Outcome::Storage(reply.into_bytes())).unwrap();
+    }
+    assert_eq!(reads, 2, "each picked file is read once");
+    let typed = until("both picked files' paths on rohan typed in", || {
+        Some(screen(&mut app, &there).join("")).filter(|r| r.contains("IMG_0042.jpg") && r.contains("notes.txt"))
+    });
+    assert!(typed.contains("/files/t1/"), "{typed}");
+    let kept = |needle: &str| {
+        std::fs::read_dir(state.join("files")).unwrap().flatten().flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).find(|e| e.file_name().to_string_lossy().contains(needle))
+    };
+    assert_eq!(std::fs::read(kept("IMG_0042").expect("the photo").path()).unwrap(), photo);
+    assert_eq!(std::fs::read(kept("notes.txt").expect("the notes").path()).unwrap(), notes);
+    // A copy that cannot be read says so and sends nothing.
+    let args = [s(&there), s("gone.png\tapp:/tmp/picked/7-3.png")];
+    let answer = app.r.answer(&mut app.store, "terminalUpload", &args).unwrap();
+    assert!(matches!(answer, Answer::Later(_)));
+    app.r.parse(&mut app.store, "terminalUpload", &args, Outcome::Storage(br#"{"error":"ENOENT"}"#.to_vec())).unwrap();
+    assert!(kept("gone").is_none());
+
     // A big file takes several pieces: 2.5 MB of bytes that are not all alike.
     let big = scratch.root.join("home/big.bin");
     let body: Vec<u8> = (0..2_500_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
