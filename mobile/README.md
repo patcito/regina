@@ -1061,6 +1061,16 @@ What the desktop adds (all of it also harmless on a phone):
   launcher opens the next window at it (`EXACT_SIZE` wins). Exact's hosts take a size and give an app no
   call to place or move its window (a Wayland client cannot place itself, and 0.1.27 centred it there too),
   so the position and the maximized state are not remembered, and macOS and Windows open at app.json's size.
+- **Opening a terminal is a view swap** (0.1.27 kept every tab's terminals attached; `regina/data/src/lib.rs`
+  `warm_terminals`). The desktop attaches the terminals of every connected host before they are opened, a few
+  per request, the most recently active first, at most 24 (about 2 MB each with 1000 lines of history), each at
+  the size its program already has and unfocused (the core drains focused streams first): a click shows a screen
+  that is already drawn, and only then resizes it to the canvas. A terminal that is not warm attaches at once at
+  the size a canvas last reported, not after its canvas reports one (the desktop keeps one canvas and swaps what it
+  draws, so a terminal opened in it used to wait for ever). An attach never queues behind other requests
+  (`regina-client`'s port runs attaches on threads of their own and `machine.exec` on its own lane: the sidebar's
+  git used to hold a click's attach for seconds on a slow machine). `REGINA_WARM=0` turns warming off, and
+  `REGINA_PERF=1` prints the open path's timestamps (attach, stream, frame, the canvas's bind and render) to stderr.
 - **Resize**: the canvas re-fits the grid on every window size and tells the
   core (the existing `size` path). `home` is a split route, so a wide window
   shows the session list beside the terminal.

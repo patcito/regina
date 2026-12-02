@@ -838,6 +838,7 @@ impl Regina {
     fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let answer = self.live_source(store, source, args);
         self.pump_terminals();
+        self.warm_terminals();
         answer
     }
 
@@ -1460,12 +1461,22 @@ fn legacy_settings() -> Value {
 
 mod clipboard;
 mod terminal;
-pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest};
+pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest, screen_rows as terminal_rows};
 
 /// A running host (a phone, a desktop window) answers a terminal's frame; the
 /// bake (on the build machine) must not compile one into the plan, and the
 /// headless Linux host an agent drives draws `TerminalCanvas`'s text rows
 /// instead. A drive with `REGINA_NET_ON_HOST=1` answers it too (`answers_live`).
+
+/// Sessions attached in all before more are warmed ([`Regina::warm_terminals`]); opening a terminal is never refused.
+const WARM_MAX: usize = 24;
+/// Terminals warmed per request, so a host with many does not attach them all in one go.
+const WARM_PER_PASS: usize = 4;
+
+/// Warming is on unless `REGINA_WARM=0` (a cold open, to measure it, and a way out).
+fn warm_enabled() -> bool {
+    std::env::var_os("REGINA_WARM").is_none_or(|v| v != "0")
+}
 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
@@ -1747,8 +1758,15 @@ impl Regina {
             let Some(conn) = self.wire.connection(&tk.host) else { return };
             match terminal::connection(key) {
                 // Attached on the connection the host runs on now: its stream
-                // (and the client's own resume after a loss) carries it.
-                Some(on) if on == conn => return,
+                // (and the client's own resume after a loss) carries it. One
+                // attached before it was opened is opened now: what opening a
+                // terminal asks of the backend (its space's git) happens once.
+                Some(on) if on == conn => {
+                    if let Some((cols, rows)) = terminal::take_warm(key) {
+                        _ = self.core.attach(key, cols, rows);
+                    }
+                    return;
+                }
                 // Attached on a connection that was hung up (the person's
                 // Disconnect then Connect, Demo Mode on and off): the link
                 // would write to nothing for good. Attach again, on this one.
@@ -1756,9 +1774,10 @@ impl Regina {
                 None if !terminal::is_local(key) => return,
                 None => {}
             }
-            // A paired host's terminal: the session waits for the canvas's
-            // size, then attaches at it (never at a guessed one).
-            match terminal::size(key) {
+            // A paired host's terminal: the session attaches at the size its
+            // canvas reported, or else at the one a canvas last reported (the
+            // window's terminal area); with neither, it waits for its canvas.
+            match terminal::size(key).or_else(terminal::last_size) {
                 Some((cols, rows)) => {
                     if let Some(link) = self.wire.link(&tk.host, &tk.terminal) {
                         if terminal::attach_on(key, cols, rows, Box::new(link), conn).is_ok() {
@@ -1782,6 +1801,54 @@ impl Regina {
             };
         }
         terminal::paint(key, &screen_vt(&self.core.terminal(key).screen));
+    }
+
+    /// Attaches the terminals of the connected hosts before anyone opens them, a few at a time, so a
+    /// click shows a screen that is already drawn: 0.1.27 kept every tab's terminals attached, and its
+    /// terminals opened at once. Each attaches at the size its program has (nothing is resized until
+    /// it is shown), and stays attached: its output keeps its screen current. At most [`WARM_MAX`]
+    /// sessions are attached in all (about 2 MB each with 1000 lines of history), the most recently
+    /// active terminals first. The desktop only: a phone does not spend its data and battery on
+    /// terminals it is not showing.
+    fn warm_terminals(&mut self) {
+        if cfg!(any(target_os = "android", target_os = "ios")) || !self.core.loaded || !answers_live() || !warm_enabled() {
+            return;
+        }
+        let candidates = self.core.warm_candidates();
+        // A warm terminal that is gone (it ended, or its host went away) is let go: it is not kept for ever.
+        let live: std::collections::HashSet<&str> = candidates.iter().map(|(k, _, _)| k.as_str()).collect();
+        for key in terminal::warm_keys() {
+            let ours = regina_app::TerminalKey::decode(&key).is_some_and(|k| self.core.is_paired(&k.host));
+            if ours && !live.contains(key.as_str()) {
+                terminal::detach(&key);
+                self.core.detach(&key);
+            }
+        }
+        let mut attached = terminal::attached_count();
+        let mut started = 0;
+        for (key, cols, rows) in &candidates {
+            if attached >= WARM_MAX || started >= WARM_PER_PASS {
+                break;
+            }
+            let Some(tk) = regina_app::TerminalKey::decode(key) else { continue };
+            let Some(conn) = self.wire.connection(&tk.host) else { continue };
+            // Not attached yet, or attached on a connection that was hung up since (a reconnect): its
+            // stream is gone, so it would show a dead screen until opened.
+            let stale = terminal::connection(key).is_some_and(|c| c != conn);
+            if !terminal::is_local(key) && !stale {
+                continue;
+            }
+            let (key, cols, rows) = (key.as_str(), *cols, *rows);
+            let Some(link) = self.wire.link(&tk.host, &tk.terminal) else { continue };
+            let (cols, rows) = if cols == 0 || rows == 0 { terminal::last_size().unwrap_or((80, 24)) } else { (cols, rows) };
+            if terminal::attach_warm(key, cols, rows, Box::new(link), conn).is_ok() {
+                _ = self.core.attach_warm(key, cols, rows);
+                if !stale {
+                    attached += 1;
+                }
+                started += 1;
+            }
+        }
     }
 
     /// Feeds what the connections gathered to the canvas's sessions: one frame

@@ -2398,6 +2398,41 @@ impl AppCore {
     pub fn attach(&mut self, key_text: &str, cols: u16, rows: u16) -> Result<(), BackendError> {
         let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
         self.git_opened(&key);
+        self.attach_key(key_text, &key, cols, rows)
+    }
+
+    /// Attaches a terminal nobody opened yet, so opening it later shows a screen that is already there (the
+    /// desktop keeps its terminals attached, as 0.1.27 kept every tab's): [`AppCore::attach`] without the git
+    /// look that opening a space asks for.
+    pub fn attach_warm(&mut self, key_text: &str, cols: u16, rows: u16) -> Result<(), BackendError> {
+        let key = TerminalKey::decode(key_text).ok_or_else(|| BackendError::NotFound(key_text.into()))?;
+        self.attach_key(key_text, &key, cols, rows)
+    }
+
+    /// The terminals of every connected host the person paired (none in Demo Mode), most recently active
+    /// first, each with the size its program has now: what [`AppCore::attach_warm`] attaches, at a size that
+    /// changes nothing for the program.
+    pub fn warm_candidates(&self) -> Vec<(String, u16, u16)> {
+        if self.demo() {
+            return Vec::new();
+        }
+        let mut all: Vec<(f64, String, u16, u16)> = Vec::new();
+        for h in self.paired() {
+            if !self.backend().state(&h.id).is_connected() {
+                continue;
+            }
+            for w in self.backend().workspaces(&h.id) {
+                for t in w.terminals {
+                    all.push((t.last_activity_ms, TerminalKey::new(&h.id, t.id.clone()).encode(), t.cols, t.rows));
+                }
+            }
+        }
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all.into_iter().map(|(_, key, cols, rows)| (key, cols, rows)).collect()
+    }
+
+    fn attach_key(&mut self, key_text: &str, key: &TerminalKey, cols: u16, rows: u16) -> Result<(), BackendError> {
+        let key = key.clone();
         let a = self.backend_mut().attach(&key, cols, rows)?;
         self.failed.remove(key_text);
         if a.pending {

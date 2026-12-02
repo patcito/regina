@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use regina_terminal::regina_frame::Msg;
 use regina_terminal::regina_frame::frame::modes;
+use regina_terminal::regina_frame::perf;
 use regina_terminal::{Link, LinkDown, Settings, StreamEvent, TerminalSession};
 
 /// A connection a session can run on: any `Link`, sendable to the client's thread.
@@ -149,6 +150,12 @@ struct Entry {
     reported: bool,
     /// Text a program put on the clipboard (OSC 52) that the data crate could not copy itself: the next view carries it.
     pending_copy: Option<String>,
+    /// Attached before it was opened ([`attach_warm`]), and not opened since.
+    warm: bool,
+    /// A warm session tells the core it is not focused once its attachment is up (its first stream
+    /// event): the core drains focused streams first, so terminals nobody looks at never compete
+    /// with the one on screen, and a program that asked for focus events hears the truth.
+    blur_pending: bool,
 }
 
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
@@ -271,12 +278,41 @@ pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), St
 
 /// [`attach`], on the connection `tag` names ([`connection`] answers it later).
 pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> Result<(), String> {
+    perf::mark("data.attach", || format!("{key} {cols}x{rows}"));
     let mut r = registry();
     let settings = r.settings.clone();
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false });
     Ok(())
+}
+
+/// [`attach_on`] for a terminal nobody opened yet: [`take_warm`] says, once, that it was.
+pub fn attach_warm(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> Result<(), String> {
+    attach_on(key, cols, rows, link, tag)?;
+    if let Some(e) = registry().sessions.get_mut(key) {
+        e.warm = true;
+        e.blur_pending = true;
+    }
+    Ok(())
+}
+
+/// The sessions attached before they were opened and not opened since.
+pub fn warm_keys() -> Vec<String> {
+    registry().sessions.iter().filter(|(_, e)| e.warm).map(|(k, _)| k.clone()).collect()
+}
+
+/// Whether `key` was attached before it was opened, and is being opened now: its size, once.
+pub fn take_warm(key: &str) -> Option<(u16, u16)> {
+    let mut r = registry();
+    let e = r.sessions.get_mut(key)?;
+    if !std::mem::take(&mut e.warm) {
+        return None;
+    }
+    // Shown now: focused again (a no-op when the blur was not sent yet).
+    e.blur_pending = false;
+    e.session.focus(true);
+    Some(e.size)
 }
 
 /// Puts `key` on the screens' backend (AppCore, Demo Mode's mock or a paired
@@ -293,7 +329,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false });
     Ok(())
 }
 
@@ -326,7 +362,20 @@ pub fn ingest(key: &str, event: StreamEvent) {
     refresh_behaviour(&mut r);
     let allowed = r.behaviour.clipboard_write;
     if let Some(e) = r.sessions.get_mut(key) {
+        if perf::on() {
+            let what = match &event {
+                StreamEvent::Data(b) => format!("data {}", b.len()),
+                StreamEvent::History { lines, vt, .. } => format!("history {lines} lines {} bytes", vt.len()),
+                StreamEvent::HistoryEnd { lines } => format!("history-end {lines}"),
+                StreamEvent::Ready { lines } => format!("ready {lines:?}"),
+                other => format!("{:?}", std::mem::discriminant(other)),
+            };
+            perf::mark("data.ingest", || format!("{key} {what}"));
+        }
         e.session.ingest(event, Instant::now());
+        if std::mem::take(&mut e.blur_pending) {
+            e.session.focus(false);
+        }
         // A program's clipboard write (OSC 52) lands only when the setting lets programs copy. A host without
         // a clipboard of the data crate's own gets it with the next answer, for the view's `copyText`.
         if let Some(text) = e.session.take_clipboard_write() {
@@ -452,6 +501,7 @@ pub struct View {
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
+    let started = perf::on().then(Instant::now);
     let mut r = registry();
     refresh_behaviour(&mut r);
     if !r.sessions.contains_key(key) {
@@ -462,7 +512,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
@@ -512,6 +562,12 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         notice: notice(),
         mouse: frame.mode(modes::MOUSE),
     };
+    if let Some(t0) = started {
+        let shown = frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
+        perf::mark("data.frame", || {
+            format!("{key} {}x{} gen={} bytes={} shown={shown} {:.2}ms", frame.cols, frame.rows, view.generation, view.frame.len(), t0.elapsed().as_secs_f64() * 1000.0)
+        });
+    }
     Ok((out, view))
 }
 
@@ -524,9 +580,10 @@ pub fn waiting(key: &str) -> Result<(), String> {
         return Ok(());
     }
     let settings = r.settings.clone();
+    perf::mark("data.waiting", || key.to_string());
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false });
     Ok(())
 }
 
@@ -550,6 +607,24 @@ impl Link for NullLink {
 /// or none that the canvas has sized yet).
 pub fn size(key: &str) -> Option<(u16, u16)> {
     registry().sessions.get(key).filter(|e| e.reported).map(|e| e.size)
+}
+
+/// The grid size a canvas last reported, whichever terminal it showed: what a terminal opened
+/// next attaches at straight away. One window shows its terminals at one size, and the desktop
+/// keeps one canvas for them (a click swaps the terminal it draws, and the canvas, whose size did
+/// not change, tells none), so waiting for a report cost a round trip through the view on every
+/// first open, and a terminal opened in a canvas that was already there never attached. A
+/// canvas of another size says so (its size, or the frame it is given not fitting it) and the
+/// session follows.
+static LAST_SIZE: Mutex<Option<(u16, u16)>> = Mutex::new(None);
+
+pub fn last_size() -> Option<(u16, u16)> {
+    *LAST_SIZE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How many sessions are attached to a connection (opened or warm).
+pub fn attached_count() -> usize {
+    registry().sessions.values().filter(|e| matches!(e.conn, Conn::Remote(_))).count()
 }
 
 /// Whether `key` has no connection yet: no session, the local preview, or a
@@ -659,6 +734,10 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         return act(key, Act::Copy).map(|v| (v, open));
     }
     if sized {
+        perf::mark("data.size", || format!("{key} {text}"));
+        if let Msg::Size { cols, rows, .. } = &msg {
+            *LAST_SIZE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((*cols, *rows));
+        }
         // The canvas knows its grid: a paired host's terminal attaches at it.
         if let Some(e) = registry().sessions.get_mut(key) {
             e.reported = true;
