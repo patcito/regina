@@ -6,6 +6,7 @@
     "@exact/barcode-detection": "file:.exact/checkout/packages/barcode-detection",
     "@exact/media-capture": "file:.exact/checkout/packages/media-capture",
     "@exact/camera": "file:.exact/checkout/packages/camera",
+    "@exact/clipboard": "file:.exact/checkout/packages/clipboard",
     "@exact/notifications": "file:.exact/checkout/packages/notifications"
   }
 }

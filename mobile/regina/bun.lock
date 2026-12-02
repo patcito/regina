@@ -7,6 +7,7 @@
       "dependencies": {
         "@exact/barcode-detection": "file:.exact/checkout/packages/barcode-detection",
         "@exact/camera": "file:.exact/checkout/packages/camera",
+        "@exact/clipboard": "file:.exact/checkout/packages/clipboard",
         "@exact/media-capture": "file:.exact/checkout/packages/media-capture",
         "@exact/notifications": "file:.exact/checkout/packages/notifications",
       },
@@ -16,6 +17,8 @@
     "@exact/barcode-detection": ["@exact/barcode-detection@file:.exact/checkout/packages/barcode-detection", { "peerDependencies": { "@exact/media-capture": "1.0.0" }, "optionalPeers": ["@exact/media-capture"] }],
 
     "@exact/camera": ["@exact/camera@file:.exact/checkout/packages/camera", { "peerDependencies": { "@exact/media-capture": "1.0.0" }, "optionalPeers": ["@exact/media-capture"] }],
+
+    "@exact/clipboard": ["@exact/clipboard@file:.exact/checkout/packages/clipboard", {}],
 
     "@exact/media-capture": ["@exact/media-capture@file:.exact/checkout/packages/media-capture", {}],
 
