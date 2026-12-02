@@ -103,6 +103,11 @@ pub struct Terminal {
     /// The cell under a mouse with no button down, and when it moved there (a link under it is underlined).
     hover: Option<(u16, u16)>,
     hovered_at: f64,
+    /// A key went to the program, or the terminal's screen changed, since the
+    /// last draw; `active_at` is that draw's time. The frames after either are
+    /// not paced (see `max_fps`).
+    fresh: bool,
+    active_at: f64,
     /// The scroll position thumb stays (the `scrollbar` input, the `pane_scrollbars` setting).
     scrollbar: bool,
     gpu: Option<Gpu>,
@@ -136,6 +141,8 @@ impl Default for Terminal {
             scrolled_at: f64::NEG_INFINITY,
             hover: None,
             hovered_at: f64::NEG_INFINITY,
+            fresh: false,
+            active_at: f64::NEG_INFINITY,
             scrollbar: true,
             gpu: None,
             waker: None,
@@ -147,6 +154,12 @@ impl Default for Terminal {
 
 /// The scroll indicator shows for this long after a scroll, then fades.
 const INDICATOR_MS: f64 = 900.0;
+
+/// How long after a key or a change of the screen the canvas draws at the
+/// display's rate. A key's echo comes back as a new frame a round trip after
+/// the key's own draw; paced at a few frames a second (a blinking cursor's
+/// rate) it waited for the next slot, up to 200 ms, on top of the round trip.
+const ACTIVE_MS: f64 = 1000.0;
 
 impl Terminal {
     /// The font size shown now (a pinch in progress previews its size).
@@ -322,6 +335,9 @@ impl Terminal {
             _ => 0,
         };
         if down { self.held |= bit } else { self.held &= !bit }
+        if down {
+            self.fresh = true;
+        }
         let action = match (down, repeat) {
             (false, _) => KeyAction::Up,
             (true, true) => KeyAction::Repeat,
@@ -401,6 +417,9 @@ impl Surface for Terminal {
         let decoded = if text.is_empty() { None } else { Some(Frame::decode(text).map_err(|e| SurfaceError(format!("terminal.frame: {e}")))?) };
         if let Some(f) = decoded {
             let scrolled = f.scroll.offset != self.frame.scroll.offset;
+            if f != self.frame {
+                self.fresh = true;
+            }
             self.frame = f;
             if scrolled {
                 self.scrolled_at = self.now_ms;
@@ -434,7 +453,14 @@ impl Surface for Terminal {
 
     fn max_fps(&self) -> u32 {
         // Only a blinking cursor animating: a few frames a second are enough.
-        if self.gesture.animating() || self.gesture.zoom().is_some() || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5 || self.now_ms - self.hovered_at < 300.0 {
+        // Never while typing or while the screen changes (`ACTIVE_MS`).
+        if self.gesture.animating()
+            || self.gesture.zoom().is_some()
+            || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5
+            || self.now_ms - self.hovered_at < 300.0
+            || self.fresh
+            || self.now_ms - self.active_at < ACTIVE_MS
+        {
             0
         } else {
             5
@@ -538,6 +564,9 @@ impl Surface for Terminal {
         format: wgpu::TextureFormat,
     ) -> bool {
         self.now_ms = frame.now_ms;
+        if std::mem::take(&mut self.fresh) {
+            self.active_at = frame.now_ms;
+        }
         if frame.scale != self.scale || (frame.width, frame.height) != self.size {
             self.scale = frame.scale;
             self.size = (frame.width, frame.height);
@@ -810,6 +839,38 @@ mod tests {
             press(t, m, "", false);
         }
         (t.font, msgs)
+    }
+
+    /// A key's echo comes back as a new frame a round trip after the key was
+    /// drawn: paced like a blinking cursor (5 frames a second) it waited up to
+    /// 200 ms for its slot. A key and a changed screen lift the pace until a
+    /// second after the draw that showed them; an idle cursor is paced again.
+    #[test]
+    fn a_key_and_a_new_screen_are_drawn_unpaced_and_an_idle_cursor_is_paced() {
+        let fg = Rgb::hex24(0xd2d4d9);
+        let bg = Rgb::hex24(0x17191d);
+        let mut t = Terminal::default();
+        assert_eq!(t.max_fps(), 5, "idle: only a blinking cursor draws");
+        press(&mut t, "KeyA", "a", true);
+        assert_eq!(t.max_fps(), 0, "a key's echo must not wait for a paced slot");
+        // The draw that showed it (render takes the time, as here).
+        t.now_ms = 10_000.0;
+        t.active_at = std::mem::take(&mut t.fresh).then_some(t.now_ms).unwrap();
+        t.now_ms = 10_000.0 + ACTIVE_MS - 1.0;
+        assert_eq!(t.max_fps(), 0, "still typing: the next echo is drawn at once");
+        t.now_ms = 10_000.0 + ACTIVE_MS;
+        assert_eq!(t.max_fps(), 5, "a second later only the cursor blinks");
+        let inputs = |frame: &Frame| -> Vec<Value> {
+            let mut v: Vec<Value> = t.arguments().into_iter().map(|(_, v)| v).collect();
+            v[0] = Value::str(&frame.encode());
+            v
+        };
+        let same = inputs(&Frame::blank(80, 24, fg, bg));
+        let echoed = inputs(&Frame::blank(81, 24, fg, bg));
+        t.bind(&same, None).unwrap();
+        assert_eq!(t.max_fps(), 5, "the same screen again changes nothing");
+        t.bind(&echoed, None).unwrap();
+        assert_eq!(t.max_fps(), 0, "output (an echo) is drawn at the display's rate");
     }
 
     /// What a zoom posts: the font to remember, and no key for the program.

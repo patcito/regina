@@ -192,6 +192,10 @@ if group scripts; then
   if [ -d "$ROOT/mobile/regina/.vendor/exact/.git" ]; then
     expect "the Exact macOS cross patch is applied to the SDK checkout" 0 "" -- \
       git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0001-macos-cross-from-linux.patch"
+    # Without it a desktop terminal drew a key's echo only at the next key or
+    # timer (typing on a host with no echo prediction, such as herdr 0.1.19).
+    expect "the Exact patch that draws a canvas's new screen is applied to the SDK checkout" 0 "" -- \
+      git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0003-painted-frame-for-new-canvas-inputs.patch"
   fi
   expect "package-macos --dry-run names the Mac target and the build" 0 "EXACT_MAC_TARGET=aarch64-apple-darwin" -- "$S/package-macos" --dry-run
   expect "package-macos --dry-run names the Apple silicon tarball" 0 "-> .*/regina-exact-macos-[0-9a-f]{8}\.tar\.gz" -- "$S/package-macos" --dry-run
