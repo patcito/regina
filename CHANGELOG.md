@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-02
+
+### Fixed
+- fix: terminals draw in a real window, logo shows, desktop settings window with Close/Escape
+
 ## [0.1.32] - 2026-12-01
 
 ### New
