@@ -25,3 +25,7 @@ png = "0.17"
 [[bench]]
 name = "frame"
 harness = false
+
+[[bench]]
+name = "ligatures"
+harness = false

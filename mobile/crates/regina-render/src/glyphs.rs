@@ -5,6 +5,7 @@
 //! glyphs are stored premultiplied, as they are.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
 use swash::shape::ShapeContext;
@@ -161,6 +162,8 @@ impl Atlas {
 
 /// The largest atlas this grows to.
 const MAX_ATLAS: u32 = 4096;
+/// Shaped runs kept before the cache starts over.
+const MAX_RUNS: usize = 8192;
 /// The atlas it starts with.
 const INITIAL_ATLAS: u32 = 1024;
 
@@ -174,6 +177,10 @@ pub struct Glyphs {
     metrics: CellMetrics,
     sprites: HashMap<Key, Option<Sprite>>,
     clusters: HashMap<(String, bool, bool, u8), Vec<Placed>>,
+    /// Shaped runs of cells (ligatures), by their text: `None` where shaping changed nothing.
+    runs: HashMap<(String, bool, bool), Option<Arc<[Placed]>>>,
+    /// Draw programming ligatures (the `font_ligatures` setting; off unless asked for).
+    ligatures: bool,
     /// The widest atlas the GPU takes (its `max_texture_dimension_2d`), at most [`MAX_ATLAS`].
     max_atlas: u32,
     /// The cell width setting: the cell is this many times the font's advance.
@@ -191,6 +198,8 @@ impl Glyphs {
             metrics: CellMetrics::of(fonts, px),
             sprites: HashMap::new(),
             clusters: HashMap::new(),
+            runs: HashMap::new(),
+            ligatures: false,
             max_atlas: MAX_ATLAS,
             cell_scale: 1.0,
         }
@@ -229,6 +238,7 @@ impl Glyphs {
             self.atlas.dirty = Some((0, max));
             self.sprites.clear();
             self.clusters.clear();
+            self.runs.clear();
         }
     }
 
@@ -249,7 +259,84 @@ impl Glyphs {
     fn reset(&mut self) {
         self.sprites.clear();
         self.clusters.clear();
+        self.runs.clear();
         self.atlas.clear();
+    }
+
+    /// Programming ligatures on or off (`font_ligatures`). Off draws every cell on its own, as before.
+    pub fn set_ligatures(&mut self, on: bool) {
+        self.ligatures = on;
+    }
+
+    /// Whether ligatures are drawn.
+    pub fn ligatures(&self) -> bool {
+        self.ligatures
+    }
+
+    /// The glyphs of a run of single-cell ASCII characters (one style, one
+    /// colour, `text.len()` cells), shaped together with the font's
+    /// substitutions (`calt`, `liga`), each glyph placed on the cell grid of
+    /// the run: relative to the run's first cell, a glyph at the cell of the
+    /// character it stands for, a ligature glyph at the first cell it covers.
+    /// `None` when shaping changes nothing (the font has no ligature for the
+    /// run, or the run is not one the bundled font shapes): the cells are drawn
+    /// one by one as ever.
+    pub fn run(&mut self, text: &str, bold: bool, italic: bool) -> Option<Arc<[Placed]>> {
+        if !self.ligatures || text.len() < 2 || !text.is_ascii() {
+            return None;
+        }
+        let key = (text.to_string(), bold, italic);
+        if let Some(r) = self.runs.get(&key) {
+            return r.clone();
+        }
+        if self.runs.len() >= MAX_RUNS {
+            self.runs.clear();
+        }
+        let generation = self.atlas.generation;
+        let mut placed = self.layout_run(text, bold, italic);
+        if self.atlas.generation != generation {
+            // As in `cluster`: the atlas moved while this was laid out.
+            self.clusters.clear();
+            self.runs.clear();
+            placed = self.layout_run(text, bold, italic);
+        }
+        let placed = placed.map(Arc::from);
+        self.runs.insert(key, placed.clone());
+        placed
+    }
+
+    fn layout_run(&mut self, text: &str, bold: bool, italic: bool) -> Option<Vec<Placed>> {
+        let face = if italic { self.fonts.italic } else { self.fonts.mono };
+        let nominal: Vec<u16> = text.chars().map(|c| face.glyph(c)).collect::<Option<_>>()?;
+        let m = self.metrics;
+        let mut shaped: Vec<(usize, usize, Vec<(u16, f32, f32)>)> = Vec::new();
+        let mut shaper = self.shape.builder(face.font).size(m.px).build();
+        shaper.add_str(text);
+        shaper.shape_with(|c| {
+            let glyphs = c.glyphs.iter().map(|g| (g.id, g.x, g.y)).collect();
+            shaped.push((c.source.start as usize, c.source.end as usize, glyphs));
+        });
+        let changed = shaped.iter().any(|(start, end, glyphs)| {
+            !(*end == *start + 1 && glyphs.len() == 1 && nominal.get(*start) == Some(&glyphs[0].0))
+        });
+        if !changed {
+            return None;
+        }
+        let mut placed = Vec::new();
+        for (start, end, glyphs) in shaped {
+            let cols = (end - start).max(1) as i32;
+            for (id, dx, dy) in glyphs {
+                if id == 0 {
+                    continue;
+                }
+                let Some(sprite) = self.sprite(face, id, bold, 1) else { continue };
+                // The cluster's cells share out a wider (or narrower) cell than the font's evenly on both sides.
+                let extra = (m.cell_w as i32 - m.natural_w as i32) * cols / 2;
+                let x = start as i32 * m.cell_w as i32 + dx.round() as i32 + sprite.left + extra;
+                placed.push(Placed { sprite, x, y: m.baseline - sprite.top - dy.round() as i32 });
+            }
+        }
+        Some(placed)
     }
 
     /// The glyphs of one cell's grapheme cluster, `cols` cells wide (2 for a

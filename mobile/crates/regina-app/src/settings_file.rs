@@ -80,6 +80,8 @@ pub struct Prefs {
     pub cell_width: f64,
     /// Wheel and trackpad scroll multiplier (the old app's `terminal_scroll_speed`).
     pub scroll_speed: f64,
+    /// Programming ligatures in terminal text (`font_ligatures`; the old app's key, off unless set).
+    pub font_ligatures: bool,
     /// Attention sounds on (`sounds.enabled`).
     pub sounds_on: bool,
     /// A sound file for `done` (`sounds.done`): absolute, or relative to the app's config folder; empty is the bundled one.
@@ -113,6 +115,7 @@ impl Default for Prefs {
             padding_y: 4.0,
             cell_width: 1.0,
             scroll_speed: 1.0,
+            font_ligatures: false,
             sounds_on: true,
             sound_done: String::new(),
             sound_blocked: String::new(),
@@ -149,6 +152,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("sounds_on", "sounds.enabled"),
     ("sound_done", "sounds.done"),
     ("sound_blocked", "sounds.blocked"),
+    ("font_ligatures", "font_ligatures"),
 ];
 
 /// The scroll speed bounds (the old app's: 0.1 to 5).
@@ -367,7 +371,7 @@ fn decode(field: &str, value: &Value) -> Option<Val> {
             (crate::themes::by_id(id).id == id).then(|| Val::Text(id.to_string()))
         }
         "cursor_blink" | "echo_prediction" | "prediction_underline" | "notify" | "reconnect" | "confirm_close" | "copy_on_select"
-        | "clipboard_write" | "pane_scrollbars" | "sounds_on" => value.as_bool().map(Val::Flag),
+        | "clipboard_write" | "pane_scrollbars" | "sounds_on" | "font_ligatures" => value.as_bool().map(Val::Flag),
         // A sound file is a path: a blank one is the bundled sound.
         "sound_done" | "sound_blocked" => value.as_str().map(|p| Val::Text(p.trim().to_string())),
         "scroll_speed" => {
@@ -418,6 +422,7 @@ fn pref_val(prefs: &Prefs, field: &str) -> Val {
         "padding_y" => Val::Num(prefs.padding_y),
         "cell_width" => Val::Num(prefs.cell_width),
         "scroll_speed" => Val::Num(prefs.scroll_speed),
+        "font_ligatures" => Val::Flag(prefs.font_ligatures),
         "sounds_on" => Val::Flag(prefs.sounds_on),
         "sound_done" => Val::Text(prefs.sound_done.clone()),
         "sound_blocked" => Val::Text(prefs.sound_blocked.clone()),
@@ -449,6 +454,7 @@ fn assign(prefs: &mut Prefs, field: &str, value: &Val) {
         ("padding_y", Val::Num(n)) => prefs.padding_y = *n,
         ("cell_width", Val::Num(n)) => prefs.cell_width = *n,
         ("scroll_speed", Val::Num(n)) => prefs.scroll_speed = *n,
+        ("font_ligatures", Val::Flag(b)) => prefs.font_ligatures = *b,
         ("sounds_on", Val::Flag(b)) => prefs.sounds_on = *b,
         ("sound_done", Val::Text(s)) => prefs.sound_done = s.clone(),
         ("sound_blocked", Val::Text(s)) => prefs.sound_blocked = s.clone(),
@@ -486,6 +492,7 @@ fn encode(prefs: &Prefs, field: &str) -> Value {
         "padding_x" | "padding_y" => Value::Array(vec![number(prefs.padding_x), number(prefs.padding_y)]),
         "cell_width" => number(prefs.cell_width),
         "scroll_speed" => number(prefs.scroll_speed),
+        "font_ligatures" => Value::from(prefs.font_ligatures),
         "sounds_on" => Value::from(prefs.sounds_on),
         "sound_done" => Value::from(prefs.sound_done.as_str()),
         "sound_blocked" => Value::from(prefs.sound_blocked.as_str()),
@@ -649,6 +656,7 @@ mod tests {
                 "sounds_on",
                 "sound_done",
                 "sound_blocked",
+                "font_ligatures",
             ]
         );
         assert_eq!(KEYS[20].1, "terminal_scroll_speed");

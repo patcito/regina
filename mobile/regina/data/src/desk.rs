@@ -115,6 +115,7 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
                 sounds_on: flag(args, 21),
                 sound_done: text(args, 22),
                 sound_blocked: text(args, 23),
+                font_ligatures: flag(args, 24),
             };
             if !settings_on() {
                 return Some(Ok(reply(true, "")));
@@ -182,6 +183,7 @@ fn file_settings(l: &settings_file::Loaded, dir: String) -> Value {
         sound_done: p.sound_done.clone(),
         sound_blocked: p.sound_blocked.clone(),
         scroll_speed: p.scroll_speed,
+        font_ligatures: p.font_ligatures,
     }
     .to_value()
 }

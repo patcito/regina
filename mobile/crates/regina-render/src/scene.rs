@@ -137,12 +137,38 @@ pub fn build(frame: &Frame, glyphs: &mut Glyphs, view: &View, out: &mut Vec<Quad
         push_clipped(out, Quad::solid(ox + c.col as i32 * cw, row_y(c.row as i32), w, ch, c.color, 1.0), clip);
     }
     // Text, then its lines.
+    let mut covered: Vec<bool> = Vec::new();
     for (r, cells) in &rows {
         let y = row_y(*r);
+        // Runs of cells the font draws as ligatures (the `font_ligatures` setting), shaped as one.
+        covered.clear();
+        if glyphs.ligatures() {
+            covered.resize(cells.len(), false);
+            let cursor_col = frame.cursor.filter(|c| *r == c.row as i32).map(|c| c.col as usize);
+            ligature_runs(cells, cursor_col, on, glyphs, |start, len, placed, fg| {
+                for p in placed {
+                    let s = p.sprite;
+                    let q = Quad {
+                        rect: [(ox + start as i32 * cw + p.x) as f32, (y + p.y) as f32, s.rect[2] as f32, s.rect[3] as f32],
+                        uv: [s.rect[0] as f32, s.rect[1] as f32, s.rect[2] as f32, s.rect[3] as f32],
+                        color: rgba(fg, 1.0),
+                        kind: if s.color { Kind::Image } else { Kind::Mask },
+                        param: 0.0,
+                    };
+                    push_clipped(out, q, clip);
+                }
+                covered[start..start + len].iter_mut().for_each(|c| *c = true);
+            });
+        }
         for (col, cell) in cells.iter().enumerate() {
             let x = ox + col as i32 * cw;
             let a = cell.attrs;
             if a.has(Attrs::WIDE_TAIL) {
+                continue;
+            }
+            if covered.get(col).copied().unwrap_or(false) {
+                // Drawn with its run; the cell's lines are still its own.
+                lines(out, &m, x, y, cw, a, cell.underline_color, cell.fg, clip);
                 continue;
             }
             let hidden_by_blink = a.has(Attrs::BLINK) && !on;
@@ -261,6 +287,54 @@ pub fn build(frame: &Frame, glyphs: &mut Glyphs, view: &View, out: &mut Vec<Quad
         let y = oy + ((s.offset as f64 / (s.total - s.len) as f64) * (track - h) as f64).round() as i32;
         let x = view.width as i32 - w - (2.0 * view.scale).round() as i32;
         out.push(Quad::solid(x, y, w, h, frame.fg, 0.45 * alpha.min(1.0)));
+    }
+}
+
+/// The longest run shaped as one: a longer line of symbols is cut here.
+const MAX_RUN: usize = 64;
+
+/// Finds the runs of a row that the font shapes into ligatures and hands each
+/// to `draw(first cell, cells, glyphs, colour)`. A run is cells in a row that
+/// hold one ASCII character each and share colours, weight and slant, as a
+/// terminal does it: a change of background (a selection too), of colour or
+/// of style, a blank, a hidden blinking cell, or the cursor's cell ends a
+/// run, so the cursor and the selection's edges show each character on its own.
+fn ligature_runs(
+    cells: &[FrameCell],
+    cursor_col: Option<usize>,
+    blink_on: bool,
+    glyphs: &mut Glyphs,
+    mut draw: impl FnMut(usize, usize, &[crate::glyphs::Placed], Rgb),
+) {
+    let key = |cell: &FrameCell| (cell.fg, cell.bg, cell.attrs.has(Attrs::BOLD), cell.attrs.has(Attrs::ITALIC));
+    let eligible = |col: usize, cell: &FrameCell| {
+        let a = cell.attrs;
+        let mut chars = cell.text.chars();
+        matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_graphic())
+            && !a.has(Attrs::WIDE)
+            && !a.has(Attrs::WIDE_TAIL)
+            && !(a.has(Attrs::BLINK) && !blink_on)
+            && cursor_col != Some(col)
+    };
+    let mut text = String::new();
+    let mut col = 0;
+    while col < cells.len() {
+        if !eligible(col, &cells[col]) {
+            col += 1;
+            continue;
+        }
+        let start = col;
+        let k = key(&cells[col]);
+        text.clear();
+        while col < cells.len() && col - start < MAX_RUN && eligible(col, &cells[col]) && key(&cells[col]) == k {
+            text.push_str(&cells[col].text);
+            col += 1;
+        }
+        if col - start >= 2
+            && let Some(placed) = glyphs.run(&text, k.2, k.3)
+        {
+            draw(start, col - start, &placed, k.0);
+        }
     }
 }
 

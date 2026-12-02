@@ -1122,8 +1122,17 @@ test "Settings > Terminal has the selection, clipboard and screen settings, whic
   expect tree has "set-copy-on-select"
   expect tree has "set-clipboard-write"
   expect tree has "set-scrollbars"
+  expect tree has "set-ligatures"
   expect state copyOnSelect == true
   expect state paneScrollbars == true
+  // Ligatures are off unless asked for, as in the old app.
+  expect state fontLigatures == false
+  tap "set-ligatures"
+  clock settle
+  expect state fontLigatures == true
+  tap "set-ligatures"
+  clock settle
+  expect state fontLigatures == false
   tap "set-copy-on-select"
   clock settle
   expect state copyOnSelect == false

@@ -81,6 +81,8 @@ pub struct Terminal {
     cell_width: f32,
     /// The wheel and trackpad multiplier (the `scroll_speed` input, the `terminal_scroll_speed` setting).
     scroll_speed: f32,
+    /// Programming ligatures (the `ligatures` input, the `font_ligatures` setting), on the phone renderer too: it shares the crate.
+    ligatures: bool,
     /// A drag of the scroll thumb is in progress.
     bar_drag: bool,
     focused: bool,
@@ -117,6 +119,7 @@ impl Default for Terminal {
             padding_y: 4.0,
             cell_width: 1.0,
             scroll_speed: 1.0,
+            ligatures: false,
             bar_drag: false,
             focused: true,
             size: (0.0, 0.0),
@@ -162,6 +165,7 @@ impl Terminal {
         }
         if let Some(r) = self.renderer.as_mut() {
             r.glyphs.set_cell_width(self.cell_width);
+            r.glyphs.set_ligatures(self.ligatures);
         }
         let r = self.renderer.as_ref().unwrap();
         let (w, h) = ((self.size.0 * self.scale).round() as u32, (self.size.1 * self.scale).round() as u32);
@@ -368,14 +372,16 @@ impl Surface for Terminal {
             ("padding_y", Value::Number(4.0)),
             ("cell_width", Value::Number(1.0)),
             ("scroll_speed", Value::Number(1.0)),
+            ("ligatures", Value::Bool(false)),
         ]
     }
 
     fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected 8 inputs, got {}", inputs.len())));
+        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures] = inputs else {
+            return Err(SurfaceError(format!("terminal: expected 9 inputs, got {}", inputs.len())));
         };
         self.scroll_speed = number(scroll_speed, "scroll_speed")?.clamp(0.1, 5.0);
+        let ligatures = ligatures.as_bool().ok_or_else(|| SurfaceError("terminal.ligatures: expected a boolean".into()))?;
         let padding_y = number(padding_y, "padding_y")?.clamp(0.0, 64.0);
         let cell_width = number(cell_width, "cell_width")?.clamp(0.8, 2.0);
         self.scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
@@ -392,7 +398,8 @@ impl Surface for Terminal {
                 self.scrolled_at = self.now_ms;
             }
         }
-        let relayout = font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width;
+        let relayout = font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures;
+        self.ligatures = ligatures;
         self.padding_y = padding_y;
         self.cell_width = cell_width;
         self.font = font;
@@ -964,5 +971,25 @@ mod tests {
         let _ = t.messages();
         t.input(&InputEvent::Wheel { dx: 0.0, dy: cell_h, x: 100.0, y: 100.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: 0.0 });
         assert_eq!(t.messages(), vec!["scroll 3".to_string()]);
+    }
+
+    #[test]
+    fn the_ligatures_input_reaches_the_renderer_and_defaults_off() {
+        let mut t = Terminal::default();
+        assert_eq!(Terminal::default().arguments().last().map(|(n, v)| (*n, v.clone())), Some(("ligatures", Value::Bool(false))));
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        assert!(!t.renderer.as_ref().unwrap().glyphs.ligatures(), "off unless the setting asks");
+        let bind = |t: &mut Terminal, on: bool| {
+            t.bind(
+                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(on)],
+                None,
+            )
+            .unwrap()
+        };
+        bind(&mut t, true);
+        assert!(t.renderer.as_ref().unwrap().glyphs.ligatures());
+        bind(&mut t, false);
+        assert!(!t.renderer.as_ref().unwrap().glyphs.ligatures());
     }
 }
