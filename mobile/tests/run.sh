@@ -368,6 +368,15 @@ if group contract; then
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract --json --errors-only"
     expect "app.contract compiles" 0 "resources" -- bash -c \
       "cd '$ROOT/mobile/regina' && EXACT_FEEDBACK=0 bun --no-env-file .vendor/exact/scripts/exact.mjs contract build app.contract -o '$T/app.plan'"
+    # A click on a session row must hand the keyboard back to the terminal and the key typed at once must
+    # reach it. Every link that opens a terminal (the desktop sidebar's space and session rows, the Agents
+    # panel's rows, the phone list's rows) carries id="row" and pointerup=sideUp, and the terminal route's own
+    # heading has an id the focus handler knows (a route's focus lands there after the first focus task).
+    # Without them the first keys after a click went nowhere (found in a real window, v0.1.35).
+    expect "every terminal link hands the keyboard back (id=row, pointerup=sideUp)" 0 "^0$" -- bash -c \
+      "grep -E '^ *link .*href=path\(\"terminal\"' '$ROOT/mobile/regina/app.contract' | grep -v 'card-menu' | grep -v 'id=\"row\" .*pointerup=sideUp' | wc -l"
+    expect "the terminal heading has the id the focus handler forwards from" 0 "term-title" -- bash -c \
+      "grep -E 'typeToFocus = .*term-title' '$ROOT/mobile/regina/app.contract' && grep -E 'text term.title id=\"term-title\"' '$ROOT/mobile/regina/app.contract' >/dev/null"
     # Every dialog an action opens with showModal is presented by Android's
     # painted host only when it is an alert-shaped alertdialog (or a dialog
     # whose author painted its surface); a plain dialog is refused in the

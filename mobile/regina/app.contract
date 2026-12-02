@@ -902,7 +902,7 @@ component Regina
   // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
   // A terminal is open and the keyboard is on its canvas or on nothing (Exact gives those no Ctrl chord).
   derive canvasKeys = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "term-canvas" or focusId == "none")
-  derive typeToFocus = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn")
+  derive typeToFocus = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
@@ -1162,7 +1162,9 @@ component Regina
     focusId = e.target == "" ? "other" : e.target
     // The canvas has no use for the keyboard on a desktop: Exact hands it no Ctrl chord at all (the hidden
     // field below hears them), so a focus that lands on it (a new terminal's canvas mounting) goes back.
-    if desktop and e.target == "term-canvas"
+    // The same for the terminal route's own heading: a route Exact opens focuses it after the focus task above ran,
+    // so the keys went nowhere until the terminal was clicked; the key that arrives meanwhile is forwarded (typeToFocus).
+    if desktop and (e.target == "term-canvas" or e.target == "term-title")
       focusTick = focusTick + 1
   // Focus left for nothing (a removed element, a closed popover): the keys have no element.
   action focusGone(e: FocusEvent)
@@ -1401,8 +1403,11 @@ component Regina
   // ---- navigation ----
   action back
     nav = back(nav)
+  // A click on a terminal while one is open takes the place of the open one on the desktop (as the keys that switch
+  // tabs do): a `go` pushed a second terminal route on top of the first, whose hidden field kept the name
+  // "term-input", so focusing it missed the visible one and Enter, Backspace and the arrows went nowhere.
   action follow(url: string)
-    nav = go(nav, url)
+    nav = desktop and top(nav).name == "terminal" and url.startsWith("/terminal/") ? replace(nav, url) : go(nav, url)
   // The desktop's settings are one window: a section list beside a page, shown as a page route from the start.
   action openSettings
     if desktop and settingsDepth > 0
@@ -1434,7 +1439,7 @@ component Regina
   action openTerminal(key: string)
     aimed = key
     paneFocus = ""
-    nav = top(nav).name == "switcher" ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
+    nav = top(nav).name == "switcher" or (desktop and top(nav).name == "terminal") ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
   action buzz
     if haptics
       haptic("selection")
@@ -2457,7 +2462,7 @@ component Regina
                           if s.space != ""
                             row align-items="center" gap=2 height=30 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? "-exact-tertiary-fill" : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
                               if s.rows.length > 0
-                                link href=path("terminal", nth(s.rows.map(r => r.key), 0)) contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
+                                link id="row" href=path("terminal", nth(s.rows.map(r => r.key), 0)) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
                                   // A worktree under its repo's main checkout (0.1.27's ├─ └─).
                                   if s.tree != ""
                                     text s.tree font-size=12 color="-exact-tertiary-label" flex-shrink=0 margin-right=-4 aria-hidden=true testId=`section-tree-${s.key}`
@@ -2491,7 +2496,7 @@ component Regina
                               button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`new-${s.key}`
                                 image "symbol:add" color="-exact-secondary-label" width=12 height=12
                             for r in s.rows key=r.key
-                              link href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px 0 12px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`row-${r.key}`
+                              link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px 0 12px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`row-${r.key}`
                                 AgentGlyph(logo=r.logo, tint=r.logoTint, size=15)
                                 text r.title font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="60%" testId=`title-${r.key}`
                                 text r.cwd font-size=11.5 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
@@ -2517,7 +2522,7 @@ component Regina
                                   image "symbol:icon.chevron-right" color="-exact-tertiary-label" width=11 height=11
                             if not collapsed.includes(`ag-${g}`)
                               for r in agentRows.filter(r => r.status == g) key=r.key
-                                link href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`agent-${r.key}`
+                                link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`agent-${r.key}`
                                   AgentGlyph(logo=r.logo, tint=r.logoTint, size=16)
                                   text r.title font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="48%" testId=`agent-title-${r.key}`
                                   text (r.detail != "" ? `· ${r.detail}` : "") font-size=12 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0
@@ -2618,7 +2623,7 @@ component Regina
               SessionIcon(icon=term.icon, tile=term.tile, size=26)
               column flex=1 min-width=0 overflow="hidden"
                 row gap=6 align-items="baseline" min-width=0 overflow="hidden"
-                  text term.title role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
+                  text term.title id="term-title" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
                   text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
                 text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
               button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
