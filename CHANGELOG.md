@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### New
+- **Programming ligatures** (`font_ligatures` in `settings.json`, or Settings > Terminal > Ligatures; off by default as before). `=>`, `->`, `!=`, `>=`, `===`, `</>` and the rest of JetBrains Mono's draw as one glyph, except under the cursor and across a selection edge or a colour change.
+- **A system tray icon on Linux.** The Regina logo in the panel's tray with a dot while sessions are blocked, and a menu with New Session, the sessions waiting for you, Settings and Quit. `tray` in `settings.json` (on by default). It needs a desktop with a tray (KDE, or GNOME with the AppIndicator extension). Showing and hiding the window from the tray, and closing to the tray, are not possible yet.
+
 ## [0.1.33] - 2026-12-02
 
 ### Fixed

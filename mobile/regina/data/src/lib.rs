@@ -44,6 +44,7 @@ use serde_json::json;
 pub mod wire;
 mod ctl;
 mod desk;
+mod tray;
 mod setup;
 
 #[allow(dead_code, clippy::all)]
@@ -546,7 +547,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
 
 /// A live source's "not ready yet" answer (the first frame, and the bake's).
 fn placeholder(source: &str) -> Option<Value> {
-    if let Some(v) = desk::placeholder(source) {
+    if let Some(v) = desk::placeholder(source).or_else(|| tray::placeholder(source)) {
         return Some(v);
     }
     Some(match source {
@@ -1864,6 +1865,9 @@ impl DataSource for Regina {
         }
         if desk::is_source(source) {
             return desk::answer(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into()))).map(Answer::Now);
+        }
+        if tray::is_source(source) {
+            return tray::answer(source, args).unwrap_or_else(|| Err(DataError::UnknownSource(source.into()))).map(Answer::Now);
         }
         if source == ENGINE {
             return engine().map(Answer::Now);

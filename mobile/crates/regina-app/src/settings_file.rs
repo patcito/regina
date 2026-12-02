@@ -80,6 +80,8 @@ pub struct Prefs {
     pub cell_width: f64,
     /// Wheel and trackpad scroll multiplier (the old app's `terminal_scroll_speed`).
     pub scroll_speed: f64,
+    /// The system tray icon on Linux (`tray`: new here, 0.1.27 had none; on unless turned off).
+    pub tray: bool,
     /// Programming ligatures in terminal text (`font_ligatures`; the old app's key, off unless set).
     pub font_ligatures: bool,
     /// Attention sounds on (`sounds.enabled`).
@@ -115,6 +117,7 @@ impl Default for Prefs {
             padding_y: 4.0,
             cell_width: 1.0,
             scroll_speed: 1.0,
+            tray: true,
             font_ligatures: false,
             sounds_on: true,
             sound_done: String::new(),
@@ -153,6 +156,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("sound_done", "sounds.done"),
     ("sound_blocked", "sounds.blocked"),
     ("font_ligatures", "font_ligatures"),
+    ("tray", "tray"),
 ];
 
 /// The scroll speed bounds (the old app's: 0.1 to 5).
@@ -371,7 +375,7 @@ fn decode(field: &str, value: &Value) -> Option<Val> {
             (crate::themes::by_id(id).id == id).then(|| Val::Text(id.to_string()))
         }
         "cursor_blink" | "echo_prediction" | "prediction_underline" | "notify" | "reconnect" | "confirm_close" | "copy_on_select"
-        | "clipboard_write" | "pane_scrollbars" | "sounds_on" | "font_ligatures" => value.as_bool().map(Val::Flag),
+        | "clipboard_write" | "pane_scrollbars" | "sounds_on" | "font_ligatures" | "tray" => value.as_bool().map(Val::Flag),
         // A sound file is a path: a blank one is the bundled sound.
         "sound_done" | "sound_blocked" => value.as_str().map(|p| Val::Text(p.trim().to_string())),
         "scroll_speed" => {
@@ -423,6 +427,7 @@ fn pref_val(prefs: &Prefs, field: &str) -> Val {
         "cell_width" => Val::Num(prefs.cell_width),
         "scroll_speed" => Val::Num(prefs.scroll_speed),
         "font_ligatures" => Val::Flag(prefs.font_ligatures),
+        "tray" => Val::Flag(prefs.tray),
         "sounds_on" => Val::Flag(prefs.sounds_on),
         "sound_done" => Val::Text(prefs.sound_done.clone()),
         "sound_blocked" => Val::Text(prefs.sound_blocked.clone()),
@@ -455,6 +460,7 @@ fn assign(prefs: &mut Prefs, field: &str, value: &Val) {
         ("cell_width", Val::Num(n)) => prefs.cell_width = *n,
         ("scroll_speed", Val::Num(n)) => prefs.scroll_speed = *n,
         ("font_ligatures", Val::Flag(b)) => prefs.font_ligatures = *b,
+        ("tray", Val::Flag(b)) => prefs.tray = *b,
         ("sounds_on", Val::Flag(b)) => prefs.sounds_on = *b,
         ("sound_done", Val::Text(s)) => prefs.sound_done = s.clone(),
         ("sound_blocked", Val::Text(s)) => prefs.sound_blocked = s.clone(),
@@ -493,6 +499,7 @@ fn encode(prefs: &Prefs, field: &str) -> Value {
         "cell_width" => number(prefs.cell_width),
         "scroll_speed" => number(prefs.scroll_speed),
         "font_ligatures" => Value::from(prefs.font_ligatures),
+        "tray" => Value::from(prefs.tray),
         "sounds_on" => Value::from(prefs.sounds_on),
         "sound_done" => Value::from(prefs.sound_done.as_str()),
         "sound_blocked" => Value::from(prefs.sound_blocked.as_str()),
@@ -657,6 +664,7 @@ mod tests {
                 "sound_done",
                 "sound_blocked",
                 "font_ligatures",
+                "tray",
             ]
         );
         assert_eq!(KEYS[20].1, "terminal_scroll_speed");
