@@ -83,6 +83,11 @@ shape Section
   canDown: bool
   // The machine whose document holds this section ("" for the host core's own).
   machine: string
+  // The desktop sidebar's row: the avatar's letter and its stable colour (one of the old app's six hues), and the
+  // grey text after the name (the machine, then the folder of its first terminal, when they say more than the name).
+  letter: string
+  tint: string
+  note: string
 
 shape HostBlock
   id: string
@@ -701,6 +706,8 @@ component Regina
   state ovSel = ""
   state ovW = 0
   state hoverKey = ""
+  // The sidebar space row the pointer is over (its ... button shows there).
+  state sideHover = ""
   state previewKey = ""
   state previewX = 12
   state areaW = 0
@@ -850,6 +857,9 @@ component Regina
   derive activeTabKey = match first(term.tabs.filter(t => t.active)) { case some(t) => t.key, case none => "" }
   derive hostSections = match first(home.hosts.filter(h => h.active)) { case some(h) => h.sections, case none => [] }
   derive spaceSections = hostSections.filter(s => s.space != "" and s.rows.length > 0)
+  // The desktop sidebar: the column's width (the layout file's, as the old app's sidebar.width), and every agent terminal (Claude, Codex, Gemini) of every host for its Agents panel.
+  derive sideSplit = `${min(480, max(200, floor(lay.sidebarPx)))}`
+  derive agentRows = home.hosts.map(h => h.sections).flat().map(s => s.rows).flat().filter(r => r.app == "claude" or r.app == "codex" or r.app == "gemini")
   derive onOverview = stack(nav).filter(e => e.name == "overview").length > 0
   derive ovCols = max(1, floor((ovW - 12) / 252))
   derive ovAll = ov.spaces.map(s => s.tabs).flat()
@@ -1482,6 +1492,11 @@ component Regina
     else if hoverKey == key
       hoverKey = ""
       previewKey = ""
+  action sideHovered(key: string, on: bool)
+    if on
+      sideHover = key
+    else if sideHover == key
+      sideHover = ""
   action tabMove(key: string, e: PointerEvent)
     if previewKey == "" and hoverKey == key
       previewX = max(8, e.clientX - 40)
@@ -2142,7 +2157,7 @@ component Regina
     main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut resize=windowSized testId="app" width="100%" height="100%"
       for e in stack(nav) key=e.id
         if e.name == "home"
-          column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? "split" : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
+          column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? (desktop ? sideSplit : "split") : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
             // An empty state is centred in the whole pane, as the split's "No Selection" beside it is
             // (EmptyState centres in the space below the header, which sat it low). The header is
             // after it, so it stays above it and its buttons stay reachable.
@@ -2178,14 +2193,27 @@ component Regina
             // by the same rule as the list's above (the host's own "No Selection" is centred apart).
             column navigationSplit="placeholder" display="flex" position="absolute" inset=0 testId="detail-empty"
               EmptyState(symbol="symbol:layers", title="No Selection", message="Open a session to see its terminal here.")
-            header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
-              button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill"
-                image "assets/regina-logo.svg" alt="" width=28 height=28 object-fit="contain" aria-hidden=true testId="host-logo"
-              text (home.activeName == "" ? "Regina" : home.activeName) role="heading" aria-level=2 testId="host-name"
-              button popovertarget="home-menu" aria-label="More" testId="home-more"
-                image "symbol:more"
+            if desktop
+              // The desktop sidebar's head, as the old app's: the logo and name, a search and the sidebar's toggle.
+              row align-items="center" gap=4 padding="0 8px 0 12px" height=36 flex-shrink=0 testId="side-header"
+                button popovertarget="host-menu" aria-label="Switch Host" appearance="none" padding=0 display="flex" align-items="center" gap=8 flex=1 min-width=0 testId="host-pill"
+                  image "assets/regina-logo.svg" alt="" width=20 height=20 object-fit="contain" aria-hidden=true testId="host-logo"
+                  text "Regina" role="heading" aria-level=2 font-size=13 font-weight=600 color="-exact-label" line-clamp=1 testId="host-name"
+                button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-search"
+                  image "symbol:search" color="-exact-secondary-label" width=15 height=15
+                button press=runCommand("layout.toggle", "sidebar") aria-label="Hide Sidebar" appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-sidebar"
+                  image "symbol:icon.sidebar" color="-exact-secondary-label" width=15 height=15
               if searching
-                input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
+                input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" margin="0 8px 4px" width="calc(100% - 16px)"
+            else
+              header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
+                button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill"
+                  image "assets/regina-logo.svg" alt="" width=28 height=28 object-fit="contain" aria-hidden=true testId="host-logo"
+                text (home.activeName == "" ? "Regina" : home.activeName) role="heading" aria-level=2 testId="host-name"
+                button popovertarget="home-menu" aria-label="More" testId="home-more"
+                  image "symbol:more"
+                if searching
+                  input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
             if desktop and appupd.available and updateDismissed != appupd.version
               row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="update-banner"
                 image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
@@ -2208,70 +2236,180 @@ component Regina
             else if not home.ready
               column flex=1 align-items="center" justify-content="center"
                 progress aria-label="Loading sessions" testId="loading"
-            else
-              list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
+            else if desktop
+              // The desktop sidebar: Spaces (a slim row each, grouped under its machine) over the Agents panel, as the old app's.
+              row align-items="center" padding="4px 8px 2px 14px" height=28 flex-shrink=0 testId="spaces-head"
+                text "Spaces" font-size=11.5 color="-exact-secondary-label" flex=1
+                button press=wsDo("space.new", home.activeHost, "", "", "") aria-label="New Space" disabled=(home.hosts.length == 0) appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="space-new"
+                  image "symbol:add" color="-exact-secondary-label" width=14 height=14
+              scroll id="sessions" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px" testId="sessions"
                 for h in home.hosts key=h.id
-                  section
-                    header
-                      row gap=8 align-items="center" opacity=(h.stateKind == "online" ? 1 : 0.6) testId=`host-${h.id}`
-                        image h.symbol aria-hidden=true
-                        text h.name font-weight=600 flex=1 min-width=0 color="-exact-label" testId=`host-title-${h.id}`
+                  column flex-shrink=0
+                    column flex-shrink=0
+                      row gap=6 align-items="center" height=26 padding="0 4px 0 8px" opacity=(h.stateKind == "online" ? 1 : 0.7) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`
+                        image h.symbol aria-hidden=true color="-exact-secondary-label" width=13 height=13
+                        text h.name font-size=11.5 font-weight=400 color="-exact-secondary-label" flex=1 min-width=0 line-clamp=1 testId=`host-title-${h.id}`
                         if h.stateKind != "online"
-                          text h.stateLabel font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`host-state-${h.id}`
-                        button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" padding=4 testId=`host-more-${h.id}`
-                          image "symbol:more" color="-exact-secondary-label"
+                          text h.stateLabel font-size=10.5 color="-exact-tertiary-label" line-clamp=1 max-width=90 flex-shrink=1 testId=`host-state-${h.id}`
+                        if sideHover == `host-${h.id}`
+                          button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-more-${h.id}`
+                            image "symbol:more" color="-exact-secondary-label" width=13 height=13
+                        button press=wsDo("space.new", h.id, "", "", "") aria-label=`New Space on ${h.name}` disabled=(h.stateKind != "online") appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-new-${h.id}`
+                          image "symbol:add" color="-exact-secondary-label" width=12 height=12
+                        view width=6 height=6 border-radius=3 flex-shrink=0 background-color=(h.stateKind == "online" ? "-exact-system-green" : (h.stateKind == "connecting" or h.stateKind == "reconnecting" ? "-exact-system-orange" : "-exact-tertiary-label")) aria-label=h.stateLabel testId=`host-dot-${h.id}`
+                        button press=fold(`host-${h.id}`) aria-label=(collapsed.includes(`host-${h.id}`) ? `Expand ${h.name}` : `Collapse ${h.name}`) aria-expanded=(not collapsed.includes(`host-${h.id}`)) appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-fold-${h.id}`
+                          image (collapsed.includes(`host-${h.id}`) ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" width=11 height=11
                     if h.sections.length == 0
-                      row testId=`host-empty-${h.id}`
-                        text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color="-exact-secondary-label" font="-exact-footnote"
-                  for s in h.sections key=s.key
+                      row padding="0 12px" height=28 align-items="center" testId=`host-empty-${h.id}`
+                        text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color="-exact-tertiary-label" font-size=12
+                    if not collapsed.includes(`host-${h.id}`)
+                      for s in h.sections key=s.key
+                        if s.space != ""
+                          row align-items="center" gap=2 height=30 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? "-exact-tertiary-fill" : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
+                            if s.rows.length > 0
+                              link href=path("terminal", nth(s.rows.map(r => r.key), 0)) contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
+                                view width=18 height=18 border-radius=5 background-color=s.tint display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+                                  text s.letter font-size=10.5 font-weight=700 color="#ffffff"
+                                text s.name font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="62%" testId=`section-name-${s.key}`
+                                text s.note font-size=11.5 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0 text-align="right" testId=`section-note-${s.key}`
+                            else
+                              button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" padding=0 testId=`new-${s.key}`
+                                view width=18 height=18 border-radius=5 background-color=s.tint display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+                                  text s.letter font-size=10.5 font-weight=700 color="#ffffff"
+                                text s.name font-size=13 color="-exact-secondary-label" line-clamp=1 flex-shrink=0 max-width="62%"
+                            if sideHover == s.key
+                              button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`space-more-${s.key}`
+                                image "symbol:more" color="-exact-secondary-label" width=14 height=14
+                            else if s.rows.filter(r => r.status == "blocked").length > 0
+                              text `!${s.rows.filter(r => r.status == "blocked").length}` font-size=11.5 font-weight=600 color="-exact-system-red" flex-shrink=0 padding="0 4px" testId=`section-attn-${s.key}`
+                            else if s.rows.filter(r => r.status == "done").length > 0
+                              view width=7 height=7 border-radius=4 background-color="-exact-system-blue" flex-shrink=0 margin="0 7px" aria-label="Done" testId=`section-done-${s.key}`
+                            else if s.rows.length > 1
+                              text `${s.rows.length}` font-size=11.5 color="-exact-tertiary-label" flex-shrink=0 padding="0 4px" font-variant-numeric="tabular-nums"
+                        else
+                          // A folder group of a host with no spaces: its terminals are the rows.
+                          row align-items="center" gap=6 height=26 padding="0 4px 0 12px" testId=`section-${s.key}`
+                            text s.name flex=1 min-width=0 line-clamp=1 font-size=11.5 color="-exact-secondary-label" testId=`section-name-${s.key}`
+                            button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`new-${s.key}`
+                              image "symbol:add" color="-exact-secondary-label" width=12 height=12
+                          for r in s.rows key=r.key
+                            link href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px 0 12px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`row-${r.key}`
+                              AgentGlyph(app=r.app, size=15)
+                              text r.title font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="60%" testId=`title-${r.key}`
+                              text r.cwd font-size=11.5 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
+                              text r.ago font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
+              if agentRows.length > 0
+                column flex-shrink=0 height="42%" min-height=120 border-top-width=1 border-top-style="solid" border-top-color="-exact-separator" testId="agents-panel"
+                  row align-items="center" padding="8px 8px 2px 14px" height=30 flex-shrink=0
+                    text "Agents" font-size=11.5 color="-exact-secondary-label" flex=1 testId="agents-title"
+                    button popovertarget="filter-menu" aria-label="Filter Agents" appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="agents-filter"
+                      image "symbol:icon.history" color="-exact-secondary-label" width=14 height=14
+                  scroll id="agents" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px 6px" testId="agents"
+                    for g in ["blocked", "done", "running", "idle"] key=g
+                      if agentRows.filter(r => r.status == g).length > 0
+                        column flex-shrink=0
+                          column flex-shrink=0
+                            button press=fold(`ag-${g}`) aria-expanded=(not collapsed.includes(`ag-${g}`)) appearance="none" display="flex" align-items="center" gap=6 height=26 padding="0 8px" width="100%" testId=`agents-group-${g}`
+                              text (g == "blocked" ? "Needs you" : (g == "done" ? "Done" : (g == "running" ? "Working" : "Idle"))) font-size=11.5 font-weight=500 color=(g == "blocked" ? "-exact-system-red" : (g == "done" ? "-exact-system-blue" : (g == "running" ? "-exact-system-orange" : "-exact-secondary-label")))
+                              text `${agentRows.filter(r => r.status == g).length}` font-size=11.5 color="-exact-tertiary-label"
+                              column flex=1
+                              if collapsed.includes(`ag-${g}`)
+                                image "symbol:icon.chevron-right" color="-exact-tertiary-label" width=11 height=11
+                          if not collapsed.includes(`ag-${g}`)
+                            for r in agentRows.filter(r => r.status == g) key=r.key
+                              link href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`agent-${r.key}`
+                                AgentGlyph(app=r.app, size=16)
+                                text r.title font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="48%" testId=`agent-title-${r.key}`
+                                text (r.detail != "" ? `· ${r.detail}` : "") font-size=12 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0
+                                text r.hostName font-size=10.5 color="-exact-tertiary-label" line-clamp=1 flex-shrink=0 max-width=80
+                                text r.ago font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
+                                if r.status == "running"
+                                  progress aria-label="Working" width=12 height=12
+                                else if r.status == "blocked"
+                                  text "!" font-size=10.5 font-weight=700 color="-exact-system-red" width=14 text-align="center" flex-shrink=0
+                                else if r.status == "done"
+                                  view width=7 height=7 border-radius=4 background-color="-exact-system-blue" flex-shrink=0 margin="0 3px" aria-label="Done"
+                                else
+                                  view width=7 height=7 border-radius=4 border-width=1.5 border-style="solid" border-color="-exact-tertiary-label" flex-shrink=0 margin="0 3px" aria-label="Idle"
+            else
+                list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
+                  for h in home.hosts key=h.id
                     section
                       header
-                        row gap=6 align-items="center" testId=`section-${s.key}`
-                          text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color="-exact-secondary-label" testId=`section-name-${s.key}`
-                          if s.machine != ""
-                            text s.machine font="-exact-caption2" color="-exact-secondary-label" line-clamp=1 flex-shrink=0 max-width="40%" testId=`section-machine-${s.key}`
-                          image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
-                          button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
-                            image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
-                          if desktop and s.space != ""
-                            button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" padding=4 testId=`space-more-${s.key}`
-                              image "symbol:more" color="-exact-secondary-label" font="-exact-footnote"
-                          button press=fold(s.key) aria-label=(s.collapsed ? `Expand ${s.name}` : `Collapse ${s.name}`) aria-expanded=(not s.collapsed) appearance="none" padding=4 testId=`fold-${s.key}`
-                            image (s.collapsed ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" font="-exact-footnote"
-                      if not s.collapsed
-                        for r in s.rows key=r.key
-                          scroll swipeContent="row" swipeTrailing=`rename-${r.key} close-${r.key}` display="flex" padding-right=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" scroll-snap-type="x mandatory"
-                            link id="row" href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" width="100%" flex-shrink=0 scroll-snap-align="start" box-sizing="border-box" display="flex" align-items="center" gap=10 testId=`row-${r.key}`
-                              SessionIcon(icon=r.icon, tile=r.tile, size=30)
-                              column flex=1 min-width=0
-                                row gap=4 align-items="baseline" min-width=0
-                                  text r.title font-weight=600 flex-shrink=0 testId=`title-${r.key}`
-                                  text r.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId=`cwd-${r.key}`
-                                if r.detail != ""
-                                  text r.detail font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId=`detail-${r.key}`
-                              if r.chip != ""
-                                Badge(label=r.chip, tint=none)
-                              text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
-                              image "symbol:forward-chevron"
-                            button id=`rename-${r.key}` press=askRename(r.key, r.title) aria-label="Rename" accent-color="-exact-system-indigo" flex-shrink=0 scroll-snap-align="start" testId=`swipe-rename-${r.key}`
-                              image "symbol:pencil"
-                              text "Rename"
-                            button id=`close-${r.key}` press=askClose(r.key, r.title) destructive=true aria-label="Close" flex-shrink=0 scroll-snap-align="start" testId=`swipe-close-${r.key}`
-                              image "symbol:close"
-                              text "Close"
-            footer display="flex" align-items="center" gap=16 padding="8px 16px"
-              button press=openSettings aria-label="Settings" buttonStyle="bordered" testId="open-settings"
-                image "symbol:settings"
-              column flex=1
-              button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching testId="toggle-search"
-                image "symbol:search"
-              button popovertarget="filter-menu" aria-label=(filtering ? "Filters On" : "Filter") testId="open-filter"
-                image (filtering ? "symbol:icon.filter-on" : "symbol:filter")
-              button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher"
-                image "symbol:layers"
+                        row gap=8 align-items="center" opacity=(h.stateKind == "online" ? 1 : 0.6) testId=`host-${h.id}`
+                          image h.symbol aria-hidden=true
+                          text h.name font-weight=600 flex=1 min-width=0 color="-exact-label" testId=`host-title-${h.id}`
+                          if h.stateKind != "online"
+                            text h.stateLabel font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`host-state-${h.id}`
+                          button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" padding=4 testId=`host-more-${h.id}`
+                            image "symbol:more" color="-exact-secondary-label"
+                      if h.sections.length == 0
+                        row testId=`host-empty-${h.id}`
+                          text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color="-exact-secondary-label" font="-exact-footnote"
+                    for s in h.sections key=s.key
+                      section
+                        header
+                          row gap=6 align-items="center" testId=`section-${s.key}`
+                            text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color="-exact-secondary-label" testId=`section-name-${s.key}`
+                            if s.machine != ""
+                              text s.machine font="-exact-caption2" color="-exact-secondary-label" line-clamp=1 flex-shrink=0 max-width="40%" testId=`section-machine-${s.key}`
+                            image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
+                            button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
+                              image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
+                            if desktop and s.space != ""
+                              button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" padding=4 testId=`space-more-${s.key}`
+                                image "symbol:more" color="-exact-secondary-label" font="-exact-footnote"
+                            button press=fold(s.key) aria-label=(s.collapsed ? `Expand ${s.name}` : `Collapse ${s.name}`) aria-expanded=(not s.collapsed) appearance="none" padding=4 testId=`fold-${s.key}`
+                              image (s.collapsed ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" font="-exact-footnote"
+                        if not s.collapsed
+                          for r in s.rows key=r.key
+                            scroll swipeContent="row" swipeTrailing=`rename-${r.key} close-${r.key}` display="flex" padding-right=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" scroll-snap-type="x mandatory"
+                              link id="row" href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" width="100%" flex-shrink=0 scroll-snap-align="start" box-sizing="border-box" display="flex" align-items="center" gap=10 testId=`row-${r.key}`
+                                SessionIcon(icon=r.icon, tile=r.tile, size=30)
+                                column flex=1 min-width=0
+                                  row gap=4 align-items="baseline" min-width=0
+                                    text r.title font-weight=600 flex-shrink=0 testId=`title-${r.key}`
+                                    text r.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId=`cwd-${r.key}`
+                                  if r.detail != ""
+                                    text r.detail font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId=`detail-${r.key}`
+                                if r.chip != ""
+                                  Badge(label=r.chip, tint=none)
+                                text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
+                                image "symbol:forward-chevron"
+                              button id=`rename-${r.key}` press=askRename(r.key, r.title) aria-label="Rename" accent-color="-exact-system-indigo" flex-shrink=0 scroll-snap-align="start" testId=`swipe-rename-${r.key}`
+                                image "symbol:pencil"
+                                text "Rename"
+                              button id=`close-${r.key}` press=askClose(r.key, r.title) destructive=true aria-label="Close" flex-shrink=0 scroll-snap-align="start" testId=`swipe-close-${r.key}`
+                                image "symbol:close"
+                                text "Close"
+            if desktop
+              row align-items="center" gap=2 padding="4px 8px" flex-shrink=0 testId="side-footer"
+                button press=openSettings aria-label="Settings" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-settings"
+                  image "symbol:settings" color="-exact-secondary-label" width=16 height=16
+                column flex=1
+                button popovertarget="filter-menu" aria-label=(filtering ? "Filters On" : "Filter") appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-filter"
+                  image (filtering ? "symbol:icon.filter-on" : "symbol:filter") color="-exact-secondary-label" width=16 height=16
+                button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" disabled=(home.hosts.length == 0) testId="open-overview"
+                  image "symbol:layers" color="-exact-secondary-label" width=16 height=16
+                button popovertarget="home-menu" aria-label="More" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="home-more"
+                  image "symbol:more" color="-exact-secondary-label" width=16 height=16
+            else
+              footer display="flex" align-items="center" gap=16 padding="8px 16px"
+                button press=openSettings aria-label="Settings" buttonStyle="bordered" testId="open-settings"
+                  image "symbol:settings"
+                column flex=1
+                button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching testId="toggle-search"
+                  image "symbol:search"
+                button popovertarget="filter-menu" aria-label=(filtering ? "Filters On" : "Filter") testId="open-filter"
+                  image (filtering ? "symbol:icon.filter-on" : "symbol:filter")
+                button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher"
+                  image "symbol:layers"
         if e.name == "terminal"
           column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color=term.background drop=termDropped testId="route-terminal"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
+              if desktop and not lay.sidebarShown
+                button press=runCommand("layout.toggle", "sidebar") aria-label="Show Sidebar" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-show-sidebar"
+                  image "symbol:icon.sidebar" color="-exact-label"
               button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
                 image "symbol:back" color="-exact-label"
               SessionIcon(icon=term.icon, tile=term.tile, size=26)
@@ -3249,6 +3387,9 @@ component Regina
           image "symbol:settings"
           text "Host Settings"
       column id="row-menu" popover="auto" role="menu" aria-label=aimedTitle
+        button press=openTerminal(aimed) popovertarget="row-menu" popovertargetaction="hide" testId="row-menu-open"
+          image "symbol:open-app"
+          text "Open"
         button press=askRename(aimed, aimedTitle) popovertarget="row-menu" popovertargetaction="hide" testId="row-menu-rename"
           image "symbol:pencil"
           text "Rename"
@@ -3260,9 +3401,19 @@ component Regina
         button press=wsDo("tab.new", wsHost, wsSpace, "", "") popovertarget="space-menu" popovertargetaction="hide" testId="smenu-new-tab"
           image "symbol:add"
           text "New Tab"
-        button press=askWsRename popovertarget="space-menu" popovertargetaction="hide" testId="smenu-rename"
+        button press=askWsRename popovertarget="space-menu" popovertargetaction="hide" aria-keyshortcuts="Shift+F2" testId="smenu-rename"
           image "symbol:pencil"
-          text "Rename Space"
+          text "Rename" flex=1
+          if desktop
+            text "Shift+F2" font-size=11.5 color="-exact-tertiary-label"
+        // The old app's worktree items ran `git worktree` on the space's machine; this app's core API has no way to run a command there yet.
+        button press=buzz disabled=true aria-label="New Worktree, not available yet: the core has no command to run git on a machine" title="Not available yet: the core has no command to run git on a machine" testId="smenu-new-worktree"
+          image "symbol:icon.branch"
+          text "New Worktree"
+        button press=buzz disabled=true aria-label="Open Worktree, not available yet: the core has no command to run git on a machine" title="Not available yet: the core has no command to run git on a machine" testId="smenu-open-worktree"
+          image "symbol:icon.branch"
+          text "Open Worktree"
+        hr
         button press=wsDo("space.move", wsHost, wsSpace, "", wsArg) popovertarget="space-menu" popovertargetaction="hide" disabled=(not wsCanUp) testId="smenu-up"
           image "symbol:icon.key-up"
           text "Move Up"
@@ -3271,7 +3422,7 @@ component Regina
           text "Move Down"
         button press=askWsClose destructive=true popovertarget="space-menu" popovertargetaction="hide" testId="smenu-close"
           image "symbol:close"
-          text "Close Space"
+          text "Close"
       column id="tab-menu" popover="auto" role="menu" aria-label=wsName
         if wsTab != ""
           button press=askWsRename popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-rename"
@@ -3634,3 +3785,16 @@ component PairingSummary
         section
           button press=confirm disabled=pairing testId=`${prefix}-confirm`
             text "Pair"
+
+// A program's logo as the old app drew it (programs.json: claude and codex are their own coloured pictures, gemini a white
+// glyph on its violet tile, any other program the generic agent glyph on the dark tile); the files are 0.1.27's, byte for byte.
+component AgentGlyph
+  props
+    app: string
+    size: number
+  view
+    if app == "claude" or app == "codex"
+      image `assets/icons/agents/${app}.svg` alt="" aria-hidden=true width=size height=size object-fit="contain" flex-shrink=0
+    else
+      view width=size height=size border-radius=(size * 0.26) background-color=(app == "gemini" ? "#8e75b2" : "#1c1d21") display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+        image (app == "gemini" ? "assets/icons/agents/gemini.svg" : "assets/icons/agents/agent.svg") alt="" color=(app == "gemini" ? "#ffffff" : "#d6d8db") width=(size * 0.7) height=(size * 0.7) object-fit="contain"

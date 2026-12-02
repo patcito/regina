@@ -66,7 +66,7 @@ icon="$APP_DIR/assets/icon.png"
 [ -f "$icon" ] || die "no app icon at $icon"
 exact_cmd=(bun --no-env-file regina/exact.mjs linux --json)
 
-members=(bin/regina-linux bin/libregina_gpu.so bin/regina bin/regina-app bin/assets/regina-logo.svg "share/applications/$APP_ID.desktop"
+members=(bin/regina-linux bin/libregina_gpu.so bin/regina bin/regina-app bin/assets/regina-logo.svg bin/assets/icons/agents/claude.svg bin/assets/icons/agents/codex.svg "share/applications/$APP_ID.desktop"
   "share/icons/hicolor/1024x1024/apps/$APP_ID.png" install.sh PKGBUILD README.txt)
 
 if [ "$DRY_RUN" = 1 ]; then

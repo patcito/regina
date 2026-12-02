@@ -209,6 +209,40 @@ fn app_icon(app: AppKind) -> String {
     format!("symbol:icon.app-{}", app.id())
 }
 
+/// The six strong hues the old desktop app drew its space avatars in, one per space.
+const SPACE_TINTS: [&str; 6] = ["#22a99a", "#e3814f", "#5b8def", "#8b7cf6", "#3fae6a", "#d9649a"];
+
+/// A space's avatar colour: stable for its key (FNV-1a over its bytes), so it keeps its colour across runs.
+fn space_tint(key: &str) -> &'static str {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in key.bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    SPACE_TINTS[(h as usize) % SPACE_TINTS.len()]
+}
+
+/// The avatar's letter: the name's first character upper-cased, or a leading emoji whole.
+fn space_letter(name: &str) -> String {
+    let mut chars = name.trim().chars();
+    let Some(first) = chars.next() else { return "?".into() };
+    if (first as u32) >= 0x1F000 || ('\u{2600}'..='\u{27BF}').contains(&first) {
+        let mut out = first.to_string();
+        if let Some(next) = chars.next().filter(|c| *c == '\u{FE0F}') {
+            out.push(next);
+        }
+        return out;
+    }
+    first.to_uppercase().collect()
+}
+
+/// The grey text after a space's name: the machine it runs on, then the folder its first terminal is in
+/// when that says more than the name does.
+fn space_note(name: &str, machine: &str, cwd: &str) -> String {
+    let folder = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let folder = if folder.is_empty() || folder == "~" || folder.eq_ignore_ascii_case(name.trim()) { "" } else { folder };
+    [machine, folder].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ")
+}
+
 fn chip(status: Status) -> String {
     match status {
         Status::Idle => String::new(),
@@ -711,6 +745,9 @@ impl Regina {
                                 .workspaces
                                 .into_iter()
                                 .map(|w| Section {
+                                    letter: space_letter(&w.name),
+                                    tint: space_tint(&w.key).into(),
+                                    note: space_note(&w.name, &w.machine, w.rows.first().map(|r| r.cwd.as_str()).unwrap_or("")),
                                     key: w.key,
                                     name: w.name,
                                     collapsed: w.collapsed,
@@ -2091,6 +2128,28 @@ fn decode_base64(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_space_avatar_has_a_stable_colour_a_letter_and_a_note_that_adds_to_its_name() {
+        // One of the old app's six hues, the same every time for one key, and not one hue for every key.
+        let tint = super::space_tint("demostudio~storefront");
+        assert_eq!(tint, super::space_tint("demostudio~storefront"));
+        assert!(super::SPACE_TINTS.contains(&tint));
+        let tints: std::collections::HashSet<_> = (0..24).map(|i| super::space_tint(&format!("h~space-{i}"))).collect();
+        assert!(tints.len() >= 4, "{tints:?}");
+        // The letter is the name's first character upper-cased; an emoji stays whole.
+        assert_eq!(super::space_letter("ft-claude"), "F");
+        assert_eq!(super::space_letter("  work"), "W");
+        assert_eq!(super::space_letter("\u{1F680} launch"), "\u{1F680}");
+        assert_eq!(super::space_letter(""), "?");
+        // The note: the folder when it says more than the name, the machine first when there is one.
+        assert_eq!(super::space_note("FT Claude", "", "/home/pe/leverage-executor"), "leverage-executor");
+        assert_eq!(super::space_note("leverage-executor", "", "/home/pe/leverage-executor/"), "");
+        assert_eq!(super::space_note("api", "vps", "/srv/api"), "vps");
+        assert_eq!(super::space_note("web", "vps", "/srv/site"), "vps \u{b7} site");
+        assert_eq!(super::space_note("web", "", "~"), "");
+        assert_eq!(super::space_note("web", "", ""), "");
+    }
+
     #[test]
     fn a_link_a_terminal_printed_opens_as_a_url_or_a_file_that_exists() {
         let dir = std::env::temp_dir().join(format!("regina-links-{}", std::process::id()));

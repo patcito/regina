@@ -8,6 +8,7 @@
 epoch "2027-01-15T10:00:00Z"
 
 test "a fresh install asks to pair, and Demo Mode fills it"
+  stored layout "phone"
   clock +1000
   clock data
   expect tree has "empty-connect"
@@ -67,6 +68,7 @@ test "the connect sheet opens from the empty state, the More menu and Settings â
   expect tree has "route-scan"
 
 test "home groups sessions by workspace, with icons, chips and ages"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock +1000
@@ -84,6 +86,7 @@ test "home groups sessions by workspace, with icons, chips and ages"
   expect tree has "section-demostudio~design-system"
 
 test "sections fold, and the fold is kept"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock +1000
@@ -103,6 +106,7 @@ test "sections fold, and the fold is kept"
   expect tree has "row-demostudio~1"
 
 test "search and filters narrow the list, and say when nothing matches"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock +1000
@@ -150,6 +154,7 @@ test "status changes over time and raise one notification each"
   expect state home.alertUrl == "/terminal/demostudio~6"
 
 test "the host menu puts another host first, and remembers it"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock +1000
@@ -166,6 +171,7 @@ test "the host menu puts another host first, and remembers it"
   expect text "host-name" == "MacBook Air"
 
 test "manual pairing validates each field, then connects the host"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock data
@@ -347,7 +353,7 @@ test "the layout setting picks the phone or the desktop interface"
   stored demoMode true
   clock +1000
   clock data
-  tap "row-demoair~2"
+  tap "space-demoair~marketing-site"
   clock settle
   clock +1000
   clock data
@@ -376,6 +382,7 @@ test "the layout setting picks the phone or the desktop interface"
   expect tree has "key-keyboard"
 
 test "a row swipes to rename and to close"
+  stored layout "phone"
   stored demoMode true
   stored confirmClose false
   clock +1000
@@ -395,6 +402,7 @@ test "a row swipes to rename and to close"
   expect tree missing "row-demostudio~3"
 
 test "the switcher shows every terminal, switches host and closes a card"
+  stored layout "phone"
   stored demoMode true
   clock +1000
   clock +1000
@@ -576,6 +584,7 @@ test "about names the version and the licenses"
   expect tree has "route-page-licenses"
 
 test "an rgn pair code opens, names its host and connects"
+  stored layout "phone"
   stored demoMode true
   at "/pair?v=1&n=Studio%20Mini&id=c0ffee&q=mini.local%3A4433&q=10.0.0.9%3A4433&t=mini.local%3A4434&pin=5c1b7f0e2a9d4c3b8e6f1a0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a392817060&tok=core-quic-auth-token-0123456789&later=1"
   clock data
@@ -709,7 +718,7 @@ test "Ctrl+=, Ctrl+- and Ctrl+0 zoom the terminal font"
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -751,7 +760,7 @@ test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -793,7 +802,7 @@ test "F2 renames the open tab, Shift+F2 its space, and Ctrl+Shift+N makes a spac
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -833,7 +842,9 @@ test "a section's menu moves and closes its space"
   clock data
   clock +1000
   clock data
+  tap "section-demostudio~storefront" hover
   expect tree has "space-more-demostudio~storefront"
+  tap "section-demostudio~storefront" hover
   tap "space-more-demostudio~storefront"
   clock settle
   expect tree has "smenu-new-tab"
@@ -842,6 +853,7 @@ test "a section's menu moves and closes its space"
   clock settle
   clock +1000
   clock data
+  tap "section-demostudio~storefront" hover
   tap "space-more-demostudio~storefront"
   clock settle
   expect enabled "smenu-up"
@@ -873,7 +885,7 @@ test "Ctrl+Shift+O and Ctrl+Shift+E split the open tab, Alt+h and Alt+l move bet
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -931,7 +943,7 @@ test "dragging the border between two panes moves it and the panes follow"
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -960,7 +972,7 @@ test "Ctrl+Shift+F opens find over the terminal, which counts the matches, steps
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1040,7 +1052,7 @@ test "a pane's title bar names it, Rename Pane changes the name and an empty nam
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1085,7 +1097,7 @@ test "a secondary click on a terminal opens its menu, whose Find opens the bar a
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1271,7 +1283,7 @@ test "a pane floats into a window over the tab, is minimized to the strip, resto
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1315,7 +1327,7 @@ test "Ctrl+Shift+A opens the tab overview, whose cards are the tabs of every spa
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1350,7 +1362,7 @@ test "a tab rests under the pointer for 400 ms and its picture shows under the t
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1541,6 +1553,7 @@ test "a space is made on one of the host's machines, and its terminal says where
   clock data
   clock +1000
   clock data
+  tap "host-demostudio" hover
   tap "host-more-demostudio"
   clock settle
   clock +1000
@@ -1566,6 +1579,7 @@ test "the phone layout has no New Space on Machine"
   clock data
   clock +1000
   clock data
+  tap "host-demostudio" hover
   tap "host-more-demostudio"
   clock settle
   expect tree has "hmenu-new"
@@ -1577,7 +1591,7 @@ test "a tab is put away from its menu, leaves the tab bar and the Tab walk, and 
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1624,7 +1638,7 @@ test "Alt+Down and Alt+Up show the next and the previous agent in the sidebar's 
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1702,7 +1716,7 @@ test "the desktop layout has no photo or file picker (it drops and pastes)"
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1716,7 +1730,7 @@ test "Download File asks for a path, and Ctrl+V and a file dropped on the termin
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1746,7 +1760,7 @@ test "Ctrl+Shift+B hides the sidebar of the shown layout and a second one brings
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
@@ -1811,3 +1825,50 @@ test "Themes lists the theme files of the app's folder, and a light and a dark t
   expect state themeDark == "nord"
   type "set-theme-dark" ""
   expect state themeDark == ""
+
+// The desktop sidebar: Spaces under each machine, over the Agents panel (0.1.27's).
+test "the desktop sidebar lists a slim row per space under its machine, and the agents by status"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "host-name" == "Regina"
+  expect tree has "side-header"
+  expect tree has "host-demostudio"
+  expect tree has "space-demostudio~storefront"
+  expect tree has "space-demoair~marketing-site"
+  expect text "section-name-demostudio~storefront" == "storefront"
+  expect tree has "agents-panel"
+  expect tree has "agents-group-blocked"
+  expect tree has "agents-group-done"
+  expect tree has "agents-group-running"
+  expect tree has "agent-demostudio~2"
+  // A space opens its first terminal; an agent opens its own.
+  tap "space-demostudio~storefront"
+  clock settle
+  expect state termKey == "demostudio~1"
+  back
+  clock settle
+  tap "agent-demostudio~2"
+  clock settle
+  expect state termKey == "demostudio~2"
+
+test "a machine folds, and its space has a right-click menu with Rename, the worktree items (not available yet) and Close"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "host-fold-demostudio"
+  clock settle
+  expect tree missing "space-demostudio~storefront"
+  tap "host-fold-demostudio"
+  clock settle
+  expect tree has "space-demostudio~storefront"
+  tap "space-demostudio~storefront" contextmenu
+  clock settle
+  expect tree has "smenu-rename"
+  expect disabled "smenu-new-worktree"
+  expect disabled "smenu-open-worktree"
+  expect tree has "smenu-close"
