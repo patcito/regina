@@ -728,6 +728,10 @@ component Regina
   state wsSpace = ""
   state wsTab = ""
   state wsKey = ""
+  // The element that holds the keyboard focus (its id, "" for one without), and a counter the clicks that
+  // leave the focus on a sidebar row or a tab raise: both bring it back to the terminal.
+  state focusId = ""
+  state focusTick = 0
   state wsName = ""
   state wsRaw = ""
   // The pane of the open tab that has the keyboard ("" or not in the tab: the route's terminal), and the
@@ -895,6 +899,10 @@ component Regina
   derive settingsDepth = stack(nav).length - stack(nav).filter(e => not isSettingsRoute(e.name)).length
   derive onPalette = top(nav).name == "palette"
   derive onKeys = top(nav).name == "keys"
+  // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
+  // A terminal is open and the keyboard is on its canvas or on nothing (Exact gives those no Ctrl chord).
+  derive canvasKeys = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "term-canvas" or focusId == "none")
+  derive typeToFocus = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn")
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
@@ -1018,8 +1026,11 @@ component Regina
 
   // A desktop window has a hardware keyboard: a terminal that opens takes the keys at once, without
   // a click (the route's own focus lands on its heading, so this waits for it).
-  task focusTerm when termKey != "" and desktop key=termKey
-    after(300, focusTermInput)
+  // It is also given back when the terminal's connection comes up (the field is disabled until then, so the
+  // focus the first try asked for could not land), when the route returns to the terminal, and after a click
+  // on a sidebar row or a tab (the click leaves the focus on the row: typing went nowhere).
+  task focusTerm when desktop and termKey != "" and top(nav).name == "terminal" and term.connected key=`${termKey}|${top(nav).id}|${focusTick}`
+    after(120, focusTermInput)
   action focusTermInput
     focus("term-input")
 
@@ -1143,9 +1154,22 @@ component Regina
 
   // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
   // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
-  // other key goes on to the terminal as it always did. The clipboard chords of the terminal
+  // other key goes on to the terminal as it always did. A key taken here stops there: the terminal's
+  // own field never hears it too (a bound Ctrl+Right sent its `send:` text AND the arrow itself). The clipboard chords of the terminal
   // (Ctrl+Shift+C/V, Ctrl+Insert, Shift+Insert) stay with the terminal's own handler, which also
   // knows a host's paste event.
+  action focusSeen(e: FocusEvent)
+    focusId = e.target == "" ? "other" : e.target
+    // The canvas has no use for the keyboard on a desktop: Exact hands it no Ctrl chord at all (the hidden
+    // field below hears them), so a focus that lands on it (a new terminal's canvas mounting) goes back.
+    if desktop and e.target == "term-canvas"
+      focusTick = focusTick + 1
+  // Focus left for nothing (a removed element, a closed popover): the keys have no element.
+  action focusGone(e: FocusEvent)
+    focusId = match e.relatedTarget { case some(r) => focusId, case none => "none" }
+  // A click that ends on a sidebar row or a tab: the terminal takes the keyboard back (the task above).
+  action sideUp
+    focusTick = focusTick + 1
   action shortcut(k: string, e: KeyboardEvent)
     let c = desktop and not e.isComposing ? chordOf(k, e) : ""
     let th = termBinds.filter(b => termKey != "" and not onOverview and b.chord == c)
@@ -1155,19 +1179,38 @@ component Regina
     let gk = gh.map(b => b.kind).join("")
     if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
       preventDefault()
+      stopPropagation()
       closeDialog()
     else if onOverview and not e.isComposing and (k == "Escape" or k == "Enter" or k == "ArrowLeft" or k == "ArrowRight" or k == "ArrowUp" or k == "ArrowDown" or k == "Tab" or k == "Home" or k == "End")
       preventDefault()
+      stopPropagation()
       overviewKey(k)
     else if c != "" and tk == "send"
       preventDefault()
+      stopPropagation()
       send termSent = terminalSend(termKey, th.map(b => b.text).join(""))
     else if c != "" and not e.repeat and tk == "command" and tc != "terminal.copy" and tc != "terminal.paste"
       preventDefault()
+      stopPropagation()
       runCommand(tc, th.map(b => b.arg).join(""))
     else if c != "" and not e.repeat and tk == "" and gk == "command"
       preventDefault()
+      stopPropagation()
       runCommand(gh.map(b => b.command).join(""), gh.map(b => b.arg).join(""))
+    else if typeToFocus and not e.isComposing and (k == " " or (k.length == 1 and not e.ctrlKey and not e.altKey and not e.metaKey) or ((e.ctrlKey or e.altKey) and not e.metaKey and k != "Tab" and k != "Control" and k != "Alt" and k != "Shift" and k != "Dead" and k != "Process" and k != "Unidentified" and k != "Meta"))
+      // The keyboard is on a sidebar row or a tab (a click or Tab put it there) and a key that is not the
+      // app's arrives: it is the terminal's, so the terminal takes the focus and hears the key.
+      preventDefault()
+      stopPropagation()
+      focusTick = focusTick + 1
+      send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
+    else if canvasKeys and e.ctrlKey and not e.metaKey and not e.isComposing and k != "Control" and k != "Tab" and k != "Shift" and k != "Alt" and k != "Meta" and k != "Dead" and k != "Process" and k != "Unidentified"
+      // Exact gives a canvas no Ctrl chord (a browser's rule: a Control chord is a shortcut for the focus's
+      // `key` handlers). With the keyboard on the terminal's canvas, or on nothing, Ctrl+W, Ctrl+A, Ctrl+E ...
+      // reach only this capture: they are sent from here, as the field below sends them when it has the focus.
+      preventDefault()
+      stopPropagation()
+      send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
   action runCommand(name: string, arg: string)
     if name == "app.palette"
       if onPalette
@@ -2087,10 +2130,12 @@ component Regina
     // any chord) go to the terminal as keys; text goes through the field. A
     // dead key and an input method's key ("Dead", "Process") start text the
     // field composes: taking them would break accents and input methods.
+    // A modifier's own keydown is never sent: the session would hold it for good (nothing here hears its
+    // keyup), and every key after would be Ctrl+key or Alt+key. Each key carries its modifiers itself.
     // Ctrl+V and Ctrl+Shift+V paste through the host's own paste event on Windows, Android and
     // macOS (Exact's Linux host has no clipboard: the data crate pastes there).
     let hostPaste = (e.ctrlKey or e.metaKey) and not e.altKey and (k == "v" or k == "V") and page.platform != "linux"
-    if not hostPaste and not e.isComposing and k != "Dead" and k != "Process" and (e.ctrlKey or e.altKey or e.metaKey or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
+    if not hostPaste and not e.isComposing and k != "Dead" and k != "Process" and k != "Control" and k != "Alt" and k != "Meta" and k != "Shift" and k != "AltGraph" and (e.ctrlKey or e.altKey or e.metaKey or (desktop and k.length == 1) or (k.length > 1 and k != "Unidentified" and k != "Shift" and k != "Control" and k != "Alt" and k != "Meta"))
       preventDefault()
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
   action submitted
@@ -2297,7 +2342,7 @@ component Regina
     send cleared = clearLogs()
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut resize=windowSized testId="app" width="100%" height="100%"
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%"
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? (desktop ? sideSplit : "split") : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
@@ -2347,7 +2392,7 @@ component Regina
                 button press=runCommand("layout.toggle", "sidebar") aria-label="Hide Sidebar" appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-sidebar"
                   image "symbol:icon.sidebar" color="-exact-secondary-label" width=15 height=15
               if searching
-                input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" margin="0 8px 4px" width="calc(100% - 16px)"
+                input id="search-input" type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" margin="0 8px 4px" width="calc(100% - 16px)"
             else
               header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
                 button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill"
@@ -2356,7 +2401,7 @@ component Regina
                 button popovertarget="home-menu" aria-label="More" testId="home-more"
                   image "symbol:more"
                 if searching
-                  input type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
+                  input id="search-input" type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
             if desktop and appupd.available and updateDismissed != appupd.version
               row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="update-banner"
                 image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
@@ -2519,7 +2564,7 @@ component Regina
                         if not s.collapsed
                           for r in s.rows key=r.key
                             scroll swipeContent="row" swipeTrailing=`rename-${r.key} close-${r.key}` display="flex" padding-right=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" scroll-snap-type="x mandatory"
-                              link id="row" href=path("terminal", r.key) contextmenu=aim(r.key, r.title) contextPopover="row-menu" width="100%" flex-shrink=0 scroll-snap-align="start" box-sizing="border-box" display="flex" align-items="center" gap=10 testId=`row-${r.key}`
+                              link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" width="100%" flex-shrink=0 scroll-snap-align="start" box-sizing="border-box" display="flex" align-items="center" gap=10 testId=`row-${r.key}`
                                 SessionIcon(icon=r.icon, tile=r.tile, size=30)
                                 column flex=1 min-width=0
                                   row gap=4 align-items="baseline" min-width=0
@@ -2584,7 +2629,7 @@ component Regina
                 scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center"
                     for t in term.tabs.filter(t => not t.settled) key=t.key
-                      button role="tab" aria-selected=t.active press=showKey(t.key) hover=tabHover(t.key) pointermove=tabMove(t.key) draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
+                      button id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp hover=tabHover(t.key) pointermove=tabMove(t.key) draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
                         text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
                 button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
                   image "symbol:add" color="-exact-secondary-label"
