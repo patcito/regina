@@ -1858,6 +1858,7 @@ impl AppCore {
             note_seq: self.note_seq,
             ..Default::default()
         };
+        let configs = self.all_configs();
         for h in self.ordered_hosts(&active) {
             if !q.host.is_empty() && q.host != h.id {
                 continue;
@@ -1877,6 +1878,13 @@ impl AppCore {
             // crosses documents, so a space is placed among its machine's own.
             let doc = self.backend().layout(&h.id).filter(|l| l.loaded).map(|l| l.doc);
             for w in self.backend().workspaces(&h.id) {
+                // A space on a machine the app also reaches as a host of its own is that host's: it is listed
+                // there, from its own core, and not a second time here (the old app's import makes a host of
+                // every machine the old core reached, while this core still places spaces on them).
+                let on = doc.as_ref().and_then(|d| d.space(&w.id)).and_then(|s| s.machine()).unwrap_or_default();
+                if machine_is_another_host(on, &h.id, &configs) {
+                    continue;
+                }
                 let wkey = format!("{}{}{}", h.id, crate::model::KEY_SEP, w.id);
                 let all_rows: Vec<SessionRow> = w.terminals.iter().map(|t| self.row(&h, &w.name, t, clock)).collect();
                 view.total += all_rows.len();
@@ -2687,6 +2695,14 @@ fn bytes(n: u64) -> String {
     }
 }
 
+/// Whether `machine` (a space's machine in `host`'s document, "" for the host core's own) is another host the app
+/// lists: one named so, or reached at that address. The old app's import names each host after the old core's
+/// machine (`legacy::plan`), so the name is what the two share; a machine name is matched as written.
+fn machine_is_another_host(machine: &str, host: &str, configs: &[HostConfig]) -> bool {
+    let machine = machine.trim();
+    !machine.is_empty() && configs.iter().any(|c| c.id != host && (c.name.trim() == machine || c.address.trim() == machine))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2858,6 +2874,45 @@ mod tests {
         let section = block.workspaces.iter().find(|w| w.space == plain.id).expect("its section");
         assert_eq!((section.machine.as_str(), section.pos, section.can_down), ("", own.len() + 1, false));
         assert!(section.can_up, "after the host's own spaces");
+    }
+
+    #[test]
+    fn a_space_on_a_machine_that_is_also_a_host_is_listed_only_under_that_host() {
+        // Pat's sidebar (v0.1.35): the old app's import made a host of every machine its core reached
+        // ("100.64.0.3"), and this computer's core still placed spaces on them, so each such space showed under
+        // its machine's host and again under "This computer", noted "100.64.0.3 · ...".
+        let mut a = demo_app();
+        a.workspace_op("space.new_on", "demostudio", "100.64.0.3", "", "FT Claude ftcl").unwrap();
+        a.workspace_op("space.new_on", "demostudio", "buildbox", "", "build").unwrap();
+        a.tick(9_000.0);
+        let spaces = a.spaces("demostudio");
+        let remote = spaces.iter().find(|s| s.name == "FT Claude ftcl").expect("made").id.clone();
+        let build = spaces.iter().find(|s| s.name == "build").expect("made").id.clone();
+        let names = |a: &AppCore| -> Vec<String> {
+            let view = a.home(&HomeQuery::default());
+            let block = view.hosts.iter().find(|h| h.id == "demostudio").expect("the demo host");
+            block.workspaces.iter().map(|w| w.space.clone()).collect()
+        };
+        // No host of that name: the space is this host's, as before.
+        assert!(names(&a).contains(&remote) && names(&a).contains(&build));
+        let total = a.home(&HomeQuery::default()).total;
+        // The machine is paired as a host of its own (by name, as the import names it): listed there only.
+        a.hosts.push(HostConfig { id: "h-remote".into(), name: "100.64.0.3".into(), address: "100.64.0.3".into(), port: 4433, ..Default::default() });
+        let listed = names(&a);
+        assert!(!listed.contains(&remote), "not a second time under the host whose core places it");
+        assert!(listed.contains(&build), "a machine that is no host stays");
+        let view = a.home(&HomeQuery::default());
+        assert!(view.hosts.iter().any(|h| h.id == "h-remote"), "its own host is listed");
+        assert!(view.total < total, "its terminals are not counted twice");
+        // A host reached at that address under another name is the same machine.
+        a.hosts.last_mut().unwrap().name = "Laptop Infra".into();
+        assert!(!names(&a).contains(&remote));
+        // Matched as written: "Buildbox" is not the machine "buildbox".
+        a.hosts.last_mut().unwrap().name = "Buildbox".into();
+        a.hosts.last_mut().unwrap().address = "10.9.9.9".into();
+        assert!(names(&a).contains(&remote) && names(&a).contains(&build));
+        assert!(!super::machine_is_another_host("", "demostudio", &a.all_configs()), "the host core's own spaces stay");
+        assert!(!super::machine_is_another_host("Studio", "demostudio", &a.all_configs()), "a host is never another host to itself");
     }
 
     #[test]

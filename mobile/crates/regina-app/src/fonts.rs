@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The families the app always offers: the bundled one first.
-pub const BASE: &[&str] = &["System Mono", "JetBrains Mono"];
+/// The families the app always offers: the bundled ones (JetBrains Mono first, and Geist Mono, which 0.1.27 shipped).
+pub const BASE: &[&str] = &["System Mono", "JetBrains Mono", "Geist Mono"];
 
 /// What `fc-list :spacing=mono family` printed, as family names (the first name of each line), sorted, once each.
 pub fn parse_list(out: &str) -> Vec<String> {

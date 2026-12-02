@@ -423,7 +423,7 @@ impl Glyphs {
         }
         let m = self.metrics;
         let variable = face.font.variations().len() > 0;
-        let weight = if key.bold { 700.0 } else { 400.0 };
+        let weight = if key.bold { crate::fonts::WEIGHT_BOLD } else { crate::fonts::WEIGHT };
         let mut scaler = self
             .scale
             .builder(face.font)

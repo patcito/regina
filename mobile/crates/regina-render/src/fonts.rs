@@ -11,6 +11,16 @@ static MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Variabl
 static MONO_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Italic-Variable.ttf");
 /// The Nerd Font symbols the desktop draws prompts with (MIT).
 static SYMBOLS: &[u8] = include_bytes!("../../../assets/fonts/SymbolsNerdFont-Regular.ttf");
+/// Geist Mono, the other monospace 0.1.27's desktop shipped (OFL-1.1, OFL-Geist.txt beside it): a person whose
+/// settings name it gets it without installing it, as they did there.
+static GEIST_MONO: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf");
+static GEIST_MONO_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Italic-Variable.ttf");
+
+/// The terminal's text weight and its bold weight: 0.1.27's desktop defaults (`font_weight` 500, Medium;
+/// `font_weight_bold` 700), on a variable face's `wght` axis.
+pub const WEIGHT: f32 = 500.0;
+/// See [`WEIGHT`].
+pub const WEIGHT_BOLD: f32 = 700.0;
 
 /// Where phones and this build machine keep the fonts for what the bundled
 /// ones lack, in the order tried. Missing files are skipped.
@@ -141,6 +151,12 @@ impl Fonts {
     }
 
     fn build_family(family: &str) -> Option<Fonts> {
+        if family.eq_ignore_ascii_case("Geist Mono") {
+            let shared = Self::shared();
+            let mono = Face::new(GEIST_MONO, 0)?;
+            let italic = Face::new(GEIST_MONO_ITALIC, 0).unwrap_or(mono);
+            return Some(Fonts { mono, italic, symbols: shared.symbols, fallbacks: shared.fallbacks.clone() });
+        }
         let found = crate::system_fonts::find(family)?;
         let face = |path: &std::path::Path| -> Option<Face> {
             let data: &'static [u8] = Box::leak(std::fs::read(path).ok()?.into_boxed_slice());
@@ -228,6 +244,18 @@ mod tests {
         assert_eq!(f.symbols.key(), shared.symbols.key(), "the Nerd symbols stay");
         assert!(std::ptr::eq(Fonts::for_family(&name), f), "built once");
         assert!(f.mono.glyph('a').is_some());
+    }
+
+    #[test]
+    fn geist_mono_is_bundled_as_on_the_desktop() {
+        let shared = Fonts::shared();
+        let f = Fonts::for_family("Geist Mono");
+        assert_ne!(f.mono.key(), shared.mono.key(), "Geist Mono draws without being installed");
+        assert_ne!(f.italic.key(), f.mono.key(), "with its own italic");
+        assert_eq!(f.symbols.key(), shared.symbols.key(), "the Nerd symbols stay");
+        assert!(f.mono.glyph('a').is_some() && f.italic.glyph('a').is_some());
+        assert!(f.mono.font.variations().len() > 0, "variable: the weights are its wght axis");
+        assert!(std::ptr::eq(Fonts::for_family("geist mono"), Fonts::for_family("geist mono")));
     }
 
     #[test]

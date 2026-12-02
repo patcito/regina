@@ -1,0 +1,67 @@
+diff --git a/host/painted/src/presenter.rs b/host/painted/src/presenter.rs
+index 6e40cdf6..ff87c3b4 100644
+--- a/host/painted/src/presenter.rs
++++ b/host/painted/src/presenter.rs
+@@ -900,6 +900,9 @@ impl<D: DataSource> Presenter<D> {
+             || self.host.holds_uncarried()
+             || self.host.press_picture_owed()
+             || self.host.runner().canvas_owed(&|_| true)
++            // New GPU canvas inputs touch no node: without this a canvas fed by
++            // a resource (a terminal's frame) was redrawn at the next input only.
++            || self.host.runner().has_surface_updates()
+     }
+ 
+     /// Where the pointer is drawn (`None` draws none).
+diff --git a/host/painted/src/presenter/present_tests.rs b/host/painted/src/presenter/present_tests.rs
+index 1d3c6a14..19ea17d3 100644
+--- a/host/painted/src/presenter/present_tests.rs
++++ b/host/painted/src/presenter/present_tests.rs
+@@ -280,3 +280,30 @@ fn a_hold_created_while_painting_ahead_waits_for_the_serial_picture() {
+     assert!(p.panel_complete(&e));
+     assert!(p.panel_complete(&f), "settled lists admit an ahead frame");
+ }
++
++/// A GPU canvas whose argument changes and no node with it (a terminal's
++/// frame from a resource) owes a picture: the host draws on `dirty()`, and
++/// the new inputs were bound only at the next input's paint.
++#[test]
++fn a_canvas_argument_change_alone_owes_a_picture() {
++    let mut p = display_of(
++        r#"component App
++  state n = 0
++  action bump
++    n = n + 1
++  view
++    column
++      button "Bump" press=bump testId="bump"
++      canvas surface=term(n) width=40 height=40 testId="term"
++"#,
++    );
++    p.frame();
++    assert!(!p.dirty(), "nothing is owed once it has painted");
++    let id = named(&p, "bump");
++    assert_eq!(p.host.dispatch_at(id, Event::Press, 100.), None);
++    assert!(p.host.runner().has_surface_updates(), "the canvas's argument changed");
++    assert!(p.dirty(), "its new input is owed a picture");
++    p.frame();
++    assert!(!p.host.runner().has_surface_updates(), "the picture took it");
++    assert!(!p.dirty());
++}
+diff --git a/runner/src/runner.rs b/runner/src/runner.rs
+index 1b00d138..645a8c5c 100644
+--- a/runner/src/runner.rs
++++ b/runner/src/runner.rs
+@@ -1404,6 +1404,13 @@ impl<D: DataSource> Runner<D> {
+         std::mem::take(&mut self.surfaces)
+     }
+ 
++    /// Whether a commit left surface inputs the host has not taken yet: a
++    /// canvas whose arguments changed with no node touched (a GPU canvas fed
++    /// a new frame by a resource) still owes a picture.
++    pub fn has_surface_updates(&self) -> bool {
++        !self.surfaces.is_empty()
++    }
++
+     /// The commands actions emitted since the last take, and the runner's
+     /// own scroll to a fragment once its route's content has arrived.
+     pub fn take_commands(&mut self) -> Vec<Command> {

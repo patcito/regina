@@ -84,7 +84,7 @@ if group tray; then
 fi
 
 if group render; then
-  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 23 passed" -- \
+  expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 24 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --lib
   expect "regina-render: golden images" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --test golden
@@ -298,7 +298,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 282 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 283 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 21 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -381,6 +381,30 @@ if group contract; then
       "grep -E '^ *link .*href=path\(\"terminal\"' '$ROOT/mobile/regina/app.contract' | grep -v 'card-menu' | grep -v 'id=\"row\" .*pointerup=sideUp' | wc -l"
     expect "the terminal heading has the id the focus handler forwards from" 0 "term-title" -- bash -c \
       "grep -E 'typeToFocus = .*term-title' '$ROOT/mobile/regina/app.contract' && grep -E 'text term.title id=\"term-title\"' '$ROOT/mobile/regina/app.contract' >/dev/null"
+    # 0.1.27's look, byte for byte from the GPUI app's tree (8057813d~1: app/assets/fonts and
+    # app/defaults/mods/workspace-chrome/spinner.svg): Geist is the desktop's text, Geist Mono a bundled
+    # terminal font, and an Agents row that is Working turns 0.1.27's spinner once every 900 ms in nine
+    # steps (its 100 ms wake). Exact's own `progress` is one still frame on Linux (Pat, v0.1.35).
+    expect "the old app's fonts and spinner are bundled byte for byte" 0 "OK" -- bash -c \
+      "cd '$ROOT/mobile' && printf '%s\n' \
+        '5c8968eafb98a4c4f47033daf29e38e284a6f2a82eb017d171ab040fe7c4b615  regina/assets/fonts/Geist.ttf' \
+        '87c2aff9723544a9adaea19d92e42a33705c9723624801b6e0224c2206a6af0d  assets/fonts/GeistMono-Variable.ttf' \
+        '632bed258f849dec44d33b3cd2b0c8399821d530c087ed95ac7131016f7f895f  assets/fonts/GeistMono-Italic-Variable.ttf' \
+        '00130fbac061db08cc967fdf2ae1378211a591c57cfb8f9b4018ec823fefea2d  regina/assets/icons/spinner.svg' | sha256sum -c - | grep -vc ': OK\$' | grep -qx 0 && echo OK"
+    expect "the desktop's text is Geist, declared from the bundled file" 0 "Geist" -- bash -c \
+      "grep -E '^font \"Geist\" = \"assets/fonts/Geist.ttf\"' '$ROOT/mobile/regina/app.contract' && grep -qE 'testId=\"app\" .*font-family=\(desktop \? \"Geist\"' '$ROOT/mobile/regina/app.contract'"
+    expect "a Working agent row turns 0.1.27's spinner, not a still progress" 0 "workingSpin" -- bash -c \
+      "grep -E 'image \"assets/icons/spinner.svg\" .*animation=\"workingSpin 900ms steps\(9\) infinite\"' '$ROOT/mobile/regina/app.contract' && ! grep -qE 'progress aria-label=\"Working\" width=12' '$ROOT/mobile/regina/app.contract'"
+    # A GPU canvas fed a new frame by a resource is redrawn without waiting for input: Ctrl+W, Ctrl+A or a
+    # program's own output showed only at the next key (v0.1.35). The fix is Exact's (patches/exact/0003),
+    # applied by fetch-exact; its presenter test is in the patch.
+    # A terminal's session attaches when its canvas reports its size, which a canvas does when it is made: the
+    # single terminal's canvas is made again for each terminal (a desktop click replaces the route, #93, and a
+    # kept canvas left a terminal opened after launch a blank preview whose keys went nowhere).
+    expect "the terminal canvas is made again for each terminal" 0 "TerminalCanvas" -- bash -c \
+      "grep -A1 -E '^ *for k in \[termKey\] key=k$' '$ROOT/mobile/regina/app.contract' | grep -E 'TerminalCanvas\(terminalKey=k,' && ! grep -qE 'TerminalCanvas\(terminalKey=termKey' '$ROOT/mobile/regina/app.contract'"
+    expect "the canvas-redraw patch to Exact is applied" 0 "applied" -- bash -c \
+      "cd '$ROOT/mobile/regina/.vendor/exact' && git apply --check --reverse '$ROOT/mobile/patches/exact/0003-gpu-canvas-input-change-owes-a-picture.patch' && echo applied"
     # Every dialog an action opens with showModal is presented by Android's
     # painted host only when it is an alert-shaped alertdialog (or a dialog
     # whose author painted its surface); a plain dialog is refused in the
