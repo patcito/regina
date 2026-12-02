@@ -1716,7 +1716,7 @@ test "the desktop layout has no photo or file picker (it drops and pastes)"
   clock data
   clock +1000
   clock data
-  tap "row-demostudio~1"
+  tap "space-demostudio~storefront"
   clock settle
   clock +1000
   clock data
