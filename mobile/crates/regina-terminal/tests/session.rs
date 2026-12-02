@@ -791,3 +791,78 @@ fn an_animating_program_shows_each_finished_redraw() {
         assert!(!s.tick(at + Duration::from_millis(399)).frame);
     }
 }
+
+/// What one hardware key press sends the program (`code` is the scancode's
+/// name, `key` what it typed).
+fn sent_by(code: &str, key: &str, m: u16) -> Vec<u8> {
+    let mut s = session(40, 4);
+    s.key(code, key, m, KeyAction::Down, Instant::now());
+    s.link().input().to_vec()
+}
+
+/// Pat's report: Ctrl+W, Ctrl+A, Ctrl+E and the rest did nothing in a desktop
+/// terminal. Every Ctrl+letter must reach the program as the control byte a
+/// terminal sends, on the key's own scancode and, as on another layout or a
+/// host with no scancode for a synthetic key, on any other one.
+#[test]
+fn every_ctrl_letter_reaches_the_program_as_its_control_byte() {
+    for (i, l) in ('a'..='z').enumerate() {
+        let byte = vec![i as u8 + 1];
+        let own = format!("Key{}", l.to_ascii_uppercase());
+        assert_eq!(sent_by(&own, &l.to_string(), mods::CTRL), byte, "Ctrl+{l} on its own key");
+        // The scancode of another key (AZERTY's A is QWERTY's Q; wtype's every key is Digit1).
+        assert_eq!(sent_by("Digit1", &l.to_string(), mods::CTRL), byte, "Ctrl+{l} on a foreign scancode");
+        assert_eq!(sent_by("KeyQ", &l.to_string(), mods::CTRL), byte, "Ctrl+{l} on KeyQ");
+    }
+}
+
+#[test]
+fn alt_letters_send_escape_then_the_letter_on_any_scancode() {
+    for l in ['b', 'f', 'd', 'x'] {
+        let want = vec![0x1b, l as u8];
+        assert_eq!(sent_by(&format!("Key{}", l.to_ascii_uppercase()), &l.to_string(), mods::ALT), want);
+        assert_eq!(sent_by("Digit1", &l.to_string(), mods::ALT), want, "Alt+{l} on a foreign scancode");
+    }
+}
+
+#[test]
+fn plain_keys_a_space_and_the_named_keys_reach_the_program() {
+    assert_eq!(sent_by("Space", " ", 0), b" ");
+    assert_eq!(sent_by("Digit1", " ", 0), b" ", "a space on a foreign scancode is still a space");
+    assert_eq!(sent_by("KeyW", "w", 0), b"w");
+    assert_eq!(sent_by("Enter", "Enter", 0), b"\r");
+    assert_eq!(sent_by("Tab", "Tab", 0), b"\t");
+    assert_eq!(sent_by("Backspace", "Backspace", 0), b"\x7f");
+    assert_eq!(sent_by("Escape", "Escape", 0), b"\x1b");
+    assert_eq!(sent_by("ArrowLeft", "ArrowLeft", 0), b"\x1b[D");
+    assert_eq!(sent_by("ArrowRight", "ArrowRight", mods::CTRL), b"\x1b[1;5C");
+    assert_eq!(sent_by("Home", "Home", 0), b"\x1b[H");
+    assert_eq!(sent_by("Delete", "Delete", 0), b"\x1b[3~");
+}
+
+#[test]
+fn a_named_key_is_found_by_its_name_whatever_the_scancode() {
+    // wtype and remote desktops report one scancode (Digit1) for every key.
+    assert_eq!(sent_by("Digit1", "Enter", 0), b"\r");
+    assert_eq!(sent_by("Digit1", "Tab", 0), b"\t");
+    assert_eq!(sent_by("Digit1", "ArrowUp", 0), b"\x1b[A");
+    assert_eq!(sent_by("Digit1", "Backspace", 0), b"\x7f");
+    assert_eq!(sent_by("Digit1", "ArrowLeft", mods::CTRL), b"\x1b[1;5D");
+}
+
+#[test]
+fn ctrl_i_and_ctrl_m_are_tab_and_return() {
+    assert_eq!(sent_by("KeyI", "i", mods::CTRL), b"\t");
+    assert_eq!(sent_by("KeyM", "m", mods::CTRL), b"\r");
+}
+
+/// The Linux host names the space bar `Space` (winit's named key), not " ": the canvas path
+/// sends the host's names. Pat: "even the space bar does not work in the terminal".
+#[test]
+fn the_space_bar_named_space_types_a_space() {
+    assert_eq!(sent_by("Space", "Space", 0), b" ");
+    assert_eq!(sent_by("Digit4", "Space", 0), b" ", "on any scancode");
+    assert_eq!(sent_by("Space", "Space", mods::SHIFT), b" ");
+    assert_eq!(sent_by("Space", "Space", mods::CTRL), b"\0", "Ctrl+Space is NUL");
+    assert_eq!(sent_by("Space", "Space", mods::ALT), b"\x1b ");
+}

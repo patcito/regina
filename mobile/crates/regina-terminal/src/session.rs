@@ -621,6 +621,9 @@ impl<L: Link> TerminalSession<L> {
     /// `mods` are the [`msg::mods`] bits held; the accessory bar's sticky
     /// Ctrl and Alt are added and let go.
     pub fn key(&mut self, code: &str, key: &str, mods: u16, action: KeyAction, now: Instant) -> Changed {
+        // The Linux host names the space bar `Space` (winit's named key) where the DOM says " ":
+        // the encoder types nothing for a key with no text, so the space bar was dead.
+        let key = if key == "Space" || key == "Spacebar" { " " } else { key };
         // A modifier's own press only tracks what is held.
         if let Some(bit) = keys::modifier_bit(code) {
             if action == KeyAction::Up { self.held &= !bit } else { self.held |= bit }
@@ -630,7 +633,24 @@ impl<L: Link> TerminalSession<L> {
         } else {
             Changed::default()
         };
-        let ghostty = keys::key_for_code(code)
+        // The character a key typed comes before its physical position: on
+        // another layout (AZERTY, Dvorak, Colemak) Ctrl+W is the key that types
+        // `w`, whatever its scancode, and a host with no scancode for a
+        // synthetic key (wtype, a remote desktop) reports a wrong one. The
+        // keypad keeps its own keys (the Kitty protocol tells them apart).
+        let typed = Some(key)
+            .filter(|k| k.chars().count() == 1 && !code.starts_with("Numpad"))
+            .and_then(|k| k.chars().next())
+            .and_then(keys::key_for_char)
+            .map(|(k, _)| k);
+        // A named key (Enter, Tab, the arrows, F-keys) by its name too, for the
+        // same reason; a modifier's own side is its scancode's.
+        let named = Some(key)
+            .filter(|k| k.chars().count() > 1 && !code.starts_with("Numpad") && !matches!(*k, "Shift" | "Control" | "Alt" | "Meta" | "OS"))
+            .and_then(keys::key_for_name);
+        let ghostty = typed
+            .or(named)
+            .or_else(|| keys::key_for_code(code))
             .or_else(|| keys::key_for_name(key))
             .or_else(|| key.chars().next().filter(|_| key.chars().count() == 1).and_then(keys::key_for_char).map(|(k, _)| k));
         let Some(ghostty) = ghostty else {
@@ -652,7 +672,15 @@ impl<L: Link> TerminalSession<L> {
             KeyAction::Repeat => VtKeyAction::Repeat,
             KeyAction::Up => VtKeyAction::Release,
         };
-        let bytes = self.term.vt().encode_key_action(ghostty, mods, text, keys::unshifted(ghostty), vt_action);
+        let mut bytes = self.term.vt().encode_key_action(ghostty, mods, text, keys::unshifted(ghostty), vt_action);
+        // The legacy encoder sends nothing for Ctrl+I and Ctrl+M (they are Tab
+        // and Return in the Kitty protocol); a terminal sends their own bytes.
+        if bytes.is_empty() && action != KeyAction::Up && mods & msg::mods::CTRL != 0 && mods & msg::mods::SUPER == 0 {
+            let control = match key { "i" | "I" => Some(b'\t'), "m" | "M" => Some(b'\r'), _ => None };
+            if let Some(c) = control {
+                bytes = if mods & msg::mods::ALT != 0 { vec![0x1b, c] } else { vec![c] };
+            }
+        }
         let had_sticky = action != KeyAction::Up && self.sticky.mods() != 0;
         if had_sticky {
             self.sticky.used();

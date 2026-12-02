@@ -799,6 +799,55 @@ mod tests {
         }
     }
 
+    /// The DOM key a chord's key is typed as.
+    fn dom_key(key: &str, shift: bool) -> String {
+        match key {
+            "left" => "ArrowLeft".into(),
+            "right" => "ArrowRight".into(),
+            "up" => "ArrowUp".into(),
+            "down" => "ArrowDown".into(),
+            "space" => " ".into(),
+            k if k.chars().count() == 1 => if shift { k.to_uppercase() } else { k.to_string() },
+            k => {
+                let mut c = k.chars();
+                let first = c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default();
+                match k {
+                    "pageup" => "PageUp".into(),
+                    "pagedown" => "PageDown".into(),
+                    k if k.starts_with('f') && k[1..].parse::<u8>().is_ok() => k.to_uppercase(),
+                    _ => format!("{first}{}", c.collect::<String>()),
+                }
+            }
+        }
+    }
+
+    /// Pat's report: Alt+] / Alt+[ and Ctrl+Tab / Ctrl+Shift+Tab did nothing
+    /// although the palette listed them. Every key the defaults bind (the
+    /// punctuation, Tab, F-keys, paging, Alt+digits included) must be found
+    /// from the event the host delivers for it.
+    #[test]
+    fn every_default_binding_is_found_from_the_event_that_types_it() {
+        let map = Keymap::defaults();
+        let mut checked = 0;
+        for b in map.bindings.iter().filter(|b| b.section == "global" || b.section == "terminal") {
+            let c = Chord::parse(&b.chord).expect("a chord");
+            let key = dom_key(&c.key, c.shift);
+            let got = chord_of_event(&key, "", c.ctrl, c.alt, c.shift, c.cmd);
+            assert!(map.lookup(&b.section, &got).is_some_and(|f| f.chord == b.chord), "{}: the event {key:?} gives {got:?}", b.chord);
+            checked += 1;
+        }
+        assert!(checked > 40, "only {checked} bindings were examined");
+        for (key, ctrl, alt, shift, want) in [
+            ("]", false, true, false, "alt-]"),
+            ("[", false, true, false, "alt-["),
+            ("Tab", true, false, false, "ctrl-tab"),
+            ("Tab", true, false, true, "ctrl-shift-tab"),
+        ] {
+            assert_eq!(chord_of_event(key, "", ctrl, alt, shift, false), want);
+            assert!(map.lookup("global", want).is_some(), "{want} is bound");
+        }
+    }
+
     #[test]
     fn chords_read_modifiers_in_any_order_and_keep_dash_and_plus() {
         let dash = Chord::parse("ctrl--").expect("a dash key");

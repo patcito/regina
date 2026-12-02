@@ -752,6 +752,30 @@ test "Settings > Keyboard has the desktop's shortcut entries"
   expect tree has "open-palette"
   expect tree has "reset-shortcuts"
 
+// Pat: "when I click an agent and start typing it executes some random shortcut". A click on a
+// sidebar row or a tab leaves the keyboard on the row; the terminal must have it back.
+test "a click on a sidebar row or a tab gives the keyboard back to the terminal"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+  tap "tab-demostudio~2"
+  clock settle
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+  tap "tab-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+
 // Spaces and tabs: the host's herdr-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"
@@ -783,6 +807,19 @@ test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+
   clock settle
   expect state termKey == "demostudio~2"
   type "terminal-input" key "Control+Shift+Tab"
+  clock settle
+  expect state termKey == "demostudio~1"
+  // Pat: Alt+] / Alt+[ and Ctrl+PageDown / Ctrl+PageUp are listed by the palette beside Ctrl+Tab.
+  type "terminal-input" key "Alt+]"
+  clock settle
+  expect state termKey == "demostudio~2"
+  type "terminal-input" key "Alt+["
+  clock settle
+  expect state termKey == "demostudio~1"
+  type "terminal-input" key "Control+PageDown"
+  clock settle
+  expect state termKey == "demostudio~2"
+  type "terminal-input" key "Control+PageUp"
   clock settle
   expect state termKey == "demostudio~1"
   tap "tab-demostudio~3"
