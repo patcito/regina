@@ -1066,8 +1066,8 @@ What the desktop adds (all of it also harmless on a phone):
   per request, the most recently active first, at most 24 (about 2 MB each with 1000 lines of history), each at
   the size its program already has and unfocused (the core drains focused streams first): a click shows a screen
   that is already drawn, and only then resizes it to the canvas. A terminal that is not warm attaches at once at
-  the size a canvas last reported, not after its canvas reports one (the desktop keeps one canvas and swaps what it
-  draws, so a terminal opened in it used to wait for ever). An attach never queues behind other requests
+  the size a canvas last reported, not a round trip later when its canvas reports one. An attach never queues
+  behind other requests
   (`regina-client`'s port runs attaches on threads of their own and `machine.exec` on its own lane: the sidebar's
   git used to hold a click's attach for seconds on a slow machine). `REGINA_WARM=0` turns warming off, and
   `REGINA_PERF=1` prints the open path's timestamps (attach, stream, frame, the canvas's bind and render) to stderr.

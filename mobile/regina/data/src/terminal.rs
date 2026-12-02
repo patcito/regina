@@ -610,12 +610,11 @@ pub fn size(key: &str) -> Option<(u16, u16)> {
 }
 
 /// The grid size a canvas last reported, whichever terminal it showed: what a terminal opened
-/// next attaches at straight away. One window shows its terminals at one size, and the desktop
-/// keeps one canvas for them (a click swaps the terminal it draws, and the canvas, whose size did
-/// not change, tells none), so waiting for a report cost a round trip through the view on every
-/// first open, and a terminal opened in a canvas that was already there never attached. A
-/// canvas of another size says so (its size, or the frame it is given not fitting it) and the
-/// session follows.
+/// next attaches at straight away. One window shows its terminals at one size, so waiting for
+/// the new canvas's own report cost a round trip through the view (about 120 ms) on every first
+/// open, and a canvas that is kept while its terminal changes tells none at all. A canvas of
+/// another size says so (its size, or the frame it is given not fitting it) and the session
+/// follows.
 static LAST_SIZE: Mutex<Option<(u16, u16)>> = Mutex::new(None);
 
 pub fn last_size() -> Option<(u16, u16)> {

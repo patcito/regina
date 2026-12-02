@@ -766,9 +766,8 @@ fn row_keys(home: &Value) -> Vec<String> {
 
 /// Opening a terminal is a view swap, as in 0.1.27: the desktop attaches a connected host's terminals
 /// before anyone opens them, so the first frame asked for already shows the screen; and a terminal
-/// opened in a canvas that never reports a size again (the desktop keeps one canvas and swaps what it
-/// draws) attaches at the size a canvas last reported instead of waiting for ever (v0.1.35 on main:
-/// the second terminal opened stayed blank).
+/// whose canvas has not reported a size (a new canvas is a round trip away, and a kept one tells
+/// none) attaches at once at the size a canvas last reported instead of waiting for it.
 #[test]
 fn terminals_open_at_once_warm_or_at_the_last_canvas_size() {
     let _one = one_at_a_time();

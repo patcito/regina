@@ -436,7 +436,7 @@ impl Surface for Terminal {
                 && f.scroll.len == self.frame.scroll.len
                 && (f.cols, f.rows) == (self.frame.cols, self.frame.rows);
             // A frame of another grid than the last one, and not this canvas's own: the canvas shows
-            // another terminal (the desktop keeps one canvas and swaps what it draws), which has not
+            // another terminal (a canvas kept while the terminal it draws changes), which has not
             // heard this canvas's size. It is told again below.
             let grid = (f.cols, f.rows);
             misfit = grid != (self.frame.cols, self.frame.rows)
@@ -1101,9 +1101,9 @@ mod tests {
         .unwrap();
     }
 
-    /// The desktop keeps one canvas and swaps the terminal it draws: a terminal opened in it has not
-    /// heard its size, and the canvas, whose own size did not change, used to tell none, so that
-    /// terminal never attached (it waited for a size). A frame of another grid than the canvas's is
+    /// A canvas kept while the terminal it draws changes (#93 kept one for every terminal): the
+    /// terminal opened in it has not heard its size, and the canvas, whose own size did not change,
+    /// told none, so that terminal waited for a size. A frame of another grid than the canvas's is
     /// answered with the size again, once; the canvas's own grid is not, and a pinch is not.
     #[test]
     fn a_reused_canvas_tells_its_size_to_a_terminal_of_another_grid() {
