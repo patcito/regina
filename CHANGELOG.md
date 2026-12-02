@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.35] - 2026-12-02
+
+### Fixed
+- **Typing in a desktop terminal.** The space bar, every Ctrl and Alt chord (Ctrl+W, Ctrl+A and the rest) now reach the program, and the terminal takes focus after you click a session in the sidebar.
+- **Right-click and the Menu key on Linux** now open the menu (a patch to the Exact toolkit).
+
+### Changed
+- **The desktop sidebar looks like 0.1.27 again**: spaces under their machines, the Agents panel and the old program logos. Worktrees show in it, branch notes are kept, and you can drag the sidebar edge to resize it.
+- **Phone**: send a photo or file to the terminal, paste an image, download a file from the terminal's machine, ligatures in Settings > Terminal, and spaces, tabs and machines on the phone (tab bar, space menu, New Space, Machines page).
+
 ## [0.1.34] - 2026-12-02
 
 ### New
