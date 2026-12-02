@@ -31,7 +31,7 @@ use crate::backend::{
 };
 use crate::layout::{Op as LayoutOp, Space, Tab};
 use crate::layout_sync::{Send, SetOutcome, Sync as LayoutSync};
-use crate::model::{ConnectionState, HostConfig, HostId, Status, TerminalKey, Transport, Workspace};
+use crate::model::{ConnectionState, HostConfig, HostId, Status, Terminal, TerminalKey, Transport, Workspace};
 use crate::screen::Screen;
 
 /// One connection (`regina_client::port::ConnId`).
@@ -189,6 +189,7 @@ pub enum PortRequest {
         tab: Option<String>,
         cols: u16,
         rows: u16,
+        on: Option<String>,
     },
     Close {
         terminal: String,
@@ -204,11 +205,13 @@ pub enum PortRequest {
     },
     DocGet {
         name: String,
+        on: Option<String>,
     },
     DocSet {
         name: String,
         version: u64,
         value: String,
+        on: Option<String>,
     },
 }
 
@@ -318,9 +321,13 @@ enum PendingOp {
     CreateIn {
         host: HostId,
         plan: NewIn,
+        /// The machine whose document the space lives in (`None`: the host's own).
+        machine: Option<String>,
     },
-    DocGet,
-    DocSet,
+    /// A document read: the machine it is for (`None`: the host's own).
+    DocGet(Option<String>),
+    /// A document write: the machine it is for (`None`: the host's own).
+    DocSet(Option<String>),
     Rpc,
 }
 
@@ -341,6 +348,9 @@ struct Link {
     fallback_reason: String,
     /// The host's workspace document and our edits to it.
     layout: LayoutSync,
+    /// Each machine's own document (`herdr-app` in that machine's core), reached
+    /// with `on`: the machine's spaces and our edits to them.
+    machines: BTreeMap<String, LayoutSync>,
     /// A failed edit, until it was shown.
     layout_problem: String,
 }
@@ -349,6 +359,16 @@ pub struct RealBackend<C: ClientPort> {
     client: C,
     links: BTreeMap<HostId, Link>,
     events: Vec<BackendEvent>,
+}
+
+/// A folder's last part, for a space that has no name of its own.
+fn base_name(folder: &str) -> String {
+    let trimmed = folder.trim_end_matches(['/', '\\']);
+    match trimmed.rsplit(['/', '\\']).next() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ if folder.is_empty() => "Sessions".to_string(),
+        _ => folder.to_string(),
+    }
 }
 
 fn map_state(s: &PortState) -> ConnectionState {
@@ -397,35 +417,67 @@ impl<C: ClientPort> RealBackend<C> {
         }
     }
 
-    /// Sends the next document request of every connected host that has one to send.
+    /// Sends the next document request of every connected host that has one to send:
+    /// the host's own first, then each machine's.
     fn pump_layout(&mut self) {
         let hosts: Vec<HostId> = self.links.keys().cloned().collect();
         for host in hosts {
             let Some(link) = self.links.get_mut(&host) else { continue };
             let (Some(conn), true) = (link.conn, link.state.is_connected()) else { continue };
-            let Some(send) = link.layout.next() else { continue };
-            let (request, op) = match send {
-                Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into() }, PendingOp::DocGet),
-                Send::Set { version, value } => {
-                    (PortRequest::DocSet { name: LAYOUT_DOC.into(), version, value: value.to_string() }, PendingOp::DocSet)
+            if let Some(send) = link.layout.next() {
+                let (request, op) = match send {
+                    Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into(), on: None }, PendingOp::DocGet(None)),
+                    Send::Set { version, value } => (
+                        PortRequest::DocSet { name: LAYOUT_DOC.into(), version, value: value.to_string(), on: None },
+                        PendingOp::DocSet(None),
+                    ),
+                };
+                match self.client.request(conn, request) {
+                    Ok(n) => {
+                        link.pending.insert(n, op);
+                    }
+                    Err(e) => match op {
+                        PendingOp::DocGet(_) => link.layout.got(Err(e)),
+                        _ => link.layout.wrote(SetOutcome::Failed(e)),
+                    },
                 }
-            };
-            match self.client.request(conn, request) {
-                Ok(n) => {
-                    link.pending.insert(n, op);
+            }
+            for (machine, sync) in link.machines.iter_mut() {
+                let Some(send) = sync.next() else { continue };
+                let on = Some(machine.clone());
+                let (request, op) = match send {
+                    Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into(), on: on.clone() }, PendingOp::DocGet(on)),
+                    Send::Set { version, value } => (
+                        PortRequest::DocSet { name: LAYOUT_DOC.into(), version, value: value.to_string(), on: on.clone() },
+                        PendingOp::DocSet(on),
+                    ),
+                };
+                match self.client.request(conn, request) {
+                    Ok(n) => {
+                        link.pending.insert(n, op);
+                    }
+                    Err(e) => match op {
+                        PendingOp::DocGet(_) => sync.got(Err(e)),
+                        _ => sync.wrote(SetOutcome::Failed(e)),
+                    },
                 }
-                Err(e) => match op {
-                    PendingOp::DocGet => link.layout.got(Err(e)),
-                    _ => link.layout.wrote(SetOutcome::Failed(e)),
-                },
             }
         }
+    }
+
+    /// The machine whose document holds `space`, if one does.
+    fn machine_of_space(&self, host: &str, space: &str) -> Option<String> {
+        let l = self.links.get(host)?;
+        l.machines
+            .iter()
+            .find(|(_, sync)| sync.view().space(space).is_some())
+            .map(|(machine, _)| machine.clone())
     }
 
     /// The document the new shell belongs in: the space it was made for and the edit that adds it.
     fn plan_ops(plan: NewIn, terminal: &str) -> (String, Vec<LayoutOp>) {
         match plan {
-            NewIn::Space { space, tab, pane, name, folder } => {
+            NewIn::Space { space, tab, pane, name, folder, .. } => {
                 let t = Tab::new(&tab, &pane, terminal);
                 let s = Space { id: space.clone(), name: name.trim().to_string(), folder, tabs: vec![t], ..Default::default() };
                 (space, vec![LayoutOp::AddSpace { space: s }])
@@ -517,6 +569,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             last_error: String::new(),
             fallback_reason: String::new(),
             layout: LayoutSync::default(),
+            machines: BTreeMap::new(),
             layout_problem: String::new(),
         };
         self.links.insert(host.id.clone(), link);
@@ -556,10 +609,48 @@ impl<C: ClientPort> Backend for RealBackend<C> {
     }
 
     fn workspaces(&self, host: &str) -> Vec<Workspace> {
-        match self.links.get(host) {
-            Some(l) if l.state.is_connected() => l.conn.map(|c| self.client.workspaces(c)).unwrap_or_default(),
-            _ => vec![],
+        let Some(l) = self.links.get(host) else { return vec![] };
+        if !l.state.is_connected() {
+            return vec![];
         }
+        let Some(conn) = l.conn else { return vec![] };
+        let mut out = self.client.workspaces(conn);
+        let own = out.len();
+        // A machine's spaces come after the host's own workspaces, in the
+        // document's order, holding the terminals they list (taken out of
+        // whichever group the client had put them in).
+        for (machine, sync) in &l.machines {
+            if !sync.loaded() {
+                continue;
+            }
+            for space in sync.view().spaces {
+                let held: BTreeSet<String> = space.qualified(machine).terminals().into_iter().collect();
+                let mut terminals: Vec<Terminal> = Vec::new();
+                for w in out[..own].iter_mut() {
+                    let mut kept = Vec::with_capacity(w.terminals.len());
+                    for t in std::mem::take(&mut w.terminals) {
+                        if held.contains(&t.id) {
+                            if !terminals.iter().any(|seen| seen.id == t.id) {
+                                terminals.push(t);
+                            }
+                        } else {
+                            kept.push(t);
+                        }
+                    }
+                    w.terminals = kept;
+                }
+                if terminals.is_empty() {
+                    continue;
+                }
+                let name = match space.name.trim() {
+                    "" => base_name(&space.folder),
+                    name => name.to_string(),
+                };
+                out.push(Workspace { id: space.id, name, cwd: space.folder, terminals });
+            }
+        }
+        out.retain(|w| !(w.id.starts_with("dir:") && w.terminals.is_empty()));
+        out
     }
 
     fn server_info(&self, host: &str) -> Option<ServerInfo> {
@@ -668,12 +759,41 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         if !l.state.is_connected() {
             return None;
         }
-        Some(LayoutState { doc: l.layout.view(), loaded: l.layout.loaded(), problem: l.layout.error().to_string() })
+        // The host's own document, then every machine's (loaded) spaces with
+        // their terminals under the machine's name.
+        let mut doc = l.layout.view();
+        let mut problem = l.layout.error().to_string();
+        for (machine, sync) in &l.machines {
+            if !sync.loaded() {
+                continue;
+            }
+            for space in sync.view().spaces {
+                doc.spaces.push(space.qualified(machine));
+            }
+            if problem.is_empty() {
+                problem = sync.error().to_string();
+            }
+        }
+        Some(LayoutState { doc, loaded: l.layout.loaded(), problem })
     }
 
     fn layout_edit(&mut self, host: &str, ops: Vec<LayoutOp>) -> Result<(), BackendError> {
         self.link_mut(host)?;
-        self.links.get_mut(host).expect("link_mut found it").layout.push(ops);
+        let link = self.links.get_mut(host).expect("link_mut found it");
+        // Each edit goes to the document holding its space, in the order it came.
+        for op in ops {
+            let id = op.space_id().to_string();
+            let machine =
+                link.machines.iter().find(|(_, sync)| sync.view().space(&id).is_some()).map(|(m, _)| m.clone());
+            match machine {
+                Some(machine) => {
+                    if let Some(sync) = link.machines.get_mut(&machine) {
+                        sync.push([op.unqualified(&machine)]);
+                    }
+                }
+                None => link.layout.push([op]),
+            }
+        }
         self.pump_layout();
         Ok(())
     }
@@ -686,15 +806,29 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             }
         };
         let cwd = Some(folder).filter(|f| !f.is_empty());
-        let n = self
-            .client
-            .request(conn, PortRequest::Create { cwd, space: Some(space), tab: Some(tab), cols: 80, rows: 24 })
-            .map_err(BackendError::Refused)?;
+        // A space of a machine is made on that machine, and its own document
+        // tracks it (so the create names no space or tab).
+        let machine = match &plan {
+            NewIn::Space { machine, .. } => machine.clone(),
+            NewIn::Tab { space, .. } | NewIn::Pane { space, .. } => self.machine_of_space(host, space),
+        };
+        let request = match &machine {
+            Some(machine) => PortRequest::Create {
+                cwd,
+                space: None,
+                tab: None,
+                cols: 80,
+                rows: 24,
+                on: Some(machine.clone()),
+            },
+            None => PortRequest::Create { cwd, space: Some(space), tab: Some(tab), cols: 80, rows: 24, on: None },
+        };
+        let n = self.client.request(conn, request).map_err(BackendError::Refused)?;
         self.links
             .get_mut(host)
             .expect("link_mut found it")
             .pending
-            .insert(n, PendingOp::CreateIn { host: host.into(), plan });
+            .insert(n, PendingOp::CreateIn { host: host.into(), plan, machine });
         Ok(())
     }
 
@@ -704,6 +838,12 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 let mut e = std::mem::take(&mut l.layout_problem);
                 if e.is_empty() && l.layout.loaded() {
                     e = l.layout.take_error();
+                }
+                for sync in l.machines.values_mut() {
+                    let machine_error = sync.take_error();
+                    if e.is_empty() {
+                        e = machine_error;
+                    }
                 }
                 e
             }
@@ -721,7 +861,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         };
         let n = self
             .client
-            .request(conn, PortRequest::Create { cwd, space, tab: None, cols: 80, rows: 24 })
+            .request(conn, PortRequest::Create { cwd, space, tab: None, cols: 80, rows: 24, on: None })
             .map_err(BackendError::Refused)?;
         self.links
             .get_mut(host)
@@ -800,7 +940,12 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 PortEvent::Core { kind, terminal } => {
                     if kind == "doc" {
                         if let Some(l) = self.links.get_mut(&host) {
+                            // A change is announced without saying which
+                            // document: read the host's and the machines' again.
                             l.layout.changed();
+                            for sync in l.machines.values_mut() {
+                                sync.changed();
+                            }
                         }
                     }
                     let line = match terminal {
@@ -854,10 +999,19 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                         (Some(PendingOp::Create { .. }), Err(error)) => {
                             self.events.push(BackendEvent::Failed { key: None, op: Op::Create, error })
                         }
-                        (Some(PendingOp::CreateIn { host, plan }), Ok(id)) => {
-                            let (workspace, ops) = Self::plan_ops(plan, &id);
+                        (Some(PendingOp::CreateIn { host, plan, machine }), Ok(id)) => {
+                            // A machine's terminal answers under its qualified id
+                            // (`M/t7`); its document keeps the local one (`t7`).
+                            let local = match &machine {
+                                Some(m) => id.strip_prefix(&format!("{m}/")).unwrap_or(&id).to_string(),
+                                None => id.clone(),
+                            };
+                            let (workspace, ops) = Self::plan_ops(plan, &local);
                             if let Some(l) = self.links.get_mut(&host) {
-                                l.layout.push(ops);
+                                match &machine {
+                                    Some(m) => l.machines.entry(m.clone()).or_default().push(ops),
+                                    None => l.layout.push(ops),
+                                }
                             }
                             self.events.push(BackendEvent::Created {
                                 key: TerminalKey::new(host.clone(), id),
@@ -868,14 +1022,30 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                         (Some(PendingOp::CreateIn { .. }), Err(error)) => {
                             self.events.push(BackendEvent::Failed { key: None, op: Op::Create, error })
                         }
-                        (Some(PendingOp::DocGet), result) => {
+                        (Some(PendingOp::DocGet(machine)), result) => {
+                            let answer = Self::doc_answer(result);
                             if let Some(l) = self.links.get_mut(&host) {
-                                l.layout.got(Self::doc_answer(result));
+                                match machine {
+                                    None => l.layout.got(answer),
+                                    Some(m) => {
+                                        if let Some(sync) = l.machines.get_mut(&m) {
+                                            sync.got(answer);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        (Some(PendingOp::DocSet), result) => {
+                        (Some(PendingOp::DocSet(machine)), result) => {
+                            let outcome = Self::set_answer(result);
                             if let Some(l) = self.links.get_mut(&host) {
-                                l.layout.wrote(Self::set_answer(result));
+                                match machine {
+                                    None => l.layout.wrote(outcome),
+                                    Some(m) => {
+                                        if let Some(sync) = l.machines.get_mut(&m) {
+                                            sync.wrote(outcome);
+                                        }
+                                    }
+                                }
                             }
                         }
                         (Some(PendingOp::Rpc), result) => {
@@ -907,6 +1077,10 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             if state != link.state {
                 if state.is_connected() && !link.state.is_connected() {
                     link.layout.reconnected();
+                    // The machines' documents are read again too.
+                    for sync in link.machines.values_mut() {
+                        sync.reconnected();
+                    }
                 }
                 // Attachments outlive a lost connection: regina-client resumes
                 // them on the same connection (Suspended, then Resumed) and
@@ -931,8 +1105,9 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             if !link.state.is_connected() {
                 continue;
             }
+            let workspaces = self.client.workspaces(conn);
             let mut now: BTreeMap<String, Status> = BTreeMap::new();
-            for t in self.client.workspaces(conn).iter().flat_map(|w| w.terminals.iter()) {
+            for t in workspaces.iter().flat_map(|w| w.terminals.iter()) {
                 if let Some(&from) = link.statuses.get(&t.id) {
                     if from != t.status {
                         self.events.push(BackendEvent::StatusChanged {
@@ -948,6 +1123,15 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 self.events.push(BackendEvent::Topology { host: host.clone() });
             }
             link.statuses = now;
+            // A terminal the host core reaches on another machine (`box/t7`)
+            // brings that machine's own document into play: it is read once.
+            for t in workspaces.iter().flat_map(|w| w.terminals.iter()) {
+                if let Some((machine, _)) = t.id.split_once('/') {
+                    if !machine.is_empty() {
+                        link.machines.entry(machine.to_string()).or_default();
+                    }
+                }
+            }
         }
         self.pump_layout();
         std::mem::take(&mut self.events)
@@ -1120,10 +1304,26 @@ mod tests {
         shared.borrow().requests.iter().filter(|r| matches!(r, PortRequest::DocGet { .. } | PortRequest::DocSet { .. })).cloned().collect()
     }
 
+    /// The document requests that went to `machine` (`None`: the host's own).
+    fn docs_on(shared: &Rc<RefCell<Shared>>, machine: Option<&str>) -> Vec<PortRequest> {
+        sent_docs(shared)
+            .into_iter()
+            .filter(|r| match r {
+                PortRequest::DocGet { on, .. } | PortRequest::DocSet { on, .. } => on.as_deref() == machine,
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// The document writes that went out, host's and machines'.
+    fn document_writes(shared: &Rc<RefCell<Shared>>) -> Vec<PortRequest> {
+        sent_docs(shared).into_iter().filter(|r| matches!(r, PortRequest::DocSet { .. })).collect()
+    }
+
     #[test]
     fn the_document_is_read_on_connect_and_an_edit_survives_a_conflict() {
         let (mut b, shared) = up();
-        assert_eq!(sent_docs(&shared), vec![PortRequest::DocGet { name: LAYOUT_DOC.into() }]);
+        assert_eq!(sent_docs(&shared), vec![PortRequest::DocGet { name: LAYOUT_DOC.into(), on: None }]);
         assert_eq!(b.layout("h1").map(|l| l.loaded), Some(false));
         answer(&shared, 1, serde_json::json!({"value": {"spaces": [{"id": "a", "name": "old", "tabs": []}], "x": 1}, "version": 3}));
         b.poll(2.0);
@@ -1156,7 +1356,7 @@ mod tests {
         let (mut b, shared) = up();
         answer(&shared, 1, serde_json::json!({"value": null, "version": 0}));
         b.poll(2.0);
-        let plan = NewIn::Space { space: "sp1".into(), tab: "tb1".into(), pane: "p1".into(), name: "work".into(), folder: "/w".into() };
+        let plan = NewIn::Space { space: "sp1".into(), tab: "tb1".into(), pane: "p1".into(), name: "work".into(), folder: "/w".into(), machine: None };
         b.create_in("h1", plan, 2.0).unwrap();
         let Some(PortRequest::Create { cwd, space, tab, .. }) = shared.borrow().requests.last().cloned() else { panic!("a create") };
         assert_eq!((cwd.as_deref(), space.as_deref(), tab.as_deref()), (Some("/w"), Some("sp1"), Some("tb1")));
@@ -1184,6 +1384,128 @@ mod tests {
         b.poll(4.0);
         assert_eq!(b.layout("h1").unwrap().doc.spaces[0].id, "z");
     }
+
+    #[test]
+    fn a_terminal_on_a_machine_makes_the_host_read_that_machines_document() {
+        let (mut b, shared) = up();
+        // The host's own document is asked for first, and nothing else.
+        assert_eq!(sent_docs(&shared), vec![PortRequest::DocGet { name: LAYOUT_DOC.into(), on: None }]);
+        shared.borrow_mut().workspaces = vec![Workspace {
+            id: "dir:/w".into(),
+            name: "w".into(),
+            cwd: "/w".into(),
+            terminals: vec![term("box/t1", Status::Running)],
+        }];
+        b.poll(2.0);
+        assert_eq!(
+            docs_on(&shared, Some("box")),
+            vec![PortRequest::DocGet { name: LAYOUT_DOC.into(), on: Some("box".into()) }],
+            "the machine's own document is read"
+        );
+        assert_eq!(docs_on(&shared, None).len(), 1, "the host's own read is not repeated");
+    }
+
+    /// A connected host with a terminal on `box` (`box/t1`), both documents
+    /// read: the host's holds `own`, the machine's holds `s1` with terminal `t1`.
+    fn on_a_machine() -> (RealBackend<FakeClient>, Rc<RefCell<Shared>>) {
+        let (mut b, shared) = up();
+        answer(&shared, 1, serde_json::json!({"value": {"spaces": [{"id": "own", "name": "own", "folder": "/w", "tabs": []}]}, "version": 1}));
+        b.poll(2.0);
+        shared.borrow_mut().workspaces = vec![Workspace {
+            id: "dir:/w".into(),
+            name: "w".into(),
+            cwd: "/w".into(),
+            terminals: vec![term("box/t1", Status::Running)],
+        }];
+        b.poll(3.0);
+        let read = shared.borrow().next_request;
+        answer(
+            &shared,
+            read,
+            serde_json::json!({"value": {"spaces": [{"id": "s1", "name": "", "folder": "/w/box", "tabs": [{"id": "tb", "root": {"id": "tb", "type": "row", "children": [
+                {"id": "p", "type": "block", "content": {"terminal": "t1"}}
+            ]}}]}]}, "version": 1}),
+        );
+        b.poll(4.0);
+        (b, shared)
+    }
+
+    #[test]
+    fn a_machines_spaces_show_with_its_terminals_and_leave_the_hosts_groups() {
+        let (b, _shared) = on_a_machine();
+        let l = b.layout("h1").unwrap();
+        assert!(l.loaded);
+        let s1 = l.doc.space("s1").expect("the machine's space is in the layout");
+        assert_eq!(s1.machine(), Some("box"));
+        assert_eq!(s1.terminals(), vec!["box/t1"], "its terminals under the machine's name");
+        assert_eq!(l.doc.spaces[0].id, "own", "the host's spaces stay first");
+        assert_eq!(l.doc.spaces[1].id, "s1", "the machine's follow, in its document's order");
+        assert_eq!(l.problem, "");
+
+        let ws = b.workspaces("h1");
+        let s = ws.iter().find(|w| w.id == "s1").expect("a workspace for the machine's space");
+        assert_eq!((s.name.as_str(), s.cwd.as_str()), ("box", "/w/box"), "its name by its folder");
+        assert_eq!(s.terminals.len(), 1);
+        assert_eq!(s.terminals[0].id, "box/t1");
+        assert!(!ws.iter().any(|w| w.id == "dir:/w"), "the group it was in is left empty and dropped");
+    }
+
+    #[test]
+    fn an_edit_of_a_machines_space_goes_to_that_machines_document() {
+        let (mut b, shared) = on_a_machine();
+        assert!(document_writes(&shared).is_empty());
+        b.layout_edit("h1", vec![LayoutOp::RenameSpace { id: "s1".into(), name: "new".into() }]).unwrap();
+        assert_eq!(b.layout("h1").unwrap().doc.space("s1").unwrap().name, "new", "shown before the core answers");
+        let writes = document_writes(&shared);
+        assert_eq!(writes.len(), 1, "one document is written: {writes:?}");
+        let PortRequest::DocSet { on, value, .. } = writes[0].clone() else { panic!("a write") };
+        assert_eq!(on.as_deref(), Some("box"));
+        let v: serde_json::Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(v["spaces"][0]["name"], serde_json::json!("new"));
+        assert_eq!(v["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["terminal"], serde_json::json!("t1"), "the machine's document keeps local ids");
+        assert!(docs_on(&shared, None).iter().all(|r| matches!(r, PortRequest::DocGet { .. })), "nothing is written to the host's own document");
+    }
+
+    #[test]
+    fn a_new_space_on_a_machine_is_made_there_and_kept_in_its_document() {
+        let (mut b, shared) = on_a_machine();
+        let plan = NewIn::Space {
+            space: "sp1".into(),
+            tab: "tb1".into(),
+            pane: "p1".into(),
+            name: "work".into(),
+            folder: "/w".into(),
+            machine: Some("box".into()),
+        };
+        b.create_in("h1", plan, 5.0).unwrap();
+        let Some(PortRequest::Create { on, space, tab, .. }) = shared.borrow().requests.last().cloned() else { panic!("a create") };
+        assert_eq!((on.as_deref(), space, tab), (Some("box"), None, None), "made on the machine, the machine's document tracks it");
+        let created = shared.borrow().next_request;
+        shared.borrow_mut().events.push((1, PortEvent::Reply { request: created, result: Ok("box/t9".into()) }));
+        let events = b.poll(6.0);
+        assert!(
+            events.iter().any(|e| matches!(e, BackendEvent::Created { key, workspace, .. } if key.terminal == "box/t9" && workspace == "sp1")),
+            "{events:?}"
+        );
+        let writes = document_writes(&shared);
+        assert_eq!(writes.len(), 1, "one document is written: {writes:?}");
+        let PortRequest::DocSet { on, value, .. } = writes[0].clone() else { panic!("a write") };
+        assert_eq!(on.as_deref(), Some("box"));
+        assert!(value.contains("\"t9\""), "{value}");
+        assert!(!value.contains("box/t9"), "the machine's document keeps local ids: {value}");
+        let doc = b.layout("h1").unwrap().doc;
+        let sp1 = doc.space("sp1").expect("the new space is listed");
+        assert_eq!(sp1.machine(), Some("box"));
+        assert_eq!(sp1.terminals(), vec!["box/t9"]);
+        // The core lists the new terminal; the space then shows in the lists.
+        shared.borrow_mut().workspaces[0].terminals.push(term("box/t9", Status::Running));
+        b.poll(7.0);
+        let ws = b.workspaces("h1");
+        let sp1 = ws.iter().find(|w| w.id == "sp1").expect("the machine's new space is listed");
+        assert_eq!(sp1.name, "work");
+        assert_eq!(sp1.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["box/t9"]);
+    }
+
 
     #[test]
     fn a_dial_becomes_state_lists_and_numbered_replies() {

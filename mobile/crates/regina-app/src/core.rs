@@ -87,7 +87,11 @@ pub struct WorkspaceSection {
     pub rows: Vec<SessionRow>,
     /// The document space this section is (`""`: a plain folder group), and where it can move.
     pub space: String,
-    /// Its place among the document's spaces (1 = first; 0 when not one).
+    /// The machine whose document holds it (`""`: this host core's own). A move
+    /// never crosses documents, so `pos`, `can_up` and `can_down` count among the
+    /// spaces of this machine only.
+    pub machine: String,
+    /// Its place among its machine's spaces (1 = first; 0 when not one).
     pub pos: usize,
     pub can_up: bool,
     pub can_down: bool,
@@ -208,6 +212,8 @@ pub struct TerminalView {
     /// A request to the core is in flight: `Attaching…`, `Closing…`, `Renaming…`,
     /// or a failure's reason (the terminal screen shows it under the header).
     pub pending: String,
+    /// The machine whose document holds the terminal's space (`""`: the host core's own).
+    pub machine: String,
     /// The id of the document space the terminal is in (`""`: none), and that space's tabs.
     pub space: String,
     pub tabs: Vec<TabView>,
@@ -224,6 +230,8 @@ pub struct SpaceView {
     pub id: String,
     pub name: String,
     pub folder: String,
+    /// The machine whose document holds it (`""`: this host core's own).
+    pub machine: String,
     pub tabs: Vec<TabView>,
 }
 
@@ -1514,7 +1522,9 @@ impl AppCore {
                 demo: Self::is_demo_host(&h.id),
                 workspaces: vec![],
             };
-            let in_doc: Vec<String> = self.backend().layout(&h.id).filter(|l| l.loaded).map(|l| l.doc.spaces.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
+            // The document's spaces, each under its machine: a move never
+            // crosses documents, so a space is placed among its machine's own.
+            let doc = self.backend().layout(&h.id).filter(|l| l.loaded).map(|l| l.doc);
             for w in self.backend().workspaces(&h.id) {
                 let wkey = format!("{}{}{}", h.id, crate::model::KEY_SEP, w.id);
                 let all_rows: Vec<SessionRow> = w.terminals.iter().map(|t| self.row(&h, &w.name, t, clock)).collect();
@@ -1535,6 +1545,12 @@ impl AppCore {
                 if filtering && rows.is_empty() {
                     continue;
                 }
+                let machine = doc.as_ref().and_then(|d| d.space(&w.id)).and_then(|s| s.machine()).unwrap_or_default().to_string();
+                let group: Vec<&str> = doc
+                    .as_ref()
+                    .map(|d| d.spaces.iter().filter(|s| s.machine().unwrap_or_default() == machine).map(|s| s.id.as_str()).collect())
+                    .unwrap_or_default();
+                let at = group.iter().position(|d| *d == w.id);
                 block.workspaces.push(WorkspaceSection {
                     collapsed: !filtering && q.collapsed.contains(&wkey),
                     key: wkey,
@@ -1542,10 +1558,11 @@ impl AppCore {
                     status: w.status(),
                     count: rows.len(),
                     rows,
-                    space: if in_doc.contains(&w.id) { w.id.clone() } else { String::new() },
-                    pos: in_doc.iter().position(|d| d == &w.id).map_or(0, |i| i + 1),
-                    can_up: in_doc.iter().position(|d| d == &w.id).is_some_and(|i| i > 0),
-                    can_down: in_doc.iter().position(|d| d == &w.id).is_some_and(|i| i + 1 < in_doc.len()),
+                    space: if doc.as_ref().is_some_and(|d| d.space(&w.id).is_some()) { w.id.clone() } else { String::new() },
+                    machine,
+                    pos: at.map_or(0, |i| i + 1),
+                    can_up: at.is_some_and(|i| i > 0),
+                    can_down: at.is_some_and(|i| i + 1 < group.len()),
                 });
             }
             let filtering = !needle.is_empty() || !statuses.is_empty();
@@ -1634,6 +1651,7 @@ impl AppCore {
                     v.space_next = around(&space_keys, here, 1);
                 }
                 let s = &all[at];
+                v.machine = s.machine.clone();
                 v.space = s.id.clone();
                 v.tabs = s.tabs.clone();
             }
@@ -1657,6 +1675,7 @@ impl AppCore {
             screen: Screen::default(),
             echo_channel: false,
             pending: String::new(),
+            machine: String::new(),
             space: String::new(),
             tabs: Vec::new(),
             tab_prev: String::new(),
@@ -1687,6 +1706,7 @@ impl AppCore {
                 screen: self.backend().screen(&key).unwrap_or_default(),
                 echo_channel: *self.attached.get(key_text).unwrap_or(&false),
                 pending,
+                machine: String::new(),
                 space: String::new(),
                 tabs: Vec::new(),
                 tab_prev: String::new(),
@@ -1716,6 +1736,7 @@ impl AppCore {
                             screen: self.backend().screen(&key).unwrap_or_default(),
                             echo_channel: *self.attached.get(key_text).unwrap_or(&false),
                             pending,
+                            machine: String::new(),
                             space: String::new(),
                             tabs: Vec::new(),
                             tab_prev: String::new(),
@@ -2133,7 +2154,7 @@ impl AppCore {
                     tabs.push(TabView { id: String::new(), label: t.display_title(), name: String::new(), key: key(&t.id), terminals: vec![key(&t.id)], loose: true, pos: 0, can_left: false, can_right: false });
                 }
             }
-            out.push(SpaceView { id: space.id.clone(), name: w.name.clone(), folder: w.cwd.clone(), tabs });
+            out.push(SpaceView { id: space.id.clone(), name: w.name.clone(), folder: w.cwd.clone(), machine: space.machine().unwrap_or_default().to_string(), tabs });
         }
         out
     }
@@ -2149,24 +2170,35 @@ impl AppCore {
     }
 
     /// One edit of the spaces and tabs, as a command or a menu asks for it. `op` is
-    /// `space.new`, `space.rename`, `space.close`, `space.move`, `tab.new`, `tab.rename`,
-    /// `tab.close` or `tab.move`; `space` and `tab` are document ids (`tab` empty: a
-    /// terminal of the space no tab holds, then `arg` of `tab.close` is its key); `arg` is
-    /// a name, or the position (1 = first) of a move.
+    /// `space.new`, `space.new_on`, `space.rename`, `space.close`, `space.move`,
+    /// `tab.new`, `tab.rename`, `tab.close` or `tab.move`; `space` and `tab` are
+    /// document ids (`tab` empty: a terminal of the space no tab holds, then `arg` of
+    /// `tab.close` is its key); `arg` is a name, or the position (1 = first) of a
+    /// move. `space.new_on` reuses `space` for the MACHINE the new space is made on
+    /// (its own document and core) and `arg` for its name; an empty machine name is
+    /// exactly `space.new`.
     pub fn workspace_op(&mut self, op: &str, host: &str, space: &str, tab: &str, arg: &str) -> Result<(), BackendError> {
         let now = self.now;
         let state = self.backend().layout(host).filter(|l| l.loaded);
         let unread = || BackendError::Refused("This host's layout is not loaded yet.".into());
         match op {
-            "space.new" => {
+            "space.new" | "space.new_on" => {
+                // `space.new_on` names the machine in `space`; the machine's own
+                // core picks the default folder, so none is passed.
+                let machine = if op == "space.new_on" { space.trim().to_string() } else { String::new() };
                 let plan = NewIn::Space {
                     space: layout::fresh_id("sp"),
                     tab: layout::fresh_id("tb"),
                     pane: layout::fresh_id("p"),
                     name: arg.trim().to_string(),
-                    folder: self.backend().server_info(host).map(|i| i.home).unwrap_or_default(),
+                    folder: if machine.is_empty() { self.backend().server_info(host).map(|i| i.home).unwrap_or_default() } else { String::new() },
+                    machine: if machine.is_empty() { None } else { Some(machine) },
                 };
                 if state.is_none() {
+                    // A space on a machine needs the layout to be read: a plain shell here instead would be the wrong place.
+                    if matches!(&plan, NewIn::Space { machine: Some(_), .. }) {
+                        return Err(unread());
+                    }
                     return self.new_terminal(host, "");
                 }
                 self.create_plan(host, plan, now)
@@ -2397,6 +2429,56 @@ mod tests {
         let made = a.spaces("demostudio").pop().unwrap();
         assert_eq!(made.tabs.len(), 2);
         assert_eq!(made.tabs[1].label, "logs");
+    }
+
+    #[test]
+    fn a_space_on_a_machine_knows_its_machine_and_is_placed_among_its_own() {
+        let mut a = demo_app();
+        let own = a.spaces("demostudio");
+        assert!(own.iter().all(|s| s.machine.is_empty()), "a host without machines has its own spaces only");
+        a.workspace_op("space.new_on", "demostudio", "buildbox", "", "build").unwrap();
+        a.tick(9_000.0);
+        let spaces = a.spaces("demostudio");
+        let made = spaces.iter().find(|s| s.name == "build").expect("the new space is listed");
+        assert_eq!(made.machine, "buildbox", "it lives on the machine named");
+        assert_eq!(made.tabs.len(), 1, "with its terminal");
+        assert!(spaces.iter().filter(|s| s.id != made.id).all(|s| s.machine.is_empty()), "the others are the host's own");
+        let view = a.home(&HomeQuery::default());
+        let block = view.hosts.iter().find(|h| h.id == "demostudio").expect("the demo host");
+        let section = block.workspaces.iter().find(|w| w.space == made.id).expect("its section");
+        assert_eq!(section.machine, "buildbox");
+        assert_eq!((section.pos, section.can_up, section.can_down), (1, false, false), "alone in its machine's document");
+        // The host's own spaces keep their places, counted among themselves.
+        for (i, s) in own.iter().enumerate() {
+            let section = block.workspaces.iter().find(|w| w.space == s.id).expect("an own section");
+            assert_eq!(section.machine, "");
+            assert_eq!((section.pos, section.can_up, section.can_down), (i + 1, i > 0, i + 1 < own.len()), "{s:?}");
+        }
+        // An empty machine name is exactly `space.new`: the host core's own.
+        a.workspace_op("space.new_on", "demostudio", "", "", "plain").unwrap();
+        a.tick(10_000.0);
+        let spaces = a.spaces("demostudio");
+        let plain = spaces.iter().find(|s| s.name == "plain").expect("the new space is listed");
+        assert_eq!(plain.machine, "");
+        let view = a.home(&HomeQuery::default());
+        let block = view.hosts.iter().find(|h| h.id == "demostudio").expect("the demo host");
+        let section = block.workspaces.iter().find(|w| w.space == plain.id).expect("its section");
+        assert_eq!((section.machine.as_str(), section.pos, section.can_down), ("", own.len() + 1, false));
+        assert!(section.can_up, "after the host's own spaces");
+    }
+
+    #[test]
+    fn a_terminal_says_which_machine_its_space_lives_on() {
+        let mut a = demo_app();
+        a.workspace_op("space.new_on", "demostudio", "buildbox", "", "build").unwrap();
+        a.tick(9_000.0);
+        let spaces = a.spaces("demostudio");
+        let made = spaces.iter().find(|s| s.name == "build").expect("the new space is listed");
+        assert_eq!(a.terminal(&made.tabs[0].key).machine, "buildbox", "the machine whose document holds its space");
+        let own = spaces.iter().find(|s| s.machine.is_empty() && !s.tabs.is_empty()).expect("an own space with a terminal");
+        assert_eq!(a.terminal(&own.tabs[0].key).machine, "", "the host core's own");
+        // Nowhere in a space: no place is named.
+        assert_eq!(a.terminal("demostudio~nope").machine, "");
     }
 
     #[test]

@@ -327,23 +327,7 @@ impl Remote for Client {
     }
 
     fn create_terminal(&self, spec: NewTerminal) -> Result<String> {
-        let mut params = json!({"argv": spec.argv, "auto_name": true, "keep": true});
-        if let Some(cwd) = spec.cwd {
-            params["cwd"] = cwd.into();
-        }
-        if spec.cols > 0 && spec.rows > 0 {
-            params["size"] = json!({"cols": spec.cols, "rows": spec.rows});
-        }
-        let mut labels = serde_json::Map::new();
-        if let Some(space) = spec.space {
-            labels.insert("herdr.space".into(), space.into());
-        }
-        if let Some(tab) = spec.tab {
-            labels.insert("herdr.tab".into(), tab.into());
-        }
-        if !labels.is_empty() {
-            params["labels"] = labels.into();
-        }
+        let params = create_params(&spec);
         let r = self.call("terminal.run", params)?;
         r["address"]
             .as_str()
@@ -557,6 +541,32 @@ impl Choice {
             None => Transport::Quic,
         }
     }
+}
+
+/// `terminal.run`'s params for a [`NewTerminal`]: the labels, the size, and the
+/// machine to make it on (`on`) only when one was named.
+fn create_params(spec: &NewTerminal) -> Value {
+    let mut params = json!({"argv": spec.argv, "auto_name": true, "keep": true});
+    if let Some(cwd) = &spec.cwd {
+        params["cwd"] = cwd.as_str().into();
+    }
+    if spec.cols > 0 && spec.rows > 0 {
+        params["size"] = json!({"cols": spec.cols, "rows": spec.rows});
+    }
+    let mut labels = serde_json::Map::new();
+    if let Some(space) = &spec.space {
+        labels.insert("herdr.space".into(), space.as_str().into());
+    }
+    if let Some(tab) = &spec.tab {
+        labels.insert("herdr.tab".into(), tab.as_str().into());
+    }
+    if !labels.is_empty() {
+        params["labels"] = labels.into();
+    }
+    if let Some(on) = spec.on.as_deref().filter(|m| !m.is_empty()) {
+        params["on"] = on.into();
+    }
+    params
 }
 
 /// The dial schedule of one attempt: every address of the link on every
@@ -1515,6 +1525,31 @@ impl<'a> Session<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `terminal.run` names the machine only when one was asked for: a None or
+    /// empty `on` is left out of the params entirely, never sent as null.
+    #[test]
+    fn the_create_params_name_the_machine_only_when_there_is_one() {
+        let spec = NewTerminal {
+            argv: Vec::new(),
+            cwd: Some("/w".into()),
+            cols: 80,
+            rows: 24,
+            space: Some("sp1".into()),
+            tab: None,
+            on: Some("buildbox".into()),
+        };
+        let params = create_params(&spec);
+        assert_eq!(params["on"], json!("buildbox"));
+        assert_eq!(params["cwd"], json!("/w"));
+        assert_eq!(params["labels"], json!({"herdr.space": "sp1"}));
+        assert_eq!(params["size"], json!({"cols": 80, "rows": 24}));
+
+        let none = create_params(&NewTerminal { on: None, ..spec.clone() });
+        assert!(none.get("on").is_none(), "no machine named: no on at all, not null: {none}");
+        let empty = create_params(&NewTerminal { on: Some(String::new()), ..spec });
+        assert!(empty.get("on").is_none(), "an empty name is no machine: {empty}");
+    }
 
     #[test]
     fn backoff_grows_to_its_cap_with_jitter() {

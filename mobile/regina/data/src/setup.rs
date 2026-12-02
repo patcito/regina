@@ -413,6 +413,25 @@ pub fn update() -> UpdateInfo {
 mod tests {
     use super::*;
 
+    /// The release version is baked into the binary by build.rs from the core's
+    /// manifest (a variable set around Exact's cargo never arrived), so the update
+    /// notice knows what it runs on macOS and Windows too.
+    #[test]
+    fn the_release_version_is_baked_into_the_binary_from_the_core_manifest() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/crates/herdr-core/Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(manifest) else { return };
+        let want = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("version = \"").and_then(|r| r.strip_suffix('"')))
+            .expect("the core manifest names its version")
+            .to_string();
+        match std::env::var("REGINA_APP_VERSION") {
+            // A variable set for the build wins over the manifest.
+            Ok(v) if !v.trim().is_empty() => assert_eq!(option_env!("REGINA_APP_VERSION"), Some(v.trim())),
+            _ => assert_eq!(option_env!("REGINA_APP_VERSION"), Some(want.as_str())),
+        }
+    }
+
     #[test]
     fn pacman_says_the_release() {
         assert_eq!(parse_pacman("regina-app 0.1.31-1\n").as_deref(), Some("0.1.31"));

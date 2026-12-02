@@ -215,10 +215,12 @@ fn wire_request(request: PortRequest) -> WireRequest {
         PortRequest::Automatic { terminal, bytes } => WireRequest::Automatic { terminal, bytes },
         PortRequest::Resize { terminal, cols, rows } => WireRequest::Resize { terminal, cols, rows },
         PortRequest::Focus { terminal, focused } => WireRequest::Focus { terminal, focused },
-        PortRequest::Create { cwd, space, tab, cols, rows } => WireRequest::Create { cwd, space, tab, cols, rows },
+        PortRequest::Create { cwd, space, tab, cols, rows, on } => {
+            WireRequest::Create { cwd, space, tab, cols, rows, on }
+        }
         PortRequest::Rpc { method, params } => WireRequest::Rpc { method, params },
-        PortRequest::DocGet { name } => WireRequest::DocGet { name },
-        PortRequest::DocSet { name, version, value } => WireRequest::DocSet { name, version, value },
+        PortRequest::DocGet { name, on } => WireRequest::DocGet { name, on },
+        PortRequest::DocSet { name, version, value, on } => WireRequest::DocSet { name, version, value, on },
         PortRequest::Close { terminal } => WireRequest::Close { terminal },
         PortRequest::Rename { terminal, name } => WireRequest::Rename { terminal, name },
     }

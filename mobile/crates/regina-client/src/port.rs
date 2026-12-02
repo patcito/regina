@@ -51,13 +51,15 @@ pub enum Request {
         terminal: String,
         focused: bool,
     },
-    /// A shell in `cwd`, in the desktop workspace `space` if any.
+    /// A shell in `cwd`, in the desktop workspace `space` if any, on the
+    /// machine `on` if one is named (`terminal.run`'s `on`).
     Create {
         cwd: Option<String>,
         space: Option<String>,
         tab: Option<String>,
         cols: u16,
         rows: u16,
+        on: Option<String>,
     },
     Close {
         terminal: String,
@@ -78,8 +80,10 @@ pub enum Request {
         params: String,
     },
     /// Reads a core document; answered with `{"value":..,"version":n}` as JSON text.
+    /// `on` is the machine whose document it is (`doc.get`'s `on`); None: the core's.
     DocGet {
         name: String,
+        on: Option<String>,
     },
     /// Writes it against `version`; answered `{"version":n}`, or `{"conflict":true,"value":..,"version":n}`
     /// with what the core holds when someone wrote first. `value` is JSON text.
@@ -87,6 +91,7 @@ pub enum Request {
         name: String,
         version: u64,
         value: String,
+        on: Option<String>,
     },
 }
 
@@ -355,8 +360,8 @@ impl Network {
                     }
                 })
             }
-            Request::Create { cwd, space, tab, cols, rows } => Box::new(move || {
-                let spec = NewTerminal { argv: Vec::new(), cwd, cols, rows, space, tab };
+            Request::Create { cwd, space, tab, cols, rows, on } => Box::new(move || {
+                let spec = NewTerminal { argv: Vec::new(), cwd, cols, rows, space, tab, on };
                 reply(client.create_terminal(spec));
             }),
             Request::Close { terminal } => {
@@ -371,16 +376,28 @@ impl Network {
                 let r = client.call_timeout(&method, parsed, RPC_TIMEOUT);
                 reply(r.map(|v| v.to_string()))
             }),
-            Request::DocGet { name } => Box::new(move || {
-                let r = client.call("doc.get", serde_json::json!({"name": name}));
+            Request::DocGet { name, on } => Box::new(move || {
+                let mut params = serde_json::json!({"name": name});
+                if let Some(on) = on {
+                    params["on"] = on.into();
+                }
+                let r = client.call("doc.get", params);
                 reply(r.map(|v| serde_json::json!({"value": v["value"], "version": v["version"]}).to_string()))
             }),
-            Request::DocSet { name, version, value } => Box::new(move || {
+            Request::DocSet { name, version, value, on } => Box::new(move || {
                 let parsed: serde_json::Value = serde_json::from_str(&value).unwrap_or(serde_json::Value::Null);
-                match client.call("doc.set", serde_json::json!({"name": name, "version": version, "value": parsed})) {
+                let mut params = serde_json::json!({"name": name, "version": version, "value": parsed});
+                if let Some(on) = &on {
+                    params["on"] = on.as_str().into();
+                }
+                match client.call("doc.set", params) {
                     Ok(v) => reply(Ok(serde_json::json!({"version": v["version"]}).to_string())),
                     Err(e) if matches!(&e.kind, ErrorKind::Rpc(k) if k == "conflict") => {
-                        match client.call("doc.get", serde_json::json!({"name": name})) {
+                        let mut read = serde_json::json!({"name": name});
+                        if let Some(on) = on {
+                            read["on"] = on.into();
+                        }
+                        match client.call("doc.get", read) {
                             Ok(v) => reply(Ok(serde_json::json!({"conflict": true, "value": v["value"], "version": v["version"]}).to_string())),
                             Err(e) => reply(Err(e)),
                         }

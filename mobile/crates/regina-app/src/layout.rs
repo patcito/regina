@@ -155,7 +155,59 @@ fn collect_terminals(value: &Value, found: &mut Vec<String>) {
     }
 }
 
+/// Rewrites every terminal id in `value`, wherever it sits.
+///
+/// A machine's document holds its terminals under their local ids (`t7`); the
+/// host's list has them as `M/t7`, so the same tree is read and written with a
+/// prefix on the way through (`map_terminals` with `|t| format!("{m}/{t}")`) and
+/// without it on the way back.
+pub fn map_terminals(v: &mut Value, f: &dyn Fn(&str) -> String) {
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::Object(content)) = map.get_mut("content") {
+                if let Some(Value::String(terminal)) = content.get_mut("terminal") {
+                    if !terminal.is_empty() {
+                        let changed = f(terminal.as_str());
+                        *terminal = changed;
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                map_terminals(child, f);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                map_terminals(item, f);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Space {
+    /// The machine whose document this space lives in (`rest["machine"]`), if
+    /// it is not the host core's own.
+    pub fn machine(&self) -> Option<&str> {
+        self.rest.get("machine").and_then(Value::as_str).filter(|m| !m.is_empty())
+    }
+
+    /// This space as the host's list shows it: marked with its machine and with
+    /// every terminal under the machine's name (`t7` becomes `M/t7`).
+    pub fn qualified(&self, machine: &str) -> Space {
+        let prefix = format!("{machine}/");
+        let qualify = |t: &str| if t.starts_with(&prefix) { t.to_string() } else { format!("{machine}/{t}") };
+        let mut space = self.clone();
+        space.rest.insert("machine".to_string(), Value::String(machine.to_string()));
+        for tab in &mut space.tabs {
+            map_terminals(&mut tab.root, &qualify);
+            if let Some(floating) = tab.rest.get_mut("floating") {
+                map_terminals(floating, &qualify);
+            }
+        }
+        space
+    }
+
     /// What to show for the space: its name, else the folder's last part.
     pub fn label(&self) -> String {
         let name = self.name.trim();
@@ -206,6 +258,60 @@ pub enum Op {
     SetFloat { space: String, tab: String, float: String, rect: Option<[f64; 4]>, minimized: Option<bool>, hidden: Option<bool>, raise: bool },
     /// Moves a pane beside another pane of the tab, on one of its sides, into whichever tree holds the target.
     MovePane { space: String, tab: String, pane: String, target: String, edge: crate::panes::Dir, container: String },
+}
+
+impl Op {
+    /// The space the op is about (for a new space, the space it adds).
+    pub fn space_id(&self) -> &str {
+        match self {
+            Op::AddSpace { space } => &space.id,
+            Op::MoveSpace { id, .. } | Op::CloseSpace { id } | Op::RenameSpace { id, .. } => id,
+            Op::AddTab { space, .. }
+            | Op::RenameTab { space, .. }
+            | Op::CloseTab { space, .. }
+            | Op::MoveTab { space, .. }
+            | Op::SplitPane { space, .. }
+            | Op::RemovePane { space, .. }
+            | Op::SwapPanes { space, .. }
+            | Op::SetWeights { space, .. }
+            | Op::TitlePane { space, .. }
+            | Op::FloatPane { space, .. }
+            | Op::DockFloat { space, .. }
+            | Op::SetFloat { space, .. }
+            | Op::MovePane { space, .. } => space,
+        }
+    }
+
+    /// The op as the machine's own document wants it: terminal ids without the
+    /// `machine/` prefix, and no machine marker on a new space.
+    pub fn unqualified(&self, machine: &str) -> Op {
+        let prefix = format!("{machine}/");
+        let strip = |t: &str| t.strip_prefix(&prefix).map(str::to_string).unwrap_or_else(|| t.to_string());
+        let mut op = self.clone();
+        match &mut op {
+            Op::AddSpace { space } => {
+                space.rest.remove("machine");
+                for tab in &mut space.tabs {
+                    map_terminals(&mut tab.root, &strip);
+                    if let Some(floating) = tab.rest.get_mut("floating") {
+                        map_terminals(floating, &strip);
+                    }
+                }
+            }
+            Op::AddTab { tab, .. } => {
+                map_terminals(&mut tab.root, &strip);
+                if let Some(floating) = tab.rest.get_mut("floating") {
+                    map_terminals(floating, &strip);
+                }
+            }
+            Op::SplitPane { terminal, .. } => {
+                let local = strip(terminal);
+                *terminal = local;
+            }
+            _ => {}
+        }
+        op
+    }
 }
 
 impl Document {
@@ -655,6 +761,56 @@ mod tests {
             assert!(!retried.apply(op), "a replay is a no-op: {op:?}");
         }
         assert_eq!(retried.to_value(), original.to_value());
+    }
+
+    #[test]
+    fn a_qualified_space_comes_back_unqualified() {
+        let value = serde_json::json!({
+            "id": "s1", "name": "box work", "folder": "/w/proj", "color": "teal",
+            "tabs": [{
+                "id": "tb", "manual_name": true,
+                "root": {"id": "tb", "type": "row", "children": [
+                    {"id": "p1", "type": "block", "content": {"terminal": "t1"}},
+                    {"id": "col", "type": "column", "children": [
+                        {"id": "p2", "type": "block", "content": {"terminal": "t2"}},
+                        {"id": "p3", "type": "block", "content": {"terminal": ""}}
+                    ]}
+                ]},
+                "floating": [{"pane": {"id": "f", "type": "block", "content": {"terminal": "t2"}}, "rect": [0.1, 0.1, 0.5, 0.5]}]
+            }]
+        });
+        let space: Space = serde_json::from_value(value).expect("the space parses");
+        assert_eq!(space.machine(), None);
+        let op = Op::AddSpace { space };
+
+        let Op::AddSpace { space } = op.clone() else { panic!("a space") };
+        let qualified = space.qualified("box");
+        assert_eq!(qualified.machine(), Some("box"));
+        assert_eq!(qualified.terminals(), vec!["box/t1", "box/t2"], "every terminal, floats included");
+        assert_eq!(qualified.rest["color"], serde_json::json!("teal"));
+        // Qualifying twice is the same as once; an already qualified id is not doubled.
+        assert_eq!(qualified.qualified("box").terminals(), vec!["box/t1", "box/t2"]);
+
+        let back = Op::AddSpace { space: qualified }.unqualified("box");
+        assert_eq!(back, op, "qualified then unqualified is the same space again");
+        assert_eq!(back.space_id(), "s1");
+
+        let split = Op::SplitPane {
+            space: "s1".into(),
+            tab: "tb".into(),
+            target: "p1".into(),
+            axis: Axis::Row,
+            new_pane: "p4".into(),
+            terminal: "box/t4".into(),
+            container: "c".into(),
+        };
+        assert_eq!(split.space_id(), "s1");
+        let Op::SplitPane { terminal, .. } = split.unqualified("box") else { panic!("a split") };
+        assert_eq!(terminal, "t4");
+
+        // An edit of a space that is not the machine's is left alone.
+        let rename = Op::RenameSpace { id: "other".into(), name: "x".into() };
+        assert_eq!(rename.clone().unqualified("box"), rename);
     }
 
     #[test]
