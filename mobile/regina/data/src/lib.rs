@@ -234,6 +234,7 @@ fn ov_tab(t: OverviewTab, theme: &themes::TerminalTheme) -> OvTab {
         key: t.key,
         label: t.label,
         active: t.active,
+        settled: t.settled,
         left: t.left,
         right: t.right,
         up: t.up,
@@ -303,6 +304,8 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
                 pos: t.pos as f64,
                 can_left: t.can_left,
                 can_right: t.can_right,
+                settled: t.settled,
+                blocked: t.blocked,
             })
             .collect(),
         tab_prev: v.tab_prev,
@@ -624,6 +627,7 @@ fn placeholder(source: &str) -> Option<Value> {
             key: String::new(),
             label: String::new(),
             active: false,
+            settled: false,
             left: String::new(),
             right: String::new(),
             up: String::new(),
@@ -863,6 +867,8 @@ impl Regina {
             "terminal" => {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
+                // The tabs the app put away on this screen: its own record, passed with the request.
+                core.set_settled(&texts(args, 4));
                 term_value(core, &text(args, 0), &themes::by_id(&text(args, 3))).to_value()
             }
             "paneLayout" => {
@@ -916,6 +922,7 @@ impl Regina {
             "overview" => {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
+                core.set_settled(&texts(args, 6));
                 let theme = themes::by_id(&text(args, 3));
                 let v = core.overview(&text(args, 0), &text(args, 4), number(args, 5) as usize);
                 Overview {
@@ -945,6 +952,7 @@ impl Regina {
                         key: String::new(),
                         label: String::new(),
                         active: false,
+                        settled: false,
                         left: String::new(),
                         right: String::new(),
                         up: String::new(),
