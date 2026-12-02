@@ -93,6 +93,7 @@ component TerminalCanvas
     cellWidth: number
     scrollbar: bool
     scrollSpeed: number
+    ligatures: bool
   action heard(t: string)
     onMessage(t)
   // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
@@ -101,7 +102,7 @@ component TerminalCanvas
       preventDefault()
   view
     if frame != ""
-      canvas surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      canvas surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
       scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row
@@ -140,6 +141,7 @@ component PaneCanvas
     cellWidth: number
     scrollbar: bool
     scrollSpeed: number
+    ligatures: bool
   action heard(t: string)
     onMessage(terminalKey, t)
   // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
@@ -148,7 +150,7 @@ component PaneCanvas
       preventDefault()
   view
     if frame != ""
-      canvas surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      canvas surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
       scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row

@@ -73,7 +73,7 @@ fi
 if group render; then
   expect "regina-render: fonts, atlas, boxes, scene, compositor" 0 "test result: ok. 20 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --lib
-  expect "regina-render: golden images" 0 "test result: ok. 9 passed" -- \
+  expect "regina-render: golden images" 0 "test result: ok. 11 passed" -- \
     wrap cargo test --manifest-path crates/regina-render/Cargo.toml --test golden
 fi
 

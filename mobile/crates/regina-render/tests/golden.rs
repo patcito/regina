@@ -273,3 +273,64 @@ fn a_wider_cell_keeps_the_text_centred_and_stretches_box_drawing() {
     let view = View { width: w, height: h, origin: (pad as i32, pad as i32), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale: SCALE };
     check("cell-width", &r.draw(&f, &view));
 }
+
+const LIGATURE_TEXT: &str = "=> -> != >= <= === !== </> www\r\n<-> :: ++ -- && || /* */ // ## ..\r\n$ ";
+
+fn ligature_picture(f: &Frame, ligatures: bool) -> Image {
+    let mut r = Renderer::new(fonts(), 20.0, SCALE);
+    r.glyphs.set_ligatures(ligatures);
+    let m = r.glyphs.metrics();
+    let pad = 8;
+    let (w, h) = (f.cols as u32 * m.cell_w + 2 * pad, f.rows as u32 * m.cell_h + 2 * pad);
+    let view = View { width: w, height: h, origin: (pad as i32, pad as i32), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, hover_link: 0, scrollbar: false, scale: SCALE };
+    r.draw(f, &view)
+}
+
+#[test]
+fn ligatures_join_the_cells_of_a_run_when_asked_and_not_otherwise() {
+    let mut s = session(34, 3, Settings::default());
+    s.ingest(StreamEvent::Data(LIGATURE_TEXT.as_bytes().to_vec()), Instant::now());
+    let mut f = s.frame();
+    f.cursor = None;
+    let off = ligature_picture(&f, false);
+    let on = ligature_picture(&f, true);
+    check("ligatures-off", &off);
+    check("ligatures-on", &on);
+    let (_, differ) = on.diff(&off, 3);
+    assert!(differ > 200, "the ligatures change the picture ({differ} pixels)");
+    // Off is what it always was: cell by cell.
+    assert_eq!(ligature_picture(&f, false).pixels, off.pixels);
+}
+
+#[test]
+fn ligatures_break_at_the_cursor_a_selection_and_a_colour_change() {
+    let mut s = session(24, 3, Settings::default());
+    s.ingest(StreamEvent::Data("a => b\r\nc != d\r\ne -> f".as_bytes().to_vec()), Instant::now());
+    let mut f = s.frame();
+    f.cursor = None;
+    let whole = ligature_picture(&f, true);
+    let plain = ligature_picture(&f, false);
+    // The cursor on the second character of "=>" (row 0, col 3): the arrow is drawn cell by cell there.
+    let mut cursor = f.clone();
+    cursor.cursor = Some(regina_frame::FrameCursor { col: 3, row: 0, shape: regina_frame::CursorShape::Bar, color: regina_frame::Rgb::new(250, 250, 0), text_color: regina_frame::Rgb::default(), blinking: false, wide: false });
+    // A selected "!" (row 1, col 3) has the selection's background: no run across it.
+    let mut selected = cursor.clone();
+    selected.cursor = None;
+    selected.cells[24 + 3].bg = f.selection;
+    // A recoloured ">" (row 2, col 3).
+    let mut coloured = selected.clone();
+    coloured.cells[48 + 3].fg = regina_frame::Rgb::new(255, 0, 0);
+    let drawn = ligature_picture(&coloured, true);
+    check("ligatures-broken", &drawn);
+    assert_ne!(drawn.pixels, whole.pixels);
+    let on_cursor = ligature_picture(&cursor, true);
+    let off_cursor = ligature_picture(&cursor, false);
+    let row0 = |img: &Image| {
+        let w = img.width as usize;
+        let rows = img.height as usize / 3;
+        img.pixels[..rows * w * 4].to_vec()
+    };
+    // Row 0 of the cursor picture: the arrow is broken at the cursor, so it is the cell-by-cell row (no run).
+    assert_eq!(row0(&on_cursor)[..], row0(&off_cursor)[..], "no ligature across the cursor's cell");
+    assert_ne!(row0(&whole), row0(&plain), "and the arrow is joined when the cursor is elsewhere");
+}

@@ -391,6 +391,7 @@ shape FileSettings
   soundDone: string
   soundBlocked: string
   scrollSpeed: number
+  fontLigatures: bool
 
 // What the core on this computer is (herdr-core): installed, running, updatable, and the
 // step (install, start, update, add a machine) in progress or just done.
@@ -548,6 +549,8 @@ component Regina
   state paddingY = 4 persist
   state cellWidth = 1 persist
   state scrollSpeed = 1 persist
+  // Programming ligatures in terminal text (settings.json: font_ligatures; off as in the old app).
+  state fontLigatures = false persist
   // Attention sounds (settings.json: sounds.enabled, sounds.done, sounds.blocked): empty is the built-in sound.
   state soundsOn = true persist
   state soundDone = "" persist
@@ -768,7 +771,7 @@ component Regina
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
-  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}`
+  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}|${fontLigatures}`
   // The keys the desktop runs (ready ones), by chord, for the global capture below.
   derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
   derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
@@ -933,12 +936,14 @@ component Regina
         soundDone = sf.soundDone
       if sf.present.includes("soundBlocked")
         soundBlocked = sf.soundBlocked
+      if sf.present.includes("fontLigatures")
+        fontLigatures = sf.fontLigatures
       appliedRev = sf.rev
   task saveFile when desktop and appliedRev != "" and sig != savedSig key=sig
     after(250, saveFileNow)
   action saveFileNow
     savedSig = sig
-    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked)
+    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked, fontLigatures)
 
   // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
   // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
@@ -1953,6 +1958,8 @@ component Regina
     send chimed = soundPlay("done", soundDone)
   action tryBlocked
     send chimed = soundPlay("blocked", soundBlocked)
+  action setFontLigatures(on: bool)
+    fontLigatures = on
   action setScrollSpeed(v: string)
     scrollSpeed = match parseNumber(v) { case some(n) => max(0.1, min(5, n)), case none => scrollSpeed }
   action setCellWidth(v: string)
@@ -2167,7 +2174,7 @@ component Regina
                           SessionIcon(icon=p.icon, tile=p.tile, size=14)
                           text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
+                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
                   if not paneLay.zoomed
                     for d in paneLay.dividers key=d.id
                       view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
@@ -2192,7 +2199,7 @@ component Regina
                                   row gap=6 align-items="center" padding="0 8px" height=22 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
                                     text (p.name != "" ? p.name : p.label) font="-exact-caption1" color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0
                                 for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
+                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
                             for d in fw.dividers key=d.id
                               view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent * (d.vertical ? fw.w : fw.h)) aria-label="Resize Panes" testId=`float-divider-${fw.key}-${d.index}`
                           view position="absolute" right=0 bottom=0 width=16 height=16 touch-action="none" pan=floatPan(fw.id, "size") panrelease=floatRelease(fw.id, "size") aria-label="Resize Window" testId=`float-size-${fw.key}`
@@ -2211,7 +2218,7 @@ component Regina
                         view position="absolute" left="25%" top=0 width="50%" height="25%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "top") testId=`drop-${p.key}-top`
                         view position="absolute" left="25%" bottom=0 width="50%" height="25%" background-color="AccentColor" opacity=0.25 drop=paneDropped(p.key, "bottom") testId=`drop-${p.key}-bottom`
               else
-                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed)
+                TerminalCanvas(terminalKey=termKey, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -2681,7 +2688,7 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1)
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures)
                 section
                   header
                     text "Dark"
@@ -2749,6 +2756,9 @@ component Regina
                     row
                       text "Scrollbar"
                       input type="checkbox" switch checked=paneScrollbars change=setPaneScrollbars aria-label="Scrollbar" testId="set-scrollbars"
+                    row
+                      text "Ligatures"
+                      input type="checkbox" switch checked=fontLigatures change=setFontLigatures aria-label="Ligatures" testId="set-ligatures"
                     row
                       text "Padding Sides"
                       input type="number" value=`${paddingX}` change=setPaddingX min=0 max=64 step=1 aria-label="Padding Sides" testId="set-padding-x"
