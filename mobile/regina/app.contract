@@ -24,6 +24,7 @@ use EmptyState, Badge from "exact:content"
 use getSupportedFormats, detectedBarcodes, BarcodeFormats, BarcodeScan from "@exact/barcode-detection"
 use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, CameraStatus, MediaTrackConstraints from "@exact/media-capture"
 use showNotification, setAppBadge, clearAppBadge, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
+use ClipboardItem from "@exact/clipboard"
 use TerminalCanvas, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
 
 routes nav
@@ -619,6 +620,7 @@ component Regina
 
   // ---- screen state ----
   state now = 0
+  state pasteImageWant = 0
   state query = ""
   state searching = false
   state statusFilter: string[] = []
@@ -1792,6 +1794,16 @@ component Regina
     showPicker("send-photo")
   action sendFile
     showPicker("send-file")
+  // The image on the clipboard (a screenshot, a copied photo), sent like a picked photo; text on it is pasted as text.
+  // Android reads the clipboard only while the app's window has focus, and a menu's popup holds it until it is gone:
+  // the read waits for the menu to close.
+  action pasteImage
+    pasteImageWant = pasteImageWant + 1
+  task pasteImageLater when pasteImageWant > 0 key=pasteImageWant
+    after(350, pasteImageNow)
+  action pasteImageNow
+    if termKey != ""
+      send termSent = terminalClipImage(termKey, "")
   action filesPicked(files: Picked[])
     if termKey != "" and files.length > 0
       send termSent = terminalUpload(termKey, files.map(f => `${f.name}\t${f.path}`).join("\n"))
@@ -3465,6 +3477,10 @@ component Regina
         button press=pasteClipboard popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste"
           image "symbol:add"
           text "Paste"
+        if canSend
+          button press=pasteImage popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste-image"
+            image "symbol:camera"
+            text "Paste Image"
         button press=runCommand("terminal.select_all", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-select-all"
           image "symbol:list"
           text "Select All"
@@ -3535,6 +3551,9 @@ component Regina
           button press=sendFile popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-send-file"
             image "symbol:open-app"
             text "Send File"
+          button press=pasteImage popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-paste-image"
+            image "symbol:add"
+            text "Paste Image"
         button press=fontBigger popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-bigger"
           image "symbol:add"
           text "Larger Text"
@@ -3552,6 +3571,9 @@ component Regina
         button press=sendFile popovertarget="attach-menu" popovertargetaction="hide" testId="attach-file"
           image "symbol:open-app"
           text "File"
+        button press=pasteImage popovertarget="attach-menu" popovertargetaction="hide" testId="attach-paste-image"
+          image "symbol:add"
+          text "Paste Image"
       column id="more-keys" popover="auto" role="menu" aria-label="More Keys"
         for k in ["home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"] key=k
           button press=key(k) retainFocus=true popovertarget="more-keys" popovertargetaction="hide" testId=`more-${k}`

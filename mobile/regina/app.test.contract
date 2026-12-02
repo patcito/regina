@@ -1716,6 +1716,7 @@ test "the phone sends a photo or a file to the terminal from its menus and its k
   clock settle
   expect tree has "attach-photo"
   expect tree has "attach-file"
+  expect tree has "attach-paste-image"
   tap "attach-photo"
   clock settle
   pick "send-photo" "assets/icon.png"
@@ -1726,6 +1727,7 @@ test "the phone sends a photo or a file to the terminal from its menus and its k
   tap "terminal-more"
   expect tree has "tmenu-send-photo"
   expect tree has "tmenu-send-file"
+  expect tree has "tmenu-paste-image"
   tap "tmenu-send-file"
   clock settle
   pick "send-file" "assets/icon.png"

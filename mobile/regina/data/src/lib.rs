@@ -31,6 +31,13 @@
 //!   terminal is mirrored from AppCore (`sync_terminal`), and any other key is
 //!   the local preview.
 
+/// The binding `build.rs` generates from the app's plan (`contract::module_rust`): the native modules
+/// the Contract names, here `@exact/clipboard`, whose `read` only data code may call.
+pub mod modules {
+    #![allow(missing_docs, clippy::all, dead_code)]
+    include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+}
+
 use exact_data::storage;
 use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
 
@@ -128,6 +135,8 @@ pub struct Regina {
     drop_job: Option<DropJob>,
     /// Files a phone's picker chose, read from the app's temporary folder one at a time and sent to the terminal's machine.
     upload_job: Option<UploadJob>,
+    /// A clipboard image being pasted: the terminal whose machine gets it, until the clipboard's answer.
+    clip_job: Option<String>,
 }
 
 /// Files a picker chose, waiting to be read: their names and the `app:/tmp/picked` copies.
@@ -181,7 +190,7 @@ impl Default for Regina {
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None }
     }
 }
 
@@ -1322,7 +1331,7 @@ pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest 
 /// The terminal canvas's sources: the frame (`terminalFrame(key, now)`) and
 /// the mutations the canvas, the input field and the accessory bar send.
 const TERMINAL_SOURCES: &[&str] =
-    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend", "terminalDrop", "terminalUpload"];
+    &["terminalFrame", "terminalMessage", "terminalField", "terminalAccessory", "terminalKey", "terminalPaste", "terminalSend", "terminalDrop", "terminalUpload", "terminalClipImage"];
 
 fn arg_text(args: &[Value], i: usize, source: &str) -> Result<String, DataError> {
     args.get(i).and_then(Value::as_str).map(str::to_string).ok_or_else(|| DataError::BadArguments(source.into()))
@@ -1496,6 +1505,7 @@ fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Va
         })(),
         "terminalDrop" => Err(DataError::Unavailable("a drop is answered by the data source, after the host gave the paths".into())),
         "terminalUpload" => Err(DataError::Unavailable("an upload is answered by the data source, after the host copied the files".into())),
+        "terminalClipImage" => Err(DataError::Unavailable("a clipboard image is answered by the data source, after the host read the clipboard".into())),
         "terminalPaste" => (|| {
             let (k, t) = (arg_text(args, 0, source)?, arg_text(args, 1, source)?);
             terminal::paste(&k, &t).map(|v| term_frame(v, None)).map_err(unavailable)
@@ -1807,6 +1817,28 @@ impl Regina {
         terminal::frame(&job.key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable)
     }
 
+    /// The clipboard answered a paste of an image: its PNG (a sanitized copy under `app:/tmp/`) is read and sent like a
+    /// picked photo; a clipboard with text only is pasted as text.
+    fn clipboard_read(&mut self, outcome: &Outcome) -> Result<Answer, DataError> {
+        let key = self.clip_job.take().unwrap_or_default();
+        let frame = || terminal::frame(&key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable);
+        match modules::clipboard::read_reply(outcome) {
+            Ok(items) => {
+                if let Some(path) = items.iter().find_map(|i| i.image_png.clone()) {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                    self.upload_job = Some(UploadJob { key: key.clone(), todo: vec![(format!("paste-{stamp}.png"), path)] });
+                    return self.upload_next();
+                }
+                match items.iter().find_map(|i| i.text_plain.clone().filter(|t| !t.is_empty())) {
+                    Some(text) => _ = terminal::paste(&key, &text),
+                    None => terminal::set_notice("The clipboard has no image"),
+                }
+            }
+            Err(e) => terminal::set_notice(&regina_app::transfer::clipboard_refusal(&e.code, &e.message)),
+        }
+        frame()
+    }
+
     /// A picked file was read (or refused): send it, and go on to the next.
     fn uploaded(&mut self, result: Result<serde_json::Value, String>) -> Result<Answer, DataError> {
         if let Some(job) = self.upload_job.as_mut() {
@@ -1843,6 +1875,10 @@ impl Regina {
             }
             self.upload_job = Some(UploadJob { key: key.clone(), todo: picked });
             return self.upload_next();
+        }
+        if source == "terminalClipImage" {
+            self.clip_job = Some(key);
+            return Ok(Answer::Later(modules::clipboard::read()));
         }
         if source == "terminalDrop" {
             let handles = arg_text(args, 1, source)?;
@@ -1908,7 +1944,7 @@ impl DataSource for Regina {
     fn grants(&self) -> &str {
         static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         GRANTS.get_or_init(|| {
-            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp/picked\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
+            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp\nclipboard.read\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
         })
     }
 
@@ -1970,8 +2006,12 @@ impl DataSource for Regina {
     }
 
     fn parse(&mut self, store: &mut Store, source: &str, args: &[Value], outcome: Outcome) -> Result<Answer, DataError> {
+        // The clipboard's own reply (the first step of a pasted image); its file read, the second, answers like an upload.
+        if source == "terminalClipImage" && self.upload_job.is_none() {
+            return self.clipboard_read(&outcome);
+        }
         let result = storage::response(outcome);
-        if source == "terminalUpload" {
+        if source == "terminalUpload" || source == "terminalClipImage" {
             return self.uploaded(result);
         }
         if source == "terminalDrop" {

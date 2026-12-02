@@ -154,6 +154,18 @@ pub fn picked_bytes(result: Result<String, String>) -> Result<Vec<u8>, String> {
     b64_decode(data).ok_or_else(|| "the file's bytes are not base64".to_string())
 }
 
+/// What to tell a person whose paste of the clipboard was refused (`@exact/clipboard`'s error `code`).
+pub fn clipboard_refusal(code: &str, message: &str) -> String {
+    match code {
+        "NotAllowedError" => "Allow pasting from the clipboard, then try again".into(),
+        "DataError" => "That clipboard image is too large or not a picture".into(),
+        "NotReadableError" => "The clipboard could not be read, try again".into(),
+        "NotSupportedError" => "This device cannot paste an image".into(),
+        _ if message.is_empty() => "Couldn't read the clipboard".into(),
+        _ => format!("Couldn't read the clipboard: {message}"),
+    }
+}
+
 /// The Downloads folder here: `XDG_DOWNLOAD_DIR` (the environment, then
 /// `user-dirs.dirs`) on Linux, else `~/Downloads`.
 pub fn downloads_folder() -> PathBuf {
@@ -339,6 +351,14 @@ mod tests {
         assert_eq!(picked_bytes(Ok(format!(r#"{{"base64":"{}"}}"#, b64_encode(b"photo")))).unwrap(), b"photo");
         assert!(picked_bytes(Ok("{}".into())).is_err());
         assert!(picked_bytes(Err("denied".into())).is_err());
+    }
+
+    #[test]
+    fn a_refused_clipboard_read_is_said_plainly() {
+        assert_eq!(clipboard_refusal("NotAllowedError", "x"), "Allow pasting from the clipboard, then try again");
+        assert!(clipboard_refusal("DataError", "").contains("too large"));
+        assert_eq!(clipboard_refusal("Other", ""), "Couldn't read the clipboard");
+        assert_eq!(clipboard_refusal("Other", "boom"), "Couldn't read the clipboard: boom");
     }
 
     #[test]
