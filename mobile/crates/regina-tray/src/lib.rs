@@ -17,6 +17,7 @@
 //! the app is exactly as it was.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ksni::blocking::{Handle, TrayMethods};
@@ -78,9 +79,12 @@ type Queue = Arc<Mutex<VecDeque<(u64, Action)>>>;
 struct Model {
     state: State,
     queue: Queue,
-    seq: Arc<Mutex<u64>>,
     icons: Arc<Icons>,
 }
+
+/// Numbers choices for the life of the process, not of one tray: the view remembers the last number it acted
+/// on, and a tray turned off and on again must not start from 1 below it.
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Icons {
     plain: Vec<Icon>,
@@ -89,9 +93,8 @@ struct Icons {
 
 impl Model {
     fn push(&self, action: Action) {
-        let mut seq = self.seq.lock().unwrap();
-        *seq += 1;
-        self.queue.lock().unwrap().push_back((*seq, action));
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        self.queue.lock().unwrap().push_back((seq, action));
     }
 }
 
@@ -247,7 +250,7 @@ impl Tray {
     /// result is inert and says why in [`Tray::problem`].
     pub fn start() -> Tray {
         let queue: Queue = Arc::default();
-        let model = Model { state: State::default(), queue: queue.clone(), seq: Arc::default(), icons: Arc::new(icons()) };
+        let model = Model { state: State::default(), queue: queue.clone(), icons: Arc::new(icons()) };
         match model.spawn() {
             Ok(handle) => Tray { handle: Some(handle), queue, problem: None },
             Err(e) => Tray { handle: None, queue, problem: Some(e.to_string()) },
@@ -339,17 +342,23 @@ mod tests {
 
     #[test]
     fn choices_queue_in_order_and_are_settled_by_number() {
-        let model = Model { state: State::default(), queue: Arc::default(), seq: Arc::default(), icons: Arc::new(icons()) };
+        let model = Model { state: State::default(), queue: Arc::default(), icons: Arc::new(icons()) };
         model.push(Action::Show);
         model.push(Action::Open("h~t1".into()));
         model.push(Action::Quit);
         let tray = Tray { handle: None, queue: model.queue.clone(), problem: None };
-        assert_eq!(tray.peek(), Some((1, Action::Show)));
-        assert_eq!(tray.peek(), Some((1, Action::Show)), "peeking settles nothing");
-        tray.ack(2);
-        assert_eq!(tray.peek(), Some((3, Action::Quit)));
-        tray.ack(3);
+        // Numbers are process-wide (other tests push too): relative to the first.
+        let (first, action) = tray.peek().unwrap();
+        assert_eq!(action, Action::Show);
+        assert_eq!(tray.peek(), Some((first, Action::Show)), "peeking settles nothing");
+        tray.ack(first + 1);
+        assert_eq!(tray.peek(), Some((first + 2, Action::Quit)));
+        tray.ack(first + 2);
         assert_eq!(tray.peek(), None);
+        // A second tray goes on counting where the first stopped.
+        let again = Model { state: State::default(), queue: Arc::default(), icons: Arc::new(icons()) };
+        again.push(Action::Quit);
+        assert!(again.queue.lock().unwrap().front().unwrap().0 > first + 2);
         assert_eq!(Action::Open("k".into()).parts(), ("open", "k"));
     }
 }
