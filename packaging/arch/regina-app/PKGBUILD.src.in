@@ -46,9 +46,11 @@ package() {
   install -d "${pkgdir}/usr/lib/regina-app/assets"
   cp -R bin/assets/. "${pkgdir}/usr/lib/regina-app/assets/"
   install -d "${pkgdir}/usr/bin"
-  ln -s /usr/lib/regina-app/regina "${pkgdir}/usr/bin/regina-app"
+  ln -s /usr/lib/regina-app/regina "${pkgdir}/usr/bin/regina"
+  # The command line (regina-app do, ls, commands, status, check) is its own binary.
+  install -Dm755 bin/regina-app "${pkgdir}/usr/bin/regina-app"
   # The name the GPUI app installed under, so old scripts keep working.
-  ln -s regina-app "${pkgdir}/usr/bin/herdr-app"
+  ln -s regina "${pkgdir}/usr/bin/herdr-app"
   install -Dm644 share/icons/hicolor/1024x1024/apps/com.patcito.regina.png \
     "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/regina.png"
   install -Dm644 "${srcdir}/regina.desktop" "${pkgdir}/usr/share/applications/regina.desktop"
