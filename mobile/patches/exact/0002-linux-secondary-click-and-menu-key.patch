@@ -1,0 +1,30 @@
+diff --git a/host/linux/src/window/input.rs b/host/linux/src/window/input.rs
+index 7ef12482..6111a7a9 100644
+--- a/host/linux/src/window/input.rs
++++ b/host/linux/src/window/input.rs
+@@ -382,6 +382,11 @@ impl Input {
+                         if down && code == "Escape" {
+                             presenter.pointer_abandoned(now_ms)?;
+                         }
++                        // The Menu key and Shift+F10 ask for the focused
++                        // field's context menu, as on the Windows host.
++                        if down && presenter.edit_menu_key(&code, &key, event.repeat).0 {
++                            return Ok(());
++                        }
+                         press(
+                             presenter,
+                             &code,
+@@ -587,6 +592,13 @@ impl Input {
+         } else {
+             self.previous_click = None;
+             presenter.pointer_aux(bit, down, x, y, now_ms);
++            // The secondary button's release is the context menu's gesture,
++            // as the Windows host does it: `contextmenu` and `contextPopover`
++            // open from a mouse's right click. This host has no native
++            // text-editing menu to show, so a field's default one is dropped.
++            if bit == 2 && !down && self.buttons == 0 {
++                drop(presenter.edit_menu_at((x, y)));
++            }
+         }
+         Ok(())
+     }

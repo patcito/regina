@@ -213,6 +213,8 @@ pub enum PortRequest {
         value: String,
         on: Option<String>,
     },
+    /// `machine.exec`, typed: answered with its output as text (`crate::exec::ExecOutput::parse`).
+    Exec(crate::exec::ExecCall),
 }
 
 /// `regina_client::port::PortEvent`.
@@ -910,6 +912,13 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         Ok(n)
     }
 
+    fn exec(&mut self, host: &str, call: crate::exec::ExecCall) -> Result<u64, BackendError> {
+        let (conn, _) = self.link_mut(host)?;
+        let n = self.client.request(conn, PortRequest::Exec(call)).map_err(BackendError::Refused)?;
+        self.links.get_mut(host).expect("link_mut found it").pending.insert(n, PendingOp::Rpc);
+        Ok(n)
+    }
+
     fn screen(&self, _key: &TerminalKey) -> Option<Screen> {
         // A real terminal's screen is the VT engine's (Lane B's canvas over
         // regina-vt), fed by the Term events; styled runs here are the mock's.
@@ -1264,6 +1273,8 @@ mod tests {
             custom_title: String::new(),
             cwd: "/".into(),
             program: "zsh".into(),
+            agent: String::new(),
+            argv: Vec::new(),
             status,
             last_activity_ms: 1.0,
             cols: 80,

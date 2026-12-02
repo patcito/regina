@@ -16,6 +16,7 @@
 
 mod client;
 mod conn;
+pub mod exec;
 mod model;
 pub mod pairing;
 pub mod port;

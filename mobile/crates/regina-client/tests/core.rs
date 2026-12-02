@@ -606,3 +606,51 @@ fn the_port_passes_a_machine_call_to_the_core_and_returns_its_answer_or_its_refu
     assert_eq!(call("machine.list", serde_json::json!({})).unwrap()["machines"], serde_json::json!([]));
     assert!(call("machine.nope", serde_json::json!({})).is_err());
 }
+
+#[test]
+fn the_port_runs_a_typed_exec_on_the_core_and_answers_its_output_decoded() {
+    use regina_client::exec::ExecCall;
+    use regina_client::port::{Network, PortEvent, Request};
+    let core = Core::start();
+    let net = Network::new(quick());
+    let conn = net.dial(core.host());
+    let mut seen = Vec::new();
+    let mut wait = |what: &str, pred: &dyn Fn(&PortEvent) -> bool| -> PortEvent {
+        until(what, LONG, || {
+            seen.extend(net.drain().into_iter().map(|(_, e)| e));
+            let at = seen.iter().position(pred)?;
+            Some(seen.remove(at))
+        })
+    };
+    wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })));
+    let mut run = |call: ExecCall| -> std::result::Result<serde_json::Value, String> {
+        let n = net.request(conn, Request::Exec(call)).unwrap();
+        let PortEvent::Reply { result, .. } = wait("reply", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == n)) else {
+            unreachable!()
+        };
+        result.map(|text| serde_json::from_str(&text).unwrap()).map_err(|e| e.message)
+    };
+    // argv in a folder: its output comes back as text, its exit code with it.
+    let dir = std::env::temp_dir().join(format!("regina-exec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = run(ExecCall { argv: vec!["pwd".into()], cwd: Some(dir.display().to_string()), ..Default::default() }).unwrap();
+    assert_eq!(out["code"], 0, "{out}");
+    assert_eq!(out["stdout"].as_str().unwrap().trim_end(), std::fs::canonicalize(&dir).unwrap().display().to_string());
+    // A shell line with stdin and an environment; a failing one keeps its code and stderr.
+    let out = run(ExecCall {
+        line: Some("cat; printf ' %s' \"$REGINA_X\"; echo oops >&2; exit 3".into()),
+        env: vec![("REGINA_X".into(), "y".into())],
+        input: Some(b"in".to_vec()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(out["stdout"], "in y");
+    assert_eq!(out["stderr"], "oops\n");
+    assert_eq!(out["code"], 3);
+    // A machine the core does not know is the core's refusal, named.
+    let refused = run(ExecCall { argv: vec!["true".into()], on: Some("nobody".into()), ..Default::default() }).unwrap_err();
+    assert!(refused.contains("nobody"), "{refused}");
+    // Nothing to run never reaches the core.
+    assert!(run(ExecCall::default()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
