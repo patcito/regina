@@ -999,6 +999,17 @@ The desktop derive only: the phone layout shows none of it.
   app did. `REGINA_NO_SOUND` mutes. Windows has no player wired up yet.
 - **Notifications** stay `@exact/notifications` (macOS, iOS, Android). Exact has no notification module on Linux
   or Windows, so on Linux the data crate runs `notify-send` for the same alert (`alertNotify`, `REGINA_NO_NOTIFY`).
+- **The system tray** (Linux; `tray` in settings.json, on by default, Settings > General): `crates/regina-tray`
+  serves a freedesktop StatusNotifierItem and its dbusmenu from the data crate (`data/src/tray.rs`, ksni on zbus,
+  the stack Exact's Linux accessibility already links). Exact's Linux host has no status items (`-exact-menu="status"`
+  is Windows only) and cannot hide, minimize or raise its window, so the tray is Regina's own: the Regina logo, a dot on
+  it and the item's `NeedsAttention` status while sessions are blocked (the badge Linux has no other way to show), a
+  menu of New Session, each waiting session, Settings and Quit, and a click on the icon (which asks for the window,
+  best effort). Show/Hide and close-to-tray are **not** offered: they cannot be done without the host (the upstream
+  issue text is `exact-issue-tray-window-control.md`). The view says what to show with `trayUpdate`, polls the choices
+  with `trayPoll` once a second and settles them with `trayAck`. A desktop with no tray (GNOME without its
+  AppIndicator extension) shows nothing and the app is unchanged. `REGINA_NO_TRAY=1` keeps it off. The previous
+  desktop app (0.1.27) had no tray.
 - **The app icon's badge** is `setAppBadge` of `@exact/notifications`: the number of blocked terminals on every
   connected host, when `notificationStatus().badge` says the host has one (the Dock on a Mac). Linux and Windows
   have none, as the matrix says.

@@ -392,6 +392,7 @@ shape FileSettings
   soundBlocked: string
   scrollSpeed: number
   fontLigatures: bool
+  tray: bool
 
 // What the core on this computer is (herdr-core): installed, running, updatable, and the
 // step (install, start, update, add a machine) in progress or just done.
@@ -479,6 +480,13 @@ shape Reply
   code: string
   id: string
 
+// The oldest choice made in the system tray's menu not yet acted on (data/src/tray.rs): `seq` numbers it,
+// `action` is show, new, settings, open or quit, `arg` the terminal an open means. Empty `action`: none.
+shape TrayIn
+  seq: number
+  action: string
+  arg: string
+
 // What the previous (desktop) app left in its settings.json, mapped onto this app's values (data
 // legacySettings, read on this computer at launch; "" or 0 is a value it did not have).
 shape LegacySettings
@@ -511,6 +519,7 @@ fn numArg(a: string): number = match parseNumber(a) { case some(n) => n, case no
 fn keyAt(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
 fn afterOf(xs: string[], k: string): string = xs.length < 2 or not xs.includes(k) ? "" : keyAt(xs, xs.indexOf(k) > 0 ? xs.indexOf(k) - 1 : 1)
 fn firstKey(rows: Row[]): string = match rows.at(0) { case some(r) => r.key, case none => "" }
+fn nth(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
 fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
@@ -557,6 +566,9 @@ component Regina
   state scrollSpeed = 1 persist
   // Programming ligatures in terminal text (settings.json: font_ligatures; off as in the old app).
   state fontLigatures = false persist
+  // The system tray icon (Linux; settings.json: tray). On unless turned off.
+  state trayOn = true persist
+  state traySeen = 0
   // Attention sounds (settings.json: sounds.enabled, sounds.done, sounds.blocked): empty is the built-in sound.
   state soundsOn = true persist
   state soundDone = "" persist
@@ -741,6 +753,8 @@ component Regina
   mutation ctlDone as shape Reply refreshes ctl
   mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
   mutation settingsSaved as shape Reply refreshes sf
+  mutation traySet as shape Reply
+  mutation trayDone as shape Reply
   mutation cleared as shape Reply refreshes logLines
   mutation chimed as shape Reply
   mutation stepped as shape Reply refreshes coreSt then afterStep
@@ -782,7 +796,7 @@ component Regina
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
-  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}|${fontLigatures}`
+  derive sig = `${fontFamily}|${fontSize}|${cursorShape}|${cursorBlink}|${scrollback}|${echoPrediction}|${predictionUnderline}|${appearance}|${optionAsAlt}|${notifyOn}|${reconnect}|${confirmClose}|${themeId}|${copyOnSelect}|${clipboardWrite}|${paneScrollbars}|${minimumContrast}|${paddingX}|${paddingY}|${cellWidth}|${scrollSpeed}|${soundsOn}|${soundDone}|${soundBlocked}|${fontLigatures}|${trayOn}`
   // The keys the desktop runs (ready ones), by chord, for the global capture below.
   derive globalBinds = keymap.filter(b => b.section == "global" and b.ready)
   derive termBinds = keymap.filter(b => b.section == "terminal" and b.ready)
@@ -849,6 +863,36 @@ component Regina
     if home.alertSeq > chimedSeq and home.alertKind != ""
       send chimed = soundPlay(home.alertKind, home.alertKind == "done" ? soundDone : soundBlocked)
     chimedSeq = home.alertSeq
+
+  // ---- the system tray (Linux): its icon shows how many sessions wait, its menu is answered here ----
+  // Exact's Linux host has no tray (and cannot hide or raise its window), so the data crate serves a
+  // StatusNotifierItem itself (data/src/tray.rs) and this only says what to show and takes the choices back.
+  derive waitingRows = home.hosts.map(h => h.sections).flat().map(s => s.rows).flat().filter(r => r.status == "blocked")
+  derive waitingNames = waitingRows.map(r => `${r.key} ${r.title}`)
+  derive traySig = `${trayOn}|${home.attention}|${nth(waitingNames, 0)}|${nth(waitingNames, 1)}|${nth(waitingNames, 2)}|${nth(waitingNames, 3)}|${nth(waitingNames, 4)}|${nth(waitingNames, 5)}`
+  task trayShow when page.platform == "linux" and now > 0 key=traySig
+    after(1, trayShowNow)
+  action trayShowNow
+    send traySet = trayUpdate(trayOn, home.attention, nth(waitingNames, 0), nth(waitingNames, 1), nth(waitingNames, 2), nth(waitingNames, 3), nth(waitingNames, 4), nth(waitingNames, 5))
+  resource trayIn = trayPoll(now) when page.platform == "linux" and trayOn and now > 0 as shape TrayIn else empty(seq=0, action="", arg="") transient
+  task trayAct when trayIn.action != "" and trayIn.seq > traySeen key=trayIn.seq
+    after(1, trayRun)
+  action trayRun
+    if trayIn.seq > traySeen
+      let a = trayIn.action
+      traySeen = trayIn.seq
+      if a == "new"
+        newSession(home.activeHost, "")
+      else if a == "settings"
+        if settingsDepth == 0
+          openSettings()
+      else if a == "open"
+        openTerminal(trayIn.arg)
+      else if a == "show"
+        focus("term-input")
+      else if a == "quit"
+        close()
+      send trayDone = trayAck(trayIn.seq)
 
   // ---- the app icon's badge: how many terminals are blocked waiting for you (macOS Dock, iOS, Android; Linux and Windows have none) ----
   task badge when permission.badge and home.attention != badged key=home.attention
@@ -963,12 +1007,14 @@ component Regina
         soundBlocked = sf.soundBlocked
       if sf.present.includes("fontLigatures")
         fontLigatures = sf.fontLigatures
+      if sf.present.includes("tray")
+        trayOn = sf.tray
       appliedRev = sf.rev
   task saveFile when desktop and appliedRev != "" and sig != savedSig key=sig
     after(250, saveFileNow)
   action saveFileNow
     savedSig = sig
-    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked, fontLigatures)
+    send settingsSaved = settingsSave(fontFamily, fontSize, cursorShape, cursorBlink, scrollback, echoPrediction, predictionUnderline, appearance, optionAsAlt, notifyOn, reconnect, confirmClose, themeId, copyOnSelect, clipboardWrite, paneScrollbars, minimumContrast, paddingX, paddingY, cellWidth, scrollSpeed, soundsOn, soundDone, soundBlocked, fontLigatures, trayOn)
 
   // ---- keys: a key bound in keys.json runs its command before the focused field hears it ----
   // Only keys the app runs are taken (ready commands, and `send:` into an open terminal); any
@@ -2000,6 +2046,8 @@ component Regina
     send chimed = soundPlay("done", soundDone)
   action tryBlocked
     send chimed = soundPlay("blocked", soundBlocked)
+  action setTray(on: bool)
+    trayOn = on
   action setFontLigatures(on: bool)
     fontLigatures = on
   action setScrollSpeed(v: string)
@@ -2615,6 +2663,13 @@ component Regina
                   row
                     text "Confirm Before Closing"
                     input type="checkbox" switch checked=confirmClose change=setConfirmClose aria-label="Confirm Before Closing" testId="set-confirm-close"
+              if e.params.page == "general" and desktop and page.platform == "linux"
+                section
+                  row
+                    text "System Tray Icon"
+                    input type="checkbox" switch checked=trayOn change=setTray aria-label="System Tray Icon" testId="set-tray"
+                  footer
+                    text "An icon in the panel's tray with a menu: New Session, the sessions waiting for you, Settings and Quit, and a dot on the icon while a session waits. Needs a desktop with a tray (KDE, or GNOME with the AppIndicator extension)."
               if e.params.page == "general" and desktop
                 section
                   header

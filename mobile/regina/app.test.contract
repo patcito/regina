@@ -1147,6 +1147,23 @@ test "Settings > Terminal has the selection, clipboard and screen settings, whic
   expect state cellWidth == 1.4
   expect state paneScrollbars == false
 
+test "Settings > General has the system tray switch on Linux, on by default, and it is kept"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  expect tree has "set-tray"
+  expect state trayOn == true
+  tap "set-tray"
+  clock settle
+  expect state trayOn == false
+  tap "set-tray"
+  clock settle
+  expect state trayOn == true
+
 test "an alert plays its attention sound once, and the sound settings are kept"
   stored demoMode true
   prefer permission.notifications granted

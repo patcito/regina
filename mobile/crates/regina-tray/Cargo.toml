@@ -1,0 +1,25 @@
+[package]
+name = "regina-tray"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Regina desktop: the system tray icon on Linux (freedesktop StatusNotifierItem and its dbusmenu), with the Regina logo, an attention variant while sessions wait, and a menu that hands its choices back as actions"
+
+# Standalone so `cargo test` runs here; as a path dependency of the Exact data
+# crate this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_tray"
+
+[dependencies]
+# The tray is the freedesktop StatusNotifierItem protocol and its dbusmenu, over
+# zbus (the D-Bus stack Exact's own Linux accessibility already links, on
+# async-io, no tokio).
+ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
+png = "0.18"
+
+[dev-dependencies]
+# The test watcher: a StatusNotifierWatcher of our own, to see the item register.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

@@ -5,7 +5,7 @@
 #
 #   mobile/tests/run.sh            # everything
 #   mobile/tests/run.sh scripts    # one group: vt, terminal, render, echo, gpu, libs, scripts, app,
-#                                  #   client, netem, contract, screens
+#                                  #   client, netem, contract, screens, tray
 #
 # The screens group builds the Linux host (bun exact.mjs linux, under
 # /tmp/exact-rust-build.lock), runs app.test.contract on it headless and
@@ -68,6 +68,19 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
+fi
+
+if group tray; then
+  # The system tray (a StatusNotifierItem): the menu, the icons and the queue, then the item on a private
+  # session bus against a watcher of the test's own (its properties, its dbusmenu, a click coming back).
+  expect "regina-tray: the menu, the icons, the queue of choices" 0 "test result: ok. 4 passed" -- \
+    wrap cargo test --manifest-path crates/regina-tray/Cargo.toml --lib
+  if command -v dbus-run-session >/dev/null 2>&1; then
+    expect "regina-tray: registers on a session bus, answers GetLayout and Event, a click comes back" 0 "test result: ok. 2 passed" -- \
+      wrap dbus-run-session -- cargo test --manifest-path crates/regina-tray/Cargo.toml --test dbus -- --test-threads=1
+  else
+    echo "SKIP  tray: dbus-run-session is not installed"
+  fi
 fi
 
 if group render; then
@@ -402,7 +415,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 35 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 36 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
@@ -431,7 +444,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^59 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^60 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
