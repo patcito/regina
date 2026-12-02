@@ -107,6 +107,8 @@ impl PayloadParser for WireParser {
 
 const HOSTS_FILE: &str = "app:/data/hosts.json";
 const REPORT_FILE: &str = "app:/cache/regina-diagnostics.txt";
+/// Where a file downloaded for the share sheet is written (the share sheet takes an `app:/` path).
+const DL_DIR: &str = "app:/cache/dl";
 const SECRET: &str = "regina-hosts";
 /// The store a build before the integration kept (the transport's own): read
 /// once, folded into [`SECRET`] and the hosts file, then forgotten.
@@ -138,7 +140,25 @@ pub struct Regina {
     upload_job: Option<UploadJob>,
     /// A clipboard image being pasted: the terminal whose machine gets it, until the clipboard's answer.
     clip_job: Option<String>,
+    /// Files downloaded into memory for the share sheet, waiting to be written under `app:/cache/dl`.
+    dl_ready: Vec<(String, Vec<u8>)>,
+    /// The file being written for the share sheet (a piece at a time).
+    dl_out: Option<DlOut>,
 }
+
+/// A downloaded file on its way to `app:/cache/dl/<name>`.
+struct DlOut {
+    name: String,
+    bytes: Vec<u8>,
+    sent: usize,
+    /// The first request makes the folder; its answer is not looked at.
+    made: bool,
+    /// The first piece (or an empty file) is written, so the next ones are appended.
+    started: bool,
+}
+
+/// Bytes written to a file for the share sheet in one storage request (a JSON array of numbers).
+const DL_PIECE: usize = 192 << 10;
 
 /// Files a picker chose, waiting to be read: their names and the `app:/tmp/picked` copies.
 struct UploadJob {
@@ -191,7 +211,7 @@ impl Default for Regina {
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None }
     }
 }
 
@@ -728,7 +748,7 @@ fn placeholder(source: &str) -> Option<Value> {
             note_seq: 0.0,
         }
         .to_value(),
-        "hosts" | "diagnostics" | "logs" => Value::list(vec![]),
+        "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
         "controlInbox" => Value::list(vec![]),
         "controlAck" => reply(true, String::new(), "", String::new()),
@@ -1831,6 +1851,14 @@ impl Regina {
             self.paste_image(key);
             return Some(terminal::frame(key));
         }
+        if let Some(path) = m.strip_prefix("download-share ") {
+            let note = match self.core.download_to_memory(key, path) {
+                Ok(()) => format!("Downloading {}...", regina_app::transfer::name(path)),
+                Err(why) => why,
+            };
+            terminal::set_notice(&note);
+            return Some(terminal::frame(key));
+        }
         if let Some(path) = m.strip_prefix("download ") {
             let note = match self.core.download_file(key, path, false) {
                 Ok(()) => format!("Downloading {}...", regina_app::transfer::name(path)),
@@ -1936,6 +1964,50 @@ impl Regina {
         terminal::frame(&job.key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable)
     }
 
+    /// Polled while a terminal is open: nothing, or (once) a downloaded file written for the share sheet as
+    /// `[path, name, stamp]`. The file is made in `DL_PIECE` pieces (storage takes the bytes as a JSON array).
+    fn download_ready(&mut self) -> Result<Answer, DataError> {
+        if self.dl_out.is_none() {
+            let Some((name, bytes)) = self.dl_ready.pop() else { return Ok(Answer::Now(Value::list(vec![]))) };
+            self.dl_out = Some(DlOut { name, bytes, sent: 0, made: false, started: false });
+        }
+        self.download_next()
+    }
+
+    fn download_next(&mut self) -> Result<Answer, DataError> {
+        let Some(out) = self.dl_out.as_mut() else { return Ok(Answer::Now(Value::list(vec![]))) };
+        if !out.made {
+            out.made = true;
+            return Ok(Answer::Later(storage::request("fs.mkdir", json!({"path": DL_DIR}))));
+        }
+        // An empty file is still written once.
+        if !out.started || out.sent < out.bytes.len() {
+            let end = (out.sent + DL_PIECE).min(out.bytes.len());
+            let op = if out.started { "fs.appendFile" } else { "fs.writeFile" };
+            out.started = true;
+            let piece = out.bytes[out.sent..end].to_vec();
+            out.sent = end;
+            let path = format!("{DL_DIR}/{}", out.name);
+            return Ok(Answer::Later(storage::request(op, json!({"path": path, "bytes": piece}))));
+        }
+        let out = self.dl_out.take().expect("a file");
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        Ok(Answer::Now(Value::list(vec![Value::str(&format!("{DL_DIR}/{}", out.name)), Value::str(&out.name), Value::str(&stamp.to_string())])))
+    }
+
+    /// A request of the file being written was answered.
+    fn download_written(&mut self, outcome: Outcome) -> Result<Answer, DataError> {
+        if let (Some(out), Err(why)) = (self.dl_out.as_ref(), storage::response(outcome)) {
+            // The folder may already exist (the first answer); any other refusal ends the file.
+            if out.started {
+                terminal::set_notice(&format!("Couldn't prepare {}: {why}", out.name));
+                self.dl_out = None;
+                return Ok(Answer::Now(Value::list(vec![])));
+            }
+        }
+        self.download_next()
+    }
+
     /// The clipboard answered a paste of an image: its PNG (a sanitized copy under `app:/tmp/`) is read and sent like a
     /// picked photo; a clipboard with text only is pasted as text.
     fn clipboard_read(&mut self, outcome: &Outcome) -> Result<Answer, DataError> {
@@ -1977,6 +2049,9 @@ impl Regina {
         for done in self.core.take_transfers() {
             if !done.notice.is_empty() {
                 terminal::set_notice(&done.notice);
+            }
+            if let Some(file) = done.file {
+                self.dl_ready.push(file);
             }
             if let Ok(text) = regina_app::transfer::quote_paths(&done.paste) {
                 let _ = terminal::paste(&done.key, &text);
@@ -2100,6 +2175,9 @@ impl DataSource for Regina {
         if source == "paneFrames" {
             return self.pane_frames(store, args);
         }
+        if source == "downloadReady" {
+            return self.download_ready();
+        }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);
         }
@@ -2125,6 +2203,9 @@ impl DataSource for Regina {
     }
 
     fn parse(&mut self, store: &mut Store, source: &str, args: &[Value], outcome: Outcome) -> Result<Answer, DataError> {
+        if source == "downloadReady" {
+            return self.download_written(outcome);
+        }
         // The clipboard's own reply (the first step of a pasted image); its file read, the second, answers like an upload.
         if source == "terminalClipImage" && self.upload_job.is_none() {
             return self.clipboard_read(&outcome);
@@ -2287,6 +2368,47 @@ fn decode_base64(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A downloaded file is written for the share sheet in pieces: the folder, a write, appends, then its path.
+    #[test]
+    fn a_downloaded_file_is_written_in_pieces_then_named_for_the_share_sheet() {
+        use exact_runner::{Answer, DataSource, Outcome};
+        let mut r = super::Regina::default();
+        let reply = || Outcome::Storage(br#"{"version":1,"result":null}"#.to_vec());
+        // Nothing waits: an empty list, and nothing is asked.
+        assert!(matches!(r.download_ready(), Ok(Answer::Now(super::Value::List(l))) if l.is_empty()));
+        r.dl_ready.push(("big.bin".into(), vec![7; (super::DL_PIECE * 2) + 5]));
+        let mut asked = 0;
+        let mut answer = r.download_ready().unwrap();
+        while let Answer::Later(_) = answer {
+            asked += 1;
+            assert!(asked < 20, "the chain never ends");
+            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+        }
+        // The folder, then three pieces.
+        assert_eq!(asked, 4);
+        let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0].as_str(), Some("app:/cache/dl/big.bin"));
+        assert_eq!(l[1].as_str(), Some("big.bin"));
+        // An empty file is written once.
+        r.dl_ready.push(("empty.txt".into(), vec![]));
+        let mut asked = 0;
+        let mut answer = r.download_ready().unwrap();
+        while let Answer::Later(_) = answer {
+            asked += 1;
+            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+        }
+        assert_eq!(asked, 2);
+        // A refused write ends the file with a notice, and nothing is shared.
+        r.dl_ready.push(("nope.bin".into(), vec![1, 2, 3]));
+        let _ = r.download_ready().unwrap();
+        let _ = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+        let refused = Outcome::Storage(br#"{"version":1,"error":"disk full"}"#.to_vec());
+        let end = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], refused).unwrap();
+        assert!(matches!(end, Answer::Now(super::Value::List(l)) if l.is_empty()));
+        assert!(r.dl_out.is_none());
+    }
+
     #[test]
     fn the_desktop_sidebar_nests_worktrees_and_shows_branch_counts_and_logos_the_phone_keeps_its_order() {
         let mut core = super::AppCore::default();

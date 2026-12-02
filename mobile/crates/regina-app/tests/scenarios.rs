@@ -564,3 +564,36 @@ fn a_host_that_cannot_be_reached_says_why_on_the_home_and_terminal_screens() {
     assert!(t.offline.starts_with("Can’t reach box.unreachable.example: "), "{}", t.offline);
     assert_eq!(t.pending, "");
 }
+
+/// The phone has no Downloads folder: a file of the terminal's machine is read into memory, piece by
+/// piece, and handed over whole for the share sheet; a file past the limit is refused as it grows.
+#[test]
+fn a_download_is_kept_in_memory_for_the_share_sheet() {
+    let mut app = demo();
+    let key = app.home(&HomeQuery::default()).hosts[0].workspaces[0].rows[0].key.clone();
+    app.download_to_memory(&key, "demo.bin").unwrap();
+    for i in 0..5 {
+        app.tick(T0 + 2_000.0 + i as f64 * 1_000.0);
+    }
+    let done = app.take_transfers();
+    assert_eq!(done.len(), 1, "{done:?}");
+    let (name, bytes) = done[0].file.clone().expect("the file's bytes");
+    assert_eq!(name, "demo.bin");
+    assert_eq!(bytes.len(), 5 << 19);
+    assert!(bytes.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8), "pieces in order");
+    assert_eq!(done[0].notice, "");
+
+    app.download_to_memory(&key, "huge.bin").unwrap();
+    for i in 0..40 {
+        app.tick(T0 + 10_000.0 + i as f64 * 1_000.0);
+    }
+    let done = app.take_transfers();
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(done[0].file.is_none());
+    assert!(done[0].notice.starts_with("Couldn't download huge.bin") && done[0].notice.contains("24 MB"), "{}", done[0].notice);
+
+    app.download_to_memory(&key, "missing.txt").unwrap();
+    app.tick(T0 + 60_000.0);
+    let done = app.take_transfers();
+    assert!(done[0].file.is_none() && done[0].notice.contains("missing.txt"));
+}

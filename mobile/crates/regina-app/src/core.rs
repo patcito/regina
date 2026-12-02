@@ -622,7 +622,7 @@ pub struct RunOnCreate {
 /// One call of a put or a download waiting for its answer.
 enum Transfer {
     Put { key: String, name: String },
-    Download { key: String, host: HostId, machine: Option<String>, path: String, cwd: Option<String>, part: std::path::PathBuf, name: String, got: u64, paste: bool },
+    Download { key: String, host: HostId, machine: Option<String>, path: String, cwd: Option<String>, part: std::path::PathBuf, name: String, got: u64, paste: bool, keep: Option<Vec<u8>> },
 }
 
 impl Default for AppCore {
@@ -1539,8 +1539,34 @@ impl AppCore {
             name: crate::transfer::local_name(path),
             got: 0,
             paste,
+            keep: None,
         };
         self.start_piece(job)
+    }
+
+    /// Reads `path` of the machine terminal `key_text` runs on into memory, not into a folder (a phone has no
+    /// Downloads folder to write in): [`Self::take_transfers`] later gives its bytes, to be handed to the share sheet.
+    /// A file over [`crate::transfer::MAX_KEEP`] is refused as it grows past it.
+    pub fn download_to_memory(&mut self, key_text: &str, path: &str) -> Result<(), String> {
+        let key = TerminalKey::decode(key_text).ok_or("no such terminal")?;
+        let path = path.trim();
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err("Name a file to download".into());
+        }
+        let machine = crate::transfer::machine_of(&key.terminal).map(str::to_string);
+        let cwd = Some(self.terminal(key_text).cwd).filter(|c| !c.is_empty());
+        self.start_piece(Transfer::Download {
+            key: key_text.to_string(),
+            host: key.host.clone(),
+            machine,
+            path: path.to_string(),
+            cwd,
+            part: std::path::PathBuf::new(),
+            name: crate::transfer::local_name(path),
+            got: 0,
+            paste: false,
+            keep: Some(Vec::new()),
+        })
     }
 
     fn start_piece(&mut self, job: Transfer) -> Result<(), String> {
@@ -1553,7 +1579,9 @@ impl AppCore {
                 Ok(())
             }
             Err(e) => {
-                let _ = std::fs::remove_file(part);
+                if !part.as_os_str().is_empty() {
+                    let _ = std::fs::remove_file(part);
+                }
                 Err(e.to_string())
             }
         }
@@ -1575,25 +1603,45 @@ impl AppCore {
                     Err(why) => (vec![], format!("Couldn't send {name}: {}", machines::explain(&why))),
                 };
                 self.log(format!("put {name}: {}", if notice.is_empty() { "sent" } else { &notice }));
-                self.transfer_done.push(crate::transfer::Done { key, paste, notice });
+                self.transfer_done.push(crate::transfer::Done { key, paste, notice, file: None });
             }
-            Transfer::Download { key, host, machine, path, cwd, part, name, got, paste } => {
+            Transfer::Download { key, host, machine, path, cwd, part, name, got, paste, keep } => {
                 let fail = |this: &mut Self, why: String| {
-                    let _ = std::fs::remove_file(&part);
+                    if !part.as_os_str().is_empty() {
+                        let _ = std::fs::remove_file(&part);
+                    }
                     let notice = format!("Couldn't download {}: {}", crate::transfer::name(&path), machines::explain(&why));
                     this.log(notice.clone());
-                    this.transfer_done.push(crate::transfer::Done { key: key.clone(), paste: vec![], notice });
+                    this.transfer_done.push(crate::transfer::Done { key: key.clone(), paste: vec![], notice, file: None });
                 };
                 let (bytes, eof, _size) = match crate::transfer::read_answer(result) {
                     Ok(r) => r,
                     Err(why) => return fail(self, why),
                 };
-                let wrote = std::fs::OpenOptions::new().append(true).open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
-                if let Err(e) = wrote {
-                    return fail(self, e.to_string());
-                }
+                // Kept in memory (a phone): the pieces add up to the file, up to a limit.
+                let keep = match keep {
+                    Some(mut held) => {
+                        if held.len() + bytes.len() > crate::transfer::MAX_KEEP {
+                            return fail(self, format!("{} is over {} MB, more than the phone keeps to share", crate::transfer::name(&path), crate::transfer::MAX_KEEP >> 20));
+                        }
+                        held.extend_from_slice(&bytes);
+                        Some(held)
+                    }
+                    None => {
+                        let wrote = std::fs::OpenOptions::new().append(true).open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+                        if let Err(e) = wrote {
+                            return fail(self, e.to_string());
+                        }
+                        None
+                    }
+                };
                 let got = got + bytes.len() as u64;
                 if eof || bytes.is_empty() {
+                    if let Some(held) = keep {
+                        self.log(format!("downloaded {path} ({} bytes) to share", held.len()));
+                        self.transfer_done.push(crate::transfer::Done { key, paste: vec![], notice: String::new(), file: Some((name, held)) });
+                        return;
+                    }
                     let dir = crate::transfer::downloads_folder();
                     match crate::transfer::publish(&part, &dir, &name) {
                         Ok(landed) => {
@@ -1603,11 +1651,12 @@ impl AppCore {
                                 key,
                                 paste: if paste { vec![shown.clone()] } else { vec![] },
                                 notice: format!("Saved {shown}"),
+                                file: None,
                             });
                         }
                         Err(e) => fail(self, e.to_string()),
                     }
-                } else if let Err(why) = self.start_piece(Transfer::Download { key: key.clone(), host, machine, path: path.clone(), cwd, part: part.clone(), name, got, paste }) {
+                } else if let Err(why) = self.start_piece(Transfer::Download { key: key.clone(), host, machine, path: path.clone(), cwd, part: part.clone(), name, got, paste, keep }) {
                     fail(self, why);
                 }
             }
