@@ -900,6 +900,29 @@ What the desktop adds (all of it also harmless on a phone):
   or `xclip`/`xsel` on X11, and keeps an in-app copy when none is installed.
   Windows, Android and macOS use Exact's own `copyText` and paste event
   (Windows Terminal's habit: Ctrl+C with a selection copies it).
+- **Images, files and downloads** (`regina-app::transfer`, `AppCore::put_file` /
+  `download_file`, `regina/data/tests/transfer.rs`), 0.1.27's behaviour. A
+  terminal whose program runs on this computer (its host has a socket here and
+  the terminal is not a machine's, `machine/t7`) reads the clipboard itself, so
+  Ctrl+V (`terminal.paste_image`) sends the key. A terminal on another machine
+  cannot: Ctrl+V takes the clipboard's image (`wl-paste --type image/png`, or
+  xclip; PNG, JPEG, WebP, GIF, BMP up to 32 MiB), sends it beside the terminal
+  with the core's `terminal.put` (at most 8 MB, kept in the terminal's own
+  folder on that machine) and types the path it landed at, quoted, with a
+  trailing space and never Enter. Ctrl+Shift+V / `terminal.paste` pastes copied
+  files (a file manager's `text/uri-list`) as if dropped, text as text, and an
+  image alone as Ctrl+V does. Files dragged in from the desktop (Exact's `drop`
+  gives `doc:` handles, the data crate asks the host for their paths with
+  `fs.realpath`, grant `fs.read doc:/`) are typed in as their paths, or copied
+  to the other machine first (a folder is refused there, as in 0.1.27).
+  `terminal.download [path]` (palette, or `terminal.download:<path>` in
+  keys.json) asks for a path (the selection when it is one) and saves that
+  file of the terminal's machine into the Downloads folder
+  (`XDG_DOWNLOAD_DIR`, else `~/Downloads`) with `file.read_bytes` a piece at a
+  time, through the host the terminal is on, never over a file already there
+  (`name-2.ext`). A toast says what landed or why not. Where Exact has no
+  clipboard reader (Windows, macOS, phones) the image and file clipboard is not
+  read: dropping files works on every host that delivers drops.
 - **Resize**: the canvas re-fits the grid on every window size and tells the
   core (the existing `size` path). `home` is a split route, so a wide window
   shows the session list beside the terminal.

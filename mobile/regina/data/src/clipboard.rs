@@ -20,6 +20,48 @@ pub fn paste() -> Option<String> {
     imp::paste()
 }
 
+/// The clipboard's image (PNG, JPEG, GIF, WebP or BMP bytes, at most 32 MiB)
+/// and its file extension, when it holds one.
+pub fn image() -> Option<(&'static str, Vec<u8>)> {
+    imp::image()
+}
+
+/// The files a file manager copied, as paths on this computer (`text/uri-list`,
+/// GNOME's and KDE's copied-files types).
+pub fn files() -> Vec<String> {
+    imp::files()
+}
+
+/// `file://` URIs (one per line, `#` lines are comments) as local paths.
+pub fn uri_list_paths(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let rest = l.strip_prefix("file://")?;
+            let path = rest.find('/').map(|i| &rest[i..])?;
+            percent_decode(path)
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod imp {
     use std::io::{Read, Write};
@@ -60,6 +102,92 @@ mod imp {
                 }
             }
         }
+    }
+
+    const IMAGE_LIMIT: usize = 32 << 20;
+
+    fn have(var: &str) -> bool {
+        std::env::var_os(var).is_some_and(|v| !v.is_empty())
+    }
+
+    /// The types the clipboard offers (`wl-paste --list-types`, `xclip -t TARGETS`).
+    fn types() -> Vec<String> {
+        let mut attempts: Vec<(&str, Vec<&str>)> = Vec::new();
+        if have("WAYLAND_DISPLAY") {
+            attempts.push(("wl-paste", vec!["--list-types"]));
+        }
+        if have("DISPLAY") {
+            attempts.push(("xclip", vec!["-selection", "clipboard", "-t", "TARGETS", "-o"]));
+        }
+        for (tool, args) in attempts {
+            if let Some(out) = run(tool, &args, 1 << 16) {
+                return String::from_utf8_lossy(&out).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// One type's bytes.
+    fn read_type(mime: &str, limit: usize) -> Option<Vec<u8>> {
+        let mut attempts: Vec<(&str, Vec<&str>)> = Vec::new();
+        if have("WAYLAND_DISPLAY") {
+            attempts.push(("wl-paste", vec!["--no-newline", "--type", mime]));
+        }
+        if have("DISPLAY") {
+            attempts.push(("xclip", vec!["-selection", "clipboard", "-t", mime, "-o"]));
+        }
+        attempts.into_iter().find_map(|(tool, args)| run(tool, &args, limit))
+    }
+
+    /// A tool's output, read on its own thread so a program that holds the pipe cannot hang the app.
+    fn run(tool: &str, args: &[&str], limit: usize) -> Option<Vec<u8>> {
+        let mut child = Command::new(tool).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut o = Vec::new();
+            let _ = stdout.take(limit as u64 + 1).read_to_end(&mut o);
+            let _ = tx.send(o);
+        });
+        let out = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(o) => o,
+            Err(_) => {
+                let _ = child.kill();
+                Vec::new()
+            }
+        };
+        let ok = wait(child).is_some_and(|s| s.success());
+        (ok && !out.is_empty() && out.len() <= limit).then_some(out)
+    }
+
+    pub fn image() -> Option<(&'static str, Vec<u8>)> {
+        let types = types();
+        let mime = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"].into_iter().find(|m| types.iter().any(|t| t == m))?;
+        let bytes = read_type(mime, IMAGE_LIMIT)?;
+        let ext = match mime {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/bmp" => "bmp",
+            _ => "png",
+        };
+        Some((ext, bytes))
+    }
+
+    pub fn files() -> Vec<String> {
+        let types = types();
+        for t in ["text/uri-list", "x-special/gnome-copied-files", "x-special/KDE-copied-files"] {
+            if !types.iter().any(|x| x == t) {
+                continue;
+            }
+            if let Some(bytes) = read_type(t, 1 << 20) {
+                let paths = super::uri_list_paths(&String::from_utf8_lossy(&bytes));
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+        }
+        Vec::new()
     }
 
     pub fn copy(text: &str) -> bool {
@@ -109,5 +237,23 @@ mod imp {
     }
     pub fn paste() -> Option<String> {
         None
+    }
+    pub fn image() -> Option<(&'static str, Vec<u8>)> {
+        None
+    }
+    pub fn files() -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_managers_uri_list_is_paths() {
+        let list = "# comment\nfile:///home/pe/My%20Shots/a%C3%A9.png\r\nfile://localhost/tmp/b.txt\nhttps://example.com/x\n\n";
+        assert_eq!(uri_list_paths(list), vec!["/home/pe/My Shots/aé.png".to_string(), "/tmp/b.txt".to_string()]);
+        assert!(uri_list_paths("file:///bad%zz").is_empty());
     }
 }

@@ -27,6 +27,7 @@ pub mod real;
 pub mod screen;
 pub mod settings;
 pub mod themes;
+pub mod transfer;
 
 pub use backend::{Attached, Backend, BackendError, BackendEvent, LayoutState, NewIn, Op, ServerInfo, TermStream};
 pub use core::{AppCore, ImportReport, LegacyHost};

@@ -1625,3 +1625,33 @@ test "the phone layout has no tab settling"
   clock settle
   expect tree missing "tab-settled"
   expect tree missing "tab-bar"
+
+test "Download File asks for a path, and Ctrl+V and a file dropped on the terminal are the terminal's own"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  type "app" key "Control+Shift+P"
+  clock settle
+  clock data
+  expect tree has "cmd-terminal.download"
+  expect tree has "cmd-terminal.paste_image"
+  expect text "cmd-keys-terminal.paste_image" == "Ctrl+V"
+  tap "cmd-terminal.download"
+  clock settle
+  expect tree has "download-field"
+  type "download-field" "/srv/app/out.log"
+  expect state dlDraft == "/srv/app/out.log"
+  tap "download-cancel"
+  clock settle
+  // A file dragged in from the desktop lands on the terminal: no refusal, the terminal stays.
+  tap "route-terminal" drop file "assets/icon.png"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-terminal"

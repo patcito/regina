@@ -58,6 +58,7 @@ drive search "tap toggle-search" "type search code" "clock data"
 drive pair-link "tap home-more" "tap menu-connect" "tap connect-qr" "clock settle"
 # The desktop's command palette and keys dialog (Ctrl+Shift+P, Ctrl+Shift+/), in a desktop window.
 drive_desktop palette 1100x720 "type app key Control+Shift+P" "clock settle" "clock data"
+drive_desktop file-download 1100x720 "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "type app key Control+Shift+P" "clock settle" "tap cmd-terminal.download" "clock settle" "type download-field /srv/app/out.log"
 drive_desktop palette-filtered 1100x720 "type app key Control+Shift+P" "clock settle" "clock data" "type palette-input theme" "clock data"
 drive_desktop keys 1100x720 "type app key Control+Shift+/" "clock settle" "clock data"
 drive_desktop keyboard-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle"

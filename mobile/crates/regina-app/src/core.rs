@@ -583,6 +583,16 @@ pub struct AppCore {
     /// The hosts file or the secrets changed and must be written.
     pub hosts_dirty: bool,
     pub secrets_dirty: bool,
+    /// Puts and downloads in flight, by (host, rpc token): [`crate::transfer`].
+    transfers: BTreeMap<(HostId, u64), Transfer>,
+    transfer_done: Vec<crate::transfer::Done>,
+    transfer_seq: u64,
+}
+
+/// One call of a put or a download waiting for its answer.
+enum Transfer {
+    Put { key: String, name: String },
+    Download { key: String, host: HostId, machine: Option<String>, path: String, cwd: Option<String>, part: std::path::PathBuf, name: String, got: u64, paste: bool },
 }
 
 impl Default for AppCore {
@@ -628,6 +638,9 @@ impl AppCore {
             now: 0.0,
             hosts_dirty: false,
             secrets_dirty: false,
+            transfers: BTreeMap::new(),
+            transfer_done: Vec::new(),
+            transfer_seq: 0,
         }
     }
 
@@ -1245,7 +1258,13 @@ impl AppCore {
                     self.stream.push((text, event));
                 }
                 BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),
-                BackendEvent::Rpc { host, token, result } => self.machine_answer(&host, token, result),
+                BackendEvent::Rpc { host, token, result } => {
+                    if self.transfers.contains_key(&(host.clone(), token)) {
+                        self.transfer_answer(&host, token, result);
+                    } else {
+                        self.machine_answer(&host, token, result);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1410,6 +1429,130 @@ impl AppCore {
         book.ops.insert(token, label);
         book.note = String::new();
         Ok(())
+    }
+
+
+    // ---- files to and from a terminal's machine (transfer.rs) ----------------
+
+    /// Whether `key_text`'s program runs on another machine than this computer
+    /// (it then cannot read this computer's clipboard or files).
+    pub fn terminal_is_remote(&self, key_text: &str) -> bool {
+        let Some(key) = TerminalKey::decode(key_text) else { return false };
+        if self.demo {
+            return false;
+        }
+        let local = self.all_configs().iter().any(|c| c.id == key.host && !c.local_socket.is_empty());
+        crate::transfer::is_remote(local, &key.terminal)
+    }
+
+    /// Sends `bytes` as the file `name` beside terminal `key_text` (on its
+    /// machine); [`Self::take_transfers`] later says where it landed, to paste.
+    pub fn put_file(&mut self, key_text: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let key = TerminalKey::decode(key_text).ok_or("no such terminal")?;
+        if bytes.len() > crate::transfer::MAX_PUT {
+            return Err(format!("{name} is over {} MB, more than a paste carries", crate::transfer::MAX_PUT >> 20));
+        }
+        let params = crate::transfer::put_params(&key.terminal, name, bytes);
+        let token = self.backend_mut().rpc(&key.host, "terminal.put", params.to_string()).map_err(|e| e.to_string())?;
+        self.transfers.insert((key.host.clone(), token), Transfer::Put { key: key_text.to_string(), name: name.to_string() });
+        Ok(())
+    }
+
+    /// Saves `path` of the machine terminal `key_text` runs on into this
+    /// computer's Downloads folder (a relative path starts in the terminal's
+    /// folder); `paste`: its new path is then typed into the terminal.
+    pub fn download_file(&mut self, key_text: &str, path: &str, paste: bool) -> Result<(), String> {
+        let key = TerminalKey::decode(key_text).ok_or("no such terminal")?;
+        let path = path.trim();
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err("Name a file to download".into());
+        }
+        let dir = crate::transfer::downloads_folder();
+        self.transfer_seq += 1;
+        let part = crate::transfer::part_file(&dir, self.transfer_seq).map_err(|e| format!("Cannot write in {}: {e}", dir.display()))?;
+        let machine = crate::transfer::machine_of(&key.terminal).map(str::to_string);
+        let cwd = Some(self.terminal(key_text).cwd).filter(|c| !c.is_empty());
+        let job = Transfer::Download {
+            key: key_text.to_string(),
+            host: key.host.clone(),
+            machine,
+            path: path.to_string(),
+            cwd,
+            part,
+            name: crate::transfer::local_name(path),
+            got: 0,
+            paste,
+        };
+        self.start_piece(job)
+    }
+
+    fn start_piece(&mut self, job: Transfer) -> Result<(), String> {
+        let Transfer::Download { host, machine, path, cwd, got, part, .. } = &job else { return Ok(()) };
+        let params = crate::transfer::read_params(machine.as_deref(), path, cwd.as_deref(), *got);
+        let (host, part) = (host.clone(), part.clone());
+        match self.backend_mut().rpc(&host, "file.read_bytes", params.to_string()) {
+            Ok(token) => {
+                self.transfers.insert((host, token), job);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(part);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn transfer_answer(&mut self, host: &str, token: u64, result: Result<String, String>) {
+        let Some(job) = self.transfers.remove(&(host.to_string(), token)) else { return };
+        match job {
+            Transfer::Put { key, name } => {
+                let (paste, notice) = match crate::transfer::put_answer(result) {
+                    Ok(path) => (vec![path], String::new()),
+                    Err(why) => (vec![], format!("Couldn't send {name}: {}", machines::explain(&why))),
+                };
+                self.log(format!("put {name}: {}", if notice.is_empty() { "sent" } else { &notice }));
+                self.transfer_done.push(crate::transfer::Done { key, paste, notice });
+            }
+            Transfer::Download { key, host, machine, path, cwd, part, name, got, paste } => {
+                let fail = |this: &mut Self, why: String| {
+                    let _ = std::fs::remove_file(&part);
+                    let notice = format!("Couldn't download {}: {}", crate::transfer::name(&path), machines::explain(&why));
+                    this.log(notice.clone());
+                    this.transfer_done.push(crate::transfer::Done { key: key.clone(), paste: vec![], notice });
+                };
+                let (bytes, eof, _size) = match crate::transfer::read_answer(result) {
+                    Ok(r) => r,
+                    Err(why) => return fail(self, why),
+                };
+                let wrote = std::fs::OpenOptions::new().append(true).open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+                if let Err(e) = wrote {
+                    return fail(self, e.to_string());
+                }
+                let got = got + bytes.len() as u64;
+                if eof || bytes.is_empty() {
+                    let dir = crate::transfer::downloads_folder();
+                    match crate::transfer::publish(&part, &dir, &name) {
+                        Ok(landed) => {
+                            let shown = landed.display().to_string();
+                            self.log(format!("downloaded {path} to {shown}"));
+                            self.transfer_done.push(crate::transfer::Done {
+                                key,
+                                paste: if paste { vec![shown.clone()] } else { vec![] },
+                                notice: format!("Saved {shown}"),
+                            });
+                        }
+                        Err(e) => fail(self, e.to_string()),
+                    }
+                } else if let Err(why) = self.start_piece(Transfer::Download { key: key.clone(), host, machine, path: path.clone(), cwd, part: part.clone(), name, got, paste }) {
+                    fail(self, why);
+                }
+            }
+        }
+    }
+
+    /// What puts and downloads finished since the last call.
+    pub fn take_transfers(&mut self) -> Vec<crate::transfer::Done> {
+        std::mem::take(&mut self.transfer_done)
     }
 
     fn raise(&mut self, key: &TerminalKey, to: Status) {

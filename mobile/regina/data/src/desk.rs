@@ -572,7 +572,7 @@ mod tests {
         let terminal = help(&map, "terminal");
         let left = terminal.iter().find(|c| c.id == "ctrl-left").unwrap();
         assert_eq!((left.title.as_str(), left.keys.as_str()), ("Send Esc b", "Ctrl+Left"));
-        assert!(terminal.iter().all(|c| c.id != "ctrl-v"), "paste_image is not run yet");
+        assert!(terminal.iter().any(|c| c.id == "ctrl-v" && c.keys == "Ctrl+V"), "Ctrl+V pastes an image (or is the program's)");
     }
 
     #[test]
