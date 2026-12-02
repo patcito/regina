@@ -82,6 +82,20 @@ pub fn quote_paths(paths: &[String]) -> Result<String, &'static str> {
     Ok(out)
 }
 
+/// A program and its arguments as one line a POSIX shell reads back as they are.
+pub fn shell_words(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%~,".contains(c)) {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The extension of an image's bytes, by what they start with.
 pub fn image_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -264,6 +278,13 @@ mod tests {
         assert!(is_remote(true, "vps/t7"));
         assert_eq!(machine_of("vps/t7"), Some("vps"));
         assert_eq!(machine_of("t7"), None);
+    }
+
+    #[test]
+    fn an_argv_is_one_shell_line_that_reads_back_as_it_was() {
+        let w = |v: &[&str]| shell_words(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(w(&["claude", "--model", "opus"]), "claude --model opus");
+        assert_eq!(w(&["echo", "a b", "it's", ""]), r#"echo 'a b' 'it'\''s' ''"#);
     }
 
     #[test]

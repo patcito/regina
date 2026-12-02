@@ -923,6 +923,31 @@ What the desktop adds (all of it also harmless on a phone):
   (`name-2.ext`). A toast says what landed or why not. Where Exact has no
   clipboard reader (Windows, macOS, phones) the image and file clipboard is not
   read: dropping files works on every host that delivers drops.
+- **Control socket and command line** (`regina-app::control`, `regina/data/src/ctl.rs`,
+  `bin/regina-app`), 0.1.27's `herdr-app do / ls / commands / status / check`. The
+  window serves `$HERDR_APP_HOME/herdr-app.sock` (0600; one JSON line each way, the
+  old protocol: `{"do": name, "args": {...}}`, `{"ls": true}`, `{"commands": true}`,
+  `{"status": true}`) and the `regina-app` binary beside the launcher is its client:
+  `regina-app ls`, `regina-app do space.new --name api --folder /srv/api`,
+  `regina-app do tab.select --index 2`, `regina-app commands`, `regina-app status`,
+  `regina-app check [file or folder]` (reads keys.json, settings.json, themes/ and
+  layouts/ and says what is wrong, never writes), `regina-app --skill` (the agent
+  skill, `crates/regina-app/SKILL.md`). `do` takes `--key value` (JSON for lists) or one
+  JSON object, and runs the same command table as keys.json and the palette: an unknown
+  command, an unknown argument, a missing required one and a command the Exact app does not
+  run yet (`ready: false` in `commands`) are refused with the reason before anything runs.
+  The commands that name their target (`space.new`, `tab.new` with `name`, `folder`,
+  `machine`, `argv`, `task`, `focus`, `space.rename`, `tab.rename`, `space.close`,
+  `tab.close`, `terminal.kill`) run on the workspace; the others are the view's (the
+  shown space, tab, pane, the palette, the theme): they reach the contract through the
+  `controlInbox` poll, run through `runCommand` like a key and are answered by
+  `controlAck`, one per poll (a script waits about a second each). `argv` starts the
+  program in the new shell with `exec`, `task` is typed 4 seconds later. A view command
+  with two arguments, or aimed at another pane (`--pane`, `--terminal`), is refused rather than
+  run on the wrong pane. `shot` answers that the Exact window cannot draw itself (use the
+  compositor's screenshot). The socket is Unix only; `REGINA_NO_CONTROL=1` turns it off, and a
+  second window on the same home leaves it to the first. Not carried over: user JS mods
+  (`check <mod folder>`), a second launch raising the first window (the host's).
 - **Resize**: the canvas re-fits the grid on every window size and tells the
   core (the existing `size` path). `home` is a split route, so a wide window
   shows the session list beside the terminal.

@@ -467,6 +467,12 @@ shape Pairing
   fingerprint: string
   name: string
 
+// A command a script sent over the control socket that is the view's to run (regina-app do ...).
+shape CtlCmd
+  seq: number
+  name: string
+  arg: string
+
 shape Reply
   ok: bool
   error: string
@@ -691,6 +697,8 @@ component Regina
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
   // The desktop's files: keys.json and settings.json in the app's folder (herdr-app's, so an old install's keep working).
+  // The control socket (regina-app do ...): what a script asked that is the view's to run, one at a time, polled with the view's own state.
+  resource ctl = controlInbox(now, wsHostNow, routeKey, termKey, activeTabId, top(nav).name, fontSize) when desktop and now > 0 as shape CtlCmd[] else empty() transient
   resource keysState = keysRev(now) when desktop and now > 0 as shape KeysRev else empty(rev="", problem="")
   resource keymap = keymap(keysState.rev) when desktop and keysState.rev != "" as shape Bind[] else empty()
   resource helpGlobal = keysHelp(keysState.rev, "global") when desktop and onKeys as shape Cmd[] else empty()
@@ -730,6 +738,7 @@ component Regina
   mutation paneSent as shape TermFrame queue refreshes paneFrames then afterPaneMsg
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
+  mutation ctlDone as shape Reply refreshes ctl
   mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
   mutation settingsSaved as shape Reply refreshes sf
   mutation cleared as shape Reply refreshes logLines
@@ -862,6 +871,15 @@ component Regina
     after(1, showNotice)
   action showNotice
     toast = tframe.notice
+
+  derive ctlSeq = match first(ctl) { case some(c) => c.seq, case none => 0 }
+  derive ctlName = match first(ctl) { case some(c) => c.name, case none => "" }
+  derive ctlArg = match first(ctl) { case some(c) => c.arg, case none => "" }
+  task ctlRun when ctlSeq > 0 key=ctlSeq
+    after(1, ctlRunNow)
+  action ctlRunNow
+    runCommand(ctlName, ctlArg)
+    send ctlDone = controlAck(ctlSeq, toast)
 
   task toastOff when toast != "" key=toast
     after(2500, hideToast)

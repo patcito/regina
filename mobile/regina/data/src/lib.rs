@@ -42,6 +42,7 @@ use regina_app::{keys, settings, themes, AppKind, Status};
 use serde_json::json;
 
 pub mod wire;
+mod ctl;
 mod desk;
 mod setup;
 
@@ -51,7 +52,7 @@ mod shapes {
 }
 use shapes::{
     About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
+    CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
@@ -574,6 +575,8 @@ fn placeholder(source: &str) -> Option<Value> {
         .to_value(),
         "hosts" | "diagnostics" | "logs" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
+        "controlInbox" => Value::list(vec![]),
+        "controlAck" => reply(true, String::new(), "", String::new()),
         "coreStatus" => CoreStatus {
             checked: false,
             found: false,
@@ -1081,6 +1084,30 @@ impl Regina {
                     }
                     Err(e) => refused(e),
                 }
+            }
+            "controlInbox" => {
+                core.tick(number(args, 0));
+                let Some(hub) = ctl::hub() else { return self.persist(store, request_key(source, args), Value::list(vec![])) };
+                let view = ctl::View {
+                    host: text(args, 1),
+                    route: text(args, 2),
+                    focus: text(args, 3),
+                    tab: text(args, 4),
+                    page: text(args, 5),
+                    font_size: number(args, 6),
+                };
+                let dir = regina_app::settings_file::app_dir();
+                let mut problems: Vec<String> = regina_app::keymap::Keymap::parse(&std::fs::read_to_string(dir.join("keys.json")).unwrap_or_default()).problems.into_iter().map(|p| format!("keys: {p}")).collect();
+                problems.extend(Some(regina_app::settings_file::load(&dir).problem).filter(|p| !p.is_empty()).map(|p| format!("settings: {p}")));
+                Value::list(ctl::poll(core, &hub, &view, problems).into_iter().map(|(seq, name, arg)| CtlCmd { seq: seq as f64, name, arg }.to_value()).collect())
+            }
+            "controlAck" => {
+                if let Some(hub) = ctl::hub() {
+                    let seq = number(args, 0) as u64;
+                    let toast = text(args, 1);
+                    hub.ack(seq, if toast.is_empty() { json!({ "ok": true }) } else { json!({ "ok": true, "toast": toast }) });
+                }
+                ok("")
             }
             "workspaceDo" => {
                 core.set_demo(flag(args, 5));
@@ -1769,7 +1796,7 @@ impl Regina {
 /// terminal or the switcher, whose first is what they show).
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
-        "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" => Some(number(args, 0)),
+        "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
         "machines" => Some(number(args, 1)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
         _ => None,
