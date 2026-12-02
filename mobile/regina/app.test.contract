@@ -368,8 +368,6 @@ test "the layout setting picks the phone or the desktop interface"
   tap "layout-phone"
   back
   clock settle
-  back
-  clock settle
   tap "row-demoair~2"
   clock settle
   clock +1000
@@ -428,6 +426,7 @@ test "the switcher shows every terminal, switches host and closes a card"
 
 test "settings search finds a setting and opens its page"
   stored demoMode true
+  stored layout "phone"
   clock +1000
   clock data
   tap "open-settings"
@@ -449,6 +448,7 @@ test "settings search finds a setting and opens its page"
   expect text "diag-echo-demostudio" == "Available (regina_echo)"
 
 test "interface, theme, terminal and keyboard settings are kept"
+  stored layout "phone"
   clock +1000
   tap "open-settings"
   clock settle
@@ -677,7 +677,7 @@ test "the palette closes with Escape and again with its own key, and a command o
   clock settle
   clock +1000
   clock data
-  expect tree has "route-settings"
+  expect tree has "route-page-general"
 
 test "Ctrl+, opens Settings and Ctrl+Shift+/ the keys dialog, which shows the live keymap"
   clock +1000
@@ -686,7 +686,7 @@ test "Ctrl+, opens Settings and Ctrl+Shift+/ the keys dialog, which shows the li
   clock data
   type "app" key "Control+,"
   clock settle
-  expect tree has "route-settings"
+  expect tree has "route-page-general"
   back
   clock settle
   type "app" key "Control+Shift+/"
@@ -1349,3 +1349,162 @@ test "the phone layout has no tab overview"
   tap "row-demostudio~1"
   clock settle
   expect tree missing "tab-overview"
+
+// Settings on the desktop are one window: a list of sections beside one page, a Close in the header, Escape and Back out.
+test "the desktop settings window has a section list, a Close, a Back from a sub-page and Escape"
+  stored demoMode true
+  resize 1100x720
+  clock +1000
+  clock data
+  expect state desktop == true
+  tap "open-settings"
+  clock settle
+  expect tree has "route-page-general"
+  expect tree has "settings-nav"
+  expect tree has "page-close"
+  expect tree missing "page-back"
+  // A section of the list replaces the page: one Close leaves the window, however many were visited.
+  tap "settings-terminal"
+  clock settle
+  expect tree has "route-page-terminal"
+  expect tree missing "route-page-general"
+  tap "settings-about"
+  clock settle
+  expect tree has "route-page-about"
+  tap "page-close"
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-page-about"
+  expect tree missing "settings-nav"
+  // Escape closes it too.
+  tap "open-settings"
+  clock settle
+  expect tree has "route-page-general"
+  type "app" key "Escape"
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-page-general"
+  // A sub-page has a Back to its section and still lights the section it belongs to; Close leaves both.
+  tap "open-settings"
+  clock settle
+  tap "settings-about"
+  clock settle
+  tap "open-licenses"
+  clock settle
+  expect tree has "route-page-licenses"
+  expect tree has "page-back"
+  tap "page-back"
+  clock settle
+  expect tree has "route-page-about"
+  tap "open-licenses"
+  clock settle
+  tap "page-close"
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-page-licenses"
+  expect tree missing "route-page-about"
+  // The search is in the list, and a hit opens its page in the window.
+  tap "open-settings"
+  clock settle
+  type "settings-search" "quic"
+  clock data
+  expect tree has "hit-diagnostics"
+  tap "hit-diagnostics"
+  clock settle
+  expect tree has "route-page-developer"
+  // A paired host's page has a Back and a Close as well.
+  type "settings-search" ""
+  clock data
+  tap "settings-hosts"
+  clock settle
+  tap "hostrow-demostudio"
+  clock settle
+  expect tree has "route-host"
+  expect tree has "hostdetail-back"
+  expect tree has "hostdetail-close"
+  tap "hostdetail-back"
+  clock settle
+  expect tree has "route-page-hosts"
+  tap "hostrow-demostudio"
+  clock settle
+  type "app" key "Escape"
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-host"
+  expect tree missing "route-page-hosts"
+
+test "the connect sheet and the keys dialog have a Close and leave with Escape on the desktop"
+  clock +1000
+  clock data
+  tap "empty-connect"
+  clock settle
+  expect tree has "route-connect"
+  expect tree has "connect-close"
+  tap "connect-close"
+  clock settle
+  expect tree missing "route-connect"
+  tap "empty-connect"
+  clock settle
+  type "app" key "Escape"
+  clock settle
+  expect tree missing "route-connect"
+  tap "empty-connect"
+  clock settle
+  tap "connect-manual"
+  clock settle
+  expect tree has "route-manual"
+  expect tree missing "route-connect"
+  type "app" key "Escape"
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-manual"
+  type "app" key "Control+Shift+/"
+  clock settle
+  expect tree has "route-keys"
+  type "app" key "Escape"
+  clock settle
+  expect tree missing "route-keys"
+
+test "the phone layout keeps full-page settings with a back and no window chrome"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  expect tree has "route-settings"
+  expect tree missing "settings-nav"
+  tap "settings-general"
+  clock settle
+  expect tree has "route-page-general"
+  expect tree missing "page-close"
+  expect tree missing "settings-nav"
+  back
+  clock settle
+  expect tree has "route-settings"
+  type "app" key "Escape"
+  clock settle
+  expect tree has "route-settings"
+
+// A window too narrow for the list beside the page puts the sections above it as tabs, still with its Close and Escape.
+test "a narrow desktop window shows the settings sections as tabs above the page"
+  stored demoMode true
+  resize 420x800
+  clock +1000
+  clock data
+  expect state desktop == true
+  tap "open-settings"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-page-general"
+  expect tree has "settings-tabs"
+  expect tree missing "settings-nav"
+  expect tree has "page-close"
+  tap "settings-terminal"
+  clock settle
+  expect tree has "route-page-terminal"
+  type "app" key "Escape"
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-page-terminal"
