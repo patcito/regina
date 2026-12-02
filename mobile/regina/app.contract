@@ -3094,32 +3094,33 @@ component Regina
                       input type="checkbox" switch checked=clipboardWrite change=setClipboardWrite aria-label="Programs May Copy Text" testId="set-clipboard-write"
                     footer
                       text "Copy on Select puts a mouse selection on the clipboard when you let go. Programs May Copy Text lets a program (over SSH too) put text there with OSC 52. A file:line link in the terminal opens at its line when settings.json has an editor, for example code -g {path}:{line}:{column}."
-                  section
-                    header
-                      text "Screen"
-                    row
-                      text "Scrollbar"
-                      input type="checkbox" switch checked=paneScrollbars change=setPaneScrollbars aria-label="Scrollbar" testId="set-scrollbars"
-                    row
-                      text "Ligatures"
-                      input type="checkbox" switch checked=fontLigatures change=setFontLigatures aria-label="Ligatures" testId="set-ligatures"
-                    row
-                      text "Padding Sides"
-                      input type="number" value=`${paddingX}` change=setPaddingX min=0 max=64 step=1 aria-label="Padding Sides" testId="set-padding-x"
-                    row
-                      text "Padding Top and Bottom"
-                      input type="number" value=`${paddingY}` change=setPaddingY min=0 max=64 step=1 aria-label="Padding Top and Bottom" testId="set-padding-y"
-                    row
-                      text "Minimum Contrast"
-                      input type="number" value=`${minimumContrast}` change=setContrast min=1 max=21 step=0.5 aria-label="Minimum Contrast" testId="set-contrast"
-                    row
-                      text "Cell Width"
-                      input type="number" value=`${cellWidth}` change=setCellWidth min=0.8 max=2 step=0.1 aria-label="Cell Width" testId="set-cell-width"
-                    row
-                      text "Scroll Speed"
-                      input type="number" value=`${scrollSpeed}` change=setScrollSpeed min=0.1 max=5 step=0.1 aria-label="Scroll Speed" testId="set-scroll-speed"
-                    footer
-                      text "Minimum Contrast moves text colours until they reach that ratio (1 leaves them as the program drew them). Cell Width stretches or narrows each cell around the font's own."
+                // The screen settings apply to a phone's canvas too (ligatures, scrollbar, padding, contrast, cell width, scroll speed).
+                section
+                  header
+                    text "Screen"
+                  row
+                    text "Scrollbar"
+                    input type="checkbox" switch checked=paneScrollbars change=setPaneScrollbars aria-label="Scrollbar" testId="set-scrollbars"
+                  row
+                    text "Ligatures"
+                    input type="checkbox" switch checked=fontLigatures change=setFontLigatures aria-label="Ligatures" testId="set-ligatures"
+                  row
+                    text "Padding Sides"
+                    input type="number" value=`${paddingX}` change=setPaddingX min=0 max=64 step=1 aria-label="Padding Sides" testId="set-padding-x"
+                  row
+                    text "Padding Top and Bottom"
+                    input type="number" value=`${paddingY}` change=setPaddingY min=0 max=64 step=1 aria-label="Padding Top and Bottom" testId="set-padding-y"
+                  row
+                    text "Minimum Contrast"
+                    input type="number" value=`${minimumContrast}` change=setContrast min=1 max=21 step=0.5 aria-label="Minimum Contrast" testId="set-contrast"
+                  row
+                    text "Cell Width"
+                    input type="number" value=`${cellWidth}` change=setCellWidth min=0.8 max=2 step=0.1 aria-label="Cell Width" testId="set-cell-width"
+                  row
+                    text "Scroll Speed"
+                    input type="number" value=`${scrollSpeed}` change=setScrollSpeed min=0.1 max=5 step=0.1 aria-label="Scroll Speed" testId="set-scroll-speed"
+                  footer
+                    text "Minimum Contrast moves text colours until they reach that ratio (1 leaves them as the program drew them). Cell Width stretches or narrows each cell around the font's own."
                 section
                   header
                     text "Echo Prediction"
