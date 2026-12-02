@@ -25,11 +25,11 @@ use regina_app::settings_file::{self, Prefs};
 use regina_app::{commands, themes};
 use serde_json::Value as Json;
 
-use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, Reply};
+use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply};
 use crate::{flag, number, text};
 
 pub const SOURCES: &[&str] =
-    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "soundPlay", "alertNotify"];
+    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "soundPlay", "alertNotify", "layoutView", "layoutList", "layoutDo"];
 
 /// Whether the source reads or writes the files (the bake must not).
 pub fn is_source(source: &str) -> bool {
@@ -41,6 +41,8 @@ pub fn placeholder(source: &str) -> Option<Value> {
     Some(match source {
         "keysRev" => KeysRev { rev: String::new(), problem: String::new() }.to_value(),
         "keymap" | "keysHelp" | "commandList" => Value::list(vec![]),
+        "layoutView" => layout_view(&regina_app::layouts::Effective { name: "main".into(), tree: serde_json::from_str(regina_app::layouts::SHIPPED[0].1).expect("valid"), problem: String::new() }),
+        "layoutList" => Value::list(vec![]),
         "settingsFile" => file_settings(&settings_file::Loaded { prefs: Prefs::default(), present: vec![], rev: String::new(), problem: String::new() }, String::new()),
         _ => return None,
     })
@@ -56,6 +58,38 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
             // The file is made (the defaults) or migrated on the first read.
             let (map, rev) = keymap::load(&dir);
             KeysRev { rev, problem: map.problems.join("; ") }.to_value()
+        }
+        "layoutView" => {
+            if number(args, 0) == 0.0 {
+                return placeholder(source).map(Ok);
+            }
+            let _ = regina_app::layouts::install(&dir);
+            layout_view(&regina_app::layouts::load(&dir, &regina_app::layouts::active(&dir)))
+        }
+        "layoutList" => {
+            let _ = regina_app::layouts::install(&dir);
+            let shown = regina_app::layouts::active(&dir);
+            Value::list(
+                regina_app::layouts::names(&dir)
+                    .into_iter()
+                    .map(|n| {
+                        let note = match (regina_app::layouts::is_shipped(&n), regina_app::layouts::fully_supported(&dir, &n)) {
+                            (_, false) => "uses mods this app cannot run".to_string(),
+                            (true, _) => "shipped".to_string(),
+                            (false, _) => "yours".to_string(),
+                        };
+                        LayoutItem { active: n == shown, name: n, note }.to_value()
+                    })
+                    .collect(),
+            )
+        }
+        "layoutDo" => {
+            let name = text(args, 0);
+            let given = regina_app::commands::find(&name).map(|c| regina_app::commands::shorthand(c, &text(args, 1))).unwrap_or(serde_json::Value::Null);
+            match regina_app::layouts::run(&dir, &name, &given) {
+                Ok(o) => Reply { ok: true, error: String::new(), code: String::new(), id: o.shown }.to_value(),
+                Err(e) => reply(false, &e),
+            }
         }
         "keymap" => {
             if text(args, 0).is_empty() {
@@ -607,4 +641,22 @@ mod tests {
         let float = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-k").unwrap();
         assert!(!float.ready);
     }
+}
+
+fn layout_view(e: &regina_app::layouts::Effective) -> Value {
+    let v = regina_app::layouts::view(e);
+    LayoutView {
+        name: v.name,
+        sidebar_shown: v.sidebar_shown,
+        sidebar_px: v.sidebar_px,
+        tabs_shown: v.tabs_shown,
+        tabs_vertical: v.tabs_vertical,
+        tabs_px: v.tabs_px,
+        theme_light: v.theme_light,
+        theme_dark: v.theme_dark,
+        font_size: v.font_size,
+        unsupported: v.unsupported.join(", "),
+        problem: v.problem,
+    }
+    .to_value()
 }

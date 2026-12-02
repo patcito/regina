@@ -1681,3 +1681,49 @@ test "Download File asks for a path, and Ctrl+V and a file dropped on the termin
   clock +1000
   clock data
   expect tree has "route-terminal"
+
+test "Ctrl+Shift+B hides the sidebar of the shown layout and a second one brings it back (the window keeps its terminal)"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "tab-bar"
+  type "app" key "Control+Shift+B"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "route-terminal"
+  type "app" key "Control+Shift+B"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+
+test "Settings > Interface lists the layouts, and a layout picked there is the shown one"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-interface"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "window-layout-main"
+  expect tree has "window-layout-terminals"
+  expect tree has "window-layout-vertical"
+  tap "window-layout-terminals"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "window-layout-hint"

@@ -128,6 +128,10 @@ fn direct(core: &mut AppCore, view: &View, name: &str, args: &Value) -> Option<V
             let Some(space) = core.space_of_tab(&host, &id) else { return Some(json!({ "error": format!("no tab {id}: `ls` lists them") })) };
             done(core.workspace_op("tab.close", &host, &space, &id, "").map_err(|e| e.to_string()), json!({ "ok": true, "tab": id }))
         }
+        n if n.starts_with("layout.") => Some(match regina_app::layouts::run(&regina_app::settings_file::app_dir(), n, args) {
+            Ok(o) => json!({ "ok": true, "layout": o.shown }),
+            Err(e) => json!({ "error": e }),
+        }),
         "terminal.kill" => {
             let Some(id) = text("terminal") else { return Some(json!({ "error": "terminal.kill: name a terminal" })) };
             let key = core.terminal_key_for(&host, &id);

@@ -263,6 +263,16 @@ fn a_script_makes_lists_renames_and_closes_spaces_and_the_view_hears_its_own_com
         rx.try_recv().ok()
     });
     assert_eq!((status["page"].as_str(), status["tab"].as_str(), status["host"].as_str()), (Some("home"), Some("tab1"), Some(host.as_str())));
+    // The layout commands: the sidebar hidden through the socket is a click on the layout, not an edit of its file.
+    let hid = do_(&mut app, "layout.hide", serde_json::json!({"id": "sidebar"}));
+    assert_eq!(hid["layout"], "main", "{hid}");
+    let view = app.ask("layoutView", &[Value::Number(now())]);
+    assert_eq!(field(&view, 1), &Value::Bool(false), "the sidebar is hidden: {view:?}");
+    assert!(std::fs::read_to_string(apphome.join("layouts/.state/main.json")).unwrap().contains("\"hidden\": true"));
+    assert_eq!(do_(&mut app, "layout.toggle", serde_json::json!({"id": "sidebar"}))["ok"], true);
+    assert_eq!(field(&app.ask("layoutView", &[Value::Number(now())]), 1), &Value::Bool(true));
+    let bad = do_(&mut app, "layout.hide", serde_json::json!({"id": "nope"}));
+    assert!(bad["error"].as_str().unwrap().contains("no node"), "{bad}");
     // And the space is closed by id, its terminal ended.
     assert_eq!(do_(&mut app, "space.close", serde_json::json!({"id": id}))["ok"], true);
     until("the space is gone", || {

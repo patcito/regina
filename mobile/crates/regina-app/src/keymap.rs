@@ -944,15 +944,15 @@ mod tests {
 
     #[test]
     fn object_bindings_pass_typed_arguments() {
-        let keymap = Keymap::parse(r#"{"global":{"f6":{"command":"layout.resize","args":{"id":"sidebar","px":240}}}}"#);
+        let keymap = Keymap::parse(r#"{"global":{"f6":{"command":"terminal.pin","args":{"terminal":"t7","pinned":true}}}}"#);
         assert!(keymap.problems.is_empty(), "{:?}", keymap.problems);
         let binding = keymap.lookup("global", "f6").expect("bound");
         assert_eq!(
             binding.action,
-            Action::Command { name: "layout.resize".into(), args: json!({ "id": "sidebar", "px": 240 }) }
+            Action::Command { name: "terminal.pin".into(), args: json!({ "terminal": "t7", "pinned": true }) }
         );
         // As written, compactly.
-        assert_eq!(binding.raw, r#"{"args":{"id":"sidebar","px":240},"command":"layout.resize"}"#);
+        assert_eq!(binding.raw, r#"{"args":{"pinned":true,"terminal":"t7"},"command":"terminal.pin"}"#);
         assert!(!binding.ready);
         // No args at all is the argument-free form.
         let bare = Keymap::parse(r#"{"terminal":{"f6":{"command":"app.palette"}}}"#);
