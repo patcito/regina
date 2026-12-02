@@ -3,8 +3,15 @@
 //! drained in one call, and a wake-up when something is waiting.
 //!
 //! The UI thread never blocks here: requests that wait for the core (attach,
-//! create, close, rename, complete) run on a worker thread of the network,
-//! and each attachment's stream is pumped by a thread of its own. This is
+//! create, close, rename, complete) run on worker threads of the network,
+//! and each attachment's stream is pumped by a thread of its own.
+//!
+//! The workers are lanes, so a slow request never holds up an attach: a click
+//! on a terminal used to wait behind every `machine.exec` the sidebar's git
+//! had queued (six local `git rev-parse` runs put an attach at 550 ms instead
+//! of 15 ms; on a machine that answers in 300 ms, 2.3 s). Attaches run on a
+//! thread each (the latest one asked for a terminal wins), `machine.exec` on a
+//! lane of its own, and everything else in order on the main worker. This is
 //! what the Exact data crate binds to (mobile/regina/data/src/wire.rs), and
 //! what the app state's `ClientPort` seam maps onto one to one.
 
@@ -139,6 +146,9 @@ type Waker = Arc<dyn Fn(Wake) + Send + Sync>;
 struct Conn {
     client: Arc<Client>,
     attachments: HashMap<String, (Arc<Attached>, Arc<AtomicBool>)>,
+    /// The latest attach asked for each terminal: an older one that completes
+    /// after it (attaches run side by side) is dropped, not installed.
+    wanted: HashMap<String, u64>,
 }
 
 struct Shared {
@@ -196,10 +206,25 @@ enum Job {
 pub struct Network {
     shared: Arc<Shared>,
     conns: Arc<Mutex<HashMap<ConnId, Conn>>>,
-    next_conn: AtomicU64,
     next_request: AtomicU64,
     jobs: mpsc::Sender<Job>,
+    /// `machine.exec` (the sidebar's git, the worktree dialogs): a lane of its own.
+    exec_jobs: mpsc::Sender<Job>,
     options: Options,
+}
+
+/// A worker thread running jobs in the order they come.
+fn lane(name: &str) -> mpsc::Sender<Job> {
+    let (jobs, rx) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while let Ok(Job::Run(job)) = rx.recv() {
+                job();
+            }
+        })
+        .expect("spawn a request worker");
+    jobs
 }
 
 impl Default for Network {
@@ -210,15 +235,8 @@ impl Default for Network {
 
 impl Network {
     pub fn new(options: Options) -> Network {
-        let (jobs, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("regina-requests".into())
-            .spawn(move || {
-                while let Ok(Job::Run(job)) = rx.recv() {
-                    job();
-                }
-            })
-            .expect("spawn the request worker");
+        let jobs = lane("regina-requests");
+        let exec_jobs = lane("regina-exec");
         Network {
             shared: Arc::new(Shared {
                 events: Mutex::new(Vec::new()),
@@ -227,9 +245,9 @@ impl Network {
                 waker: Mutex::new(None),
             }),
             conns: Arc::default(),
-            next_conn: AtomicU64::new(1),
             next_request: AtomicU64::new(1),
             jobs,
+            exec_jobs,
             options,
         }
     }
@@ -241,7 +259,10 @@ impl Network {
 
     /// Starts a connection; its events follow.
     pub fn dial(&self, host: Host) -> ConnId {
-        let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        // Unique in the process, not only in this network: a terminal's session is tagged with the
+        // connection it is attached on, and a tag a second network gave out again would pass for it.
+        static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
         let client = Arc::new(Client::connect(host, self.options.clone()));
         let shared = self.shared.clone();
         let weak = Arc::downgrade(&client);
@@ -258,7 +279,7 @@ impl Network {
             // A dial attempt: the connection log reads it from `history()`.
             Event::Dial { .. } => {}
         }));
-        self.conns.lock().unwrap().insert(id, Conn { client, attachments: HashMap::new() });
+        self.conns.lock().unwrap().insert(id, Conn { client, attachments: HashMap::new(), wanted: HashMap::new() });
         id
     }
 
@@ -325,7 +346,10 @@ impl Network {
                 return Ok(0);
             }
             Request::Detach { terminal } => {
-                let gone = self.conns.lock().unwrap().get_mut(&conn).and_then(|c| c.attachments.remove(&terminal));
+                let gone = self.conns.lock().unwrap().get_mut(&conn).and_then(|c| {
+                    c.wanted.remove(&terminal);
+                    c.attachments.remove(&terminal)
+                });
                 if let Some((a, stop)) = gone {
                     stop.store(true, Ordering::Relaxed);
                     a.detach();
@@ -341,17 +365,27 @@ impl Network {
         let job: Box<dyn FnOnce() + Send> = match request {
             Request::Attach { terminal, cols, rows, history } => {
                 let shared = self.shared.clone();
-                Box::new(move || {
+                if let Some(c) = self.conns.lock().unwrap().get_mut(&conn) {
+                    c.wanted.insert(terminal.clone(), number);
+                }
+                let job = move || {
                     let opts = AttachOptions { cols, rows, history, observe: false };
                     match client.attach_terminal(&terminal, opts) {
                         Ok(a) => {
                             let a = Arc::new(a);
                             let stop = Arc::new(AtomicBool::new(false));
-                            let previous = conns
-                                .lock()
-                                .unwrap()
-                                .get_mut(&conn)
-                                .and_then(|c| c.attachments.insert(terminal.clone(), (a.clone(), stop.clone())));
+                            let mut conns = conns.lock().unwrap();
+                            let c = conns.get_mut(&conn);
+                            // A later attach of this terminal was asked meanwhile (it is the one kept), or it was
+                            // detached, or its connection hung up: this one goes.
+                            if !c.as_ref().is_some_and(|c| c.wanted.get(&terminal) == Some(&number)) {
+                                drop(conns);
+                                a.detach();
+                                reply(Ok(String::new()));
+                                return;
+                            }
+                            let previous = c.and_then(|c| c.attachments.insert(terminal.clone(), (a.clone(), stop.clone())));
+                            drop(conns);
                             if let Some((old, old_stop)) = previous {
                                 old_stop.store(true, Ordering::Relaxed);
                                 old.detach();
@@ -361,7 +395,12 @@ impl Network {
                         }
                         Err(e) => reply(Err(e)),
                     }
-                })
+                };
+                // Its own thread: an attach waits for nothing but its own answer.
+                return match std::thread::Builder::new().name("regina-attaching".into()).spawn(job) {
+                    Ok(_) => Ok(number),
+                    Err(_) => Err(Error::new(ErrorKind::NotConnected, "the network has stopped")),
+                };
             }
             Request::Create { cwd, space, tab, cols, rows, on } => Box::new(move || {
                 let spec = NewTerminal { argv: Vec::new(), cwd, cols, rows, space, tab, on };
@@ -379,16 +418,21 @@ impl Network {
                 let r = client.call_timeout(&method, parsed, RPC_TIMEOUT);
                 reply(r.map(|v| v.to_string()))
             }),
-            Request::Exec(call) => Box::new(move || {
-                let r = call.params().map_err(|e| Error::new(ErrorKind::Rpc("invalid_params".into()), e)).and_then(|params| {
-                    let secs = u64::from(call.timeout_secs.unwrap_or(60).clamp(1, crate::exec::MAX_TIMEOUT_SECS));
-                    let v = client.call_timeout(crate::exec::METHOD, params, Duration::from_secs(secs + 15))?;
-                    crate::exec::ExecOutput::from_reply(&v)
-                        .map(|o| o.to_json_text())
-                        .map_err(|e| Error::new(ErrorKind::Rpc("bad_reply".into()), e))
+            Request::Exec(call) => {
+                let job = Box::new(move || {
+                    let r = call.params().map_err(|e| Error::new(ErrorKind::Rpc("invalid_params".into()), e)).and_then(|params| {
+                        let secs = u64::from(call.timeout_secs.unwrap_or(60).clamp(1, crate::exec::MAX_TIMEOUT_SECS));
+                        let v = client.call_timeout(crate::exec::METHOD, params, Duration::from_secs(secs + 15))?;
+                        crate::exec::ExecOutput::from_reply(&v)
+                            .map(|o| o.to_json_text())
+                            .map_err(|e| Error::new(ErrorKind::Rpc("bad_reply".into()), e))
+                    });
+                    reply(r)
                 });
-                reply(r)
-            }),
+                // On its own lane: a slow machine's git never holds up the rest.
+                self.exec_jobs.send(Job::Run(job)).map_err(|_| Error::new(ErrorKind::NotConnected, "the network has stopped"))?;
+                return Ok(number);
+            }
             Request::DocGet { name, on } => Box::new(move || {
                 let mut params = serde_json::json!({"name": name});
                 if let Some(on) = on {

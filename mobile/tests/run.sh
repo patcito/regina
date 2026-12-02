@@ -322,6 +322,8 @@ if group client; then
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
   expect "regina-client vs herdr-core over its unix socket and the ssh stdio proxy (via command): shell, restart, QUIC then ssh fallback, login refusals" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
+  expect "regina-client vs herdr-core: an attach never waits behind slow requests, the latest attach of a terminal wins" 0 "test result: ok. 2 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test lanes
   expect "regina-client over a REAL scratch sshd and the real ssh: shell on the core behind it (scratch keys, never the user's)" 0 "test result: ok. 1 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test ssh_real
   # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
@@ -335,15 +337,15 @@ if group client; then
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close, find, copy" 0 "test result: ok. 7 passed" -- \
+    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
     expect "regina-data: a space made on another machine lives in that machine's document, restores after a restart and shows in the overview (two real scratch cores)" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test machine_space 2>&1'
     expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
-    expect "regina-data: a file dropped on another machine's terminal is copied there (terminal.put) and its path typed in, a big file there downloads in pieces into Downloads, never over another (real scratch core)" 0 "test result: ok. 1 passed" -- 
+    expect "regina-data: a file dropped on another machine's terminal is copied there (terminal.put) and its path typed in, a big file there downloads in pieces into Downloads, never over another (real scratch core)" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test transfer 2>&1'
-    expect "regina-data: the control socket against a real core: a script makes, lists, renames and closes a space with a program in it, the view hears its own commands, a refused one is refused" 0 "test result: ok. 1 passed" -- 
+    expect "regina-data: the control socket against a real core: a script makes, lists, renames and closes a space with a program in it, the view hears its own commands, a refused one is refused" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test control 2>&1'
   else
     echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"

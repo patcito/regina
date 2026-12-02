@@ -24,6 +24,7 @@ pub mod frame;
 pub mod gesture;
 pub mod metrics;
 pub mod msg;
+pub mod perf;
 pub mod theme;
 
 pub use frame::{Attrs, CursorShape, Frame, FrameCell, FrameCursor, Link, ScrollInfo, SelectionMarks};

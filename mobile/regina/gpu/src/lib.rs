@@ -23,7 +23,7 @@ use exact_gpu::{Frame as GpuFrame, InputEvent, PointerKind, PointerPhase, Regist
 use regina_frame::gesture::{Gesture, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
 use regina_frame::msg::{KeyAction, Msg, mods};
-use regina_frame::{Frame, Rgb};
+use regina_frame::{Frame, Rgb, perf};
 use regina_render::{Quad, Renderer, View};
 use regina_render::fonts::Fonts;
 
@@ -180,7 +180,11 @@ impl Terminal {
                 r.glyphs.set_fonts(Fonts::for_family(&self.family));
                 r.glyphs.set_size(px);
             }
-            None => self.renderer = Some(Renderer::new(Fonts::for_family(&self.family), font, self.scale)),
+            None => {
+                let t0 = std::time::Instant::now();
+                self.renderer = Some(Renderer::new(Fonts::for_family(&self.family), font, self.scale));
+                perf::mark("gpu.renderer", || format!("{:.2}ms", t0.elapsed().as_secs_f64() * 1000.0));
+            }
         }
         if let Some(r) = self.renderer.as_mut() {
             r.glyphs.set_cell_width(self.cell_width);
@@ -414,9 +418,30 @@ impl Surface for Terminal {
         let focused = focused.as_bool().ok_or_else(|| SurfaceError("terminal.focused: expected a boolean".into()))?;
         let text = frame.as_str().ok_or_else(|| SurfaceError("terminal.frame: expected a string".into()))?;
         // Validate everything before changing what is drawn.
+        let t0 = std::time::Instant::now();
         let decoded = if text.is_empty() { None } else { Some(Frame::decode(text).map_err(|e| SurfaceError(format!("terminal.frame: {e}")))?) };
+        if let Some(f) = &decoded {
+            perf::mark("gpu.bind", || {
+                let shown = f.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
+                format!("{}x{} bytes={} shown={shown} decode={:.2}ms", f.cols, f.rows, text.len(), t0.elapsed().as_secs_f64() * 1000.0)
+            });
+        }
+        let mut misfit = false;
         if let Some(f) = decoded {
-            let scrolled = f.scroll.offset != self.frame.scroll.offset;
+            // A scroll moves the view over the same rows in the same grid. Another screen (a terminal
+            // opened in this canvas, its history arriving, a resize) is not one: it would show the
+            // indicator and draw every frame for over a second while the terminal opens.
+            let scrolled = f.scroll.offset != self.frame.scroll.offset
+                && f.scroll.total == self.frame.scroll.total
+                && f.scroll.len == self.frame.scroll.len
+                && (f.cols, f.rows) == (self.frame.cols, self.frame.rows);
+            // A frame of another grid than the last one, and not this canvas's own: the canvas shows
+            // another terminal (a canvas kept while the terminal it draws changes), which has not
+            // heard this canvas's size. It is told again below.
+            let grid = (f.cols, f.rows);
+            misfit = grid != (self.frame.cols, self.frame.rows)
+                && self.gesture.zoom().is_none()
+                && self.layout.is_some_and(|l| (l.cols, l.rows) != grid);
             if f != self.frame {
                 self.fresh = true;
             }
@@ -425,7 +450,10 @@ impl Surface for Terminal {
                 self.scrolled_at = self.now_ms;
             }
         }
-        let relayout = font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
+        if misfit {
+            self.told = None;
+        }
+        let relayout = misfit || font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
         self.ligatures = ligatures;
         self.family = family;
         self.padding_y = padding_y;
@@ -600,18 +628,26 @@ impl Surface for Terminal {
             indicator,
             scale: self.scale,
         };
+        let t_build = std::time::Instant::now();
         let quads = renderer.build(&self.frame, &view);
+        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
         let bytes = instances(quads);
         let count = quads.len() as u32;
 
+        let t_gpu = std::time::Instant::now();
+        let mut pipelines = 0;
         let gpu = match self.gpu.take() {
             Some(g) if g.format == format => g,
-            _ => build(device, format, (renderer.glyphs.atlas.width, renderer.glyphs.atlas.height)),
+            _ => {
+                pipelines += 1;
+                build(device, format, (renderer.glyphs.atlas.width, renderer.glyphs.atlas.height))
+            }
         };
         let mut gpu = gpu;
         // The atlas: a new texture when it grew, the rows written since otherwise.
         let atlas = &mut renderer.glyphs.atlas;
         if gpu.atlas_size != (atlas.width, atlas.height) {
+            pipelines += 1;
             gpu = build(device, format, (atlas.width, atlas.height));
             atlas.dirty = Some((0, atlas.height));
         }
@@ -619,6 +655,7 @@ impl Surface for Terminal {
             atlas.dirty = Some((0, atlas.height));
             gpu.atlas_generation = Some(atlas.generation);
         }
+        let uploaded = atlas.dirty;
         if let Some((y0, y1)) = atlas.dirty.take() {
             let start = (y0 * atlas.width * 4) as usize;
             let end = (y1 * atlas.width * 4) as usize;
@@ -680,6 +717,17 @@ impl Surface for Terminal {
             }
         }
         self.gpu = Some(gpu);
+        if perf::on() {
+            let shown = self.frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            let (aw, ah) = (atlas.width, atlas.height);
+            perf::mark("gpu.render", || {
+                format!(
+                    "{}x{} shown={shown} quads={count} build={build_ms:.2}ms gpu={gpu_ms:.2}ms pipelines={pipelines} atlas={}x{} upload={uploaded:?}",
+                    self.frame.cols, self.frame.rows, aw, ah
+                )
+            });
+        }
         // Keep drawing while something moves: a fling, a pinch, the indicator
         // fading, a blinking cursor or text (paced by `max_fps`).
         let blinking = self.focused
@@ -800,6 +848,7 @@ fn build(device: &wgpu::Device, format: wgpu::TextureFormat, atlas_size: (u32, u
 }
 
 fn terminal() -> Box<dyn Surface> {
+    perf::mark("gpu.surface", String::new);
     Box::new(Terminal::default())
 }
 
@@ -1041,6 +1090,72 @@ mod tests {
         let _ = t.messages();
         t.input(&InputEvent::Wheel { dx: 0.0, dy: cell_h, x: 100.0, y: 100.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: 0.0 });
         assert_eq!(t.messages(), vec!["scroll 3".to_string()]);
+    }
+
+    /// A frame bound with `frame` as its only change from the defaults.
+    fn bind_frame(t: &mut Terminal, frame: &Frame) {
+        t.bind(
+            &[Value::str(&frame.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")],
+            None,
+        )
+        .unwrap();
+    }
+
+    /// A canvas kept while the terminal it draws changes (#93 kept one for every terminal): the
+    /// terminal opened in it has not heard its size, and the canvas, whose own size did not change,
+    /// told none, so that terminal waited for a size. A frame of another grid than the canvas's is
+    /// answered with the size again, once; the canvas's own grid is not, and a pinch is not.
+    #[test]
+    fn a_reused_canvas_tells_its_size_to_a_terminal_of_another_grid() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let layout = t.layout.unwrap();
+        let sizes = |t: &mut Terminal| t.messages().into_iter().filter(|m| m.starts_with("size ")).collect::<Vec<_>>();
+        assert_eq!(sizes(&mut t).len(), 1, "the first layout tells it");
+        let fg = Rgb::hex24(0xd2d4d9);
+        let bg = Rgb::hex24(0x17191d);
+        // The terminal it shows, at its size: nothing to say.
+        bind_frame(&mut t, &Frame::blank(layout.cols, layout.rows, fg, bg));
+        assert!(sizes(&mut t).is_empty());
+        // Another terminal, still at its own grid: the size again.
+        bind_frame(&mut t, &Frame::blank(80, 24, fg, bg));
+        assert_eq!(sizes(&mut t), vec![format!("size {} {} {} {}", layout.cols, layout.rows, t.renderer.as_ref().unwrap().glyphs.metrics().cell_w, t.renderer.as_ref().unwrap().glyphs.metrics().cell_h)]);
+        // Its next frames at that grid (before it follows) say nothing more: once per grid.
+        bind_frame(&mut t, &Frame::blank(80, 24, fg, bg));
+        assert!(sizes(&mut t).is_empty());
+        // It followed: quiet.
+        bind_frame(&mut t, &Frame::blank(layout.cols, layout.rows, fg, bg));
+        assert!(sizes(&mut t).is_empty());
+    }
+
+    /// The scroll indicator (and drawing every frame while it fades) is for a scroll over the same rows,
+    /// not for another screen arriving: a terminal opening, or its history coming in under it, drew
+    /// every frame for over a second as it opened.
+    #[test]
+    fn a_new_screen_is_not_a_scroll() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        t.now_ms = 10_000.0;
+        let layout = t.layout.unwrap();
+        let mut f = Frame::blank(layout.cols, layout.rows, Rgb::hex24(0xd2d4d9), Rgb::hex24(0x17191d));
+        f.scroll = regina_frame::frame::ScrollInfo { total: 24, offset: 0, len: layout.rows as u64 };
+        bind_frame(&mut t, &f);
+        // History arrives above: more rows, the view still at the bottom.
+        f.scroll = regina_frame::frame::ScrollInfo { total: 1024, offset: 1000, len: layout.rows as u64 };
+        bind_frame(&mut t, &f);
+        assert!(t.scrolled_at < 0.0, "no indicator for a new screen");
+        // A resize pushes rows into the scrollback: the same total, another offset, another grid.
+        let mut smaller = Frame::blank(layout.cols, layout.rows - 4, Rgb::hex24(0xd2d4d9), Rgb::hex24(0x17191d));
+        smaller.scroll = regina_frame::frame::ScrollInfo { total: 1024, offset: 1004, len: layout.rows as u64 - 4 };
+        bind_frame(&mut t, &smaller);
+        assert!(t.scrolled_at < 0.0, "no indicator for a resize");
+        bind_frame(&mut t, &f);
+        // A scroll: the same rows, another offset.
+        f.scroll.offset = 900;
+        bind_frame(&mut t, &f);
+        assert_eq!(t.scrolled_at, 10_000.0, "a scroll shows the indicator");
     }
 
     #[test]

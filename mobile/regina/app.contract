@@ -2764,7 +2764,11 @@ component Regina
                   text term.offline flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
                   button press=retryTerminal(term.host) buttonStyle="bordered" testId="terminal-retry-screen"
                     text "Retry"
-              if term.pending != ""
+              // On the desktop the status sits over the canvas: as a row it took the grid's last row while a
+              // terminal attached and gave it back, which resized the program twice as it opened.
+              if term.pending != "" and desktop
+                text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" position="absolute" left=0 bottom=0 background-color=term.background testId="terminal-pending"
+              else if term.pending != ""
                 text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
               // The app is portrait only (app.json `orientation`): the keys
               // pill sits under the canvas, and the keyboard button beside it.

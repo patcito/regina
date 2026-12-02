@@ -229,12 +229,20 @@ fn frame_rows(frame: &Value) -> Vec<String> {
     (0..f.rows).map(|r| f.row_text(r)).collect()
 }
 
+/// The tests here take turns: the app keeps one registry of terminal sessions per process, keyed by host
+/// and terminal (`h1~t1`), and every test's first host is `h1`, so two at once would share sessions.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64
 }
 
 #[test]
 fn pair_connect_create_a_terminal_type_and_see_the_output() {
+    let _one = one_at_a_time();
     let core = Core::start();
     let mut app = App::first_launch();
 
@@ -368,6 +376,7 @@ fn pair_connect_create_a_terminal_type_and_see_the_output() {
 
 #[test]
 fn a_manual_host_needs_its_pin_and_a_wrong_token_is_reported() {
+    let _one = one_at_a_time();
     let core = Core::start();
     let status = core.run(&["server", "status"]);
     let pin = status["quic_cert_sha256"].as_str().unwrap().to_string();
@@ -495,6 +504,7 @@ fn pane_rows(app: &mut App, keys: &[String], key: &str) -> Vec<String> {
 
 #[test]
 fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() {
+    let _one = one_at_a_time();
     let core = Core::start();
     let mut app = App::first_launch();
     let uri = core.run(&["pair", "--host", "127.0.0.1"])["uri"].as_str().unwrap().to_string();
@@ -651,6 +661,7 @@ fn lit_columns(frame: &Value, row: usize) -> Vec<u16> {
 
 #[test]
 fn find_lights_what_a_real_shell_printed_and_a_selection_copies_by_itself() {
+    let _one = one_at_a_time();
     let core = Core::start();
     let mut app = App::first_launch();
     let code = core.run(&["pair", "--host", "127.0.0.1"]);
@@ -741,4 +752,106 @@ fn find_lights_what_a_real_shell_printed_and_a_selection_copies_by_itself() {
     let selected = text(&term_field(&all, "selection"));
     assert!(selected.contains("alpha needle") && selected.contains("zeta-77"), "{selected:?}");
     regina_data::detach_terminal(&key);
+}
+
+/// Every session key in the home view.
+fn row_keys(home: &Value) -> Vec<String> {
+    list(field(home, 1))
+        .into_iter()
+        .flat_map(|host| list(field(&host, 7)))
+        .flat_map(|section| list(field(&section, 6)))
+        .map(|row| text(field(&row, 0)))
+        .collect()
+}
+
+/// Opening a terminal is a view swap, as in 0.1.27: the desktop attaches a connected host's terminals
+/// before anyone opens them, so the first frame asked for already shows the screen; and a terminal
+/// whose canvas has not reported a size (a new canvas is a round trip away, and a kept one tells
+/// none) attaches at once at the size a canvas last reported instead of waiting for it.
+#[test]
+fn terminals_open_at_once_warm_or_at_the_last_canvas_size() {
+    let _one = one_at_a_time();
+    let core = Core::start();
+    let mut app = App::first_launch();
+    let code = core.run(&["pair", "--host", "127.0.0.1"]);
+    let paired = app.ask("pairPayload", &[s(code["uri"].as_str().unwrap()), Value::Bool(false), Value::Bool(false)]);
+    let host = text(field(&paired, 3));
+    // Cold first: nothing is warmed, so the open path itself is what is tested.
+    std::env::set_var("REGINA_WARM", "0");
+    until("connected", || (App::host_state(&app.home(now())) == "online").then_some(()));
+    for n in 0..2 {
+        until("a new shell", || {
+            let v = app.ask("newSession", &[s(&host), s(""), Value::Bool(false)]);
+            (field(&v, 0) == &Value::Bool(true)).then_some(())
+        });
+        until("listed", || (row_keys(&app.home(now())).len() == n + 1).then_some(()));
+    }
+    let keys = row_keys(&app.home(now()));
+    let (first, second) = (keys[0].clone(), keys[1].clone());
+    assert!(!app.r.core().terminal(&first).echo_channel && !app.r.core().terminal(&second).echo_channel, "nothing attached while cold");
+    // The first terminal's canvas reports its size, and it attaches.
+    app.ask("terminalMessage", &[s(&first), s("size 90 26 8 16")]);
+    until("the first attached", || {
+        app.ask("terminalFrame", &[s(&first), Value::Number(now())]);
+        app.r.core().terminal(&first).echo_channel.then_some(())
+    });
+    // The second is opened in the same canvas: only its frame is asked, no size comes. It attaches all the same.
+    until("the second attached without a size of its own", || {
+        app.ask("terminalFrame", &[s(&second), Value::Number(now())]);
+        app.r.core().terminal(&second).echo_channel.then_some(())
+    });
+    app.type_text(&second, "echo second-$((5*5))\n");
+    until("the second takes typing", || {
+        let frame = app.ask("terminalFrame", &[s(&second), Value::Number(now())]);
+        frame_rows(&frame).iter().any(|l| l.trim_end() == "second-25").then_some(())
+    });
+
+    // Warm: a third terminal, never opened, is attached by the app's own requests (the home view's ticks).
+    std::env::remove_var("REGINA_WARM");
+    until("a new shell", || {
+        let v = app.ask("newSession", &[s(&host), s(""), Value::Bool(false)]);
+        (field(&v, 0) == &Value::Bool(true)).then_some(())
+    });
+    let third = until("listed", || row_keys(&app.home(now())).into_iter().find(|k| *k != first && *k != second));
+    let third_screen = core.run(&["get", third.split('~').nth(1).unwrap(), "--json"]);
+    until("the third attached before it is opened", || {
+        app.home(now());
+        app.r.core().terminal(&third).echo_channel.then_some(())
+    });
+    // Its output reaches it while nobody looks...
+    core.run(&["send", third.split('~').nth(1).unwrap(), "echo warm-$((7*6))"]);
+    std::thread::sleep(Duration::from_millis(300));
+    until("the output gathered in the background", || {
+        app.home(now());
+        let rows = regina_data::terminal_rows(&third).unwrap_or_default();
+        rows.iter().any(|l| l.trim_end() == "warm-42").then_some(())
+    });
+    // Nobody looks at it: the core hears it is not focused (focused streams drain first).
+    let third_id = third.split('~').nth(1).unwrap().to_string();
+    let focused = |core: &Core| -> Option<bool> {
+        core.run(&["get", &third_id, "--json"])["viewers"].as_array()?.first()?["focused"].as_bool()
+    };
+    until("unfocused while warm", || {
+        app.home(now());
+        (focused(&core) == Some(false)).then_some(())
+    });
+    // ...so the very first frame asked for when it is opened shows it, at the size its program has.
+    let opened = app.ask("terminalFrame", &[s(&third), Value::Number(now())]);
+    assert!(frame_rows(&opened).iter().any(|l| l.trim_end() == "warm-42"), "{:?}", frame_rows(&opened));
+    let f = regina_terminal::regina_frame::Frame::decode(&text(field(&opened, 0))).unwrap();
+    assert_eq!((f.cols as u64, f.rows as u64), (third_screen["cols"].as_u64().unwrap(), third_screen["rows"].as_u64().unwrap()), "warmed at its own size");
+    // Opened, it is focused again.
+    until("focused once opened", || {
+        app.ask("terminalFrame", &[s(&third), Value::Number(now())]);
+        (focused(&core) == Some(true)).then_some(())
+    });
+    // A warm terminal that ends is let go.
+    app.ask("closeSession", &[s(&third), Value::Bool(false)]);
+    until("let go", || {
+        app.home(now());
+        regina_data::terminal_rows(&third).is_none().then_some(())
+    });
+    for k in [first, second] {
+        regina_data::detach_terminal(&k);
+    }
 }
