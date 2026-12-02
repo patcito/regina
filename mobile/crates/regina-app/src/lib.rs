@@ -16,6 +16,7 @@ pub mod control;
 pub mod core;
 pub mod floats;
 pub mod keys;
+pub mod layouts;
 pub mod layout;
 pub mod layout_sync;
 pub mod machines;

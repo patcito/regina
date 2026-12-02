@@ -948,6 +948,25 @@ What the desktop adds (all of it also harmless on a phone):
   compositor's screenshot). The socket is Unix only; `REGINA_NO_CONTROL=1` turns it off, and a
   second window on the same home leaves it to the first. Not carried over: user JS mods
   (`check <mod folder>`), a second launch raising the first window (the host's).
+- **Layout files** (`regina-app::layouts`, 0.1.27's): `layouts/<name>.json` in the app's folder
+  (`$HERDR_APP_HOME`) are the old app's files, byte for byte: `main`, `vertical`, `terminals` and
+  `win98` are written on first use (never over a file that is there), the person's own are read
+  as they are, and the clicks on a layout (hidden, size, a stack's shown child) stay apart in
+  `layouts/.state/<name>.json`, the shown layout's name in `shared.json` (`"layout"`). All the
+  `layout.*` commands run, from the palette, keys.json (`ctrl-shift-b` is `layout.toggle:sidebar`,
+  `ctrl-shift-l` is `layout.switch`) and the control socket: `switch [name]`, `clone name [as]`,
+  `set layout`, `toggle|show|hide id`, `resize id px|weight`, `select stack child`, `reset [name]`;
+  a shipped layout takes clicks only (`set` on one refuses a structure change, clone it first),
+  `reset` keeps the old file as `<name>.json.old`. Settings > Interface lists the layouts.
+  The Exact app draws its own window, not the tree, so what it takes from a layout is the
+  sidebar (shown or hidden: the home route is the host's split, hidden it is a single column
+  and the terminal fills the window, back to the list with Back or Ctrl+Shift+B), and the tab
+  bar (shown or hidden; `tabs` with `vertical: true` hides the bar, the tabs are the sidebar's
+  lists). Not drawn, and named in `status`: the sidebar's width (the host's split has a fixed
+  one: `layout.resize` is kept in the clicks and read by `status`), JavaScript mods (`win98`),
+  the side panel (`files`, `changes`), the status bar, floating blocks and a pane's frame look.
+  A layout's `theme`, `font_size` and the other look fields are read (`LayoutView`) and not
+  applied yet.
 - **Resize**: the canvas re-fits the grid on every window size and tells the
   core (the existing `size` path). `home` is a split route, so a wide window
   shows the session list beside the terminal.
