@@ -27,6 +27,8 @@ pub struct Config {
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 5).
     pub history_mb: Option<f64>,
+    /// Bounded raw PTY byte ring buffer kept per live terminal, in MB (default 4).
+    pub raw_ring_mb: Option<f64>,
     /// Seconds a terminal prints nothing before its screen moves to disk (default 60); 0 disables it.
     #[serde(default, deserialize_with = "seconds")]
     pub park_after: Option<Duration>,
@@ -133,6 +135,17 @@ impl Config {
 
     pub fn history_bytes(&self) -> usize {
         (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
+    }
+
+    pub fn raw_ring_bytes(&self) -> usize {
+        if let Some(mb) = self.raw_ring_mb.filter(|mb| mb.is_finite()) {
+            return (mb.max(0.0) * 1024.0 * 1024.0) as usize;
+        }
+        let default = crate::runtime::DEFAULT_RAW_RING_BYTES;
+        if let Some(h) = self.history_mb.filter(|h| h.is_finite() && *h > 0.0) {
+            return default.max((h * 1024.0 * 1024.0) as usize);
+        }
+        default
     }
 
     /// The login record a new terminal wants. `from`: where its starter is, as

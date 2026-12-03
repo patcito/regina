@@ -49,7 +49,7 @@ impl Core {
                     st.screens.begin_park(id)
                 };
                 let sealed = match job {
-                    Ok(job) => seal_on_worker(move || {
+                    Ok(mut job) => seal_on_worker(move || {
                         let sealed = job.seal();
                         (job, sealed)
                     }).await,
@@ -132,9 +132,17 @@ mod tests {
 /// nothing in flight that lives outside its screen (a reply or image wait,
 /// a half-received sequence, a read scrolling it, a viewer owed a paint).
 pub(crate) fn parkable(st: &State, id: u32, after: Duration, now: Instant) -> bool {
-    let Some(screen) = st.screens.live(&id) else { return false };
+    let screen_ok = if let Some(screen) = st.screens.live(&id) {
+        // Kitty images are not part of a snapshot.
+        screen.pending_responses() == 0 && !screen.memory().1
+    } else if st.screens.is_raw(id) {
+        true
+    } else {
+        return false;
+    };
     let quiet = [st.last_output.get(&id).copied(), st.screens.since(id)].into_iter().flatten().max();
-    st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.pid.is_some())
+    screen_ok
+        && st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.pid.is_some())
         && quiet.is_some_and(|t| now.saturating_duration_since(t) >= after)
         && !st.stopping
         && st.link(id).is_some()
@@ -144,7 +152,4 @@ pub(crate) fn parkable(st: &State, id: u32, after: Duration, now: Instant) -> bo
         && !st.killing.contains(&id)
         && st.relays.get(&id).is_none_or(|r| r.settled())
         && st.viewers.get(&id).into_iter().flatten().all(|v| v.settled())
-        && screen.pending_responses() == 0
-        // Kitty images are not part of a snapshot.
-        && !screen.memory().1
 }

@@ -19,8 +19,10 @@ use tokio::sync::{Notify, oneshot};
 
 mod parking;
 mod persistence;
+mod raw_ring;
 mod screens;
 use persistence::RegistryWriter;
+pub use raw_ring::{DEFAULT_RAW_RING_BYTES, RawRing};
 pub use screens::{ScreenRef, Screens};
 
 pub struct Core {
@@ -247,6 +249,10 @@ impl Core {
 
     pub fn history_bytes(&self) -> usize {
         self.settings().history_bytes()
+    }
+
+    pub fn raw_ring_bytes(&self) -> usize {
+        self.settings().raw_ring_bytes()
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -544,27 +550,58 @@ impl Core {
                 None
             };
             let exact = saved.is_some();
-            let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
-            screen.set_xtversion(&st.reg.terminals[&id].identity);
-            let replay_from =
-                if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
-            // Through a relay, like live output, so requests the screen doesn't keep are seen.
-            let mut relay = Relay::default();
-            relay.feed(&mut screen, &tail[replay_from..]);
-            relay.flush(&mut screen);
-            // After a handover the tail is new output nobody answered yet; after a
-            // crash it was answered long ago and replies would be typed as garbage.
-            let replies = Relay::take_responses(&mut screen);
-            if exact && let Some(link) = st.link(id) {
-                link.input(id, &replies);
-            }
-            let reports = screen.take_status_reports();
+            let (reports, title, win32_input) = if let Some(mut screen) = saved {
+                screen.set_xtversion(&st.reg.terminals[&id].identity);
+                let replay_from = h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize;
+                // Through a relay, like live output, so requests the screen doesn't keep are seen.
+                let mut relay = Relay::default();
+                relay.feed(&mut screen, &tail[replay_from..]);
+                relay.flush(&mut screen);
+                // After a handover the tail is new output nobody answered yet.
+                let replies = Relay::take_responses(&mut screen);
+                if let Some(link) = st.link(id) {
+                    link.input(id, &replies);
+                }
+                let reports = screen.take_status_reports();
+                let title = screen.title();
+                st.screens.insert(id, screen);
+                (reports, title, relay.win32_input)
+            } else {
+                let identity = st.reg.terminals[&id].identity.clone();
+                let mut ring = RawRing::new(self.raw_ring_bytes(), h.cols, h.rows, identity.clone(), self.history_bytes());
+                let mut relay = Relay::default();
+                let ctx = crate::relay::ScanContext {
+                    cols: h.cols,
+                    rows: h.rows,
+                    identity: &identity,
+                    display: None,
+                    alt_screen: false,
+                    dec_1004: false,
+                    dec_2004: false,
+                    dec_2026: false,
+                    dec_2031: false,
+                    win32_input: false,
+                };
+                let scan = relay.feed_raw(&tail, &ctx);
+                let flushed = relay.flush_raw();
+                // After a crash the tail was answered long ago; discard any scanner replies.
+                let _ = relay.take_raw_replies(false);
+                ring.push(&scan.out);
+                ring.push(&flushed);
+                if let Some(v) = scan.alt_screen { ring.alt_screen = v; }
+                if let Some(v) = scan.dec_1004 { ring.dec_1004 = v; }
+                if let Some(v) = scan.dec_2004 { ring.dec_2004 = v; }
+                if let Some(v) = scan.dec_2026 { ring.dec_2026 = v; }
+                if let Some(v) = scan.dec_2031 { ring.dec_2031 = v; }
+                let title = scan.title.unwrap_or_default();
+                st.screens.insert_raw(id, ring, None);
+                (scan.reports, title, relay.win32_input)
+            };
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
-            rec.title = screen.title();
-            if let Some(on) = relay.win32_input {
+            rec.title = title;
+            if let Some(on) = win32_input {
                 rec.win32_input = on;
             }
-            st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);
             rec.cols = h.cols;
@@ -863,8 +900,13 @@ impl Core {
             let _ = self.jobs.send(crate::notes::Job::Orphaned(id));
             crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
         }
-        if let (Some(relay), Some(screen)) = (st.relays.get_mut(&id), st.screens.get_mut(&id)) {
-            relay.flush(screen);
+        if let Some(relay) = st.relays.get_mut(&id) {
+            if let Some(raw) = st.screens.raw_mut(&id) {
+                let flushed = relay.flush_raw();
+                raw.push(&flushed);
+            } else if let Some(screen) = st.screens.get_mut(&id) {
+                relay.flush(screen);
+            }
         }
         self.queue_resize_paints(st, id, None);
         // Its end closes every stream on it: each viewer's `detached` follows `finished`/`lost`.
@@ -1072,6 +1114,19 @@ impl Core {
                 }
                 if let Some(snapshot) = screen.snapshot() {
                     let _ = write_atomic(&self.snapshot_path(*id), &snapshot);
+                }
+            }
+            for id in screens.raw_ids() {
+                if let Some(relay) = relays.get_mut(&id)
+                    && let Some(raw) = screens.raw_mut(&id)
+                {
+                    let flushed = relay.flush_raw();
+                    raw.push(&flushed);
+                }
+                if let Some(screen) = screens.view(id, None)
+                    && let Some(snapshot) = screen.snapshot()
+                {
+                    let _ = write_atomic(&self.snapshot_path(id), &snapshot);
                 }
             }
             let parked: Vec<u32> = screens.parked().map(|(id, _)| *id).collect();

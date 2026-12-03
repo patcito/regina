@@ -121,3 +121,126 @@ fn a_writer_with_no_repaint_waiting_does_not_wait_for_the_state_lock() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn interactive_attach_reconnect_and_lazy_read_never_keep_a_server_screen() {
+    let root = crate::test_tmp().join(format!("hc-raw-ring-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let (holder_tx, holder_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let id = {
+        let mut st = core.lock();
+        st.holders.push(crate::runtime::Link::for_test("test-holder", holder_tx));
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("test-holder".into());
+        let ring = crate::runtime::RawRing::new(4 * 1024 * 1024, 80, 24, "test".into(), 1 << 20);
+        st.screens.insert_raw(id, ring, None);
+        id
+    };
+
+    // Output before any viewer attaches: headless query answered, bytes stored in RawRing,
+    // and NO server-side ghostty_vt::Terminal instantiated.
+    core.output(&mut core.lock(), id, b"hello \x1b[32mraw\x1b[0m\r\n\x1b[c\x1b]2;my-title\x07\x1b[?1004h");
+    {
+        let st = core.lock();
+        assert!(st.screens.is_raw(id));
+        assert!(st.screens.live(&id).is_none(), "hot-path output must not instantiate ghostty_vt::Terminal");
+        assert_eq!(st.reg.terminals[&id].title, "my-title");
+    }
+    let headless_replies: Vec<Vec<u8>> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+        .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+        .collect();
+    assert!(
+        headless_replies.iter().any(|f| f.windows(9).any(|w| w == b"\x1b[?62;22c")),
+        "headless DA1 query answered without Screen: {headless_replies:?}"
+    );
+
+    // Interactive attach replays raw bytes directly to client emulator without a server Screen.
+    let v1 = Arc::new(Conn::default());
+    let req = AttachRequest {
+        observe: false,
+        resize_notifications: false,
+        history: 0,
+        size: (80, 24),
+        display: Display::default(),
+        resumed: false,
+        focused: true,
+        deferred_history: false,
+    };
+    let ch1 = core.attach(&v1, id, req).unwrap();
+    assert!(core.lock().screens.live(&id).is_none(), "attach must not instantiate server Screen");
+
+    let mut client1 = ghostty_vt::Terminal::new(80, 24, 1 << 20);
+    v1.with(|out| {
+        out.resume(ch1);
+        while let Some(frame) = out.next_frame() {
+            if frame[4] == wire::DATA {
+                client1.write(&frame[wire::HEADER..]);
+            }
+        }
+    });
+    assert!(client1.plain_text().contains("hello raw"), "{:?}", client1.plain_text());
+    assert_eq!(client1.title(), "my-title");
+    assert!(client1.dec_mode(1004));
+    assert!(client1.take_responses().is_empty(), "stripped DA1 must not be replayed to client");
+
+    // Focus, resize, and live output all stay in raw-ring mode with zero server Screen.
+    core.viewer_focus(&v1, ch1, true);
+    core.viewer_resize(&v1, ch1, 100, 30);
+    core.output(&mut core.lock(), id, b"live-line\r\n");
+    assert!(core.lock().screens.live(&id).is_none(), "focus/resize/output must not instantiate server Screen");
+
+    // Detach and reconnect: new viewer gets full raw-ring replay directly, still zero server Screen.
+    core.detach(&v1, Some(ch1));
+    let v2 = Arc::new(Conn::default());
+    let ch2 = core
+        .attach(
+            &v2,
+            id,
+            AttachRequest {
+                observe: false,
+                resize_notifications: false,
+                history: 0,
+                size: (100, 30),
+                display: Display::default(),
+                resumed: false,
+                focused: true,
+                deferred_history: false,
+            },
+        )
+        .unwrap();
+    assert!(core.lock().screens.live(&id).is_none(), "reconnect must not instantiate server Screen");
+    let mut client2 = ghostty_vt::Terminal::new(100, 30, 1 << 20);
+    v2.with(|out| {
+        out.resume(ch2);
+        while let Some(frame) = out.next_frame() {
+            if frame[4] == wire::DATA {
+                client2.write(&frame[wire::HEADER..]);
+            }
+        }
+    });
+    let text2 = client2.plain_text();
+    assert!(text2.contains("hello raw") && text2.contains("live-line"), "{text2:?}");
+
+    // On-demand `screen_text` (`hc read`) lazily materializes, returns accurate text,
+    // and drops the temporary Screen immediately (no lingering live Screen).
+    let read_text = core.screen_text(&core.lock(), id).expect("lazy materialized text");
+    assert!(read_text.contains("hello raw") && read_text.contains("live-line"), "{read_text:?}");
+    assert!(core.lock().screens.live(&id).is_none(), "lazy read must not leave a permanent Screen in memory");
+    assert!(core.lock().screens.is_raw(id));
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

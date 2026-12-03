@@ -106,7 +106,7 @@ impl Core {
             ));
         }
         let channel = conn.new_channel();
-        let recovering = st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
+        let recovering = !st.screens.is_raw(id) && st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
         st.viewers.entry(id).or_default().push(Viewer {
             conn: conn.clone(),
             channel,
@@ -126,6 +126,11 @@ impl Core {
         });
         if !req.observe {
             self.apply_size(&mut st, id);
+        }
+        // Deferred history requires a live Screen anchor; normal interactive attach
+        // streams raw PTY bytes directly from RawRing with zero server emulation.
+        if req.deferred_history {
+            let _ = st.screens.ensure_live(id);
         }
         // All under the state lock: no output lands between the paint and the history's anchor.
         let paint = first_paint(&st, id, if req.deferred_history { 0 } else { req.history });
@@ -215,6 +220,10 @@ impl Core {
         }
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
         let scrolling = st.stitching.contains(&id);
+        if st.screens.is_raw(id) {
+            self.output_raw(st, id, bytes, scrolling);
+            return;
+        }
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
         let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
         let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
@@ -301,6 +310,121 @@ impl Core {
             self.report_status(st, id, &reports);
         }
         if let Some(title) = title {
+            st.reg.terminals.get_mut(&id).expect("live terminal").title = title.clone();
+            self.save_soon();
+            self.emit(st, "title", id, serde_json::json!({"title": title}));
+        }
+    }
+
+    /// Hot-path output for raw-ring terminals: scans protocol duties without
+    /// instantiating a server-side `ghostty_vt::Terminal`, appends viewer-safe
+    /// bytes to the bounded `RawRing`, and streams them directly to viewers.
+    fn output_raw(self: &Arc<Self>, st: &mut State, id: u32, bytes: &[u8], scrolling: bool) {
+        let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
+        let win32_current = st.reg.terminals.get(&id).is_some_and(|t| t.win32_input);
+        let (cols, rows, identity, display, alt_screen, dec_1004, dec_2004, dec_2026, dec_2031) = {
+            let Some(raw) = st.screens.raw(&id) else { return };
+            (
+                raw.size().0,
+                raw.size().1,
+                raw.identity().to_string(),
+                raw.display().cloned(),
+                raw.alt_screen,
+                raw.dec_1004,
+                raw.dec_2004,
+                raw.dec_2026,
+                raw.dec_2031,
+            )
+        };
+        let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
+        let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
+        let relay = relays.entry(id).or_default();
+        let ctx = crate::relay::ScanContext {
+            cols,
+            rows,
+            identity: &identity,
+            display: display.as_ref(),
+            alt_screen,
+            dec_1004,
+            dec_2004,
+            dec_2026,
+            dec_2031,
+            win32_input: win32_current,
+        };
+        let scan = relay.feed_raw(bytes, &ctx);
+        let win32_input = relay.win32_input.take();
+        let full_screen = {
+            let Some(raw) = screens.raw_mut(&id) else { return };
+            raw.push(&scan.out);
+            if let Some(v) = scan.alt_screen { raw.alt_screen = v; }
+            if let Some(v) = scan.dec_1004 { raw.dec_1004 = v; }
+            if let Some(v) = scan.dec_2004 { raw.dec_2004 = v; }
+            if let Some(v) = scan.dec_2026 { raw.dec_2026 = v; }
+            if let Some(v) = scan.dec_2031 { raw.dec_2031 = v; }
+            raw.alt_screen
+        };
+        if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
+            watchers.retain(|w| w.send(scan.out.clone()).is_ok());
+        }
+        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
+        let (replies, wait) = relay.take_raw_replies(answering(viewers.get(&id)));
+        let replies = ordered_replies(gates.entry(id).or_default(), &replies);
+        if let Some(link) = holder {
+            link.input(id, &replies);
+        }
+        if let Some(wait) = wait {
+            st.image_deadlines.insert(id, (wait, tokio::time::Instant::now() + image_answer_wait()));
+            self.image_due.notify_one();
+        }
+        // Before any repaint below, so it carries the mode this output just set.
+        if let Some(on) = win32_input
+            && let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.win32_input != on)
+        {
+            t.win32_input = on;
+            self.save(st);
+        }
+        let mut behind = Vec::new();
+        let termios_flags = st.termios_flags.get(&id).copied().unwrap_or(0);
+        for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
+            if v.repaint_pending {
+                continue;
+            }
+            v.recovering = false;
+            let applied_seq = v.input_ledger.applied_seq();
+            let send_pty_state =
+                !scan.out.is_empty() && applied_seq > 0 && v.last_sent_pty_state != Some((termios_flags, applied_seq));
+            if send_pty_state {
+                v.last_sent_pty_state = Some((termios_flags, applied_seq));
+            }
+            v.conn.with(|ob| {
+                if !ob.data(v.channel, &scan.out) {
+                    behind.push((index, send_pty_state.then_some((termios_flags, applied_seq))));
+                } else if send_pty_state {
+                    ob.pty_state(v.channel, termios_flags, applied_seq);
+                }
+            });
+        }
+        if !behind.is_empty() {
+            let paint = first_paint_with_reset(st, id, 0, true);
+            let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
+            for (index, pty_state) in behind {
+                let v = &mut viewers[index];
+                v.recovering = false;
+                v.conn.with(|ob| {
+                    ob.data(v.channel, &paint);
+                    if let Some((flags, ack_seq)) = pty_state {
+                        ob.pty_state(v.channel, flags, ack_seq);
+                    }
+                });
+            }
+        }
+        if full_screen && let Some(t) = st.reg.terminals.get_mut(&id) {
+            t.full_screen = true;
+        }
+        if !scan.reports.is_empty() {
+            self.report_status(st, id, &scan.reports);
+        }
+        if let Some(title) = scan.title {
             st.reg.terminals.get_mut(&id).expect("live terminal").title = title.clone();
             self.save_soon();
             self.emit(st, "title", id, serde_json::json!({"title": title}));
@@ -613,7 +737,7 @@ impl Core {
             conn.with(|out| out.set_focused(channel, focused));
         }
         if let Some(id) = id
-            && st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
+            && st.screens.dec_mode(id, 1004)
             && let Some(link) = st.link(id)
         {
             link.input(id, if focused { b"\x1b[I" } else { b"\x1b[O" });
@@ -673,7 +797,11 @@ impl Core {
         if (rec.cols, rec.rows) == (cols, rows) || cols == 0 || rows == 0 {
             return;
         }
-        st.screens.get_mut(&id).expect("live screen").resize(cols, rows);
+        if let Some(raw) = st.screens.raw_mut(&id) {
+            raw.record_resize(cols, rows);
+        } else {
+            st.screens.get_mut(&id).expect("live screen").resize(cols, rows);
+        }
         rec.cols = cols;
         rec.rows = rows;
         if let Some(link) = st.link(id) {
@@ -713,8 +841,8 @@ impl Core {
         if !st.viewers.get(&id).into_iter().flatten().any(ready) {
             return;
         }
-        let paint = first_paint(st, id, 0);
-        let recovering = st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
+        let paint = first_paint_with_reset(st, id, 0, true);
+        let recovering = !st.screens.is_raw(id) && st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
             v.conn.with(|out| {
                 out.data(v.channel, &paint);
@@ -725,6 +853,43 @@ impl Core {
     }
 
     fn apply_display(&self, st: &mut State, id: u32, display: Option<&Display>) {
+        if let Some(raw) = st.screens.raw_mut(&id) {
+            let mut replies = Vec::new();
+            if let Some(d) = display {
+                let mut merged = raw.display().cloned().unwrap_or_default();
+                let mut changed = false;
+                if let Some(fg) = &d.fg {
+                    changed |= merged.fg.as_ref() != Some(fg);
+                    merged.fg = Some(fg.clone());
+                }
+                if let Some(bg) = &d.bg {
+                    changed |= merged.bg.as_ref() != Some(bg);
+                    merged.bg = Some(bg.clone());
+                }
+                if let Some(cursor) = &d.cursor {
+                    changed |= merged.cursor.as_ref() != Some(cursor);
+                    merged.cursor = Some(cursor.clone());
+                }
+                if let Some(cell) = d.cell {
+                    merged.cell = Some(cell);
+                }
+                if let Some(light) = crate::relay::is_light_bg(Some(&merged)) {
+                    raw.light_bg = Some(light);
+                }
+                raw.set_display(Some(merged));
+                if changed && raw.dec_2031 {
+                    let light = raw.light_bg.unwrap_or(false);
+                    replies.extend_from_slice(crate::relay::color_scheme_report(light));
+                }
+            }
+            if !replies.is_empty() {
+                let replies = ordered_replies(st.gates.entry(id).or_default(), &replies);
+                if let Some(link) = st.link(id) {
+                    link.input(id, &replies);
+                }
+            }
+            return;
+        }
         let answering = answering(st.viewers.get(&id));
         let State { screens, relays, .. } = st;
         let Some(screen) = screens.get_mut(&id) else { return };
@@ -768,8 +933,46 @@ fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
 /// must see them too; a viewer repainted after falling behind gets the mode
 /// either way).
 pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
+    first_paint_with_reset(st, id, history, false)
+}
+
+/// Paints from a materialized `Screen` (used after `stitch` so intermediate
+/// scrollback frames captured while scrolling are never replayed to viewers).
+pub(crate) fn screen_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
     #[cfg(test)]
     tests::PAINTS.with(|n| n.set(n.get() + 1));
+    let screen = st.screens.view(id, Some(history as u64)).expect("a live or parked screen");
+    let mut paint = paint_state(st, id, screen.paint(history));
+    if let Some(continuation) = screen.continuation() {
+        paint.extend(continuation);
+    }
+    paint
+}
+
+fn first_paint_with_reset(st: &State, id: u32, history: usize, reset: bool) -> Vec<u8> {
+    #[cfg(test)]
+    tests::PAINTS.with(|n| n.set(n.get() + 1));
+    if let Some(raw) = st.screens.raw(&id) {
+        let (bytes, trimmed) = if history > 0 && !raw.alt_screen {
+            raw.tail_lines(history.saturating_add(raw.size().1 as usize))
+        } else {
+            (raw.all_bytes(), false)
+        };
+        // Emit mode/status prefix BEFORE the raw ring bytes so any unfinished
+        // escape/APC sequence at the tail of the ring remains open for live bytes.
+        let mut paint = vec![0x18];
+        if reset || trimmed || raw.base_offset() > 0 {
+            paint.extend_from_slice(b"\x1bc");
+        }
+        let t = &st.reg.terminals[&id];
+        paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
+        let root = t.status.iter().map(|s| ("", s));
+        for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {
+            paint.extend(status.encode(rid).as_bytes());
+        }
+        paint.extend_from_slice(&bytes);
+        return paint;
+    }
     let screen = st.screens.view(id, Some(history as u64)).expect("a live or parked screen");
     let mut paint = paint_state(st, id, screen.paint(history));
     if let Some(continuation) = screen.continuation() {
