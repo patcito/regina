@@ -361,3 +361,104 @@ fn a_raw_terminal_past_its_ring_or_asked_for_the_cursor_keeps_an_exact_screen() 
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn raw_ring_cursor_query_and_da1_in_same_chunk_reply_in_wire_order() {
+    let root = crate::test_tmp().join(format!("hc-raw-cpr-order-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let (holder_tx, holder_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let new_raw = |st: &mut crate::runtime::State| {
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("test-holder".into());
+        st.screens.insert_raw(id, crate::runtime::RawRing::new(4096, 80, 24, "test".into(), 1 << 20), None);
+        id
+    };
+    let (same_chunk, split_chunk) = {
+        let mut st = core.lock();
+        st.holders.push(crate::runtime::Link::for_test("test-holder", holder_tx));
+        (new_raw(&mut st), new_raw(&mut st))
+    };
+
+    // Attach a viewer to verify stripped queries are never forwarded.
+    let v = Arc::new(Conn::default());
+    let ch = core
+        .attach(
+            &v,
+            same_chunk,
+            AttachRequest {
+                observe: false,
+                resize_notifications: false,
+                history: 0,
+                size: (80, 24),
+                display: Display::default(),
+                resumed: false,
+                focused: true,
+                deferred_history: false,
+            },
+        )
+        .unwrap();
+    v.with(|out| {
+        out.resume(ch);
+        while out.next_frame().is_some() {}
+    });
+
+    // Single chunk containing CSI 6n followed by CSI c (DA1): CPR must arrive strictly BEFORE DA1.
+    let _ = std::iter::from_fn(|| holder_rx.try_recv().ok()).count();
+    core.output(&mut core.lock(), same_chunk, b"a\r\nb\r\n   \x1b[6n\x1b[c");
+    let replies: Vec<u8> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+        .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+        .flat_map(|f| f[5..].to_vec())
+        .collect();
+    let cpr = b"\x1b[3;4R";
+    let da1 = b"\x1b[?62;22c";
+    let cpr_pos = replies.windows(cpr.len()).position(|w| w == cpr);
+    let da1_pos = replies.windows(da1.len()).position(|w| w == da1);
+    assert!(
+        matches!((cpr_pos, da1_pos), (Some(c), Some(d)) if c < d),
+        "expected CPR strictly before DA1, got {:?}",
+        String::from_utf8_lossy(&replies)
+    );
+    let mut viewer_bytes = Vec::new();
+    v.with(|out| {
+        while let Some(frame) = out.next_frame() {
+            if frame[4] == wire::DATA {
+                viewer_bytes.extend_from_slice(&frame[wire::HEADER..]);
+            }
+        }
+    });
+    assert!(!viewer_bytes.windows(4).any(|w| w == b"\x1b[6n"), "viewer must not see CSI 6n");
+    assert!(!viewer_bytes.windows(3).any(|w| w == b"\x1b[c"), "viewer must not see DA1");
+
+    // Cursor query split across two chunks followed by DA1 in the second chunk.
+    core.output(&mut core.lock(), split_chunk, b"xy\x1b[6");
+    assert!(core.lock().screens.is_raw(split_chunk), "incomplete CSI 6 stays raw");
+    core.output(&mut core.lock(), split_chunk, b"n\x1b[c");
+    let split_replies: Vec<u8> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+        .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+        .flat_map(|f| f[5..].to_vec())
+        .collect();
+    let split_cpr = b"\x1b[1;3R";
+    let cpr_pos = split_replies.windows(split_cpr.len()).position(|w| w == split_cpr);
+    let da1_pos = split_replies.windows(da1.len()).position(|w| w == da1);
+    assert!(
+        matches!((cpr_pos, da1_pos), (Some(c), Some(d)) if c < d),
+        "expected split CPR strictly before DA1, got {:?}",
+        String::from_utf8_lossy(&split_replies)
+    );
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

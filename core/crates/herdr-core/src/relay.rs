@@ -72,6 +72,11 @@ impl Relay {
     pub fn set_allowed_roots(&mut self, allowed_roots: &[PathBuf]) {
         self.allowed_roots = Arc::from(allowed_roots);
     }
+
+    /// Any incomplete escape sequence buffered from the previous chunk.
+    pub(crate) fn held(&self) -> &[u8] {
+        &self.held
+    }
     /// In-band resize belongs to the viewer, which knows the pixel geometry.
     /// Ghostty also emits it when 2048 is enabled and when its screen resizes.
     pub fn take_responses(screen: &mut Screen) -> Vec<u8> {

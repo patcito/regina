@@ -221,8 +221,15 @@ impl Core {
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
         let scrolling = st.stitching.contains(&id);
         if st.screens.is_raw(id) {
-            self.output_raw(st, id, bytes, scrolling);
-            return;
+            let held = st.relays.get(&id).map_or(&[][..], crate::relay::Relay::held);
+            if may_contain_cursor_query(held, bytes) {
+                // Promote before answering so CSI 6n / CSI ?6n and any other queries in the
+                // same chunk (e.g. CSI c / DA1) are answered by Screen in exact wire order.
+                st.screens.ensure_live(id);
+            } else {
+                self.output_raw(st, id, bytes, scrolling);
+                return;
+            }
         }
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
         let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
@@ -1027,9 +1034,29 @@ fn first_paint_with_reset(st: &State, id: u32, history: usize, reset: bool) -> V
     paint
 }
 
+/// Returns true if `bytes` (or `held` concatenated with the start of `bytes`)
+/// may contain a cursor position query (`CSI 6n` or `CSI ?6n`).
+fn may_contain_cursor_query(held: &[u8], bytes: &[u8]) -> bool {
+    if (held.is_empty() && !bytes.contains(&0x1b)) || !bytes.contains(&b'n') {
+        return false;
+    }
+    let has_query = |buf: &[u8]| buf.windows(4).any(|w| w == b"\x1b[6n") || buf.windows(5).any(|w| w == b"\x1b[?6n");
+    if has_query(bytes) {
+        return true;
+    }
+    if !held.is_empty() {
+        let take = bytes.len().min(4);
+        let mut boundary = Vec::with_capacity(held.len() + take);
+        boundary.extend_from_slice(held);
+        boundary.extend_from_slice(&bytes[..take]);
+        return has_query(&boundary);
+    }
+    false
+}
+
 /// Output without its cursor position requests (`CSI 6n`, `CSI ?6n`), which
 /// the core answered: a viewer answering too would type a second report.
-fn without_cursor_queries(out: &[u8]) -> Vec<u8> {
+pub(crate) fn without_cursor_queries(out: &[u8]) -> Vec<u8> {
     let mut kept = Vec::with_capacity(out.len());
     let mut i = 0;
     while i < out.len() {

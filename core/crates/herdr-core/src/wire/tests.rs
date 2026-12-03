@@ -595,3 +595,36 @@ fn history_credit_is_conserved_through_a_relay_and_end_is_free() {
     assert_eq!(out.next_frame().unwrap()[4], RESIZE);
     assert_eq!(out.next_frame().unwrap()[4], DATA);
 }
+
+#[test]
+fn backpressured_channel_does_not_block_other_channels_and_hits_max_pending() {
+    let mut out = Outbox::default();
+    out.open(1); // stalled channel
+    out.open(2); // healthy channel
+    out.set_focused(1, true);
+    out.set_focused(2, true);
+    out.control(encode(0, DATA, b"ctrl"));
+    assert!(out.data(1, b"stalled-output"));
+    assert!(out.data(2, b"healthy-output"));
+
+    // Channel 1 is backpressured (e.g. its bounded QUIC uni stream queue is full).
+    let f0 = out.next_frame_where(|ch| ch != 1).expect("control frame");
+    assert_eq!(u32::from_le_bytes(f0[..4].try_into().unwrap()), 0);
+    let f2 = out.next_frame_where(|ch| ch != 1).expect("healthy channel drains");
+    assert_eq!(u32::from_le_bytes(f2[..4].try_into().unwrap()), 2);
+    assert_eq!(&f2[HEADER..], b"healthy-output");
+    assert!(out.next_frame_where(|ch| ch != 1).is_none(), "stalled channel stays queued");
+    assert_eq!(out.queued(1), b"stalled-output".len());
+
+    // While channel 1 stays backpressured, overflowing MAX_PENDING drops stale output
+    // and returns false so the caller schedules a fresh slow-viewer repaint.
+    let big = vec![b'x'; MAX_PENDING];
+    assert!(!out.data(1, &big), "backpressured channel must trigger repaint at MAX_PENDING");
+    assert_eq!(out.queued(1), 0);
+
+    // A CLOSE for the backpressured channel still drains immediately.
+    out.finish(1, b"done");
+    let close = out.next_frame_where(|ch| ch != 1).expect("CLOSE bypasses backpressure");
+    assert_eq!(u32::from_le_bytes(close[..4].try_into().unwrap()), 1);
+    assert_eq!(close[4], CLOSE);
+}
