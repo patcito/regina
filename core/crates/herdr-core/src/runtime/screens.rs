@@ -137,6 +137,31 @@ impl Screens {
         self.raw.insert(id, ring);
     }
 
+    /// Appends viewer-safe output to a raw-ring terminal. When the ring would
+    /// have to evict (its replay would no longer rebuild the exact screen) or
+    /// `cursor_query` is set (only an emulator knows where the cursor is), the
+    /// ring is first materialized into a live `Screen` that takes the output and
+    /// keeps the terminal from then on, as every terminal was before raw rings.
+    /// Returns the cursor position reports that screen made for the program
+    /// (`None`: still a raw ring). Other replies stay with the raw scanner,
+    /// which already answered or passed on every other query in `bytes`.
+    pub fn push_raw(&mut self, id: u32, bytes: &[u8], cursor_query: bool) -> Option<Vec<u8>> {
+        let ring = self.raw.get(&id)?;
+        if !cursor_query && ring.fits(bytes.len()) {
+            self.changed(id);
+            self.raw.get_mut(&id).expect("checked").push(bytes);
+            return None;
+        }
+        let ring = self.raw.remove(&id).expect("checked");
+        let mut screen = ring.materialize();
+        screen.write(bytes);
+        let replies = cursor_reports(&screen.take_responses());
+        let _ = screen.take_status_reports();
+        let _ = screen.take_title_changed();
+        self.insert(id, screen);
+        Some(replies)
+    }
+
     pub fn raw_ids(&self) -> Vec<u32> {
         self.raw.keys().copied().collect()
     }
@@ -390,6 +415,29 @@ impl Screens {
     }
 }
 
+/// The cursor position reports (`CSI r;c R`, `CSI ? r;c[;p] R`) among a
+/// screen's replies.
+fn cursor_reports(replies: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < replies.len() {
+        if replies[i..].starts_with(b"\x1b[") {
+            let body = &replies[i + 2..];
+            let end = body.iter().position(|b| (0x40..=0x7e).contains(b));
+            if let Some(end) = end {
+                let seq = &replies[i..i + 2 + end + 1];
+                if body[end] == b'R' {
+                    out.extend_from_slice(seq);
+                }
+                i += seq.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +449,41 @@ mod tests {
         let mut s = Screens::default();
         s.set_dir(dir.clone());
         (s, dir)
+    }
+
+    #[test]
+    fn a_raw_ring_that_would_evict_becomes_the_exact_live_screen() {
+        let (mut s, _dir) = screens();
+        s.insert_raw(1, RawRing::new(4096, 40, 10, "t".into(), 1 << 20), None);
+        let setup = b"\x1b[?1049h\x1b[?1h\x1b[?1000h\x1b[2J\x1b[HHEADER";
+        assert!(s.push_raw(1, setup, false).is_none(), "fits: stays a ring");
+        assert!(s.is_raw(1));
+        let mut churn = Vec::new();
+        for n in 0..400 {
+            churn.extend_from_slice(format!("\x1b[5;1Hcounter {n:08}").as_bytes());
+        }
+        assert!(s.push_raw(1, &churn, false).is_some(), "past the ring: promoted");
+        assert!(!s.is_raw(1));
+        let screen = s.live(&1).expect("a live screen");
+        let text = screen.plain_text();
+        assert!(text.contains("HEADER"), "{text:?}");
+        assert!(text.contains("counter 00000399"), "{text:?}");
+        assert!(screen.alt_screen() && screen.dec_mode(1) && screen.dec_mode(1000));
+    }
+
+    #[test]
+    fn a_cursor_query_is_answered_from_the_screen() {
+        let (mut s, _dir) = screens();
+        s.insert_raw(1, RawRing::new(4096, 40, 10, "t".into(), 1 << 20), None);
+        assert!(s.push_raw(1, b"a\r\nb\r\nc\r\nd\r\n      ", false).is_none());
+        let replies = s.push_raw(1, b"\x1b[6n", true).expect("promoted");
+        assert_eq!(replies, b"\x1b[5;7R");
+        assert!(!s.is_raw(1));
+    }
+
+    #[test]
+    fn only_cursor_reports_are_kept() {
+        assert_eq!(cursor_reports(b"\x1b[?62;22c\x1b[3;4R\x1b[0n\x1b[?2;9;1R"), b"\x1b[3;4R\x1b[?2;9;1R");
     }
 
     fn full(lines: usize) -> Screen {

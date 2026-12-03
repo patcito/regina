@@ -41,6 +41,10 @@ pub struct RawScan {
     pub dec_2004: Option<bool>,
     pub dec_2026: Option<bool>,
     pub dec_2031: Option<bool>,
+    /// The program asked where the cursor is (`CSI 6n` / `CSI ?6n`). Only an
+    /// emulator knows: the sequence stays in `out` and the caller answers it
+    /// from a materialized screen (`Screens::push_raw`).
+    pub cursor_query: bool,
 }
 
 /// Returns `Some(true)` for a light background, `Some(false)` for dark, or `None` if unset/invalid.
@@ -102,6 +106,11 @@ fn observe_dec_private_mode(rest: &[u8], scan: &mut RawScan) {
     }
 }
 
+/// A cursor position request (`CSI 6n`, `CSI ?6n`): its answer needs the screen.
+pub(crate) fn is_cursor_query(seq: &[u8]) -> bool {
+    matches!(seq, b"\x1b[6n" | b"\x1b[?6n")
+}
+
 /// Attempts to answer a terminal query without a materialized `Screen`.
 /// Returns `Some(reply_bytes)` if answered (caller strips the query from viewer
 /// output), or `None` if unrecognized (caller passes the sequence through).
@@ -125,8 +134,7 @@ fn answer_csi_query(csi: &[u8], ctx: &ScanContext<'_>, scan: &RawScan) -> Option
         b">q" | b">0q" => Some(format!("\x1bP>|{}\x1b\\", ctx.identity).into_bytes()),
         // DSR: Operating Status
         b"5n" => Some(b"\x1b[0n".to_vec()),
-        // DSR: Cursor Position Report (headless/lightweight default)
-        b"6n" | b"?6n" => Some(b"\x1b[1;1R".to_vec()),
+        // DSR 6n (cursor position) is not answered here: see `is_cursor_query`.
         // Color scheme query (CSI ? 996 n)
         b"?996n" => Some(color_scheme_report(is_light_bg(ctx.display).unwrap_or(false)).to_vec()),
         // Cell size in pixels (CSI 16 t)

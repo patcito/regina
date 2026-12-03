@@ -119,6 +119,14 @@ impl RawRing {
         self.history_bytes
     }
 
+    /// Whether `more` bytes can be appended with nothing ever evicted: only
+    /// then does `materialize` rebuild the exact screen (an evicted prefix
+    /// takes the modes, the alternate screen and the first rows it set with it,
+    /// and can cut a sequence in half).
+    pub fn fits(&self, more: usize) -> bool {
+        self.base_offset == 0 && self.buf.len().saturating_add(more) <= self.capacity
+    }
+
     /// Appends raw PTY output bytes, evicting the oldest bytes if the ring
     /// exceeds `capacity`. Returns the new `head_offset`.
     pub fn push(&mut self, bytes: &[u8]) -> u64 {

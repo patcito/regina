@@ -311,6 +311,7 @@ impl Relay {
                     if let Some(reply) = scanner::answer_query(&seq, ctx, &scan) {
                         self.raw_replies.extend_from_slice(&reply);
                     } else {
+                        scan.cursor_query |= scanner::is_cursor_query(&seq);
                         scanner::observe_sequence(&seq, &mut scan);
                         scan.out.extend_from_slice(&seq);
                     }

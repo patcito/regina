@@ -586,8 +586,6 @@ impl Core {
                 let flushed = relay.flush_raw();
                 // After a crash the tail was answered long ago; discard any scanner replies.
                 let _ = relay.take_raw_replies(false);
-                ring.push(&scan.out);
-                ring.push(&flushed);
                 if let Some(v) = scan.alt_screen { ring.alt_screen = v; }
                 if let Some(v) = scan.dec_1004 { ring.dec_1004 = v; }
                 if let Some(v) = scan.dec_2004 { ring.dec_2004 = v; }
@@ -595,6 +593,10 @@ impl Core {
                 if let Some(v) = scan.dec_2031 { ring.dec_2031 = v; }
                 let title = scan.title.unwrap_or_default();
                 st.screens.insert_raw(id, ring, None);
+                // A tail longer than the ring becomes a live screen: an evicted prefix is not exact.
+                let mut tail_out = scan.out;
+                tail_out.extend_from_slice(&flushed);
+                let _ = st.screens.push_raw(id, &tail_out, false);
                 (scan.reports, title, relay.win32_input)
             };
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
@@ -901,9 +903,9 @@ impl Core {
             crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
         }
         if let Some(relay) = st.relays.get_mut(&id) {
-            if let Some(raw) = st.screens.raw_mut(&id) {
+            if st.screens.is_raw(id) {
                 let flushed = relay.flush_raw();
-                raw.push(&flushed);
+                let _ = st.screens.push_raw(id, &flushed, false);
             } else if let Some(screen) = st.screens.get_mut(&id) {
                 relay.flush(screen);
             }
@@ -1118,10 +1120,10 @@ impl Core {
             }
             for id in screens.raw_ids() {
                 if let Some(relay) = relays.get_mut(&id)
-                    && let Some(raw) = screens.raw_mut(&id)
+                    && screens.is_raw(id)
                 {
                     let flushed = relay.flush_raw();
-                    raw.push(&flushed);
+                    let _ = screens.push_raw(id, &flushed, false);
                 }
                 if let Some(screen) = screens.view(id, None)
                     && let Some(snapshot) = screen.snapshot()
