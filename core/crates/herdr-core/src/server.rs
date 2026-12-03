@@ -752,7 +752,11 @@ async fn run_uni_channel(
                         res = send.write(&frame[off..]) => match res {
                             Ok(n) => off += n,
                             Err(_) => {
+                                drop(rx);
                                 conn.clear_stream_priority(channel);
+                                if blocked.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                    conn.wake.notify_one();
+                                }
                                 return;
                             }
                         },
@@ -811,7 +815,7 @@ async fn write_frames_quic<W: tokio::io::AsyncWrite + Unpin>(
                 let mut out = conn.outbox();
                 let next = out.next_frame_where(|ch| ch == 0 || uni.get(&ch).is_none_or(UniChannel::has_room));
                 let deadline = if next.is_none() {
-                    out.next_pace_deadline_where(|ch| uni.get(&ch).is_none_or(|u| u.tx.capacity() > 1))
+                    out.next_pace_deadline_where(|ch| uni.get(&ch).is_none_or(UniChannel::has_room))
                 } else {
                     None
                 };
