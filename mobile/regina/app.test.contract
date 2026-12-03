@@ -970,6 +970,77 @@ test "a click on a sidebar row or a tab gives the keyboard back to the terminal"
   clock data
   expect focused "terminal-input"
 
+test "returning to a tab by mouse or keyboard, or after a late blur, keeps ordinary typing working and restores focus"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+  // Switch to the live shell tab (demoair~2) and verify typing works initially.
+  tap "tab-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~2"
+  expect focused "terminal-input"
+  type "terminal-input" "echo "
+  clock data
+  // Mouse tab return: leave to tab 1, come back to tab 2, and send the first ordinary key before the 120 ms hand-back.
+  tap "tab-demoair~1"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+  expect focused "terminal-input"
+  tap "tab-demoair~2"
+  clock settle
+  expect state termKey == "demoair~2"
+  type "app" key "a"
+  clock settle
+  clock data
+  expect focused "terminal-input"
+  // Keyboard tab return: leave with Ctrl+Tab, return with Ctrl+Shift+Tab, and send the first ordinary key before 120 ms.
+  type "terminal-input" key "Control+Tab"
+  clock settle
+  expect state termKey == "demoair~1"
+  type "app" key "Control+Shift+Tab"
+  clock settle
+  expect state termKey == "demoair~2"
+  type "app" key "b"
+  clock settle
+  clock data
+  expect focused "terminal-input"
+  // Late blur after the 120 ms hand-back has settled: focus leaves for nothing (focusId == "none").
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+  tap "terminal-cwd"
+  clock settle
+  expect state focusId == "none"
+  // First ordinary keystroke while focus is gone reaches the terminal and restores focus immediately.
+  type "app" key "c"
+  clock settle
+  clock data
+  expect focused "terminal-input"
+  // Submit the line built across mouse return ('a'), keyboard return ('b') and late blur ('c').
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-3" == "abc"
+  // A late blur with no subsequent typing also re-arms focusTerm and restores focus automatically.
+  tap "terminal-cwd"
+  clock settle
+  expect state focusId == "none"
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+
 // Spaces and tabs: the host's herdr-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"

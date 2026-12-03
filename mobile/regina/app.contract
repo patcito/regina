@@ -958,8 +958,10 @@ component Regina
   derive keyGroups = ["App", "Window", "Space", "Tab", "Pane", "Float", "Layout", "Terminal", "Search", "Agent", "Mod", "Custom"].filter(g => keyRows.filter(r => r.group == g).length > 0)
   derive onKeys = top(nav).name == "keys"
   // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
-  // A terminal is open and the keyboard is on its canvas or on nothing (Exact gives those no Ctrl chord).
-  derive canvasKeys = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "term-canvas" or focusId == "none")
+  // A terminal is open and the keyboard is on its canvas (Exact gives a canvas no Ctrl chord),
+  // or on nothing at all (a removed element, a closed popover, or a late blur after tab return).
+  derive canvasKeys = desktop and termKey != "" and top(nav).name == "terminal" and focusId == "term-canvas"
+  derive noFocusKeys = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "none" or focusId == "")
   derive typeToFocus = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
@@ -1087,7 +1089,7 @@ component Regina
   // It is also given back when the terminal's connection comes up (the field is disabled until then, so the
   // focus the first try asked for could not land), when the route returns to the terminal, and after a click
   // on a sidebar row or a tab (the click leaves the focus on the row: typing went nowhere).
-  task focusTerm when desktop and termKey != "" and top(nav).name == "terminal" and term.connected key=`${termKey}|${top(nav).id}|${focusTick}`
+  task focusTerm when desktop and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" key=`${termKey}|${top(nav).id}|${focusTick}`
     after(120, focusTermInput)
   action focusTermInput
     focus("term-input")
@@ -1229,9 +1231,16 @@ component Regina
     // so the keys went nowhere until the terminal was clicked; the key that arrives meanwhile is forwarded (typeToFocus).
     if desktop and (e.target == "term-canvas" or e.target == "term-title")
       focusTick = focusTick + 1
-  // Focus left for nothing (a removed element, a closed popover): the keys have no element.
+  // Focus left for nothing (a removed element, a closed popover, a late blur after tab return):
+  // the keys have no element, so re-arm the terminal's focus hand-back on the desktop.
   action focusGone(e: FocusEvent)
-    focusId = match e.relatedTarget { case some(r) => focusId, case none => "none" }
+    match e.relatedTarget
+      case some(r)
+        focusId = focusId
+      case none
+        focusId = "none"
+        if desktop and termKey != "" and top(nav).name == "terminal"
+          focusTick = focusTick + 1
   // A click that ends on a sidebar row or a tab: the terminal takes the keyboard back (the task above).
   action sideUp
     focusTick = focusTick + 1
@@ -1270,14 +1279,28 @@ component Regina
       // app's arrives: it is the terminal's, so the terminal takes the focus and hears the key.
       preventDefault()
       stopPropagation()
+      if term.connected
+        focus("term-input")
+      focusTick = focusTick + 1
+      send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
+    else if noFocusKeys and not e.isComposing and not e.metaKey and not (e.ctrlKey and not e.altKey and (k == "v" or k == "V") and page.platform != "linux") and k != "Dead" and k != "Process" and k != "Control" and k != "Alt" and k != "Meta" and k != "Shift" and k != "AltGraph" and k != "Unidentified"
+      // Focus left for nothing (a removed element, route replacement, or a late blur after returning to a tab):
+      // forward ordinary typing and terminal keys immediately and hand focus back to term-input.
+      preventDefault()
+      stopPropagation()
+      if term.connected
+        focus("term-input")
       focusTick = focusTick + 1
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
     else if canvasKeys and e.ctrlKey and not e.metaKey and not e.isComposing and k != "Control" and k != "Tab" and k != "Shift" and k != "Alt" and k != "Meta" and k != "Dead" and k != "Process" and k != "Unidentified"
       // Exact gives a canvas no Ctrl chord (a browser's rule: a Control chord is a shortcut for the focus's
-      // `key` handlers). With the keyboard on the terminal's canvas, or on nothing, Ctrl+W, Ctrl+A, Ctrl+E ...
+      // `key` handlers). With the keyboard on the terminal's canvas, Ctrl+W, Ctrl+A, Ctrl+E ...
       // reach only this capture: they are sent from here, as the field below sends them when it has the focus.
       preventDefault()
       stopPropagation()
+      if term.connected
+        focus("term-input")
+      focusTick = focusTick + 1
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
   action runCommand(name: string, arg: string)
     if name == "app.palette"
