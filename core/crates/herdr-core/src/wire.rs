@@ -712,21 +712,38 @@ impl Outbox {
     /// Earliest instant at which a paced background stream becomes eligible to send
     /// when the link is degraded.
     pub fn next_pace_deadline(&self) -> Option<Instant> {
+        self.next_pace_deadline_where(|_| true)
+    }
+
+    /// Like `next_pace_deadline`, considering only channels for which `allow(ch)` is true.
+    pub fn next_pace_deadline_where(&self, mut allow: impl FnMut(u32) -> bool) -> Option<Instant> {
         if self.overflowed || !self.link_health.degraded {
             return None;
         }
         self.streams
-            .values()
-            .filter(|s| !s.focused && !s.paused && s.credit > 0 && s.has_output())
-            .filter_map(|s| s.last_sent.map(|t| t + BACKGROUND_DEGRADED_INTERVAL))
+            .iter()
+            .filter(|(ch, s)| !s.focused && !s.paused && s.credit > 0 && s.has_output() && allow(**ch))
+            .filter_map(|(_, s)| s.last_sent.map(|t| t + BACKGROUND_DEGRADED_INTERVAL))
             .min()
     }
 
     pub fn next_frame(&mut self) -> Option<Vec<u8>> {
-        self.next_frame_at(Instant::now())
+        self.next_frame_at_where(Instant::now(), |_| true)
     }
 
+    /// Like `next_frame`, skipping non-`CLOSE` stream frames on channels for which
+    /// `allow(ch)` returns false (e.g. a backpressured per-channel QUIC stream) so
+    /// control frames and other channels are never head-of-line blocked.
+    pub fn next_frame_where(&mut self, allow: impl FnMut(u32) -> bool) -> Option<Vec<u8>> {
+        self.next_frame_at_where(Instant::now(), allow)
+    }
+
+    #[cfg(test)]
     pub(crate) fn next_frame_at(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.next_frame_at_where(now, |_| true)
+    }
+
+    pub(crate) fn next_frame_at_where(&mut self, now: Instant, mut allow: impl FnMut(u32) -> bool) -> Option<Vec<u8>> {
         if let Some(frame) = self.control.pop_front() {
             self.control_bytes -= frame.len();
             if self.control.is_empty() {
@@ -734,21 +751,23 @@ impl Outbox {
             }
             return Some(frame);
         }
-        if let Some((&channel, _)) = self.streams.iter().find(|(_, s)| {
+        if let Some((&channel, _)) = self.streams.iter().find(|(ch, s)| {
             !s.paused
                 && s.resizes.front().is_none_or(|(at, _)| *at > 0)
                 && s.pty_states.front().is_some_and(|(at, _, _)| *at == 0)
+                && allow(**ch)
         }) {
             let (_, flags, ack_seq) = self.streams.get_mut(&channel).unwrap().pty_states.pop_front().unwrap();
             return Some(encode(channel, PTY_STATE, &encode_pty_state(flags, ack_seq)));
         }
-        if let Some(s) = self.streams.values_mut().find(|s| {
+        if let Some((_, s)) = self.streams.iter_mut().find(|(ch, s)| {
             !s.paused
                 && (s.free_history_end()
                     || (!s.marks_wait
                         && s.marks.front().is_some_and(|(at, frame)| *at == 0 && (frame[4] != HISTORY || s.credit > 0))
                         && s.resizes.front().is_none_or(|(at, _)| *at > 0)
                         && s.pty_states.front().is_none_or(|(at, _, _)| *at > 0)))
+                && allow(**ch)
         }) {
             if s.free_history_end() {
                 return s.history.take();
@@ -767,7 +786,7 @@ impl Outbox {
         let focused_ready: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, s)| s.focused && !s.paused && s.credit > 0 && s.has_output())
+            .filter(|(ch, s)| s.focused && !s.paused && s.credit > 0 && s.has_output() && allow(**ch))
             .map(|(ch, _)| *ch)
             .collect();
         let ready: Vec<u32> = if !focused_ready.is_empty() {
@@ -775,13 +794,14 @@ impl Outbox {
         } else {
             self.streams
                 .iter()
-                .filter(|(_, s)| {
+                .filter(|(ch, s)| {
                     !s.paused
                         && s.credit > 0
                         && s.has_output()
                         && (!degraded
                             || s.last_sent
                                 .is_none_or(|t| now.saturating_duration_since(t) >= BACKGROUND_DEGRADED_INTERVAL))
+                        && allow(**ch)
                 })
                 .map(|(ch, _)| *ch)
                 .collect()

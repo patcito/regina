@@ -673,14 +673,36 @@ async fn write_frames_io<W: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+/// Bounded per-channel QUIC stream queue: up to 32 in-flight frames (<= 512 KiB
+/// at 16 KiB/frame, comfortably above one 256 KiB credit window) plus 1 reserved
+/// slot so `UniMsg::Close` always fits without blocking `write_frames_quic`.
+const UNI_CHANNEL_CAPACITY: usize = 33;
+
 enum UniMsg {
     Frame(Vec<u8>),
     Close(Option<Vec<u8>>),
 }
 
 struct UniChannel {
-    tx: tokio::sync::mpsc::UnboundedSender<UniMsg>,
+    tx: tokio::sync::mpsc::Sender<UniMsg>,
     prio: tokio::sync::watch::Sender<i32>,
+    /// Set when `write_frames_quic` skips this channel because its bounded queue is
+    /// full; `run_uni_channel` clears it and wakes `conn.wake` when a slot frees up.
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl UniChannel {
+    fn has_room(&self) -> bool {
+        if self.tx.is_closed() {
+            return true;
+        }
+        if self.tx.capacity() > 1 {
+            return true;
+        }
+        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Re-check after setting `blocked` so a concurrent `rx.recv()` cannot miss the wake.
+        self.tx.capacity() > 1
+    }
 }
 
 fn channel_priority(focused: bool) -> i32 {
@@ -691,8 +713,9 @@ async fn run_uni_channel(
     quic: quinn::Connection,
     conn: Arc<Conn>,
     channel: u32,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<UniMsg>,
+    mut rx: tokio::sync::mpsc::Receiver<UniMsg>,
     mut prio_rx: tokio::sync::watch::Receiver<i32>,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let Ok(mut send) = quic.open_uni().await else { return };
     let initial = *prio_rx.borrow_and_update();
@@ -713,6 +736,9 @@ async fn run_uni_channel(
         };
         match msg {
             Some(UniMsg::Frame(frame)) => {
+                if blocked.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    conn.wake.notify_one();
+                }
                 let mut off = 0;
                 while off < frame.len() {
                     tokio::select! {
@@ -783,8 +809,12 @@ async fn write_frames_quic<W: tokio::io::AsyncWrite + Unpin>(
         let pace_deadline = loop {
             let (next, deadline) = {
                 let mut out = conn.outbox();
-                let next = out.next_frame();
-                let deadline = if next.is_none() { out.next_pace_deadline() } else { None };
+                let next = out.next_frame_where(|ch| ch == 0 || uni.get(&ch).is_none_or(UniChannel::has_room));
+                let deadline = if next.is_none() {
+                    out.next_pace_deadline_where(|ch| uni.get(&ch).is_none_or(|u| u.tx.capacity() > 1))
+                } else {
+                    None
+                };
                 (next, deadline)
             };
             match next {
@@ -797,7 +827,7 @@ async fn write_frames_quic<W: tokio::io::AsyncWrite + Unpin>(
                         wrote_ctrl = true;
                     } else if kind == wire::CLOSE {
                         if let Some(u) = uni.remove(&ch) {
-                            let _ = u.tx.send(UniMsg::Close(Some(frame)));
+                            let _ = u.tx.try_send(UniMsg::Close(Some(frame)));
                         } else {
                             write0.write_all(&frame).await?;
                             wrote_ctrl = true;
@@ -809,12 +839,22 @@ async fn write_frames_quic<W: tokio::io::AsyncWrite + Unpin>(
                         }
                         let entry = uni.entry(ch).or_insert_with(|| {
                             let initial = channel_priority(conn.outbox().is_focused(ch));
-                            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                            let (tx, rx) = tokio::sync::mpsc::channel(UNI_CHANNEL_CAPACITY);
                             let (prio, prio_rx) = tokio::sync::watch::channel(initial);
-                            tokio::spawn(run_uni_channel(quic.clone(), conn.clone(), ch, rx, prio_rx));
-                            UniChannel { tx, prio }
+                            let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            tokio::spawn(run_uni_channel(
+                                quic.clone(),
+                                conn.clone(),
+                                ch,
+                                rx,
+                                prio_rx,
+                                blocked.clone(),
+                            ));
+                            UniChannel { tx, prio, blocked }
                         });
-                        let _ = entry.tx.send(UniMsg::Frame(frame));
+                        if entry.tx.try_send(UniMsg::Frame(frame)).is_err() {
+                            uni.remove(&ch);
+                        }
                     }
                 }
                 None => break deadline,

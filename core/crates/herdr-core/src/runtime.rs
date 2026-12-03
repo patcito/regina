@@ -594,7 +594,11 @@ impl Core {
                 let title = scan.title.unwrap_or_default();
                 st.screens.insert_raw(id, ring, None);
                 // A tail longer than the ring becomes a live screen: an evicted prefix is not exact.
+                // Strip any historical cursor queries so attaching viewers never receive and answer them.
                 let mut tail_out = scan.out;
+                if scan.cursor_query {
+                    tail_out = crate::viewers::without_cursor_queries(&tail_out);
+                }
                 tail_out.extend_from_slice(&flushed);
                 let _ = st.screens.push_raw(id, &tail_out, false);
                 (scan.reports, title, relay.win32_input)

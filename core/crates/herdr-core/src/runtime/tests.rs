@@ -797,3 +797,76 @@ fn adopting_a_holder_whose_tail_repeats_the_status_announces_nothing() {
     let events = status_events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\");
     assert!(events.is_empty(), "a replay of what subscribers already heard: {events:?}");
 }
+
+#[test]
+fn crash_recovery_tail_strips_cursor_queries_from_raw_ring() {
+    let (core, root) = test_core();
+    let id = {
+        let mut st = core.lock();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let id = st.reg.create(new, now_ms()).unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+        id
+    };
+    let welcome = proto::Welcome {
+        version: proto::VERSION,
+        instance: "fake".into(),
+        pid: 0,
+        build: crate::client::build_id(),
+        login_session: None,
+        draining: false,
+        previous: "crash".into(),
+        terminals: vec![proto::HeldTerminal {
+            id,
+            pid: 1,
+            cols: 80,
+            rows: 24,
+            exit: None,
+            raw_offset: 0,
+            saved_offset: 0,
+            termios_flags: None,
+        }],
+    };
+    let tail = b"before\x1b[6nmiddle\x1b[?6nafter\r\n".to_vec();
+    {
+        let mut st = core.lock();
+        core.adopt(&mut st, &welcome, HashMap::from([(id, tail)]));
+        assert!(st.screens.is_raw(id), "small crash tail stays in RawRing");
+    }
+
+    let v = Arc::new(crate::wire::Conn::default());
+    let ch = core
+        .attach(
+            &v,
+            id,
+            crate::viewers::AttachRequest {
+                observe: false,
+                resize_notifications: false,
+                history: 0,
+                size: (80, 24),
+                display: crate::viewers::Display::default(),
+                resumed: false,
+                focused: true,
+                deferred_history: false,
+            },
+        )
+        .unwrap();
+    let mut painted = Vec::new();
+    let mut client = ghostty_vt::Terminal::new(80, 24, 1 << 20);
+    v.with(|out| {
+        out.resume(ch);
+        while let Some(frame) = out.next_frame() {
+            if frame[4] == crate::wire::DATA {
+                painted.extend_from_slice(&frame[crate::wire::HEADER..]);
+                client.write(&frame[crate::wire::HEADER..]);
+            }
+        }
+    });
+    assert!(!painted.windows(4).any(|w| w == b"\x1b[6n"), "crash tail must not replay CSI 6n");
+    assert!(!painted.windows(5).any(|w| w == b"\x1b[?6n"), "crash tail must not replay CSI ?6n");
+    assert!(client.plain_text().contains("beforemiddleafter"), "{:?}", client.plain_text());
+    assert!(client.take_responses().is_empty(), "attaching viewer must not answer a historical cursor query");
+
+    drop(core);
+    remove_root(&root);
+}
