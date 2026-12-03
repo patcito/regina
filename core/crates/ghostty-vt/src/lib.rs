@@ -305,6 +305,7 @@ mod ffi {
         pub fn ghostty_key_event_set_action(ev: KeyEvent, action: i32);
         pub fn ghostty_key_event_set_key(ev: KeyEvent, key: i32);
         pub fn ghostty_key_event_set_mods(ev: KeyEvent, mods: u16);
+        pub fn ghostty_key_event_set_consumed_mods(ev: KeyEvent, consumed_mods: u16);
         pub fn ghostty_key_event_set_utf8(ev: KeyEvent, utf8: *const u8, len: usize);
         pub fn ghostty_key_event_set_unshifted_codepoint(ev: KeyEvent, cp: u32);
         pub fn ghostty_mouse_encoder_new(alloc: *const c_void, out: *mut MouseEncoder) -> i32;
@@ -674,6 +675,16 @@ impl Terminal {
             ffi::ghostty_key_event_set_action(ev, action as i32);
             ffi::ghostty_key_event_set_key(ev, key);
             ffi::ghostty_key_event_set_mods(ev, mods);
+            // Shift is consumed when it produces printable non-space text
+            // (e.g. Shift+';' -> ':', Shift+'a' -> 'A'). Without this, Ghostty's
+            // Kitty encoder keeps Shift in effective_mods and emits a CSI u
+            // sequence instead of literal text in disambiguate mode.
+            let consumed_mods = if mods & 1 != 0 && text.chars().next().is_some_and(|c| !c.is_control() && c != ' ') {
+                1u16
+            } else {
+                0u16
+            };
+            ffi::ghostty_key_event_set_consumed_mods(ev, consumed_mods);
             ffi::ghostty_key_event_set_utf8(ev, text.as_ptr(), text.len());
             ffi::ghostty_key_event_set_unshifted_codepoint(ev, unshifted);
             let mut buf = [0u8; 128];

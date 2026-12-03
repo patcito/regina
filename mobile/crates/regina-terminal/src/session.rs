@@ -665,8 +665,19 @@ impl<L: Link> TerminalSession<L> {
             mods |= self.sticky.mods();
         }
         let printable = key.chars().count() == 1 && !key.chars().next().is_some_and(char::is_control);
-        // With Ctrl or Alt a key types nothing of its own: the encoder makes the sequence.
-        let text = if printable && mods & (msg::mods::CTRL | msg::mods::ALT | msg::mods::SUPER) == 0 { key } else { "" };
+        // With Ctrl or Super a key types nothing of its own: the encoder makes
+        // the sequence. With Alt, keep ASCII printable text so shifted keys
+        // (e.g. Alt+:) preserve the shifted character in legacy ESC-prefix mode
+        // and report the shifted alternate in Kitty mode, while non-ASCII Option
+        // compositions fall back to the unshifted key.
+        let text = if printable
+            && mods & (msg::mods::CTRL | msg::mods::SUPER) == 0
+            && (mods & msg::mods::ALT == 0 || key.is_ascii())
+        {
+            key
+        } else {
+            ""
+        };
         let vt_action = match action {
             KeyAction::Down => VtKeyAction::Press,
             KeyAction::Repeat => VtKeyAction::Repeat,
