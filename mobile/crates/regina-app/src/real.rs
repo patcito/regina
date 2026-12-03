@@ -1276,6 +1276,8 @@ mod tests {
             agent: String::new(),
             argv: Vec::new(),
             status,
+            status_kind: String::new(),
+            status_message: String::new(),
             last_activity_ms: 1.0,
             cols: 80,
             rows: 24,

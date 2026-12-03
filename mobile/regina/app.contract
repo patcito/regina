@@ -71,6 +71,8 @@ shape Row
   title: string
   cwd: string
   detail: string
+  statusDetail: string
+  blockedLabel: string
   app: string
   icon: string
   tile: string
@@ -78,6 +80,7 @@ shape Row
   chip: string
   ago: string
   workspace: string
+  hostId: string
   hostName: string
   // The desktop's logo for it, 0.1.27's (`programs.json`, data crate): a file in assets/icons/programs, drawn as a
   // one-colour glyph in the text colour when `logoTint`, else as a picture; `agent`: the Agents panel lists it.
@@ -620,6 +623,11 @@ fn hasStatus(xs: string[], s: string): bool = xs.includes(s)
 fn toggled(xs: string[], s: string): string[] = xs.includes(s) ? xs.filter(x => x != s) : xs.concat([s])
 fn moved(xs: string[], k: string, d: number): string[] = movedAt(xs, xs.indexOf(k), xs.indexOf(k) + d)
 fn movedAt(xs: string[], i: number, j: number): string[] = i < 0 or j < 0 or j >= xs.length ? xs : xs.map((x, n) => n == i ? xs.at(j) : n == j ? xs.at(i) : some(x)).map(o => match o { case some(v) => v, case none => "" })
+// Desktop quick-switcher helpers: match by host, space name, note, or any session title/detail.
+fn secMatches(hName: string, s: Section, q: string): bool = q == "" or hName.toLowerCase().includes(q) or s.name.toLowerCase().includes(q) or s.note.toLowerCase().includes(q) or s.rows.filter(r => r.title.toLowerCase().includes(q) or r.statusDetail.toLowerCase().includes(q) or r.cwd.toLowerCase().includes(q)).length > 0
+fn secKey(s: Section, q: string): string = q != "" and s.rows.filter(r => r.title.toLowerCase().includes(q) or r.statusDetail.toLowerCase().includes(q)).length > 0 ? firstKey(s.rows.filter(r => r.title.toLowerCase().includes(q) or r.statusDetail.toLowerCase().includes(q))) : firstKey(s.rows)
+fn switchBadge(i: number, isMac: bool): string = i >= 0 and i < 9 ? (isMac ? `⌘${i + 1}` : `Alt+${i + 1}`) : ""
+fn digitIdx(k: string): number = k == "1" ? 0 : k == "2" ? 1 : k == "3" ? 2 : k == "4" ? 3 : k == "5" ? 4 : k == "6" ? 5 : k == "7" ? 6 : k == "8" ? 7 : k == "9" ? 8 : -1
 
 component Regina
   // ---- persisted settings (root states, `persist`) ----
@@ -795,6 +803,10 @@ component Regina
   state hoverKey = ""
   // The sidebar space row the pointer is over (its ... button shows there).
   state sideHover = ""
+  // The desktop searchable machine/session quick-switcher dropdown.
+  state switcherOpen = false
+  state switcherQuery = ""
+  state switcherSel = 0
   // The sidebar's right edge and the Agents panel's top edge while dragged (px moved; 0 when not), what was written
   // until the layout reads it back (0: nothing held), and the lists' height (the share's unit).
   state sideDrag = 0
@@ -921,6 +933,16 @@ component Regina
   // 0.1.27's `working` status colour: paper's and graphite's (the dark presets'), by the scheme the sidebar is drawn in
   // (the system's: the Appearance setting picks the terminal's theme, not the window's colours).
   derive workingInk = "light-dark(#9a6700, #e5c07b)"
+  derive amberInk = "light-dark(#b45309, #f59e0b)"
+  derive amberSoft = "light-dark(rgba(217, 119, 6, 0.10), rgba(245, 158, 11, 0.12))"
+  derive isMac = page.platform == "macos"
+  derive switchQ = switcherQuery.trim().toLowerCase()
+  derive switchSecs = home.hosts.map(h => h.sections.filter(s => secMatches(h.name, s, switchQ))).flat()
+  derive switchKeys = switchSecs.map(s => s.key)
+  derive switchSelIdx = switchSecs.length == 0 ? 0 : min(switcherSel, switchSecs.length - 1)
+  derive allSwitchSecs = home.hosts.map(h => h.sections).flat()
+  derive activeSectionName = termKey != "" and term.workspace != "" ? term.workspace : ""
+  derive activeHostLabel = termKey != "" and term.hostName != "" ? term.hostName : home.activeName
   derive themeNow = darkNow ? (themeDark != "" ? themeDark : themeId) : (themeLight != "" ? themeLight : themeId)
   derive current = top(nav)
   // The route's terminal names the open tab; the pane with the keyboard is the one the person chose in it.
@@ -960,9 +982,9 @@ component Regina
   // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
   // A terminal is open and the keyboard is on its canvas (Exact gives a canvas no Ctrl chord),
   // or on nothing at all (a removed element, a closed popover, or a late blur after tab return).
-  derive canvasKeys = desktop and termKey != "" and top(nav).name == "terminal" and focusId == "term-canvas"
-  derive noFocusKeys = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "none" or focusId == "")
-  derive typeToFocus = desktop and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
+  derive canvasKeys = desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and focusId == "term-canvas"
+  derive noFocusKeys = desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "none" or focusId == "")
+  derive typeToFocus = desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
@@ -1089,10 +1111,14 @@ component Regina
   // It is also given back when the terminal's connection comes up (the field is disabled until then, so the
   // focus the first try asked for could not land), when the route returns to the terminal, and after a click
   // on a sidebar row or a tab (the click leaves the focus on the row: typing went nowhere).
-  task focusTerm when desktop and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" key=`${termKey}|${top(nav).id}|${focusTick}`
+  task focusTerm when desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" and focusId != "switcher-input" key=`${termKey}|${top(nav).id}|${focusTick}`
     after(120, focusTermInput)
   action focusTermInput
     focus("term-input")
+  task focusSwitcher when desktop and switcherOpen key=`${switcherOpen}`
+    after(20, focusSwitcherInput)
+  action focusSwitcherInput
+    focus("switcher-input")
 
   task noticeShow when tframe.notice != "" key=tframe.notice
     after(1, showNotice)
@@ -1254,6 +1280,14 @@ component Regina
     if desktop and capRow != "" and keysPageOpen and not e.isComposing
       // Capturing a new key: nothing the keys.json binds runs, and the chord is the next key typed.
       preventDefault()
+    else if desktop and not e.isComposing and not e.repeat and ((switcherOpen and k == "Escape") or (((isMac and e.metaKey and not e.ctrlKey and not e.altKey and not e.shiftKey) or (not isMac and e.ctrlKey and not e.metaKey and not e.altKey and not e.shiftKey)) and (k == "k" or k == "K")))
+      preventDefault()
+      stopPropagation()
+      let next = k == "Escape" ? false : not switcherOpen
+      switcherOpen = next
+      switcherQuery = ""
+      switcherSel = 0
+      focusTick = next ? focusTick : focusTick + 1
     else if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
       preventDefault()
       stopPropagation()
@@ -1266,14 +1300,10 @@ component Regina
       preventDefault()
       stopPropagation()
       send termSent = terminalSend(termKey, th.map(b => b.text).join(""))
-    else if c != "" and not e.repeat and tk == "command" and tc != "terminal.copy" and tc != "terminal.paste"
+    else if c != "" and not e.repeat and ((tk == "command" and tc != "terminal.copy" and tc != "terminal.paste") or (tk == "" and gk == "command"))
       preventDefault()
       stopPropagation()
-      runCommand(tc, th.map(b => b.arg).join(""))
-    else if c != "" and not e.repeat and tk == "" and gk == "command"
-      preventDefault()
-      stopPropagation()
-      runCommand(gh.map(b => b.command).join(""), gh.map(b => b.arg).join(""))
+      runCommand(tk == "command" ? tc : gh.map(b => b.command).join(""), tk == "command" ? th.map(b => b.arg).join("") : gh.map(b => b.arg).join(""))
     else if typeToFocus and not e.isComposing and (k == " " or (k.length == 1 and not e.ctrlKey and not e.altKey and not e.metaKey) or ((e.ctrlKey or e.altKey) and not e.metaKey and k != "Tab" and k != "Control" and k != "Alt" and k != "Shift" and k != "Dead" and k != "Process" and k != "Unidentified" and k != "Meta"))
       // The keyboard is on a sidebar row or a tab (a click or Tab put it there) and a key that is not the
       // app's arrives: it is the terminal's, so the terminal takes the focus and hears the key.
@@ -1442,19 +1472,36 @@ component Regina
     else if name == "tab.prev" and term.tabPrev != ""
       showKey(term.tabPrev)
     else if name == "tab.select"
-      match term.tabs.at(max(0, numArg(arg) - 1))
-        case some(t)
-          showKey(t.key)
-        case none
-          toast = `No tab ${arg}`
+      if switcherOpen
+        match switchSecs.at(max(0, numArg(arg) - 1))
+          case some(s)
+            switcherOpen = false
+            switcherQuery = ""
+            switcherSel = 0
+            showKey(secKey(s, switchQ))
+            focusTick = focusTick + 1
+          case none
+            toast = `No space ${arg}`
+      else
+        match term.tabs.at(max(0, numArg(arg) - 1))
+          case some(t)
+            showKey(t.key)
+          case none
+            toast = `No tab ${arg}`
     else if name == "space.next" and term.spaceNext != ""
       showKey(term.spaceNext)
     else if name == "space.prev" and term.spacePrev != ""
       showKey(term.spacePrev)
     else if name == "space.select"
-      match spaceSections.at(max(0, numArg(arg) - 1))
+      let wasOpen = switcherOpen
+      let list = wasOpen ? switchSecs : allSwitchSecs
+      match list.at(max(0, numArg(arg) - 1))
         case some(s)
-          showKey(firstKey(s.rows))
+          switcherOpen = false
+          switcherQuery = ""
+          switcherSel = 0
+          showKey(wasOpen ? secKey(s, switchQ) : firstKey(s.rows))
+          focusTick = focusTick + 1
         case none
           toast = `No space ${arg}`
   // ---- the shortcut editor: a click on a row opens its dialog (and runs nothing) ----
@@ -1545,6 +1592,90 @@ component Regina
       capAsk = reply(keyEdited)
   action afterKeysReset
     toast = replyCode(keysDone) == "" ? "Keys reset to the defaults" : reply(keysDone)
+
+  // ---- desktop machine/session quick switcher ----
+  action openSwitcherMenu
+    let next = not switcherOpen
+    switcherOpen = next
+    switcherQuery = ""
+    switcherSel = 0
+    if not next and desktop and termKey != "" and top(nav).name == "terminal"
+      if term.connected
+        focus("term-input")
+      focusTick = focusTick + 1
+  action closeSwitcherMenu
+    switcherOpen = false
+    switcherQuery = ""
+    switcherSel = 0
+    if desktop and termKey != "" and top(nav).name == "terminal"
+      if term.connected
+        focus("term-input")
+      focusTick = focusTick + 1
+  action switcherEdit(v: string)
+    switcherQuery = v
+    switcherSel = 0
+  action switcherPickSection(hostId: string, sec: Section)
+    let k = secKey(sec, switchQ)
+    switcherOpen = false
+    switcherQuery = ""
+    switcherSel = 0
+    if hostId != ""
+      activeHost = hostId
+    if k != ""
+      showKey(k)
+    else if hostId != ""
+      newSession(hostId, sec.key)
+    focusTick = focusTick + 1
+  action switcherPickIdx(idx: number)
+    match switchSecs.at(idx)
+      case some(sec)
+        let hostId = match first(home.hosts.filter(h => h.sections.filter(s => s.key == sec.key).length > 0)) { case some(h) => h.id, case none => home.activeHost }
+        switcherPickSection(hostId, sec)
+      case none
+        if switchQ != "" and home.hosts.length > 0
+          let q = switcherQuery.trim()
+          switcherOpen = false
+          switcherQuery = ""
+          switcherSel = 0
+          wsDo("space.new", wsHostNow, "", "", q)
+  action switcherKey(k: string, e: KeyboardEvent)
+    if not e.isComposing
+      let d = digitIdx(k)
+      if k == "Escape"
+        preventDefault()
+        stopPropagation()
+        closeSwitcherMenu()
+      else if k == "ArrowDown"
+        preventDefault()
+        stopPropagation()
+        switcherSel = switchSecs.length == 0 ? 0 : (switchSelIdx + 1 >= switchSecs.length ? 0 : switchSelIdx + 1)
+      else if k == "ArrowUp"
+        preventDefault()
+        stopPropagation()
+        switcherSel = switchSecs.length == 0 ? 0 : (switchSelIdx <= 0 ? switchSecs.length - 1 : switchSelIdx - 1)
+      else if k == "Enter"
+        preventDefault()
+        stopPropagation()
+        switcherPickIdx(switchSelIdx)
+      else if d >= 0 and ((isMac and e.metaKey and not e.ctrlKey and not e.altKey) or (not isMac and (e.altKey or e.ctrlKey) and not e.metaKey))
+        preventDefault()
+        stopPropagation()
+        switcherPickIdx(d)
+      else if (k == "n" or k == "N") and e.shiftKey and ((isMac and e.metaKey) or (not isMac and e.ctrlKey))
+        preventDefault()
+        stopPropagation()
+        switcherNewSession()
+  action switcherNewSession
+    switcherOpen = false
+    switcherQuery = ""
+    switcherSel = 0
+    if home.hosts.length > 0
+      wsDo("space.new", wsHostNow, "", "", "")
+  action switcherAddHost
+    switcherOpen = false
+    switcherQuery = ""
+    switcherSel = 0
+    openConnect()
 
   // ---- the palette ----
   action paletteEdit(v: string)
@@ -2572,11 +2703,16 @@ component Regina
             column navigationSplit="placeholder" display="flex" position="absolute" inset=0 testId="detail-empty"
               EmptyState(symbol="symbol:layers", title="No Selection", message="Open a session to see its terminal here.")
             if desktop
-              // The desktop sidebar's head, as the old app's: the logo and name, a search and the sidebar's toggle.
-              row align-items="center" gap=4 padding="0 8px 0 12px" height=36 flex-shrink=0 testId="side-header"
-                button popovertarget="host-menu" aria-label="Switch Host" appearance="none" padding=0 display="flex" align-items="center" gap=8 flex=1 min-width=0 testId="host-pill"
-                  image "assets/regina-logo.svg" alt="" width=20 height=20 object-fit="contain" aria-hidden=true testId="host-logo"
-                  text "Regina" role="heading" aria-level=2 font-size=13 font-weight=600 color="-exact-label" line-clamp=1 testId="host-name"
+              // The desktop sidebar's head: searchable machine/session switcher trigger with shortcut hint, search and sidebar toggle.
+              row align-items="center" gap=4 padding="0 8px 0 8px" height=36 flex-shrink=0 testId="side-header"
+                button press=openSwitcherMenu aria-label="Switch Machine or Session" aria-expanded=switcherOpen appearance="none" padding="4px 6px" border-radius=7 background-color=(switcherOpen ? "-exact-tertiary-fill" : "transparent") display="flex" align-items="center" gap=7 flex=1 min-width=0 testId="host-pill"
+                  image "assets/regina-logo.svg" alt="" width=20 height=20 object-fit="contain" flex-shrink=0 aria-hidden=true testId="host-logo"
+                  column flex=1 min-width=0 align-items="flex-start" gap=0
+                    text (activeSectionName == "" ? "Regina" : activeSectionName) role="heading" aria-level=2 font-size=13 font-weight=600 color="-exact-label" line-clamp=1 testId="host-name"
+                    if activeSectionName != "" and activeHostLabel != ""
+                      text activeHostLabel font-size=10.5 color="-exact-tertiary-label" line-clamp=1 testId="host-sub"
+                  text (isMac ? "⌘K" : "Ctrl+K") font-size=10 font-weight=500 color="-exact-tertiary-label" padding="1px 5px" border-radius=4 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-tertiary-fill" flex-shrink=0 testId="switcher-shortcut-hint"
+                  image "symbol:icon.updown" color="-exact-tertiary-label" width=11 height=11 flex-shrink=0 aria-hidden=true
                 button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-search"
                   image "symbol:search" color="-exact-secondary-label" width=15 height=15
                 button press=runCommand("layout.toggle", "sidebar") aria-label="Hide Sidebar" appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-sidebar"
@@ -2669,7 +2805,9 @@ component Regina
                                 button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`space-more-${s.key}`
                                   image "symbol:more" color="-exact-secondary-label" width=14 height=14
                               else if s.rows.filter(r => r.status == "blocked").length > 0
-                                text `!${s.rows.filter(r => r.status == "blocked").length}` font-size=11.5 font-weight=600 color="-exact-system-red" flex-shrink=0 padding="0 4px" testId=`section-attn-${s.key}`
+                                row align-items="center" gap=3 padding="0 4px" flex-shrink=0 testId=`section-attn-${s.key}`
+                                  view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-hidden=true
+                                  text `${s.rows.filter(r => r.status == "blocked").length}` font-size=11 font-weight=600 color=amberInk font-variant-numeric="tabular-nums"
                               else if s.rows.filter(r => r.status == "done").length > 0
                                 view width=7 height=7 border-radius=4 background-color="-exact-system-blue" flex-shrink=0 margin="0 7px" aria-label="Done" testId=`section-done-${s.key}`
                               else if s.rows.length > 1
@@ -2694,33 +2832,43 @@ component Regina
                       text "Agents" font-size=11.5 color="-exact-secondary-label" flex=1 testId="agents-title"
                       button popovertarget="filter-menu" aria-label="Filter Agents" appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="agents-filter"
                         image "symbol:icon.history" color="-exact-secondary-label" width=14 height=14
-                    scroll id="agents" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px 6px" testId="agents"
-                      for g in ["blocked", "done", "running", "idle"] key=g
+                    scroll id="agents" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px 6px" gap=4 testId="agents"
+                      for g in ["blocked", "running", "done", "idle"] key=g
                         if agentRows.filter(r => r.status == g).length > 0
-                          column flex-shrink=0
+                          column flex-shrink=0 gap=2
                             column flex-shrink=0
-                              button press=fold(`ag-${g}`) aria-expanded=(not collapsed.includes(`ag-${g}`)) appearance="none" display="flex" align-items="center" gap=6 height=26 padding="0 8px" width="100%" testId=`agents-group-${g}`
-                                text (g == "blocked" ? "Needs you" : (g == "done" ? "Done" : (g == "running" ? "Working" : "Idle"))) font-size=11.5 font-weight=500 color=(g == "blocked" ? "-exact-system-red" : (g == "done" ? "-exact-system-blue" : (g == "running" ? workingInk : "-exact-secondary-label")))
-                                text `${agentRows.filter(r => r.status == g).length}` font-size=11.5 color="-exact-tertiary-label"
+                              button press=fold(`ag-${g}`) aria-expanded=(not collapsed.includes(`ag-${g}`)) appearance="none" display="flex" align-items="center" gap=6 height=24 padding="0 8px" width="100%" testId=`agents-group-${g}`
+                                text (g == "blocked" ? "Blocked" : (g == "running" ? "Working" : (g == "done" ? "Done" : "Idle"))) font-size=11.5 font-weight=600 color=(g == "blocked" ? amberInk : (g == "running" ? "-exact-secondary-label" : (g == "done" ? "-exact-secondary-label" : "-exact-tertiary-label")))
+                                if g == "blocked"
+                                  view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-hidden=true testId="agents-blocked-dot"
+                                text `${agentRows.filter(r => r.status == g).length}` font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums"
                                 column flex=1
                                 if collapsed.includes(`ag-${g}`)
                                   image "symbol:icon.chevron-right" color="-exact-tertiary-label" width=11 height=11
                             if not collapsed.includes(`ag-${g}`)
                               for r in agentRows.filter(r => r.status == g) key=r.key
-                                link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`agent-${r.key}`
-                                  AgentGlyph(logo=r.logo, tint=r.logoTint, size=16)
-                                  text r.title font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="48%" testId=`agent-title-${r.key}`
-                                  text (r.detail != "" ? `· ${r.detail}` : "") font-size=12 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0
-                                  text r.hostName font-size=10.5 color="-exact-tertiary-label" line-clamp=1 flex-shrink=0 max-width=80
-                                  text r.ago font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
-                                  if r.status == "running"
-                                    image "assets/icons/spinner.svg" alt="" aria-label="Working" color=workingInk -exact-tint-color=workingInk width=12 height=12 margin="0 1px" object-fit="contain" flex-shrink=0 animation="workingSpin 900ms steps(9) infinite" testId=`agent-spin-${r.key}`
-                                  else if r.status == "blocked"
-                                    text "!" font-size=10.5 font-weight=700 color="-exact-system-red" width=14 text-align="center" flex-shrink=0
-                                  else if r.status == "done"
-                                    view width=7 height=7 border-radius=4 background-color="-exact-system-blue" flex-shrink=0 margin="0 3px" aria-label="Done"
-                                  else
-                                    view width=7 height=7 border-radius=4 border-width=1.5 border-style="solid" border-color="-exact-tertiary-label" flex-shrink=0 margin="0 3px" aria-label="Idle"
+                                link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="flex-start" gap=8 padding="7px 8px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : (r.status == "blocked" ? amberSoft : "transparent")) border-width=(r.key == termKey ? 1 : 0) border-style="solid" border-color="-exact-separator" testId=`agent-${r.key}`
+                                  view padding-top=1 flex-shrink=0
+                                    AgentGlyph(logo=r.logo, tint=r.logoTint, size=18)
+                                  column flex=1 min-width=0 gap=1
+                                    row align-items="center" gap=6 min-width=0
+                                      text r.title font-size=12.5 font-weight=600 color="-exact-label" line-clamp=1 flex=1 min-width=0 testId=`agent-title-${r.key}`
+                                      if r.status == "running"
+                                        image "assets/icons/spinner.svg" alt="" aria-label="Working" color=workingInk -exact-tint-color=workingInk width=12 height=12 object-fit="contain" flex-shrink=0 animation="workingSpin 900ms steps(9) infinite" testId=`agent-spin-${r.key}`
+                                      else if r.status == "blocked"
+                                        view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-label="Blocked"
+                                      else if r.status == "done"
+                                        view width=6 height=6 border-radius=3 background-color="-exact-system-blue" flex-shrink=0 aria-label="Done"
+                                      text r.ago font-size=10.5 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
+                                    text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font-size=11 color="-exact-tertiary-label" line-clamp=1 testId=`agent-sub-${r.key}`
+                                    if r.status == "blocked"
+                                      text (r.blockedLabel != "" ? r.blockedLabel : "Waiting for permission") font-size=11 font-weight=600 color=amberInk line-clamp=1 padding-top=2 testId=`agent-blocked-label-${r.key}`
+                                      if r.statusDetail != ""
+                                        text r.statusDetail font-size=11.5 color="-exact-secondary-label" line-clamp=2 testId=`agent-detail-${r.key}`
+                                    else if r.status == "running" and r.statusDetail != ""
+                                      text r.statusDetail font-size=11.5 color="-exact-secondary-label" line-clamp=1 padding-top=1 testId=`agent-detail-${r.key}`
+                                    else if r.status == "done" and r.statusDetail != ""
+                                      text r.statusDetail font-size=11 color="-exact-tertiary-label" line-clamp=1 testId=`agent-detail-${r.key}`
             else
                 list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
                   for h in home.hosts key=h.id
@@ -3756,6 +3904,46 @@ component Regina
                   section
                     footer
                       text "A Demo Mode host: turn Demo Mode off in Developer to hide it."
+      if desktop and switcherOpen
+        button press=closeSwitcherMenu aria-label="Close Switcher" appearance="none" position="absolute" inset=0 z-index=40 background-color="transparent" testId="switcher-backdrop"
+        column position="absolute" top=44 left=8 width=286 max-height=460 z-index=41 border-radius=12 background-color="-exact-secondary-background" border-width=1 border-style="solid" border-color="-exact-separator" box-shadow="0 16px 40px rgba(0, 0, 0, 0.42)" display="flex" flex-direction="column" overflow="hidden" aria-label="Switch Machine or Session" testId="quick-switcher"
+          row align-items="center" gap=8 padding="8px 10px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="-exact-separator" flex-shrink=0
+            image "symbol:search" color="-exact-tertiary-label" width=14 height=14 flex-shrink=0 aria-hidden=true
+            input id="switcher-input" type="search" value=switcherQuery input=switcherEdit key=switcherKey placeholder="Filter or create..." aria-label="Filter or create..." autofocus=true flex=1 min-width=0 font-size=13 testId="switcher-input"
+          scroll display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="6px" gap=2 testId="switcher-list"
+            for h in home.hosts key=h.id
+              if h.sections.filter(s => secMatches(h.name, s, switchQ)).length > 0
+                column flex-shrink=0 gap=1 padding-bottom=4
+                  row align-items="center" gap=6 padding="5px 8px 3px" testId=`switcher-host-${h.id}`
+                    image h.symbol color="-exact-tertiary-label" width=12 height=12 flex-shrink=0 aria-hidden=true
+                    text h.name font-size=11 font-weight=500 color="-exact-tertiary-label" flex=1 min-width=0 line-clamp=1
+                    if h.stateKind != "online"
+                      view width=6 height=6 border-radius=3 background-color=(h.stateKind == "connecting" or h.stateKind == "reconnecting" ? amberInk : "-exact-tertiary-label") flex-shrink=0 aria-hidden=true
+                  for s in h.sections.filter(s => secMatches(h.name, s, switchQ)) key=s.key
+                    button press=switcherPickSection(h.id, s) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=30 padding="0 10px" border-radius=7 background-color=(switchKeys.indexOf(s.key) == switchSelIdx ? "AccentColor" : "transparent") aria-selected=(switchKeys.indexOf(s.key) == switchSelIdx) testId=`switcher-item-${s.key}`
+                      view width=14 display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+                        if termKey != "" and s.rows.filter(r => r.key == termKey).length > 0
+                          image "symbol:checkmark" width=11 height=11 color=(switchKeys.indexOf(s.key) == switchSelIdx ? "ink.on-tile" : "-exact-label")
+                      text s.name font-size=13 font-weight=(switchKeys.indexOf(s.key) == switchSelIdx or (termKey != "" and s.rows.filter(r => r.key == termKey).length > 0) ? 500 : 400) color=(switchKeys.indexOf(s.key) == switchSelIdx ? "ink.on-tile" : "-exact-label") flex=1 min-width=0 line-clamp=1 text-align="left"
+                      if s.rows.filter(r => r.status == "blocked").length > 0 and switchKeys.indexOf(s.key) != switchSelIdx
+                        view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-label="Blocked"
+                      if switchBadge(switchKeys.indexOf(s.key), isMac) != ""
+                        text switchBadge(switchKeys.indexOf(s.key), isMac) font-size=11 font-weight=500 font-variant-numeric="tabular-nums" color=(switchKeys.indexOf(s.key) == switchSelIdx ? "ink.on-tile" : "-exact-tertiary-label") flex-shrink=0 testId=`switcher-kbd-${s.key}`
+            if switchSecs.length == 0
+              if switchQ != ""
+                button press=switcherPickIdx(0) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=32 padding="0 10px" border-radius=7 background-color="AccentColor" testId="switcher-create"
+                  image "symbol:add" width=13 height=13 color="ink.on-tile" flex-shrink=0
+                  text `Create "${switcherQuery.trim()}"` font-size=12.5 font-weight=500 color="ink.on-tile" flex=1 min-width=0 line-clamp=1 text-align="left"
+              else
+                text "No matching sessions" font-size=12 color="-exact-tertiary-label" padding="10px 8px" testId="switcher-empty"
+          column border-top-width=1 border-top-style="solid" border-top-color="-exact-separator" padding="6px" gap=2 flex-shrink=0
+            button press=switcherNewSession disabled=(home.hosts.length == 0) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=30 padding="0 10px" border-radius=7 testId="switcher-new-session"
+              image "symbol:add" width=13 height=13 color="-exact-secondary-label" flex-shrink=0 aria-hidden=true
+              text "New Session" font-size=12.5 color="-exact-label" flex=1 min-width=0 text-align="left"
+              text (isMac ? "⇧⌘N" : "Ctrl+Shift+N") font-size=11 color="-exact-tertiary-label" flex-shrink=0 testId="switcher-new-kbd"
+            button press=switcherAddHost appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=30 padding="0 10px" border-radius=7 testId="switcher-add-host"
+              image "symbol:icon.host-server" width=13 height=13 color="-exact-secondary-label" flex-shrink=0 aria-hidden=true
+              text "Add Remote Host..." font-size=12.5 color="-exact-label" flex=1 min-width=0 text-align="left"
       if toast != ""
         text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color="-exact-secondary-background" color="-exact-label" testId="toast"
 

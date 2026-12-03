@@ -430,6 +430,12 @@ pub struct Terminal {
     #[serde(default)]
     pub argv: Vec<String>,
     pub status: Status,
+    /// OSC 7501 blocked kind (`permission`, `question`, `auth`), or empty.
+    #[serde(default)]
+    pub status_kind: String,
+    /// OSC 7501 live status message (e.g. permission prompt or current tool action), or empty.
+    #[serde(default)]
+    pub status_message: String,
     /// Epoch milliseconds of the last output or input.
     pub last_activity_ms: f64,
     pub cols: u16,
@@ -492,6 +498,42 @@ impl Terminal {
             String::new()
         } else {
             t.to_string()
+        }
+    }
+
+    /// The live status/permission/activity snippet for the desktop sidebar:
+    /// prefers the OSC 7501 `status.msg`/`status.title`, falling back to `detail()`.
+    pub fn status_detail(&self) -> String {
+        let m = self.status_message.trim();
+        if !m.is_empty() {
+            m.to_string()
+        } else {
+            self.detail()
+        }
+    }
+
+    /// The human-readable blocked header shown in the desktop sidebar when `status == Status::Blocked`.
+    pub fn blocked_reason(&self) -> &'static str {
+        if self.status != Status::Blocked {
+            return "";
+        }
+        match self.status_kind.trim().to_ascii_lowercase().as_str() {
+            "permission" => "Waiting for permission",
+            "question" => "Waiting for answer",
+            "auth" => "Waiting for authentication",
+            _ => {
+                let d = self.status_detail().to_ascii_lowercase();
+                if d.starts_with("allow ")
+                    || d.starts_with("approve ")
+                    || d.starts_with("confirm ")
+                    || d.starts_with("permit ")
+                    || d.contains("permission")
+                {
+                    "Waiting for permission"
+                } else {
+                    "Waiting for input"
+                }
+            }
         }
     }
 }
@@ -627,6 +669,8 @@ mod tests {
             agent: String::new(),
             argv: Vec::new(),
             status: Status::Running,
+            status_kind: String::new(),
+            status_message: String::new(),
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
@@ -677,6 +721,8 @@ mod tests {
             agent: String::new(),
             argv: Vec::new(),
             status: s,
+            status_kind: String::new(),
+            status_message: String::new(),
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
@@ -742,5 +788,48 @@ mod tests {
         let empty = HostConfig::default();
         assert_eq!(empty.endpoint(), "");
         assert!(empty.quic_candidates().is_empty());
+    }
+
+    #[test]
+    fn status_detail_and_blocked_reason_surface_permission_prompts() {
+        let mut t = Terminal {
+            id: "1".into(),
+            title: "Allow pnpm db:migrate?".into(),
+            custom_title: String::new(),
+            cwd: "/home/a/code".into(),
+            program: "codex".into(),
+            agent: String::new(),
+            argv: Vec::new(),
+            status: Status::Blocked,
+            status_kind: String::new(),
+            status_message: String::new(),
+            last_activity_ms: 0.0,
+            cols: 80,
+            rows: 24,
+        };
+        assert_eq!(t.status_detail(), "Allow pnpm db:migrate?");
+        assert_eq!(t.blocked_reason(), "Waiting for permission");
+
+        // Explicit OSC 7501 status_message and status_kind take precedence.
+        t.status_kind = "permission".into();
+        t.status_message = "Allow kubectl apply on eu-west-2?".into();
+        assert_eq!(t.status_detail(), "Allow kubectl apply on eu-west-2?");
+        assert_eq!(t.blocked_reason(), "Waiting for permission");
+
+        t.status_kind = "question".into();
+        assert_eq!(t.blocked_reason(), "Waiting for answer");
+
+        t.status_kind = "auth".into();
+        assert_eq!(t.blocked_reason(), "Waiting for authentication");
+
+        t.status_kind.clear();
+        t.status_message = "Choose target branch".into();
+        assert_eq!(t.blocked_reason(), "Waiting for input");
+
+        // Non-blocked terminals have no blocked reason, but still expose live status_message.
+        t.status = Status::Running;
+        t.status_message = "Editing Pricing.svelte".into();
+        assert_eq!(t.blocked_reason(), "");
+        assert_eq!(t.status_detail(), "Editing Pricing.svelte");
     }
 }
