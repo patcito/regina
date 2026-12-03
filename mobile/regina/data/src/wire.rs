@@ -327,6 +327,8 @@ fn workspace(w: WireWorkspace) -> Workspace {
                     .unwrap_or_default(),
                 program: t.foreground.unwrap_or_default(),
                 status: status(t.status),
+                status_kind: t.raw["status"]["kind"].as_str().unwrap_or_default().to_string(),
+                status_message: t.status_message.unwrap_or_default(),
                 last_activity_ms: t.last_activity_ms as f64,
                 cols: t.cols,
                 rows: t.rows,

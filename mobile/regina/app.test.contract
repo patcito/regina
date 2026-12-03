@@ -2413,3 +2413,91 @@ test "dragging the sidebar's edge sizes it and dragging the Agents panel's edge 
   clock settle
   expect state lay.agentsShare >= 0.49
   expect state lay.agentsShare <= 0.51
+
+test "the desktop sidebar surfaces blocked permission prompts, working activity snippets, and done status"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "agents-panel"
+  expect tree has "agents-group-blocked"
+  expect tree has "agents-blocked-dot"
+  expect tree has "agents-group-running"
+  expect tree has "agents-group-done"
+  // Blocked agent shows warm amber permission label and exact permission prompt snippet.
+  expect text "agent-blocked-label-demostudio~2" == "Waiting for permission"
+  expect text "agent-detail-demostudio~2" == "Allow pnpm db:migrate?"
+  // Working agents show live activity snippets and spinning indicators.
+  expect text "agent-detail-demostudio~1" == "Adding Apple Pay to checkout"
+  expect tree has "agent-spin-demostudio~1"
+  expect text "agent-detail-demoair~1" == "Translating the pricing page"
+
+test "the desktop quick-switcher filters machines and sessions, navigates with keyboard, switches by shortcut, and restores terminal focus"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // Trigger shows keyboard shortcut hint and opens the searchable switcher popover.
+  expect text "switcher-shortcut-hint" == "Ctrl+K"
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  expect state focusId == "term-input"
+  // Open via Ctrl+K from the active terminal.
+  type "terminal-input" key "Control+k"
+  clock settle
+  expect state switcherOpen == true
+  expect tree has "quick-switcher"
+  expect tree has "switcher-input"
+  expect tree has "switcher-host-demostudio"
+  expect tree has "switcher-host-demoair"
+  expect tree has "switcher-host-demostaging"
+  expect text "switcher-kbd-demostudio~storefront" == "Alt+1"
+  expect text "switcher-kbd-demoair~marketing-site" == "Alt+3"
+  expect tree has "switcher-new-session"
+  expect tree has "switcher-add-host"
+  // ArrowDown moves selection and Escape closes, returning focus to the terminal.
+  type "switcher-input" key "ArrowDown"
+  clock settle
+  expect state switcherSel == 1
+  type "switcher-input" key "Escape"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  expect state focusId == "term-input"
+  // Open via host-pill, filter to "mark", renumbered to Alt+1, press Enter to switch across machines.
+  tap "host-pill"
+  clock settle
+  expect state switcherOpen == true
+  type "switcher-input" "mark"
+  clock settle
+  expect tree has "switcher-host-demoair"
+  expect tree missing "switcher-host-demostudio"
+  expect text "switcher-kbd-demoair~marketing-site" == "Alt+1"
+  type "switcher-input" key "Enter"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  expect state termKey == "demoair~1"
+  expect state focusId == "term-input"
+  // Direct Alt+1 shortcut switches back across machines when switcher is closed.
+  type "terminal-input" key "Alt+1"
+  clock settle
+  expect state termKey == "demoair~1"
+  // Open switcher and jump via Alt+2 to Studio's storefront.
+  type "terminal-input" key "Control+k"
+  clock settle
+  type "switcher-input" key "Alt+2"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  expect state termKey == "demostudio~1"
+  expect state focusId == "term-input"
