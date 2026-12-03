@@ -11,6 +11,7 @@ pub mod core_local;
 pub mod app_update;
 pub mod commands;
 pub mod keymap;
+pub mod keyedit;
 pub mod settings_file;
 pub mod control;
 pub mod core;

@@ -387,6 +387,23 @@ shape Cmd
   keys: string
   arg: string
 
+// A row of the desktop's shortcut editor (regina-app's keyedit.rs): one command (with its one
+// argument) and the keys that run it. keys[i] is how key i is shown, ids[i] names its entry in
+// keys.json (`section|key`). Rows of group "Custom" are entries the editor keeps but cannot change.
+shape Short
+  id: string
+  name: string
+  arg: string
+  group: string
+  title: string
+  about: string
+  ready: bool
+  readonly: bool
+  changed: bool
+  keys: string[]
+  ids: string[]
+  sections: string[]
+
 // The desktop's settings.json (the old app's file, same keys): `present` names the settings
 // the file holds, so only those overwrite the app's own.
 shape FileSettings
@@ -594,8 +611,11 @@ fn afterOf(xs: string[], k: string): string = xs.length < 2 or not xs.includes(k
 fn firstKey(rows: Row[]): string = match rows.at(0) { case some(r) => r.key, case none => "" }
 fn nth(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
-fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
+fn keyAtId(rs: Short[], id: string): string = match rs.at(0) { case some(r) => keyAt(r.keys, r.ids.indexOf(id)), case none => "" }
+fn firstId(rs: Short[]): string = match rs.at(0) { case some(r) => keyAt(r.ids, 0), case none => "" }
+fn keyChipLabel(r: Short, id: string): string = keyAt(r.keys, r.ids.indexOf(id))
 fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
+fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
 fn hasStatus(xs: string[], s: string): bool = xs.includes(s)
 fn toggled(xs: string[], s: string): string[] = xs.includes(s) ? xs.filter(x => x != s) : xs.concat([s])
 fn moved(xs: string[], k: string, d: number): string[] = movedAt(xs, xs.indexOf(k), xs.indexOf(k) + d)
@@ -704,6 +724,18 @@ component Regina
   state switcherPage = 0
   state settingsQuery = ""
   state paletteQuery = ""
+  // The desktop's shortcut editor (Settings > Keyboard): the search words, and the capture in
+  // progress: the row, the key being replaced ("" a new one), the chord typed and, when it needs a
+  // yes (taken by another command, or a common terminal key), what to ask and what was said yes to.
+  state keyQuery = ""
+  state capClear = false
+  state capShown = ""
+  state capRow = ""
+  state capEntry = ""
+  state capChord = ""
+  state capAsk = ""
+  state capCode = ""
+  state capForce = ""
   state paletteSel = 0
   state queuedName = ""
   state queuedArg = ""
@@ -823,6 +855,7 @@ component Regina
   resource keymap = keymap(keysState.rev) when desktop and keysState.rev != "" as shape Bind[] else empty()
   resource helpGlobal = keysHelp(keysState.rev, "global") when desktop and onKeys as shape Cmd[] else empty()
   resource helpTerminal = keysHelp(keysState.rev, "terminal") when desktop and onKeys as shape Cmd[] else empty()
+  resource keyRows = keyRows(keysState.rev, keyQuery) when desktop and keysPageOpen as shape Short[] else empty()
   resource palette = commandList(keysState.rev, paletteQuery) when desktop and onPalette as shape Cmd[] else empty()
   resource sf = settingsFile(now) when desktop and now > 0 as shape FileSettings else empty(rev="", dir="", problem="", present=[])
   // This computer's core (installed, running, updatable, the step in progress) and the app's own newer release.
@@ -867,7 +900,9 @@ component Regina
   mutation windowSaved as shape Reply
   mutation layoutSent as shape Reply refreshes lay, layList then afterLayout
   mutation ctlDone as shape Reply refreshes ctl
-  mutation keysDone as shape Reply refreshes keysState, keymap then afterKeysReset
+  mutation keysDone as shape Reply refreshes keysState, keymap, keyRows then afterKeysReset
+  mutation keyChecked as shape Reply then afterKeyCheck
+  mutation keyEdited as shape Reply refreshes keysState, keymap, keyRows then afterKeyEdit
   mutation settingsSaved as shape Reply refreshes sf
   mutation traySet as shape Reply
   mutation trayDone as shape Reply
@@ -915,6 +950,12 @@ component Regina
   derive wideSettings = pageW == 0 or pageW >= 560
   derive settingsDepth = stack(nav).length - stack(nav).filter(e => not isSettingsRoute(e.name)).length
   derive onPalette = top(nav).name == "palette"
+  derive capRowRows = keyRows.filter(r => r.id == capRow)
+  derive capIds = match capRowRows.at(0) { case some(r) => r.ids, case none => [] }
+  derive capTitle = match capRowRows.at(0) { case some(r) => r.title, case none => "" }
+  derive capAbout = match capRowRows.at(0) { case some(r) => r.about, case none => "" }
+  derive keysPageOpen = stack(nav).filter(e => e.name == "page" and e.params.page == "keyboard").length > 0
+  derive keyGroups = ["App", "Window", "Space", "Tab", "Pane", "Float", "Layout", "Terminal", "Search", "Agent", "Mod", "Custom"].filter(g => keyRows.filter(r => r.group == g).length > 0)
   derive onKeys = top(nav).name == "keys"
   // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
   // A terminal is open and the keyboard is on its canvas or on nothing (Exact gives those no Ctrl chord).
@@ -1201,7 +1242,10 @@ component Regina
     let tk = th.map(b => b.kind).join("")
     let tc = th.map(b => b.command).join("")
     let gk = gh.map(b => b.kind).join("")
-    if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
+    if desktop and capRow != "" and keysPageOpen and not e.isComposing
+      // Capturing a new key: nothing the keys.json binds runs, and the chord is the next key typed.
+      preventDefault()
+    else if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
       preventDefault()
       stopPropagation()
       closeDialog()
@@ -1249,7 +1293,7 @@ component Regina
       else
         nav = push(nav, "/keys")
     else if name == "app.settings"
-      openSettings()
+      openSettingsAt(arg)
     else if name == "app.theme"
       match first(themeAll.filter(t => t.id == arg or t.name == arg))
         case some(t)
@@ -1390,6 +1434,92 @@ component Regina
           showKey(firstKey(s.rows))
         case none
           toast = `No space ${arg}`
+  // ---- the shortcut editor: a click on a row opens its dialog (and runs nothing) ----
+  // The dialog is always listening: the next chord typed is recorded, never run. Esc closes it, Backspace stages
+  // removing the selected key, Save writes keys.json. A chord another command holds, or a common terminal key,
+  // is shown first (Replace, Use Anyway) and Save waits for the answer.
+  action searchKeys(v: string)
+    keyQuery = v
+  action openShortcut(row: string)
+    if keyRows.filter(r => r.id == row and not r.readonly).length > 0
+      capRow = row
+      capEntry = firstId(keyRows.filter(r => r.id == row))
+      capChord = ""
+      capClear = false
+      capAsk = ""
+      capCode = ""
+      capForce = ""
+      showModal("shortcut-edit")
+  action cancelCapture
+    capRow = ""
+    capEntry = ""
+    capChord = ""
+    capClear = false
+    capAsk = ""
+    capCode = ""
+    capForce = ""
+  action closeShortcut
+    close("shortcut-edit")
+  action pickKey(id: string)
+    capEntry = id
+    capClear = false
+    if capChord != ""
+      send keyChecked = keyEdit("check", capRow, id, capChord, capForce)
+  action clearChord
+    capChord = ""
+    capAsk = ""
+    capCode = ""
+    capForce = ""
+  action removeKey
+    capClear = true
+    capChord = ""
+    capAsk = ""
+    capCode = ""
+    capForce = ""
+  action captureKey(k: string, e: KeyboardEvent)
+    preventDefault()
+    stopPropagation()
+    if not e.repeat
+      let plain = not e.ctrlKey and not e.altKey and not e.shiftKey and not e.metaKey
+      if k == "Escape" and plain
+        closeShortcut()
+      else if (k == "Backspace" or k == "Delete") and plain
+        if capEntry != ""
+          removeKey()
+      else if chordOf(k, e) != ""
+        let c = chordOf(k, e)
+        capChord = c
+        capClear = false
+        capAsk = ""
+        capCode = ""
+        capForce = ""
+        send keyChecked = keyEdit("check", capRow, capEntry, c, "")
+  action afterKeyCheck
+    let code = replyCode(keyChecked)
+    capCode = code
+    capShown = replyId(keyChecked)
+    capAsk = code == "" ? "" : reply(keyChecked)
+  action keyYes(what: string)
+    let forced = capForce == "" ? what : `${capForce},${what}`
+    capForce = forced
+    capAsk = ""
+    capCode = ""
+    send keyChecked = keyEdit("check", capRow, capEntry, capChord, forced)
+  action saveShortcut
+    if capClear and capEntry != ""
+      send keyEdited = keyEdit("unbind", "", capEntry, "", "")
+    else if capChord != "" and capAsk == ""
+      send keyEdited = keyEdit("bind", capRow, capEntry, capChord, capForce)
+  action resetShortcut
+    send keyEdited = keyEdit("reset", capRow, "", "", "")
+  action afterKeyEdit
+    let code = replyCode(keyEdited)
+    if code == ""
+      toast = reply(keyEdited)
+      closeShortcut()
+    else
+      capCode = code
+      capAsk = reply(keyEdited)
   action afterKeysReset
     toast = replyCode(keysDone) == "" ? "Keys reset to the defaults" : reply(keysDone)
 
@@ -1438,12 +1568,21 @@ component Regina
     else
       settingsQuery = ""
       nav = desktop ? push(nav, path("page", "general")) : push(nav, "/settings")
+  // app.settings: a section opens its page at once (app.settings:keyboard, or a key bound with {"section": "keyboard"}).
+  action openSettingsAt(section: string)
+    if desktop and settingsDepth == 0 and ["general", "hosts", "machines", "interface", "themes", "terminal", "keyboard", "developer", "about"].includes(section)
+      settingsQuery = ""
+      nav = push(nav, path("page", section))
+    else
+      openSettings()
   // Leaves every settings route (the page, a sub-page, a host) at once; what was under them stays.
   action closeSettings
+    cancelCapture()
     let d = settingsDepth
     nav = d >= 3 ? back(back(back(nav))) : d == 2 ? back(back(nav)) : back(nav)
   // A section of the list beside the page replaces the page shown (the stack does not grow).
   action showPage(p: string)
+    cancelCapture()
     nav = top(nav).name == "page" ? replace(nav, path("page", p)) : push(nav, path("page", p))
   // Escape on a desktop dialog or settings page.
   action closeDialog
@@ -3371,7 +3510,7 @@ component Regina
                     input type="checkbox" switch checked=predictionUnderline change=setUnderline disabled=(not echoPrediction) aria-label="Underline Predictions" testId="set-underline"
                   footer
                     text "Shows what you type at once on a slow link, as the desktop app does. Needs a host with regina_echo; older hosts show typing when it echoes."
-              if e.params.page == "keyboard"
+              if e.params.page == "keyboard" and not desktop
                 section
                   header
                     text "Accessory Bar"
@@ -3401,15 +3540,43 @@ component Regina
               if e.params.page == "keyboard" and desktop
                 section
                   header
-                    text "Shortcuts"
-                  button press=runCommand("app.help", "") testId="open-keys"
                     text "Keyboard Shortcuts"
-                  button press=runCommand("app.palette", "") testId="open-palette"
-                    text "Command Palette"
+                  row
+                    input type="search" value=keyQuery input=searchKeys placeholder="Search shortcuts" aria-label="Search Shortcuts" testId="keys-search" flex=1 min-width=0
+                  footer
+                    text "Click a shortcut, then type the new keys. Esc cancels, Backspace removes it. Changes are saved to keys.json and work at once."
+                if keysState.problem != ""
+                  section
+                    footer
+                      text keysState.problem color="-exact-system-red" testId="keys-editor-problem"
+                if keyRows.length == 0
+                  section
+                    row
+                      text keyQuery.trim() != "" ? `No shortcuts match “${keyQuery.trim()}”.` : "Loading shortcuts…" color="-exact-secondary-label" testId="keys-empty"
+                for g in keyGroups key=g
+                  section
+                    header
+                      text g
+                    for r in keyRows.filter(x => x.group == g) key=r.id
+                      row press=openShortcut(r.id) testId=`sc-${r.id}`
+                        column flex=1 min-width=0
+                          text r.title line-clamp=1 testId=`sc-title-${r.id}`
+                          text (r.ready ? r.about : `${r.about} · not active yet`) font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        view display="flex" flex-wrap="wrap" justify-content="flex-end" align-items="center" gap=6 max-width="55%"
+                          for id in r.ids key=id
+                            text keyChipLabel(r, id) font="-exact-footnote" padding="3px 8px" border-radius=6 border="1px solid -exact-separator" testId=`sc-key-${r.id}-${id}`
+                          if r.ids.length == 0
+                            text "Not set" font="-exact-footnote" color="-exact-secondary-label"
+                section
+                  header
+                    text "Terminal Keys"
+                  footer
+                    text "Keys that are not shortcuts go to the program in the terminal, so Ctrl+C, Ctrl+D and the arrows work as usual. A shortcut you add on one of those keys stops reaching the terminal, and the editor asks first. Ctrl+Shift+C and Ctrl+Shift+V copy and paste."
+                section
                   button press=runCommand("app.reset", "") destructive=true testId="reset-shortcuts"
                     text "Reset Shortcuts"
                   footer
-                    text "Shortcuts live in keys.json next to settings.json. Reset keeps your file as keys.json.old."
+                    text "Shortcuts live in keys.json next to settings.json, and you can edit it by hand: the list above follows the file. Reset keeps your file as keys.json.old."
               if e.params.page == "developer"
                 section
                   row
@@ -3890,6 +4057,44 @@ component Regina
           if wtMode == "new"
             button press=wtCreate buttonStyle="filled" disabled=(not wt.ready or wt.busy or wtText.trim() == "") testId="wt-create"
               text (wt.busy ? "Creating…" : "Create")
+      dialog id="shortcut-edit" aria-label="Edit Shortcut" keycapture=captureKey close=cancelCapture testId="shortcut-dialog" display="flex" flex-direction="column" gap=12 background-color="-exact-secondary-background" color="-exact-label" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
+        column gap=2
+          text capTitle font-weight=600 testId="sc-edit-title"
+          text capAbout font="-exact-footnote" color="-exact-secondary-label" testId="sc-edit-id"
+        column gap=6
+          text "Keys" font="-exact-footnote" color="-exact-secondary-label"
+          view display="flex" flex-wrap="wrap" gap=6
+            for id in capIds key=id
+              button press=pickKey(id) appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == id and not capClear ? "2px solid AccentColor" : "1px solid -exact-separator") aria-pressed=(capEntry == id) testId=`sc-edit-key-${id}`
+                text keyAtId(capRowRows, id) font="-exact-footnote"
+            button press=pickKey("") appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == "" and not capClear ? "2px solid AccentColor" : "1px dashed -exact-separator") aria-pressed=(capEntry == "") testId="sc-edit-new"
+              text "New key" font="-exact-footnote"
+        column gap=4
+          text (capEntry == "" ? "New shortcut" : "Replace the selected key") font="-exact-footnote" color="-exact-secondary-label"
+          view padding="10px 12px" border-radius=8 border="2px solid AccentColor" background-color="-exact-tertiary-fill" testId="sc-capture"
+            text (capClear ? "The key will be removed" : capChord == "" ? "Press the new keys…" : capShown) testId="sc-capture-text"
+          text "Esc closes. Backspace removes the selected key. Any other key, Enter included, is the new shortcut." font="-exact-footnote" color="-exact-secondary-label"
+        if capAsk != ""
+          column gap=6 testId="sc-ask-box"
+            text capAsk color=(capCode == "error" ? "-exact-system-red" : "-exact-system-orange") testId="sc-ask"
+            row gap=8
+              if capCode == "conflict"
+                button press=keyYes("replace") testId="sc-replace"
+                  text "Replace"
+              if capCode == "risky"
+                button press=keyYes("risky") testId="sc-anyway"
+                  text "Use Anyway"
+              if capCode != "error"
+                button press=clearChord testId="sc-ask-cancel"
+                  text "Choose Other Keys"
+        row gap=8 justify-content="space-between"
+          button press=resetShortcut testId="sc-reset"
+            text "Reset to Default"
+          row gap=8
+            button commandfor="shortcut-edit" command="close" testId="sc-cancel"
+              text "Cancel"
+            button press=saveShortcut buttonStyle="filled" disabled=(not (capClear or (capChord != "" and capAsk == ""))) testId="sc-save"
+              text "Save"
       dialog id="file-download" role="alertdialog" aria-label="Download File" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
         text (desktop ? "Save a file of this terminal's machine into Downloads." : "Get a file of this terminal's machine: pick where to save it in the share sheet.") font="-exact-footnote" color="-exact-secondary-label"
         input value=dlDraft input=editDlDraft aria-label="Path" placeholder="Path (relative: from the terminal's folder)" autofocus=true width="24rem" max-width="100%" testId="download-field"

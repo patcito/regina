@@ -153,6 +153,27 @@ impl Chord {
         out.push_str(&key_display(&self.key));
         out
     }
+
+    /// The platform's own names: `Ctrl+Shift+K`, with `Super` (Windows: `Win`)
+    /// where macOS says `Cmd`. What the shortcut editor shows.
+    pub fn display_platform(&self) -> String {
+        let cmd = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else if cfg!(target_os = "windows") {
+            "Win"
+        } else {
+            "Super"
+        };
+        let mut out = String::new();
+        for (on, name) in [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift"), (self.cmd, cmd)] {
+            if on {
+                out.push_str(name);
+                out.push('+');
+            }
+        }
+        out.push_str(&key_display(&self.key));
+        out
+    }
 }
 
 /// `esc` and its friends as the table's words.
@@ -168,6 +189,15 @@ fn key_name(key: &str) -> String {
         "arrowright" => "right",
         "arrowup" => "up",
         "arrowdown" => "down",
+        // X11 keysym names for the paging keys (a host may name a key by its keysym).
+        "prior" | "page_up" | "kp_prior" | "kp_page_up" => "pageup",
+        "next" | "page_down" | "kp_next" | "kp_page_down" => "pagedown",
+        // Pat's keys.json (the old app named a key it had no word for by its keysym): his Ctrl+Tab
+        // and Ctrl+Shift+Tab are written `ctrl-multi_key` and `ctrl-shift-multi_key`, and a Compose key
+        // is no shortcut anyone binds, so the name reads as Tab. `iso_left_tab` is Shift+Tab's own name.
+        "multi_key" | "iso_left_tab" | "iso_left tab" => "tab",
+        "page up" => "pageup",
+        "page down" => "pagedown",
         " " => "space",
         other => return other.to_string(),
     };
@@ -196,8 +226,86 @@ fn key_display(key: &str) -> String {
         "+" => "Plus".into(),
         "-" => "Minus".into(),
         "," => "Comma".into(),
-        other => capitalised(other),
+        other => match keysym_label(other) {
+            Some(label) => label,
+            None => capitalised(other),
+        },
     }
+}
+
+/// A human label for a key a host names by its raw X11 keysym (or a DOM name that reads like one):
+/// `multi_key` is the Compose key, `dead_acute` a dead accent, `iso_level3_shift` AltGr,
+/// `xf86audiomute` Mute. `None` for an ordinary key.
+pub fn keysym_label(lower: &str) -> Option<String> {
+    let fixed = match lower {
+        "multi_key" | "compose" => "Compose",
+        "iso_level3_shift" | "altgraph" | "alt_gr" | "mode_switch" => "AltGr",
+        "iso_level5_shift" => "Level5",
+        "iso_left_tab" => "Shift+Tab",
+        "menu" | "contextmenu" | "apps" => "Menu",
+        "print" | "sys_req" | "printscreen" => "PrintScreen",
+        "pause" | "break" => "Pause",
+        "scroll_lock" | "scrolllock" => "ScrollLock",
+        "num_lock" | "numlock" => "NumLock",
+        "caps_lock" | "capslock" => "CapsLock",
+        "super_l" | "super_r" | "meta_l" | "meta_r" | "hyper_l" | "hyper_r" => "Super",
+        "kp_enter" => "Num Enter",
+        "kp_add" => "Num +",
+        "kp_subtract" => "Num -",
+        "kp_multiply" => "Num *",
+        "kp_divide" => "Num /",
+        "kp_decimal" | "kp_delete" => "Num .",
+        "kp_equal" => "Num =",
+        "kp_home" => "Num Home",
+        "kp_end" => "Num End",
+        "kp_insert" => "Num Insert",
+        "kp_left" => "Num Left",
+        "kp_right" => "Num Right",
+        "kp_up" => "Num Up",
+        "kp_down" => "Num Down",
+        "kp_begin" => "Num 5",
+        "xf86audiomute" | "audiomute" => "Mute",
+        "xf86audioraisevolume" | "audiovolumeup" => "Volume Up",
+        "xf86audiolowervolume" | "audiovolumedown" => "Volume Down",
+        "xf86audioplay" | "mediaplaypause" => "Play",
+        "xf86audiopause" => "Pause Media",
+        "xf86audionext" | "medianexttrack" => "Next Track",
+        "xf86audioprev" | "mediaprevioustrack" => "Previous Track",
+        "xf86audiostop" | "mediastop" => "Stop Media",
+        "xf86monbrightnessup" | "brightnessup" => "Brightness Up",
+        "xf86monbrightnessdown" | "brightnessdown" => "Brightness Down",
+        "xf86mail" | "launchmail" => "Mail",
+        "xf86homepage" | "browserhome" => "Browser Home",
+        "xf86search" | "browsersearch" => "Search",
+        "xf86calculator" | "launchcalculator" => "Calculator",
+        "xf86sleep" | "standby" => "Sleep",
+        "xf86poweroff" | "power" => "Power",
+        "xf86back" | "browserback" => "Browser Back",
+        "xf86forward" | "browserforward" => "Browser Forward",
+        "xf86favorites" | "browserfavorites" => "Favorites",
+        "xf86explorer" => "Files",
+        "unidentified" => "Unknown Key",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return Some(fixed.to_string());
+    }
+    if let Some(rest) = lower.strip_prefix("dead_") {
+        return Some(format!("Dead {}", capitalised(&rest.replace('_', " "))));
+    }
+    if let Some(rest) = lower.strip_prefix("kp_") {
+        if rest.chars().count() == 1 {
+            return Some(format!("Num {}", rest.to_uppercase()));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("xf86") {
+        return Some(rest.to_string()).filter(|r| !r.is_empty()).map(|r| capitalised(&r));
+    }
+    // Any other keysym name written with underscores: words, capitalised (`some_key` is `Some Key`).
+    if lower.contains('_') && lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Some(lower.split('_').map(capitalised).collect::<Vec<_>>().join(" "));
+    }
+    None
 }
 
 /// `p` is `P`, `f12` is `F12`, `é` is `É`.
@@ -446,11 +554,55 @@ fn build(sections: Sections) -> Keymap {
             }
         }
     }
+    // Two lines that are the same key once spelled the same way (`ctrl-tab` and `ctrl-multi_key`): the
+    // line the person wrote wins over the one that is the shipped default, and the clash is reported.
+    let shipped = shipped_actions();
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut keep: Vec<bool> = vec![true; bindings.len()];
+    for (i, b) in bindings.iter().enumerate() {
+        match seen.get(&(b.section.clone(), b.chord.clone())).copied() {
+            None => {
+                seen.insert((b.section.clone(), b.chord.clone()), i);
+            }
+            Some(j) => {
+                let default = shipped.get(&(b.section.clone(), b.chord.clone()));
+                let (win, lose) = if default.is_some_and(|d| *d == bindings[j].raw) { (i, j) } else { (j, i) };
+                if bindings[win].raw != bindings[lose].raw {
+                    problems.push(format!(
+                        "{}: {} is written twice, as {} and as {}; using {}",
+                        b.section, b.display, bindings[win].raw, bindings[lose].raw, bindings[win].raw
+                    ));
+                }
+                keep[lose] = false;
+                seen.insert((b.section.clone(), b.chord.clone()), win);
+            }
+        }
+    }
+    let mut at = 0;
+    bindings.retain(|_| {
+        at += 1;
+        keep[at - 1]
+    });
     // Within a section the file's own order is not kept (BTreeMap), so the
     // keys dialog and the palette read by chord.
     bindings
         .sort_by(|a, b| section_rank(&a.section).cmp(&section_rank(&b.section)).then_with(|| a.chord.cmp(&b.chord)));
     Keymap { bindings, problems }
+}
+
+/// The shipped keys by (section, chord): the action as written.
+fn shipped_actions() -> BTreeMap<(String, String), String> {
+    let mut out = BTreeMap::new();
+    if let Ok(sections) = serde_json::from_str::<Sections>(DEFAULTS) {
+        for (section, keys) in sections {
+            for (key, raw) in keys {
+                if let (Ok(c), Raw::String(text)) = (Chord::parse(&key), raw) {
+                    out.insert((section.clone(), c.canonical()), text);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One entry, or `None` with the reason pushed onto `problems`.
@@ -567,6 +719,23 @@ fn action_of_object(object: &Map<String, Value>) -> Result<Action, String> {
     }
     validate_args(command, &args)?;
     Ok(Action::Command { name: command.name.to_string(), args })
+}
+
+
+/// An action as the file wrote it (a string or an object), for the shortcut editor.
+pub fn action_of_value(raw: &Value) -> Result<Action, String> {
+    match raw {
+        Value::String(text) => action_of_string(text),
+        Value::Object(object) => action_of_object(object),
+        _ => Err("an action is a string or an object".into()),
+    }
+}
+
+/// Whether two chords are the same key: equal, or one is the other's shifted-symbol
+/// spelling (`ctrl-?` and `ctrl-shift-/`).
+pub fn same_key(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    a == b || shifted_variants(&a).contains(&b) || shifted_variants(&b).contains(&a)
 }
 
 /// keys.json in `dir`: written from [`DEFAULTS`] when missing, replaced by it
@@ -846,6 +1015,82 @@ mod tests {
             assert_eq!(chord_of_event(key, "", ctrl, alt, shift, false), want);
             assert!(map.lookup("global", want).is_some(), "{want} is bound");
         }
+    }
+
+    /// Pat's screenshot: space.next and space.prev showed `Ctrl+Multi_key` and `Ctrl+Shift+Multi_key`,
+    /// a raw keysym leaking through. Every such name reads as a key a person knows, whichever
+    /// way the file or the host spells it, and an alias keeps the file's own spelling working.
+    #[test]
+    fn raw_keysym_names_read_as_human_labels() {
+        for (chord, shown) in [
+            ("ctrl-compose", "Ctrl+Compose"),
+            ("ctrl-shift-multi_key", "Ctrl+Shift+Tab"),
+            ("ctrl-iso_level3_shift", "Ctrl+AltGr"),
+            ("alt-dead_acute", "Alt+Dead Acute"),
+            ("ctrl-xf86audiomute", "Ctrl+Mute"),
+            ("ctrl-xf86audioraisevolume", "Ctrl+Volume Up"),
+            ("kp_add", "Num +"),
+            ("ctrl-kp_5", "Ctrl+Num 5"),
+            ("ctrl-menu", "Ctrl+Menu"),
+            ("ctrl-print", "Ctrl+PrintScreen"),
+            ("ctrl-prior", "Ctrl+PageUp"),
+            ("ctrl-shift-next", "Ctrl+Shift+PageDown"),
+            ("ctrl-page_down", "Ctrl+PageDown"),
+            ("ctrl-some_odd_key", "Ctrl+Some Odd Key"),
+            ("ctrl-f5", "Ctrl+F5"),
+            ("ctrl-é", "Ctrl+É"),
+        ] {
+            let c = Chord::parse(chord).expect(chord);
+            assert_eq!(c.display(), shown, "{chord}");
+            assert!(!c.display().contains('_'), "{chord} leaks a raw name: {}", c.display());
+        }
+        // The paging keysyms are the paging keys: one binding, found from either name.
+        assert_eq!(Chord::parse("ctrl-shift-next").unwrap().canonical(), "ctrl-shift-pagedown");
+        // The old app's name for his Ctrl+Tab reads as Tab, and a Tab event finds it.
+        let map = Keymap::parse(r#"{"global":{"ctrl-multi_key":"space.next","ctrl-shift-multi_key":"space.prev"}}"#);
+        assert!(map.problems.is_empty(), "{:?}", map.problems);
+        let shown: Vec<String> = map.keys_for("space.next").iter().map(|b| b.display.clone()).collect();
+        assert_eq!(shown, vec!["Ctrl+Tab"]);
+        assert!(map.lookup("global", &chord_of_event("Tab", "", true, false, false, false)).is_some());
+        assert!(map.lookup("global", &chord_of_event("Multi_key", "", true, false, false, false)).is_some());
+        assert!(map.lookup("global", &chord_of_event("ISO_Left_Tab", "", true, false, true, false)).is_some());
+    }
+
+    /// Pat's own keys.json, whole (tests/fixtures/pat-keys.json): every chord is understood, every
+    /// action is one the app runs (but `mod.open:picker`, the old app's mod picker, which Exact has
+    /// no counterpart of), and his Ctrl+Tab (written `ctrl-multi_key` by the old app) beats the
+    /// shipped `ctrl-tab` line it collides with, with the clash reported rather than hidden.
+    #[test]
+    fn pats_whole_keys_json_is_understood_and_his_ctrl_tab_wins() {
+        let text = include_str!("../tests/fixtures/pat-keys.json");
+        let map = Keymap::parse(text);
+        let tab = |ctrl: bool, shift: bool| chord_of_event("Tab", "", ctrl, false, shift, false);
+        assert_eq!(bound(&map, "global", &tab(true, false)).as_deref(), Some("space.next"));
+        assert_eq!(bound(&map, "global", &tab(true, true)).as_deref(), Some("space.prev"));
+        assert_eq!(map.problems.len(), 2, "{:?}", map.problems);
+        assert!(map.problems.iter().all(|p| p.contains("is written twice")), "{:?}", map.problems);
+        let sections: BTreeMap<String, BTreeMap<String, Value>> = serde_json::from_str(text).unwrap();
+        let mut not_run = Vec::new();
+        let mut checked = 0;
+        for (section, keys) in &sections {
+            for (key, action) in keys {
+                let chord = Chord::parse(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+                let want = action.as_str().unwrap();
+                let found = map.lookup(section, &chord.canonical()).unwrap_or_else(|| panic!("{section} {key} is not bound"));
+                // The two lines the clash dropped are the shipped Tab ones.
+                if matches!(key.as_str(), "ctrl-tab" | "ctrl-shift-tab") {
+                    assert_ne!(found.raw, want);
+                    continue;
+                }
+                assert_eq!(found.raw, want, "{section} {key}");
+                if !found.ready {
+                    not_run.push(format!("{key} {want}"));
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 64, "every other line of the file");
+        assert_eq!(not_run, vec!["ctrl-shift-k mod.open:picker".to_string()], "the only chord whose action Exact does not run yet");
     }
 
     #[test]

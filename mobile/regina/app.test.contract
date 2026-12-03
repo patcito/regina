@@ -742,19 +742,217 @@ test "the phone layout takes no window keys"
   expect tree missing "route-palette"
   expect tree has "route-home"
 
-test "Settings > Keyboard has the desktop's shortcut entries"
+test "Settings > Keyboard on the desktop lists every command with its keys and has no phone accessory bar"
   clock +1000
   clock data
   tap "open-settings"
   clock settle
   tap "settings-keyboard"
   clock settle
-  expect tree has "open-keys"
-  expect tree has "open-palette"
+  clock data
+  expect tree has "route-page-keyboard"
+  expect tree has "keys-search"
   expect tree has "reset-shortcuts"
+  expect tree missing "key-up-esc"
+  expect tree missing "keys-reset"
+  expect tree missing "set-ctrl-sticky"
+  expect tree has "sc-app.palette"
+  expect text "sc-title-app.palette" == "Toggle the command palette"
+  expect text "sc-key-app.palette-global|ctrl-shift-p" == "Ctrl+Shift+P"
+  expect tree has "sc-tab.select:3"
+  expect text "sc-key-tab.select:3-global|ctrl-3" == "Ctrl+3"
+  expect tree has "sc-pane.split:right"
+  expect tree has "sc-terminal.search"
+  expect tree has "sc-float.hide"
+  // A binding the editor keeps but cannot change is listed read-only.
+  expect tree has "sc-custom:terminal|ctrl-left"
+  expect text "sc-title-custom:terminal|ctrl-left" == "Send Esc b"
+  // The search narrows by title, command and key.
+  type "keys-search" "zoom"
+  clock data
+  expect tree has "sc-app.zoom_in"
+  expect tree missing "sc-app.palette"
+  type "keys-search" "Ctrl+Shift+P"
+  clock data
+  expect tree has "sc-app.palette"
+  expect tree missing "sc-app.zoom_in"
+  type "keys-search" "nothing matches this"
+  clock data
+  expect tree has "keys-empty"
 
-// Pat: "when I click an agent and start typing it executes some random shortcut". A click on a
-// sidebar row or a tab leaves the keyboard on the row; the terminal must have it back.
+test "clicking a shortcut row opens its editor and runs nothing"
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  // Rows that would do something visible if the click ran them: the palette, the keys dialog, zoom.
+  tap "sc-app.palette"
+  clock settle
+  expect state capRow != ""
+  expect tree missing "route-palette"
+  expect text "sc-edit-title" == "Toggle the command palette"
+  expect text "sc-edit-id" == "app.palette"
+  expect tree has "sc-edit-key-global|ctrl-shift-p"
+  expect text "sc-capture-text" == "Press the new keys…"
+  expect tree has "sc-reset"
+  expect tree has "sc-save"
+  tap "sc-cancel"
+  clock settle
+  expect state capRow == ""
+  tap "sc-app.help"
+  clock settle
+  expect state capRow != ""
+  expect tree missing "route-keys"
+  tap "sc-cancel"
+  clock settle
+  tap "sc-app.zoom_in"
+  clock settle
+  expect state fontSize == 13
+  tap "sc-cancel"
+  clock settle
+  // A row the editor keeps but cannot change opens nothing.
+  tap "sc-custom:terminal|ctrl-left"
+  clock settle
+  expect state capRow == ""
+
+test "a shortcut is changed in its editor: the typed chord is shown, Save writes it, the new chord runs the command and the old one no longer does"
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  tap "sc-app.palette"
+  clock settle
+  // While the editor listens, a bound chord is recorded, not run.
+  type "sc-capture" key "Control+Shift+Y"
+  clock settle
+  clock data
+  expect tree missing "route-palette"
+  expect text "sc-capture-text" == "Ctrl+Shift+Y"
+  expect tree missing "sc-ask"
+  // Nothing is written before Save.
+  tap "sc-cancel"
+  clock settle
+  clock data
+  expect text "sc-key-app.palette-global|ctrl-shift-p" == "Ctrl+Shift+P"
+  tap "sc-app.palette"
+  clock settle
+  type "sc-capture" key "Control+Shift+Y"
+  clock settle
+  clock data
+  tap "sc-save"
+  clock settle
+  clock data
+  expect state capRow == ""
+  expect text "sc-key-app.palette-global|ctrl-shift-y" == "Ctrl+Shift+Y"
+  expect tree missing "sc-key-app.palette-global|ctrl-shift-p"
+  clock +1000
+  clock data
+  type "app" key "Control+Shift+P"
+  clock settle
+  expect tree missing "route-palette"
+  type "app" key "Control+Shift+Y"
+  clock settle
+  expect tree has "route-palette"
+  back
+  clock settle
+  // Reset to Default puts the shipped key back.
+  tap "sc-app.palette"
+  clock settle
+  tap "sc-reset"
+  clock settle
+  clock data
+  expect state capRow == ""
+  expect text "sc-key-app.palette-global|ctrl-shift-p" == "Ctrl+Shift+P"
+  expect tree missing "sc-key-app.palette-global|ctrl-shift-y"
+
+test "the editor shows which command has a chord, asks before replacing it, warns about terminal keys, and Backspace removes a key"
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  // Esc closes the editor.
+  tap "sc-app.welcome"
+  clock settle
+  type "sc-capture" key "Escape"
+  clock settle
+  expect state capRow == ""
+  expect tree has "route-page-keyboard"
+  // Ctrl+Shift+N is another command's: Save waits for Replace, nothing is written until then.
+  tap "sc-app.welcome"
+  clock settle
+  tap "sc-edit-new"
+  type "sc-capture" key "Control+Shift+N"
+  clock settle
+  clock data
+  expect text "sc-ask" == "Ctrl+Shift+N is already Make a space (space.new)"
+  expect tree has "sc-replace"
+  expect state capAsk == "Ctrl+Shift+N is already Make a space (space.new)"
+  tap "sc-ask-cancel"
+  clock settle
+  expect tree missing "sc-ask"
+  expect text "sc-capture-text" == "Press the new keys…"
+  // Ctrl+R is a terminal key: a warning and a yes.
+  type "sc-capture" key "Control+r"
+  clock settle
+  clock data
+  expect tree has "sc-anyway"
+  tap "sc-anyway"
+  clock settle
+  clock data
+  expect tree missing "sc-ask"
+  tap "sc-save"
+  clock settle
+  clock data
+  expect text "sc-key-app.welcome-global|ctrl-r" == "Ctrl+R"
+  // Backspace stages removing the selected key; Save removes it.
+  tap "sc-app.welcome"
+  clock settle
+  type "sc-capture" key "Backspace"
+  clock settle
+  expect text "sc-capture-text" == "The key will be removed"
+  tap "sc-save"
+  clock settle
+  clock data
+  expect tree missing "sc-key-app.welcome-global|ctrl-r"
+  // Replace takes the chord from the other command.
+  tap "sc-app.welcome"
+  clock settle
+  type "sc-capture" key "Control+Shift+N"
+  clock settle
+  clock data
+  tap "sc-replace"
+  clock settle
+  clock data
+  tap "sc-save"
+  clock settle
+  clock data
+  expect text "sc-key-app.welcome-global|ctrl-shift-n" == "Ctrl+Shift+N"
+  expect tree missing "sc-key-space.new-global|ctrl-shift-n"
+  // Put the keys back through the editor, so the next tests find the shipped ones.
+  tap "sc-app.welcome"
+  clock settle
+  tap "sc-reset"
+  clock settle
+  clock data
+  tap "sc-space.new"
+  clock settle
+  tap "sc-reset"
+  clock settle
+  clock data
+  clock +1000
+  clock data
+  expect text "sc-key-space.new-global|ctrl-shift-n" == "Ctrl+Shift+N"
+  expect tree missing "sc-key-app.welcome-global|ctrl-shift-n"
+
 test "a click on a sidebar row or a tab gives the keyboard back to the terminal"
   stored demoMode true
   clock +1000
