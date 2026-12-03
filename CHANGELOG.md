@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-03
+
+### Changed
+- **Faster terminal output and attach on the core.** Each terminal keeps its raw output in a bounded ring (4 MiB by default, `raw_ring_mb`) and attaches, reconnects and slow viewers replay from it. The server only builds a screen when something reads it.
+- **One busy terminal no longer holds up the others over QUIC.** Each terminal gets its own stream, and the focused one goes first. Older peers keep working on the shared stream.
+- **Slow links are detected on TCP-TLS and SSH too.** A round-trip probe on the control channel turns on background pacing when the link is slow, as QUIC already did.
+
+### Fixed
+- **Shifted keys in vi and vim with the Kitty keyboard protocol.** Typing `:` sent `;`, so `:q` did not work. Shifted Alt chords such as Alt+`:` now send the shifted character too.
+
 ## [0.1.36] - 2026-12-03
 
 ### New
