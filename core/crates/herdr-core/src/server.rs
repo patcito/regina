@@ -352,7 +352,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     }
     let conn = Arc::new(Conn::default());
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
-    let pinger = tokio::spawn(rtt_ping_loop(conn.clone()));
+    let pinger = tokio::spawn(rtt_ping_loop(core.clone(), conn.clone()));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
     crate::remote::peer_joined(&core, &conn, &hello["params"]);
@@ -410,7 +410,7 @@ pub(crate) fn ping_every() -> std::time::Duration {
 /// Sends periodic control-channel `PING` probes on non-QUIC framed transports
 /// (TCP-TLS, SSH/local) so `LinkHealth.degraded` and 250ms background terminal
 /// pacing engage whenever RTT >= 150ms.
-async fn rtt_ping_loop(conn: Arc<Conn>) {
+async fn rtt_ping_loop(core: Arc<Core>, conn: Arc<Conn>) {
     let mut tick = tokio::time::interval(ping_every());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Wait one full interval before the first probe so immediate post-hello RPCs
@@ -421,7 +421,10 @@ async fn rtt_ping_loop(conn: Arc<Conn>) {
         if conn.gone.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let nonce = conn.next_ping(std::time::Instant::now());
+        let (nonce, overdue) = conn.next_ping(std::time::Instant::now());
+        if let Some(health) = overdue {
+            core.set_conn_link_health(&conn, health);
+        }
         conn.with(|out| out.control(wire::encode(0, wire::PING, &wire::encode_ping(nonce))));
     }
 }
@@ -593,7 +596,7 @@ where
     } else {
         tokio::spawn(write_frames_io(core.clone(), conn.clone(), write))
     };
-    let pinger = (!quic).then(|| tokio::spawn(rtt_ping_loop(conn.clone())));
+    let pinger = (!quic).then(|| tokio::spawn(rtt_ping_loop(core.clone(), conn.clone())));
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
     // Refused at hello already; a read-only connection is never a peer line.
     if !crate::quic::read_only(&conn) {

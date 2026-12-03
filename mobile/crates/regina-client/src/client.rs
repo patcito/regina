@@ -1014,7 +1014,10 @@ impl<'a> Session<'a> {
                     }
                 }
                 match reader.read(&mut buf).await {
-                    Ok(0) => return,
+                    Ok(0) => {
+                        let _ = reader_tx.send(Err("the core closed the connection".into()));
+                        return;
+                    }
                     Ok(n) => decoder.push(&buf[..n]),
                     Err(e) => {
                         let _ = reader_tx.send(Err(e.to_string()));
@@ -1513,13 +1516,17 @@ impl<'a> Session<'a> {
                             }
                         }
                     }
+                    self.prune_early_frames();
                     self.publish_terminals();
                 }
-                Err(e) => self.shared.emit(Event::Core {
-                    kind: "subscribe_failed".into(),
-                    terminal: None,
-                    data: json!(e.message),
-                }),
+                Err(e) => {
+                    self.prune_early_frames();
+                    self.shared.emit(Event::Core {
+                        kind: "subscribe_failed".into(),
+                        terminal: None,
+                        data: json!(e.message),
+                    });
+                }
             },
             Pending::Layout => {
                 // A core without doc.get, or no layout written: no desktop spaces.
@@ -1535,8 +1542,11 @@ impl<'a> Session<'a> {
                     if let Ok(r) = &result
                         && let Some(ch) = r["channel"].as_u64()
                     {
-                        self.send(ch as u32, frame::CLOSE, &[]);
+                        let ch = ch as u32;
+                        self.early_frames.remove(&ch);
+                        self.send(ch, frame::CLOSE, &[]);
                     }
+                    self.prune_early_frames();
                     if let Some(tx) = reply {
                         let _ = tx.send(Err(Error::new(ErrorKind::NotConnected, "detached")));
                     }
@@ -1545,6 +1555,8 @@ impl<'a> Session<'a> {
                 match result {
                     Ok(r) => {
                         let Some(ch) = r["channel"].as_u64().map(|c| c as u32) else {
+                            drop(slots);
+                            self.prune_early_frames();
                             if let Some(tx) = reply {
                                 let _ = tx.send(Err(Error::new(
                                     ErrorKind::Rpc("bad_reply".into()),
@@ -1568,6 +1580,7 @@ impl<'a> Session<'a> {
                                 self.frame(f);
                             }
                         }
+                        self.prune_early_frames();
                         if let Some(tx) = reply {
                             let _ = tx.send(Ok(()));
                         }
@@ -1582,12 +1595,21 @@ impl<'a> Session<'a> {
                             let _ = slot.tx.send(TermEvent::Closed { reason, exit_code: None });
                         }
                         drop(slots);
+                        self.prune_early_frames();
                         if let Some(tx) = reply {
                             let _ = tx.send(Err(e));
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn prune_early_frames(&mut self) {
+        if !self.early_frames.is_empty()
+            && !self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+        {
+            self.early_frames.clear();
         }
     }
 

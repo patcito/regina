@@ -405,17 +405,20 @@ impl Core {
             });
         }
         if !behind.is_empty() {
-            let paint = first_paint_with_reset(st, id, 0, true);
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
             for (index, pty_state) in behind {
                 let v = &mut viewers[index];
+                // Defer the repaint to `prepare_repaints` on the writer task so a burst
+                // of PTY reads never triggers repeated multi-MiB copies while a viewer
+                // is stalled or catching up.
+                v.repaint_pending = true;
                 v.recovering = false;
-                v.conn.with(|ob| {
-                    ob.data(v.channel, &paint);
-                    if let Some((flags, ack_seq)) = pty_state {
-                        ob.pty_state(v.channel, flags, ack_seq);
-                    }
-                });
+                v.conn.repaints.store(true, Ordering::SeqCst);
+                if let Some((flags, ack_seq)) = pty_state {
+                    v.conn.with(|ob| ob.pty_state(v.channel, flags, ack_seq));
+                } else {
+                    v.conn.wake.notify_one();
+                }
             }
         }
         if full_screen && let Some(t) = st.reg.terminals.get_mut(&id) {
@@ -960,17 +963,44 @@ fn first_paint_with_reset(st: &State, id: u32, history: usize, reset: bool) -> V
         };
         // Emit mode/status prefix BEFORE the raw ring bytes so any unfinished
         // escape/APC sequence at the tail of the ring remains open for live bytes.
+        // When resetting a dirty/stalled viewer, send CAN + ST (`\x18\x1b\\`) before
+        // RIS (`\x1bc`) so an open APC/DCS/OSC sequence on the client is closed first.
         let mut paint = vec![0x18];
-        if reset || trimmed || raw.base_offset() > 0 {
-            paint.extend_from_slice(b"\x1bc");
-        }
+        let mut need_reset = reset || trimmed || raw.base_offset() > 0;
+        let mut mode_and_status = Vec::new();
         let t = &st.reg.terminals[&id];
-        paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
+        mode_and_status.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
         let root = t.status.iter().map(|s| ("", s));
         for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {
-            paint.extend(status.encode(rid).as_bytes());
+            mode_and_status.extend(status.encode(rid).as_bytes());
         }
-        paint.extend_from_slice(&bytes);
+        // Keep the entire paint strictly within `wire::MAX_PENDING` so `Outbox::data`
+        // never drops an initial paint or repaint when the raw ring is full.
+        const RESET_SEQ: &[u8] = b"\x1b\\\x1bc";
+        let base_prefix_len = paint.len() + if need_reset { RESET_SEQ.len() } else { 0 } + mode_and_status.len();
+        let mut sliced = false;
+        let mut slice = if base_prefix_len + bytes.len() > crate::wire::MAX_PENDING {
+            need_reset = true;
+            sliced = true;
+            let full_prefix_len = paint.len() + RESET_SEQ.len() + mode_and_status.len();
+            let budget = crate::wire::MAX_PENDING.saturating_sub(full_prefix_len);
+            let mut start = bytes.len().saturating_sub(budget);
+            // Advance past any UTF-8 continuation bytes (10xx_xxxx) to start on a valid UTF-8 boundary.
+            while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+                start += 1;
+            }
+            &bytes[start..]
+        } else {
+            &bytes[..]
+        };
+        if sliced || trimmed || raw.base_offset() > 0 {
+            slice = skip_orphaned_string_tail(slice);
+        }
+        if need_reset {
+            paint.extend_from_slice(RESET_SEQ);
+        }
+        paint.extend_from_slice(&mode_and_status);
+        paint.extend_from_slice(slice);
         return paint;
     }
     let screen = st.screens.view(id, Some(history as u64)).expect("a live or parked screen");
@@ -979,6 +1009,25 @@ fn first_paint_with_reset(st: &State, id: u32, history: usize, reset: bool) -> V
         paint.extend(continuation);
     }
     paint
+}
+
+/// If a truncated raw buffer begins inside an evicted string sequence
+/// (APC `\x1b_`, DCS `\x1bP`, OSC `\x1b]`, PM `\x1b^`, SOS `\x1bX`), an
+/// unmatched ST (`\x1b\\`) appears before any opener. Skip through that ST
+/// so orphaned image/DCS/OSC payloads are never rendered as plain text.
+fn skip_orphaned_string_tail(slice: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i + 1 < slice.len() {
+        if slice[i] == 0x1b {
+            match slice[i + 1] {
+                b'\\' => return &slice[i + 2..],
+                b'_' | b'P' | b']' | b'^' | b'X' => return slice,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    slice
 }
 
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {

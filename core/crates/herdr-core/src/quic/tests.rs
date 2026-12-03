@@ -789,7 +789,7 @@ async fn non_quic_rtt_ping_pong_engages_degraded_link_pacing() {
 
     // 2. Server-initiated RTT probe with >= 150ms PONG delay marks LinkHealth.degraded = true
     //    and engages 250ms background stream pacing on TCP-TLS / SSH.
-    let nonce = conn.next_ping(Instant::now());
+    let (nonce, _) = conn.next_ping(Instant::now());
     conn.with(|out| out.control(wire::encode(0, wire::PING, &wire::encode_ping(nonce))));
     let (ch, kind, payload) =
         tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut cr)).await.unwrap().unwrap().unwrap();
@@ -822,7 +822,7 @@ async fn non_quic_rtt_ping_pong_engages_degraded_link_pacing() {
     assert!(conn.outbox().next_pace_deadline().is_some(), "degraded non-QUIC link must pace background streams");
 
     // 3. Fast PONG (< 150ms) clears LinkHealth.degraded back to false.
-    let nonce2 = conn.next_ping(Instant::now());
+    let (nonce2, _) = conn.next_ping(Instant::now());
     conn.with(|out| out.control(wire::encode(0, wire::PING, &wire::encode_ping(nonce2))));
     // Read frames until we see the second PING (the paced second chunk may arrive after 250ms).
     let ping2_payload = loop {

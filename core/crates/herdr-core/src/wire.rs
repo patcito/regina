@@ -146,23 +146,34 @@ pub struct RelayHistory {
 #[derive(Default)]
 pub struct RttProbe {
     next_nonce: u64,
-    inflight: Option<(u64, Instant)>,
+    inflight: VecDeque<(u64, Instant)>,
 }
 
 impl RttProbe {
-    pub fn next_ping(&mut self, now: Instant) -> u64 {
+    const MAX_INFLIGHT: usize = 4;
+
+    /// Allocates the next ping nonce and records its send timestamp. If an earlier
+    /// probe is still unanswered and has already exceeded `DEGRADED_RTT_MS`,
+    /// returns a degraded `LinkHealth` sample immediately so links with
+    /// `RTT > ping_every()` still engage degraded-link pacing.
+    pub fn next_ping(&mut self, now: Instant) -> (u64, Option<LinkHealth>) {
+        let overdue = self.inflight.front().and_then(|&(_, sent_at)| {
+            let elapsed_ms = now.saturating_duration_since(sent_at).as_millis().min(u128::from(u32::MAX)) as u32;
+            (elapsed_ms >= DEGRADED_RTT_MS).then_some(LinkHealth { rtt_ms: elapsed_ms, loss_bps: 0, degraded: true })
+        });
         self.next_nonce = self.next_nonce.wrapping_add(1).max(1);
         let nonce = self.next_nonce;
-        self.inflight = Some((nonce, now));
-        nonce
+        if self.inflight.len() >= Self::MAX_INFLIGHT {
+            self.inflight.pop_front();
+        }
+        self.inflight.push_back((nonce, now));
+        (nonce, overdue)
     }
 
     pub fn on_pong(&mut self, nonce: u64, now: Instant) -> Option<LinkHealth> {
-        let (expected, sent_at) = self.inflight?;
-        if expected != nonce {
-            return None;
-        }
-        self.inflight = None;
+        let pos = self.inflight.iter().position(|&(n, _)| n == nonce)?;
+        let (_, sent_at) = self.inflight[pos];
+        self.inflight.drain(..=pos);
         let rtt_ms = now.saturating_duration_since(sent_at).as_millis().min(u128::from(u32::MAX)) as u32;
         Some(LinkHealth { rtt_ms, loss_bps: 0, degraded: rtt_ms >= DEGRADED_RTT_MS })
     }
@@ -361,7 +372,7 @@ impl Conn {
         self.relay_meta().remove(&channel);
     }
 
-    pub fn next_ping(&self, now: Instant) -> u64 {
+    pub fn next_ping(&self, now: Instant) -> (u64, Option<LinkHealth>) {
         self.rtt_probe.lock().unwrap_or_else(|p| p.into_inner()).next_ping(now)
     }
 

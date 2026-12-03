@@ -244,3 +244,61 @@ fn interactive_attach_reconnect_and_lazy_read_never_keep_a_server_screen() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn full_4mib_raw_ring_first_paint_fits_within_max_pending_and_utf8_boundary() {
+    let root = crate::test_tmp().join(format!("hc-full-ring-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        let mut ring = crate::runtime::RawRing::new(wire::MAX_PENDING, 80, 24, "test".into(), 1 << 20);
+        // Fill the entire 4 MiB ring with multi-byte UTF-8 ("€" = 3 bytes) so slicing
+        // mid-ring exercises UTF-8 continuation-byte skipping as well as the size bound.
+        let chunk = "€".repeat(4096); // 12 KiB
+        while ring.len() < wire::MAX_PENDING {
+            ring.push(chunk.as_bytes());
+        }
+        assert_eq!(ring.len(), wire::MAX_PENDING);
+        st.screens.insert_raw(id, ring, None);
+        id
+    };
+
+    let paint = {
+        let st = core.lock();
+        first_paint_with_reset(&st, id, 0, false)
+    };
+    assert!(
+        paint.len() <= wire::MAX_PENDING,
+        "paint of {} bytes exceeds wire::MAX_PENDING ({})",
+        paint.len(),
+        wire::MAX_PENDING
+    );
+    assert!(paint.windows(2).any(|w| w == b"\x1bc"), "trimmed paint must include RIS reset");
+    // Locate the end of the `\x1b[?9001l` prefix and verify the sliced raw payload is valid UTF-8.
+    let marker = b"\x1b[?9001l";
+    let pos = paint.windows(marker.len()).position(|w| w == marker).expect("win32 mode prefix");
+    let raw_tail = &paint[pos + marker.len()..];
+    assert!(!raw_tail.is_empty());
+    assert!(std::str::from_utf8(raw_tail).is_ok(), "trimmed raw tail must start on a valid UTF-8 boundary");
+
+    let mut out = wire::Outbox::default();
+    out.open(1);
+    assert!(out.data(1, &paint), "Outbox::data must accept a full-ring first paint without dropping it");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
