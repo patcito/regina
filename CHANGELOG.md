@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.36] - 2026-12-03
+
+### New
+- **Desktop shortcut editor** in Settings > Keyboard. An existing keys.json is read as it is.
+
+### Fixed
+- **A desktop terminal opens at once**: warm attaches, attach at the last canvas size, no blank reused canvas.
+- **Keys land in the terminal** after a sidebar click, and chords redraw at once and reach new terminals.
+- **Typed keys echo at once** on hosts without echo prediction.
+- **Remote spaces are no longer duplicated**, and the 0.1.27 fonts and turning spinner are back.
+
 ## [0.1.35] - 2026-12-02
 
 ### Fixed
