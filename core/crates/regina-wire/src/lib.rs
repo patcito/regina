@@ -56,9 +56,11 @@ mod golden {
                 SCHED_FOCUS,
                 READY,
                 HISTORY,
-                HISTORY_END
+                HISTORY_END,
+                PING,
+                PONG
             ],
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         assert_eq!((PTY_ECHO, PTY_ICANON), (1, 2));
         assert_eq!(datagram::MAX_DATAGRAM_BYTES, 1150);
@@ -67,6 +69,7 @@ mod golden {
         assert_eq!(retransmit::MAX_RETRANSMITS, 8);
         assert_eq!(hello::ORDERED_KEY_DATAGRAMS, "ordered_key_datagrams");
         assert_eq!(hello::STREAM_INPUT_ONLY, "stream_input_only");
+        assert_eq!(hello::PER_CHANNEL_STREAMS, "per_channel_streams");
     }
 
     #[test]

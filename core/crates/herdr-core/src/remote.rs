@@ -568,6 +568,9 @@ async fn hold_io<R, W>(
             continue;
         }
         match (channel, kind) {
+            (0, wire::PING) if payload.len() == 8 => {
+                let _ = line.frames.send(wire::encode(0, wire::PONG, &payload));
+            }
             (0, wire::DATA) => {
                 let Ok(message) = serde_json::from_slice::<Value>(&payload) else { continue };
                 let mirror_call = lock(&line.mirror).0;

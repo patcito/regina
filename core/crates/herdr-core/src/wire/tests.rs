@@ -419,6 +419,24 @@ fn next_pace_deadline_reports_earliest_throttled_background_stream() {
 }
 
 #[test]
+fn rtt_probe_tracks_inflight_nonce_and_flags_degraded_at_150ms() {
+    let mut probe = RttProbe::default();
+    let t0 = Instant::now();
+    let n1 = probe.next_ping(t0);
+    assert!(probe.on_pong(n1 + 1, t0 + Duration::from_millis(200)).is_none(), "mismatched nonce ignored");
+    let h1 = probe.on_pong(n1, t0 + Duration::from_millis(180)).expect("matching pong yields health");
+    assert_eq!(h1.rtt_ms, 180);
+    assert_eq!(h1.loss_bps, 0);
+    assert!(h1.degraded, "RTT >= 150ms must mark link degraded");
+    assert!(probe.on_pong(n1, t0 + Duration::from_millis(190)).is_none(), "duplicate pong ignored");
+
+    let n2 = probe.next_ping(t0 + Duration::from_secs(2));
+    let h2 = probe.on_pong(n2, t0 + Duration::from_secs(2) + Duration::from_millis(40)).unwrap();
+    assert_eq!(h2.rtt_ms, 40);
+    assert!(!h2.degraded, "RTT < 150ms clears degraded state");
+}
+
+#[test]
 fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
     let mut out = Outbox::default();
     out.open_paused(1);

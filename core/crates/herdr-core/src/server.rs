@@ -352,6 +352,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     }
     let conn = Arc::new(Conn::default());
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
+    let pinger = tokio::spawn(rtt_ping_loop(conn.clone()));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
     crate::remote::peer_joined(&core, &conn, &hello["params"]);
@@ -368,6 +369,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
     };
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    pinger.abort();
     crate::forward::conn_gone(&conn);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
@@ -398,6 +400,30 @@ async fn closed(read: &mut Reader, ahead: &mut Vec<u8>) {
 pub fn heartbeat_every() -> std::time::Duration {
     let ms = std::env::var("HC_HEARTBEAT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000);
     std::time::Duration::from_millis(ms)
+}
+
+pub(crate) fn ping_every() -> std::time::Duration {
+    let ms = std::env::var("HC_PING_INTERVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    std::time::Duration::from_millis(ms.max(10))
+}
+
+/// Sends periodic control-channel `PING` probes on non-QUIC framed transports
+/// (TCP-TLS, SSH/local) so `LinkHealth.degraded` and 250ms background terminal
+/// pacing engage whenever RTT >= 150ms.
+async fn rtt_ping_loop(conn: Arc<Conn>) {
+    let mut tick = tokio::time::interval(ping_every());
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Wait one full interval before the first probe so immediate post-hello RPCs
+    // and short-lived framed requests never observe an unsolicited PING first.
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if conn.gone.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let nonce = conn.next_ping(std::time::Instant::now());
+        conn.with(|out| out.control(wire::encode(0, wire::PING, &wire::encode_ping(nonce))));
+    }
 }
 
 /// A plain connection after `events.subscribe`: notifications only, until it closes.
@@ -456,13 +482,45 @@ pub fn heartbeat(core: Arc<Core>, conn: Arc<Conn>, channel: u32) {
     });
 }
 
-/// Serves a framed connection over arbitrary async streams (used by QUIC stream 0).
+/// Serves a framed connection over arbitrary async streams (used by TCP-TLS and tests).
 pub(crate) async fn serve_framed_io<R, W>(
+    core: Arc<Core>,
+    conn: Arc<Conn>,
+    read: R,
+    write: W,
+    quic: bool,
+) -> io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_framed_io_inner(core, conn, read, write, quic, None).await
+}
+
+/// Serves a framed QUIC connection on stream 0, optionally opening prioritized
+/// per-channel unidirectional QUIC streams when the client negotiates `per_channel_streams`.
+pub(crate) async fn serve_framed_io_with_quic<R, W>(
+    core: Arc<Core>,
+    conn: Arc<Conn>,
+    read: R,
+    write: W,
+    quic_conn: Option<quinn::Connection>,
+) -> io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let quic = quic_conn.is_some();
+    serve_framed_io_inner(core, conn, read, write, quic, quic_conn).await
+}
+
+async fn serve_framed_io_inner<R, W>(
     core: Arc<Core>,
     conn: Arc<Conn>,
     read: R,
     mut write: W,
     quic: bool,
+    quic_conn: Option<quinn::Connection>,
 ) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -501,12 +559,19 @@ where
                 let request: Value = serde_json::from_str(&line)?;
                 let mixed = crate::quic::mixed_input_hello(&request["params"]);
                 conn.mixed_input.store(mixed, std::sync::atomic::Ordering::Release);
-                if mixed {
+                let per_channel = crate::quic::per_channel_streams_hello(&request["params"]);
+                conn.per_channel_streams.store(per_channel, std::sync::atomic::Ordering::Release);
+                if mixed || per_channel {
                     let features = reply
                         .pointer_mut("/result/features")
                         .and_then(Value::as_array_mut)
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "framed hello lacks features"))?;
-                    features.push(crate::quic::ORDERED_KEY_DATAGRAMS.into());
+                    if mixed {
+                        features.push(crate::quic::ORDERED_KEY_DATAGRAMS.into());
+                    }
+                    if per_channel {
+                        features.push(crate::quic::PER_CHANNEL_STREAMS.into());
+                    }
                 }
             }
             // The handler saw no connection yet: who this one is goes in here.
@@ -523,7 +588,12 @@ where
             break;
         }
     }
-    let mut writer = tokio::spawn(write_frames_io(core.clone(), conn.clone(), write));
+    let mut writer = if let Some(qc) = quic_conn.filter(|_| conn.per_channel_streams.load(std::sync::atomic::Ordering::Acquire)) {
+        tokio::spawn(write_frames_quic(core.clone(), conn.clone(), write, qc))
+    } else {
+        tokio::spawn(write_frames_io(core.clone(), conn.clone(), write))
+    };
+    let pinger = (!quic).then(|| tokio::spawn(rtt_ping_loop(conn.clone())));
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
     // Refused at hello already; a read-only connection is never a peer line.
     if !crate::quic::read_only(&conn) {
@@ -540,6 +610,9 @@ where
         }
     };
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(pinger) = pinger {
+        pinger.abort();
+    }
     crate::forward::conn_gone(&conn);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
@@ -582,6 +655,171 @@ async fn write_frames_io<W: tokio::io::AsyncWrite + Unpin>(
         };
         write.flush().await?;
         // What went out (READY, a chunk) may have made room for the next history chunk.
+        if wrote && conn.history.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
+        match pace_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    () = conn.wake.notified() => {}
+                    () = tokio::time::sleep_until(deadline.into()) => {}
+                }
+            }
+            None => conn.wake.notified().await,
+        }
+    }
+}
+
+enum UniMsg {
+    Frame(Vec<u8>),
+    Close(Option<Vec<u8>>),
+}
+
+struct UniChannel {
+    tx: tokio::sync::mpsc::UnboundedSender<UniMsg>,
+    prio: tokio::sync::watch::Sender<i32>,
+}
+
+fn channel_priority(focused: bool) -> i32 {
+    if focused { crate::quic::STREAM_PRIORITY_FOCUSED } else { crate::quic::STREAM_PRIORITY_BACKGROUND }
+}
+
+async fn run_uni_channel(
+    quic: quinn::Connection,
+    conn: Arc<Conn>,
+    channel: u32,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<UniMsg>,
+    mut prio_rx: tokio::sync::watch::Receiver<i32>,
+) {
+    let Ok(mut send) = quic.open_uni().await else { return };
+    let initial = *prio_rx.borrow_and_update();
+    if send.set_priority(initial).is_ok() {
+        conn.record_stream_priority(channel, initial);
+    }
+    loop {
+        let msg = tokio::select! {
+            biased;
+            Ok(()) = prio_rx.changed() => {
+                let prio = *prio_rx.borrow_and_update();
+                if send.set_priority(prio).is_ok() {
+                    conn.record_stream_priority(channel, prio);
+                }
+                continue;
+            }
+            msg = rx.recv() => msg,
+        };
+        match msg {
+            Some(UniMsg::Frame(frame)) => {
+                let mut off = 0;
+                while off < frame.len() {
+                    tokio::select! {
+                        biased;
+                        Ok(()) = prio_rx.changed() => {
+                            let prio = *prio_rx.borrow_and_update();
+                            if send.set_priority(prio).is_ok() {
+                                conn.record_stream_priority(channel, prio);
+                            }
+                        }
+                        res = send.write(&frame[off..]) => match res {
+                            Ok(n) => off += n,
+                            Err(_) => {
+                                conn.clear_stream_priority(channel);
+                                return;
+                            }
+                        },
+                    }
+                }
+            }
+            Some(UniMsg::Close(frame)) => {
+                if let Some(frame) = frame {
+                    let _ = send.write_all(&frame).await;
+                }
+                let _ = send.finish();
+                conn.clear_stream_priority(channel);
+                return;
+            }
+            None => {
+                let _ = send.finish();
+                conn.clear_stream_priority(channel);
+                return;
+            }
+        }
+    }
+}
+
+/// QUIC writer when `per_channel_streams` is negotiated: channel 0 stays on stream 0,
+/// while each channel `ch != 0` gets its own unidirectional QUIC stream whose transport
+/// priority tracks `FOCUS` / `SCHED_FOCUS` via `quinn::SendStream::set_priority`.
+async fn write_frames_quic<W: tokio::io::AsyncWrite + Unpin>(
+    core: Arc<Core>,
+    conn: Arc<Conn>,
+    mut write0: W,
+    quic: quinn::Connection,
+) -> io::Result<()> {
+    let mut uni: std::collections::HashMap<u32, UniChannel> = std::collections::HashMap::new();
+    loop {
+        core.prepare_repaints(&conn);
+        core.prepare_history(&conn);
+        // Sync stream priorities for any focus changes before draining frames.
+        if !uni.is_empty() {
+            let out = conn.outbox();
+            for (&ch, u) in &uni {
+                let want = channel_priority(out.is_focused(ch));
+                u.prio.send_if_modified(|cur| {
+                    if *cur != want {
+                        *cur = want;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        let mut wrote = false;
+        let mut wrote_ctrl = false;
+        let pace_deadline = loop {
+            let (next, deadline) = {
+                let mut out = conn.outbox();
+                let next = out.next_frame();
+                let deadline = if next.is_none() { out.next_pace_deadline() } else { None };
+                (next, deadline)
+            };
+            match next {
+                Some(frame) => {
+                    wrote = true;
+                    let ch = u32::from_le_bytes(frame[0..4].try_into().unwrap());
+                    let kind = frame[4];
+                    if ch == 0 {
+                        write0.write_all(&frame).await?;
+                        wrote_ctrl = true;
+                    } else if kind == wire::CLOSE {
+                        if let Some(u) = uni.remove(&ch) {
+                            let _ = u.tx.send(UniMsg::Close(Some(frame)));
+                        } else {
+                            write0.write_all(&frame).await?;
+                            wrote_ctrl = true;
+                        }
+                    } else {
+                        if wrote_ctrl {
+                            write0.flush().await?;
+                            wrote_ctrl = false;
+                        }
+                        let entry = uni.entry(ch).or_insert_with(|| {
+                            let initial = channel_priority(conn.outbox().is_focused(ch));
+                            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                            let (prio, prio_rx) = tokio::sync::watch::channel(initial);
+                            tokio::spawn(run_uni_channel(quic.clone(), conn.clone(), ch, rx, prio_rx));
+                            UniChannel { tx, prio }
+                        });
+                        let _ = entry.tx.send(UniMsg::Frame(frame));
+                    }
+                }
+                None => break deadline,
+            }
+        };
+        if wrote_ctrl {
+            write0.flush().await?;
+        }
         if wrote && conn.history.load(std::sync::atomic::Ordering::SeqCst) {
             continue;
         }
@@ -679,6 +917,16 @@ async fn read_frames_io<R: tokio::io::AsyncRead + Unpin>(
                 if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.attach")) {
                     execs.0.retain(|(_, exec)| !exec.is_finished());
                     execs.0.push((request["id"].to_string(), task.abort_handle()));
+                }
+            }
+            (0, wire::PING) if payload.len() == 8 => {
+                conn.with(|out| out.control(wire::encode(0, wire::PONG, &payload)));
+            }
+            (0, wire::PONG) if payload.len() == 8 => {
+                if let Some(nonce) = wire::decode_ping(&payload)
+                    && let Some(health) = conn.on_pong(nonce, std::time::Instant::now())
+                {
+                    core.set_conn_link_health(conn, health);
                 }
             }
             (0, _) => {}

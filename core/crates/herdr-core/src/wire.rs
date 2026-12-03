@@ -11,9 +11,10 @@ pub use lazy::LazyBuf;
 // The frame format and its small payload codecs are shared with direct
 // clients (the mobile app): one implementation, in regina-wire.
 pub use regina_wire::frame::{
-    AUTOMATIC_INPUT, CLOSE, CREDIT, DATA, FACTS, FOCUS, HEADER, HISTORY, HISTORY_END, INPUT_SEQ, MAX_PAYLOAD, PTY_STATE,
-    READY, RESIZE, SCHED_FOCUS, WINDOW, decode_header, decode_history, decode_input_seq, decode_pty_state,
-    decode_ready, encode, encode_history, encode_input_seq, encode_pty_state, encode_ready,
+    AUTOMATIC_INPUT, CLOSE, CREDIT, DATA, FACTS, FOCUS, HEADER, HISTORY, HISTORY_END, INPUT_SEQ, MAX_PAYLOAD, PING,
+    PONG, PTY_STATE, READY, RESIZE, SCHED_FOCUS, WINDOW, decode_header, decode_history, decode_input_seq, decode_ping,
+    decode_pty_state, decode_ready, encode, encode_history, encode_input_seq, encode_ping, encode_pty_state,
+    encode_ready,
 };
 
 /// Output kept for a viewer that stopped reading; past it, it gets a repaint instead.
@@ -23,6 +24,9 @@ pub const MAX_CONTROL: usize = 64 << 20;
 const CHUNK: usize = 16 * 1024;
 /// Minimum interval between chunks of an unfocused background stream when the link is degraded.
 pub const BACKGROUND_DEGRADED_INTERVAL: Duration = Duration::from_millis(250);
+/// RTT threshold (ms) at or above which a connection is considered degraded and
+/// background terminal streams are paced.
+pub const DEGRADED_RTT_MS: u32 = 150;
 
 /// Live link telemetry pushed by a transport layer into an [`Outbox`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,6 +142,32 @@ pub struct RelayHistory {
     pub lines: u32,
 }
 
+/// Transport-agnostic control-channel RTT probe state (used on TCP-TLS and SSH).
+#[derive(Default)]
+pub struct RttProbe {
+    next_nonce: u64,
+    inflight: Option<(u64, Instant)>,
+}
+
+impl RttProbe {
+    pub fn next_ping(&mut self, now: Instant) -> u64 {
+        self.next_nonce = self.next_nonce.wrapping_add(1).max(1);
+        let nonce = self.next_nonce;
+        self.inflight = Some((nonce, now));
+        nonce
+    }
+
+    pub fn on_pong(&mut self, nonce: u64, now: Instant) -> Option<LinkHealth> {
+        let (expected, sent_at) = self.inflight?;
+        if expected != nonce {
+            return None;
+        }
+        self.inflight = None;
+        let rtt_ms = now.saturating_duration_since(sent_at).as_millis().min(u128::from(u32::MAX)) as u32;
+        Some(LinkHealth { rtt_ms, loss_bps: 0, degraded: rtt_ms >= DEGRADED_RTT_MS })
+    }
+}
+
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
 #[derive(Default)]
 pub struct Conn {
@@ -145,6 +175,8 @@ pub struct Conn {
     pub(crate) arrived: std::sync::OnceLock<(String, String)>,
     /// Set once by QUIC hello, before any attach. All other connections are stream-only.
     pub(crate) mixed_input: std::sync::atomic::AtomicBool,
+    /// Set once by QUIC hello when the client opted into per-channel unidirectional streams.
+    pub(crate) per_channel_streams: std::sync::atomic::AtomicBool,
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
@@ -169,6 +201,10 @@ pub struct Conn {
     pub(crate) client: std::sync::OnceLock<crate::api::DirectClient>,
     /// Forwarded TCP connections on it, by channel (`forward.rs`).
     pub tunnels: std::sync::Mutex<std::collections::HashMap<u32, crate::forward::Tunnel>>,
+    /// Control-channel RTT probe bookkeeping (for TCP-TLS / SSH / local).
+    rtt_probe: std::sync::Mutex<RttProbe>,
+    /// Last applied QUIC `SendStream::set_priority` per channel (when `per_channel_streams` is active).
+    stream_priorities: std::sync::Mutex<std::collections::HashMap<u32, i32>>,
 }
 
 impl Conn {
@@ -323,6 +359,26 @@ impl Conn {
 
     pub fn remove_relay_meta(&self, channel: u32) {
         self.relay_meta().remove(&channel);
+    }
+
+    pub fn next_ping(&self, now: Instant) -> u64 {
+        self.rtt_probe.lock().unwrap_or_else(|p| p.into_inner()).next_ping(now)
+    }
+
+    pub fn on_pong(&self, nonce: u64, now: Instant) -> Option<LinkHealth> {
+        self.rtt_probe.lock().unwrap_or_else(|p| p.into_inner()).on_pong(nonce, now)
+    }
+
+    pub(crate) fn record_stream_priority(&self, channel: u32, priority: i32) {
+        self.stream_priorities.lock().unwrap_or_else(|p| p.into_inner()).insert(channel, priority);
+    }
+
+    pub(crate) fn clear_stream_priority(&self, channel: u32) {
+        self.stream_priorities.lock().unwrap_or_else(|p| p.into_inner()).remove(&channel);
+    }
+
+    pub fn channel_stream_priority(&self, channel: u32) -> Option<i32> {
+        self.stream_priorities.lock().unwrap_or_else(|p| p.into_inner()).get(&channel).copied()
     }
 }
 

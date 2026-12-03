@@ -4,6 +4,13 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// QUIC send-stream priority for stream 0 (JSON-RPC control and channel-0 frames).
+pub const STREAM_PRIORITY_CONTROL: i32 = 10;
+/// QUIC send-stream priority for a focused terminal channel.
+pub const STREAM_PRIORITY_FOCUSED: i32 = 5;
+/// QUIC send-stream priority for an unfocused background terminal channel.
+pub const STREAM_PRIORITY_BACKGROUND: i32 = 0;
+
 /// Tailscale-friendly QUIC transport configuration (1200B MTU, no PMTU probing,
 /// 5s keepalive, 30s idle timeout, 64 KiB datagram receive buffer).
 pub fn transport_config() -> Arc<quinn::TransportConfig> {

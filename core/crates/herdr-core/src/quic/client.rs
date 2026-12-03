@@ -22,6 +22,14 @@ pub struct QuicDialed {
     pub recv: BufReader<quinn::RecvStream>,
     pub hello: Value,
     mixed_input: bool,
+    per_channel_streams: bool,
+}
+
+impl QuicDialed {
+    /// Whether both peers negotiated per-channel unidirectional QUIC streams.
+    pub fn per_channel_streams(&self) -> bool {
+        self.per_channel_streams
+    }
 }
 
 /// Handle for sending keystrokes as QUIC datagrams with automatic retransmit.
@@ -138,6 +146,7 @@ pub async fn dial(addr: &str, cert_sha256: &str, auth_token: &str, hello: Value)
     // Receivers predating positive opt-in may assume mixed mode for a plain
     // direct hello: regina-wire adds `stream_input_only` to one.
     let (params, offer) = regina_wire::hello::direct_params(&hello);
+    let offered_per_channel = regina_wire::hello::per_channel_streams_hello(&params);
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
     send.write_all(format!("{req}\n").as_bytes())
         .await
@@ -171,7 +180,16 @@ pub async fn dial(addr: &str, cert_sha256: &str, auth_token: &str, hello: Value)
         None => {
             let hello = &reply["result"];
             let mixed_input = regina_wire::hello::mixed_confirmed(offer, hello);
-            Ok(QuicDialed { endpoint, connection, send, recv: lines, hello: hello.clone(), mixed_input })
+            let per_channel_streams = regina_wire::hello::per_channel_streams_confirmed(offered_per_channel, hello);
+            Ok(QuicDialed {
+                endpoint,
+                connection,
+                send,
+                recv: lines,
+                hello: hello.clone(),
+                mixed_input,
+                per_channel_streams,
+            })
         }
     }
 }

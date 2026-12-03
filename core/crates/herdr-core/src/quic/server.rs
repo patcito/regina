@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const LINK_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
-const DEGRADED_RTT_MS: u32 = 150;
+const DEGRADED_RTT_MS: u32 = crate::wire::DEGRADED_RTT_MS;
 const DEGRADED_LOSS_BPS: u32 = 200;
 
 fn sample_link_health(rtt: Duration, delta_sent: u64, delta_lost: u64) -> LinkHealth {
@@ -185,7 +185,8 @@ async fn serve_connection(core: Arc<Core>, quic_conn: quinn::Connection, keys: A
         }
     });
 
-    let res = crate::server::serve_framed_io(core, wire_conn, recv, send, true).await;
+    let _ = send.set_priority(super::STREAM_PRIORITY_CONTROL);
+    let res = crate::server::serve_framed_io_with_quic(core, wire_conn, recv, send, Some(quic_conn.clone())).await;
     dg_task.abort();
     health_task.abort();
     res
