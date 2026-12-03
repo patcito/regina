@@ -20,16 +20,17 @@
 
 use exact_runner::{DataError, Value};
 use regina_app::attention;
+use regina_app::keyedit;
 use regina_app::keymap::{self, Action, Binding, Chord};
 use regina_app::settings_file::{self, Prefs};
 use regina_app::{commands, themes};
 use serde_json::Value as Json;
 
-use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply, Theme};
+use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply, Short, Theme};
 use crate::{flag, number, text};
 
 pub const SOURCES: &[&str] =
-    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "soundPlay", "alertNotify", "fontFamilies", "windowSave", "themeFiles", "systemAppearance", "layoutView", "layoutList", "layoutDo"];
+    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "keyRows", "keyEdit", "soundPlay", "alertNotify", "fontFamilies", "windowSave", "themeFiles", "systemAppearance", "layoutView", "layoutList", "layoutDo"];
 
 /// Whether the source reads or writes the files (the bake must not).
 pub fn is_source(source: &str) -> bool {
@@ -40,7 +41,8 @@ pub fn is_source(source: &str) -> bool {
 pub fn placeholder(source: &str) -> Option<Value> {
     Some(match source {
         "keysRev" => KeysRev { rev: String::new(), problem: String::new() }.to_value(),
-        "keymap" | "keysHelp" | "commandList" => Value::list(vec![]),
+        "keymap" | "keysHelp" | "commandList" | "keyRows" => Value::list(vec![]),
+        "keyEdit" => reply(true, ""),
         "systemAppearance" => Value::str(""),
         "fontFamilies" => Value::list(vec![]),
         "windowSave" => reply(true, ""),
@@ -215,6 +217,18 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
             attention::desktop_notify(&text(args, 0), &text(args, 1));
             reply(true, "")
         }
+        "keyRows" => {
+            if text(args, 0).is_empty() {
+                return Some(Ok(Value::list(vec![])));
+            }
+            match keyedit::load_table(&dir) {
+                Ok(table) => Value::list(keyedit::rows(&table, &text(args, 1)).into_iter().map(|r| short(&r).to_value()).collect()),
+                Err(_) => Value::list(vec![]),
+            }
+        }
+        // keyEdit(op, row, entry, chord, force): op is bind, unbind or reset; force is "replace",
+        // "risky" or both (comma between), what the person already said yes to.
+        "keyEdit" => key_edit(&dir, &text(args, 0), &text(args, 1), &text(args, 2), &text(args, 3), &text(args, 4)),
         "keysReset" => match keymap::reset(&dir) {
             Ok(()) => reply(true, ""),
             Err(e) => reply(false, &e),
@@ -306,6 +320,66 @@ fn alias(b: &Binding) -> Option<String> {
         SHIFTED.iter().find(|(_, s)| *s == c.key).map(|(_, s)| Chord { shift: true, key: (*s).into(), ..c.clone() })?
     };
     Some(other.canonical())
+}
+
+fn short(r: &keyedit::Row) -> Short {
+    Short {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        arg: r.arg.clone(),
+        group: r.group.into(),
+        title: r.title.clone(),
+        about: r.about.clone(),
+        ready: r.ready,
+        readonly: r.readonly,
+        changed: r.changed,
+        keys: r.keys.iter().map(|k| k.1.clone()).collect(),
+        ids: r.keys.iter().map(|k| k.0.clone()).collect(),
+        sections: r.keys.iter().map(|k| k.2.clone()).collect(),
+    }
+}
+
+/// One edit of keys.json from the shortcut editor. An answer that needs a yes is a refusal with
+/// the code `conflict` or `risky` and the sentence to ask with; a done edit may say, in `error`,
+/// what it took a chord from.
+fn key_edit(dir: &std::path::Path, op: &str, row: &str, entry: &str, chord: &str, force: &str) -> Value {
+    let table = match keyedit::load_table(dir) {
+        Ok(t) => t,
+        Err(e) => return reply(false, &e),
+    };
+    let yes = |w: &str| force.split(',').any(|f| f == w);
+    let (next, notes) = match op {
+        // check: the same answer as bind, written nowhere. A done check names the chord as it is shown.
+        "check" => match keyedit::bind(&table, row, entry, chord, yes("replace"), yes("risky")) {
+            Ok(keyedit::Outcome::Done(..)) => {
+                let shown = regina_app::keymap::Chord::parse(chord).map(|c| c.display_platform()).unwrap_or_default();
+                return Reply { ok: true, error: String::new(), code: String::new(), id: shown }.to_value();
+            }
+            Ok(keyedit::Outcome::Ask(code, why)) => {
+                let shown = regina_app::keymap::Chord::parse(chord).map(|c| c.display_platform()).unwrap_or_default();
+                return Reply { ok: false, error: why, code: code.into(), id: shown }.to_value();
+            }
+            Err(e) => return Reply { ok: false, error: e, code: "error".into(), id: String::new() }.to_value(),
+        },
+        "bind" => match keyedit::bind(&table, row, entry, chord, yes("replace"), yes("risky")) {
+            Ok(keyedit::Outcome::Done(t, n)) => (t, n),
+            Ok(keyedit::Outcome::Ask(code, why)) => return Reply { ok: false, error: why, code: code.into(), id: String::new() }.to_value(),
+            Err(e) => return Reply { ok: false, error: e, code: "error".into(), id: String::new() }.to_value(),
+        },
+        "unbind" => match keyedit::unbind(&table, entry) {
+            Ok(t) => (t, vec![]),
+            Err(e) => return reply(false, &e),
+        },
+        "reset" => keyedit::reset_row(&table, row),
+        _ => return reply(false, &format!("unknown edit {op:?}")),
+    };
+    if next != table {
+        if let Err(e) = keyedit::save(dir, &next) {
+            return reply(false, &e);
+        }
+    }
+    let note = if notes.is_empty() { String::new() } else { format!("Took the key from {}", notes.join(", ")) };
+    Reply { ok: true, error: note, code: String::new(), id: String::new() }.to_value()
 }
 
 fn first_arg(args: &Json) -> String {
@@ -564,6 +638,67 @@ mod tests {
             assert_eq!(at(&ask("keysRev", &[Value::Number(0.0)]), 0).as_str(), Some(""));
             assert_eq!(at(&ask("settingsFile", &[Value::Number(0.0)]), 0).as_str(), Some(""));
             assert!(!dir.join("keys.json").exists(), "the bake writes nothing");
+        });
+    }
+
+    #[test]
+    fn the_shortcut_editor_changes_keys_json_and_follows_a_hand_edit() {
+        with_home("editor", |dir| {
+            let key = Value::str("x");
+            // Nothing is read or written by the bake.
+            let Value::List(none) = ask("keyRows", &[Value::str(""), Value::str("")]) else { panic!() };
+            assert!(none.is_empty());
+            assert_eq!(at(&ask("keyEdit", &[]), 0).as_bool(), Some(true), "the bake's edit does nothing");
+            assert!(!dir.join("keys.json").exists());
+            // Short: id, name, arg, group, title, about, ready, readonly, changed, keys, ids, sections.
+            let Value::List(rows) = ask("keyRows", &[key.clone(), Value::str("palette")]) else { panic!() };
+            let r = rows.iter().find(|r| at(r, 0).as_str() == Some("app.palette")).expect("the palette row");
+            assert_eq!(at(r, 3).as_str(), Some("App"));
+            assert!(dir.join("keys.json").exists(), "the defaults are written on the first read");
+            let bind = |row: &str, entry: &str, chord: &str, force: &str| {
+                ask("keyEdit", &[Value::str("bind"), Value::str(row), Value::str(entry), Value::str(chord), Value::str(force)])
+            };
+            // Reply: ok, error, code, id. A taken chord asks, writes nothing, and then replaces.
+            let before = std::fs::read_to_string(dir.join("keys.json")).unwrap();
+            let asked = bind("app.palette", "", "ctrl-shift-n", "");
+            assert_eq!((at(&asked, 0).as_bool(), at(&asked, 2).as_str()), (Some(false), Some("conflict")));
+            assert!(at(&asked, 1).as_str().unwrap().starts_with("Ctrl+Shift+N is already"));
+            assert_eq!(std::fs::read_to_string(dir.join("keys.json")).unwrap(), before);
+            let risky = bind("app.palette", "", "ctrl-r", "");
+            assert_eq!(at(&risky, 2).as_str(), Some("risky"));
+            assert_eq!(at(&bind("app.palette", "", "ctrl-r", "risky"), 0).as_bool(), Some(true));
+            // A check answers like a bind and writes nothing: the chord as shown, or the question.
+            let check = |row: &str, entry: &str, chord: &str, force: &str| {
+                ask("keyEdit", &[Value::str("check"), Value::str(row), Value::str(entry), Value::str(chord), Value::str(force)])
+            };
+            let before = std::fs::read_to_string(dir.join("keys.json")).unwrap();
+            let c = check("app.palette", "", "ctrl-shift-n", "");
+            assert_eq!((at(&c, 2).as_str(), at(&c, 3).as_str()), (Some("conflict"), Some("Ctrl+Shift+N")));
+            let c = check("app.palette", "", "ctrl-shift-n", "replace");
+            assert_eq!((at(&c, 0).as_bool(), at(&c, 3).as_str()), (Some(true), Some("Ctrl+Shift+N")));
+            assert_eq!(at(&check("app.palette", "", "ctrl-alt-shift-escape", ""), 2).as_str(), Some("error"));
+            assert_eq!(std::fs::read_to_string(dir.join("keys.json")).unwrap(), before, "a check writes nothing");
+            let done = bind("app.palette", "global|ctrl-shift-p", "ctrl-shift-n", "replace");
+            assert_eq!(at(&done, 0).as_bool(), Some(true));
+            assert!(at(&done, 1).as_str().unwrap().starts_with("Took the key from"));
+            // The running keymap reads it: the revision moved, the new chord is bound, the old one is not.
+            let (map, _) = keymap::load(dir);
+            assert!(map.lookup("global", "ctrl-shift-n").is_some_and(|b| matches!(&b.action, Action::Command { name, .. } if name == "app.palette")));
+            assert!(map.lookup("global", "ctrl-shift-p").is_none() && map.problems.is_empty());
+            // A hand edit shows up in the editor, and what the editor does not know is kept.
+            std::fs::write(dir.join("keys.json"), r#"{"global":{"ctrl-j":"app.palette","alt-x":"editor.save"},"terminal":{"ctrl-left":"send:\u001bb"}}"#).unwrap();
+            let Value::List(rows) = ask("keyRows", &[Value::str("y"), Value::str("")]) else { panic!() };
+            let palette = rows.iter().find(|r| at(r, 0).as_str() == Some("app.palette")).unwrap();
+            assert_eq!(Vec::<String>::from_value(at(palette, 9)).unwrap(), vec!["Ctrl+J"]);
+            assert!(rows.iter().any(|r| at(r, 7).as_bool() == Some(true) && at(r, 4).as_str() == Some("editor.save")));
+            ask("keyEdit", &[Value::str("bind"), Value::str("app.help"), Value::str(""), Value::str("alt-shift-9"), Value::str("")]);
+            let text = std::fs::read_to_string(dir.join("keys.json")).unwrap();
+            assert!(text.contains("editor.save") && text.contains("\\u001bb") && text.contains("alt-shift-9"), "{text}");
+            // A file that is not JSON is never overwritten by an edit.
+            std::fs::write(dir.join("keys.json"), "{ nope").unwrap();
+            let refused = bind("app.palette", "", "alt-shift-8", "");
+            assert_eq!(at(&refused, 0).as_bool(), Some(false));
+            assert_eq!(std::fs::read_to_string(dir.join("keys.json")).unwrap(), "{ nope");
         });
     }
 

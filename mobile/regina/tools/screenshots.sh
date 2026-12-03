@@ -68,6 +68,8 @@ drive_desktop settings-layout 1100x720 "tap open-settings" "clock settle" "tap s
 drive_desktop settings-themes-pair 1100x720 "tap open-settings" "clock settle" "tap settings-themes" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 drive_desktop keys 1100x720 "type app key Control+Shift+/" "clock settle" "clock data"
 drive_desktop keyboard-desktop 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle"
+drive_desktop keyboard-capture 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle" "clock data" "tap sc-app.palette" "clock settle" "type sc-capture key Control+Shift+Y" "clock settle" "clock data"
+drive_desktop keyboard-conflict 1100x720 "tap open-settings" "clock settle" "tap settings-keyboard" "clock settle" "clock data" "tap sc-app.zoom_reset" "clock settle" "tap sc-edit-new" "type sc-capture key Control+Shift+N" "clock settle" "clock data"
 # Spaces and tabs (desktop): the tab bar of the open terminal's space, a section's menu, the rename dialog, a new space.
 # The desktop sidebar (Spaces under each machine over the Agents panel), at two window sizes, with a space's hover menu and a hidden sidebar.
 drive_desktop sidebar 1100x720 "clock +1000" "clock data"
