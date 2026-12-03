@@ -47,7 +47,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             // A template's task: wait for the turn it started, not the idle before it.
             let after_turn = first_message.as_ref().and_then(|f| f.turn);
             let r = watch(core, caller.clone(), id, WaitSpec { output: None, timeout, after_turn }).await;
-            let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
+            let full_screen = core.lock().screens.alt_screen(id);
             let read = ReadParams {
                 terminal: crate::terminals::address(id),
                 caller: None,
@@ -159,12 +159,14 @@ pub(super) async fn start(
             identity: identity.clone(),
         };
         let id = st.reg.create(new, now_ms())?;
-        let mut screen = ghostty_vt::Terminal::new(cols, rows, settings.history_bytes());
-        screen.set_xtversion(&identity);
-        if let Some(display) = &p.display {
-            display.apply(&mut screen);
-        }
-        st.screens.insert(id, screen);
+        let ring = crate::runtime::RawRing::new(
+            settings.raw_ring_bytes(),
+            cols,
+            rows,
+            identity,
+            settings.history_bytes(),
+        );
+        st.screens.insert_raw(id, ring, p.display.clone());
         let resume = crate::resume::Resume::new(&core.paths.state);
         let (env, scope) = terminal_env(core, id, &cwd, env, resume.as_ref());
         let terminal = st.reg.terminals.get_mut(&id).expect("just created");

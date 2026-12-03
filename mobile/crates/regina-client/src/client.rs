@@ -667,7 +667,7 @@ fn backoff(options: &Options, attempt: u32) -> Duration {
     Duration::from_millis((capped as i64 + capped as i64 * jitter / 1000).max(50) as u64)
 }
 
-fn features_of(hello: &Value, mixed: bool) -> Features {
+fn features_of(hello: &Value, mixed: bool, per_channel_streams: bool) -> Features {
     let all: Vec<String> =
         hello["features"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let has = |f: &str| all.iter().any(|x| x == f);
@@ -677,6 +677,7 @@ fn features_of(hello: &Value, mixed: bool) -> Features {
         core_name: hello["core"]["name"].as_str().unwrap_or_default().to_string(),
         regina_echo: has("regina_echo"),
         key_datagrams: mixed,
+        per_channel_streams,
         terminal_complete: has("terminal_complete"),
         automatic_input: has("automatic_input"),
         deferred_history: has("deferred_history"),
@@ -941,6 +942,9 @@ struct Session<'a> {
     events_channel: Option<u32>,
     terminals: Terminals,
     channels: HashMap<u32, u64>,
+    /// Frames that arrived on a per-channel QUIC uni stream slightly ahead of the
+    /// channel-0 `terminal.attach` / `events.subscribe` reply that installs the channel.
+    early_frames: HashMap<u32, Vec<frame::Frame>>,
     retransmit: RetransmitQueue,
     last_rx: Instant,
     last_pty: HashMap<u32, (u8, u64)>,
@@ -952,11 +956,23 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     async fn run(shared: &'a Arc<Shared>, link: Link, rx: &mut tmpsc::UnboundedReceiver<Cmd>, host: &Host) -> End {
-        let Link { transport, mut reader, mut writer, leftover, hello, quic, _endpoint, guard, mixed, addr: _ } = link;
+        let Link {
+            transport,
+            mut reader,
+            mut writer,
+            leftover,
+            hello,
+            quic,
+            _endpoint,
+            guard,
+            mixed,
+            per_channel_streams,
+            addr: _,
+        } = link;
         // The ssh child (when there is one) must outlive the whole session: its
         // stdio is the connection.
         let _guard = guard;
-        let features = features_of(&hello, mixed);
+        let features = features_of(&hello, mixed, per_channel_streams);
 
         // Writer: frames go out in order; a stalled socket never blocks the session.
         let (write, mut outgoing) = tmpsc::unbounded_channel::<Vec<u8>>();
@@ -977,6 +993,7 @@ impl<'a> Session<'a> {
         });
         // Reader: whole frames, in order.
         let (frames_tx, mut frames) = tmpsc::unbounded_channel::<std::result::Result<frame::Frame, String>>();
+        let reader_tx = frames_tx.clone();
         let reader_task = tokio::spawn(async move {
             let mut decoder = Decoder::default();
             decoder.push(&leftover);
@@ -985,27 +1002,74 @@ impl<'a> Session<'a> {
                 loop {
                     match decoder.next_frame() {
                         Ok(Some(f)) => {
-                            if frames_tx.send(Ok(f)).is_err() {
+                            if reader_tx.send(Ok(f)).is_err() {
                                 return;
                             }
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            let _ = frames_tx.send(Err(e));
+                            let _ = reader_tx.send(Err(e));
                             return;
                         }
                     }
                 }
                 match reader.read(&mut buf).await {
-                    Ok(0) => return,
+                    Ok(0) => {
+                        let _ = reader_tx.send(Err("the core closed the connection".into()));
+                        return;
+                    }
                     Ok(n) => decoder.push(&buf[..n]),
                     Err(e) => {
-                        let _ = frames_tx.send(Err(e.to_string()));
+                        let _ = reader_tx.send(Err(e.to_string()));
                         return;
                     }
                 }
             }
         });
+        // Per-channel unidirectional QUIC streams (when negotiated): each channel
+        // arrives on its own QUIC stream so loss on a background terminal never
+        // head-of-line blocks the focused terminal or stream 0 control frames.
+        let uni_task = if per_channel_streams {
+            quic.clone().map(|c| {
+                let uni_frames_tx = frames_tx.clone();
+                tokio::spawn(async move {
+                    let mut readers = tokio::task::JoinSet::new();
+                    while let Ok(mut recv) = c.accept_uni().await {
+                        let tx = uni_frames_tx.clone();
+                        readers.spawn(async move {
+                            let mut decoder = Decoder::default();
+                            let mut buf = vec![0u8; 64 * 1024];
+                            loop {
+                                loop {
+                                    match decoder.next_frame() {
+                                        Ok(Some(f)) => {
+                                            if tx.send(Ok(f)).is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            let _ = tx.send(Err(e));
+                                            return;
+                                        }
+                                    }
+                                }
+                                match recv.read(&mut buf).await {
+                                    Ok(Some(n)) => decoder.push(&buf[..n]),
+                                    Ok(None) | Err(_) => return,
+                                }
+                            }
+                        });
+                        // Reap completed uni-stream readers so the JoinSet stays bounded.
+                        while readers.try_join_next().is_some() {}
+                    }
+                    readers.abort_all();
+                })
+            })
+        } else {
+            None
+        };
+        drop(frames_tx);
         // Datagrams (QUIC only): echo-sync ACKs for keys sent as datagrams.
         let (dg_tx, mut datagrams) = tmpsc::unbounded_channel::<Vec<u8>>();
         let dg_task = quic.clone().map(|c| {
@@ -1029,6 +1093,7 @@ impl<'a> Session<'a> {
             events_channel: None,
             terminals: Terminals::default(),
             channels: HashMap::new(),
+            early_frames: HashMap::new(),
             retransmit: RetransmitQueue::default(),
             last_rx: Instant::now(),
             last_pty: HashMap::new(),
@@ -1132,6 +1197,9 @@ impl<'a> Session<'a> {
         }
         drop(s);
         reader_task.abort();
+        if let Some(t) = uni_task {
+            t.abort();
+        }
         if let Some(t) = dg_task {
             t.abort();
         }
@@ -1351,8 +1419,10 @@ impl<'a> Session<'a> {
 
     fn frame(&mut self, f: frame::Frame) {
         if f.channel == 0 {
-            if f.kind == frame::DATA {
-                self.reply(&f.payload);
+            match f.kind {
+                frame::DATA => self.reply(&f.payload),
+                frame::PING if f.payload.len() == 8 => self.send(0, frame::PONG, &f.payload),
+                _ => {}
             }
             return;
         }
@@ -1363,7 +1433,20 @@ impl<'a> Session<'a> {
             }
             return;
         }
-        let Some(&id) = self.channels.get(&f.channel) else { return };
+        let Some(&id) = self.channels.get(&f.channel) else {
+            // On QUIC with per-channel uni streams, a stream's initial frame can
+            // overtake the stream-0 attach/subscribe reply; buffer briefly while
+            // any channel-opening RPC is in flight.
+            if self.features.per_channel_streams
+                && self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+            {
+                let q = self.early_frames.entry(f.channel).or_default();
+                if q.len() < 256 {
+                    q.push(f);
+                }
+            }
+            return;
+        };
         let event = match f.kind {
             frame::DATA => TermEvent::Output(f.payload),
             frame::PTY_STATE => {
@@ -1427,14 +1510,23 @@ impl<'a> Session<'a> {
                     self.terminals = Terminals::from_snapshot(&r);
                     if let Some(ch) = self.events_channel {
                         self.send(ch, frame::CREDIT, &(1u32 << 20).to_le_bytes());
+                        if let Some(early) = self.early_frames.remove(&ch) {
+                            for f in early {
+                                self.frame(f);
+                            }
+                        }
                     }
+                    self.prune_early_frames();
                     self.publish_terminals();
                 }
-                Err(e) => self.shared.emit(Event::Core {
-                    kind: "subscribe_failed".into(),
-                    terminal: None,
-                    data: json!(e.message),
-                }),
+                Err(e) => {
+                    self.prune_early_frames();
+                    self.shared.emit(Event::Core {
+                        kind: "subscribe_failed".into(),
+                        terminal: None,
+                        data: json!(e.message),
+                    });
+                }
             },
             Pending::Layout => {
                 // A core without doc.get, or no layout written: no desktop spaces.
@@ -1450,8 +1542,11 @@ impl<'a> Session<'a> {
                     if let Ok(r) = &result
                         && let Some(ch) = r["channel"].as_u64()
                     {
-                        self.send(ch as u32, frame::CLOSE, &[]);
+                        let ch = ch as u32;
+                        self.early_frames.remove(&ch);
+                        self.send(ch, frame::CLOSE, &[]);
                     }
+                    self.prune_early_frames();
                     if let Some(tx) = reply {
                         let _ = tx.send(Err(Error::new(ErrorKind::NotConnected, "detached")));
                     }
@@ -1460,6 +1555,8 @@ impl<'a> Session<'a> {
                 match result {
                     Ok(r) => {
                         let Some(ch) = r["channel"].as_u64().map(|c| c as u32) else {
+                            drop(slots);
+                            self.prune_early_frames();
                             if let Some(tx) = reply {
                                 let _ = tx.send(Err(Error::new(
                                     ErrorKind::Rpc("bad_reply".into()),
@@ -1478,6 +1575,12 @@ impl<'a> Session<'a> {
                         drop(slots);
                         self.channels.insert(ch, id);
                         self.last_pty.remove(&ch);
+                        if let Some(early) = self.early_frames.remove(&ch) {
+                            for f in early {
+                                self.frame(f);
+                            }
+                        }
+                        self.prune_early_frames();
                         if let Some(tx) = reply {
                             let _ = tx.send(Ok(()));
                         }
@@ -1492,12 +1595,21 @@ impl<'a> Session<'a> {
                             let _ = slot.tx.send(TermEvent::Closed { reason, exit_code: None });
                         }
                         drop(slots);
+                        self.prune_early_frames();
                         if let Some(tx) = reply {
                             let _ = tx.send(Err(e));
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn prune_early_frames(&mut self) {
+        if !self.early_frames.is_empty()
+            && !self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+        {
+            self.early_frames.clear();
         }
     }
 
@@ -1627,12 +1739,21 @@ mod tests {
     #[test]
     fn features_read_from_hello_and_old_cores_lack_them() {
         let new = json!({"version": "rgn 0.1.27", "core": {"id": "c1", "name": "box"}, "features": ["regina_echo", "terminal_complete", "automatic_input", "deferred_history"]});
-        let f = features_of(&new, true);
-        assert!(f.regina_echo && f.terminal_complete && f.automatic_input && f.deferred_history && f.key_datagrams);
+        let f = features_of(&new, true, true);
+        assert!(
+            f.regina_echo
+                && f.terminal_complete
+                && f.automatic_input
+                && f.deferred_history
+                && f.key_datagrams
+                && f.per_channel_streams
+        );
         assert_eq!(regina_wire::hello::version(&f.version), (0, 1, 27));
         let old = json!({"version": "0.1.19", "core": {"id": "c1", "name": "box"}, "features": ["framed", "attach"]});
-        let f = features_of(&old, false);
-        assert!(!f.regina_echo && !f.terminal_complete && !f.automatic_input && !f.key_datagrams);
+        let f = features_of(&old, false, false);
+        assert!(
+            !f.regina_echo && !f.terminal_complete && !f.automatic_input && !f.key_datagrams && !f.per_channel_streams
+        );
     }
 
     fn ssh_route(target: &str) -> SshRoute {

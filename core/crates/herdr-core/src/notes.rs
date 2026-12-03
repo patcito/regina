@@ -273,7 +273,7 @@ impl Core {
                 let mut text: Vec<String> =
                     kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
                 text.extend(afar.iter().cloned());
-                let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
+                let bracketed = st.screens.dec_mode(parent, 2004);
                 let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
                 let steps = vec![
                     Step::Write(paste(bracketed, &text.join("\n"))),

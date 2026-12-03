@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 pub const ORDERED_KEY_DATAGRAMS: &str = "ordered_key_datagrams";
 /// Says explicitly that this client never sends key datagrams.
 pub const STREAM_INPUT_ONLY: &str = "stream_input_only";
+/// Offered by a direct framed QUIC client that accepts per-channel unidirectional
+/// streams from the core (eliminating cross-terminal head-of-line blocking and
+/// enabling per-stream QUIC transport prioritization).
+pub const PER_CHANNEL_STREAMS: &str = "per_channel_streams";
 
 pub fn has_feature(hello: &Value, feature: &str) -> bool {
     hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == feature))
@@ -17,6 +21,11 @@ pub fn mixed_input_hello(params: &Value) -> bool {
         && params["core"].is_null()
         && has_feature(params, ORDERED_KEY_DATAGRAMS)
         && !has_feature(params, STREAM_INPUT_ONLY)
+}
+
+/// Only a direct framed QUIC client can opt into per-channel unidirectional data streams.
+pub fn per_channel_streams_hello(params: &Value) -> bool {
+    params["framed"] == true && params["core"].is_null() && has_feature(params, PER_CHANNEL_STREAMS)
 }
 
 /// The params of a direct client's `hello` request, from the caller's own
@@ -41,6 +50,11 @@ pub fn direct_params(extra: &Value) -> (Value, bool) {
 /// Mixed input holds when we offered it and the reply confirmed it.
 pub fn mixed_confirmed(offered: bool, reply: &Value) -> bool {
     offered && reply["framed"] == true && has_feature(reply, ORDERED_KEY_DATAGRAMS)
+}
+
+/// Per-channel QUIC streams hold when we offered the feature and the reply confirmed it.
+pub fn per_channel_streams_confirmed(offered: bool, reply: &Value) -> bool {
+    offered && reply["framed"] == true && has_feature(reply, PER_CHANNEL_STREAMS)
 }
 
 /// A version line as cores print it: `0.1.26`, `hc 0.1.26` or `rgn 0.1.27`
@@ -78,6 +92,19 @@ mod tests {
             direct_params(&json!({"framed": true, "core": {"id": "x"}, "features": [ORDERED_KEY_DATAGRAMS]}));
         assert!(!offer);
         assert!(!has_feature(&p, STREAM_INPUT_ONLY));
+    }
+
+    #[test]
+    fn per_channel_streams_offer_and_confirmation() {
+        let p = json!({"framed": true, "features": [PER_CHANNEL_STREAMS]});
+        assert!(per_channel_streams_hello(&p));
+        assert!(per_channel_streams_confirmed(true, &json!({"framed": true, "features": [PER_CHANNEL_STREAMS]})));
+        assert!(!per_channel_streams_confirmed(true, &json!({"framed": true, "features": []})));
+        assert!(!per_channel_streams_confirmed(false, &json!({"framed": true, "features": [PER_CHANNEL_STREAMS]})));
+        // Core-to-core dialers never negotiate direct per-channel streams.
+        assert!(!per_channel_streams_hello(
+            &json!({"framed": true, "core": {"id": "c1"}, "features": [PER_CHANNEL_STREAMS]})
+        ));
     }
 
     #[test]

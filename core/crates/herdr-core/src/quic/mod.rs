@@ -14,13 +14,21 @@ pub mod tcp;
 mod tests;
 
 pub use regina_wire::ALPN;
-pub use regina_wire::quic::transport_config;
+pub use regina_wire::quic::{
+    STREAM_PRIORITY_BACKGROUND, STREAM_PRIORITY_CONTROL, STREAM_PRIORITY_FOCUSED, transport_config,
+};
 
 pub(super) const ORDERED_KEY_DATAGRAMS: &str = regina_wire::hello::ORDERED_KEY_DATAGRAMS;
+pub const PER_CHANNEL_STREAMS: &str = regina_wire::hello::PER_CHANNEL_STREAMS;
 
 /// Only a direct framed client can offer the contiguous stream/datagram contract.
 pub(crate) fn mixed_input_hello(params: &serde_json::Value) -> bool {
     regina_wire::hello::mixed_input_hello(params)
+}
+
+/// Only a direct framed QUIC client can opt into per-channel unidirectional streams.
+pub(crate) fn per_channel_streams_hello(params: &serde_json::Value) -> bool {
+    regina_wire::hello::per_channel_streams_hello(params)
 }
 
 /// Methods a read-only client may call: they watch, never change anything.

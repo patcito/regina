@@ -4,7 +4,9 @@
 //! its modes, a viewer's first paint, `rgn read`) decodes what is needed from
 //! the file and drops it; only `get_mut` brings it back for good.
 
+use super::raw_ring::RawRing;
 use crate::park::Vault;
+use crate::viewers::Display;
 use ghostty_vt::{Facts, Terminal as Screen};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -37,14 +39,17 @@ impl std::ops::Deref for ScreenRef<'_> {
 
 #[derive(Default)]
 pub struct Screens {
+    /// Raw PTY byte rings for interactive terminals that have NO permanent
+    /// server-side `ghostty_vt::Terminal` on the hot path.
+    raw: HashMap<u32, RawRing>,
     live: HashMap<u32, Screen>,
     parked: HashMap<u32, Parked>,
-    /// Since when each live screen has been in memory (new or unparked).
+    /// Since when each live screen or raw ring has been in memory (new or unparked).
     since: HashMap<u32, Instant>,
     /// Unparked from a file that would not open: a blank screen stands in.
     damaged: HashSet<u32>,
-    /// Counts changes to each live screen, so a park sealed outside the lock
-    /// only lands if nothing touched the screen meanwhile.
+    /// Counts changes to each live screen or raw ring, so a park sealed outside
+    /// the lock only lands if nothing touched the terminal meanwhile.
     changes: HashMap<u32, u64>,
     // Kept terminals can replace their screen under the same ID while a job
     // is sealing. Replacements must never reuse the old screen's version.
@@ -53,21 +58,38 @@ pub struct Screens {
     dir: Option<PathBuf>,
 }
 
-/// A park in progress: the encoded snapshot, sealed to disk without the state lock.
+enum ParkSource {
+    Encoded { raw: Vec<u8>, facts: Facts, size: (u16, u16) },
+    RawRing(RawRing),
+}
+
+/// A park in progress: the encoded snapshot (or cloned raw ring to materialize
+/// off the lock), sealed to disk without the state lock.
 pub struct ParkJob {
     id: u32,
     change: u64,
-    raw: Vec<u8>,
-    facts: Facts,
-    size: (u16, u16),
+    source: ParkSource,
     path: PathBuf,
     vault: Arc<Vault>,
 }
 
 impl ParkJob {
-    /// Compresses, encrypts and writes it: the slow part, done off the lock.
-    pub fn seal(&self) -> io::Result<u64> {
-        self.vault.seal(&self.path, |w| w.write_all(&self.raw))
+    /// Materializes (if from a raw ring), compresses, encrypts and writes it:
+    /// the slow part, done off the lock.
+    pub fn seal(&mut self) -> io::Result<u64> {
+        match &mut self.source {
+            ParkSource::Encoded { raw, .. } => self.vault.seal(&self.path, |w| w.write_all(raw)),
+            ParkSource::RawRing(ring) => {
+                let screen = ring.materialize();
+                let mut raw = Vec::new();
+                screen.encode_to(&mut raw)?;
+                let facts = screen.facts();
+                let size = screen.size();
+                let bytes = self.vault.seal(&self.path, |w| w.write_all(&raw))?;
+                self.source = ParkSource::Encoded { raw: Vec::new(), facts, size };
+                Ok(bytes)
+            }
+        }
     }
 
     pub fn discard(self) {
@@ -84,7 +106,64 @@ impl Screens {
     }
 
     pub fn contains_key(&self, id: &u32) -> bool {
-        self.live.contains_key(id) || self.parked.contains_key(id)
+        self.raw.contains_key(id) || self.live.contains_key(id) || self.parked.contains_key(id)
+    }
+
+    pub fn is_raw(&self, id: u32) -> bool {
+        self.raw.contains_key(&id)
+    }
+
+    pub fn raw(&self, id: &u32) -> Option<&RawRing> {
+        self.raw.get(id)
+    }
+
+    pub fn raw_mut(&mut self, id: &u32) -> Option<&mut RawRing> {
+        if !self.raw.contains_key(id) {
+            return None;
+        }
+        self.changed(*id);
+        self.raw.get_mut(id)
+    }
+
+    pub fn insert_raw(&mut self, id: u32, mut ring: RawRing, display: Option<Display>) {
+        self.forget(id);
+        self.live.remove(&id);
+        if let Some(d) = display {
+            ring.light_bg = crate::relay::is_light_bg(Some(&d));
+            ring.set_display(Some(d));
+        }
+        self.changed(id);
+        self.since.insert(id, Instant::now());
+        self.raw.insert(id, ring);
+    }
+
+    pub fn raw_ids(&self) -> Vec<u32> {
+        self.raw.keys().copied().collect()
+    }
+
+    /// Reads a tracked DEC private mode without materializing a `Screen` when
+    /// the terminal is in raw-ring mode.
+    pub fn dec_mode(&self, id: u32, mode: u16) -> bool {
+        if let Some(r) = self.raw.get(&id) {
+            return match mode {
+                1004 => r.dec_1004,
+                2004 => r.dec_2004,
+                2026 => r.dec_2026,
+                2031 => r.dec_2031,
+                1049 | 1047 | 47 => r.alt_screen,
+                _ => self.view(id, Some(0)).is_some_and(|s| s.dec_mode(mode)),
+            };
+        }
+        self.get(&id).is_some_and(|s| s.dec_mode(mode))
+    }
+
+    /// Returns whether the terminal is on the alternate screen without
+    /// materializing a `Screen` when in raw-ring mode.
+    pub fn alt_screen(&self, id: u32) -> bool {
+        if let Some(r) = self.raw.get(&id) {
+            return r.alt_screen;
+        }
+        self.get(&id).is_some_and(|s| s.alt_screen())
     }
 
     pub fn is_parked(&self, id: u32) -> bool {
@@ -123,9 +202,14 @@ impl Screens {
     }
 
     /// The screen with at least `history` rows of scrollback (`None`: all of it).
+    /// For a raw-ring terminal, lazily materializes a temporary `Screen` on
+    /// demand and drops it when the returned `ScreenRef` is dropped.
     pub fn view(&self, id: u32, history: Option<u64>) -> Option<ScreenRef<'_>> {
         if let Some(s) = self.live.get(&id) {
             return Some(ScreenRef::Live(s));
+        }
+        if let Some(r) = self.raw.get(&id) {
+            return Some(ScreenRef::Decoded(Box::new(r.materialize())));
         }
         let p = self.parked.get(&id)?;
         // A file gone or damaged reads as a blank screen of its size, never as no screen:
@@ -140,9 +224,25 @@ impl Screens {
         Screen::decode_from(&mut src, &p.facts, history).ok_or_else(|| io::Error::other("snapshot does not decode"))
     }
 
-    /// The screen to change; a parked one is brought back first.
+    /// Promotes a raw-ring terminal to a live materialized `Screen` (used only
+    /// when a live `Screen` anchor is required, e.g. `deferred_history` or `get_mut`).
+    pub fn ensure_live(&mut self, id: u32) -> Option<&mut Screen> {
+        if let Some(ring) = self.raw.remove(&id) {
+            let screen = ring.materialize();
+            self.changed(id);
+            self.since.insert(id, Instant::now());
+            self.live.insert(id, screen);
+        }
+        self.live.get_mut(&id)
+    }
+
+    /// The screen to change; a parked one is brought back first, and a raw-ring
+    /// terminal is lazily materialized.
     pub fn get_mut(&mut self, id: &u32) -> Option<&mut Screen> {
         self.unpark(*id);
+        if self.raw.contains_key(id) {
+            return self.ensure_live(*id);
+        }
         let screen = self.live.get_mut(id)?;
         self.next_change += 1;
         self.changes.insert(*id, self.next_change);
@@ -151,12 +251,19 @@ impl Screens {
 
     pub fn insert(&mut self, id: u32, screen: Screen) {
         self.forget(id);
+        self.raw.remove(&id);
         self.changed(id);
         self.since.insert(id, Instant::now());
         self.live.insert(id, screen);
     }
 
     pub fn remove(&mut self, id: &u32) -> Option<Screen> {
+        if let Some(ring) = self.raw.remove(id) {
+            self.changes.remove(id);
+            self.since.remove(id);
+            self.damaged.remove(id);
+            return Some(ring.materialize());
+        }
         self.unpark(*id);
         self.changes.remove(id);
         self.since.remove(id);
@@ -177,36 +284,42 @@ impl Screens {
         self.since.get(&id).copied()
     }
 
-    /// Moves a live screen to disk and frees it, all at once. On any failure it stays live.
+    /// Moves a live screen or raw ring to disk and frees it, all at once. On any failure it stays live.
     pub fn park(&mut self, id: u32) -> io::Result<u64> {
-        let job = self.begin_park(id)?;
+        let mut job = self.begin_park(id)?;
         let bytes = job.seal()?;
         self.finish_park(job, bytes);
         Ok(bytes)
     }
 
-    /// Encodes a live screen for parking; it stays live until `finish_park`.
+    /// Encodes a live screen (or clones a raw ring to materialize off the lock)
+    /// for parking; it stays in memory until `finish_park`.
     pub fn begin_park(&self, id: u32) -> io::Result<ParkJob> {
         let dir = self.dir.clone().ok_or_else(|| io::Error::other("no place to park"))?;
-        let screen = self.live.get(&id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        crate::platform::private_dir(&dir)?;
-        let mut raw = Vec::new();
-        screen.encode_to(&mut raw)?;
+        let source = if let Some(screen) = self.live.get(&id) {
+            crate::platform::private_dir(&dir)?;
+            let mut raw = Vec::new();
+            screen.encode_to(&mut raw)?;
+            ParkSource::Encoded { raw, facts: screen.facts(), size: screen.size() }
+        } else if let Some(ring) = self.raw.get(&id) {
+            crate::platform::private_dir(&dir)?;
+            ParkSource::RawRing(ring.clone())
+        } else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
         Ok(ParkJob {
             id,
             change: self.changes.get(&id).copied().unwrap_or(0),
-            raw,
-            facts: screen.facts(),
-            size: screen.size(),
+            source,
             path: dir.join(format!("{}.park", crate::terminals::address(id))),
             vault: self.vault.clone(),
         })
     }
 
-    /// Frees the screen a sealed job holds, unless it changed (or went) since
-    /// `begin_park`: then the file is dropped and the screen stays live.
+    /// Frees the screen or raw ring a sealed job holds, unless it changed (or went) since
+    /// `begin_park`: then the file is dropped and the terminal stays in memory.
     pub fn finish_park(&mut self, job: ParkJob, bytes: u64) -> bool {
-        let unchanged = self.live.contains_key(&job.id)
+        let unchanged = (self.live.contains_key(&job.id) || self.raw.contains_key(&job.id))
             && !self.parked.contains_key(&job.id)
             && self.changes.get(&job.id).copied().unwrap_or(0) == job.change;
         if !unchanged {
@@ -214,8 +327,16 @@ impl Screens {
             return false;
         }
         self.live.remove(&job.id);
+        self.raw.remove(&job.id);
         self.since.remove(&job.id);
-        let ParkJob { facts, path, size, .. } = job;
+        let ParkJob { source, path, .. } = job;
+        let (facts, size) = match source {
+            ParkSource::Encoded { facts, size, .. } => (facts, size),
+            ParkSource::RawRing(ring) => {
+                let s = ring.materialize();
+                (s.facts(), s.size())
+            }
+        };
         self.parked.insert(job.id, Parked { facts, path, size, bytes });
         true
     }
@@ -357,13 +478,13 @@ mod tests {
     fn a_park_sealed_off_the_lock_lands_only_if_the_screen_did_not_change() {
         let (mut s, dir) = screens();
         s.insert(1, full(50));
-        let job = s.begin_park(1).unwrap();
+        let mut job = s.begin_park(1).unwrap();
         let bytes = job.seal().unwrap();
         s.get_mut(&1).unwrap().write(b"printed meanwhile");
         assert!(!s.finish_park(job, bytes), "it printed while sealing: stays live");
         assert!(s.live(&1).unwrap().plain_text().contains("printed meanwhile"));
         assert!(!dir.join("t1.park").exists(), "the stale file is dropped");
-        let job = s.begin_park(1).unwrap();
+        let mut job = s.begin_park(1).unwrap();
         let bytes = job.seal().unwrap();
         assert!(s.finish_park(job, bytes));
         assert!(s.view(1, None).unwrap().plain_text().contains("printed meanwhile"));
@@ -374,7 +495,7 @@ mod tests {
     fn a_park_for_a_replaced_kept_terminal_cannot_take_its_new_screen() {
         let (mut screens, dir) = screens();
         screens.insert(1, full(50));
-        let job = screens.begin_park(1).unwrap();
+        let mut job = screens.begin_park(1).unwrap();
         let bytes = job.seal().unwrap();
 
         screens.remove(&1);

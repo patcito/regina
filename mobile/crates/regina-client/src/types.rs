@@ -153,6 +153,8 @@ pub struct Features {
     pub regina_echo: bool,
     /// `ordered_key_datagrams` confirmed on this QUIC connection: keys go as datagrams.
     pub key_datagrams: bool,
+    /// `per_channel_streams` confirmed on this QUIC connection: each channel gets its own uni stream.
+    pub per_channel_streams: bool,
     pub terminal_complete: bool,
     pub automatic_input: bool,
     pub deferred_history: bool,

@@ -565,3 +565,402 @@ async fn direct_clients_are_named_in_hello_and_read_only_ones_cannot_change_anyt
     serving.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn framed_hello_negotiates_per_channel_streams_only_for_direct_quic_clients() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (root, core) = test_core("per-ch-hello");
+    for (quic, mut params, expected) in [
+        (true, json!({"features": ["per_channel_streams"]}), true),
+        (true, json!({"features": ["ordered_key_datagrams", "per_channel_streams"]}), true),
+        (true, json!({}), false),
+        (true, json!({"features": ["ordered_key_datagrams"]}), false),
+        (true, json!({"core": {"id": "peer", "name": "peer"}, "features": ["per_channel_streams"]}), false),
+        (false, json!({"features": ["per_channel_streams"]}), false),
+    ] {
+        let conn = Arc::new(wire::Conn::default());
+        let (client, server) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(server);
+        let serving = tokio::spawn(crate::server::serve_framed_io(core.clone(), conn.clone(), read, write, quic));
+        let mut client = BufReader::new(client);
+        params["framed"] = true.into();
+        let request = json!({"id": 1, "jsonrpc": "2.0", "method": "hello", "params": params});
+        client.get_mut().write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let features = reply["result"]["features"].as_array().unwrap();
+        assert_eq!(features.iter().any(|f| f == "per_channel_streams"), expected, "{reply}");
+        assert_eq!(conn.per_channel_streams.load(std::sync::atomic::Ordering::Acquire), expected);
+        drop(client);
+        serving.await.unwrap().unwrap();
+    }
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn per_channel_quic_streams_isolate_channels_and_update_priority_on_focus() {
+    use super::{PER_CHANNEL_STREAMS, STREAM_PRIORITY_BACKGROUND, STREAM_PRIORITY_FOCUSED};
+    let (root, core) = test_core("per-ch-quic");
+    let id = cert::generate().unwrap();
+    let endpoint =
+        quinn::Endpoint::server(cert::server_config(&id).unwrap(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = endpoint.local_addr().unwrap().to_string();
+    let pin = id.sha256.clone();
+
+    let server_conn_cell: Arc<tokio::sync::OnceCell<Arc<wire::Conn>>> = Arc::new(tokio::sync::OnceCell::new());
+    let server_conn_set = server_conn_cell.clone();
+    let server_core = core.clone();
+    let server_ep = endpoint.clone();
+    let server_task = tokio::spawn(async move {
+        let quic_conn = server_ep.accept().await.unwrap().await.unwrap();
+        let (send, mut recv) = quic_conn.accept_bi().await.unwrap();
+        cert::read_and_verify_auth_preamble(&mut recv, &cert::Auth::shared(TEST_AUTH_TOKEN).unwrap())
+            .await
+            .unwrap();
+        let wire_conn = Arc::new(wire::Conn::default());
+        let _ = server_conn_set.set(wire_conn.clone());
+        let _ = crate::server::serve_framed_io_with_quic(server_core, wire_conn, recv, send, Some(quic_conn)).await;
+    });
+
+    let mut dialed =
+        client::dial(&addr, &pin, TEST_AUTH_TOKEN, json!({"framed": true, "features": [PER_CHANNEL_STREAMS]}))
+            .await
+            .unwrap();
+    assert!(dialed.per_channel_streams(), "server must confirm per_channel_streams");
+
+    // Open two synthetic channels via Outbox on the server's Conn: ch1 focused, ch2 background.
+    let server_conn = server_conn_cell.get().unwrap().clone();
+    let ch1 = server_conn.new_channel();
+    let ch2 = server_conn.new_channel();
+    server_conn.with(|out| {
+        out.open(ch1);
+        out.set_focused(ch1, true);
+        out.open(ch2);
+        out.set_focused(ch2, false);
+        out.data(ch1, b"hello-focused");
+        out.data(ch2, b"hello-background");
+    });
+
+    // Both channels must arrive on distinct server-initiated unidirectional QUIC streams, NOT stream 0.
+    let mut uni_a = tokio::time::timeout(Duration::from_secs(2), dialed.connection.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut uni_b = tokio::time::timeout(Duration::from_secs(2), dialed.connection.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let (cha, kinda, pa) = wire::read_frame(&mut uni_a).await.unwrap().unwrap();
+    let (chb, kindb, pb) = wire::read_frame(&mut uni_b).await.unwrap().unwrap();
+    assert_eq!(kinda, wire::DATA);
+    assert_eq!(kindb, wire::DATA);
+    assert_ne!(cha, chb, "each terminal channel must use its own QUIC uni stream");
+    let got: std::collections::HashMap<u32, Vec<u8>> = [(cha, pa), (chb, pb)].into_iter().collect();
+    assert_eq!(got.get(&ch1).map(Vec::as_slice), Some(&b"hello-focused"[..]));
+    assert_eq!(got.get(&ch2).map(Vec::as_slice), Some(&b"hello-background"[..]));
+
+    // Verify initial QUIC stream priorities reflect focused vs background state.
+    let wait_prio = |ch: u32, want: i32| {
+        let conn = server_conn.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if conn.channel_stream_priority(ch) == Some(want) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "channel {ch} priority did not reach {want} (got {:?})",
+                    conn.channel_stream_priority(ch)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    wait_prio(ch1, STREAM_PRIORITY_FOCUSED).await;
+    wait_prio(ch2, STREAM_PRIORITY_BACKGROUND).await;
+
+    // Flip focus via FOCUS / SCHED_FOCUS frames on stream 0: ch1 -> background, ch2 -> focused.
+    // Register dummy viewer entries or flip via Outbox + verify wire::FOCUS / wire::SCHED_FOCUS.
+    // First test wire::SCHED_FOCUS directly through Outbox (viewer_schedule_focus updates Outbox::set_focused).
+    server_conn.with(|out| {
+        out.set_focused(ch1, false);
+        out.set_focused(ch2, true);
+    });
+    wait_prio(ch1, STREAM_PRIORITY_BACKGROUND).await;
+    wait_prio(ch2, STREAM_PRIORITY_FOCUSED).await;
+
+    // Closing ch1 delivers CLOSE on ch1's uni stream and clears its priority entry.
+    server_conn.with(|out| out.close(ch1, b"{}"));
+    let ch1_stream = if cha == ch1 { &mut uni_a } else { &mut uni_b };
+    let (close_ch, close_kind, _) =
+        tokio::time::timeout(Duration::from_secs(2), wire::read_frame(ch1_stream)).await.unwrap().unwrap().unwrap();
+    assert_eq!((close_ch, close_kind), (ch1, wire::CLOSE));
+    // Stream reaches clean EOF right after CLOSE.
+    assert!(wire::read_frame(ch1_stream).await.unwrap().is_none());
+
+    // Stream 0 still carries channel-0 control RPC replies cleanly without interference.
+    let status = framed_call(&mut dialed, 2, "server.status", json!({})).await;
+    assert!(status["result"].is_object(), "{status}");
+
+    drop(dialed);
+    endpoint.close(0u32.into(), b"done");
+    server_task.await.unwrap();
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_quic_client_without_per_channel_streams_stays_on_stream_0() {
+    let (root, core) = test_core("legacy-stream0");
+    let id = cert::generate().unwrap();
+    let endpoint =
+        quinn::Endpoint::server(cert::server_config(&id).unwrap(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = endpoint.local_addr().unwrap().to_string();
+    let pin = id.sha256.clone();
+
+    let server_conn_cell: Arc<tokio::sync::OnceCell<Arc<wire::Conn>>> = Arc::new(tokio::sync::OnceCell::new());
+    let server_conn_set = server_conn_cell.clone();
+    let server_core = core.clone();
+    let server_ep = endpoint.clone();
+    let server_task = tokio::spawn(async move {
+        let quic_conn = server_ep.accept().await.unwrap().await.unwrap();
+        let (send, mut recv) = quic_conn.accept_bi().await.unwrap();
+        cert::read_and_verify_auth_preamble(&mut recv, &cert::Auth::shared(TEST_AUTH_TOKEN).unwrap())
+            .await
+            .unwrap();
+        let wire_conn = Arc::new(wire::Conn::default());
+        let _ = server_conn_set.set(wire_conn.clone());
+        let _ = crate::server::serve_framed_io_with_quic(server_core, wire_conn, recv, send, Some(quic_conn)).await;
+    });
+
+    // Dial without offering `per_channel_streams` (legacy peer).
+    let mut dialed = client::dial(&addr, &pin, TEST_AUTH_TOKEN, json!({"framed": true})).await.unwrap();
+    assert!(!dialed.per_channel_streams(), "legacy client must not negotiate per_channel_streams");
+
+    let server_conn = server_conn_cell.get().unwrap().clone();
+    let ch = server_conn.new_channel();
+    server_conn.with(|out| {
+        out.open(ch);
+        out.data(ch, b"stream0-legacy");
+    });
+
+    // Data must arrive on stream 0, and no uni stream should be opened.
+    let (got_ch, got_kind, payload) =
+        tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut dialed.recv)).await.unwrap().unwrap().unwrap();
+    assert_eq!((got_ch, got_kind), (ch, wire::DATA));
+    assert_eq!(payload, b"stream0-legacy");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), dialed.connection.accept_uni()).await.is_err(),
+        "no unidirectional stream may be opened for a legacy stream-0 peer"
+    );
+
+    drop(dialed);
+    endpoint.close(0u32.into(), b"done");
+    server_task.await.unwrap();
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn non_quic_rtt_ping_pong_engages_degraded_link_pacing() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (root, core) = test_core("non-quic-rtt");
+    let conn = Arc::new(wire::Conn::default());
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(server);
+    let serving = tokio::spawn(crate::server::serve_framed_io(core.clone(), conn.clone(), read, write, false));
+
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut cr = BufReader::new(cr);
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"framed": true}});
+    cw.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    cr.read_line(&mut line).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["framed"], true);
+
+    // 1. Client-initiated PING is immediately echoed as PONG by the server.
+    cw.write_all(&wire::encode(0, wire::PING, &wire::encode_ping(42))).await.unwrap();
+    let (ch, kind, payload) =
+        tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut cr)).await.unwrap().unwrap().unwrap();
+    assert_eq!((ch, kind, wire::decode_ping(&payload)), (0, wire::PONG, Some(42)));
+
+    // 2. Server-initiated RTT probe with >= 150ms PONG delay marks LinkHealth.degraded = true
+    //    and engages 250ms background stream pacing on TCP-TLS / SSH.
+    let (nonce, _) = conn.next_ping(Instant::now());
+    conn.with(|out| out.control(wire::encode(0, wire::PING, &wire::encode_ping(nonce))));
+    let (ch, kind, payload) =
+        tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut cr)).await.unwrap().unwrap().unwrap();
+    assert_eq!((ch, kind, wire::decode_ping(&payload)), (0, wire::PONG.min(wire::PING), Some(nonce)));
+    assert_eq!(kind, wire::PING);
+
+    tokio::time::sleep(Duration::from_millis(170)).await;
+    cw.write_all(&wire::encode(0, wire::PONG, &payload)).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let h = conn.outbox().link_health();
+        if h.degraded && h.rtt_ms >= wire::DEGRADED_RTT_MS {
+            break;
+        }
+        assert!(Instant::now() < deadline, "LinkHealth did not become degraded: {h:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Open an unfocused background channel with 2 chunks: after first chunk, next_pace_deadline is set.
+    let bg = conn.new_channel();
+    conn.with(|out| {
+        out.open(bg);
+        out.data(bg, &vec![b'x'; 32 * 1024]);
+    });
+    let (got_ch, got_kind, got_bytes) =
+        tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut cr)).await.unwrap().unwrap().unwrap();
+    assert_eq!((got_ch, got_kind), (bg, wire::DATA));
+    assert_eq!(got_bytes.len(), 16 * 1024);
+    assert!(conn.outbox().next_pace_deadline().is_some(), "degraded non-QUIC link must pace background streams");
+
+    // 3. Fast PONG (< 150ms) clears LinkHealth.degraded back to false.
+    let (nonce2, _) = conn.next_ping(Instant::now());
+    conn.with(|out| out.control(wire::encode(0, wire::PING, &wire::encode_ping(nonce2))));
+    // Read frames until we see the second PING (the paced second chunk may arrive after 250ms).
+    let ping2_payload = loop {
+        let (c, k, p) =
+            tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut cr)).await.unwrap().unwrap().unwrap();
+        if c == 0 && k == wire::PING && wire::decode_ping(&p) == Some(nonce2) {
+            break p;
+        }
+    };
+    cw.write_all(&wire::encode(0, wire::PONG, &ping2_payload)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let h = conn.outbox().link_health();
+        if !h.degraded && h.rtt_ms < wire::DEGRADED_RTT_MS {
+            break;
+        }
+        assert!(Instant::now() < deadline, "LinkHealth did not recover: {h:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    drop((cr, cw));
+    serving.await.unwrap().unwrap();
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn wire_focus_and_sched_focus_frames_update_quic_stream_priority() {
+    use super::{PER_CHANNEL_STREAMS, STREAM_PRIORITY_BACKGROUND, STREAM_PRIORITY_FOCUSED};
+    let (root, core) = test_core("wire-focus-prio");
+    let id = cert::generate().unwrap();
+    let endpoint =
+        quinn::Endpoint::server(cert::server_config(&id).unwrap(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = endpoint.local_addr().unwrap().to_string();
+    let pin = id.sha256.clone();
+
+    let server_conn_cell: Arc<tokio::sync::OnceCell<Arc<wire::Conn>>> = Arc::new(tokio::sync::OnceCell::new());
+    let server_conn_set = server_conn_cell.clone();
+    let server_core = core.clone();
+    let server_ep = endpoint.clone();
+    let server_task = tokio::spawn(async move {
+        let quic_conn = server_ep.accept().await.unwrap().await.unwrap();
+        let (send, mut recv) = quic_conn.accept_bi().await.unwrap();
+        cert::read_and_verify_auth_preamble(&mut recv, &cert::Auth::shared(TEST_AUTH_TOKEN).unwrap())
+            .await
+            .unwrap();
+        let wire_conn = Arc::new(wire::Conn::default());
+        let _ = server_conn_set.set(wire_conn.clone());
+        let _ = crate::server::serve_framed_io_with_quic(server_core, wire_conn, recv, send, Some(quic_conn)).await;
+    });
+
+    let mut dialed =
+        client::dial(&addr, &pin, TEST_AUTH_TOKEN, json!({"framed": true, "features": [PER_CHANNEL_STREAMS]}))
+            .await
+            .unwrap();
+    assert!(dialed.per_channel_streams());
+
+    // Register a live raw-ring terminal in Core and attach over stream 0 (initially focused: false).
+    let (holder_tx, _holder_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let term_addr = {
+        let mut st = core.lock();
+        st.holders.push(crate::runtime::Link::for_test("test-holder", holder_tx));
+        let tid = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal {
+                    name: Some("focus-term".into()),
+                    argv: vec!["sh".into()],
+                    cols: 80,
+                    rows: 24,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        st.reg.terminals.get_mut(&tid).unwrap().holder = Some("test-holder".into());
+        let mut ring = crate::runtime::RawRing::new(1 << 20, 80, 24, "test".into(), 1 << 20);
+        ring.push(b"ready");
+        st.screens.insert_raw(tid, ring, None);
+        "focus-term".to_string()
+    };
+    let attach = framed_call(
+        &mut dialed,
+        3,
+        "terminal.attach",
+        json!({"terminal": term_addr, "cols": 80, "rows": 24, "focused": false}),
+    )
+    .await;
+    let ch = attach["result"]["channel"].as_u64().unwrap_or_else(|| panic!("attach failed: {attach}")) as u32;
+
+    // Wait for the server-opened uni stream for `ch` to deliver initial data.
+    let mut uni = tokio::time::timeout(Duration::from_secs(2), dialed.connection.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let (got_ch, _, _) = tokio::time::timeout(Duration::from_secs(2), wire::read_frame(&mut uni))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_ch, ch);
+
+    let server_conn = server_conn_cell.get().unwrap().clone();
+    let wait_prio = |want: i32| {
+        let conn = server_conn.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if conn.channel_stream_priority(ch) == Some(want) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "channel {ch} priority did not reach {want} (got {:?})",
+                    conn.channel_stream_priority(ch)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    wait_prio(STREAM_PRIORITY_BACKGROUND).await;
+
+    // Send wire::FOCUS(1) on stream 0 -> priority promotes to STREAM_PRIORITY_FOCUSED.
+    dialed.send.write_all(&wire::encode(ch, wire::FOCUS, &[1])).await.unwrap();
+    wait_prio(STREAM_PRIORITY_FOCUSED).await;
+
+    // Send wire::SCHED_FOCUS(0) on stream 0 -> priority demotes to STREAM_PRIORITY_BACKGROUND.
+    dialed.send.write_all(&wire::encode(ch, wire::SCHED_FOCUS, &[0])).await.unwrap();
+    wait_prio(STREAM_PRIORITY_BACKGROUND).await;
+
+    // Send wire::SCHED_FOCUS(1) on stream 0 -> priority promotes back to STREAM_PRIORITY_FOCUSED.
+    dialed.send.write_all(&wire::encode(ch, wire::SCHED_FOCUS, &[1])).await.unwrap();
+    wait_prio(STREAM_PRIORITY_FOCUSED).await;
+
+    let _ = framed_call(&mut dialed, 4, "terminal.kill", json!({"terminal": term_addr})).await;
+    drop((uni, dialed));
+    endpoint.close(0u32.into(), b"done");
+    server_task.await.unwrap();
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

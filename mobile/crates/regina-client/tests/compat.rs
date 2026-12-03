@@ -25,6 +25,7 @@ const NEWER: &[&str] = &[
     "deferred_history",
     "resize_notifications",
     "ordered_key_datagrams",
+    "per_channel_streams",
 ];
 
 async fn read_preamble_and_line(r: &mut (impl AsyncRead + Unpin)) -> (Vec<u8>, Vec<u8>) {

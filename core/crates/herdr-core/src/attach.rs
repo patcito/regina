@@ -221,6 +221,10 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     let channel = loop {
         let (ch, kind, payload) =
             read_frame(&mut reader).ok_or_else(|| lost(std::io::ErrorKind::UnexpectedEof.into()))?;
+        if ch == 0 && kind == wire::PING && payload.len() == 8 {
+            send(0, wire::PONG, &payload);
+            continue;
+        }
         if ch == 0 && kind == wire::DATA {
             let reply: Value = serde_json::from_slice(&payload).unwrap_or_default();
             if let Some(err) = reply.get("error") {
@@ -251,6 +255,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
                     (true, wire::CLOSE) => {
                         *ending.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::from_slice(&payload).ok();
                         break;
+                    }
+                    (false, wire::PING) if ch == 0 && payload.len() == 8 => {
+                        send(0, wire::PONG, &payload);
                     }
                     _ => {}
                 }

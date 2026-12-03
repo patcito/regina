@@ -207,8 +207,8 @@ impl Core {
             link.input(id, &held);
         }
         if st.screens.contains_key(&id) {
-            let paint = crate::viewers::first_paint(&st, id, 0);
-            let recovering = st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
+            let paint = crate::viewers::screen_paint(&st, id, 0);
+            let recovering = !st.screens.is_raw(id) && st.screens.get(&id).is_some_and(|s| s.continuation().is_none());
             for v in st.viewers.get_mut(&id).into_iter().flatten() {
                 v.recovering = recovering;
                 v.conn.with(|out| {
@@ -330,7 +330,7 @@ impl Core {
         loop {
             let quiet = {
                 let st = self.lock();
-                let sync = st.screens.get(&id).is_some_and(|s| s.dec_mode(2026));
+                let sync = st.screens.dec_mode(id, 2026);
                 st.last_output.get(&id).is_none_or(|t| t.elapsed() >= SETTLE) && !sync
             };
             if quiet {
@@ -364,7 +364,7 @@ impl Core {
             }
             let (printed, quiet) = {
                 let st = self.lock();
-                let sync = st.screens.get(&id).is_some_and(|s| s.dec_mode(2026));
+                let sync = st.screens.dec_mode(id, 2026);
                 let quiet = st.last_output.get(&id).is_none_or(|t| t.elapsed() >= SETTLE) && !sync;
                 (st.output_seq.get(&id).copied() != seen, quiet)
             };

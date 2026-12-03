@@ -41,13 +41,19 @@ pub(crate) struct Link {
     pub guard: Option<Box<dyn std::any::Any + Send>>,
     /// `ordered_key_datagrams` offered and confirmed.
     pub mixed: bool,
+    /// `per_channel_streams` offered and confirmed.
+    pub per_channel_streams: bool,
 }
 
 /// What this client says in `hello`.
 pub(crate) fn hello_params(client: &str, transport: Transport, datagrams: bool) -> (Value, bool) {
     let mut extra = json!({"framed": true, "client": client});
-    if transport == Transport::Quic && datagrams {
-        extra["features"] = json!([hello::ORDERED_KEY_DATAGRAMS]);
+    if transport == Transport::Quic {
+        let mut features = vec![hello::PER_CHANNEL_STREAMS];
+        if datagrams {
+            features.push(hello::ORDERED_KEY_DATAGRAMS);
+        }
+        extra["features"] = json!(features);
     }
     hello::direct_params(&extra)
 }
@@ -287,6 +293,7 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
         .await
         .map_err(|e| Error::new(ErrorKind::Unreachable, format!("QUIC stream to {addr}: {e}")))?;
     let (params, offered) = hello_params(d.client, Transport::Quic, d.datagrams);
+    let offered_per_channel = hello::per_channel_streams_hello(&params);
     let conn = connection.clone();
     // The core closes the whole connection with code 1 "unauthorized" when the
     // token is wrong; reading the hello then fails with that close.
@@ -304,6 +311,7 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
     )
     .await?;
     let mixed = hello::mixed_confirmed(offered, &hello);
+    let per_channel_streams = hello::per_channel_streams_confirmed(offered_per_channel, &hello);
     Ok(Link {
         transport: Transport::Quic,
         addr: d.name.to_string(),
@@ -315,6 +323,7 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
         _endpoint: Some(endpoint),
         guard: None,
         mixed,
+        per_channel_streams,
     })
 }
 
@@ -366,6 +375,7 @@ async fn dial_tcp(d: &One<'_>) -> Result<Link, Error> {
         _endpoint: None,
         guard: None,
         mixed: false,
+        per_channel_streams: false,
     })
 }
 
@@ -422,6 +432,7 @@ pub(crate) async fn dial_local(path: &str, client: &str, timeout: Duration) -> R
         _endpoint: None,
         guard: None,
         mixed: false,
+        per_channel_streams: false,
     })
 }
 
@@ -695,6 +706,7 @@ pub(crate) async fn dial_ssh_with(
                 // The child dies with the link: its stdio is the link.
                 guard: Some(Box::new(child)),
                 mixed: false,
+                per_channel_streams: false,
             })
         }
         Err(e) => {

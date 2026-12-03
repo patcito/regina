@@ -7,7 +7,7 @@ pub(super) async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadRe
     core.saw(p.caller.as_deref(), id);
     let styled = p.format != ReadFormat::Text;
     // A full-screen app keeps its history to itself: scroll it to read it.
-    let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
+    let full_screen = core.lock().screens.alt_screen(id);
     if full_screen && p.lines > 0 {
         let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {

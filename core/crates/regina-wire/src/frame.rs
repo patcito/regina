@@ -32,6 +32,10 @@ pub const READY: u8 = 10;
 pub const HISTORY: u8 = 11;
 /// Core → viewer: `[lines u32 LE]`, the history is complete with this many lines in all.
 pub const HISTORY_END: u8 = 12;
+/// Channel 0: `[nonce u64 LE]`, lightweight RTT probe; peer replies with `PONG` echoing the nonce.
+pub const PING: u8 = 13;
+/// Channel 0: `[nonce u64 LE]`, reply to `PING` echoing the same nonce.
+pub const PONG: u8 = 14;
 
 /// `PTY_STATE` flag bits.
 pub const PTY_ECHO: u8 = 1;
@@ -114,6 +118,15 @@ pub fn encode_resize(cols: u16, rows: u16) -> [u8; 4] {
 pub fn decode_resize(payload: &[u8]) -> Option<(u16, u16)> {
     let p: &[u8; 4] = payload.try_into().ok()?;
     Some((u16::from_le_bytes([p[0], p[1]]), u16::from_le_bytes([p[2], p[3]])))
+}
+
+pub fn encode_ping(nonce: u64) -> [u8; 8] {
+    nonce.to_le_bytes()
+}
+
+pub fn decode_ping(payload: &[u8]) -> Option<u64> {
+    let p: &[u8; 8] = payload.try_into().ok()?;
+    Some(u64::from_le_bytes(*p))
 }
 
 pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -239,5 +252,8 @@ mod tests {
         assert_eq!(decode_input_seq(&[0; 7]), None);
         assert_eq!(decode_pty_state(&[0; 8]), None);
         assert_eq!(decode_history(&[0; 5]), None);
+        assert_eq!(decode_ping(&encode_ping(0x0102_0304_0506_0708)), Some(0x0102_0304_0506_0708));
+        assert_eq!(decode_ping(&[0; 7]), None);
+        assert_eq!(decode_ping(&[0; 9]), None);
     }
 }

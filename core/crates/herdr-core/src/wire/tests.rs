@@ -419,6 +419,62 @@ fn next_pace_deadline_reports_earliest_throttled_background_stream() {
 }
 
 #[test]
+fn rtt_probe_tracks_inflight_nonce_and_flags_degraded_at_150ms() {
+    let mut probe = RttProbe::default();
+    let t0 = Instant::now();
+    let (n1, overdue) = probe.next_ping(t0);
+    assert!(overdue.is_none());
+    assert!(probe.on_pong(n1 + 1, t0 + Duration::from_millis(200)).is_none(), "mismatched nonce ignored");
+    let h1 = probe.on_pong(n1, t0 + Duration::from_millis(180)).expect("matching pong yields health");
+    assert_eq!(h1.rtt_ms, 180);
+    assert_eq!(h1.loss_bps, 0);
+    assert!(h1.degraded, "RTT >= 150ms must mark link degraded");
+    assert!(probe.on_pong(n1, t0 + Duration::from_millis(190)).is_none(), "duplicate pong ignored");
+
+    let (n2, overdue) = probe.next_ping(t0 + Duration::from_secs(2));
+    assert!(overdue.is_none());
+    let h2 = probe.on_pong(n2, t0 + Duration::from_secs(2) + Duration::from_millis(40)).unwrap();
+    assert_eq!(h2.rtt_ms, 40);
+    assert!(!h2.degraded, "RTT < 150ms clears degraded state");
+
+    // When RTT exceeds ping_every(), the next ping immediately flags degraded = true
+    // and a late PONG for the earlier nonce still matches.
+    let (n3, overdue) = probe.next_ping(t0 + Duration::from_secs(4));
+    assert!(overdue.is_none());
+    let (n4, overdue) = probe.next_ping(t0 + Duration::from_secs(6));
+    let overdue = overdue.expect("unanswered ping >= 150ms must immediately flag degraded");
+    assert!(overdue.degraded);
+    assert_eq!(overdue.rtt_ms, 2000);
+    assert_ne!(n3, n4);
+    let late = probe.on_pong(n3, t0 + Duration::from_secs(7)).expect("late pong still matches");
+    assert!(late.degraded);
+    assert_eq!(late.rtt_ms, 3000);
+}
+
+#[test]
+fn rtt_probe_does_not_throttle_legacy_peers_that_never_pong() {
+    let mut probe = RttProbe::default();
+    let t0 = Instant::now();
+    // Legacy peers ignore PING and never reply with PONG: overdue must stay None across ticks.
+    for tick in 0..5 {
+        let (_, overdue) = probe.next_ping(t0 + Duration::from_secs(tick * 2));
+        assert!(overdue.is_none(), "un-ponged legacy peer must never be flagged degraded (tick {tick})");
+    }
+    // Once a peer proves it speaks PONG, subsequent overdue pings DO flag degraded = true.
+    let (nonce, overdue) = probe.next_ping(t0 + Duration::from_secs(10));
+    assert!(overdue.is_none());
+    let healthy = probe.on_pong(nonce, t0 + Duration::from_secs(10) + Duration::from_millis(20)).unwrap();
+    assert!(!healthy.degraded);
+
+    let (_, overdue) = probe.next_ping(t0 + Duration::from_secs(12));
+    assert!(overdue.is_none());
+    let (_, overdue) = probe.next_ping(t0 + Duration::from_secs(14));
+    let overdue = overdue.expect("overdue ping after seen_pong must flag degraded");
+    assert!(overdue.degraded);
+    assert_eq!(overdue.rtt_ms, 2000);
+}
+
+#[test]
 fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
     let mut out = Outbox::default();
     out.open_paused(1);
