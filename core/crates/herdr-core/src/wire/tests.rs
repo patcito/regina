@@ -452,6 +452,29 @@ fn rtt_probe_tracks_inflight_nonce_and_flags_degraded_at_150ms() {
 }
 
 #[test]
+fn rtt_probe_does_not_throttle_legacy_peers_that_never_pong() {
+    let mut probe = RttProbe::default();
+    let t0 = Instant::now();
+    // Legacy peers ignore PING and never reply with PONG: overdue must stay None across ticks.
+    for tick in 0..5 {
+        let (_, overdue) = probe.next_ping(t0 + Duration::from_secs(tick * 2));
+        assert!(overdue.is_none(), "un-ponged legacy peer must never be flagged degraded (tick {tick})");
+    }
+    // Once a peer proves it speaks PONG, subsequent overdue pings DO flag degraded = true.
+    let (nonce, overdue) = probe.next_ping(t0 + Duration::from_secs(10));
+    assert!(overdue.is_none());
+    let healthy = probe.on_pong(nonce, t0 + Duration::from_secs(10) + Duration::from_millis(20)).unwrap();
+    assert!(!healthy.degraded);
+
+    let (_, overdue) = probe.next_ping(t0 + Duration::from_secs(12));
+    assert!(overdue.is_none());
+    let (_, overdue) = probe.next_ping(t0 + Duration::from_secs(14));
+    let overdue = overdue.expect("overdue ping after seen_pong must flag degraded");
+    assert!(overdue.degraded);
+    assert_eq!(overdue.rtt_ms, 2000);
+}
+
+#[test]
 fn ready_follows_the_paint_and_history_takes_turns_with_live_output() {
     let mut out = Outbox::default();
     out.open_paused(1);
