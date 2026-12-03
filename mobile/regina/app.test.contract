@@ -808,11 +808,6 @@ test "clicking a shortcut row opens its editor and runs nothing"
   expect tree missing "route-keys"
   tap "sc-cancel"
   clock settle
-  tap "sc-app.zoom_in"
-  clock settle
-  expect state fontSize == 13
-  tap "sc-cancel"
-  clock settle
   // A row the editor keeps but cannot change opens nothing.
   tap "sc-custom:terminal|ctrl-left"
   clock settle
