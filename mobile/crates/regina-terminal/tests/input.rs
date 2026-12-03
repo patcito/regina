@@ -133,6 +133,86 @@ fn the_kitty_keyboard_protocol_is_honoured() {
 }
 
 #[test]
+fn shifted_keys_work_across_kitty_modes_and_modify_other_keys() {
+    let mut s = session(true);
+    let now = Instant::now();
+
+    let shifted_cases: &[(&str, &str, &[u8], &[u8])] = &[
+        ("Semicolon", ":", b"\x1b[59;2u", b"\x1b[59:58;2;58u"),
+        ("Slash", "?", b"\x1b[47;2u", b"\x1b[47:63;2;63u"),
+        ("Digit1", "!", b"\x1b[49;2u", b"\x1b[49:33;2;33u"),
+        ("KeyA", "A", b"\x1b[97;2u", b"\x1b[97:65;2;65u"),
+        ("Quote", "\"", b"\x1b[39;2u", b"\x1b[39:34;2;34u"),
+        ("Comma", "<", b"\x1b[44;2u", b"\x1b[44:60;2;60u"),
+        ("Period", ">", b"\x1b[46;2u", b"\x1b[46:62;2;62u"),
+        ("BracketLeft", "{", b"\x1b[91;2u", b"\x1b[91:123;2;123u"),
+        ("BracketRight", "}", b"\x1b[93;2u", b"\x1b[93:125;2;125u"),
+        ("Backslash", "|", b"\x1b[92;2u", b"\x1b[92:124;2;124u"),
+        ("Backquote", "~", b"\x1b[96;2u", b"\x1b[96:126;2;126u"),
+        ("Minus", "_", b"\x1b[45;2u", b"\x1b[45:95;2;95u"),
+        ("Equal", "+", b"\x1b[61;2u", b"\x1b[61:43;2;43u"),
+    ];
+
+    // Flags = 0 (bash / normal mode)
+    for &(code, ch, _, _) in shifted_cases {
+        assert_eq!(key(&mut s, code, ch, mods::SHIFT), ch.as_bytes(), "flags=0 {code} {ch:?}");
+    }
+    assert_eq!(key(&mut s, "KeyC", "c", mods::CTRL), b"\x03");
+    assert_eq!(key(&mut s, "Semicolon", ":", mods::ALT | mods::SHIFT), b"\x1b:");
+
+    // Flags = 1 (disambiguate — vi / vim / nvim)
+    program(&mut s, b"\x1b[>1u");
+    for &(code, ch, _, _) in shifted_cases {
+        assert_eq!(key(&mut s, code, ch, mods::SHIFT), ch.as_bytes(), "flags=1 {code} {ch:?}");
+    }
+    // Typing ":q" with hardware ShiftLeft held on the canvas (Exact desktop path).
+    s.msg(&Msg::Key { code: "ShiftLeft".into(), key: "Shift".into(), mods: 0, action: KeyAction::Down }, now);
+    s.msg(&Msg::Key { code: "Semicolon".into(), key: ":".into(), mods: mods::SHIFT, action: KeyAction::Down }, now);
+    s.msg(&Msg::Key { code: "Semicolon".into(), key: ":".into(), mods: mods::SHIFT, action: KeyAction::Up }, now);
+    s.msg(&Msg::Key { code: "ShiftLeft".into(), key: "Shift".into(), mods: 0, action: KeyAction::Up }, now);
+    s.msg(&Msg::Key { code: "KeyQ".into(), key: "q".into(), mods: 0, action: KeyAction::Down }, now);
+    assert_eq!(out(&mut s), b":q");
+    // Soft keyboard text(":q") in vi sends literal ":q".
+    s.text(":q", now);
+    assert_eq!(out(&mut s), b":q");
+    // Non-printable / space keys with Shift stay disambiguated.
+    assert_eq!(key(&mut s, "Enter", "Enter", mods::SHIFT), b"\x1b[13;2u");
+    assert_eq!(key(&mut s, "Space", " ", mods::SHIFT), b"\x1b[32;2u");
+    assert_eq!(key(&mut s, "KeyC", "c", mods::CTRL), b"\x1b[99;5u");
+    assert_eq!(key(&mut s, "Semicolon", ":", mods::ALT | mods::SHIFT), b"\x1b[59;4u");
+
+    // Flags = 5 (disambiguate + report_alternates)
+    program(&mut s, b"\x1b[=5u");
+    for &(code, ch, _, _) in shifted_cases {
+        assert_eq!(key(&mut s, code, ch, mods::SHIFT), ch.as_bytes(), "flags=5 {code} {ch:?}");
+    }
+    assert_eq!(key(&mut s, "KeyC", "c", mods::CTRL), b"\x1b[99;5u");
+    assert_eq!(key(&mut s, "Semicolon", ":", mods::ALT | mods::SHIFT), b"\x1b[59:58;4u");
+
+    // Flags = 8 (report_all_keys_as_escape_codes)
+    program(&mut s, b"\x1b[=8u");
+    for &(code, ch, want8, _) in shifted_cases {
+        assert_eq!(key(&mut s, code, ch, mods::SHIFT), want8, "flags=8 {code} {ch:?}");
+    }
+    assert_eq!(key(&mut s, "KeyC", "c", mods::CTRL), b"\x1b[99;5u");
+    assert_eq!(key(&mut s, "Semicolon", ":", mods::ALT | mods::SHIFT), b"\x1b[59;4u");
+
+    // Flags = 31 (all Kitty flags)
+    program(&mut s, b"\x1b[=31u");
+    for &(code, ch, _, want31) in shifted_cases {
+        assert_eq!(key(&mut s, code, ch, mods::SHIFT), want31, "flags=31 {code} {ch:?}");
+    }
+    assert_eq!(key(&mut s, "KeyC", "c", mods::CTRL), b"\x1b[99;5u");
+    assert_eq!(key(&mut s, "Semicolon", ":", mods::ALT | mods::SHIFT), b"\x1b[59:58;4u");
+
+    // Pop Kitty flags and check modifyOtherKeys state 2 (CSI > 4 ; 2 m, used by vim).
+    program(&mut s, b"\x1b[<u\x1b[>4;2m");
+    assert_eq!(key(&mut s, "Semicolon", ":", mods::SHIFT), b":");
+    assert_eq!(key(&mut s, "Slash", "?", mods::SHIFT), b"?");
+    assert_eq!(key(&mut s, "Digit1", "!", mods::SHIFT), b"!");
+}
+
+#[test]
 fn the_soft_keyboard_types_text_through_the_same_keys() {
     let mut s = session(true);
     s.text("ls -la ~/x|y", Instant::now());

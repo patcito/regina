@@ -480,3 +480,62 @@ fn behind_a_full_screen_app_the_screens_copy_leaves_the_history_out() {
     assert_eq!(a.screen_rows(), full.screen_rows());
     assert!(!a.plain_text().contains("line 100\n"), "no history in a paint without history");
 }
+
+#[test]
+fn shifted_printable_keys_send_literal_text_in_kitty_disambiguate_and_full_csi_u_in_report_all() {
+    // GhosttyKey values: Digit1=7, KeyA=20, KeyC=22, Semicolon=49, Slash=50, Enter=58, Space=63.
+    const SHIFT: u16 = 1;
+    const CTRL: u16 = 2;
+    const ALT: u16 = 4;
+
+    let mut t = Terminal::new(80, 24, 0);
+
+    // Flags = 0 (legacy / bash)
+    assert_eq!(t.encode_key(49, SHIFT, ":", ';' as u32), b":");
+    assert_eq!(t.encode_key(50, SHIFT, "?", '/' as u32), b"?");
+    assert_eq!(t.encode_key(7, SHIFT, "!", '1' as u32), b"!");
+    assert_eq!(t.encode_key(20, SHIFT, "A", 'a' as u32), b"A");
+    assert_eq!(t.encode_key(22, CTRL, "", 'c' as u32), b"\x03");
+    assert_eq!(t.encode_key(49, ALT | SHIFT, ":", ';' as u32), b"\x1b:");
+
+    // Flags = 1 (disambiguate — vi / vim / nvim)
+    t.write(b"\x1b[>1u");
+    assert_eq!(t.encode_key(49, SHIFT, ":", ';' as u32), b":");
+    assert_eq!(t.encode_key(50, SHIFT, "?", '/' as u32), b"?");
+    assert_eq!(t.encode_key(7, SHIFT, "!", '1' as u32), b"!");
+    assert_eq!(t.encode_key(20, SHIFT, "A", 'a' as u32), b"A");
+    // Non-US layout where shifted char matches its US unshifted codepoint (e.g. German Shift+7 -> '/').
+    assert_eq!(t.encode_key(50, SHIFT, "/", '/' as u32), b"/");
+    // Non-printable / space keys with Shift remain disambiguated.
+    assert_eq!(t.encode_key(58, SHIFT, "", 0), b"\x1b[13;2u");
+    assert_eq!(t.encode_key(63, SHIFT, " ", ' ' as u32), b"\x1b[32;2u");
+    assert_eq!(t.encode_key(22, CTRL, "", 'c' as u32), b"\x1b[99;5u");
+    assert_eq!(t.encode_key(49, ALT | SHIFT, ":", ';' as u32), b"\x1b[59;4u");
+
+    // Flags = 5 (disambiguate + report_alternates)
+    t.write(b"\x1b[=5u");
+    assert_eq!(t.encode_key(49, SHIFT, ":", ';' as u32), b":");
+    assert_eq!(t.encode_key(50, SHIFT, "?", '/' as u32), b"?");
+    assert_eq!(t.encode_key(7, SHIFT, "!", '1' as u32), b"!");
+    assert_eq!(t.encode_key(20, SHIFT, "A", 'a' as u32), b"A");
+    assert_eq!(t.encode_key(22, CTRL, "", 'c' as u32), b"\x1b[99;5u");
+    assert_eq!(t.encode_key(49, ALT | SHIFT, ":", ';' as u32), b"\x1b[59:58;4u");
+
+    // Flags = 8 (report_all_keys_as_escape_codes)
+    t.write(b"\x1b[=8u");
+    assert_eq!(t.encode_key(49, SHIFT, ":", ';' as u32), b"\x1b[59;2u");
+    assert_eq!(t.encode_key(50, SHIFT, "?", '/' as u32), b"\x1b[47;2u");
+    assert_eq!(t.encode_key(7, SHIFT, "!", '1' as u32), b"\x1b[49;2u");
+    assert_eq!(t.encode_key(20, SHIFT, "A", 'a' as u32), b"\x1b[97;2u");
+    assert_eq!(t.encode_key(22, CTRL, "", 'c' as u32), b"\x1b[99;5u");
+    assert_eq!(t.encode_key(49, ALT | SHIFT, ":", ';' as u32), b"\x1b[59;4u");
+
+    // Flags = 31 (all Kitty flags: disambiguate + events + alternates + report_all + associated_text)
+    t.write(b"\x1b[=31u");
+    assert_eq!(t.encode_key(49, SHIFT, ":", ';' as u32), b"\x1b[59:58;2;58u");
+    assert_eq!(t.encode_key(50, SHIFT, "?", '/' as u32), b"\x1b[47:63;2;63u");
+    assert_eq!(t.encode_key(7, SHIFT, "!", '1' as u32), b"\x1b[49:33;2;33u");
+    assert_eq!(t.encode_key(20, SHIFT, "A", 'a' as u32), b"\x1b[97:65;2;65u");
+    assert_eq!(t.encode_key(22, CTRL, "", 'c' as u32), b"\x1b[99;5u");
+    assert_eq!(t.encode_key(49, ALT | SHIFT, ":", ';' as u32), b"\x1b[59:58;4u");
+}
