@@ -287,17 +287,76 @@ fn full_4mib_raw_ring_first_paint_fits_within_max_pending_and_utf8_boundary() {
         paint.len(),
         wire::MAX_PENDING
     );
-    assert!(paint.windows(2).any(|w| w == b"\x1bc"), "trimmed paint must include RIS reset");
-    // Locate the end of the `\x1b[?9001l` prefix and verify the sliced raw payload is valid UTF-8.
-    let marker = b"\x1b[?9001l";
-    let pos = paint.windows(marker.len()).position(|w| w == marker).expect("win32 mode prefix");
-    let raw_tail = &paint[pos + marker.len()..];
-    assert!(!raw_tail.is_empty());
-    assert!(std::str::from_utf8(raw_tail).is_ok(), "trimmed raw tail must start on a valid UTF-8 boundary");
+    // A ring this large is painted from its materialized screen, not replayed:
+    // a screenful, not megabytes, and never a slice that starts mid-character.
+    assert!(paint.len() < 64 * 1024, "a full ring paints its screen: {} bytes", paint.len());
+    assert!(String::from_utf8_lossy(&paint).contains("€€€€"), "the screen's text is in the paint");
+    assert!(std::str::from_utf8(&paint[1..]).is_ok(), "the paint is whole UTF-8");
 
     let mut out = wire::Outbox::default();
     out.open(1);
     assert!(out.data(1, &paint), "Outbox::data must accept a full-ring first paint without dropping it");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_raw_terminal_past_its_ring_or_asked_for_the_cursor_keeps_an_exact_screen() {
+    let root = crate::test_tmp().join(format!("hc-raw-exact-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let (holder_tx, holder_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let new_raw = |st: &mut crate::runtime::State| {
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("test-holder".into());
+        st.screens.insert_raw(id, crate::runtime::RawRing::new(4096, 80, 24, "test".into(), 1 << 20), None);
+        id
+    };
+    let (tui, cpr) = {
+        let mut st = core.lock();
+        st.holders.push(crate::runtime::Link::for_test("test-holder", holder_tx));
+        (new_raw(&mut st), new_raw(&mut st))
+    };
+
+    // A full-screen app with modes, then more output than the ring holds.
+    core.output(&mut core.lock(), tui, b"\x1b[?1049h\x1b[?1h\x1b[?1000h\x1b[2J\x1b[HHEADER \xe4\xb8\xad\xe6\x96\x87");
+    assert!(core.lock().screens.is_raw(tui), "small output stays a raw ring");
+    for n in 0..400 {
+        core.output(&mut core.lock(), tui, format!("\x1b[5;1Hcounter {n:08}").as_bytes());
+    }
+    {
+        let st = core.lock();
+        assert!(!st.screens.is_raw(tui), "a ring that would evict becomes a live screen");
+        let text = st.screens.get(&tui).unwrap().plain_text();
+        assert!(text.contains("HEADER 中文") && text.contains("counter 00000399"), "{text:?}");
+        let paint = first_paint(&st, tui, 0);
+        let paint = String::from_utf8_lossy(&paint);
+        assert!(paint.contains("\x1b[?1049h") && paint.contains("\x1b[?1h") && paint.contains("\x1b[?1000h"), "{paint:?}");
+        assert!(paint.contains("HEADER"), "{paint:?}");
+    }
+
+    // A cursor position request is answered where the cursor is, not 1;1.
+    let _ = std::iter::from_fn(|| holder_rx.try_recv().ok()).count();
+    core.output(&mut core.lock(), cpr, b"a\r\nb\r\nc\r\nd\r\n      \x1b[6n");
+    let replies: Vec<u8> = std::iter::from_fn(|| holder_rx.try_recv().ok())
+        .filter(|f| f.first() == Some(&crate::holder_proto::INPUT))
+        .flatten()
+        .collect();
+    assert!(replies.windows(6).any(|w| w == b"\x1b[5;7R"), "{:?}", String::from_utf8_lossy(&replies));
+    assert!(!replies.windows(6).any(|w| w == b"\x1b[1;1R"), "{:?}", String::from_utf8_lossy(&replies));
 
     drop(core);
     let _ = std::fs::remove_dir_all(root);

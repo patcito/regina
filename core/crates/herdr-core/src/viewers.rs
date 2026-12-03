@@ -351,23 +351,29 @@ impl Core {
             dec_2031,
             win32_input: win32_current,
         };
-        let scan = relay.feed_raw(bytes, &ctx);
+        let mut scan = relay.feed_raw(bytes, &ctx);
         let win32_input = relay.win32_input.take();
-        let full_screen = {
+        {
             let Some(raw) = screens.raw_mut(&id) else { return };
-            raw.push(&scan.out);
             if let Some(v) = scan.alt_screen { raw.alt_screen = v; }
             if let Some(v) = scan.dec_1004 { raw.dec_1004 = v; }
             if let Some(v) = scan.dec_2004 { raw.dec_2004 = v; }
             if let Some(v) = scan.dec_2026 { raw.dec_2026 = v; }
             if let Some(v) = scan.dec_2031 { raw.dec_2031 = v; }
-            raw.alt_screen
-        };
+        }
+        // A ring about to evict, or a cursor query, makes this a live screen from here on.
+        let cursor_replies = screens.push_raw(id, &scan.out, scan.cursor_query).unwrap_or_default();
+        let full_screen = screens.alt_screen(id);
+        // The screen answered the cursor query: like a live screen's answers, viewers don't get it.
+        if scan.cursor_query {
+            scan.out = without_cursor_queries(&scan.out);
+        }
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(scan.out.clone()).is_ok());
         }
         relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
-        let (replies, wait) = relay.take_raw_replies(answering(viewers.get(&id)));
+        let (mut replies, wait) = relay.take_raw_replies(answering(viewers.get(&id)));
+        replies.extend_from_slice(&cursor_replies);
         let replies = ordered_replies(gates.entry(id).or_default(), &replies);
         if let Some(link) = holder {
             link.input(id, &replies);
@@ -952,15 +958,25 @@ pub(crate) fn screen_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
     paint
 }
 
+/// The largest raw ring a first paint replays as it is (one credit window).
+const RAW_PAINT_MAX: usize = regina_wire::frame::WINDOW;
+
 fn first_paint_with_reset(st: &State, id: u32, history: usize, reset: bool) -> Vec<u8> {
     #[cfg(test)]
     tests::PAINTS.with(|n| n.set(n.get() + 1));
-    if let Some(raw) = st.screens.raw(&id) {
+    // A raw ring is replayed to the viewer only whole and small: a tail cut at
+    // a line (or an evicted prefix) loses the modes, the alternate screen and
+    // the rows set before it, and a large ring costs far more than the screen.
+    // Those get the screen's own paint, materialized from the ring, as before.
+    let raw_replay = st.screens.raw(&id).and_then(|raw| {
         let (bytes, trimmed) = if history > 0 && !raw.alt_screen {
             raw.tail_lines(history.saturating_add(raw.size().1 as usize))
         } else {
             (raw.all_bytes(), false)
         };
+        (!trimmed && raw.base_offset() == 0 && bytes.len() <= RAW_PAINT_MAX).then_some((raw, bytes, trimmed))
+    });
+    if let Some((raw, bytes, trimmed)) = raw_replay {
         // Emit mode/status prefix BEFORE the raw ring bytes so any unfinished
         // escape/APC sequence at the tail of the ring remains open for live bytes.
         // When resetting a dirty/stalled viewer, send CAN + ST (`\x18\x1b\\`) before
@@ -1009,6 +1025,23 @@ fn first_paint_with_reset(st: &State, id: u32, history: usize, reset: bool) -> V
         paint.extend(continuation);
     }
     paint
+}
+
+/// Output without its cursor position requests (`CSI 6n`, `CSI ?6n`), which
+/// the core answered: a viewer answering too would type a second report.
+fn without_cursor_queries(out: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(out.len());
+    let mut i = 0;
+    while i < out.len() {
+        let rest = &out[i..];
+        if let Some(n) = [&b"\x1b[6n"[..], &b"\x1b[?6n"[..]].iter().find(|q| rest.starts_with(q)).map(|q| q.len()) {
+            i += n;
+            continue;
+        }
+        kept.push(out[i]);
+        i += 1;
+    }
+    kept
 }
 
 /// If a truncated raw buffer begins inside an evicted string sequence
