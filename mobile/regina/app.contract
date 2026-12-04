@@ -784,7 +784,7 @@ component Regina
   state scanPayload = ""
   state pasteLink = ""
   state toast = ""
-  // Find in the terminal (desktop): the query is the terminal session's own (data/src/terminal.rs); these
+  // Find in the terminal (desktop and phone): the query is the terminal session's own (data/src/terminal.rs); these
   // are the bar's draft of it while it is edited.
   state findQuery = ""
   state findCase = false
@@ -2480,7 +2480,7 @@ component Regina
     let link = match paneSent { case some(r) => r.open, case none => "" }
     if link != ""
       openURL(link)
-  // ---- find in the terminal (desktop): the bar over the focused pane ----
+  // ---- find in the terminal: the bar over the focused pane (the phone: over its one terminal) ----
   // The query and flags stay with each terminal's session; opening the bar loads them back into the draft.
   action openFind
     findQuery = tf.findText
@@ -2510,7 +2510,9 @@ component Regina
   action closeFind
     findWant = 0
     send termSent = terminalMessage(termKey, "find-close")
-    focus("term-input")
+    // A desktop's keys go back to the terminal; a phone keeps its soft keyboard down (its key button brings it up).
+    if desktop
+      focus("term-input")
   action findKey(k: string, e: KeyboardEvent)
     if not e.isComposing
       if k == "Enter"
@@ -3161,8 +3163,8 @@ component Regina
                   button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="2px 8px" height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
                     image "symbol:icon.chevron-down" color="-exact-secondary-label"
                     text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color="-exact-secondary-label"
-            // Find in the terminal (desktop): over the focused pane, its matches drawn by the terminal itself.
-            if desktop and tf.findOpen
+            // Find in the terminal: over the focused pane (on the phone, its one terminal), its matches drawn by the terminal itself.
+            if tf.findOpen
               row gap=6 align-items="center" padding="4px 12px 8px" role="search" aria-label="Find in terminal" testId="find-bar"
                 input id="find-input" type="search" value=findQuery input=findEdited key=findKey placeholder="Find in terminal" aria-label="Find in terminal" flex=1 min-width=0 max-width=420 testId="find-input"
                 text (tf.findError != "" ? "Invalid pattern" : (findQuery == "" ? "" : (tf.findTotal == 0 ? "No matches" : `${tf.findIndex} of ${tf.findTotal}`))) role="status" font="-exact-footnote" color="-exact-secondary-label" flex-shrink=0 testId="find-count"
@@ -4374,6 +4376,11 @@ component Regina
         button press=copyScreen popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-copy"
           image "symbol:copy"
           text "Copy All"
+        // Find in the terminal and its scrollback (the desktop's Ctrl+Shift+F; a long press's menu has it too).
+        if not desktop
+          button press=runCommand("terminal.search", "") popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-find"
+            image "symbol:search"
+            text "Find…"
         button press=shareScreen popovertarget="terminal-menu" popovertargetaction="hide" testId="tmenu-share"
           image "symbol:share"
           text "Share"

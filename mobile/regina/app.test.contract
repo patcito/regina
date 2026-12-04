@@ -2794,3 +2794,37 @@ test "the phone's tab bar shows each tab's status, as the desktop strip does"
   expect tree missing "tab-status-demostudio~3-idle"
   expect tree missing "tab-strip"
 
+test "the phone finds in the terminal from its menu: the bar counts, steps and closes"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "find-bar"
+  tap "terminal-more"
+  tap "tmenu-find"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "find-bar"
+  type "find-input" "PAYMENT"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "1 of 3"
+  tap "find-next"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "2 of 3"
+  tap "find-close"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "find-bar"
+
