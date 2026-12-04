@@ -15,6 +15,7 @@ pub mod keyedit;
 pub mod settings_file;
 pub mod control;
 pub mod core;
+pub mod diag;
 pub mod floats;
 pub mod fonts;
 pub mod keys;

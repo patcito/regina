@@ -17,6 +17,7 @@
 mod client;
 mod conn;
 pub mod exec;
+pub mod logcat;
 mod model;
 pub mod pairing;
 pub mod port;

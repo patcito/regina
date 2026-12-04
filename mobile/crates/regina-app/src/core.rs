@@ -1177,6 +1177,7 @@ impl AppCore {
             return Err("That host is no longer paired.".into());
         };
         let removed = self.hosts.remove(at);
+        crate::diag::line(&format!("app: removing host {id} ({}, {})", removed.name, removed.endpoint()));
         // The core on this computer is added back by the launch code whenever
         // it answers on its socket: a person who removed it must not see it
         // return on the next launch, so the removal is kept with the hosts.
@@ -1207,6 +1208,7 @@ impl AppCore {
     }
 
     pub fn connect(&mut self, id: &str) {
+        crate::diag::line(&format!("app: connect {id} (state {:?})", self.backend().state(id)));
         self.held.remove(id);
         self.dropped.remove(id);
         self.dialled.insert(id.to_string());
@@ -1794,7 +1796,9 @@ impl AppCore {
 
     fn log(&mut self, line: impl Into<String>) {
         let secs = (self.now / 1000.0).floor();
-        self.logs.push_back(format!("[{:>6.0}s] {}", secs, line.into()));
+        let line = line.into();
+        crate::diag::line(&format!("app: {line}"));
+        self.logs.push_back(format!("[{:>6.0}s] {}", secs, line));
         while self.logs.len() > LOG_LINES {
             self.logs.pop_front();
         }

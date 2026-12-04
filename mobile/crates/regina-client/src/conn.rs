@@ -170,6 +170,7 @@ async fn handshake(
     first.extend_from_slice(format!("{req}\n").as_bytes());
     writer.write_all(&first).await.map_err(lost)?;
     writer.flush().await.map_err(lost)?;
+    crate::logcat::info(&format!("hello sent to {addr} over {}", transport_name(transport)));
     let read = async {
         let mut rest: Vec<u8> = Vec::new();
         let mut noise = 0usize;
@@ -209,6 +210,13 @@ async fn handshake(
         ));
     }
     let result = reply["result"].clone();
+    crate::logcat::info(&format!(
+        "hello reply from {addr}: version {:?}, framed {}, generation {:?}, features {:?}",
+        result["version"].as_str().unwrap_or_default(),
+        result["framed"],
+        result["generation"].as_u64(),
+        result["features"],
+    ));
     if result["framed"] != true {
         return Err(Error::new(ErrorKind::Incompatible, "the core did not switch to framed mode"));
     }
@@ -281,6 +289,7 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
     let connecting = endpoint
         .connect(remote, regina_wire::SERVER_NAME)
         .map_err(|e| Error::new(ErrorKind::Unreachable, format!("QUIC connect to {addr}: {e}")))?;
+    let began = std::time::Instant::now();
     let connection = match tokio::time::timeout(d.timeout, connecting).await {
         Err(_) => {
             return Err(Error::new(ErrorKind::Timeout, format!("QUIC handshake with {addr} timed out")));
@@ -288,6 +297,7 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
         Ok(Err(e)) => return Err(handshake_error(Transport::Quic, &addr, e)),
         Ok(Ok(c)) => c,
     };
+    crate::logcat::info(&format!("QUIC handshake with {addr} done in {} ms", began.elapsed().as_millis()));
     let (send, recv) = connection
         .open_bi()
         .await
@@ -345,6 +355,7 @@ async fn dial_tcp(d: &One<'_>) -> Result<Link, Error> {
         Ok(Err(e)) => return Err(handshake_error(Transport::TcpTls, &addr, e)),
         Ok(Ok(s)) => s,
     };
+    crate::logcat::info(&format!("TLS handshake with {addr} done"));
     if stream.get_ref().1.alpn_protocol() != Some(regina_wire::ALPN) {
         return Err(Error::new(ErrorKind::Incompatible, format!("{addr} does not speak regina/1")));
     }

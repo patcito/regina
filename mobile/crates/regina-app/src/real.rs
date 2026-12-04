@@ -355,7 +355,20 @@ struct Link {
     machines: BTreeMap<String, LayoutSync>,
     /// A failed edit, until it was shown.
     layout_problem: String,
+    /// What the connection was dialled with, to dial it afresh when it stalls.
+    dialled: ClientHost,
+    /// The client's state as last read and since when (app clock, ms): a
+    /// dial that stays in it past [`CONNECT_STALL_MS`] has stalled.
+    since: Option<(PortState, f64)>,
+    /// Stalled dials replaced in a row; the state says so until one connects.
+    stalls: u32,
 }
+
+/// How long a connection may sit dialling without its state moving before it is
+/// hung up and dialled afresh. regina-client bounds every attempt itself (its
+/// slowest plan, about 40 s with ssh), so this only fires when the client stopped
+/// moving: what a restart of the app used to be the only way out of.
+pub const CONNECT_STALL_MS: f64 = 60_000.0;
 
 pub struct RealBackend<C: ClientPort> {
     client: C,
@@ -560,8 +573,15 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             ssh_via: host.ssh_via,
             ssh_session: (!host.ssh_session.is_empty()).then(|| host.ssh_session.clone()),
         };
+        crate::diag::line(&format!(
+            "host {}: dial {} (quic {:?}, tcp {:?})",
+            host.id, host.name, client_host.quic_candidates, client_host.tcp_candidates
+        ));
         let conn = self.client.dial(&client_host);
         let link = Link {
+            dialled: client_host,
+            since: None,
+            stalls: 0,
             conn: Some(conn),
             state: ConnectionState::Connecting,
             statuses: BTreeMap::new(),
@@ -580,7 +600,10 @@ impl<C: ClientPort> Backend for RealBackend<C> {
 
     fn disconnect(&mut self, host: &str) {
         if let Some(l) = self.links.get_mut(host) {
+            l.since = None;
+            l.stalls = 0;
             if let Some(conn) = l.conn.take() {
+                crate::diag::line(&format!("host {host}: hang up"));
                 self.client.hang_up(conn);
             }
             l.attached.clear();
@@ -925,7 +948,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         None
     }
 
-    fn poll(&mut self, _now_ms: f64) -> Vec<BackendEvent> {
+    fn poll(&mut self, now_ms: f64) -> Vec<BackendEvent> {
         for (conn, event) in self.client.take() {
             let Some(host) = self.host_of(conn) else { continue };
             match event {
@@ -1069,8 +1092,41 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         // What the lists show: each connection's state, its statuses
         // (notifications) and terminals that appeared or went away.
         for (host, link) in self.links.iter_mut() {
-            let Some(conn) = link.conn else { continue };
-            let port = self.client.state(conn);
+            let Some(mut conn) = link.conn else { continue };
+            let mut port = self.client.state(conn);
+            // A dial whose state has not moved for CONNECT_STALL_MS: hang it up and
+            // dial afresh (a new client, a new thread), saying why.
+            let dialling = matches!(port, PortState::Idle | PortState::Connecting { .. });
+            match &link.since {
+                Some((seen, at)) if *seen == port => {
+                    if dialling && now_ms.is_finite() && now_ms - at >= CONNECT_STALL_MS {
+                        link.stalls += 1;
+                        link.last_error = format!(
+                            "{} did not answer in {} s and the attempt stopped moving: dialling again",
+                            link.dialled.name,
+                            (CONNECT_STALL_MS / 1000.0) as u64
+                        );
+                        crate::diag::line(&format!(
+                            "host {host}: connection {conn} stalled in {port:?} for {} ms: hung up, dialling afresh (stall {})",
+                            now_ms - at,
+                            link.stalls
+                        ));
+                        self.events.push(BackendEvent::Log { host: host.clone(), line: link.last_error.clone() });
+                        self.client.hang_up(conn);
+                        conn = self.client.dial(&link.dialled);
+                        link.conn = Some(conn);
+                        link.attached.clear();
+                        link.pending.clear();
+                        link.last_logged = None;
+                        port = self.client.state(conn);
+                        link.since = Some((port.clone(), now_ms));
+                    }
+                }
+                _ => link.since = Some((port.clone(), now_ms)),
+            }
+            if matches!(port, PortState::Connected { .. }) {
+                link.stalls = 0;
+            }
             match &port {
                 PortState::Failed { message } | PortState::Backoff { message, .. } => link.last_error = message.clone(),
                 PortState::Connected { fallback_reason, .. } if !fallback_reason.is_empty() => {
@@ -1080,10 +1136,14 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             }
             let state = match map_state(&port) {
                 // A connection object exists and is dialling: not offline yet.
+                ConnectionState::Disconnected | ConnectionState::Connecting if link.stalls > 0 => {
+                    ConnectionState::Reconnecting { attempt: link.stalls + 1, reason: link.last_error.clone() }
+                }
                 ConnectionState::Disconnected if link.conn.is_some() => ConnectionState::Connecting,
                 s => s,
             };
             if state != link.state {
+                crate::diag::line(&format!("host {host}: {:?} -> {:?} (connection {conn})", link.state, state));
                 if state.is_connected() && !link.state.is_connected() {
                     link.layout.reconnected();
                     // The machines' documents are read again too.
@@ -1519,6 +1579,48 @@ mod tests {
         assert_eq!(sp1.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["box/t9"]);
     }
 
+
+    /// A dial whose client stops moving (Connecting for ever: a client thread that
+    /// died or never got going) is hung up and dialled afresh after
+    /// CONNECT_STALL_MS, and the host says why instead of "Connecting…" for ever.
+    #[test]
+    fn a_dial_that_stops_moving_is_dialled_afresh_and_says_why() {
+        let client = FakeClient::default();
+        let shared = client.0.clone();
+        let mut b = RealBackend::new(client);
+        b.connect(&host(), 0.0);
+        shared.borrow_mut().state = Some(PortState::Connecting { attempt: 1, transport: Transport::Quic });
+        b.poll(1_000.0);
+        assert_eq!(b.state("h1"), ConnectionState::Connecting);
+        // Still moving within the bound: nothing happens.
+        b.poll(1_000.0 + CONNECT_STALL_MS - 1.0);
+        assert!(shared.borrow().hung_up.is_empty());
+        assert_eq!(shared.borrow().dialled.len(), 1);
+        // Past it: the stuck connection goes, a new one is dialled with the same host.
+        shared.borrow_mut().conn = 2;
+        let events = b.poll(1_000.0 + CONNECT_STALL_MS);
+        assert_eq!(shared.borrow().hung_up, vec![1]);
+        assert_eq!(shared.borrow().dialled.len(), 2);
+        assert_eq!(shared.borrow().dialled[1], shared.borrow().dialled[0]);
+        let state = b.state("h1");
+        assert!(
+            matches!(&state, ConnectionState::Reconnecting { attempt: 2, reason } if reason.contains("did not answer")),
+            "{state:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::Log { line, .. } if line.contains("did not answer"))));
+        // The new one connects: the host is online and the count starts over.
+        shared.borrow_mut().state = Some(connected(&[]));
+        b.poll(1_000.0 + CONNECT_STALL_MS + 10.0);
+        assert!(b.state("h1").is_connected());
+        // A client that keeps moving (attempts, backoffs) is never replaced.
+        shared.borrow_mut().state = Some(PortState::Backoff { attempt: 1, retry_in_ms: 500, message: "x".into() });
+        b.poll(200_000.0);
+        shared.borrow_mut().state = Some(PortState::Connecting { attempt: 2, transport: Transport::Quic });
+        b.poll(200_000.0 + CONNECT_STALL_MS - 1.0);
+        shared.borrow_mut().state = Some(PortState::Backoff { attempt: 2, retry_in_ms: 500, message: "x".into() });
+        b.poll(200_000.0 + 2.0 * CONNECT_STALL_MS - 2.0);
+        assert_eq!(shared.borrow().hung_up, vec![1]);
+    }
 
     #[test]
     fn a_dial_becomes_state_lists_and_numbered_replies() {

@@ -28,6 +28,40 @@ fn main() {
     if let Some(v) = version {
         println!("cargo:rustc-env=REGINA_APP_VERSION={v}");
     }
+    git_sha();
+}
+
+/// The commit the app is built from, as `REGINA_GIT_SHA` (the device log's
+/// first line names it). A `REGINA_GIT_SHA` in the environment wins; a build
+/// outside a git checkout bakes nothing (the line says `unknown`).
+fn git_sha() {
+    println!("cargo:rerun-if-env-changed=REGINA_GIT_SHA");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let sha = std::env::var("REGINA_GIT_SHA").ok().filter(|s| !s.trim().is_empty()).or_else(|| {
+        let sha = git(&["rev-parse", "--short=10", "HEAD"])?;
+        let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+        Some(if dirty { format!("{sha}-dirty") } else { sha })
+    });
+    // A new commit moves HEAD or the branch it names: build again then.
+    for path in ["HEAD", "packed-refs"] {
+        if let Some(p) = git(&["rev-parse", "--git-path", path]) {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+    if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|r| git(&["rev-parse", "--git-path", &r])) {
+        println!("cargo:rerun-if-changed={r}");
+    }
+    if let Some(sha) = sha {
+        println!("cargo:rustc-env=REGINA_GIT_SHA={sha}");
+    }
 }
 
 /// The first `version = "x"` of a Cargo.toml (its `[package]` one comes first).

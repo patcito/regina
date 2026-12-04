@@ -842,6 +842,16 @@ the grid and tell the core.
   herdr-core"), the address that worked last is remembered with the host, and
   Settings › Developer's connection log says which address was tried, how
   long it took, why it failed and which one won.
+- **A dial never stays "Connecting…".** Every attempt has a bound of its own
+  (its slowest plan plus the lookups); a panic on the network thread fails
+  the connection with its reason instead of ending the thread in silence; and
+  a dial whose state does not move for 60 s is hung up and dialled afresh,
+  the host saying why (`Reconnecting (attempt 2): … did not answer in 60 s`).
+  The same lines go to the device log: `adb logcat -s regina` shows the app's
+  start (version, git sha), pairing, each host's dial plan, every address
+  tried with its transport, time and error, the handshake phases (QUIC/TLS,
+  hello sent, hello reply, first frame, subscription), each state change and
+  each teardown, numbered per connection. Never a token or a pairing link.
 - **What a host looks like when it is away.** A connection that dropped (a
   lost network, a core restart) keeps the terminal screen's last row and
   canvas, with the reason ("Disconnected: showing the last screen." while it
