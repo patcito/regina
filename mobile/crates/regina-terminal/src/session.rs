@@ -616,6 +616,22 @@ impl<L: Link> TerminalSession<L> {
         if showing { self.bump() } else { Changed::default() }
     }
 
+    /// A key the page's `keydown` handlers heard (the input field, the app's key
+    /// capture): each carries the modifiers held with it, and no release ever
+    /// follows. A modifier's own press is therefore not a key here: taken by
+    /// [`Self::key`] it would latch that modifier in the session for good, and
+    /// every key after it would be a chord. That happened on Linux, where winit
+    /// names the Super key `Super` (and a Compose key on Right Alt or Right Ctrl
+    /// `Compose`), names the page let through: one tap of Super and Backspace
+    /// went out as Super+Backspace (`CSI 127;9u`, delete-to-line-start in a
+    /// program using the Kitty protocol) and letters as `CSI 107;9u` or nothing.
+    pub fn page_key(&mut self, code: &str, key: &str, mods: u16, now: Instant) -> Changed {
+        if keys::modifier_bit(code).is_some() {
+            return Changed::default();
+        }
+        self.key(code, key, mods, KeyAction::Down, now)
+    }
+
     /// A key by `KeyboardEvent.code` (hardware keyboard, accessory bar) or,
     /// without a code, by `KeyboardEvent.key` (a soft keyboard's named keys).
     /// `mods` are the [`msg::mods`] bits held; the accessory bar's sticky

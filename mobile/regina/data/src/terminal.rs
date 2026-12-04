@@ -865,13 +865,15 @@ pub fn modifier(key: &str, name: &str, lock: bool) -> Result<View, String> {
 }
 
 /// A key the input field heard (a hardware keyboard, or a soft keyboard's
-/// named key): by `KeyboardEvent.code` and `.key`, with its modifiers.
+/// named key): by `KeyboardEvent.code` and `.key`, with its modifiers. Only
+/// keydowns come here, so a modifier's own press latches nothing
+/// (`TerminalSession::page_key`).
 pub fn key(key: &str, code: &str, name: &str, mods: u16) -> Result<View, String> {
     if let Some(a) = chord(code, mods, &|| selecting(key)) {
         return act(key, a);
     }
     with(key, |s, now| {
-        s.key(code, name, mods, regina_terminal::regina_frame::msg::KeyAction::Down, now);
+        s.page_key(code, name, mods, now);
     })
     .map(|(_, v)| v)
 }
@@ -1089,6 +1091,45 @@ mod tests {
         assert!(message(key, "garbage").is_err());
         let (_, open) = message(key, "open https%3A%2F%2Fexample.com").unwrap();
         assert_eq!(open.as_deref(), Some("https://example.com"));
+        detach(key);
+    }
+
+    /// The Linux host names the Super key `Super` on `MetaLeft` (winit), and the page sends that
+    /// keydown on; no keyup ever follows. It must not hold Super for every later key: Pat's
+    /// Backspace went out as Super+Backspace, Enter as Super+Enter and his letters as nothing.
+    #[test]
+    fn a_super_press_from_the_field_does_not_hold_super_for_later_keys() {
+        use regina_terminal::regina_frame::msg::mods::SUPER;
+        /// A modern core's link that keeps what the program was sent.
+        struct Wire(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl Link for Wire {
+            fn supports_echo(&self) -> bool {
+                true
+            }
+            fn send_input(&mut self, bytes: &[u8]) -> Result<u64, LinkDown> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(1)
+            }
+            fn send_automatic(&mut self, _bytes: &[u8]) {}
+            fn resize(&mut self, _cols: u16, _rows: u16) {}
+            fn focus(&mut self, _focused: bool) {}
+        }
+        let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let key = "test-super-latch";
+        frame(key).unwrap();
+        attach(key, 20, 5, Box::new(Wire(sent.clone()))).unwrap();
+        // A program in the Kitty keyboard protocol (Claude Code), and one in the legacy one.
+        for (push, want) in [(&b"\x1b[>1u"[..], &b"kc\x7f\r"[..]), (b"\x1b[<u", b"kc\x7f\r")] {
+            ingest(key, StreamEvent::Data(push.to_vec()));
+            sent.lock().unwrap().clear();
+            self::key(key, "MetaLeft", "Super", SUPER).unwrap();
+            self::key(key, "AltRight", "Compose", 0).unwrap();
+            self::key(key, "KeyK", "k", 0).unwrap();
+            self::key(key, "KeyC", "c", 0).unwrap();
+            self::key(key, "Backspace", "Backspace", 0).unwrap();
+            self::key(key, "Enter", "Enter", 0).unwrap();
+            assert_eq!(String::from_utf8_lossy(&sent.lock().unwrap()), String::from_utf8_lossy(want), "after {push:?}");
+        }
         detach(key);
     }
 
