@@ -343,3 +343,92 @@ fn bytes_a_key_binding_sends_reach_the_program_as_they_are() {
     s.send_bytes(b"", Instant::now());
     assert!(s.link().sent.is_empty(), "nothing to send, nothing sent");
 }
+
+/// Keys the page hears (the input field, the app's key capture) come one keydown
+/// at a time with their modifiers on them, and no release follows. On Linux
+/// winit names the Super key `Super` and a Compose key `Compose`, on a
+/// modifier's scancode; one such press must not latch that modifier, or every
+/// key after it is a chord: Backspace went out as Super+Backspace (`CSI 127;9u`,
+/// which a Kitty-protocol program takes as delete-to-line-start) and letters as
+/// `CSI 107;9u` or nothing at all.
+#[test]
+fn a_modifier_press_the_page_heard_latches_nothing() {
+    let presses: &[(&str, &str, u16)] = &[
+        ("MetaLeft", "Super", mods::SUPER),
+        ("MetaRight", "Hyper", mods::SUPER),
+        ("AltRight", "Compose", 0),
+        ("ControlRight", "Compose", 0),
+        ("ControlLeft", "Control", mods::CTRL),
+        ("ShiftLeft", "Shift", mods::SHIFT),
+    ];
+    for kitty in [&b""[..], b"\x1b[>1u", b"\x1b[>31u"] {
+        for &(code, name, m) in presses {
+            let mut s = session(true);
+            program(&mut s, kitty);
+            let now = Instant::now();
+            s.page_key(code, name, m, now);
+            assert_eq!(out(&mut s), b"", "{name} on {code} types nothing (kitty {kitty:?})");
+            let typed = |s: &mut TerminalSession<RecordingLink>, code: &str, key: &str, m: u16| {
+                s.page_key(code, key, m, Instant::now());
+                out(s)
+            };
+            // (code, key, mods, legacy, Kitty disambiguate, Kitty all-keys-as-escapes)
+            let after: &[(&str, &str, u16, &[u8], &[u8], &[u8])] = &[
+                ("Backspace", "Backspace", 0, b"\x7f", b"\x7f", b"\x1b[127u"),
+                ("KeyK", "k", 0, b"k", b"k", b"\x1b[107;;107u"),
+                ("KeyC", "c", 0, b"c", b"c", b"\x1b[99;;99u"),
+                // Enter answered Claude Code's permission prompt with nothing (`CSI 13;9u`).
+                ("Enter", "Enter", 0, b"\r", b"\r", b"\x1b[13u"),
+                ("NumpadEnter", "Enter", 0, b"\r", b"\x1b[57414u", b"\x1b[57414u"),
+                ("Enter", "Enter", mods::SHIFT, b"\x1b[27;2;13~", b"\x1b[13;2u", b"\x1b[13;2u"),
+                ("KeyM", "m", mods::CTRL, b"\r", b"\x1b[109;5u", b"\x1b[109;5u"),
+                // The chord itself still reaches the program: the key carries its modifier.
+                ("KeyC", "c", mods::CTRL, b"\x03", b"\x1b[99;5u", b"\x1b[99;5u"),
+            ];
+            for &(kc, kk, km, legacy, disambiguate, all) in after {
+                let want = match kitty.len() { 0 => legacy, 5 => disambiguate, _ => all };
+                assert_eq!(typed(&mut s, kc, kk, km), want, "{kk} ({kc}, mods {km}) after {name} on {code} (kitty {kitty:?})");
+            }
+        }
+    }
+    // The canvas still tracks a modifier it hears go down and up.
+    let mut s = session(true);
+    s.key("MetaLeft", "Super", 0, KeyAction::Down, Instant::now());
+    s.key("KeyK", "k", 0, KeyAction::Down, Instant::now());
+    assert_eq!(out(&mut s), b"", "Super held on the canvas: Super+k types nothing in legacy mode");
+    s.key("MetaLeft", "Super", 0, KeyAction::Up, Instant::now());
+    assert_eq!(key(&mut s, "KeyK", "k", 0), b"k");
+}
+
+/// Shift with a symbol key types the shifted symbol, as it does a capital, in every
+/// mode a program can ask for, as the page hands keys on (the shifted `key`, Shift
+/// held). On a real keyboard (the Linux host, an evdev keymap) the page gets `?`
+/// for Shift+/; a `/` comes only from an injector whose keymap has one level per key
+/// (wtype's `-M shift`), which the program then gets as it is.
+#[test]
+fn shifted_symbols_from_the_page_type_the_shifted_character() {
+    let keys: &[(&str, char, char)] = &[
+        ("Slash", '/', '?'), ("Semicolon", ';', ':'), ("Digit1", '1', '!'), ("Digit2", '2', '@'),
+        ("Digit3", '3', '#'), ("Digit4", '4', '$'), ("Digit5", '5', '%'), ("Digit6", '6', '^'),
+        ("Digit7", '7', '&'), ("Digit8", '8', '*'), ("Digit9", '9', '('), ("Digit0", '0', ')'),
+        ("Minus", '-', '_'), ("Equal", '=', '+'), ("BracketLeft", '[', '{'), ("BracketRight", ']', '}'),
+        ("Backslash", '\\', '|'), ("Comma", ',', '<'), ("Period", '.', '>'), ("Quote", '\'', '"'),
+        ("Backquote", '`', '~'), ("KeyA", 'a', 'A'),
+    ];
+    for kitty in [&b""[..], b"\x1b[>1u", b"\x1b[>31u"] {
+        let mut s = session(true);
+        program(&mut s, kitty);
+        // After a Super press the page heard, too (it latches nothing).
+        s.page_key("MetaLeft", "Super", mods::SUPER, Instant::now());
+        assert_eq!(out(&mut s), b"");
+        for &(code, base, shifted) in keys {
+            s.page_key(code, &shifted.to_string(), mods::SHIFT, Instant::now());
+            let want = if kitty.len() == 6 {
+                format!("\x1b[{}:{};2;{}u", base.to_ascii_lowercase() as u32, shifted as u32, shifted as u32).into_bytes()
+            } else {
+                shifted.to_string().into_bytes()
+            };
+            assert_eq!(out(&mut s), want, "Shift+{base} (kitty {kitty:?})");
+        }
+    }
+}

@@ -62,7 +62,7 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, search" 0 "test result: ok. 49 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
-  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 11 passed" -- \
+  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
   expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 34 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
