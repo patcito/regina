@@ -971,6 +971,7 @@ test "a click on a sidebar row or a tab gives the keyboard back to the terminal"
   expect focused "terminal-input"
 
 test "returning to a tab by mouse or keyboard, or after a late blur, keeps ordinary typing working and restores focus"
+  size 1100x720
   stored demoMode true
   clock +1000
   clock data
@@ -1019,7 +1020,7 @@ test "returning to a tab by mouse or keyboard, or after a late blur, keeps ordin
   clock +1000
   clock data
   expect focused "terminal-input"
-  tap "terminal-cwd"
+  tap "spaces-title"
   clock settle
   expect state focusId == "none"
   // First ordinary keystroke while focus is gone reaches the terminal and restores focus immediately.
@@ -1034,7 +1035,7 @@ test "returning to a tab by mouse or keyboard, or after a late blur, keeps ordin
   clock data
   expect text "line-demoair~2-3" == "abc"
   // A late blur with no subsequent typing also re-arms focusTerm and restores focus automatically.
-  tap "terminal-cwd"
+  tap "spaces-title"
   clock settle
   expect state focusId == "none"
   clock +1000
@@ -1053,7 +1054,7 @@ test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+
   clock settle
   clock +1000
   clock data
-  expect tree has "tab-bar"
+  expect tree has "tab-strip"
   expect tree has "tab-demostudio~1"
   expect tree has "tab-demostudio~4"
   expect tree missing "tab-demostudio~5"
@@ -1123,7 +1124,11 @@ test "F2 renames the open tab, Shift+F2 its space, and Ctrl+Shift+N makes a spac
   clock settle
   clock +1000
   clock data
+  tap "tabbox-demostudio~1" hover
+  clock +600
+  clock data
   expect text "terminal-workspace" == "shop · Studio"
+  expect text "host-name" == "shop"
   type "terminal-input" key "Control+Shift+N"
   clock settle
   clock +1000
@@ -1703,13 +1708,13 @@ test "a tab rests under the pointer for 400 ms and its picture shows under the t
   clock +1000
   clock data
   expect tree missing "tab-preview"
-  tap "tab-demostudio~3" hover
+  tap "tabbox-demostudio~3" hover
   clock +200
   expect tree missing "tab-preview"
   clock +400
   clock data
   expect tree has "tab-preview"
-  tap "terminal-title" hover
+  tap "tabbox-demostudio~1" hover
   clock settle
   expect tree missing "tab-preview"
 
@@ -1905,8 +1910,12 @@ test "a space is made on one of the host's machines, and its terminal says where
   clock +1000
   clock data
   clock settle
+  // The desktop has no header: where the terminal runs is on its tab's hover card.
+  tap "tabbox-demostudio~106" hover
+  clock +600
+  clock data
   expect text "terminal-workspace" == "Space · studio · Studio"
-  expect tree has "tab-bar"
+  expect tree has "tab-strip"
 
 test "the phone layout has no New Space on Machine"
   stored layout "phone"
@@ -2113,7 +2122,7 @@ test "Ctrl+Shift+B hides the sidebar of the shown layout and a second one brings
   clock settle
   clock +1000
   clock data
-  expect tree has "tab-bar"
+  expect tree has "tab-strip"
   type "app" key "Control+Shift+B"
   clock settle
   clock +1000
@@ -2433,14 +2442,75 @@ test "the desktop sidebar surfaces blocked permission prompts, working activity 
   expect tree has "agent-spin-demostudio~1"
   expect text "agent-detail-demoair~1" == "Translating the pricing page"
 
-test "the desktop quick-switcher filters machines and sessions, navigates with keyboard, switches by shortcut, and restores terminal focus"
+test "the desktop tab strip replaces the header: icon, title, status, close on the open and hovered tab, and +"
   size 1100x720
   stored demoMode true
   clock +1000
   clock data
   clock +1000
   clock data
-  // Trigger shows keyboard shortcut hint and opens the searchable switcher popover.
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  // No header on the desktop: the strip is the top, with Go to..., the tabs, +, the overview and the terminal's menu.
+  expect tree has "tab-strip"
+  expect tree missing "terminal-back"
+  expect tree missing "terminal-cwd"
+  expect tree missing "terminal-title"
+  expect tree has "tab-search"
+  expect tree has "tab-new"
+  expect tree has "tab-overview"
+  expect tree has "terminal-more"
+  // A tab says where its terminal is, with the sidebar's status: Claude works (the spinner), Codex waits for the person.
+  expect text "tab-title-demostudio~1" == "~/code/storefront"
+  expect tree has "tab-status-demostudio~1-running"
+  expect tree has "tab-status-demostudio~2-blocked"
+  expect tree has "agent-spin-demostudio~1"
+  expect tree missing "tab-status-demostudio~3-idle"
+  // The open tab has its close button; another one shows it only under the pointer.
+  expect tree has "tab-close-demostudio~1"
+  expect tree missing "tab-close-demostudio~3"
+  tap "tabbox-demostudio~3" hover
+  clock settle
+  expect tree has "tab-close-demostudio~3"
+  tap "tab-close-demostudio~3"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-demostudio~3"
+  expect state termKey == "demostudio~1"
+  // A click on a tab switches to it, and + makes a new tab that opens at once.
+  tap "tab-demostudio~4"
+  clock settle
+  expect state termKey == "demostudio~4"
+  tap "tab-new"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect state termKey == "demostudio~100"
+  expect tree has "tab-demostudio~100"
+  // Closing the open tab from its button moves to the next one.
+  tap "tab-close-demostudio~100"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-demostudio~100"
+  expect state termKey != "demostudio~100"
+  // The keys still switch tabs.
+  type "terminal-input" key "Alt+1"
+  clock settle
+  expect state termKey == "demostudio~1"
+
+test "Go to... opens from Ctrl+K, the strip's search and the sidebar's head, lists every space's tabs, filters, and goes with the keys or a click"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
   expect text "switcher-shortcut-hint" == "Ctrl+K"
   tap "space-demostudio~storefront"
   clock settle
@@ -2448,38 +2518,48 @@ test "the desktop quick-switcher filters machines and sessions, navigates with k
   clock data
   expect state termKey == "demostudio~1"
   expect state focusId == "term-input"
-  // Open via Ctrl+K from the active terminal.
+  // Ctrl+K from the terminal: a modal dialog with its field focused.
   type "terminal-input" key "Control+k"
   clock settle
+  clock data
   expect state switcherOpen == true
-  expect tree has "quick-switcher"
+  expect tree has "goto-dialog"
+  expect text "goto-title" == "Go to…"
+  expect text "goto-esc" == "Esc"
   expect tree has "switcher-input"
-  expect tree has "switcher-host-demostudio"
-  expect tree has "switcher-host-demoair"
-  expect tree has "switcher-host-demostaging"
-  expect text "switcher-kbd-demostudio~storefront" == "Alt+1"
-  expect text "switcher-kbd-demoair~marketing-site" == "Alt+3"
-  expect tree has "switcher-new-session"
-  expect tree has "switcher-add-host"
-  // ArrowDown moves selection and Escape closes, returning focus to the terminal.
+  // Every space of every host, the active host first, each tab with its status and agent.
+  expect tree has "goto-space-demostudio~storefront"
+  expect tree has "goto-space-demostudio~design-system"
+  expect tree has "goto-space-demoair~marketing-site"
+  expect text "goto-text-demostudio~1" == "1"
+  expect tree has "goto-status-demostudio~1-running"
+  expect tree has "goto-status-demostudio~2-blocked"
+  expect text "goto-agent-demostudio~1" == "Claude Code"
+  expect text "goto-done-demostudio~5" == "finished"
+  expect tree has "goto-status-demostudio~5-done"
+  expect tree missing "goto-agent-demoair~2"
+  // Down moves the highlight, Enter goes there and the terminal takes the keyboard back.
+  expect state switcherSel == 0
   type "switcher-input" key "ArrowDown"
   clock settle
   expect state switcherSel == 1
-  type "switcher-input" key "Escape"
+  type "switcher-input" key "Enter"
   clock settle
   clock +200
   clock settle
   expect state switcherOpen == false
+  expect state termKey == "demostudio~2"
   expect state focusId == "term-input"
-  // Open via host-pill, filter to "mark", renumbered to Alt+1, press Enter to switch across machines.
-  tap "host-pill"
+  // The strip's search opens it too; typing filters by space, and Enter crosses to the other host.
+  tap "tab-search"
   clock settle
+  clock data
   expect state switcherOpen == true
-  type "switcher-input" "mark"
+  type "switcher-input" "marketing"
   clock settle
-  expect tree has "switcher-host-demoair"
-  expect tree missing "switcher-host-demostudio"
-  expect text "switcher-kbd-demoair~marketing-site" == "Alt+1"
+  expect tree missing "goto-space-demostudio~storefront"
+  expect tree has "goto-space-demoair~marketing-site"
+  expect tree has "goto-row-demoair~1"
   type "switcher-input" key "Enter"
   clock settle
   clock +200
@@ -2487,17 +2567,48 @@ test "the desktop quick-switcher filters machines and sessions, navigates with k
   expect state switcherOpen == false
   expect state termKey == "demoair~1"
   expect state focusId == "term-input"
-  // Direct Alt+1 shortcut switches back across machines when switcher is closed.
-  type "terminal-input" key "Alt+1"
-  clock settle
-  expect state termKey == "demoair~1"
-  // Open switcher and jump via Alt+2 to Studio's storefront.
+  // Esc closes without going anywhere.
   type "terminal-input" key "Control+k"
   clock settle
+  clock data
+  expect state switcherOpen == true
+  type "switcher-input" key "Escape"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  expect state termKey == "demoair~1"
+  expect state focusId == "term-input"
+  // "finished" finds the tabs that are done; a click on a row goes there.
+  tap "host-pill"
+  clock settle
+  clock data
+  expect state switcherOpen == true
+  type "switcher-input" "finished"
+  clock settle
+  expect tree has "goto-row-demostudio~5"
+  expect tree missing "goto-row-demostudio~1"
+  tap "goto-row-demostudio~5"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  expect state termKey == "demostudio~5"
+  // Alt+2 in the dialog goes to its second row.
+  type "terminal-input" key "Control+k"
+  clock settle
+  clock data
   type "switcher-input" key "Alt+2"
   clock settle
   clock +200
   clock settle
   expect state switcherOpen == false
-  expect state termKey == "demostudio~1"
-  expect state focusId == "term-input"
+  expect state termKey == "demostudio~2"
+  // Nothing matches: Enter makes a space of that name.
+  type "terminal-input" key "Control+k"
+  clock settle
+  clock data
+  type "switcher-input" "zzqq"
+  clock settle
+  expect tree has "switcher-create"
+  expect tree missing "goto-row-demostudio~1"

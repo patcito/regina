@@ -62,7 +62,7 @@ mod shapes {
 }
 use shapes::{
     About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, Term, TermFrame, Theme,
+    CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
 
@@ -449,6 +449,49 @@ fn ov_tab(t: OverviewTab, theme: &themes::TerminalTheme) -> OvTab {
     }
 }
 
+/// A tab as the tab strip and the Go to... dialog draw it; `active` when it holds the terminal `open` (a key).
+fn tab_item(t: regina_app::core::TabView, open: &str) -> TabItem {
+    TabItem {
+        active: !open.is_empty() && t.terminals.iter().any(|k| k == open),
+        id: t.id,
+        label: t.label,
+        name: t.name,
+        key: t.key,
+        loose: t.loose,
+        pos: t.pos as f64,
+        can_left: t.can_left,
+        can_right: t.can_right,
+        settled: t.settled,
+        blocked: t.blocked,
+        status: t.status.id().into(),
+        cwd: t.cwd,
+        title: t.title,
+        icon: app_icon(t.app),
+        tile: t.app.tile().into(),
+        // What it is called when it is not a plain shell (Claude Code, Antigravity, vim ...).
+        program: if t.program.shell { String::new() } else { t.program.name.clone() },
+        logo: t.program.icon,
+        logo_tint: t.program.tint,
+        agent: t.agent,
+    }
+}
+
+/// Every host's spaces and their tabs for the desktop's Go to... dialog, the active host first.
+fn goto_value(core: &AppCore, active: &str, open: &str) -> Vec<GoSpace> {
+    core.goto_spaces(active)
+        .into_iter()
+        .map(|s| GoSpace {
+            letter: space_letter(&s.name),
+            tint: space_tint(&s.key).into(),
+            key: s.key,
+            name: s.name,
+            host: s.host,
+            host_name: s.host_name,
+            tabs: s.tabs.into_iter().map(|t| tab_item(t, open)).collect(),
+        })
+        .collect()
+}
+
 fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term {
     let v = core.terminal(key);
     let key = key.to_string();
@@ -481,23 +524,7 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         pending: v.pending,
         space: v.space,
         machine: v.machine,
-        tabs: v
-            .tabs
-            .into_iter()
-            .map(|t| TabItem {
-                active: t.terminals.iter().any(|k| k == &key),
-                id: t.id,
-                label: t.label,
-                name: t.name,
-                key: t.key,
-                loose: t.loose,
-                pos: t.pos as f64,
-                can_left: t.can_left,
-                can_right: t.can_right,
-                settled: t.settled,
-                blocked: t.blocked,
-            })
-            .collect(),
+        tabs: v.tabs.into_iter().map(|t| tab_item(t, &key)).collect(),
         tab_prev: v.tab_prev,
         tab_next: v.tab_next,
         space_prev: v.space_prev,
@@ -828,7 +855,7 @@ fn placeholder(source: &str) -> Option<Value> {
         }
         .to_value(),
         "paneLayout" => empty_pane_layout().to_value(),
-        "paneFrames" => Value::list(vec![]),
+        "paneFrames" | "gotoList" => Value::list(vec![]),
         "worktreeView" => empty_worktree().to_value(),
         _ => return None,
     })
@@ -1036,6 +1063,13 @@ impl Regina {
                 let theme = themes::by_id(&text(args, 3));
                 terminal::set_theme(&theme);
                 term_value(core, &text(args, 0), &theme).to_value()
+            }
+            "gotoList" => {
+                // (activeHost, now, demoMode, settledTabs, open terminal key)
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                core.set_settled(&texts(args, 3));
+                Value::list(goto_value(core, &text(args, 0), &text(args, 4)).into_iter().map(|g| g.to_value()).collect())
             }
             "paneLayout" => {
                 core.set_demo(flag(args, 2));
@@ -2186,7 +2220,7 @@ fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
         "machines" | "worktreeView" => Some(number(args, 1)),
-        "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" => Some(number(args, 1)),
+        "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
         _ => None,
     }
 }

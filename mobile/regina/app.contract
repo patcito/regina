@@ -165,6 +165,30 @@ shape TabItem
   settled: bool
   // A terminal of the tab is waiting for the person: the tab stays in the lists whatever the person settled.
   blocked: bool
+  // The most urgent status of its terminals (`blocked`, `running`, `done`, `idle`): the sidebar's, so the tab
+  // strip's spinner and dots match the Agents list. Its lead terminal (the first agent, else the first): where it
+  // is (`~` for home), its title, its icon and tile, what it is called when not a shell ("Claude Code"; "" for a
+  // shell), its logo (as Row's) and whether it is an agent.
+  status: string
+  cwd: string
+  title: string
+  icon: string
+  tile: string
+  program: string
+  logo: string
+  logoTint: bool
+  agent: bool
+
+// A space and its tabs as the desktop's Go to... dialog lists them (every host's, the active host first): the
+// sidebar section's key, its avatar letter and colour, and the host it is on.
+shape GoSpace
+  key: string
+  name: string
+  letter: string
+  tint: string
+  host: string
+  hostName: string
+  tabs: TabItem[]
 
 // One pane of the open terminal's tab and the place it takes in the terminal area (CSS lengths, percent of the area).
 shape PanePlace
@@ -623,11 +647,12 @@ fn hasStatus(xs: string[], s: string): bool = xs.includes(s)
 fn toggled(xs: string[], s: string): string[] = xs.includes(s) ? xs.filter(x => x != s) : xs.concat([s])
 fn moved(xs: string[], k: string, d: number): string[] = movedAt(xs, xs.indexOf(k), xs.indexOf(k) + d)
 fn movedAt(xs: string[], i: number, j: number): string[] = i < 0 or j < 0 or j >= xs.length ? xs : xs.map((x, n) => n == i ? xs.at(j) : n == j ? xs.at(i) : some(x)).map(o => match o { case some(v) => v, case none => "" })
-// Desktop quick-switcher helpers: match by host, space name, note, or any session title/detail.
-fn secMatches(hName: string, s: Section, q: string): bool = q == "" or hName.toLowerCase().includes(q) or s.name.toLowerCase().includes(q) or s.note.toLowerCase().includes(q) or s.rows.filter(r => r.title.toLowerCase().includes(q) or r.statusDetail.toLowerCase().includes(q) or r.cwd.toLowerCase().includes(q)).length > 0
-fn secKey(s: Section, q: string): string = q != "" and s.rows.filter(r => r.title.toLowerCase().includes(q) or r.statusDetail.toLowerCase().includes(q)).length > 0 ? firstKey(s.rows.filter(r => r.title.toLowerCase().includes(q) or r.statusDetail.toLowerCase().includes(q))) : firstKey(s.rows)
-fn switchBadge(i: number, isMac: bool): string = i >= 0 and i < 9 ? (isMac ? `⌘${i + 1}` : `Alt+${i + 1}`) : ""
-fn digitIdx(k: string): number = k == "1" ? 0 : k == "2" ? 1 : k == "3" ? 2 : k == "4" ? 3 : k == "5" ? 4 : k == "6" ? 5 : k == "7" ? 6 : k == "8" ? 7 : k == "9" ? 8 : -1
+// The desktop tab strip and Go to...: what a tab is called (the name the person gave it, else where its terminal is,
+// else its title or number), what a Go to... row says (the name, else the number), and whether a row matches.
+fn tabText(t: TabItem): string = t.name != "" ? t.name : (t.cwd != "" ? t.cwd : (t.title != "" ? t.title : t.label))
+fn goText(t: TabItem): string = t.name != "" ? t.name : t.label
+fn goMatches(s: GoSpace, t: TabItem, q: string): bool = q == "" or s.name.toLowerCase().includes(q) or s.hostName.toLowerCase().includes(q) or t.name.toLowerCase().includes(q) or t.label.toLowerCase().includes(q) or t.cwd.toLowerCase().includes(q) or t.title.toLowerCase().includes(q) or t.program.toLowerCase().includes(q) or (q == "finished" and t.status == "done")
+fn digitIdx(k: string): number =k == "1" ? 0 : k == "2" ? 1 : k == "3" ? 2 : k == "4" ? 3 : k == "5" ? 4 : k == "6" ? 5 : k == "7" ? 6 : k == "8" ? 7 : k == "9" ? 8 : -1
 
 component Regina
   // ---- persisted settings (root states, `persist`) ----
@@ -853,6 +878,8 @@ component Regina
   resource paneFrames = paneFrames(paneKeys, now, themeNow) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
+  // Go to... (desktop, while open): every host's spaces and tabs, the active host first.
+  resource goto = gotoList(activeHost, now, demoMode, settledTabs, termKey) when desktop and switcherOpen as shape GoSpace[] else empty() transient
   resource tabPic = tabPicture(previewKey, now, demoMode, themeNow) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
   resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
@@ -934,13 +961,30 @@ component Regina
   // (the system's: the Appearance setting picks the terminal's theme, not the window's colours).
   derive workingInk = "light-dark(#9a6700, #e5c07b)"
   derive amberInk = "light-dark(#b45309, #f59e0b)"
+  // The desktop tab strip and Go to...: the dialog's surface, its edge, the field and its focus ring, the row
+  // the keyboard holds, and the active tab's outline (dark first, as Pat's reference; light mode its mirror).
+  derive gotoBg = "light-dark(#ffffff, #232428)"
+  derive gotoEdge = "light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.10))"
+  derive gotoField = "light-dark(rgba(0, 0, 0, 0.03), rgba(255, 255, 255, 0.03))"
+  derive gotoRing = "light-dark(rgba(37, 99, 235, 0.55), rgba(147, 197, 253, 0.55))"
+  derive gotoSel = "light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07))"
+  derive tabEdge = "light-dark(rgba(0, 0, 0, 0.16), rgba(255, 255, 255, 0.16))"
+  derive tabFill = "light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.06))"
+  derive tabHoverFill = "light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.04))"
   derive amberSoft = "light-dark(rgba(217, 119, 6, 0.10), rgba(245, 158, 11, 0.12))"
   derive isMac = page.platform == "macos"
   derive switchQ = switcherQuery.trim().toLowerCase()
-  derive switchSecs = home.hosts.map(h => h.sections.filter(s => secMatches(h.name, s, switchQ))).flat()
-  derive switchKeys = switchSecs.map(s => s.key)
-  derive switchSelIdx = switchSecs.length == 0 ? 0 : min(switcherSel, switchSecs.length - 1)
-  derive allSwitchSecs = home.hosts.map(h => h.sections).flat()
+  // Go to...: the spaces with a matching tab, their matching tabs in one list (what Up, Down and Alt+1..9 walk), and
+  // the row the keyboard holds.
+  derive goSpaces = goto.filter(sp => sp.tabs.filter(t => goMatches(sp, t, switchQ)).length > 0)
+  derive goRows = goSpaces.map(sp => sp.tabs.filter(t => goMatches(sp, t, switchQ))).flat()
+  derive goKeys = goRows.map(t => t.key)
+  // More than one host lists spaces: each group's head names its host too.
+  derive goFirstHost = match goto.at(0) { case some(g) => g.host, case none => "" }
+  derive goManyHosts = goto.filter(g => g.host != goFirstHost).length > 0
+  derive goSelIdx = goRows.length == 0 ? 0 : min(switcherSel, goRows.length - 1)
+  // The desktop tab strip: the open space's tabs that are not put away.
+  derive stripTabs = term.tabs.filter(t => not t.settled)
   derive activeSectionName = termKey != "" and term.workspace != "" ? term.workspace : ""
   derive activeHostLabel = termKey != "" and term.hostName != "" ? term.hostName : home.activeName
   derive themeNow = darkNow ? (themeDark != "" ? themeDark : themeId) : (themeLight != "" ? themeLight : themeId)
@@ -1115,6 +1159,19 @@ component Regina
     after(120, focusTermInput)
   action focusTermInput
     focus("term-input")
+  // The open tab and the row Go to... holds stay in view when there are more than fit.
+  task revealTab when desktop and activeTabKey != "" and top(nav).name == "terminal" key=activeTabKey
+    after(60, revealTabNow)
+  action revealTabNow
+    scrollIntoView(`tabat-${activeTabKey}`, block="nearest")
+  task revealGoto when desktop and switcherOpen and goRows.length > 0 key=`${goSelIdx}|${goKeys.length}`
+    after(1, revealGotoNow)
+  action revealGotoNow
+    match goKeys.at(goSelIdx)
+      case some(k)
+        scrollIntoView(`gotoat-${k}`, block="nearest")
+      case none
+        switcherSel = 0
   task focusSwitcher when desktop and switcherOpen key=`${switcherOpen}`
     after(20, focusSwitcherInput)
   action focusSwitcherInput
@@ -1283,11 +1340,10 @@ component Regina
     else if desktop and not e.isComposing and not e.repeat and ((switcherOpen and k == "Escape") or (((isMac and e.metaKey and not e.ctrlKey and not e.altKey and not e.shiftKey) or (not isMac and e.ctrlKey and not e.metaKey and not e.altKey and not e.shiftKey)) and (k == "k" or k == "K")))
       preventDefault()
       stopPropagation()
-      let next = k == "Escape" ? false : not switcherOpen
-      switcherOpen = next
-      switcherQuery = ""
-      switcherSel = 0
-      focusTick = next ? focusTick : focusTick + 1
+      if k == "Escape" or switcherOpen
+        closeSwitcherMenu()
+      else
+        openSwitcherMenu()
     else if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
       preventDefault()
       stopPropagation()
@@ -1473,15 +1529,8 @@ component Regina
       showKey(term.tabPrev)
     else if name == "tab.select"
       if switcherOpen
-        match switchSecs.at(max(0, numArg(arg) - 1))
-          case some(s)
-            switcherOpen = false
-            switcherQuery = ""
-            switcherSel = 0
-            showKey(secKey(s, switchQ))
-            focusTick = focusTick + 1
-          case none
-            toast = `No space ${arg}`
+        // Go to... is open: Alt+N goes to its Nth row.
+        gotoPickIdx(max(0, numArg(arg) - 1))
       else
         match term.tabs.at(max(0, numArg(arg) - 1))
           case some(t)
@@ -1494,13 +1543,15 @@ component Regina
       showKey(term.spacePrev)
     else if name == "space.select"
       let wasOpen = switcherOpen
-      let list = wasOpen ? switchSecs : allSwitchSecs
+      let list = home.hosts.map(h => h.sections).flat()
       match list.at(max(0, numArg(arg) - 1))
-        case some(s)
+        case some(sec)
+          if wasOpen
+            close("goto")
           switcherOpen = false
           switcherQuery = ""
           switcherSel = 0
-          showKey(wasOpen ? secKey(s, switchQ) : firstKey(s.rows))
+          showKey(firstKey(sec.rows))
           focusTick = focusTick + 1
         case none
           toast = `No space ${arg}`
@@ -1593,89 +1644,89 @@ component Regina
   action afterKeysReset
     toast = replyCode(keysDone) == "" ? "Keys reset to the defaults" : reply(keysDone)
 
-  // ---- desktop machine/session quick switcher ----
+  // ---- desktop Go to... (Ctrl+K, the tab strip's search, the sidebar's head): every tab of every space ----
+  // A modal dialog: the app under it is inert, so the keys reach its field (as the shortcut editor's capture).
   action openSwitcherMenu
-    let next = not switcherOpen
-    switcherOpen = next
-    switcherQuery = ""
-    switcherSel = 0
-    if not next and desktop and termKey != "" and top(nav).name == "terminal"
-      if term.connected
-        focus("term-input")
-      focusTick = focusTick + 1
+    if switcherOpen
+      closeSwitcherMenu()
+    else
+      switcherOpen = true
+      switcherQuery = ""
+      switcherSel = 0
+      previewKey = ""
+      hoverKey = ""
+      showModal("goto")
   action closeSwitcherMenu
+    if switcherOpen
+      close("goto")
+    gotoClosed()
+  // The dialog closed (Escape, a pick, or the person's own close): the terminal takes the keyboard back.
+  action gotoClosed
+    let was = switcherOpen
     switcherOpen = false
     switcherQuery = ""
     switcherSel = 0
-    if desktop and termKey != "" and top(nav).name == "terminal"
+    if was and desktop and termKey != "" and top(nav).name == "terminal"
       if term.connected
         focus("term-input")
       focusTick = focusTick + 1
   action switcherEdit(v: string)
     switcherQuery = v
     switcherSel = 0
-  action switcherPickSection(hostId: string, sec: Section)
-    let k = secKey(sec, switchQ)
-    switcherOpen = false
-    switcherQuery = ""
-    switcherSel = 0
-    if hostId != ""
-      activeHost = hostId
-    if k != ""
-      showKey(k)
-    else if hostId != ""
-      newSession(hostId, sec.key)
-    focusTick = focusTick + 1
-  action switcherPickIdx(idx: number)
-    match switchSecs.at(idx)
-      case some(sec)
-        let hostId = match first(home.hosts.filter(h => h.sections.filter(s => s.key == sec.key).length > 0)) { case some(h) => h.id, case none => home.activeHost }
-        switcherPickSection(hostId, sec)
+  action gotoHover(idx: number, on: bool)
+    if on
+      switcherSel = idx
+  action gotoPick(host: string, key: string)
+    closeSwitcherMenu()
+    if host != ""
+      activeHost = host
+    showKey(key)
+  action gotoPickIdx(idx: number)
+    match goRows.at(idx)
+      case some(t)
+        gotoPick(match first(goto.filter(sp => sp.tabs.filter(x => x.key == t.key).length > 0)) { case some(sp) => sp.host, case none => "" }, t.key)
       case none
+        // Nothing matches: Enter makes a space of that name (the old switcher's "Create").
         if switchQ != "" and home.hosts.length > 0
           let q = switcherQuery.trim()
-          switcherOpen = false
-          switcherQuery = ""
-          switcherSel = 0
+          closeSwitcherMenu()
           wsDo("space.new", wsHostNow, "", "", q)
   action switcherKey(k: string, e: KeyboardEvent)
     if not e.isComposing
       let d = digitIdx(k)
-      if k == "Escape"
+      if k == "Escape" or ((k == "k" or k == "K") and ((isMac and e.metaKey and not e.ctrlKey) or (not isMac and e.ctrlKey and not e.metaKey)) and not e.altKey and not e.shiftKey)
         preventDefault()
         stopPropagation()
         closeSwitcherMenu()
-      else if k == "ArrowDown"
+      else if k == "ArrowDown" or (k == "Tab" and not e.shiftKey)
         preventDefault()
         stopPropagation()
-        switcherSel = switchSecs.length == 0 ? 0 : (switchSelIdx + 1 >= switchSecs.length ? 0 : switchSelIdx + 1)
-      else if k == "ArrowUp"
+        switcherSel = goRows.length == 0 ? 0 : (goSelIdx + 1 >= goRows.length ? 0 : goSelIdx + 1)
+      else if k == "ArrowUp" or (k == "Tab" and e.shiftKey)
         preventDefault()
         stopPropagation()
-        switcherSel = switchSecs.length == 0 ? 0 : (switchSelIdx <= 0 ? switchSecs.length - 1 : switchSelIdx - 1)
+        switcherSel = goRows.length == 0 ? 0 : (goSelIdx <= 0 ? goRows.length - 1 : goSelIdx - 1)
       else if k == "Enter"
         preventDefault()
         stopPropagation()
-        switcherPickIdx(switchSelIdx)
+        gotoPickIdx(goSelIdx)
       else if d >= 0 and ((isMac and e.metaKey and not e.ctrlKey and not e.altKey) or (not isMac and (e.altKey or e.ctrlKey) and not e.metaKey))
         preventDefault()
         stopPropagation()
-        switcherPickIdx(d)
-      else if (k == "n" or k == "N") and e.shiftKey and ((isMac and e.metaKey) or (not isMac and e.ctrlKey))
-        preventDefault()
-        stopPropagation()
-        switcherNewSession()
-  action switcherNewSession
-    switcherOpen = false
-    switcherQuery = ""
-    switcherSel = 0
-    if home.hosts.length > 0
-      wsDo("space.new", wsHostNow, "", "", "")
-  action switcherAddHost
-    switcherOpen = false
-    switcherQuery = ""
-    switcherSel = 0
-    openConnect()
+        gotoPickIdx(d)
+  // The tab strip's +: a tab in the open space, or a space of its own for a terminal no space holds.
+  action stripNewTab
+    if term.space != ""
+      wsDo("tab.new", term.host, term.space, "", "")
+    else
+      runCommand("space.new", "")
+  // The tab strip's close button: the tab goes (Ctrl+Shift+W's way); a terminal no tab holds asks first.
+  action closeTabItem(id: string, key: string, title: string)
+    if id != ""
+      leaveClosing(term.space, id)
+      wsDo("tab.close", term.host, term.space, id, "")
+    else
+      askClose(key, title)
 
   // ---- the palette ----
   action paletteEdit(v: string)
@@ -2755,7 +2806,7 @@ component Regina
               // One column, measured: dragging the Agents panel's top edge moves the share between the two lists (the layout's weights).
               column flex=1 min-height=0 display="flex" flex-direction="column" resize=listsSized testId="side-lists"
                 row align-items="center" padding="4px 8px 2px 14px" height=28 flex-shrink=0 testId="spaces-head"
-                  text "Spaces" font-size=11.5 color="-exact-secondary-label" flex=1
+                  text "Spaces" font-size=11.5 color="-exact-secondary-label" flex=1 testId="spaces-title"
                   button press=wsDo("space.new", home.activeHost, "", "", "") aria-label="New Space" disabled=(home.hosts.length == 0) appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="space-new"
                     image "symbol:add" color="-exact-secondary-label" width=14 height=14
                 scroll id="sessions" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px" testId="sessions"
@@ -2947,22 +2998,65 @@ component Regina
                   image "symbol:layers"
         if e.name == "terminal"
           column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color=term.background drop=termDropped testId="route-terminal"
-            header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
-              if desktop and not lay.sidebarShown
-                button press=runCommand("layout.toggle", "sidebar") aria-label="Show Sidebar" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-show-sidebar"
-                  image "symbol:icon.sidebar" color="-exact-label"
-              button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
-                image "symbol:back" color="-exact-label"
-              SessionIcon(icon=term.icon, tile=term.tile, size=26)
-              column flex=1 min-width=0 overflow="hidden"
-                row gap=6 align-items="baseline" min-width=0 overflow="hidden"
-                  text term.title id="term-title" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
-                  text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
-                text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
-              button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
-                image "symbol:more" color="-exact-label"
-            // The tabs of the open terminal's space (desktop): the document's, plus the terminals no tab holds.
-            if term.space != "" and (not desktop or (lay.tabsShown and not lay.tabsVertical))
+            // The desktop has no header: its tab strip is the top of the terminal (Pat's reference), and says where
+            // the terminal is in its tabs' titles and the hover card (space, machine and host).
+            if desktop
+              row align-items="center" gap=2 height=40 padding="0 6px" box-sizing="border-box" flex-shrink=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color="light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.06))" testId="tab-strip"
+                // A narrow window pushes the terminal over the list (no split): its Back is here.
+                if winW > 0 and winW < 900 and lay.sidebarShown
+                  button id="back" press=back aria-label="Back" appearance="none" width=28 height=28 border-radius=7 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="terminal-back"
+                    image "symbol:back" color="-exact-secondary-label" width=15 height=15
+                if not lay.sidebarShown
+                  button press=runCommand("layout.toggle", "sidebar") aria-label="Show Sidebar" appearance="none" width=28 height=28 border-radius=7 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="terminal-show-sidebar"
+                    image "symbol:icon.sidebar" color="-exact-secondary-label" width=15 height=15
+                button press=openSwitcherMenu aria-label=(isMac ? "Go to… (⌘K)" : "Go to… (Ctrl+K)") aria-expanded=switcherOpen appearance="none" width=28 height=28 border-radius=7 display="flex" align-items="center" justify-content="center" flex-shrink=0 background-color=(switcherOpen ? tabFill : "transparent") testId="tab-search"
+                  image "symbol:search" color="-exact-secondary-label" width=14 height=14
+                scroll display="flex" flex=1 min-width=0 height=40 overflow-x="auto" overflow-y="hidden" scrollbar-width="none" testId="tab-scroll"
+                  row role="tablist" aria-label="Tabs" gap=2 align-items="center" height=40 width="100%" padding="0 2px" box-sizing="border-box"
+                    if lay.tabsShown and not lay.tabsVertical and stripTabs.length > 0
+                      for t in stripTabs key=t.key
+                        // The tab: its icon, its title (the name given it, else where it is), its status, and a close
+                        // button on the open and the hovered tab (its place kept on the others, so nothing moves).
+                        row id=`tabat-${t.key}` align-items="center" flex-grow=0 flex-shrink=1 flex-basis=232 min-width=112 max-width=280 height=30 box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(t.active ? tabEdge : "transparent") background-color=(t.active ? tabFill : (hoverKey == t.key ? tabHoverFill : "transparent")) hover=tabHover(t.key) pointermove=tabMove(t.key) testId=`tabbox-${t.key}`
+                          row id="tabbtn" role="tab" aria-selected=t.active aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` press=showKey(t.key) pointerup=sideUp draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" display="flex" align-items="center" gap=7 flex=1 min-width=0 box-sizing="border-box" height=28 padding="0 4px 0 9px" border-radius=8 cursor="default" testId=`tab-${t.key}`
+                            AgentGlyph(logo=t.logo, tint=t.logoTint, size=14)
+                            text tabText(t) font-size=12.5 font-weight=(t.active ? 500 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label") flex=1 min-width=0 line-clamp=1 text-align="left" testId=`tab-title-${t.key}`
+                            if t.status != "idle"
+                              TabStatus(status=t.status, agent=t.agent, size=12, tid=`tab-status-${t.key}`)
+                          view width=22 height=22 margin-right=4 display="flex" align-items="center" justify-content="center" flex-shrink=0
+                            if t.active or hoverKey == t.key
+                              button press=closeTabItem(t.id, t.key, tabText(t)) aria-label=`Close ${tabText(t)}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" testId=`tab-close-${t.key}`
+                                image "symbol:close" color="-exact-secondary-label" width=10 height=10
+                    else
+                      // No tab bar to draw (a terminal no space holds, or the layout hides the tabs): the open terminal alone.
+                      row align-items="center" gap=7 flex-grow=0 flex-shrink=1 flex-basis=232 min-width=112 max-width=280 height=30 padding="0 9px" box-sizing="border-box" border-radius=8 border-width=1 border-style="solid" border-color=tabEdge background-color=tabFill testId="tab-only"
+                        SessionIcon(icon=term.icon, tile=term.tile, size=14)
+                        text (term.cwd != "" ? term.cwd : term.title) font-size=12.5 font-weight=500 color="-exact-label" flex=1 min-width=0 line-clamp=1
+                button press=stripNewTab aria-label="New Tab" appearance="none" width=28 height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
+                  image "symbol:add" color="-exact-secondary-label" width=14 height=14
+                if term.tabs.filter(t => t.settled).length > 0
+                  button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="0 6px" height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=3 testId="tab-settled"
+                    image "symbol:icon.chevron-down" color="-exact-secondary-label" width=12 height=12
+                    text `${term.tabs.filter(t => t.settled).length}` font-size=11.5 color="-exact-secondary-label"
+                button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
+                  image "symbol:layers" color="-exact-secondary-label" width=14 height=14
+                button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=28 height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="terminal-more"
+                  image "symbol:more" color="-exact-secondary-label" width=15 height=15
+            else
+              header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
+                button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
+                  image "symbol:back" color="-exact-label"
+                SessionIcon(icon=term.icon, tile=term.tile, size=26)
+                column flex=1 min-width=0 overflow="hidden"
+                  row gap=6 align-items="baseline" min-width=0 overflow="hidden"
+                    text term.title id="term-title" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
+                    text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
+                  text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
+                button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
+                  image "symbol:more" color="-exact-label"
+            // The tabs of the open terminal's space (the phone; the desktop's are the strip above): the document's,
+            // plus the terminals no tab holds.
+            if term.space != "" and not desktop
               row gap=6 align-items="center" padding="0 12px 6px" testId="tab-bar"
                 scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center"
@@ -2975,9 +3069,6 @@ component Regina
                   button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="2px 8px" height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
                     image "symbol:icon.chevron-down" color="-exact-secondary-label"
                     text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color="-exact-secondary-label"
-                if desktop
-                  button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
-                    image "symbol:layers" color="-exact-secondary-label"
             // Find in the terminal (desktop): over the focused pane, its matches drawn by the terminal itself.
             if desktop and tf.findOpen
               row gap=6 align-items="center" padding="4px 12px 8px" role="search" aria-label="Find in terminal" testId="find-bar"
@@ -3110,10 +3201,15 @@ component Regina
                       button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
                         image "symbol:add" color="-exact-label"
             if desktop and previewKey != "" and previewKey == hoverKey and tabPic.tiles.length > 0
-              column position="absolute" top="calc(88px + var(--exact-safe-area-inset-top))" left=previewX width=300 gap=6 padding=8 border-radius=12 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-secondary-background" testId="tab-preview"
-                view position="relative" width="100%" height=160 overflow="hidden" border-radius=6
+              // The hover card: the tab's picture, its title and where it is, and (the header's old line) its space, machine and host.
+              column position="absolute" top=44 left=max(8, previewX - (lay.sidebarShown and winW >= 900 ? sidePx : 0)) width=300 gap=4 padding=8 border-radius=12 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-secondary-background" box-shadow="0 12px 32px rgba(0, 0, 0, 0.35)" z-index=20 testId="tab-preview"
+                view position="relative" width="100%" height=160 overflow="hidden" border-radius=6 margin-bottom=2
                   TabPicture(tab=tabPic, height=160)
-                text tabPic.label font="-exact-caption1" color="-exact-label" line-clamp=1
+                for t in stripTabs.filter(t => t.key == previewKey) key=t.key
+                  text tabText(t) font-size=12.5 font-weight=500 color="-exact-label" line-clamp=1 testId="tab-preview-title"
+                  if t.program != ""
+                    text t.program font-size=11.5 color="-exact-secondary-label" line-clamp=1
+                text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font-size=11.5 color="-exact-tertiary-label" line-clamp=1 testId="terminal-workspace"
         if e.name == "overview"
           column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background" testId="route-overview"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
@@ -3904,46 +4000,43 @@ component Regina
                   section
                     footer
                       text "A Demo Mode host: turn Demo Mode off in Developer to hide it."
-      if desktop and switcherOpen
-        button press=closeSwitcherMenu aria-label="Close Switcher" appearance="none" position="absolute" inset=0 z-index=40 background-color="transparent" testId="switcher-backdrop"
-        column position="absolute" top=44 left=8 width=286 max-height=460 z-index=41 border-radius=12 background-color="-exact-secondary-background" border-width=1 border-style="solid" border-color="-exact-separator" box-shadow="0 16px 40px rgba(0, 0, 0, 0.42)" display="flex" flex-direction="column" overflow="hidden" aria-label="Switch Machine or Session" testId="quick-switcher"
-          row align-items="center" gap=8 padding="8px 10px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="-exact-separator" flex-shrink=0
-            image "symbol:search" color="-exact-tertiary-label" width=14 height=14 flex-shrink=0 aria-hidden=true
-            input id="switcher-input" type="search" value=switcherQuery input=switcherEdit key=switcherKey placeholder="Filter or create..." aria-label="Filter or create..." autofocus=true flex=1 min-width=0 font-size=13 testId="switcher-input"
-          scroll display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="6px" gap=2 testId="switcher-list"
-            for h in home.hosts key=h.id
-              if h.sections.filter(s => secMatches(h.name, s, switchQ)).length > 0
-                column flex-shrink=0 gap=1 padding-bottom=4
-                  row align-items="center" gap=6 padding="5px 8px 3px" testId=`switcher-host-${h.id}`
-                    image h.symbol color="-exact-tertiary-label" width=12 height=12 flex-shrink=0 aria-hidden=true
-                    text h.name font-size=11 font-weight=500 color="-exact-tertiary-label" flex=1 min-width=0 line-clamp=1
-                    if h.stateKind != "online"
-                      view width=6 height=6 border-radius=3 background-color=(h.stateKind == "connecting" or h.stateKind == "reconnecting" ? amberInk : "-exact-tertiary-label") flex-shrink=0 aria-hidden=true
-                  for s in h.sections.filter(s => secMatches(h.name, s, switchQ)) key=s.key
-                    button press=switcherPickSection(h.id, s) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=30 padding="0 10px" border-radius=7 background-color=(switchKeys.indexOf(s.key) == switchSelIdx ? "AccentColor" : "transparent") aria-selected=(switchKeys.indexOf(s.key) == switchSelIdx) testId=`switcher-item-${s.key}`
-                      view width=14 display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
-                        if termKey != "" and s.rows.filter(r => r.key == termKey).length > 0
-                          image "symbol:checkmark" width=11 height=11 color=(switchKeys.indexOf(s.key) == switchSelIdx ? "ink.on-tile" : "-exact-label")
-                      text s.name font-size=13 font-weight=(switchKeys.indexOf(s.key) == switchSelIdx or (termKey != "" and s.rows.filter(r => r.key == termKey).length > 0) ? 500 : 400) color=(switchKeys.indexOf(s.key) == switchSelIdx ? "ink.on-tile" : "-exact-label") flex=1 min-width=0 line-clamp=1 text-align="left"
-                      if s.rows.filter(r => r.status == "blocked").length > 0 and switchKeys.indexOf(s.key) != switchSelIdx
-                        view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-label="Blocked"
-                      if switchBadge(switchKeys.indexOf(s.key), isMac) != ""
-                        text switchBadge(switchKeys.indexOf(s.key), isMac) font-size=11 font-weight=500 font-variant-numeric="tabular-nums" color=(switchKeys.indexOf(s.key) == switchSelIdx ? "ink.on-tile" : "-exact-tertiary-label") flex-shrink=0 testId=`switcher-kbd-${s.key}`
-            if switchSecs.length == 0
-              if switchQ != ""
-                button press=switcherPickIdx(0) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=32 padding="0 10px" border-radius=7 background-color="AccentColor" testId="switcher-create"
-                  image "symbol:add" width=13 height=13 color="ink.on-tile" flex-shrink=0
-                  text `Create "${switcherQuery.trim()}"` font-size=12.5 font-weight=500 color="ink.on-tile" flex=1 min-width=0 line-clamp=1 text-align="left"
-              else
-                text "No matching sessions" font-size=12 color="-exact-tertiary-label" padding="10px 8px" testId="switcher-empty"
-          column border-top-width=1 border-top-style="solid" border-top-color="-exact-separator" padding="6px" gap=2 flex-shrink=0
-            button press=switcherNewSession disabled=(home.hosts.length == 0) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=30 padding="0 10px" border-radius=7 testId="switcher-new-session"
-              image "symbol:add" width=13 height=13 color="-exact-secondary-label" flex-shrink=0 aria-hidden=true
-              text "New Session" font-size=12.5 color="-exact-label" flex=1 min-width=0 text-align="left"
-              text (isMac ? "⇧⌘N" : "Ctrl+Shift+N") font-size=11 color="-exact-tertiary-label" flex-shrink=0 testId="switcher-new-kbd"
-            button press=switcherAddHost appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=8 width="100%" height=30 padding="0 10px" border-radius=7 testId="switcher-add-host"
-              image "symbol:icon.host-server" width=13 height=13 color="-exact-secondary-label" flex-shrink=0 aria-hidden=true
-              text "Add Remote Host..." font-size=12.5 color="-exact-label" flex=1 min-width=0 text-align="left"
+      if desktop
+        // Go to... (Ctrl+K, the tab strip's search): every tab of every space, grouped by space, filtered as typed.
+        // A modal dialog under the tab strip: the app under it is inert, so typing reaches its field.
+        dialog id="goto" aria-label="Go to" close=gotoClosed testId="goto-dialog" position="absolute" inset=0 width="100%" height="100%" max-width="100%" max-height="100%" margin=0 box-sizing="border-box" padding="48px 24px 24px" border-width=0 background-color="transparent" display="flex" flex-direction="column" align-items="center"
+          // A click beside the card closes it (the dialog is the whole window so the card can sit under the tab strip).
+          button press=closeSwitcherMenu aria-label="Close Go to" tabindex=-1 appearance="none" position="absolute" inset=0 background-color="transparent" testId="goto-backdrop"
+          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=700 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color="-exact-label" box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="goto-card"
+            row align-items="center" gap=8 padding="0 6px"
+              text "Go to…" role="heading" aria-level=2 font-size=15 font-weight=600 color="-exact-label" flex=1 min-width=0 testId="goto-title"
+              text "Esc" font-size=11 color="-exact-tertiary-label" flex-shrink=0 testId="goto-esc"
+            row align-items="center" gap=8 height=40 padding="0 12px" box-sizing="border-box" border-radius=10 border-width=1 border-style="solid" border-color=(focusId == "switcher-input" ? gotoRing : gotoEdge) background-color=gotoField flex-shrink=0 testId="goto-field"
+              image "symbol:search" color="-exact-tertiary-label" width=14 height=14 flex-shrink=0 aria-hidden=true
+              input id="switcher-input" type="search" value=switcherQuery input=switcherEdit key=switcherKey placeholder="Go to a tab, space or agent..." aria-label="Go to a tab, space or agent" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color="-exact-label" testId="switcher-input"
+            scroll display="flex" flex-direction="column" flex=1 min-height=0 max-height=420 overflow-x="hidden" overflow-y="auto" gap=2 testId="goto-list"
+              for sp in goSpaces key=sp.key
+                column flex-shrink=0 gap=1 padding-bottom=4 testId=`goto-space-${sp.key}`
+                  row align-items="center" gap=8 height=28 padding="0 10px" testId=`goto-head-${sp.key}`
+                    view width=16 height=16 border-radius=4 background-color=sp.tint display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+                      text sp.letter font-size=10 font-weight=700 color="#ffffff" line-height="16px"
+                    text (goManyHosts ? `${sp.name} · ${sp.hostName}` : sp.name) font-size=11.5 color="-exact-tertiary-label" flex=1 min-width=0 line-clamp=1
+                  for t in sp.tabs.filter(t => goMatches(sp, t, switchQ)) key=t.key
+                    button id=`gotoat-${t.key}` press=gotoPick(sp.host, t.key) hover=gotoHover(goKeys.indexOf(t.key)) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=10 width="100%" height=34 padding="0 10px 0 12px" border-radius=8 flex-shrink=0 background-color=(goKeys.indexOf(t.key) == goSelIdx ? gotoSel : "transparent") aria-selected=(goKeys.indexOf(t.key) == goSelIdx) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : ""}` testId=`goto-row-${t.key}`
+                      TabStatus(status=t.status, agent=t.agent, size=10, tid=`goto-status-${t.key}`)
+                      text goText(t) font-size=13 font-weight=(t.active ? 600 : 400) color="-exact-label" flex=1 min-width=0 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" text-align="left" testId=`goto-text-${t.key}`
+                      if t.status == "done"
+                        text "finished" font-size=11 color="-exact-secondary-label" flex-shrink=0 testId=`goto-done-${t.key}`
+                      else if t.status == "blocked"
+                        text "needs you" font-size=11 color=amberInk flex-shrink=0 testId=`goto-blocked-${t.key}`
+                      if t.program != ""
+                        text t.program font-size=11.5 color="-exact-tertiary-label" flex-shrink=0 max-width=160 line-clamp=1 margin-left=8 testId=`goto-agent-${t.key}`
+              if goRows.length == 0
+                if switchQ != "" and home.hosts.length > 0
+                  button press=gotoPickIdx(0) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=10 width="100%" height=34 padding="0 12px" border-radius=8 background-color=gotoSel testId="switcher-create"
+                    image "symbol:add" width=12 height=12 color="-exact-secondary-label" flex-shrink=0 aria-hidden=true
+                    text `Create space "${switcherQuery.trim()}"` font-size=13 color="-exact-label" flex=1 min-width=0 line-clamp=1 text-align="left"
+                else
+                  text (switchQ == "" ? "No tabs yet" : "No matching tabs") font-size=12.5 color="-exact-tertiary-label" padding="10px 12px" testId="switcher-empty"
       if toast != ""
         text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color="-exact-secondary-background" color="-exact-label" testId="toast"
 
@@ -4366,6 +4459,28 @@ component TabPicture
             row white-space="pre" overflow="hidden"
               for sp in l.spans key=sp.col
                 text sp.text font-family="ui-monospace, monospace" font-size=5 line-height=1.2 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400)
+
+// A tab's status as the sidebar's Agents list draws it, in a fixed box so rows and tabs keep their places: the
+// turning spinner while it works, an amber dot when it needs the person, a blue dot when it finished, and when
+// idle a ring (an agent) or a short dash (anything else).
+component TabStatus
+  props
+    status: string
+    agent: bool
+    size: number
+    tid: string
+  view
+    view width=(size + 2) height=(size + 2) display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`${tid}-${status}`
+      if status == "running"
+        image "assets/icons/spinner.svg" alt="" aria-label="Working" color="light-dark(#9a6700, #e5c07b)" -exact-tint-color="light-dark(#9a6700, #e5c07b)" width=size height=size object-fit="contain" animation="workingSpin 900ms steps(9) infinite"
+      else if status == "blocked"
+        view width=6 height=6 border-radius=3 background-color="light-dark(#b45309, #f59e0b)" aria-label="Blocked"
+      else if status == "done"
+        view width=6 height=6 border-radius=3 background-color="-exact-system-blue" aria-label="Done"
+      else if agent
+        view width=(size - 2) height=(size - 2) border-radius=size box-sizing="border-box" border-width=1.5 border-style="solid" border-color="-exact-tertiary-label" aria-label="Idle"
+      else
+        view width=4 height=1.5 border-radius=1 background-color="-exact-tertiary-label" aria-label="Idle"
 
 component SessionIcon
   props

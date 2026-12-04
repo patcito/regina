@@ -103,9 +103,20 @@ drive_desktop machines 1100x900 "tap open-settings" "clock settle" "tap settings
 drive_desktop float 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~100 contextmenu" "clock settle" "tap pmenu-float" "clock settle" "clock +1000" "clock data" "clock settle"
 drive_desktop float-minimized 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data" "tap pane-title-demostudio~100 contextmenu" "clock settle" "tap pmenu-float" "clock settle" "clock +1000" "clock data" "tap float-min-demostudio~100" "clock settle" "clock +1000" "clock data"
 drive_desktop overview 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+A" "clock settle" "clock +1000" "clock data" "type overview-grid key ArrowRight" "clock settle"
-drive_desktop tab-preview 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tab-demostudio~3 hover" "clock +600" "clock data" "clock settle"
+drive_desktop tab-preview 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tabbox-demostudio~3 hover" "clock +600" "clock data" "clock settle"
 drive_desktop machine-pick 1100x720 "tap host-demostudio hover" "tap host-more-demostudio" "clock settle" "clock +1000" "clock data" "clock +5000" "clock data"
 drive_desktop machine-space 1100x720 "tap host-demostudio hover" "tap host-more-demostudio" "clock settle" "clock +1000" "clock data" "clock +5000" "clock data" "tap hmenu-new-space-on-studio" "clock settle" "clock +1000" "clock data" "clock settle"
 drive_desktop settled 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tab-demostudio~3 contextmenu" "clock settle" "tap tmenu-tab-settle" "clock settle" "clock +1000" "clock data"
 drive_desktop settled-menu 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tab-demostudio~3 contextmenu" "clock settle" "tap tmenu-tab-settle" "clock settle" "clock +1000" "clock data" "tap tab-settled" "clock settle"
+# The desktop tab strip (no header: Go to..., a tab per terminal with its icon, title, status and close, +), a hovered
+# tab's close, many tabs (they shrink, then scroll), and Go to... (Ctrl+K): open, filtered and moved down a row.
+drive_desktop tab-strip 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data"
+drive_desktop tab-strip-hover 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tabbox-demostudio~3 hover" "clock settle"
+drive_desktop tab-strip-many 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" \
+  "tap tab-new" "clock settle" "clock +1000" "clock data" "tap tab-new" "clock settle" "clock +1000" "clock data" \
+  "tap tab-new" "clock settle" "clock +1000" "clock data" "tap tab-new" "clock settle" "clock +1000" "clock data" \
+  "tap tab-new" "clock settle" "clock +1000" "clock data" "tap tab-new" "clock settle" "clock +1000" "clock data"
+drive_desktop goto 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+k" "clock settle" "clock data" "clock +1000" "clock data"
+drive_desktop goto-filtered 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tab-search" "clock settle" "clock data" "type switcher-input design" "clock settle" "clock data"
+drive_desktop goto-moved 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+k" "clock settle" "clock data" "type switcher-input key ArrowDown" "type switcher-input key ArrowDown" "type switcher-input key ArrowDown" "clock settle"
 ls "$OUT" | wc -l
