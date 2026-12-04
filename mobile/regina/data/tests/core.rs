@@ -855,3 +855,57 @@ fn terminals_open_at_once_warm_or_at_the_last_canvas_size() {
         regina_data::detach_terminal(&k);
     }
 }
+
+/// The hosts the home view lists, as (id, state kind).
+fn host_states(home: &Value) -> Vec<(String, String)> {
+    list(field(home, 1)).into_iter().map(|h| (text(field(&h, 0)), text(field(&h, 3)))).collect()
+}
+
+#[test]
+fn a_host_removed_and_paired_again_in_the_same_run_connects() {
+    let _one = one_at_a_time();
+    let core = Core::start();
+    let mut app = App::first_launch();
+    let uri = core.run(&["pair", "--host", "127.0.0.1"])["uri"].as_str().expect("a pairing uri").to_string();
+
+    for round in 0..3 {
+        let paired = app.ask("pairPayload", &[s(&uri), Value::Bool(false), Value::Bool(false)]);
+        assert_eq!(field(&paired, 0), &Value::Bool(true), "round {round}: {paired:?}");
+        let host = text(field(&paired, 3));
+        until(&format!("round {round}: {host} online"), || {
+            let h = app.home(now());
+            host_states(&h).iter().any(|(id, state)| *id == host && state == "online").then_some(())
+        });
+        let removed = app.ask("removeHost", &[s(&host)]);
+        assert_eq!(field(&removed, 0), &Value::Bool(true), "round {round}: {removed:?}");
+        until(&format!("round {round}: {host} gone"), || {
+            let h = app.home(now());
+            host_states(&h).iter().all(|(id, _)| *id != host).then_some(())
+        });
+    }
+}
+
+#[test]
+fn a_host_with_a_dead_first_address_removed_while_dialling_and_paired_again_connects() {
+    let _one = one_at_a_time();
+    let core = Core::start();
+    let mut app = App::first_launch();
+    // A pairing code whose first address goes nowhere (an interface the phone cannot reach).
+    let uri = core.run(&["pair", "--host", "10.255.255.1", "--host", "127.0.0.1"])["uri"].as_str().expect("a pairing uri").to_string();
+    for round in 0..3 {
+        let paired = app.ask("pairPayload", &[s(&uri), Value::Bool(false), Value::Bool(false)]);
+        assert_eq!(field(&paired, 0), &Value::Bool(true), "round {round}: {paired:?}");
+        let host = text(field(&paired, 3));
+        if round == 1 {
+            // Removed while its first attempt is still dialling.
+            app.home(now());
+            app.ask("removeHost", &[s(&host)]);
+            continue;
+        }
+        until(&format!("round {round}: {host} online"), || {
+            let h = app.home(now());
+            host_states(&h).iter().any(|(id, state)| *id == host && state == "online").then_some(())
+        });
+        app.ask("removeHost", &[s(&host)]);
+    }
+}

@@ -263,6 +263,7 @@ impl Network {
         // connection it is attached on, and a tag a second network gave out again would pass for it.
         static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+        crate::logcat::info(&format!("network: dial connection {id} to {}", host.name));
         let client = Arc::new(Client::connect(host, self.options.clone()));
         let shared = self.shared.clone();
         let weak = Arc::downgrade(&client);
@@ -290,8 +291,20 @@ impl Network {
                 stop.store(true, Ordering::Relaxed);
             }
             c.client.disconnect();
-            // The client's own thread ends when the last handle goes.
-            let _ = self.jobs.send(Job::Run(Box::new(move || drop(c.client))));
+            crate::logcat::info(&format!("network: hang up connection {conn}"));
+            // The client's own thread ends when the last handle goes. Dropping it
+            // waits for that thread: on a thread of its own, so a connection that
+            // is slow to end never holds up the requests of the others (a host
+            // paired again right after it was removed among them).
+            let client = c.client;
+            let _ = std::thread::Builder::new().name("regina-hangup".into()).spawn(move || {
+                let started = std::time::Instant::now();
+                drop(client);
+                crate::logcat::info(&format!(
+                    "network: connection {conn} torn down in {} ms",
+                    started.elapsed().as_millis()
+                ));
+            });
         }
     }
 

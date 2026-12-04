@@ -208,6 +208,13 @@ fn set_window_env() {}
 impl Default for Regina {
     fn default() -> Self {
         set_window_env();
+        // The app's lines join the client's in the device log (logcat, tag `regina`).
+        regina_app::diag::set_sink(regina_client::logcat::info);
+        regina_client::logcat::info(&format!(
+            "regina start: version {}, git {}",
+            option_env!("REGINA_APP_VERSION").unwrap_or("unknown"),
+            option_env!("REGINA_GIT_SHA").unwrap_or("unknown"),
+        ));
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
@@ -1214,18 +1221,30 @@ impl Regina {
                     }
                 };
                 core.set_demo(demo);
+                regina_client::logcat::info(&format!(
+                    "pair: start ({source}, {} quic, {} tcp candidates, replace {replace}, demo {demo})",
+                    info.quic.len(),
+                    info.tcp.len()
+                ));
                 match core.pair(info, replace) {
                     Ok(PairOutcome::Added(id) | PairOutcome::Updated(id)) => {
+                        regina_client::logcat::info(&format!("pair: host {id} stored, connecting"));
                         core.connect(&id);
                         ok(id)
                     }
-                    Err(PairError::PinChanged { host, name }) => reply(
+                    Err(PairError::PinChanged { host, name }) => {
+                        regina_client::logcat::warn(&format!("pair: {host} ({name}) is paired with another certificate"));
+                        reply(
                         false,
                         format!("{name} is paired with another certificate."),
                         "pin-changed",
                         host,
-                    ),
-                    Err(PairError::Invalid(e)) => refused(e),
+                    )
+                    }
+                    Err(PairError::Invalid(e)) => {
+                        regina_client::logcat::warn(&format!("pair: refused: {e}"));
+                        refused(e)
+                    }
                 }
             }
             "renameHost" => match core.rename_host(&text(args, 0), &text(args, 1)) {

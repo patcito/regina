@@ -112,9 +112,20 @@ struct Shared {
     slots: Mutex<HashMap<u64, Slot>>,
     next_slot: AtomicU64,
     io_thread: OnceLock<ThreadId>,
+    /// This connection's number in the process (`crate::logcat`), in each of its log lines.
+    serial: u64,
 }
 
 impl Shared {
+    /// `#<serial> <host name>`: who a log line is about (never the token).
+    fn who(&self) -> String {
+        format!("#{} {}", self.serial, self.host.lock().unwrap_or_else(std::sync::PoisonError::into_inner).name)
+    }
+
+    fn who_unlocked(&self, host: &Host) -> String {
+        format!("#{} {}", self.serial, host.name)
+    }
+
     fn emit(&self, event: Event) {
         {
             let mut inner = self.inner.lock().unwrap();
@@ -136,6 +147,12 @@ impl Shared {
             changed
         };
         if changed {
+            let line = format!("{}: state {state}", self.who());
+            match &state {
+                ConnectionState::Failed { .. } => crate::logcat::error(&line),
+                ConnectionState::Backoff { .. } => crate::logcat::warn(&line),
+                _ => crate::logcat::info(&line),
+            }
             self.emit(Event::State(state));
         }
     }
@@ -193,7 +210,20 @@ impl Client {
             slots: Mutex::new(HashMap::new()),
             next_slot: AtomicU64::new(1),
             io_thread: OnceLock::new(),
+            serial: crate::logcat::next_serial(),
         });
+        {
+            let h = shared.host.lock().unwrap();
+            crate::logcat::info(&format!(
+                "{}: new connection: quic {:?}, tcp {:?}, local {}, ssh {}, last good {:?}",
+                shared.who_unlocked(&h),
+                h.quic(),
+                h.tcp(),
+                h.local().is_some(),
+                h.ssh.as_ref().map_or("none", |r| r.target.as_str()),
+                h.last_good.as_ref().map(|g| (g.address.as_str(), transport_label(g.transport))),
+            ));
+        }
         let (cmd, rx) = tmpsc::unbounded_channel();
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
@@ -202,7 +232,25 @@ impl Client {
                 let _ = worker.io_thread.set(std::thread::current().id());
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 match runtime {
-                    Ok(rt) => rt.block_on(supervise(worker, rx)),
+                    Ok(rt) => {
+                        // A panic here used to end the thread in silence and leave the
+                        // state where it was (Connecting, for ever): say it and stop.
+                        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            rt.block_on(supervise(worker.clone(), rx))
+                        }));
+                        if let Err(panic) = run {
+                            let why = panic
+                                .downcast_ref::<&str>()
+                                .map(|s| s.to_string())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "unknown panic".into());
+                            crate::logcat::error(&format!("{}: the network thread panicked: {why}", worker.who()));
+                            worker.set_state(ConnectionState::Failed {
+                                error: Error::new(ErrorKind::Unreachable, format!("the connection stopped: {why}")),
+                            });
+                        }
+                        crate::logcat::info(&format!("{}: network thread ends", worker.who()));
+                    }
                     Err(e) => worker.set_state(ConnectionState::Failed {
                         error: Error::new(ErrorKind::Unreachable, format!("cannot start the network runtime: {e}")),
                     }),
@@ -287,6 +335,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        crate::logcat::info(&format!("{}: client dropped, shutting down", self.shared.who()));
         let _ = self.cmd.send(Cmd::Shutdown);
         if let Some(thread) = self.thread.lock().unwrap().take()
             && !self.shared.on_io_thread()
@@ -636,6 +685,14 @@ fn plan(host: &Host, options: &Options, preferred: Transport) -> Vec<conn::Plan>
     plans
 }
 
+/// How long a whole attempt may take: its slowest plan (head start and
+/// budget), the name lookups before it, and a margin for an ssh child's
+/// report. Past it the attempt is over, whatever is still in flight.
+fn attempt_deadline(plans: &[conn::Plan], resolve_timeout: Duration) -> Duration {
+    let slowest = plans.iter().map(|p| p.delay + p.timeout).max().unwrap_or_default();
+    slowest + resolve_timeout + Duration::from_secs(5)
+}
+
 /// A duration in whole milliseconds (the log's unit).
 fn ms(d: Duration) -> u64 {
     d.as_millis().min(u128::from(u64::MAX)) as u64
@@ -648,6 +705,17 @@ fn log_dial(shared: &Shared, t: &conn::Tried) {
     if t.outcome == conn::Outcome::Skipped {
         return;
     }
+    let line = format!(
+        "{}: dial {} {} {} in {} ms (at {} ms){}",
+        shared.who(),
+        transport_label(t.transport),
+        t.addr,
+        if t.outcome == conn::Outcome::Connected { "connected" } else { "failed" },
+        ms(t.duration),
+        ms(t.elapsed),
+        t.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default(),
+    );
+    if t.outcome == conn::Outcome::Connected { crate::logcat::info(&line) } else { crate::logcat::warn(&line) }
     shared.emit(Event::Dial {
         address: t.addr.clone(),
         transport: t.transport,
@@ -745,10 +813,23 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
         shared.set_state(ConnectionState::Connecting { attempt, transport: preferred });
         let resolve_timeout = shared.options.quic_budget.min(shared.options.connect_timeout);
         let since = Instant::now();
-        // Every address of the link, on every transport, raced: the commands
-        // still come first, so dropping the client or disconnecting never
-        // waits for a dial (and a dead address never eats the whole attempt).
+        // Every attempt has a budget of its own, so the race ends by itself; this
+        // bound on the whole of it is the guarantee that a connection is never
+        // left "Connecting" for ever, whatever a dial does.
+        let deadline = attempt_deadline(&plans, resolve_timeout);
+        for p in &plans {
+            crate::logcat::info(&format!(
+                "{}: attempt {attempt} plans {} {} after {} ms, budget {} ms",
+                shared.who(),
+                transport_label(p.transport),
+                p.addr,
+                ms(p.delay),
+                ms(p.timeout)
+            ));
+        }
         let (dialed, tried, strays) = {
+            let bound = tokio::time::sleep(deadline);
+            tokio::pin!(bound);
             let dialing = conn::race(
                 plans,
                 &host.cert_pin,
@@ -762,6 +843,14 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
             loop {
                 tokio::select! {
                     r = &mut dialing => break r,
+                    () = &mut bound => {
+                        let e = Error::new(
+                            ErrorKind::Timeout,
+                            format!("no address answered within {} s", deadline.as_secs().max(1)),
+                        );
+                        crate::logcat::error(&format!("{}: attempt {attempt} overran its bound: {e}", shared.who()));
+                        break (Err(e), Vec::new(), tokio::task::JoinSet::new());
+                    }
                     cmd = rx.recv() => match cmd {
                         None => return,
                         Some(cmd) => match refuse_while_down(&shared, cmd) {
@@ -845,7 +934,27 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                 } else if choice.on_tcp_since.is_none() {
                     choice.on_tcp_since = Some(Instant::now());
                 }
+                crate::logcat::info(&format!(
+                    "{}: hello from {} over {}: version {:?}, core {:?}, features {}",
+                    shared.who(),
+                    link.addr,
+                    transport_label(link.transport),
+                    link.hello["version"].as_str().unwrap_or_default(),
+                    link.hello["core"]["name"].as_str().unwrap_or_default(),
+                    link.hello["features"].as_array().map_or(0, Vec::len),
+                ));
                 let end = Session::run(&shared, link, &mut rx, &host).await;
+                crate::logcat::info(&format!(
+                    "{}: session ended: {}",
+                    shared.who(),
+                    match &end {
+                        End::Shutdown => "shutdown".to_string(),
+                        End::Disconnect => "disconnected".to_string(),
+                        End::Reconnect => "reconnect asked".to_string(),
+                        End::Migrate(t) => format!("moving to {}", transport_label(*t)),
+                        End::Lost(e) => format!("lost: {e}"),
+                    }
+                ));
                 suspend_all(&shared);
                 match end {
                     End::Shutdown => return,
@@ -1117,10 +1226,25 @@ impl<'a> Session<'a> {
         retransmit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
         let mut last_probe = Instant::now();
+        let started = Instant::now();
+        let mut first_frame = false;
         let end = loop {
             tokio::select! {
                 f = frames.recv() => match f {
-                    Some(Ok(f)) => { s.last_rx = Instant::now(); s.frame(f); }
+                    Some(Ok(f)) => {
+                        if !first_frame {
+                            first_frame = true;
+                            crate::logcat::info(&format!(
+                                "{}: first frame (channel {}, kind {}) {} ms after hello",
+                                shared.who(),
+                                f.channel,
+                                f.kind,
+                                started.elapsed().as_millis()
+                            ));
+                        }
+                        s.last_rx = Instant::now();
+                        s.frame(f);
+                    }
                     Some(Err(e)) => break End::Lost(Error::new(ErrorKind::Lost, format!("the connection broke: {e}"))),
                     None => break End::Lost(Error::new(ErrorKind::Lost, "the core closed the connection")),
                 },
@@ -1508,6 +1632,12 @@ impl<'a> Session<'a> {
                 Ok(r) => {
                     self.events_channel = r["channel"].as_u64().map(|c| c as u32);
                     self.terminals = Terminals::from_snapshot(&r);
+                    crate::logcat::info(&format!(
+                        "{}: subscribed (events channel {:?}, {} terminals)",
+                        self.shared.who(),
+                        self.events_channel,
+                        self.terminals.live().len()
+                    ));
                     if let Some(ch) = self.events_channel {
                         self.send(ch, frame::CREDIT, &(1u32 << 20).to_le_bytes());
                         if let Some(early) = self.early_frames.remove(&ch) {
@@ -1520,6 +1650,7 @@ impl<'a> Session<'a> {
                     self.publish_terminals();
                 }
                 Err(e) => {
+                    crate::logcat::error(&format!("{}: events.subscribe refused: {e}", self.shared.who()));
                     self.prune_early_frames();
                     self.shared.emit(Event::Core {
                         kind: "subscribe_failed".into(),
@@ -1734,6 +1865,29 @@ mod tests {
         let p = plan(&old, &o, Transport::Quic);
         assert_eq!(p.len(), 1);
         assert_eq!((p[0].transport, p[0].delay), (Transport::Quic, Duration::ZERO));
+    }
+
+    /// The bound on a whole attempt covers its slowest plan (an ssh dial behind
+    /// its head start, a late candidate's stagger) plus the name lookups.
+    #[test]
+    fn an_attempt_is_bounded_by_its_slowest_plan() {
+        let host = Host {
+            name: "h".into(),
+            address: "10.0.0.1:4433".into(),
+            quic_candidates: vec!["10.0.0.1:4433".into(), "10.0.0.2:4433".into(), "10.0.0.3:4433".into()],
+            tcp_address: Some("10.0.0.1:4434".into()),
+            ssh: Some(SshRoute { target: "box".into(), via: false, session: None }),
+            ..Host::default()
+        };
+        let o = Options::default();
+        let plans = plan(&host, &o, Transport::Quic);
+        let d = attempt_deadline(&plans, Duration::from_secs(3));
+        // ssh: 4 s behind, 25 s of its own; then 3 s of lookups and 5 s of margin.
+        assert_eq!(d, o.ssh_delay + o.ssh_budget + Duration::from_secs(3) + Duration::from_secs(5));
+        for p in &plans {
+            assert!(p.delay + p.timeout < d);
+        }
+        assert_eq!(attempt_deadline(&[], Duration::from_secs(1)), Duration::from_secs(6));
     }
 
     #[test]
