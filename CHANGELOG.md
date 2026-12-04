@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-12-04
+
+### New
+- **Tab strip on the desktop terminal.** The terminal header is gone. The strip at the top has a search button, one tab per terminal with the program's logo, its title and its status (a spinner while it works, an amber dot when it needs you, a blue dot when it finished), a close button on the open tab, and `+`. Many tabs shrink and then scroll, and the open tab is kept in view. The host line moved to the tab's hover card (#109).
+- **Go to... dialog.** `Ctrl+K`, the strip's search button or the sidebar's head opens a "Go to..." dialog listing every host's spaces and tabs, the active host first. Type to filter by space, host, tab, folder, title or agent, move with the arrow keys, open with Enter or a click, pick with `Alt+1..9` and close with Esc. It replaces the 0.1.38 switcher popover (#109).
+
+### Changed
+- **One Claude Code icon.** Claude Code shows the orange creature everywhere: the phone's session list, pane title bars, the switcher, the tab strip, the sidebar and the Agents panel. The white starburst is gone (#107).
+
+### Fixed
+- **A Super or Compose key press no longer holds a modifier in the desktop terminal (Linux).** After one Super tap, every later key in that terminal was sent as a Super chord: Backspace deleted the whole line in Claude Code, letters such as k and c did not print, and Enter on a permission prompt did nothing. A Compose key on Right Alt latched Alt the same way. A modifier's own key press from the page now latches nothing (#108).
+
 ## [0.1.38] - 2026-12-04
 
 ### New
