@@ -2612,3 +2612,237 @@ test "Go to... opens from Ctrl+K, the strip's search and the sidebar's head, lis
   clock settle
   expect tree has "switcher-create"
   expect tree missing "goto-row-demostudio~1"
+
+// ---- the phone's parity with the desktop: the agents by status, Go to..., a tab's status, find ----
+test "the phone Home shows the agents by status: a blocked one with what it waits for and its prompt, a working one with its activity"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // Sessions by space first, the segmented control above them.
+  expect tree has "home-view"
+  expect tree has "row-demostudio~1"
+  expect tree missing "phone-agents"
+  tap "view-agents"
+  clock settle
+  clock data
+  expect state phoneView == "agents"
+  expect tree has "phone-agents"
+  expect tree missing "row-demostudio~1"
+  expect tree has "agents-group-blocked"
+  expect tree has "agents-group-running"
+  expect text "agent-title-demostudio~2" == "Codex"
+  expect text "agent-blocked-label-demostudio~2" == "Waiting for permission"
+  expect text "agent-detail-demostudio~2" == "Allow pnpm db:migrate?"
+  expect tree has "agent-status-demostudio~2-blocked"
+  expect text "agent-detail-demostudio~1" == "Adding Apple Pay to checkout"
+  expect tree has "agent-status-demostudio~1-running"
+  expect text "agent-detail-demoair~1" == "Translating the pricing page"
+  // A shell or an editor is no agent.
+  expect tree missing "agent-demostudio~4"
+  // The choice is kept, and a row opens its terminal.
+  reload
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "phone-agents"
+  tap "agent-demostudio~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~2"
+  back
+  clock settle
+  tap "view-sessions"
+  clock settle
+  clock data
+  expect tree has "row-demostudio~1"
+  expect tree missing "phone-agents"
+
+test "the phone Home says which sessions wait for the person, and its row leads to them"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // One session waits in the demo: the row names it and what it waits for, and a tap opens it.
+  expect tree has "attention"
+  expect text "attention-text" == "Codex: Waiting for permission"
+  tap "attention"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~2"
+  back
+  clock settle
+  // The agents view has no attention row: its Blocked group is first.
+  tap "view-agents"
+  clock settle
+  clock data
+  expect tree has "phone-agents"
+  expect tree missing "attention"
+
+test "the phone's Go to... sheet lists every space's tabs with their status, filters, and goes from the terminal's header"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "terminal-goto"
+  tap "terminal-goto"
+  clock settle
+  clock data
+  expect tree has "route-goto"
+  expect text "goto-title" == "Go to…"
+  expect tree has "goto-space-demostudio~storefront"
+  expect tree has "goto-space-demostudio~design-system"
+  expect tree has "goto-space-demoair~marketing-site"
+  expect tree has "goto-status-demostudio~1-running"
+  expect tree has "goto-status-demostudio~2-blocked"
+  expect text "goto-blocked-demostudio~2" == "needs you"
+  expect text "goto-done-demostudio~5" == "finished"
+  expect tree has "goto-status-demostudio~5-done"
+  // Typing filters by space; a tap goes there, in place of the terminal it was opened over.
+  type "switcher-input" "marketing"
+  clock settle
+  expect tree missing "goto-space-demostudio~storefront"
+  expect tree has "goto-row-demoair~1"
+  tap "goto-row-demoair~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "route-goto"
+  expect state termKey == "demoair~1"
+  expect state activeHost == "demoair"
+  back
+  clock settle
+  expect state routeKey == ""
+  // Home's More menu opens it too; "finished" finds the tabs that are done, and Return goes to the first.
+  tap "home-more"
+  tap "menu-goto"
+  clock settle
+  clock data
+  expect tree has "route-goto"
+  expect state switcherQuery == ""
+  type "switcher-input" "finished"
+  clock settle
+  expect tree has "goto-row-demostudio~5"
+  expect tree missing "goto-row-demostudio~1"
+  type "switcher-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "route-goto"
+  expect state termKey == "demostudio~5"
+
+test "the phone's Go to... makes a space when nothing matches, and Close leaves it"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "home-more"
+  tap "menu-goto"
+  clock settle
+  clock data
+  type "switcher-input" "zzqq"
+  clock settle
+  expect tree has "switcher-create"
+  expect tree missing "goto-row-demostudio~1"
+  tap "goto-close"
+  clock settle
+  expect tree missing "route-goto"
+  tap "home-more"
+  tap "menu-goto"
+  clock settle
+  clock data
+  type "switcher-input" "zzqq"
+  clock settle
+  tap "switcher-create"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  // The new space (on the host Home shows first) opens its terminal at once.
+  expect tree missing "route-goto"
+  expect state term.workspace == "zzqq"
+
+test "the phone's tab bar shows each tab's status, as the desktop strip does"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "tab-bar"
+  expect tree has "tab-status-demostudio~1-running"
+  expect tree has "tab-status-demostudio~2-blocked"
+  expect tree missing "tab-status-demostudio~3-idle"
+  expect tree missing "tab-strip"
+
+test "the phone finds in the terminal from its menu: the bar counts, steps and closes"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "find-bar"
+  tap "terminal-more"
+  tap "tmenu-find"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "find-bar"
+  type "find-input" "PAYMENT"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "1 of 3"
+  tap "find-next"
+  clock settle
+  clock +1000
+  clock data
+  expect text "find-count" == "2 of 3"
+  tap "find-close"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "find-bar"
+
+test "the desktop keeps its own: the Agents panel and the Ctrl+K dialog, none of the phone's Home control, attention row or Go to sheet"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "agents-panel"
+  expect tree missing "home-view"
+  expect tree missing "attention"
+  expect tree missing "phone-agents"
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "terminal-goto"
+  tap "terminal-more"
+  clock settle
+  expect tree missing "tmenu-find"

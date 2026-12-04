@@ -3340,4 +3340,26 @@ mod tests {
         a.raise(&key, Status::Done);
         assert_eq!(a.alert.as_ref().map(|x| x.kind.as_str()), Some("done"));
     }
+
+    // The phone's Home draws its attention row and its Agents list from these rows alone (app.contract
+    // `waitingRows`, `agentRows`): the sessions it says wait are the badge's, each says what it waits for and
+    // the prompt itself, and a working agent says what it is doing.
+    #[test]
+    fn the_rows_the_phone_lists_as_waiting_are_the_badges_and_say_what_they_wait_for() {
+        let a = demo_app();
+        let home = a.home(&HomeQuery::default());
+        let rows: Vec<&SessionRow> = home.hosts.iter().flat_map(|h| h.workspaces.iter()).flat_map(|w| w.rows.iter()).collect();
+        let waiting: Vec<&&SessionRow> = rows.iter().filter(|r| r.status == Status::Blocked).collect();
+        assert!(!waiting.is_empty(), "the demo has a session waiting");
+        assert_eq!(waiting.len(), home.attention, "the phone's waiting count is the badge's");
+        for r in &waiting {
+            assert!(!r.blocked_label.is_empty(), "{r:?}");
+            assert!(!r.status_detail.is_empty(), "{r:?}");
+        }
+        let working: Vec<&&SessionRow> = rows.iter().filter(|r| r.agent && r.status == Status::Running).collect();
+        assert!(!working.is_empty(), "the demo has an agent at work");
+        assert!(working.iter().all(|r| !r.status_detail.is_empty()), "{working:?}");
+        // Nothing else carries a waiting label.
+        assert!(rows.iter().filter(|r| r.status != Status::Blocked).all(|r| r.blocked_label.is_empty()));
+    }
 }
