@@ -270,6 +270,30 @@ pub struct TabView {
     /// A terminal of the tab is waiting for the person (`Status::Blocked`): the
     /// tab stays in the lists and the walk, whatever the person settled.
     pub blocked: bool,
+    /// The most urgent status of its live terminals (blocked, then running, then
+    /// done, else idle): the same per-terminal status the sidebar's Agents list
+    /// draws, so a tab's spinner or dot matches the sidebar's.
+    pub status: Status,
+    /// Its lead terminal (the first agent among its live terminals, else the
+    /// first): where it is (`~` for the home directory), its title, and how it shows.
+    pub cwd: String,
+    pub title: String,
+    pub app: AppKind,
+    pub program: crate::programs::Program,
+    /// The lead terminal runs an agent (Claude Code, Antigravity, ...).
+    pub agent: bool,
+}
+
+/// A space and its tabs as the desktop's Go to... dialog lists them: every
+/// space of every host, the active host first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GotoSpace {
+    /// `host~workspace`, the sidebar section's key (its avatar colour comes from it).
+    pub key: String,
+    pub name: String,
+    pub host: HostId,
+    pub host_name: String,
+    pub tabs: Vec<TabView>,
 }
 
 /// One card of the switcher.
@@ -2552,6 +2576,22 @@ impl AppCore {
         // terminal is blocked has an agent waiting for the person.
         let statuses: BTreeMap<&str, Status> =
             workspaces.iter().flat_map(|w| w.terminals.iter().map(|t| (t.id.as_str(), t.status))).collect();
+        let terms: BTreeMap<&str, &crate::model::Terminal> =
+            workspaces.iter().flat_map(|w| w.terminals.iter().map(|t| (t.id.as_str(), t))).collect();
+        let home = self.backend().server_info(host).map(|s| s.home).unwrap_or_default();
+        // A tab's look: its most urgent status, and its lead terminal (the first agent, else the first).
+        let look = |ids: &[&String]| {
+            let ts: Vec<&crate::model::Terminal> = ids.iter().filter_map(|id| terms.get(id.as_str()).copied()).collect();
+            let status = [Status::Blocked, Status::Running, Status::Done]
+                .into_iter()
+                .find(|s| ts.iter().any(|t| t.status == *s))
+                .unwrap_or(Status::Idle);
+            let lead = ts.iter().find(|t| t.is_agent()).or(ts.first()).copied();
+            match lead {
+                Some(t) => (status, short_cwd(&t.cwd, &home), t.display_title(), t.app(), t.shown(), t.is_agent()),
+                None => (status, String::new(), String::new(), AppKind::Generic, crate::programs::Program::default(), false),
+            }
+        };
         let key = |t: &str| TerminalKey::new(host, t).encode();
         let mut out = Vec::new();
         for w in &workspaces {
@@ -2566,7 +2606,14 @@ impl AppCore {
                     continue;
                 }
                 let blocked = live_terms.iter().any(|t| statuses.get(t.as_str()) == Some(&Status::Blocked));
+                let (status, cwd, title, app, program, agent) = look(&live_terms);
                 tabs.push(TabView {
+                    status,
+                    cwd,
+                    title,
+                    app,
+                    program,
+                    agent,
                     id: tab.id.clone(),
                     label: tab.label(i),
                     name: tab.name.trim().to_string(),
@@ -2583,7 +2630,14 @@ impl AppCore {
             }
             for t in &w.terminals {
                 if !held.contains(&t.id) {
+                    let (status, cwd, title, app, program, agent) = look(&[&t.id]);
                     tabs.push(TabView {
+                        status,
+                        cwd,
+                        title,
+                        app,
+                        program,
+                        agent,
                         id: String::new(),
                         label: t.display_title(),
                         name: String::new(),
@@ -2599,6 +2653,62 @@ impl AppCore {
                 }
             }
             out.push(SpaceView { id: space.id.clone(), name: w.name.clone(), folder: w.cwd.clone(), machine: space.machine().unwrap_or_default().to_string(), tabs });
+        }
+        out
+    }
+
+    /// Every space of every host with its tabs, the active host first (`active`
+    /// as [`HomeQuery::active`]), for the desktop's Go to... dialog. A host whose
+    /// document is not read lists its plain workspaces, each terminal a tab of
+    /// its own; a space on a machine that is a host of its own is listed there
+    /// only (as the sidebar does). Settled tabs are left out, as from the tab bar.
+    pub fn goto_spaces(&self, active: &str) -> Vec<GotoSpace> {
+        let configs = self.all_configs();
+        let mut out = Vec::new();
+        for h in self.ordered_hosts(active) {
+            let spaces = self.spaces(&h.id);
+            if spaces.is_empty() {
+                let home = self.backend().server_info(&h.id).map(|s| s.home).unwrap_or_default();
+                for w in self.backend().workspaces(&h.id) {
+                    let tabs: Vec<TabView> = w
+                        .terminals
+                        .iter()
+                        .map(|t| TabView {
+                            id: String::new(),
+                            label: t.display_title(),
+                            name: String::new(),
+                            key: TerminalKey::new(h.id.clone(), t.id.clone()).encode(),
+                            terminals: vec![TerminalKey::new(h.id.clone(), t.id.clone()).encode()],
+                            loose: true,
+                            pos: 0,
+                            can_left: false,
+                            can_right: false,
+                            settled: false,
+                            blocked: t.status == Status::Blocked,
+                            status: t.status,
+                            cwd: short_cwd(&t.cwd, &home),
+                            title: t.display_title(),
+                            app: t.app(),
+                            program: t.shown(),
+                            agent: t.is_agent(),
+                        })
+                        .collect();
+                    if !tabs.is_empty() {
+                        out.push(GotoSpace { key: format!("{}{}{}", h.id, crate::model::KEY_SEP, w.id), name: w.name.clone(), host: h.id.clone(), host_name: h.name.clone(), tabs });
+                    }
+                }
+                continue;
+            }
+            for s in spaces {
+                if machine_is_another_host(&s.machine, &h.id, &configs) {
+                    continue;
+                }
+                let tabs: Vec<TabView> = s.tabs.into_iter().filter(|t| !t.settled).collect();
+                if tabs.is_empty() {
+                    continue;
+                }
+                out.push(GotoSpace { key: format!("{}{}{}", h.id, crate::model::KEY_SEP, s.id), name: s.name, host: h.id.clone(), host_name: h.name.clone(), tabs });
+            }
         }
         out
     }
@@ -2796,6 +2906,47 @@ mod tests {
         }
         // A host without a document has none.
         assert!(a.spaces("nobody").is_empty());
+    }
+
+    #[test]
+    fn a_tabs_status_and_look_are_its_terminals_as_the_sidebar_has_them() {
+        let a = demo_app();
+        for s in a.spaces("demostudio") {
+            for t in &s.tabs {
+                // The status is the most urgent of the tab's terminals, the very one the sidebar's rows carry.
+                let rows: Vec<SessionRow> = t.terminals.iter().filter_map(|k| a.find_row(&TerminalKey::decode(k).unwrap()).map(|(r, _)| r)).collect();
+                assert_eq!(rows.len(), t.terminals.len(), "{t:?}");
+                let want = [Status::Blocked, Status::Running, Status::Done].into_iter().find(|s| rows.iter().any(|r| r.status == *s)).unwrap_or(Status::Idle);
+                assert_eq!(t.status, want, "{t:?}");
+                assert_eq!(t.blocked, want == Status::Blocked);
+                // The look is the lead terminal's: the first agent, else the first terminal.
+                let lead = rows.iter().find(|r| r.agent).unwrap_or(&rows[0]);
+                assert_eq!((&t.cwd, &t.title, t.agent), (&lead.cwd, &lead.title, lead.agent), "{t:?}");
+                assert_eq!(t.program, lead.program);
+            }
+        }
+    }
+
+    #[test]
+    fn go_to_lists_every_hosts_spaces_with_their_unsettled_tabs_active_host_first() {
+        let mut a = demo_app();
+        let spaces = a.spaces("demostudio");
+        let g = a.goto_spaces("demostudio");
+        assert!(!g.is_empty());
+        assert_eq!(g[0].host, "demostudio", "the active host comes first");
+        let studio: Vec<&GotoSpace> = g.iter().filter(|s| s.host == "demostudio").collect();
+        assert_eq!(studio.len(), spaces.len());
+        for (gs, s) in studio.iter().zip(&spaces) {
+            assert_eq!(gs.name, s.name);
+            assert_eq!(gs.key, format!("demostudio{}{}", crate::model::KEY_SEP, s.id));
+            assert_eq!(gs.tabs.iter().map(|t| &t.key).collect::<Vec<_>>(), s.tabs.iter().map(|t| &t.key).collect::<Vec<_>>());
+            assert_eq!(gs.host_name, "Studio");
+        }
+        // A settled tab leaves the list, as it leaves the tab bar.
+        let tab = spaces[0].tabs[0].id.clone();
+        a.set_settled(std::slice::from_ref(&tab));
+        let after = a.goto_spaces("demostudio");
+        assert!(after.iter().flat_map(|s| s.tabs.iter()).all(|t| t.id != tab || t.blocked));
     }
 
     #[test]
