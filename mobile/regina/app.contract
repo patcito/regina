@@ -4374,7 +4374,12 @@ component SessionIcon
     size: number
   view
     view width=size height=size border-radius=(size * 0.26) background-color=tile display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
-      image icon color="ink.on-tile" font-size=(size * 0.6)
+      // A `symbol:` glyph is drawn white on the tile; a picture (Claude Code's one logo, the
+      // program table's orange creature) is drawn as it is.
+      if icon.startsWith("symbol:")
+        image icon color="ink.on-tile" font-size=(size * 0.6)
+      else
+        image icon alt="" width=(size * 0.72) height=(size * 0.72) object-fit="contain" flex-shrink=0
 
 // One section of the desktop settings window's list (beside the page): its icon and name, lit when its page is open.
 component SettingsNavItem
