@@ -2612,3 +2612,77 @@ test "Go to... opens from Ctrl+K, the strip's search and the sidebar's head, lis
   clock settle
   expect tree has "switcher-create"
   expect tree missing "goto-row-demostudio~1"
+
+// ---- the phone's parity with the desktop: the agents by status, Go to..., a tab's status, find ----
+test "the phone Home shows the agents by status: a blocked one with what it waits for and its prompt, a working one with its activity"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // Sessions by space first, the segmented control above them.
+  expect tree has "home-view"
+  expect tree has "row-demostudio~1"
+  expect tree missing "phone-agents"
+  tap "view-agents"
+  clock settle
+  clock data
+  expect state phoneView == "agents"
+  expect tree has "phone-agents"
+  expect tree missing "row-demostudio~1"
+  expect tree has "agents-group-blocked"
+  expect tree has "agents-group-running"
+  expect text "agent-title-demostudio~2" == "Codex"
+  expect text "agent-blocked-label-demostudio~2" == "Waiting for permission"
+  expect text "agent-detail-demostudio~2" == "Allow pnpm db:migrate?"
+  expect tree has "agent-status-demostudio~2-blocked"
+  expect text "agent-detail-demostudio~1" == "Adding Apple Pay to checkout"
+  expect tree has "agent-status-demostudio~1-running"
+  expect text "agent-detail-demoair~1" == "Translating the pricing page"
+  // A shell or an editor is no agent.
+  expect tree missing "agent-demostudio~4"
+  // The choice is kept, and a row opens its terminal.
+  reload
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "phone-agents"
+  tap "agent-demostudio~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~2"
+  back
+  clock settle
+  tap "view-sessions"
+  clock settle
+  clock data
+  expect tree has "row-demostudio~1"
+  expect tree missing "phone-agents"
+
+test "the phone Home says which sessions wait for the person, and its row leads to them"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // One session waits in the demo: the row names it and what it waits for, and a tap opens it.
+  expect tree has "attention"
+  expect text "attention-text" == "Codex: Waiting for permission"
+  tap "attention"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~2"
+  back
+  clock settle
+  // The agents view has no attention row: its Blocked group is first.
+  tap "view-agents"
+  clock settle
+  clock data
+  expect tree has "phone-agents"
+  expect tree missing "attention"
+

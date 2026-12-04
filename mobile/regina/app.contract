@@ -832,6 +832,8 @@ component Regina
   state switcherOpen = false
   state switcherQuery = ""
   state switcherSel = 0
+  // The phone's Home shows the sessions by space, or the agents by status (the desktop sidebar's Agents panel).
+  state phoneView = "sessions" persist
   // The sidebar's right edge and the Agents panel's top edge while dragged (px moved; 0 when not), what was written
   // until the layout reads it back (0: nothing held), and the lists' height (the share's unit).
   state sideDrag = 0
@@ -1057,6 +1059,10 @@ component Regina
   derive ovCur = ovSel != "" ? ovSel : ovAll.filter(t => t.active).map(t => t.key).join("")
   derive ovAt = ovAll.filter(t => t.key == ovCur)
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
+  // The phone's Home lists the agents by status: the person picked it and there are agents to list.
+  derive phoneAgents = not desktop and phoneView == "agents" and agentRows.length > 0
+  // The phone's attention row: the one session waiting and what for, or how many wait.
+  derive waitingText = waitingRows.length == 1 ? (match waitingRows.at(0) { case some(r) => (r.blockedLabel != "" ? `${r.title}: ${r.blockedLabel}` : `${r.title} needs you`), case none => "" }) : `${waitingRows.length} sessions need you`
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
   // A desktop window (Linux, Windows, macOS): a hardware keyboard and a mouse, no camera, no
@@ -1820,6 +1826,21 @@ component Regina
   action toggleStatus(s: string)
     statusFilter = toggled(statusFilter, s)
     buzz()
+  // The phone's Home: sessions by space or agents by status.
+  action setPhoneView(v: string)
+    phoneView = v
+    buzz()
+  // The attention row: the one waiting session opens; several show the agents, the waiting ones first.
+  action showWaiting
+    if waitingRows.length == 1
+      openTerminal(waitingRows.map(r => r.key).join(""))
+    else if waitingRows.filter(r => not r.agent).length == 0
+      phoneView = "agents"
+      buzz()
+    else
+      // A waiting session that is no agent is not in the agents' list: the sessions list shows the blocked ones.
+      statusFilter = ["blocked"]
+      buzz()
   action filterHost(h: string)
     hostFilter = h
     buzz()
@@ -2779,6 +2800,20 @@ component Regina
                   image "symbol:more"
                 if searching
                   input id="search-input" type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" width="100%"
+              // The phone's Home: the sessions by space, or the agents by status (the desktop sidebar's Agents panel), a
+              // segmented control (a radiogroup: UISegmentedControl on iOS, Material's segmented buttons on Android).
+              if home.ready and home.empty == "" and agentRows.length > 0
+                row role="radiogroup" aria-label="Show" padding="0 16px 8px" testId="home-view"
+                  button role="radio" aria-checked=(not phoneAgents) press=setPhoneView("sessions") testId="view-sessions"
+                    text "Sessions"
+                  button role="radio" aria-checked=phoneAgents press=setPhoneView("agents") testId="view-agents"
+                    text "Agents"
+              // Sessions waiting for the person (an agent's permission prompt, a question): one tap from the sessions list.
+              if home.ready and home.empty == "" and waitingRows.length > 0 and not phoneAgents
+                button press=showWaiting aria-label=waitingText appearance="none" display="flex" align-items="center" gap=8 margin="0 16px 8px" padding="8px 12px" border-radius=12 background-color=amberSoft testId="attention"
+                  view width=8 height=8 border-radius=4 background-color=amberInk flex-shrink=0 aria-hidden=true
+                  text waitingText font="-exact-footnote" font-weight=600 color=amberInk flex=1 min-width=0 line-clamp=1 text-align="left" testId="attention-text"
+                  image "symbol:forward-chevron" color=amberInk aria-hidden=true
             if desktop and appupd.available and updateDismissed != appupd.version
               row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="update-banner"
                 image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
@@ -2920,6 +2955,32 @@ component Regina
                                       text r.statusDetail font-size=11.5 color="-exact-secondary-label" line-clamp=1 padding-top=1 testId=`agent-detail-${r.key}`
                                     else if r.status == "done" and r.statusDetail != ""
                                       text r.statusDetail font-size=11 color="-exact-tertiary-label" line-clamp=1 testId=`agent-detail-${r.key}`
+            else if phoneAgents
+                // The phone's agents, as the desktop's Agents panel groups them: Blocked (with what it waits for and
+                // the prompt itself), Working (its current activity), Done and Idle.
+                list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="phone-agents"
+                  for g in ["blocked", "running", "done", "idle"] key=g
+                    if agentRows.filter(r => r.status == g).length > 0
+                      section
+                        header
+                          row gap=6 align-items="center" testId=`agents-group-${g}`
+                            text (g == "blocked" ? "Blocked" : (g == "running" ? "Working" : (g == "done" ? "Done" : "Idle"))) font="-exact-footnote" font-weight=600 color=(g == "blocked" ? amberInk : "-exact-secondary-label")
+                            text `${agentRows.filter(r => r.status == g).length}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`agents-count-${g}`
+                        for r in agentRows.filter(r => r.status == g) key=r.key
+                          link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="flex-start" gap=10 testId=`agent-${r.key}`
+                            SessionIcon(icon=r.icon, tile=r.tile, size=30)
+                            column flex=1 min-width=0 gap=2
+                              row gap=6 align-items="center" min-width=0
+                                text r.title font-weight=600 flex=1 min-width=0 line-clamp=1 testId=`agent-title-${r.key}`
+                                TabStatus(status=r.status, agent=true, size=12, tid=`agent-status-${r.key}`)
+                                text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`agent-ago-${r.key}`
+                              text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`agent-sub-${r.key}`
+                              if r.status == "blocked"
+                                text (r.blockedLabel != "" ? r.blockedLabel : "Waiting for permission") font="-exact-footnote" font-weight=600 color=amberInk line-clamp=1 testId=`agent-blocked-label-${r.key}`
+                                if r.statusDetail != ""
+                                  text r.statusDetail font="-exact-footnote" color="-exact-label" line-clamp=3 testId=`agent-detail-${r.key}`
+                              else if r.statusDetail != ""
+                                text r.statusDetail font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId=`agent-detail-${r.key}`
             else
                 list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
                   for h in home.hosts key=h.id
