@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-04
+
+### New
+- **Live terminal status in the desktop sidebar.** Sessions are grouped as Blocked, Working, Done and Idle. A blocked session shows what it is waiting for (a permission, an answer or a login) with the prompt itself, and a working one shows its current activity and how long it has been running.
+- **Keyboard machine and session switcher.** `Ctrl+K` (`⌘K` on macOS) opens a switcher at the top left of the desktop app. Type to filter hosts, spaces and sessions, move with the arrow keys, open with Enter and close with Esc. Each entry shows its `Alt+1..9` (`⌘1..9`) shortcut, and the footer creates a new session or adds a remote host.
+
+### Fixed
+- **Terminals stay exact after more output than the raw ring holds.** A busy terminal that printed past its 4 MiB ring lost its alternate screen, modes and first rows on reattach, and cursor position queries were answered `1;1`. The core now builds the live screen before the ring would drop anything and answers those queries from it (#101).
+- **Cursor and device queries are answered in order.** `CSI 6n` and `CSI c` sent together get their replies in the order they were asked, crash recovery no longer replays old cursor queries to new viewers, and each terminal's QUIC stream queue is bounded so one stalled terminal cannot hold up the others (#103).
+- **Typing in the desktop terminal after switching tabs.** Returning to a tab, or a late blur, could leave keystrokes dropped until you clicked the terminal (#104).
+
 ## [0.1.37] - 2026-12-03
 
 ### Changed
