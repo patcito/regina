@@ -2828,3 +2828,21 @@ test "the phone finds in the terminal from its menu: the bar counts, steps and c
   clock data
   expect tree missing "find-bar"
 
+test "the desktop keeps its own: the Agents panel and the Ctrl+K dialog, none of the phone's Home control, attention row or Go to sheet"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "agents-panel"
+  expect tree missing "home-view"
+  expect tree missing "attention"
+  expect tree missing "phone-agents"
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "terminal-goto"
+  tap "terminal-more"
+  clock settle
+  expect tree missing "tmenu-find"

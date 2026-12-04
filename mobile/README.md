@@ -732,6 +732,21 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   Settings › Remote Hosts' `hosts-add` and `hosts-connect`) and its own two
   steps are driven headless; `run.sh contract` also refuses any `dialog` only
   `showModal` would present, the shape Android cannot show.
+- **The desktop's agent views, phone-shaped.** Home has a segmented control
+  (a `radiogroup`: `UISegmentedControl` on iOS, Material's segmented buttons on
+  Android) between the sessions by space and the agents by status, grouped as
+  the desktop's Agents panel: Blocked (what it waits for and the prompt
+  itself), Working (its activity), Done, Idle. An amber row above the sessions
+  says which session waits, or how many; a tap opens the one, or shows them.
+  The desktop's Ctrl+K "Go to..." is a sheet (`/goto`, `navigationDetent="large"`,
+  a route, not a `dialog`, for Android) opened from the terminal's header and
+  Home's More menu: every host's spaces as sections, each tab with its status,
+  "needs you" or "finished", the agent and where it is; typing filters, a tap or
+  Return goes there, nothing matching makes the space. The tab bar shows each
+  tab's spinner and dots, and the terminal's menu opens find over the terminal
+  and its scrollback (the desktop's Ctrl+Shift+F bar). All of it reads the
+  sources the desktop does (`home`, `gotoList`, `terminal`); nothing new in
+  the data crate.
 
 ### Portrait only
 
