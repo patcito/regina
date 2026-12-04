@@ -235,8 +235,10 @@ fn texts(args: &[Value], i: usize) -> Vec<String> {
 
 // ---- conversions --------------------------------------------------------------
 
+/// A session's icon: an app.forma glyph (`symbol:icon.app-<id>`), or Claude Code's one logo, the
+/// program picture (`assets/icons/programs/claude.svg`); `SessionIcon` draws either.
 fn app_icon(app: AppKind) -> String {
-    format!("symbol:icon.app-{}", app.id())
+    app.icon()
 }
 
 /// The six strong hues the old desktop app drew its space avatars in, one per space.

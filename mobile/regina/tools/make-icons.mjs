@@ -52,8 +52,8 @@ const star = (cx, cy, rays, outer, inner, turn = 0) => {
 };
 
 const icons = {
-  // What runs in a terminal (white on the row's coloured tile).
-  'app-claude': star(12, 12, 8, 9.5, 3.2),
+  // What runs in a terminal (white on the row's coloured tile). Claude Code has none here: its one
+  // logo is the program table's picture, assets/icons/programs/claude.svg (regina-app AppKind::icon).
   'app-codex': ring(12, 12, 9.5, 2) + stroke([[8, 9], [11, 12], [8, 15]], 2) + rect(12, 14, 5, 2, 1),
   'app-gemini': star(12, 12, 4, 10, 2.6),
   'app-git': circle(7, 5.5, 2.5) + circle(7, 18.5, 2.5) + circle(17, 8.5, 2.5) + rect(6, 7, 2, 10) + stroke([[17, 10.5], [17, 12], [8, 15.5]], 2),

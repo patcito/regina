@@ -5,7 +5,6 @@
 forma regina
 
 icons
-  icon.app-claude = icon(svg "icons/app-claude.svg")
   icon.app-codex = icon(svg "icons/app-codex.svg")
   icon.app-gemini = icon(svg "icons/app-gemini.svg")
   icon.app-git = icon(svg "icons/app-git.svg")

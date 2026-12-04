@@ -366,10 +366,23 @@ impl AppKind {
         }
     }
 
-    /// The tile's colour (a fixed brand-neutral hue per kind; the glyph is white).
+    /// What a session's icon draws (the phone's rows, the terminal header, a pane's title bar, the
+    /// switcher): `symbol:icon.app-<id>`, a one-colour glyph from app.forma drawn white on
+    /// [`AppKind::tile`]; Claude Code is the exception, its one logo everywhere is the program
+    /// table's picture (`assets/icons/programs/claude.svg`, the orange creature the desktop sidebar
+    /// draws), so Regina never shows two different Claude icons.
+    pub fn icon(self) -> String {
+        match self {
+            AppKind::ClaudeCode => format!("assets/icons/programs/{}", crate::programs::of(None, &["claude".into()]).icon),
+            _ => format!("symbol:icon.app-{}", self.id()),
+        }
+    }
+
+    /// The tile's colour (a fixed brand-neutral hue per kind; the glyph is white). Claude Code's is
+    /// the program table's dark tile, under its orange logo.
     pub fn tile(self) -> &'static str {
         match self {
-            AppKind::ClaudeCode => "#d9663f",
+            AppKind::ClaudeCode => "#1c1d21",
             AppKind::Codex => "#2b2b2f",
             AppKind::Gemini => "#5b6ee8",
             AppKind::Git => "#2f9e5b",
@@ -656,6 +669,31 @@ mod tests {
         assert_eq!(AppKind::detect("gemini", ""), AppKind::Gemini);
         assert_eq!(AppKind::detect("htop", ""), AppKind::Generic);
         assert_eq!(AppKind::detect("", ""), AppKind::Shell);
+    }
+
+    #[test]
+    fn claude_has_one_icon_the_programs_creature_and_no_second_glyph() {
+        // Every surface draws Claude Code with the program table's logo (the orange creature the
+        // desktop sidebar draws), on its tile: never a second, app.forma glyph of its own.
+        let claude = crate::programs::of(None, &["claude".into()]);
+        assert_eq!(claude.icon, "claude.svg");
+        assert_eq!(AppKind::ClaudeCode.icon(), format!("assets/icons/programs/{}", claude.icon));
+        assert_eq!(AppKind::ClaudeCode.tile(), claude.tile);
+        let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../regina");
+        let logo = std::fs::read_to_string(app.join(AppKind::ClaudeCode.icon())).expect("the creature ships");
+        assert!(logo.contains("#D97757"), "the creature is the orange one");
+        let forma = std::fs::read_to_string(app.join("app.forma")).expect("app.forma");
+        let make = std::fs::read_to_string(app.join("tools/make-icons.mjs")).expect("make-icons.mjs");
+        assert!(!forma.contains("icon.app-claude"), "app.forma declares a second Claude icon");
+        assert!(!make.contains("'app-claude'"), "make-icons.mjs draws a second Claude icon");
+        assert!(!app.join("assets/icons/app-claude.svg").exists(), "a second Claude icon is shipped");
+        // The other kinds keep their own app.forma glyph, declared and shipped.
+        for k in AppKind::ALL.into_iter().filter(|k| *k != AppKind::ClaudeCode) {
+            assert_eq!(k.icon(), format!("symbol:icon.app-{}", k.id()));
+            let line = format!("icon.app-{0} = icon(svg \"icons/app-{0}.svg\")", k.id());
+            assert!(forma.contains(&line), "{line}");
+            assert!(app.join(format!("assets/icons/app-{}.svg", k.id())).exists(), "{}", k.id());
+        }
     }
 
     #[test]
