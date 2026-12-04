@@ -3149,8 +3149,12 @@ component Regina
                 scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center"
                     for t in term.tabs.filter(t => not t.settled) key=t.key
-                      button id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp hover=tabHover(t.key) pointermove=tabMove(t.key) draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" appearance="none" padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : "transparent") testId=`tab-${t.key}`
+                      button id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp hover=tabHover(t.key) pointermove=tabMove(t.key) draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" aria-label=`${t.label}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` appearance="none" display="flex" align-items="center" gap=6 padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : (t.status == "blocked" ? amberSoft : "transparent")) testId=`tab-${t.key}`
                         text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
+                        // The tab's status, the desktop strip's and the Agents list's: the spinner while it works, an
+                        // amber dot when it needs you, a blue dot when it finished (nothing when idle).
+                        if t.status != "idle"
+                          TabStatus(status=t.status, agent=t.agent, size=10, tid=`tab-status-${t.key}`)
                 button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
                   image "symbol:add" color="-exact-secondary-label"
                 if term.tabs.filter(t => t.settled).length > 0
