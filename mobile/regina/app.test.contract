@@ -2686,3 +2686,94 @@ test "the phone Home says which sessions wait for the person, and its row leads 
   expect tree has "phone-agents"
   expect tree missing "attention"
 
+test "the phone's Go to... sheet lists every space's tabs with their status, filters, and goes from the terminal's header"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "terminal-goto"
+  tap "terminal-goto"
+  clock settle
+  clock data
+  expect tree has "route-goto"
+  expect text "goto-title" == "Go to…"
+  expect tree has "goto-space-demostudio~storefront"
+  expect tree has "goto-space-demostudio~design-system"
+  expect tree has "goto-space-demoair~marketing-site"
+  expect tree has "goto-status-demostudio~1-running"
+  expect tree has "goto-status-demostudio~2-blocked"
+  expect text "goto-blocked-demostudio~2" == "needs you"
+  expect text "goto-done-demostudio~5" == "finished"
+  expect tree has "goto-status-demostudio~5-done"
+  // Typing filters by space; a tap goes there, in place of the terminal it was opened over.
+  type "switcher-input" "marketing"
+  clock settle
+  expect tree missing "goto-space-demostudio~storefront"
+  expect tree has "goto-row-demoair~1"
+  tap "goto-row-demoair~1"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "route-goto"
+  expect state termKey == "demoair~1"
+  expect state activeHost == "demoair"
+  back
+  clock settle
+  expect state routeKey == ""
+  // Home's More menu opens it too; "finished" finds the tabs that are done, and Return goes to the first.
+  tap "home-more"
+  tap "menu-goto"
+  clock settle
+  clock data
+  expect tree has "route-goto"
+  expect state switcherQuery == ""
+  type "switcher-input" "finished"
+  clock settle
+  expect tree has "goto-row-demostudio~5"
+  expect tree missing "goto-row-demostudio~1"
+  type "switcher-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "route-goto"
+  expect state termKey == "demostudio~5"
+
+test "the phone's Go to... makes a space when nothing matches, and Close leaves it"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "home-more"
+  tap "menu-goto"
+  clock settle
+  clock data
+  type "switcher-input" "zzqq"
+  clock settle
+  expect tree has "switcher-create"
+  expect tree missing "goto-row-demostudio~1"
+  tap "goto-close"
+  clock settle
+  expect tree missing "route-goto"
+  tap "home-more"
+  tap "menu-goto"
+  clock settle
+  clock data
+  type "switcher-input" "zzqq"
+  clock settle
+  tap "switcher-create"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  // The new space (on the host Home shows first) opens its terminal at once.
+  expect tree missing "route-goto"
+  expect state term.workspace == "zzqq"
+

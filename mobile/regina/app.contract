@@ -14,6 +14,7 @@
 //   host          "/settings/host/:id"       one paired host: rename, reorder, pin, remove
 //   palette       "/palette"                 the command palette (desktop): every command by name, with its key
 //   keys          "/keys"                    the keys dialog (desktop): the live keymap
+//   goto          "/goto"                    Go to... on the phone (a sheet): every space's tabs, searchable
 //
 // The data is mobile/regina/data (Rust): it answers from regina-app's AppCore,
 // over the mock backend in Demo Mode and the regina-client adapter otherwise.
@@ -52,6 +53,7 @@ routes nav
     host "/settings/host/:id"
     palette "/palette"
     keys "/keys"
+    goto "/goto"
 
 shape Time
   epochAtZero: number
@@ -881,7 +883,7 @@ component Regina
   resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
   // Go to... (desktop, while open): every host's spaces and tabs, the active host first.
-  resource goto = gotoList(activeHost, now, demoMode, settledTabs, termKey) when desktop and switcherOpen as shape GoSpace[] else empty() transient
+  resource goto = gotoList(activeHost, now, demoMode, settledTabs, termKey) when (desktop and switcherOpen) or onGoto as shape GoSpace[] else empty() transient
   resource tabPic = tabPicture(previewKey, now, demoMode, themeNow) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
   resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
@@ -1059,6 +1061,8 @@ component Regina
   derive ovCur = ovSel != "" ? ovSel : ovAll.filter(t => t.active).map(t => t.key).join("")
   derive ovAt = ovAll.filter(t => t.key == ovCur)
   derive onSwitcher = stack(nav).filter(e => e.name == "switcher").length > 0
+  // The phone's Go to... sheet is open (the desktop's is a dialog, `switcherOpen`).
+  derive onGoto = stack(nav).filter(e => e.name == "goto").length > 0
   // The phone's Home lists the agents by status: the person picked it and there are agents to list.
   derive phoneAgents = not desktop and phoneView == "agents" and agentRows.length > 0
   // The phone's attention row: the one session waiting and what for, or how many wait.
@@ -1683,10 +1687,18 @@ component Regina
     if on
       switcherSel = idx
   action gotoPick(host: string, key: string)
-    closeSwitcherMenu()
     if host != ""
       activeHost = host
-    showKey(key)
+    if top(nav).name == "goto"
+      // The phone's sheet: it closes into the terminal picked, in place of the terminal it was opened over.
+      aimed = key
+      paneFocus = ""
+      switcherQuery = ""
+      switcherSel = 0
+      nav = top(back(nav)).name == "terminal" ? replace(back(nav), path("terminal", key)) : push(back(nav), path("terminal", key))
+    else
+      closeSwitcherMenu()
+      showKey(key)
   action gotoPickIdx(idx: number)
     match goRows.at(idx)
       case some(t)
@@ -1695,8 +1707,20 @@ component Regina
         // Nothing matches: Enter makes a space of that name (the old switcher's "Create").
         if switchQ != "" and home.hosts.length > 0
           let q = switcherQuery.trim()
-          closeSwitcherMenu()
+          if top(nav).name == "goto"
+            switcherQuery = ""
+            nav = back(nav)
+          else
+            closeSwitcherMenu()
           wsDo("space.new", wsHostNow, "", "", q)
+  // ---- the phone's Go to... (a sheet from the terminal's header or Home's More menu) ----
+  action openGoto
+    switcherQuery = ""
+    switcherSel = 0
+    nav = push(nav, "/goto")
+  // Return on the soft keyboard goes to the first match (or makes the space, as Enter does on the desktop).
+  action gotoSubmit
+    gotoPickIdx(0)
   action switcherKey(k: string, e: KeyboardEvent)
     if not e.isComposing
       let d = digitIdx(k)
@@ -3113,6 +3137,9 @@ component Regina
                     text term.title id="term-title" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
                     text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
                   text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
+                // Go to... (the desktop's Ctrl+K): every space's tabs in a sheet, searchable.
+                button press=openGoto aria-label="Go to…" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-goto"
+                  image "symbol:search" color="-exact-label"
                 button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                   image "symbol:more" color="-exact-label"
             // The tabs of the open terminal's space (the phone; the desktop's are the strip above): the document's,
@@ -3335,6 +3362,46 @@ component Regina
                 row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
                   for n in range(pageCount) key=n
                     button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? "-exact-label" : "-exact-tertiary-label") testId=`page-${n}`
+        if e.name == "goto"
+          // Go to... on the phone (the desktop's Ctrl+K dialog as a sheet): every host's spaces, each a section of its
+          // tabs with their status and agent, the active host first. Typing filters; a tap, or Return for the first
+          // match, goes there; nothing matching makes a space of that name.
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="large" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-goto"
+            header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+              button id="back" press=back aria-label="Close" testId="goto-close"
+                image "symbol:close"
+              text "Go to…" role="heading" testId="goto-title"
+              view width=32 aria-hidden=true
+            input id="switcher-input" type="search" value=switcherQuery input=switcherEdit submit=gotoSubmit placeholder="Tab, space or agent" aria-label="Go to a tab, space or agent" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="go" margin="4px 16px 8px" testId="switcher-input"
+            list id="goto-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="goto-list"
+              for sp in goSpaces key=sp.key
+                section
+                  header
+                    row gap=8 align-items="center" testId=`goto-space-${sp.key}`
+                      view width=18 height=18 border-radius=5 background-color=sp.tint display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
+                        text sp.letter font-size=10.5 font-weight=700 color="#ffffff"
+                      text (goManyHosts ? `${sp.name} · ${sp.hostName}` : sp.name) font="-exact-footnote" color="-exact-secondary-label" flex=1 min-width=0 line-clamp=1 testId=`goto-head-${sp.key}`
+                  for t in sp.tabs.filter(t => goMatches(sp, t, switchQ)) key=t.key
+                    button press=gotoPick(sp.host, t.key) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "blocked" ? ", needs you" : (t.status == "running" ? ", working" : ""))}` aria-current=t.active display="flex" align-items="center" gap=10 testId=`goto-row-${t.key}`
+                      SessionIcon(icon=t.icon, tile=t.tile, size=28)
+                      column flex=1 min-width=0 gap=1
+                        text goText(t) font-weight=(t.active ? 600 : 400) color="-exact-label" line-clamp=1 text-align="left" testId=`goto-text-${t.key}`
+                        if t.program != "" or t.cwd != ""
+                          text (t.program != "" ? (t.cwd != "" ? `${t.program} · ${t.cwd}` : t.program) : t.cwd) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 text-align="left" testId=`goto-agent-${t.key}`
+                      if t.status == "done"
+                        text "finished" font="-exact-caption1" color="-exact-secondary-label" flex-shrink=0 testId=`goto-done-${t.key}`
+                      else if t.status == "blocked"
+                        text "needs you" font="-exact-caption1" font-weight=600 color=amberInk flex-shrink=0 testId=`goto-blocked-${t.key}`
+                      TabStatus(status=t.status, agent=t.agent, size=12, tid=`goto-status-${t.key}`)
+              if goRows.length == 0
+                section
+                  if switchQ != "" and home.hosts.length > 0
+                    button press=gotoPickIdx(0) testId="switcher-create"
+                      image "symbol:add"
+                      text `Create space "${switcherQuery.trim()}"`
+                  else
+                    row testId="switcher-empty"
+                      text (switchQ == "" ? "No tabs yet" : "No matching tabs") color="-exact-secondary-label"
         if e.name == "connect"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect"
             column gap=12 padding="8px 16px 16px" align-items="stretch" width="100%" max-width=560 align-self="center" testId="connect-sheet"
@@ -4112,6 +4179,10 @@ component Regina
           image "symbol:add"
           text "Connect to Remote Host"
       column id="home-menu" popover="auto" role="menu"
+        if not desktop
+          button press=openGoto popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-goto"
+            image "symbol:search"
+            text "Go to…"
         button press=openConnect popovertarget="home-menu" popovertargetaction="hide" testId="menu-connect"
           image "symbol:add"
           text "Connect to Remote Host"

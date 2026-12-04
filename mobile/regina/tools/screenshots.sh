@@ -60,6 +60,8 @@ drive pair-link "tap home-more" "tap menu-connect" "tap connect-qr" "clock settl
 # The phone's parity with the desktop: the agents by status (Blocked with its prompt, Working with its activity),
 # Go to... as a sheet (open, then filtered), the tab bar's status dots and spinner, and find in the terminal.
 drive agents "tap view-agents" "clock settle" "clock +1000" "clock data"
+drive goto-phone "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-goto" "clock settle" "clock +1000" "clock data"
+drive goto-phone-filtered "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-goto" "clock settle" "clock data" "type switcher-input finished" "clock settle" "clock data"
 # The desktop's command palette and keys dialog (Ctrl+Shift+P, Ctrl+Shift+/), in a desktop window.
 drive_desktop palette 1100x720 "type app key Control+Shift+P" "clock settle" "clock data"
 drive_desktop file-download 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type app key Control+Shift+P" "clock settle" "tap cmd-terminal.download" "clock settle" "type download-field /srv/app/out.log"
