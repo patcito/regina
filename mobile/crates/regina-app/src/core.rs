@@ -535,6 +535,11 @@ pub enum PairOutcome {
     Added(HostId),
     /// Re-paired an address already known (new token or name).
     Updated(HostId),
+    /// The address is paired already with this very code (pin, token, name,
+    /// candidates): nothing was written and its connection was left alone.
+    /// A screen that asks for the same pairing twice must not hang up the
+    /// dial the first one started.
+    Unchanged(HostId),
 }
 
 /// Why a pairing was refused.
@@ -547,6 +552,20 @@ pub enum PairError {
         host: HostId,
         name: String,
     },
+}
+
+/// The stored host already holds everything this code would write: the same
+/// certificate and token, and its name, candidates and core id where the code
+/// names them (a code that leaves one out keeps the stored one, as a re-pair does).
+fn pairing_unchanged(h: &HostConfig, info: &PairingInfo) -> bool {
+    let name = info.name.trim();
+    h.cert_sha256 == info.cert_sha256
+        && h.token == info.token.trim()
+        && (name.is_empty() || h.name == name)
+        && (info.tcp_address.is_empty() || h.tcp_address == info.tcp_address)
+        && (info.quic.is_empty() || h.quic_candidates == info.quic)
+        && (info.tcp.is_empty() || h.tcp_candidates == info.tcp)
+        && (info.core_id.is_empty() || h.core_id == info.core_id)
 }
 
 /// What [`AppCore::import_old_store`] did.
@@ -1102,6 +1121,11 @@ impl AppCore {
             if h.cert_sha256 != info.cert_sha256 && !replace {
                 return Err(PairError::PinChanged { host: h.id.clone(), name: h.name.clone() });
             }
+            if pairing_unchanged(h, &info) {
+                let (id, endpoint) = (h.id.clone(), h.endpoint());
+                self.log(format!("already paired {endpoint}"));
+                return Ok(PairOutcome::Unchanged(id));
+            }
             let id = h.id.clone();
             let name = if info.name.trim().is_empty() { h.name.clone() } else { info.name.trim().to_string() };
             self.backend_mut().forget(&id);
@@ -1219,6 +1243,20 @@ impl AppCore {
                 self.backend_mut().disconnect(id);
             }
             self.backend_mut().connect(&c, now);
+        }
+    }
+
+    /// Dials `id` unless its connection is up or on its way already (a
+    /// pairing asked for again keeps the dial it started). True when it dialled.
+    pub fn connect_unless_live(&mut self, id: &str) -> bool {
+        match self.backend().state(id) {
+            ConnectionState::Connecting | ConnectionState::Connected { .. } | ConnectionState::Reconnecting { .. } => {
+                false
+            }
+            ConnectionState::Disconnected | ConnectionState::Failed { .. } => {
+                self.connect(id);
+                true
+            }
         }
     }
 

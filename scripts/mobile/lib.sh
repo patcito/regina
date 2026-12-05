@@ -78,6 +78,19 @@ app_version() { echo "${EXACT_VERSION:-0.1.0}"; }
 build_number() { echo "${EXACT_BUILD_NUMBER:-1}"; }
 git_short() { git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo nogit; }
 
+# The commit baked into the app (REGINA_GIT_SHA, the device log's first line:
+# `regina start: version …, git …`). The data crate's build.rs asks git itself,
+# but under safewrap a worktree's .git points outside the sandbox and git
+# answers nothing, so p11 logged `git unknown`: the scripts ask here, outside,
+# and pass it in. `-dirty` when tracked files differ. An explicit one wins.
+regina_git_sha() {
+  if [ -n "${REGINA_GIT_SHA:-}" ]; then echo "$REGINA_GIT_SHA"; return; fi
+  local sha
+  sha="$(git -C "$ROOT" rev-parse --short=10 HEAD 2>/dev/null)" || return 0
+  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then sha="$sha-dirty"; fi
+  echo "$sha"
+}
+
 free_gb() { df -Pk "$1" | awk 'NR == 2 { printf "%d", $4 / 1024 / 1024 }'; }
 
 # The release version baked into the Exact binary (REGINA_APP_VERSION, read at

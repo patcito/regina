@@ -300,6 +300,45 @@ fn a_changed_certificate_fails_the_connection() {
     assert!(lab.banner_text.contains("Turn Demo Mode off"), "{}", lab.banner_text);
 }
 
+/// The same code paired again (a screen that asked twice) must not hang up the
+/// dial the first pairing started: 0.1.39 re-paired a scanned code in a loop and
+/// every pairing hung up the connection before it could finish.
+#[test]
+fn the_same_code_paired_again_keeps_the_connection() {
+    let mut app = AppCore::default();
+    app.load(None, None);
+    app.set_demo(true);
+    let code = format!("regina://pair?v=1&n=Lab&q=lab.local%3A4433&pin={MOCK_CERT}&tok={TOKEN}");
+    let PairOutcome::Added(id) = app.pair(pairing::parse_payload(&code).unwrap(), false).unwrap() else { panic!() };
+    app.connect(&id);
+    let state = |app: &AppCore| app.host_rows().into_iter().find(|h| h.id == id).unwrap().state_kind;
+    let dialling = state(&app);
+    assert_eq!(dialling, "connecting");
+    let logs = app.logs().len();
+    // Asked again, as it was: nothing changes and the dial goes on.
+    assert_eq!(app.pair(pairing::parse_payload(&code).unwrap(), false), Ok(PairOutcome::Unchanged(id.clone())));
+    assert!(!app.connect_unless_live(&id), "a dial on its way is kept");
+    assert_eq!(state(&app), dialling);
+    assert!(app.logs().iter().skip(logs).all(|l| !l.contains("re-paired")), "{:?}", app.logs());
+    assert_eq!(app.paired().len(), 1);
+    app.tick(T0);
+    app.tick(T0 + 1_000.0);
+    assert_eq!(state(&app), "online");
+    assert_eq!(app.pair(pairing::parse_payload(&code).unwrap(), false), Ok(PairOutcome::Unchanged(id.clone())));
+    assert!(!app.connect_unless_live(&id));
+    assert_eq!(state(&app), "online");
+    // A new token is a re-pair: the old connection goes and the new one is dialled.
+    let fresh = format!("regina://pair?v=1&n=Lab&q=lab.local%3A4433&pin={MOCK_CERT}&tok=another-token-0123456789");
+    assert_eq!(app.pair(pairing::parse_payload(&fresh).unwrap(), false), Ok(PairOutcome::Updated(id.clone())));
+    assert_eq!(state(&app), "offline");
+    assert!(app.connect_unless_live(&id), "a host not dialling is dialled");
+    // Removed, then paired again with the same code: a new host, dialled anew.
+    app.remove_host(&id).unwrap();
+    let PairOutcome::Added(again) = app.pair(pairing::parse_payload(&fresh).unwrap(), false).unwrap() else { panic!() };
+    assert_ne!(again, id);
+    assert!(app.connect_unless_live(&again));
+}
+
 #[test]
 fn hosts_rename_reorder_and_remove() {
     let mut app = AppCore::default();
