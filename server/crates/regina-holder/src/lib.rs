@@ -1,4 +1,4 @@
-//! The holder process (`herdr-core hold --socket <path>`).
+//! The holder process (`regina-core hold --socket <path>`).
 //!
 //! One thread, one `poll` loop over its listening socket, the core's
 //! connection and every PTY master. It keeps the last 1 MiB of each
@@ -516,7 +516,7 @@ pub fn run(socket: &Path) -> i32 {
         socket: socket.to_path_buf(),
         instance: regina_proto::direct::hex(&instance),
         build: build_id(),
-        exe: exe.unwrap_or_else(|_| PathBuf::from("herdr-core")),
+        exe: exe.unwrap_or_else(|_| PathBuf::from("regina-core")),
         terms: BTreeMap::new(),
         owner: None,
         pending: Vec::new(),
@@ -527,7 +527,7 @@ pub fn run(socket: &Path) -> i32 {
         serve_backoff: Duration::from_secs(3),
         shutdown: false,
     };
-    let grace = Duration::from_millis(env_ms("HC_HOLDER_GRACE_MS", 3000));
+    let grace = Duration::from_millis(env_ms("REGINA_HOLDER_GRACE_MS", 3000));
     loop {
         hd.reap();
         if hd.shutdown {

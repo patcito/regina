@@ -80,9 +80,9 @@ pub const OTHER: i64 = -32000;
 pub const KINDS: &[&str] = &[
     "parse_error", "invalid_request", "unknown_method", "usage", "not_found", "machine_unknown", "unavailable",
     "invalid_params", "needs_target", "config", "blocked", "status_mismatch", "finished", "cancelled", "internal",
-    "refused", "needs_framed", "needs_login", "needs_update", "hc_missing", "incompatible", "unsupported_generation",
+    "refused", "needs_framed", "needs_login", "needs_update", "core_missing", "incompatible", "unsupported_generation",
     "unreachable", "forbidden", "denied", "conflict", "name_taken", "already_added", "taken", "live", "too_big",
-    "changed", "io", "spawn_failed", "install_failed", "invalid_template", "unsupported", "script",
+    "changed", "edit_failed", "io", "spawn_failed", "install_failed", "invalid_template", "unsupported", "script",
 ];
 
 pub fn code_of(kind: &str) -> i64 {

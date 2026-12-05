@@ -1,0 +1,335 @@
+//! Operating-system glue: detached processes (systemd user units, H3),
+//! process inspection (/proc), sweeps, linger. Linux first; other systems
+//! keep compiling with reduced behaviour (see docs/rewrite/PORTING.md).
+
+use crate::core::Core;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+/// Environment variables a detached core/holder does not inherit.
+const DROP_ENV: &[&str] = &["REGINA_SCOPE", "OSC7577_TOKEN", "REGINA_TERMINAL_ID", "REGINA_TERMINAL_SOCKET"];
+
+fn user_manager() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { libc::getuid() };
+        let rt = format!("/run/user/{uid}");
+        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        if (xdg.is_empty() || xdg == rt) && Path::new(&format!("{rt}/systemd/private")).exists() {
+            return Some(rt);
+        }
+    }
+    None
+}
+
+/// FNV-1a 64 of the state path: the per-state-dir shutdown ordering unit.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Starts `exe args` so it outlives this process: a transient systemd user
+/// unit when there is a user manager, else a new session.
+pub fn spawn_detached(exe: &Path, args: &[&str], log: std::fs::File, prefix: &str, core: &Arc<Core>) -> std::io::Result<()> {
+    if let Some(rt) = user_manager()
+        && systemd_run(exe, args, prefix, &rt, &core.paths.state, if prefix == "regina-hold" { "holder.log" } else { "core.log" }).is_ok()
+    {
+        return Ok(());
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log)).env("REGINA_RUNTIME", "1");
+    for k in DROP_ENV {
+        cmd.env_remove(k);
+    }
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    // Reap it if it ends while we live.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn systemd_run(exe: &Path, args: &[&str], prefix: &str, rt: &str, state: &Path, log: &str) -> std::io::Result<()> {
+    let unit = format!("{prefix}-{}", crate::store::random_hex(4));
+    let guard = format!("regina-shutdown-{:016x}.service", fnv1a(&state.to_string_lossy()));
+    let env_dir = format!("{rt}/{unit}");
+    crate::paths::mkdir_private(Path::new(&env_dir))?;
+    let mut env = String::new();
+    for (k, v) in std::env::vars() {
+        if DROP_ENV.contains(&k.as_str()) || v.contains('\n') {
+            continue;
+        }
+        env.push_str(&format!("{k}={}\n", shell_quote(&v)));
+    }
+    env.push_str("REGINA_RUNTIME=1\n");
+    crate::store::write_atomic(&Path::new(&env_dir).join("environment"), env.as_bytes())?;
+    let order = if prefix == "regina-hold" { "Before" } else { "After" };
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
+    let status = Command::new("systemd-run")
+        .args(["--user", "--quiet", "--collect", "--service-type=exec", "--unit", &unit])
+        .arg(format!("-pEnvironmentFile={env_dir}/environment"))
+        .arg(format!("-pRuntimeDirectory={unit}"))
+        .arg("-pRuntimeDirectoryMode=0700")
+        .arg("-pRuntimeDirectoryPreserve=restart")
+        .arg(format!("-pWorkingDirectory={cwd}"))
+        .arg("-pKillMode=process")
+        .arg("-pStandardOutput=null")
+        .arg(format!("-pStandardError=append:{}", state.join(log).display()))
+        .arg("-pOOMPolicy=continue")
+        .arg(format!("-p{order}={guard}"))
+        .arg("--")
+        .arg(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other("systemd-run failed")) }
+}
+
+fn shell_quote(v: &str) -> String {
+    if v.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:=@,+".contains(c)) {
+        v.to_string()
+    } else {
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "$$"))
+    }
+}
+
+/// Who installed this binary when a package manager owns it (H7).
+pub fn installed_by() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let s = exe.to_string_lossy();
+    for (needle, who) in [("/Cellar/", "homebrew"), ("/nix/store/", "nix"), ("/mise/installs/", "mise")] {
+        if s.contains(needle) {
+            return Some(who.into());
+        }
+    }
+    let dir = exe.parent()?;
+    #[cfg(unix)]
+    {
+        let c = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).ok()?;
+        if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
+            return Some("package manager".into());
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------- /proc
+
+#[cfg(target_os = "linux")]
+fn read_environ(pid: i32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// Ends the processes that carry one of these `REGINA_SCOPE` tokens (H6): HUP,
+/// TERM, KILL; never the core or holders (`REGINA_RUNTIME=1`).
+pub fn sweep_scopes(scopes: &[String]) {
+    #[cfg(target_os = "linux")]
+    {
+        let me = std::process::id() as i32;
+        let find = || -> Vec<i32> {
+            let mut out = Vec::new();
+            for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+                if pid == me {
+                    continue;
+                }
+                let Some(env) = read_environ(pid) else { continue };
+                let vars: Vec<&[u8]> = env.split(|b| *b == 0).collect();
+                if vars.iter().any(|v| *v == b"REGINA_RUNTIME=1") {
+                    continue;
+                }
+                if vars.iter().any(|v| v.strip_prefix(b"REGINA_SCOPE=").is_some_and(|s| scopes.iter().any(|x| x.as_bytes() == s))) {
+                    out.push(pid);
+                }
+            }
+            out
+        };
+        for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGKILL] {
+            let pids = find();
+            if pids.is_empty() {
+                return;
+            }
+            for p in pids {
+                unsafe { libc::kill(p, sig) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = scopes;
+}
+
+/// A process's name, argv and cwd.
+pub fn process_facts(pid: i32) -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string();
+        let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()?
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        Some(json!({"pid": pid, "name": comm, "argv": argv, "cwd": cwd}))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // TODO(macos): proc_pidinfo / libproc (PORTING.md).
+        let _ = pid;
+        None
+    }
+}
+
+/// Children of a process (Linux: /proc/<pid>/task/*/children).
+pub fn children(pid: i32) -> Vec<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        for t in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+            if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
+                out.extend(s.split_whitespace().filter_map(|x| x.parse::<i32>().ok()));
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+/// The process tree under `pid` as nested `{pid, name, argv, children}`.
+pub fn tree(pid: i32, depth: usize) -> Value {
+    let mut v = process_facts(pid).unwrap_or_else(|| json!({"pid": pid}));
+    if depth < 16 {
+        v["children"] = Value::Array(children(pid).into_iter().map(|c| tree(c, depth + 1)).collect());
+    }
+    v
+}
+
+/// Listening sockets of a set of processes (`terminal.ports`).
+pub fn ports(pids: &[i32], udp: bool) -> Vec<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashMap;
+        // inode -> pid
+        let mut inodes: HashMap<u64, i32> = HashMap::new();
+        for &pid in pids {
+            for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+                if let Ok(l) = std::fs::read_link(e.path()) {
+                    let l = l.to_string_lossy();
+                    if let Some(n) = l.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')).and_then(|n| n.parse().ok()) {
+                        inodes.insert(n, pid);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut files = vec![("tcp", "/proc/net/tcp", false), ("tcp", "/proc/net/tcp6", true)];
+        if udp {
+            files.push(("udp", "/proc/net/udp", false));
+            files.push(("udp", "/proc/net/udp6", true));
+        }
+        for (proto, f, v6) in files {
+            let Some(&pid) = pids.first() else { break };
+            let path = format!("/proc/{pid}/net/{}", Path::new(f).file_name().unwrap().to_string_lossy());
+            let Ok(text) = std::fs::read_to_string(&path).or_else(|_| std::fs::read_to_string(f)) else { continue };
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 {
+                    continue;
+                }
+                // TCP LISTEN is 0A; UDP sockets are "listening" when unconnected (07).
+                if (proto == "tcp" && cols[3] != "0A") || (proto == "udp" && cols[3] != "07") {
+                    continue;
+                }
+                let Ok(inode) = cols[9].parse::<u64>() else { continue };
+                let Some(&owner) = inodes.get(&inode) else { continue };
+                let Some((addr, port)) = parse_addr(cols[1], v6) else { continue };
+                let process = process_facts(owner).and_then(|v| v["name"].as_str().map(String::from)).unwrap_or_default();
+                out.push(json!({"proto": proto, "address": addr, "port": port, "pid": owner, "process": process}));
+            }
+        }
+        out.sort_by_key(|v| (v["port"].as_u64(), v["proto"].as_str().map(String::from)));
+        out.dedup();
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pids, udp);
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_addr(s: &str, v6: bool) -> Option<(String, u16)> {
+    let (a, p) = s.split_once(':')?;
+    let port = u16::from_str_radix(p, 16).ok()?;
+    let bytes: Vec<u8> = (0..a.len()).step_by(2).filter_map(|i| u8::from_str_radix(&a[i..i + 2], 16).ok()).collect();
+    if !v6 && bytes.len() == 4 {
+        return Some((format!("{}.{}.{}.{}", bytes[3], bytes[2], bytes[1], bytes[0]), port));
+    }
+    if bytes.len() == 16 {
+        let mut b = [0u8; 16];
+        for w in 0..4 {
+            for i in 0..4 {
+                b[w * 4 + i] = bytes[w * 4 + 3 - i];
+            }
+        }
+        return Some((std::net::Ipv6Addr::from(b).to_string(), port));
+    }
+    None
+}
+
+/// Every process whose environment carries `REGINA_SCOPE=scope`.
+pub fn scope_pids(scope: &str) -> Vec<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let want = format!("REGINA_SCOPE={scope}");
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .filter(|pid| read_environ(*pid).is_some_and(|env| env.split(|b| *b == 0).any(|v| v == want.as_bytes())))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = scope;
+        Vec::new()
+    }
+}
+
+/// `keeps_running_after_logout` and the linger user (H3); rechecked by the caller.
+pub fn linger() -> (Option<bool>, Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).ok();
+        let Some(u) = user else { return (None, None) };
+        if Path::new(&format!("/var/lib/systemd/linger/{u}")).exists() {
+            return (Some(true), Some(u));
+        }
+        (None, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    (None, None)
+}

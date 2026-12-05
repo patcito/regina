@@ -291,15 +291,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
-name = "herdr-core"
-version = "0.1.40"
-dependencies = [
- "regina-cli",
- "regina-core",
- "regina-holder",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -569,6 +560,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "regina"
+version = "0.1.40"
+dependencies = [
+ "regina-cli",
+ "regina-core",
+ "regina-holder",
+]
+
+[[package]]
 name = "regina-cli"
 version = "0.1.40"
 dependencies = [
@@ -584,6 +584,7 @@ name = "regina-core"
 version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "libc",
  "quinn",
  "rcgen",

@@ -1,5 +1,5 @@
-//! `herdr-core`: one executable for the core (`serve`), its holders (`hold`)
-//! and the command line (`rgn`, `hc`, everything else).
+//! `regina-core`: one executable for the core (`serve`), its holders (`hold`)
+//! and the command line (`rgn` and everything else).
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();

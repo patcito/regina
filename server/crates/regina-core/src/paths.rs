@@ -27,9 +27,9 @@ pub fn home() -> PathBuf {
     var("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The session name (P1): `HC_SESSION` trimmed, `default` when empty.
+/// The session name (P1): `REGINA_SESSION` trimmed, `default` when empty.
 pub fn session() -> Result<String, RpcError> {
-    let s = std::env::var("HC_SESSION").unwrap_or_default();
+    let s = std::env::var("REGINA_SESSION").unwrap_or_default();
     let s = s.trim();
     let s = if s.is_empty() { "default" } else { s };
     if s == "." || s == ".." || s.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c)) {
@@ -80,10 +80,10 @@ impl Paths {
     /// (when config.toml parses).
     pub fn resolve(socket_key: Option<&str>) -> Result<Paths, RpcError> {
         let session = session()?;
-        let state = state_home().join("herdr-core").join(&session);
-        let config_dir = config_home().join("herdr-core");
+        let state = state_home().join("regina-core").join(&session);
+        let config_dir = config_home().join("regina-core");
         let config = config_dir.join("config.toml");
-        let custom = std::env::var_os("HC_SOCKET").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| socket_key.map(PathBuf::from));
+        let custom = std::env::var_os("REGINA_SOCKET").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| socket_key.map(PathBuf::from));
         let socket = match &custom {
             Some(p) => p.clone(),
             None => default_socket(&session, &state),
@@ -105,7 +105,7 @@ impl Paths {
                 "the socket path for session {:?} is too long here ({n} bytes; this system allows {limit})",
                 self.session
             ))
-            .hint("use a shorter HC_SESSION (or socket in the config)"));
+            .hint("use a shorter REGINA_SESSION (or socket in the config)"));
         }
         Ok(())
     }
@@ -132,17 +132,17 @@ fn default_socket(session: &str, state: &Path) -> PathBuf {
     {
         let _ = state;
         let user: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        return PathBuf::from(format!(r"\\.\pipe\herdr-core-{user}-{session}.sock"));
+        return PathBuf::from(format!(r"\\.\pipe\regina-core-{user}-{session}.sock"));
     }
     #[cfg(not(windows))]
     {
         if let Some(rt) = var("XDG_RUNTIME_DIR") {
-            return PathBuf::from(rt).join("herdr-core").join(format!("{session}.sock"));
+            return PathBuf::from(rt).join("regina-core").join(format!("{session}.sock"));
         }
         let uid = unsafe { libc::getuid() };
         let run = PathBuf::from(format!("/run/user/{uid}"));
         if run.is_dir() {
-            return run.join("herdr-core").join(format!("{session}.sock"));
+            return run.join("regina-core").join(format!("{session}.sock"));
         }
         state.join(format!("{session}.sock"))
     }

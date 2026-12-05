@@ -1,4 +1,4 @@
-# The Regina server: a clean-room rewrite of herdr-core (see docs/rewrite).
+# The Regina server: the core, its holders and the rgn command line (see docs/rewrite).
 [workspace]
 resolver = "3"
 members = ["crates/*"]

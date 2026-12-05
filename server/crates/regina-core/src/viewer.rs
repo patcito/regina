@@ -1,0 +1,426 @@
+//! An attach stream (COMPAT W4-W12): one viewer of one terminal on one
+//! connection channel.
+
+use crate::conn::{Chan, Conn};
+use crate::outbox::{BEHIND_LIMIT, Outbox};
+use crate::record::Record;
+use crate::term::Term;
+use bytes::Bytes;
+use regina_proto::frame;
+use regina_vt::{Anchor, Screen};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
+
+/// Mixed contract (D6): waiting frames and bytes before the viewer is closed.
+const REORDER_FRAMES: usize = 64;
+const REORDER_BYTES: usize = 4 << 20;
+
+pub struct Opts {
+    pub observe: bool,
+    pub resize_notifications: bool,
+    pub automatic_input: bool,
+    pub deferred: bool,
+    /// Mixed input contract (ordered key datagrams on direct QUIC).
+    pub mixed: bool,
+    pub relay: Option<String>,
+}
+
+struct History {
+    /// Rows still to send are those above this anchor (it marks the last sent row's top).
+    anchor: Option<Anchor>,
+    /// Rows above `anchor` still to send (`None` before the first chunk).
+    next_top: u32,
+    left: u32,
+    sent: u32,
+}
+
+struct State {
+    size: (u16, u16),
+    focused: bool,
+    active: u64,
+    /// Highest accepted input sequence (the ACK watermark).
+    ack: u64,
+    last_pty: Option<(u8, u64)>,
+    display: Value,
+    pending: BTreeMap<u64, Vec<u8>>,
+    pending_bytes: usize,
+    history: Option<History>,
+}
+
+pub struct Viewer {
+    pub conn: Weak<Conn>,
+    pub conn_id: u64,
+    pub channel: u32,
+    pub term: Weak<Term>,
+    pub kind: Option<String>,
+    pub observe: bool,
+    pub resize_notifications: bool,
+    pub automatic_input: bool,
+    pub mixed: bool,
+    pub relay: Option<String>,
+    pub since_ms: u64,
+    st: Mutex<State>,
+    out: Mutex<Outbox>,
+}
+
+impl Viewer {
+    pub fn new(conn: &Arc<Conn>, channel: u32, term: &Arc<Term>, size: (u16, u16), o: Opts) -> Arc<Viewer> {
+        let kind = conn.info.lock().unwrap().client.clone();
+        Arc::new(Viewer {
+            conn: Arc::downgrade(conn),
+            conn_id: conn.id,
+            channel,
+            term: Arc::downgrade(term),
+            kind,
+            observe: o.observe,
+            resize_notifications: o.resize_notifications && o.observe,
+            automatic_input: o.automatic_input,
+            mixed: o.mixed,
+            relay: o.relay,
+            since_ms: crate::store::now_ms(),
+            st: Mutex::new(State {
+                size,
+                focused: false,
+                active: 0,
+                ack: 0,
+                last_pty: None,
+                display: json!({}),
+                pending: BTreeMap::new(),
+                pending_bytes: 0,
+                history: None,
+            }),
+            out: Mutex::new(Outbox { paused: true, ..Default::default() }),
+        })
+    }
+
+    fn wake(&self) {
+        if let Some(c) = self.conn.upgrade() {
+            c.wake.notify_one();
+        }
+    }
+
+    pub fn active(&self) -> u64 {
+        self.st.lock().unwrap().active
+    }
+    pub fn set_active(&self, n: u64) {
+        self.st.lock().unwrap().active = n;
+    }
+    pub fn size(&self) -> (u16, u16) {
+        self.st.lock().unwrap().size
+    }
+    pub fn set_size(&self, c: u16, r: u16) {
+        self.st.lock().unwrap().size = (c, r);
+    }
+    pub fn set_focused(&self, on: bool) {
+        self.st.lock().unwrap().focused = on;
+    }
+    pub fn ack(&self) -> u64 {
+        self.st.lock().unwrap().ack
+    }
+    pub fn display(&self) -> Value {
+        self.st.lock().unwrap().display.clone()
+    }
+    pub fn merge_display(&self, d: &Value) {
+        let mut st = self.st.lock().unwrap();
+        if let (Some(o), Some(n)) = (st.display.as_object_mut(), d.as_object()) {
+            for (k, v) in n {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// ViewerView (A5 terminal.get).
+    pub fn view(&self, addr: &str, owns: Option<bool>) -> Value {
+        let (size, focused) = {
+            let st = self.st.lock().unwrap();
+            (st.size, st.focused)
+        };
+        json!({
+            "terminal": addr, "client": self.conn_id, "channel": self.channel, "kind": self.kind,
+            "mode": if self.observe { "observe" } else { "attach" }, "relay": self.relay,
+            "size": [size.0, size.1], "owns_size": owns, "input": !self.observe,
+            "focused": focused, "since_ms": crate::store::now_ms().saturating_sub(self.since_ms),
+        })
+    }
+
+    // ------------------------------------------------------------ output
+
+    /// Starts the stream: everything the attach queued goes out after the reply.
+    pub fn start(&self) {
+        self.out.lock().unwrap().paused = false;
+        self.wake();
+    }
+
+    /// The first frames (W4): RESIZE for confirmed observers, the paint,
+    /// PTY_STATE if known, READY with deferred history.
+    pub fn begin(&self, screen: Option<&Screen>, paint: Vec<u8>, flags: Option<u8>, deferred: Option<u32>, grid: (u16, u16)) {
+        let mut o = self.out.lock().unwrap();
+        if self.resize_notifications {
+            o.push_frame(frame::RESIZE, frame::size_payload(grid.0, grid.1).to_vec());
+        }
+        o.push_data(Bytes::from(paint));
+        if let Some(f) = flags {
+            o.push_frame(frame::PTY_STATE, frame::pty_state(f, 0).to_vec());
+            self.st.lock().unwrap().last_pty = Some((f, 0));
+        }
+        if let Some(wanted) = deferred {
+            let total = screen.map(|s| s.history_lines()).unwrap_or(0);
+            let lines = wanted.min(total);
+            o.push_frame(frame::READY, frame::ready(grid.0, grid.1, lines).to_vec());
+            let anchor = if total > 0 { screen.and_then(|s| s.anchor(total - 1)) } else { None };
+            self.st.lock().unwrap().history = Some(History { anchor, next_top: total, left: lines, sent: 0 });
+            o.wants_more = true;
+        }
+    }
+
+    /// Program output for this viewer.
+    pub fn push_output(&self, b: Bytes, flags: u8, screen: Option<&Screen>, rec: &Record) {
+        let mut st = self.st.lock().unwrap();
+        let mut o = self.out.lock().unwrap();
+        if o.closing {
+            return;
+        }
+        if o.queued + b.len() > BEHIND_LIMIT {
+            // Too far behind: drop the backlog, repaint.
+            o.drop_backlog();
+            let extra = rec.status_oscs();
+            let paint = screen.map(|s| s.paint(0, &extra)).unwrap_or_else(|| vec![0x18]);
+            o.push_data(Bytes::from(paint));
+        } else {
+            o.push_data(b);
+        }
+        if st.ack > 0 && st.last_pty != Some((flags, st.ack)) {
+            st.last_pty = Some((flags, st.ack));
+            o.push_frame(frame::PTY_STATE, frame::pty_state(flags, st.ack).to_vec());
+        }
+        drop(st);
+        drop(o);
+        self.wake();
+    }
+
+    pub fn push_pty_state(&self, flags: u8, _always: bool) {
+        let mut st = self.st.lock().unwrap();
+        let ack = st.ack;
+        st.last_pty = Some((flags, ack));
+        drop(st);
+        self.out.lock().unwrap().push_frame(frame::PTY_STATE, frame::pty_state(flags, ack).to_vec());
+        self.wake();
+    }
+
+    /// A grid change for a confirmed observer: unsent output is superseded.
+    pub fn push_resize_repaint(&self, cols: u16, rows: u16, paint: Vec<u8>) {
+        let mut o = self.out.lock().unwrap();
+        if o.closing {
+            return;
+        }
+        o.q.retain(|i| matches!(i, crate::outbox::Item::Frame(k, _) if *k == frame::PTY_STATE));
+        o.queued = 0;
+        o.push_frame(frame::RESIZE, frame::size_payload(cols, rows).to_vec());
+        o.push_data(Bytes::from(paint));
+        drop(o);
+        self.wake();
+    }
+
+    pub fn close_with(&self, payload: Vec<u8>) {
+        let mut o = self.out.lock().unwrap();
+        o.paused = false;
+        o.close(payload);
+        drop(o);
+        self.wake();
+    }
+
+    // ----------------------------------------------------------- history
+
+    pub fn finish_history(&self) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(h) = st.history.take() {
+            let mut o = self.out.lock().unwrap();
+            o.push_frame(frame::HISTORY_END, h.sent.to_le_bytes().to_vec());
+            o.wants_more = false;
+        }
+    }
+
+    /// Queues the next HISTORY chunk (newest first), or HISTORY_END.
+    pub fn next_history_chunk(&self, screen: &Screen) {
+        let mut st = self.st.lock().unwrap();
+        let cols = st.size.0;
+        let Some(h) = st.history.as_mut() else { return };
+        // Where the not-yet-sent rows end now (rows may have been dropped above).
+        let top = match &h.anchor {
+            Some(a) => match a.history_row() {
+                Some(r) => (r + 1).min(h.next_top),
+                None => 0,
+            },
+            None => 0,
+        };
+        let grid_cols = screen.size().0;
+        let n = regina_proto::frame::history_rows_per_chunk(grid_cols).min(h.left).min(top);
+        if n == 0 {
+            let sent = h.sent;
+            st.history = None;
+            let mut o = self.out.lock().unwrap();
+            o.push_frame(frame::HISTORY_END, sent.to_le_bytes().to_vec());
+            o.wants_more = false;
+            return;
+        }
+        let from = top - n;
+        let vt = screen.history_vt(from, top);
+        h.left -= n;
+        h.sent += n;
+        h.next_top = from;
+        if from > 0 {
+            h.anchor = screen.anchor(from - 1);
+            if h.anchor.is_none() {
+                h.left = 0;
+            }
+        } else {
+            h.left = 0;
+        }
+        let _ = cols;
+        let mut o = self.out.lock().unwrap();
+        o.push_history(frame::history(n, grid_cols, &vt));
+        o.wants_more = true;
+    }
+
+    // ------------------------------------------------------------- input
+
+    /// Records an accepted input sequence number.
+    pub fn accept_seq(&self, seq: u64) {
+        let mut st = self.st.lock().unwrap();
+        if seq > st.ack {
+            st.ack = seq;
+        }
+    }
+
+    /// INPUT_SEQ (and key datagrams on the mixed contract). Returns false
+    /// when the viewer had to be closed.
+    pub fn input_seq(self: &Arc<Self>, term: &Arc<Term>, seq: u64, bytes: &[u8]) -> bool {
+        if seq == 0 || bytes.is_empty() {
+            return true;
+        }
+        if !self.mixed {
+            let ack = self.ack();
+            if seq > ack {
+                term.viewer_input(self, bytes, false, Some(seq));
+            }
+            return true;
+        }
+        let mut deliver = Vec::new();
+        {
+            let mut st = self.st.lock().unwrap();
+            if seq <= st.ack || st.pending.contains_key(&seq) {
+                return true;
+            }
+            st.pending_bytes += bytes.len();
+            st.pending.insert(seq, bytes.to_vec());
+            if st.pending.len() > REORDER_FRAMES || st.pending_bytes > REORDER_BYTES {
+                drop(st);
+                self.close_with(serde_json::to_vec(&json!({"reason": "input reorder buffer full; reattach to continue"})).unwrap());
+                return false;
+            }
+            let mut next = st.ack + 1;
+            while let Some(b) = st.pending.remove(&next) {
+                st.pending_bytes -= b.len();
+                deliver.push((next, b));
+                next += 1;
+            }
+        }
+        for (s, b) in deliver {
+            term.viewer_input(self, &b, false, Some(s));
+        }
+        true
+    }
+
+    /// The (ack, flags) an EchoSync datagram carries.
+    pub fn echo_state(&self, term: &Term) -> (u64, u8) {
+        let flags = term.lock().flags.unwrap_or(0);
+        (self.ack(), flags)
+    }
+}
+
+impl Chan for Viewer {
+    fn outbox(&self) -> &Mutex<Outbox> {
+        &self.out
+    }
+
+    fn incoming(&self, kind: u8, payload: &[u8]) {
+        let Some(term) = self.term.upgrade() else { return };
+        let me = {
+            let st = term.lock();
+            st.viewers.iter().find(|v| std::ptr::eq(v.as_ref(), self)).cloned()
+        };
+        match kind {
+            frame::CREDIT => {
+                if let Some(n) = frame::u32_at(payload, 0) {
+                    self.out.lock().unwrap().add_credit(n);
+                    self.wake();
+                }
+                return;
+            }
+            frame::CLOSE => {
+                {
+                    let mut o = self.out.lock().unwrap();
+                    o.q.clear();
+                    o.queued = 0;
+                    o.paused = false;
+                    o.close(Vec::new());
+                }
+                self.st.lock().unwrap().history = None;
+                if let Some(me) = me {
+                    term.remove_viewer(&me);
+                }
+                self.wake();
+                return;
+            }
+            _ => {}
+        }
+        let Some(me) = me else { return };
+        if self.observe && !matches!(kind, frame::SCHED_FOCUS) {
+            return;
+        }
+        match kind {
+            frame::DATA => term.viewer_input(&me, payload, false, None),
+            frame::AUTOMATIC_INPUT => term.viewer_input(&me, payload, true, None),
+            frame::INPUT_SEQ => {
+                if let Some((seq, bytes)) = frame::parse_input_seq(payload) {
+                    me.input_seq(&term, seq, bytes);
+                }
+            }
+            frame::RESIZE => {
+                if let Some((c, r)) = frame::parse_size(payload) {
+                    term.viewer_resize(&me, c, r);
+                }
+            }
+            frame::FOCUS => term.focus(&me, payload.first() == Some(&1)),
+            frame::SCHED_FOCUS => self.set_focused(payload.first() == Some(&1)),
+            frame::FACTS => {
+                if let Ok(d) = serde_json::from_slice::<Value>(payload) {
+                    term.facts(&me, &d);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn more(&self) {
+        let Some(term) = self.term.upgrade() else { return };
+        let me = term.lock().viewers.iter().find(|v| std::ptr::eq(v.as_ref(), self)).cloned();
+        match me {
+            Some(me) => term.more_history(&me),
+            None => self.finish_history(),
+        }
+    }
+
+    fn gone(&self) {
+        let Some(term) = self.term.upgrade() else { return };
+        let me = term.lock().viewers.iter().find(|v| std::ptr::eq(v.as_ref(), self)).cloned();
+        if let Some(me) = me {
+            term.remove_viewer(&me);
+        }
+    }
+
+    fn focused(&self) -> bool {
+        self.st.lock().unwrap().focused
+    }
+}

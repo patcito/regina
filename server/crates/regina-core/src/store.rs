@@ -78,7 +78,7 @@ pub fn host_id() -> String {
     };
     #[cfg(not(target_os = "linux"))]
     let identity = os_machine_id().unwrap_or_default();
-    let d = sha2::Sha256::digest(format!("hc-host:{identity}").as_bytes());
+    let d = sha2::Sha256::digest(format!("regina-host:{identity}").as_bytes());
     regina_proto::direct::hex(&d[..12])
 }
 

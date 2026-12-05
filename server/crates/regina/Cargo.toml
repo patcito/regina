@@ -1,13 +1,13 @@
 [package]
-name = "herdr-core"
-description = "The Regina server binary: the core, its holders and the rgn / hc command line"
+name = "regina"
+description = "The Regina server binary: the core, its holders and the rgn command line"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "herdr-core"
+name = "regina-core"
 path = "src/main.rs"
 
 [dependencies]
