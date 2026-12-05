@@ -14,7 +14,7 @@ fn c1_version_line_and_argv0() {
     let s = Server::new();
     let out = s.cli(&["--version"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("hc {}\n", expected_version()));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("rgn {}\n", expected_version()));
     // Invoked as `rgn` (a link), the prefix follows the name.
     let link = s.root.join("rgn");
     std::os::unix::fs::symlink(bin().canonicalize().unwrap(), &link).unwrap();

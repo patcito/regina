@@ -1,6 +1,6 @@
 //! COMPAT.md section M: core to core. A second core (session `m2` in the same
 //! scratch world) is added as a machine through a `--via` line, so this core
-//! dials `herdr-core connect` exactly as it would over ssh.
+//! dials `regina-core connect` exactly as it would over ssh.
 
 use regina_conformance::client::contains;
 use regina_conformance::wire::*;
@@ -49,14 +49,14 @@ async fn m1_run_list_read_exec_doc_on_a_machine() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(seen, "read through the machine");
-    let x = p.call("machine.exec", json!({"on": "loop", "line": "printf %s \"$HC_SESSION\""})).await;
+    let x = p.call("machine.exec", json!({"on": "loop", "line": "printf %s \"$REGINA_SESSION\""})).await;
     assert_eq!(x["code"], 0);
-    let w = p.call("doc.set", json!({"on": "loop", "name": "herdr-app", "value": {"spaces": []}, "version": 0})).await;
+    let w = p.call("doc.set", json!({"on": "loop", "name": "app-layout", "value": {"spaces": []}, "version": 0})).await;
     assert_eq!(w["version"], 1);
-    let g = p.call("doc.get", json!({"on": "loop", "name": "herdr-app"})).await;
+    let g = p.call("doc.get", json!({"on": "loop", "name": "app-layout"})).await;
     assert_eq!(g["version"], 1);
     let mut fp = Plain::unix(&far.socket()).await;
-    assert_eq!(fp.call("doc.get", json!({"name": "herdr-app"})).await["version"], 1, "the document lives there");
+    assert_eq!(fp.call("doc.get", json!({"name": "app-layout"})).await["version"], 1, "the document lives there");
     let cl = fp.call("server.clients", json!({})).await;
     assert!(cl.to_string().contains("\"core\""), "the dialing core shows as a core client: {cl}");
 

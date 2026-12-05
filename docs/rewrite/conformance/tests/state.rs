@@ -160,7 +160,7 @@ async fn s7_starts_on_legacy_state() {
     let st = s.start();
     assert_eq!(st["core"]["id"], core["id"], "identity kept");
     let mut p = Plain::unix(&s.socket()).await;
-    assert_eq!(p.call("doc.get", json!({"name": "herdr-app"})).await, json!({"value": {"spaces": []}, "version": 3}));
+    assert_eq!(p.call("doc.get", json!({"name": "app-layout"})).await, json!({"value": {"spaces": []}, "version": 3}));
     let all = p.call("terminal.list", json!({"all": true})).await;
     let t = all["terminals"].as_array().unwrap().iter().find(|t| t["name"] == "old").cloned().expect("finished record kept");
     assert_eq!(t["state"], "finished");
@@ -205,7 +205,7 @@ async fn capture_state(dir: &std::path::Path) {
     s.start();
     let mut p = Plain::unix(&s.socket()).await;
     for v in 0..3 {
-        p.call("doc.set", json!({"name": "herdr-app", "value": {"spaces": []}, "version": v})).await;
+        p.call("doc.set", json!({"name": "app-layout", "value": {"spaces": []}, "version": v})).await;
     }
     p.call("terminal.run", json!({"argv": ["sh", "-c", "echo legacy-out; exit 7"], "name": "old", "cwd": "/"})).await;
     p.call("terminal.wait", json!({"terminal": "old", "timeout": 10})).await;

@@ -2782,7 +2782,7 @@
             "type": "array"
           },
           "session": {
-            "description": "Its rgn session (`HC_SESSION`, else `default`).",
+            "description": "Its rgn session (`REGINA_SESSION`, else `default`).",
             "type": [
               "string",
               "null"
@@ -2811,7 +2811,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "title": "herdr-core",
+    "title": "regina-core",
     "version": "0.1.39"
   },
   "methods": [
@@ -3117,11 +3117,11 @@
           }
         },
         {
-          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal).",
+          "description": "Who is calling (`REGINA_TERMINAL_ID` inside a terminal).",
           "name": "caller",
           "required": false,
           "schema": {
-            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal).",
+            "description": "Who is calling (`REGINA_TERMINAL_ID` inside a terminal).",
             "type": [
               "string",
               "null"
@@ -3957,12 +3957,12 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): never itself.",
+          "description": "Who is calling (`REGINA_TERMINAL_ID` inside a terminal): never itself.",
           "name": "caller",
           "required": false,
           "schema": {
             "default": null,
-            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): never itself.",
+            "description": "Who is calling (`REGINA_TERMINAL_ID` inside a terminal): never itself.",
             "type": [
               "string",
               "null"
@@ -4156,11 +4156,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Who is sending (`HC_TERMINAL_ID`, else the calling process's parent), so a\nbare wait from the same caller waits for this send's turn.",
+          "description": "Who is sending (`REGINA_TERMINAL_ID`, else the calling process's parent), so a\nbare wait from the same caller waits for this send's turn.",
           "name": "caller",
           "required": false,
           "schema": {
-            "description": "Who is sending (`HC_TERMINAL_ID`, else the calling process's parent), so a\nbare wait from the same caller waits for this send's turn.",
+            "description": "Who is sending (`REGINA_TERMINAL_ID`, else the calling process's parent), so a\nbare wait from the same caller waits for this send's turn.",
             "type": [
               "string",
               "null"
@@ -6201,9 +6201,9 @@
         {
           "code": -32000,
           "data": {
-            "kind": "hc_missing"
+            "kind": "core_missing"
           },
-          "message": "hc_missing"
+          "message": "core_missing"
         },
         {
           "code": -32000,

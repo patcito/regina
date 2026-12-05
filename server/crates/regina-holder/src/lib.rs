@@ -562,6 +562,7 @@ pub fn run(socket: &Path) -> i32 {
             fds.push(pfd(o.sock.as_raw_fd(), libc::POLLIN | if o.out.is_empty() { 0 } else { libc::POLLOUT }));
         }
         let first_pending = fds.len();
+        let polled_pending = hd.pending.len();
         for c in &hd.pending {
             fds.push(pfd(c.sock.as_raw_fd(), libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT }));
         }
@@ -611,7 +612,7 @@ pub fn run(socket: &Path) -> i32 {
         // Pending connections: wait for HELLO.
         let mut adopted = None;
         for (i, c) in hd.pending.iter_mut().enumerate() {
-            let re = fds[first_pending + i].revents;
+            let re = if i < polled_pending { fds[first_pending + i].revents } else { libc::POLLIN };
             if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 read_conn(c);
                 while let Ok(Some(m)) = c.dec.next_msg() {

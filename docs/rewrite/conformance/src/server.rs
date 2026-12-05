@@ -9,13 +9,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The binary under test: `REGINA_BIN`, else the legacy debug build beside this repo.
+/// The binary under test: `REGINA_BIN` (run.sh sets it from its argument).
 pub fn bin() -> PathBuf {
-    if let Some(p) = std::env::var_os("REGINA_BIN") {
-        return PathBuf::from(p);
-    }
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    here.join("../../../core/target/debug/herdr-core")
+    PathBuf::from(std::env::var_os("REGINA_BIN").expect("set REGINA_BIN to the server binary under test (see run.sh)"))
 }
 
 /// The version the binary must report (`REGINA_EXPECT_VERSION`, default the legacy one).
@@ -46,10 +42,10 @@ impl Server {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         // The binary under test, under every name, first on PATH: a core that
-        // dials `herdr-core connect` (machines over a `--via` line) reaches it,
+        // dials `regina-core connect` (machines over a `--via` line) reaches it,
         // never another installed copy.
         let target = std::fs::canonicalize(bin()).unwrap_or_else(|_| bin());
-        for name in ["herdr-core", "rgn", "hc"] {
+        for name in ["regina-core", "rgn"] {
             let _ = std::os::unix::fs::symlink(&target, root.join("bin").join(name));
         }
         let _ = std::os::unix::fs::symlink(&target, root.join("home/.local/bin/herdr-core"));
@@ -66,16 +62,16 @@ impl Server {
     }
 
     pub fn config_dir(&self) -> PathBuf {
-        self.root.join("config/herdr-core")
+        self.root.join("config/regina-core")
     }
     pub fn config_path(&self) -> PathBuf {
         self.config_dir().join("config.toml")
     }
     pub fn state_dir(&self) -> PathBuf {
-        self.root.join("state/herdr-core").join(&self.session)
+        self.root.join("state/regina-core").join(&self.session)
     }
     pub fn socket(&self) -> PathBuf {
-        self.root.join("run/herdr-core").join(format!("{}.sock", self.session))
+        self.root.join("run/regina-core").join(format!("{}.sock", self.session))
     }
     pub fn work(&self) -> PathBuf {
         self.root.join("work")
@@ -96,7 +92,7 @@ impl Server {
             ("XDG_STATE_HOME".into(), r("state")),
             ("XDG_CONFIG_HOME".into(), r("config")),
             ("XDG_RUNTIME_DIR".into(), r("run")),
-            ("HC_SESSION".into(), self.session.clone()),
+            ("REGINA_SESSION".into(), self.session.clone()),
             ("SHELL".into(), "/bin/sh".into()),
             ("LANG".into(), "C.UTF-8".into()),
         ];
@@ -209,7 +205,7 @@ impl Server {
         }
         // Other sessions started in this world (machines dialed over --via).
         if self.primary
-            && let Ok(dir) = std::fs::read_dir(self.root.join("run/herdr-core"))
+            && let Ok(dir) = std::fs::read_dir(self.root.join("run/regina-core"))
         {
             for e in dir.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();

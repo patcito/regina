@@ -176,16 +176,16 @@ async fn a6_exit_code_and_wait() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a7_documents_are_versioned() {
     let (s, mut p) = plain().await;
-    let g = p.call("doc.get", json!({"name": "herdr-app"})).await;
+    let g = p.call("doc.get", json!({"name": "app-layout"})).await;
     assert_eq!(g, json!({"value": null, "version": 0}));
-    let w = p.call("doc.set", json!({"name": "herdr-app", "value": {"a": 1}, "version": 0})).await;
+    let w = p.call("doc.set", json!({"name": "app-layout", "value": {"a": 1}, "version": 0})).await;
     assert_eq!(w["version"], 1);
     golden::check("api.doc_set", &w);
-    let e = p.call_raw("doc.set", json!({"name": "herdr-app", "value": {"a": 2}, "version": 0})).await;
+    let e = p.call_raw("doc.set", json!({"name": "app-layout", "value": {"a": 2}, "version": 0})).await;
     assert_eq!(e["error"]["data"]["kind"], "conflict", "{e}");
-    let w = p.call("doc.set", json!({"name": "herdr-app", "value": null, "version": 1})).await;
+    let w = p.call("doc.set", json!({"name": "app-layout", "value": null, "version": 1})).await;
     assert_eq!(w["version"], 2);
-    assert_eq!(p.call("doc.get", json!({"name": "herdr-app"})).await, json!({"value": null, "version": 2}));
+    assert_eq!(p.call("doc.get", json!({"name": "app-layout"})).await, json!({"value": null, "version": 2}));
     let big = "x".repeat(1024 * 1024 + 10);
     let e = p.call_raw("doc.set", json!({"name": "big", "value": big, "version": 0})).await;
     assert!(e.get("error").is_some(), "values over 1 MiB are refused");
@@ -195,7 +195,7 @@ async fn a7_documents_are_versioned() {
     s.start();
     let mut p = Plain::unix(&s.socket()).await;
     assert_eq!(p.call("doc.get", json!({"name": "keep.me"})).await, json!({"value": [1, 2], "version": 1}));
-    assert_eq!(p.call("doc.get", json!({"name": "herdr-app"})).await["version"], 2);
+    assert_eq!(p.call("doc.get", json!({"name": "app-layout"})).await["version"], 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
