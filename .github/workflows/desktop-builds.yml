@@ -73,6 +73,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+      - name: bash 5 first on PATH (macOS's /bin/bash is 3.2; the build scripts need 4+)
+        run: |
+          brew list bash >/dev/null 2>&1 || brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -87,6 +91,7 @@ jobs:
       - name: Server unit tests (macOS)
         run: cargo test --manifest-path server/Cargo.toml --locked
       - name: Build regina-core (aarch64, x86_64)
+        id: corebuild
         run: scripts/macos/build-core.sh --out dist/macos
       - name: Smoke test (launchd autostart, PTYs, restart and crash adoption, process facts, ports)
         run: |
@@ -94,8 +99,10 @@ jobs:
           tar -xzf dist/macos/regina-core-macos-aarch64.tar.gz -C "$RUNNER_TEMP/core"
           scripts/smoke-core.sh "$RUNNER_TEMP/core"
       - name: install.sh and rgn update against a local release
+        if: ${{ !cancelled() && steps.corebuild.outcome == 'success' }}
         run: scripts/test-release-installers.sh "$RUNNER_TEMP/core/regina-core"
       - name: The Intel build runs (Rosetta)
+        if: ${{ !cancelled() && steps.corebuild.outcome == 'success' }}
         continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/core-x86_64"
@@ -103,6 +110,7 @@ jobs:
           file "$RUNNER_TEMP/core-x86_64/regina-core"
           arch -x86_64 "$RUNNER_TEMP/core-x86_64/regina-core" --version
       - name: Conformance suite (report only)
+        if: ${{ !cancelled() && steps.corebuild.outcome == 'success' }}
         continue-on-error: true
         run: |
           cargo build --manifest-path server/Cargo.toml -p regina --locked
@@ -216,7 +224,9 @@ jobs:
   windows-app:
     name: Windows app
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
+    # Visual Studio 2022 (MSVC 14.4x): windows-latest's Visual Studio 18 STL
+    # refuses Zig 0.16's Clang 21, which builds libghostty-vt (build-app.sh).
+    runs-on: windows-2022
     timeout-minutes: 150
     steps:
       - name: LF line endings (the build applies patches and runs bash scripts)
@@ -239,10 +249,10 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/hermes-lean-sys
             ~/.bun/install/cache
-          key: exact-windows-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          key: exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
           restore-keys: |
-            exact-windows-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
-            exact-windows-
+            exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-windows2022-
       - name: Build the app (Exact's Windows host, x86_64-pc-windows-msvc)
         id: app
         run: scripts/windows/build-app.sh --out dist/windows-app
@@ -256,7 +266,7 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/hermes-lean-sys
             ~/.bun/install/cache
-          key: exact-windows-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          key: exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         with:
           name: windows-app-zip
@@ -292,6 +302,8 @@ jobs:
         with:
           name: windows-app-zip
           path: dist/windows-app
+      - name: unzip in Git Bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
       - name: Core smoke test (pipes, ConPTY, restart and crash adoption, DACL)
         run: |
           mkdir -p "$RUNNER_TEMP/core"

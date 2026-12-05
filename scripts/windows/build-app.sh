@@ -16,7 +16,11 @@
 # Usage (Git Bash): scripts/windows/build-app.sh [--out DIR]
 # Needs: git, bun (>= the Exact pin's engines.bun), rustup, Zig 0.16 on PATH
 # (libghostty-vt, built by shared/ghostty-vt's build script with Zig's MSVC
-# target), jq, 7z, and shared/vendor/ghostty checked out.
+# target), jq, 7z, and shared/vendor/ghostty checked out. Visual Studio 2022's
+# MSVC (14.4x) is the one that takes Zig 0.16's Clang 21: Visual Studio 18's STL
+# (14.5x) refuses any Clang before 22. scripts/windows/ghostty-simdutf-msvc.patch
+# keeps simdutf's warnings against MSVC's headers from failing that build; it is
+# applied to the ghostty checkout here and nowhere else.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,13 +40,23 @@ APP="${ROOT}/mobile/regina"
 PIN="$(sed -n 's/^\([0-9a-f]\{40\}\).*/\1/p' "${ROOT}/mobile/EXACT_SDK_PIN" | head -1)"
 VERSION="$(grep -m1 '^version = ' "${ROOT}/server/Cargo.toml" | cut -d'"' -f2)"
 
-echo "==> Exact ${PIN} (scripts/mobile/fetch-exact)"
-REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact"
-(cd "$APP" && bun --no-env-file install --frozen-lockfile)
+patch="${ROOT}/scripts/windows/ghostty-simdutf-msvc.patch"
+ghostty="${ROOT}/shared/vendor/ghostty"
+if git -C "$ghostty" apply --check --reverse "$patch" >/dev/null 2>&1; then
+  echo "==> ghostty: $(basename "$patch") already applied"
+else
+  git -C "$ghostty" apply "$patch"
+  echo "==> ghostty: applied $(basename "$patch")"
+fi
 
+echo "==> Exact ${PIN} (scripts/mobile/fetch-exact)"
+# The SDK first, then the Rust it pins, then its setup (which wants that Rust).
+REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact" --no-install
 TOOLCHAIN="$(grep -m1 '^channel' "${APP}/.vendor/exact/rust-toolchain.toml" | cut -d'"' -f2)"
 rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
 rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-msvc
+REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact"
+(cd "$APP" && bun --no-env-file install --frozen-lockfile)
 
 echo "==> exact setup --check --platform windows (what Exact still wants, if anything)"
 (cd "$APP" && bun --no-env-file .vendor/exact/scripts/exact.mjs setup --check --platform windows) || true

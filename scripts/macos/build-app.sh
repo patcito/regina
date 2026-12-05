@@ -15,7 +15,7 @@
 # native build .github/workflows/desktop-builds.yml runs on macos-latest.
 #
 # Usage: scripts/macos/build-app.sh [--out DIR]
-# Needs: Xcode, bun, rustup, Zig 0.16 on PATH, LLVM's llvm-ar/nm/objdump/objcopy
+# Needs: Xcode, bash 4+ (brew install bash), bun, rustup, Zig 0.16 on PATH, LLVM's llvm-ar/nm/objdump/objcopy
 # on PATH (scripts/build-mobile-libs.sh checks the libghostty-vt archive with
 # them), and shared/vendor/ghostty checked out.
 set -euo pipefail
@@ -29,6 +29,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ "$(uname -s)" = Darwin ] || { echo "$0: build the macOS app on a Mac" >&2; exit 2; }
+# scripts/build-mobile-libs.sh needs bash 4 or newer; macOS's /bin/bash is 3.2.
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "$0: needs bash 4 or newer first on PATH (brew install bash)" >&2; exit 2; }
 for tool in git bun rustup zig jq; do command -v "$tool" >/dev/null || { echo "$0: needs $tool" >&2; exit 2; }; done
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
@@ -38,14 +40,18 @@ APP="${ROOT}/mobile/regina"
 VERSION="$(grep -m1 '^version = ' "${ROOT}/server/Cargo.toml" | cut -d'"' -f2)"
 
 echo "==> libghostty-vt for ${libs} (scripts/build-mobile-libs.sh)"
-ZIG="$(command -v zig)" "${ROOT}/scripts/build-mobile-libs.sh" --target "$libs"
+# LLVM_BIN: a folder with llvm-ar, llvm-nm, llvm-objdump, llvm-objcopy (Homebrew's
+# llvm), put first on PATH for this step only, so Apple's clang stays the compiler.
+PATH="${LLVM_BIN:+$LLVM_BIN:}$PATH" ZIG="$(command -v zig)" "${ROOT}/scripts/build-mobile-libs.sh" --target "$libs"
 
 echo "==> Exact (scripts/mobile/fetch-exact)"
-REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact"
-(cd "$APP" && bun --no-env-file install --frozen-lockfile)
+# The SDK first, then the Rust it pins, then its setup (which wants that Rust).
+REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact" --no-install
 TOOLCHAIN="$(grep -m1 '^channel' "${APP}/.vendor/exact/rust-toolchain.toml" | cut -d'"' -f2)"
 rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
 rustup target add --toolchain "$TOOLCHAIN" "${arch}-apple-darwin"
+REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact"
+(cd "$APP" && bun --no-env-file install --frozen-lockfile)
 
 echo "==> exact setup --check --platform macos (what Exact still wants, if anything)"
 (cd "$APP" && bun --no-env-file .vendor/exact/scripts/exact.mjs setup --check --platform macos) || true

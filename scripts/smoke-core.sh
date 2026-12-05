@@ -119,7 +119,10 @@ if [ "$OS" = windows ]; then
   check "\\\\.\\pipe\\ lists the session's pipe" grep -qF "regina-core-$user-$REGINA_SESSION.sock" "$pipes"
   check "and its holder's pipe" grep -qF "regina-core-$user-$REGINA_SESSION.holder." "$pipes"
   acl="$T/acl"
-  powershell -NoProfile -Command "(Get-Acl -Path '\\\\.\\pipe\\regina-core-$user-$REGINA_SESSION.sock').Access | ForEach-Object { \$_.IdentityReference.Value }" | tr -d '\r' >"$acl" 2>&1 || true
+  # .NET reads a pipe's security descriptor through the Directory API (Get-Acl
+  # does not take \\.\pipe\ paths everywhere).
+  powershell -NoProfile -Command "[IO.Directory]::GetAccessControl('\\\\.\\pipe\\regina-core-$user-$REGINA_SESSION.sock').Access | ForEach-Object { \$_.IdentityReference.Value }" 2>&1 | tr -d '\r' >"$acl" || true
+  echo "  the pipe's DACL: $(tr '\n' ',' <"$acl")"
   out=$acl
   check "the pipe's DACL admits SYSTEM and this user only (P9)" bash -c "grep -q . '$acl' && ! grep -viE '(NT AUTHORITY\\\\SYSTEM|\\\\$user)\$' '$acl'"
 fi
@@ -135,7 +138,7 @@ check "its screen came back" jqt '.text | contains("typed-in")'
 # A crash: the holder starts a new core after its grace (H1), which adopts.
 rgn server status --json || true
 core_pid="$(jq -r '.pid' "$out")"
-if [ "$OS" = windows ]; then taskkill //F //PID "$core_pid" >/dev/null 2>&1 || true; else kill -9 "$core_pid" 2>/dev/null || true; fi
+if [ "$OS" = windows ]; then taskkill /F /PID "$core_pid" >/dev/null 2>&1 || true; else kill -9 "$core_pid" 2>/dev/null || true; fi
 for _ in $(seq 1 60); do
   # Windows: server status never starts a core itself, so only the holder can.
   rgn server status --json || true
@@ -162,13 +165,18 @@ if [ "$OS" != windows ]; then
   # conformance suite.
   if [ "$OS" = macos ] && command -v perl >/dev/null 2>&1; then
     port=$(( 47000 + $$ % 1000 ))
-    rgn run --bg --name port --json -- perl -MIO::Socket::INET -e "IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Listen => 1, ReuseAddr => 1) or die \$!; sleep 300" || true
+    rgn run --bg --name port --json -- perl -MIO::Socket::INET -e "my \$s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Listen => 1, ReuseAddr => 1) or die \$!; sleep 300" || true
     for _ in $(seq 1 20); do
       rgn ports port --json || true
       jqt --argjson p "$port" '[.ports[] | select(.port == $p)] | length == 1' && break
       sleep 0.5
     done
     check "terminal.ports finds the listening socket" jqt --argjson p "$port" '[.ports[] | select(.port == $p and .proto == "tcp" and .address == "127.0.0.1")] | length == 1'
+    if ! jqt --argjson p "$port" '[.ports[] | select(.port == $p)] | length == 1'; then
+      rgn read port --json || true
+      echo "  the program says: $(jq -r '.text' "$out" | tail -n 3)"
+      echo "  lsof sees: $(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>&1 | tail -n 2)"
+    fi
     rgn kill port --json || true
   else
     skip "terminal.ports (macOS only here)"

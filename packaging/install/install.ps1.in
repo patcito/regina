@@ -125,11 +125,11 @@ function Install-ReginaApp {
     if (Test-Path $dest) { Remove-Item -Recurse -Force -Path $dest }
     New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
     Copy-Item -Recurse -Path $src -Destination $dest
-    $target = Join-Path $dest $exe.Name
+    $appExe = Join-Path $dest $exe.Name
     $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Regina.lnk'
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($menu)
-    $link.TargetPath = $target
+    $link.TargetPath = $appExe
     $link.WorkingDirectory = $dest
     $link.Save()
     Write-Host "regina-core installer: installed Regina in $dest (Start menu: Regina)"
