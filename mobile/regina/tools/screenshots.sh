@@ -71,6 +71,8 @@ drive tabs-phone-many "tap row-demostudio~1" "clock settle" "clock +1000" "clock
   "tap tab-new" "clock settle" "clock +1000" "clock data" "tap tab-new" "clock settle" "clock +1000" "clock data" "clock +1000" "clock settle"
 drive find-phone "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-more" "tap tmenu-find" "clock settle" "type find-input payment" "clock settle" "clock +1000" "clock data"
 # The desktop's command palette and keys dialog (Ctrl+Shift+P, Ctrl+Shift+/), in a desktop window.
+# The desktop sidebar's Agents panel: what each agent does, waits for or finished, its place under it.
+drive_desktop agents-sidebar 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 drive_desktop palette 1100x720 "type app key Control+Shift+P" "clock settle" "clock data"
 drive_desktop file-download 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type app key Control+Shift+P" "clock settle" "tap cmd-terminal.download" "clock settle" "type download-field /srv/app/out.log"
 drive_desktop palette-filtered 1100x720 "type app key Control+Shift+P" "clock settle" "clock data" "type palette-input theme" "clock data"

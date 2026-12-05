@@ -449,6 +449,19 @@ pub struct Terminal {
     /// OSC 7501 live status message (e.g. permission prompt or current tool action), or empty.
     #[serde(default)]
     pub status_message: String,
+    /// What the program says it does, finished or waits for (the core's `activity`: structured
+    /// signals only, already cleaned and capped).
+    #[serde(default)]
+    pub activity: Activity,
+    /// The core's turn counter (+1 each time the program leaves `working`) and whether it ever
+    /// reported a status: a finish is told once per turn.
+    #[serde(default)]
+    pub turn: u64,
+    #[serde(default)]
+    pub reported: bool,
+    /// The OSC 7501 word as reported (`error` shows as Done but is told as a failure).
+    #[serde(default)]
+    pub state_word: String,
     /// Epoch milliseconds of the last output or input.
     pub last_activity_ms: f64,
     pub cols: u16,
@@ -503,25 +516,43 @@ impl Terminal {
         }
     }
 
-    /// The second grey line: what the program says it is doing (its own title),
-    /// when that says more than the program's name.
+    /// The second grey line: what the program says it is doing (its own title, without the
+    /// spinner or dot agents draw in front of it), when that says more than the program's name.
     pub fn detail(&self) -> String {
-        let t = self.title.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case(&self.display_title()) || t.eq_ignore_ascii_case(&self.program) {
+        let t = title_task(&self.title);
+        let name = self.display_title();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case(&name)
+            || t.eq_ignore_ascii_case(&self.program)
+            || t.eq_ignore_ascii_case(self.app().display())
+            || generic_title(t)
+        {
             String::new()
         } else {
             t.to_string()
         }
     }
 
-    /// The live status/permission/activity snippet for the desktop sidebar:
-    /// prefers the OSC 7501 `status.msg`/`status.title`, falling back to `detail()`.
+    /// What it works on: the core's `doing` (a hook, the status message, the tab line or the
+    /// title), else the title as [`Terminal::detail`] reads it.
+    pub fn task(&self) -> String {
+        let d = self.activity.doing.trim();
+        if d.is_empty() { self.detail() } else { d.to_string() }
+    }
+
+    /// The live line for the sidebar, by status: why it waits (blocked), what it does (running),
+    /// what it finished with (done), else what it worked on. Empty when no signal said anything:
+    /// the row then shows its place instead.
     pub fn status_detail(&self) -> String {
-        let m = self.status_message.trim();
-        if !m.is_empty() {
-            m.to_string()
-        } else {
-            self.detail()
+        let first = |v: &[&str]| v.iter().map(|s| s.trim()).find(|s| !s.is_empty()).unwrap_or("").to_string();
+        let a = &self.activity;
+        let notice = a.notice.as_ref().map(|n| n.body.as_str()).unwrap_or("");
+        let task = self.task();
+        match self.status {
+            Status::Blocked => first(&[&a.waiting, &self.status_message, notice, &task]),
+            Status::Running => first(&[&a.doing, &self.status_message, &task]),
+            Status::Done => first(&[&a.summary, notice, &self.status_message, &task]),
+            Status::Idle => first(&[&self.status_message, &task]),
         }
     }
 
@@ -551,6 +582,65 @@ impl Terminal {
     }
 }
 
+/// The core's `activity` of a terminal (`Activity` in the API schema).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    #[serde(default)]
+    pub doing: String,
+    #[serde(default)]
+    pub doing_from: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub waiting: String,
+    #[serde(default)]
+    pub notice: Option<Notice>,
+    #[serde(default)]
+    pub progress: Option<Progress>,
+}
+
+/// The newest notification a program (or its hook) asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub source: String,
+    /// `done`, `waiting`, `error`, `command` or empty (a plain message).
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub ms: u64,
+    #[serde(default)]
+    pub urgency: Option<u8>,
+    #[serde(default = "yes")]
+    pub focus: bool,
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub exit: Option<i64>,
+    #[serde(default)]
+    pub secs: Option<u64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub percent: Option<u8>,
+}
+
 /// A project directory with its terminals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
@@ -570,6 +660,18 @@ impl Workspace {
         }
         Status::Idle
     }
+}
+
+/// A title without what agents draw in front of it (a spinner, a status dot): every leading
+/// character that is not a letter, a digit or a quote. The core reads titles the same way.
+pub fn title_task(title: &str) -> &str {
+    title.trim_start_matches(|c: char| !(c.is_alphanumeric() || "\"'([{<#@/~.$`".contains(c))).trim()
+}
+
+/// A title that only names an agent or says it is busy.
+fn generic_title(t: &str) -> bool {
+    const WORDS: &[&str] = &["claude", "claude code", "codex", "openai codex", "gemini", "gemini cli", "working", "idle", "waiting", "ready"];
+    WORDS.contains(&t.trim().trim_end_matches(['…', '.']).to_lowercase().as_str())
 }
 
 /// `~` for the home directory, so a cwd fits a phone's row.
@@ -709,6 +811,10 @@ mod tests {
             status: Status::Running,
             status_kind: String::new(),
             status_message: String::new(),
+            activity: Activity::default(),
+            turn: 0,
+            reported: false,
+            state_word: String::new(),
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
@@ -761,6 +867,10 @@ mod tests {
             status: s,
             status_kind: String::new(),
             status_message: String::new(),
+            activity: Activity::default(),
+            turn: 0,
+            reported: false,
+            state_word: String::new(),
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
@@ -841,6 +951,10 @@ mod tests {
             status: Status::Blocked,
             status_kind: String::new(),
             status_message: String::new(),
+            activity: Activity::default(),
+            turn: 0,
+            reported: false,
+            state_word: String::new(),
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,

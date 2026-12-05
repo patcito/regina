@@ -30,10 +30,23 @@ pub struct Forward {
     pub host: Option<String>,
     pub connections: AtomicU32,
     pub created_ms: u64,
-    stop: Notify,
+    /// The accept loops (one per listener). Removing the forward aborts
+    /// them: an abort is kept until the task next yields, so it is never lost
+    /// the way a `notify_waiters` sent while a loop is between two accepts is.
+    listeners: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Forward {
+    /// Stops accepting: aborts every accept loop and hands their handles back
+    /// so a caller can wait until the listening sockets are closed.
+    fn stop(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let hs = std::mem::take(&mut *self.listeners.lock().unwrap());
+        for h in &hs {
+            h.abort();
+        }
+        hs
+    }
+
     fn view(&self) -> Value {
         let mut v = json!({
             "local": self.local, "url": self.url, "machine": self.machine, "port": self.port,
@@ -113,12 +126,16 @@ pub async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
         host: host.clone(),
         connections: AtomicU32::new(0),
         created_ms: crate::store::now_ms(),
-        stop: Notify::new(),
+        listeners: Mutex::new(Vec::new()),
     });
-    core.machines.forwards.lock().unwrap().push(f.clone());
-    for lst in std::iter::once(listener).chain(extra) {
-        tokio::spawn(accept_loop(Arc::downgrade(core), Arc::downgrade(&m), f.clone(), lst));
+    {
+        // Spawned under the lock: a stop() cannot run between two spawns and miss one.
+        let mut hs = f.listeners.lock().unwrap();
+        for lst in std::iter::once(listener).chain(extra) {
+            hs.push(tokio::spawn(accept_loop(Arc::downgrade(core), Arc::downgrade(&m), f.clone(), lst)));
+        }
     }
+    core.machines.forwards.lock().unwrap().push(f.clone());
     event(core, "added", &f);
     let mut v = f.view();
     v["created"] = json!(true);
@@ -127,9 +144,9 @@ pub async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
 
 async fn accept_loop(core: Weak<Core>, m: Weak<Machine>, f: Arc<Forward>, l: tokio::net::TcpListener) {
     loop {
-        let s = tokio::select! {
-            r = l.accept() => match r { Ok((s, _)) => s, Err(_) => continue },
-            _ = f.stop.notified() => return,
+        let s = match l.accept().await {
+            Ok((s, _)) => s,
+            Err(_) => continue,
         };
         let (Some(core), Some(m)) = (core.upgrade(), m.upgrade()) else { return };
         let f2 = f.clone();
@@ -233,7 +250,11 @@ pub async fn rm(ctx: &Ctx, p: &Value) -> RpcResult {
         let i = fs.iter().position(|f| f.local == local).ok_or_else(|| RpcError::not_found(format!("no forward on port {local}")))?;
         fs.remove(i)
     };
-    f.stop.notify_waiters();
+    // Answer once nothing listens on the port any more: a caller that
+    // connects right after the reply is refused.
+    for h in f.stop() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+    }
     event(&ctx.core, "removed", &f);
     Ok(f.view())
 }
@@ -246,7 +267,7 @@ pub fn drop_machine(core: &Core, name: &str) {
         gone
     };
     for f in gone {
-        f.stop.notify_waiters();
+        f.stop();
         event(core, "removed", &f);
     }
 }

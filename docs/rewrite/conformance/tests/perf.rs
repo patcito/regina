@@ -133,3 +133,79 @@ async fn perf_baseline() {
     println!("PERF restart_51_terminals_ms {}", t.elapsed().as_millis());
     s.refresh_pids();
 }
+
+fn cpu_ticks(pid: i64) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let rest = s.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // utime and stime: fields 14 and 15 of the whole line, 12 and 13 after the name.
+    f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// Core and holders' CPU time (ticks of 10 ms).
+fn server_cpu(s: &Server) -> u64 {
+    let st = s.cli_json(&["server", "status"]);
+    let mut t = cpu_ticks(st["pid"].as_i64().unwrap());
+    for h in st["holders"].as_array().into_iter().flatten() {
+        t += cpu_ticks(h["pid"].as_i64().unwrap_or(0));
+    }
+    t
+}
+
+/// Runs `script` in a terminal and waits for it: (wall ms, server CPU ms, title events, activity events, max events in any second).
+async fn run_counting(s: &Server, script: &str) -> (u128, u64, u64, u64, u64) {
+    let mut p = regina_conformance::Plain::unix(&s.socket()).await;
+    let mut sub = regina_conformance::Plain::unix(&s.socket()).await;
+    sub.call("events.subscribe", json!({})).await;
+    let cpu0 = server_cpu(s);
+    let t0 = Instant::now();
+    let r = p.call("terminal.run", json!({"argv": ["sh", "-c", script], "size": {"cols": 160, "rows": 50}})).await;
+    let addr = r["address"].as_str().unwrap().to_string();
+    let (mut titles, mut acts) = (0u64, 0u64);
+    let mut per_sec: std::collections::BTreeMap<u64, u64> = Default::default();
+    loop {
+        let Some(n) = sub.next_line(Duration::from_secs(600)).await else { break };
+        if n["params"]["terminal"] != addr.as_str() {
+            continue;
+        }
+        let ty = n["params"]["type"].as_str().unwrap_or_default();
+        if ty == "title" || ty == "activity" {
+            *per_sec.entry(t0.elapsed().as_secs()).or_default() += 1;
+        }
+        match ty {
+            "title" => titles += 1,
+            "activity" => acts += 1,
+            "finished" => break,
+            _ => {}
+        }
+    }
+    let wall = t0.elapsed().as_millis();
+    let cpu = (server_cpu(s) - cpu0) * 10;
+    (wall, cpu, titles, acts, per_sec.values().copied().max().unwrap_or(0))
+}
+
+/// Agent signals on and off (config `agent_signals`): a bulk stream, a title
+/// spinner at full speed, and a flood of OSC 99. CPU is the core's and the
+/// holders' (the program's own is not counted). Not pass/fail: compare the
+/// printed numbers between the two settings.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn perf_agent_signals() {
+    let mb: u64 = std::env::var("REGINA_PERF_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let bulk = format!("head -c {} /dev/zero | tr '\\0' 'x' | fold -w 159", mb * 1_000_000);
+    // A spinner as agents draw it, 100 frames a second for 10 s (the rate events reach clients), then one at full speed.
+    let spinner = r#"perl -e '$|=1; @s=("\xe2\xa0\x8b","\xe2\xa0\x99","\xe2\xa0\xb9","\xe2\xa0\xb8"); for $i (1..1000) { print "\e]0;$s[$i%4] Fix the login bug\a"; select(undef,undef,undef,0.01) } $|=0; for $i (1..1000000) { print "\e]0;$s[$i%4] Fix the login bug\a" }'"#;
+    let flood = r#"perl -e 'for $i (1..1000000) { print "\e]99;i=n$i;flood $i\e\\" } for $i (1..1000000) { print "\e]9;4;1;".($i%100)."\a" }'"#;
+    for on in [true, false, true, false] {
+        let s = Server::new();
+        s.write_config(if on { "agent_signals = true\n" } else { "agent_signals = false\n" });
+        s.start();
+        for (name, script) in [("bulk", bulk.as_str()), ("spinner", spinner), ("osc99_flood", flood)] {
+            let (wall, cpu, titles, acts, max_s) = run_counting(&s, script).await;
+            let mbps = if name == "bulk" { format!(" throughput_mb_s={:.1}", mb as f64 * 1000.0 / wall as f64) } else { String::new() };
+            println!("PERF agent_signals={on} {name} wall_ms={wall} server_cpu_ms={cpu} title_events={titles} activity_events={acts} max_events_per_s={max_s}{mbps}");
+        }
+        let (core, holders) = server_rss(&s);
+        println!("PERF agent_signals={on} rss_kib core={core} holders={holders}");
+    }
+}

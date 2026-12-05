@@ -149,8 +149,14 @@ test "status changes over time and raise one notification each"
   clock +20000
   clock data
   clock +1000
+  clock data
+  // A finish waits a moment for the agent's own words (regina_app::notify::SETTLE_MS).
+  clock +2000
+  clock data
+  clock +1000
   expect state notifiedSeq >= 1
-  expect state home.alertTitle == "Turborepo is done"
+  expect state home.alertTitle == "Turborepo in design-system finished"
+  expect state home.alertKind == "done"
   expect state home.alertUrl == "/terminal/demostudio~6"
 
 test "the host menu puts another host first, and remembers it"
@@ -1527,6 +1533,10 @@ test "an alert plays its attention sound once, and the sound settings are kept"
   clock +20000
   clock data
   clock +1000
+  clock data
+  clock +2000
+  clock data
+  clock +1000
   expect state chimedSeq >= 1
   expect state home.alertKind == "done"
   tap "open-settings"
@@ -1911,7 +1921,7 @@ test "a space is made on one of the host's machines, and its terminal says where
   clock data
   clock settle
   // The desktop has no header: where the terminal runs is on its tab's hover card.
-  tap "tabbox-demostudio~106" hover
+  tap "tabbox-demostudio~100" hover
   clock +600
   clock data
   expect text "terminal-workspace" == "Space · studio · Studio"
@@ -3034,3 +3044,38 @@ test "a host removed and paired again by the same link pairs and connects"
   clock +1000
   clock data
   expect text "host-title-h2" == "Lab"
+
+test "the Agents panel says what each agent does, waits for or finished, its place under it"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // Claude Code's title is its topic behind a status glyph: the glyph is not part of what it does.
+  expect text "agent-detail-demostudio~1" == "Adding Apple Pay to checkout"
+  expect text "agent-sub-demostudio~1" == "storefront · Studio"
+  // A finished agent shows its own summary, not its program's name.
+  expect text "agent-detail-demostudio~5" == "Added 24 dark tokens; Button, Card and Input use them and Storybook builds."
+  expect text "agent-sub-demostudio~5" == "design-system · Studio"
+
+test "notification kinds: all on but plain messages, and the agent's words can be left out"
+  stored demoMode true
+  clock +1000
+  clock data
+  expect state notifyKinds == ["done", "waiting", "error", "command", "urgent"]
+  tap "open-settings"
+  clock settle
+  tap "settings-general"
+  clock settle
+  expect tree has "set-notify-done"
+  expect tree has "set-notify-waiting"
+  expect tree has "set-notify-error"
+  tap "set-notify-message"
+  tap "set-notify-done"
+  tap "set-notify-bodies"
+  clock settle
+  expect state notifyKinds == ["waiting", "error", "command", "urgent", "message"]
+  expect state notifyBodies == false
+  tap "set-notify"
+  clock settle
+  expect state notifyKinds == []

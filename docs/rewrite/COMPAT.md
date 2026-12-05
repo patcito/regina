@@ -183,6 +183,10 @@ The 51 methods of 0.1.39 (full params/results in `fixtures/openrpc.json`):
 `forward.add`, `forward.list`, `forward.rm`, `tunnel.open`, `rpc.discover`.
 MUST [T: a1, a11, c9]. 0.1.40 adds one: `server.import_previous` (H9).
 
+Added in 0.1.41, additive (older clients never call it): `terminal.notify`,
+an agent's hook saying what its program does, finished or waits for (the
+record's `activity`, T8; `rgn agent notify`, `docs/agent-notify.md`).
+
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `terminal.attach`, `terminal.run`,
@@ -826,7 +830,8 @@ Then notifications (no `id`) [T: a8, a9, a10, w14]:
 | `removed` | `{}` | drop |
 | `status` | `{status, records, reported}` | replace all three |
 | `turn` | `{turn, state}` | set `turn` |
-| `title` | `{title}` | set |
+| `title` | `{title}` (at most four a second per terminal, T7) | set |
+| `activity` | `{activity}` (0.1.41, at most four a second per terminal, T8) | set `activity` |
 | `labels` | `{labels}` (+ `record` when it newly matches a label filter) | replace labels; add record |
 | `name` | `{name}` | set |
 | `size` | `{cols, rows}` | set |
@@ -977,8 +982,11 @@ program gets two answers). Answers:
   non-observe viewer answered (or 100 ms). Duplicate kitty answers from several
   viewers are removed. SHOULD. `kitty_file_rewrite_roots` is parsed but has no
   effect in 0.1.39 (file rewriting never active) [Q-7]. MAY.
-- Title from OSC 0/2 (`title` event each time); OSC 7, 133, 9;4 and 52 are not
-  interpreted (cwd comes from process inspection). MUST.
+- Title from OSC 0/2 (`title` event when it changes, at most four a second per
+  terminal: a change inside 250 ms of the last event is sent when the 250 ms
+  are over, with the newest title; the record always has the newest). OSC 7
+  and 52 are not interpreted (cwd comes from process inspection); OSC 9, 99,
+  777, 9;4, 133 and 21337 feed `activity` only (T8). MUST.
 
 ### T8. OSC 7501 status and OSC 7577 resume
 
@@ -1004,6 +1012,18 @@ program gets two answers). Answers:
   Resume Protocol other terminals and the shell hook speak, a token-suffixed
   SHA-256 is not open to length extension, and the record is also bound to
   a live descendant process of the same user within 60 s. Accepted.
+- **activity** (0.1.41, additive): the record's optional `activity`
+  (`doing`, `doing_from`, `summary`, `waiting`, `notice`, `progress`; schema
+  `Activity` in openrpc.json) is what the program says it does, finished or
+  waits for, read only from structured signals: titles (spinner glyphs
+  dropped), the OSC 7501 `msg`, OSC 99/9/777 notifications, OSC 9;4
+  progress, OSC 133 C/D (a command of 30 s or more), OSC 21337, and
+  `terminal.notify`. Never from screen text. Texts are one clean line,
+  capped; bounded buffers. Event `activity {activity}`, at most four a second
+  per terminal (the newest follows). `notice.seq` grows with each new notice;
+  `notice.kind` is `done`, `waiting`, `error`, `command` or empty. Config
+  `agent_signals = false` turns it off. Matrix and hooks:
+  `docs/agent-notify.md`. SHOULD.
 
 ### T9. Agent typing gates
 
@@ -1358,6 +1378,7 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `wait_timeout` | seconds | 180 | default wait timeout | MUST |
 | `notes` | bool | true | notes to parents and `<regina from>` tags | MUST |
 | `notes_quiet` | seconds | 3 (`REGINA_QUIET_MS`) | quiet before typing | MUST |
+| `agent_signals` | bool | true | read agent signals (OSC 9, 99, 777, 9;4, 133, 21337) into `activity` (T8); titles and statuses are read either way | SHOULD |
 | `draft_wait` | seconds | 60 (`REGINA_DRAFT_MS`) | draft hold; 0 off | MUST |
 | `headless` | `"COLSxROWS"` | `200x120` | size with no viewer | MUST |
 | `history_mb` | float | 5 | scrollback per terminal (MiB) | MUST |

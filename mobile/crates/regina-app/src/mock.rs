@@ -140,7 +140,11 @@ pub struct MockBackend {
     hosts: BTreeMap<HostId, MockHost>,
     events: Vec<BackendEvent>,
     now: f64,
+    /// The next terminal's number.
     next_id: u64,
+    /// `rpc` tokens: their own count, so a call (the app's `server.status`
+    /// to each connected host) never moves the numbers new terminals get.
+    rpc_seq: u64,
     /// The machines the demo core "reaches": (name, target), changed by `rpc`.
     machines: Vec<(String, String)>,
     /// `exec` tokens.
@@ -414,6 +418,7 @@ impl MockBackend {
             events: Vec::new(),
             now: 0.0,
             next_id: 100,
+            rpc_seq: 0,
             machines: vec![("studio".into(), "can@10.0.0.7".into()), ("build-box".into(), "ci@build.example.com".into())],
             exec_seq: 0,
         }
@@ -456,6 +461,10 @@ impl MockBackend {
                 status: script.at(0.0),
                 status_kind: if title.starts_with("Allow ") { "permission".into() } else { String::new() },
                 status_message: String::new(),
+                activity: crate::model::Activity::default(),
+                turn: 0,
+                reported: false,
+                state_word: String::new(),
                 last_activity_ms: now - age_ms,
                 cols: COLS,
                 rows: ROWS,
@@ -595,6 +604,29 @@ impl MockBackend {
                 ],
             ),
         };
+        let mut ts = ts;
+        if h.config.id == "demostudio" {
+            // What the agents said through structured signals (the core's `activity`): Claude Code's
+            // title is its topic behind a status glyph, and each says what its last turn finished with.
+            for (_, t) in ts.iter_mut() {
+                let a = &mut t.term.activity;
+                match t.term.id.as_str() {
+                    "1" => {
+                        t.term.title = "✳ Adding Apple Pay to checkout".into();
+                        a.doing = "Adding Apple Pay to checkout".into();
+                        a.doing_from = "title".into();
+                        a.summary = "Apple Pay works in checkout and 31 tests pass; the merchant id still needs its production value.".into();
+                    }
+                    "2" => a.waiting = "Allow pnpm db:migrate?".into(),
+                    "5" => {
+                        a.doing = "Tokens for the dark palette".into();
+                        a.doing_from = "title".into();
+                        a.summary = "Added 24 dark tokens; Button, Card and Input use them and Storybook builds.".into();
+                    }
+                    _ => {}
+                }
+            }
+        }
         h.workspaces = ws.into_iter().map(|(i, n, c)| (i.to_string(), n.to_string(), c)).collect();
         h.terminals = ts.into_iter().map(|(w, t)| (w.to_string(), t)).collect();
         h.doc = Document {
@@ -893,6 +925,10 @@ impl Backend for MockBackend {
                     status: Status::Idle,
                     status_kind: String::new(),
                     status_message: String::new(),
+                    activity: crate::model::Activity::default(),
+                    turn: 0,
+                    reported: false,
+                    state_word: String::new(),
                     last_activity_ms: now_ms,
                     cols: COLS,
                     rows: ROWS,
@@ -1112,8 +1148,8 @@ impl Backend for MockBackend {
         }
         let p: serde_json::Value = serde_json::from_str(&params).unwrap_or_default();
         let text = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        self.next_id += 1;
-        let token = self.next_id;
+        self.rpc_seq += 1;
+        let token = self.rpc_seq;
         let result = match method {
             "machine.list" => Ok(serde_json::json!({
                 "machines": self.machines.iter().enumerate().map(|(i, (name, target))| serde_json::json!({
@@ -1225,6 +1261,10 @@ mod tests {
                 status: Status::Idle,
                 status_kind: String::new(),
                 status_message: String::new(),
+                activity: crate::model::Activity::default(),
+                turn: 0,
+                reported: false,
+                state_word: String::new(),
                 last_activity_ms: 0.0,
                 cols: 80,
                 rows: 24,

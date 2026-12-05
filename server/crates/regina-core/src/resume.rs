@@ -47,7 +47,7 @@ pub fn verify(body: &[u8], token: Option<&str>, root: Option<i64>) -> Option<(Ve
 }
 
 /// The process is alive, ours, and under the terminal's root process.
-fn owned_descendant(pid: i32, root: i64) -> bool {
+pub(crate) fn owned_descendant(pid: i32, root: i64) -> bool {
     #[cfg(target_os = "linux")]
     {
         let Ok(md) = std::fs::metadata(format!("/proc/{pid}")) else { return false };

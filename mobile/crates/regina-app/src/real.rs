@@ -338,6 +338,8 @@ struct Link {
     conn: Option<Connection>,
     state: ConnectionState,
     statuses: BTreeMap<String, Status>,
+    /// Each terminal's newest notice number, to tell a new one.
+    notices: BTreeMap<String, u64>,
     /// Terminals whose attach reply landed.
     attached: BTreeSet<String>,
     /// Our numbered requests in flight.
@@ -582,6 +584,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             conn: Some(conn),
             state: ConnectionState::Connecting,
             statuses: BTreeMap::new(),
+            notices: BTreeMap::new(),
             attached: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_logged: None,
@@ -1173,6 +1176,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             }
             let workspaces = self.client.workspaces(conn);
             let mut now: BTreeMap<String, Status> = BTreeMap::new();
+            let mut notices: BTreeMap<String, u64> = BTreeMap::new();
             for t in workspaces.iter().flat_map(|w| w.terminals.iter()) {
                 if let Some(&from) = link.statuses.get(&t.id) {
                     if from != t.status {
@@ -1184,7 +1188,14 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                     }
                 }
                 now.insert(t.id.clone(), t.status);
+                // A notice is new when its number grew since the last look (never the one found at connect).
+                let seq = t.activity.notice.as_ref().map_or(0, |n| n.seq);
+                if link.statuses.contains_key(&t.id) && seq > link.notices.get(&t.id).copied().unwrap_or(0) {
+                    self.events.push(BackendEvent::Notice { key: TerminalKey::new(host.clone(), t.id.clone()) });
+                }
+                notices.insert(t.id.clone(), seq);
             }
+            link.notices = notices;
             if now.keys().ne(link.statuses.keys()) {
                 self.events.push(BackendEvent::Topology { host: host.clone() });
             }
@@ -1335,6 +1346,10 @@ mod tests {
             status,
             status_kind: String::new(),
             status_message: String::new(),
+            activity: crate::model::Activity::default(),
+            turn: 0,
+            reported: false,
+            state_word: String::new(),
             last_activity_ms: 1.0,
             cols: 80,
             rows: 24,

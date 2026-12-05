@@ -24,7 +24,7 @@
 use EmptyState, Badge from "exact:content"
 use getSupportedFormats, detectedBarcodes, BarcodeFormats, BarcodeScan from "@exact/barcode-detection"
 use getUserMedia, stopTrack, cameraStatus, MediaStream, MediaStreamTrack, CameraStatus, MediaTrackConstraints from "@exact/media-capture"
-use showNotification, setAppBadge, clearAppBadge, requestNotificationPermission, notificationStatus, NotificationStatus from "@exact/notifications"
+use showNotification, setAppBadge, clearAppBadge, requestNotificationPermission, notificationStatus, notificationclick, NotificationStatus, NotificationEvent from "@exact/notifications"
 use ClipboardItem from "@exact/clipboard"
 use TerminalCanvas, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
 
@@ -64,6 +64,8 @@ shape Time
 // terminal's keyboard button reads it to draw its latch.
 shape Page
   platform: string
+  // The app's window has the system's focus (document.hasFocus()): what is in front of it is not notified.
+  hasFocus: bool
 
 shape Viewport
   keyboardHeight: number
@@ -142,8 +144,11 @@ shape Home
   alertTitle: string
   alertBody: string
   alertUrl: string
-  // `blocked` or `done`: which attention sound the newest alert gets.
+  // urgent, error, waiting, done, command or message (regina_app::notify): which setting allows it, which sound.
   alertKind: string
+  // The agent it is about (`claude@regina`, what a "turn off" names) and how the toast says it.
+  alertAgent: string
+  alertAgentLabel: string
   // Terminals blocked waiting for the person, on every host: the app icon's badge.
   attention: number
   // A message about the spaces and tabs (a save that failed), numbered like the alert.
@@ -656,6 +661,12 @@ fn keyChipLabel(r: Short, id: string): string = keyAt(r.keys, r.ids.indexOf(id))
 fn replyId(r: option<Reply>): string = match r { case some(x) => x.id, case none => "" }
 fn replyCode(r: option<Reply>): string = match r { case some(x) => x.code, case none => "" }
 fn hasStatus(xs: string[], s: string): bool = xs.includes(s)
+// A notification's kind as its sound: the person is needed (blocked) or something finished (done).
+fn soundKind(k: string): string = k == "waiting" or k == "error" or k == "urgent" ? "blocked" : "done"
+// What a kind of notification is called in Settings and in the toast.
+fn kindWords(k: string): string = k == "done" ? "finished turns" : k == "waiting" ? "permission and input requests" : k == "error" ? "errors" : k == "command" ? "long commands" : k == "urgent" ? "urgent messages" : "messages"
+// An opt-out `kind|agent|label` without its label.
+fn offPair(o: string): string = `${nth(o.split("|"), 0)}|${nth(o.split("|"), 1)}`
 fn toggled(xs: string[], s: string): string[] = xs.includes(s) ? xs.filter(x => x != s) : xs.concat([s])
 fn moved(xs: string[], k: string, d: number): string[] = movedAt(xs, xs.indexOf(k), xs.indexOf(k) + d)
 fn movedAt(xs: string[], i: number, j: number): string[] = i < 0 or j < 0 or j >= xs.length ? xs : xs.map((x, n) => n == i ? xs.at(j) : n == j ? xs.at(i) : some(x)).map(o => match o { case some(v) => v, case none => "" })
@@ -694,6 +705,22 @@ component Regina
   state keyHaptics = true persist
   state haptics = true persist
   state notifyOn = true persist
+  // Which notifications (regina_app::notify, docs/agent-notify.md): all on but plain messages, and the
+  // agent's own words in them. A toast after a click can turn one kind off for one agent: `kind|agent|label`.
+  state notifyDone = true persist
+  state notifyWaiting = true persist
+  state notifyError = true persist
+  state notifyCommand = true persist
+  state notifyUrgent = true persist
+  state notifyMessage = false persist
+  state notifyBodies = true persist
+  state notifyOff: string[] = [] persist
+  // `kind|agent` pairs whose toast was answered (turned off or closed): never offered again.
+  state notifyAsked: string[] = [] persist
+  // The toast a notification's click shows (its `key|kind|agent|label`), until optUntil.
+  state optToast = ""
+  state optUntil = 0
+  state notifySeen = 0
   state reconnect = true persist
   state confirmClose = true persist
   // Terminal behaviour (settings.json: copy_on_select, clipboard_write, pane_scrollbars, minimum_contrast, terminal_padding, terminal_cell_width).
@@ -880,7 +907,7 @@ component Regina
   resource keypad = exactViewport() as shape Viewport
   // The host the app runs on ("ios", "android", "linux", "windows", "macos"): desktop adaptations.
   resource page = exactPage() as shape Page
-  resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect, desktop) as shape Home else empty(ready=false) transient
+  resource home = home(now, demoMode, query, statusFilter, hostFilter, collapsed, activeHost, reconnect, desktop, notifyKinds, notifyOff, page.hasFocus ? termKey : "") as shape Home else empty(ready=false) transient
   // New Worktree / Open Worktree: the job the dialog shows (wtSeq, the data crate's number), its rows filtered by the field.
   resource wt = worktreeView(wtSeq, now, demoMode, wtText) when desktop and wtSeq != "" as shape Worktree else empty(seq=0, mode="", title="", detail="", loading=false, busy=false, ready=false, error="", first="", rows=[], count="", finished=false, openKey="") transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
@@ -971,6 +998,7 @@ component Regina
   mutation imported as shape Reply refreshes prevSt then afterImport
   mutation worktreeEdited as shape Reply queue refreshes wt, home then afterWorktree
   mutation notified as shape Reply
+  mutation notifyAcked as shape Reply
   mutation asked as shape NotificationStatus refreshes permission
   mutation opened as shape MediaStream then arm
   mutation stopped as shape MediaStreamTrack
@@ -1124,23 +1152,64 @@ component Regina
   action tick
     now = time.epochAtZero + performanceNow()
 
-  // ---- a status change raises a notification once ----
+  // ---- a finish, a question, a failure raises a notification once (regina_app::notify decides) ----
+  derive notifyKinds = notifyOn ? [notifyDone ? "done" : "", notifyWaiting ? "waiting" : "", notifyError ? "error" : "", notifyCommand ? "command" : "", notifyUrgent ? "urgent" : "", notifyMessage ? "message" : ""].filter(k => k != "") : []
+  derive alertToken = `${home.alertTag}|${home.alertKind}|${home.alertAgent}|${home.alertAgentLabel}`
   task notify when notifyOn and home.alertSeq > notifiedSeq key=home.alertSeq
     after(1, postAlert)
   action postAlert
     if home.alertSeq > notifiedSeq and home.alertTitle != ""
-      showNotification(title=home.alertTitle, body=home.alertBody, tag=home.alertTag, silent=false, navigate=home.alertUrl)
+      // A click comes back as notificationclick (the toast that can turn this kind off for this agent).
+      showNotification(title=home.alertTitle, body=(notifyBodies ? home.alertBody : ""), tag=home.alertTag, silent=false, data=alertToken)
       // Linux has no notification module: the data crate raises the desktop's own (a no-op elsewhere).
       if desktop
-        send notified = alertNotify(home.alertTitle, home.alertBody)
+        send notified = alertNotify(home.alertTitle, (notifyBodies ? home.alertBody : ""), alertToken)
     notifiedSeq = home.alertSeq
+  action notifClicked(tag: string, e: NotificationEvent)
+    notifOpened(match e.data { case some(d) => d, case none => tag })
+  // A notification was clicked: its terminal, then once per agent and kind the offer to stop these.
+  action notifOpened(token: string)
+    let parts = token.split("|")
+    let notifKey = nth(parts, 0)
+    let pair = `${nth(parts, 1)}|${nth(parts, 2)}`
+    if notifKey != ""
+      openTerminal(notifKey)
+    if nth(parts, 2) != "" and not notifyAsked.includes(pair) and not notifyOff.map(o => offPair(o)).includes(pair)
+      optToast = token
+      optUntil = performanceNow() + 8000
+  task optOff when optToast != "" key=optUntil
+    after(8000, optExpire)
+  action optExpire
+    optToast = ""
+  action optAccept
+    let parts = optToast.split("|")
+    let pair = `${nth(parts, 1)}|${nth(parts, 2)}`
+    notifyOff = notifyOff.filter(o => offPair(o) != pair).concat([`${pair}|${nth(parts, 3)}`])
+    notifyAsked = notifyAsked.filter(a => a != pair).concat([pair])
+    optToast = ""
+  action optDismiss
+    let parts = optToast.split("|")
+    notifyAsked = notifyAsked.filter(a => a != `${nth(parts, 1)}|${nth(parts, 2)}`).concat([`${nth(parts, 1)}|${nth(parts, 2)}`])
+    optToast = ""
+  action optReenable(entry: string)
+    notifyOff = notifyOff.filter(o => o != entry)
+    notifyAsked = notifyAsked.filter(a => a != offPair(entry))
+  // Linux: the desktop's notification reports its click to the data crate, which hands it over here.
+  resource notifyIn = notifyClicks(now) when desktop and page.platform == "linux" and now > 0 as shape TrayIn else empty(seq=0, action="", arg="") transient
+  task notifyAct when notifyIn.arg != "" and notifyIn.seq > notifySeen key=notifyIn.seq
+    after(1, notifyRun)
+  action notifyRun
+    if notifyIn.seq > notifySeen
+      notifySeen = notifyIn.seq
+      notifOpened(notifyIn.arg)
+      send notifyAcked = notifyClickAck(notifyIn.seq)
 
   // ---- a status change plays its attention sound once (a desktop with a speaker) ----
   task chime when soundsOn and desktop and home.alertSeq > chimedSeq key=home.alertSeq
     after(1, playAlert)
   action playAlert
     if home.alertSeq > chimedSeq and home.alertKind != ""
-      send chimed = soundPlay(home.alertKind, home.alertKind == "done" ? soundDone : soundBlocked)
+      send chimed = soundPlay(soundKind(home.alertKind), soundKind(home.alertKind) == "done" ? soundDone : soundBlocked)
     chimedSeq = home.alertSeq
 
   // ---- the system tray (Linux): its icon shows how many sessions wait, its menu is answered here ----
@@ -2706,6 +2775,20 @@ component Regina
     keyHaptics = on
   action setHaptics(on: bool)
     haptics = on
+  action setNotifyDone(on: bool)
+    notifyDone = on
+  action setNotifyWaiting(on: bool)
+    notifyWaiting = on
+  action setNotifyError(on: bool)
+    notifyError = on
+  action setNotifyCommand(on: bool)
+    notifyCommand = on
+  action setNotifyUrgent(on: bool)
+    notifyUrgent = on
+  action setNotifyMessage(on: bool)
+    notifyMessage = on
+  action setNotifyBodies(on: bool)
+    notifyBodies = on
   action setNotify(on: bool)
     notifyOn = on
     if on
@@ -2803,7 +2886,7 @@ component Regina
     send cleared = clearLogs()
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui")
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow notificationclick=notifClicked keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui")
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? (desktop ? sideSplit : "split") : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
@@ -3021,15 +3104,16 @@ component Regina
                                       else if r.status == "done"
                                         view width=6 height=6 border-radius=3 background-color="-exact-system-blue" flex-shrink=0 aria-label="Done"
                                       text r.ago font-size=10.5 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
-                                    text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font-size=11 color="-exact-tertiary-label" line-clamp=1 testId=`agent-sub-${r.key}`
+                                    // Second line: what the agent says it does, waits for or finished (structured signals
+                                    // only, regina_app Terminal::status_detail); its place moves under it. Without such words,
+                                    // the place is the second line, as before.
                                     if r.status == "blocked"
                                       text (r.blockedLabel != "" ? r.blockedLabel : "Waiting for permission") font-size=11 font-weight=600 color=amberInk line-clamp=1 padding-top=2 testId=`agent-blocked-label-${r.key}`
                                       if r.statusDetail != ""
                                         text r.statusDetail font-size=11.5 color="-exact-secondary-label" line-clamp=2 testId=`agent-detail-${r.key}`
-                                    else if r.status == "running" and r.statusDetail != ""
-                                      text r.statusDetail font-size=11.5 color="-exact-secondary-label" line-clamp=1 padding-top=1 testId=`agent-detail-${r.key}`
-                                    else if r.status == "done" and r.statusDetail != ""
-                                      text r.statusDetail font-size=11 color="-exact-tertiary-label" line-clamp=1 testId=`agent-detail-${r.key}`
+                                    else if r.statusDetail != ""
+                                      text r.statusDetail font-size=11.5 color=(r.status == "running" ? "-exact-label" : "-exact-secondary-label") line-clamp=(r.status == "done" ? 2 : 1) testId=`agent-detail-${r.key}`
+                                    text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font-size=(r.statusDetail != "" ? 10.5 : 11) color="-exact-tertiary-label" line-clamp=1 testId=`agent-sub-${r.key}`
             else if phoneAgents
                 // The phone's agents, as the desktop's Agents panel groups them: Blocked (with what it waits for and
                 // the prompt itself), Working (its current activity), Done and Idle.
@@ -3049,13 +3133,13 @@ component Regina
                                 text r.title font-weight=600 flex=1 min-width=0 line-clamp=1 testId=`agent-title-${r.key}`
                                 TabStatus(status=r.status, agent=true, size=12, tid=`agent-status-${r.key}`)
                                 text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`agent-ago-${r.key}`
-                              text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`agent-sub-${r.key}`
                               if r.status == "blocked"
                                 text (r.blockedLabel != "" ? r.blockedLabel : "Waiting for permission") font="-exact-footnote" font-weight=600 color=amberInk line-clamp=1 testId=`agent-blocked-label-${r.key}`
                                 if r.statusDetail != ""
                                   text r.statusDetail font="-exact-footnote" color="-exact-label" line-clamp=3 testId=`agent-detail-${r.key}`
                               else if r.statusDetail != ""
-                                text r.statusDetail font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId=`agent-detail-${r.key}`
+                                text r.statusDetail font="-exact-footnote" color="-exact-secondary-label" line-clamp=2 testId=`agent-detail-${r.key}`
+                              text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`agent-sub-${r.key}`
             else
                 list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
                   for h in home.hosts key=h.id
@@ -3712,7 +3796,44 @@ component Regina
                     text "Notifications"
                     input type="checkbox" switch checked=notifyOn change=setNotify aria-label="Notifications" testId="set-notify"
                   footer
-                    text (permission.state == "denied" ? "Notifications are off for Regina in the system settings." : "A notification when a session is blocked waiting for you, or done.") testId="notify-hint"
+                    text (permission.state == "denied" ? "Notifications are off for Regina in the system settings." : "A notification when an agent finishes, needs you or fails, never for the session in front of you.") testId="notify-hint"
+                section
+                  header
+                    text "Notify Me About"
+                  row
+                    text "Finished Turns"
+                    input type="checkbox" switch checked=notifyDone change=setNotifyDone disabled=(not notifyOn) aria-label="Finished Turns" testId="set-notify-done"
+                  row
+                    text "Permission and Input Requests"
+                    input type="checkbox" switch checked=notifyWaiting change=setNotifyWaiting disabled=(not notifyOn) aria-label="Permission and Input Requests" testId="set-notify-waiting"
+                  row
+                    text "Errors"
+                    input type="checkbox" switch checked=notifyError change=setNotifyError disabled=(not notifyOn) aria-label="Errors" testId="set-notify-error"
+                  row
+                    text "Long Commands"
+                    input type="checkbox" switch checked=notifyCommand change=setNotifyCommand disabled=(not notifyOn) aria-label="Long Commands" testId="set-notify-command"
+                  row
+                    text "Urgent Messages"
+                    input type="checkbox" switch checked=notifyUrgent change=setNotifyUrgent disabled=(not notifyOn) aria-label="Urgent Messages" testId="set-notify-urgent"
+                  row
+                    text "Other Messages"
+                    input type="checkbox" switch checked=notifyMessage change=setNotifyMessage disabled=(not notifyOn) aria-label="Other Messages" testId="set-notify-message"
+                  row
+                    text "Show Message Text"
+                    input type="checkbox" switch checked=notifyBodies change=setNotifyBodies disabled=(not notifyOn) aria-label="Show Message Text" testId="set-notify-bodies"
+                  footer
+                    text "Long commands: a shell command that ran 30 seconds or more. Other messages: anything else a program sends, often chatty. Without message text a notification only says who and what." testId="notify-kinds-hint"
+                if notifyOff.length > 0
+                  section testId="notify-off-list"
+                    header
+                      text "Turned Off for One Agent"
+                    for o in notifyOff key=o
+                      row testId=`notify-off-${offPair(o)}`
+                        column flex=1 min-width=0
+                          text nth(o.split("|"), 2) line-clamp=1
+                          text kindWords(nth(o.split("|"), 0)) font="-exact-footnote" color="-exact-secondary-label"
+                        button press=optReenable(o) buttonStyle="bordered" aria-label=`Re-enable ${kindWords(nth(o.split("|"), 0))} from ${nth(o.split("|"), 2)}` testId=`notify-on-${offPair(o)}`
+                          text "Re-enable"
                 section
                   row
                     text "Reconnect Automatically"
@@ -4231,6 +4352,14 @@ component Regina
                   text (switchQ == "" ? "No tabs yet" : "No matching tabs") font-size=12.5 color="-exact-tertiary-label" padding="10px 12px" testId="switcher-empty"
       if toast != ""
         text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color="-exact-secondary-background" color="-exact-label" testId="toast"
+      // After a notification's click: stop this kind for this agent (Settings › General lists and undoes it).
+      if optToast != ""
+        row role="status" position="absolute" left=24 right=24 bottom="calc(132px + var(--exact-safe-area-inset-bottom))" align-items="center" gap=10 padding="8px 8px 8px 16px" border-radius=12 background-color="-exact-secondary-background" testId="opt-toast"
+          text `Turn off notifications about ${kindWords(nth(optToast.split("|"), 1))} for ${nth(optToast.split("|"), 3)}?` color="-exact-label" flex=1 min-width=0 line-clamp=2 testId="opt-toast-text"
+          button press=optAccept buttonStyle="bordered" testId="opt-toast-off"
+            text "Turn Off"
+          button press=optDismiss aria-label="Keep These Notifications" appearance="none" padding=6 testId="opt-toast-close"
+            image "symbol:close" color="-exact-secondary-label" width=12 height=12
 
       // ---- menus ----
       column id="host-menu" popover="auto" role="menu" aria-label="Hosts"

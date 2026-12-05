@@ -47,6 +47,9 @@ pub struct Config {
     pub quic_clients: Vec<Result<(String, String, bool), String>>,
     pub login_records: String,
     pub resume_rules: Vec<ResumeRule>,
+    /// Read agent signals (notifications, progress, tab status) from the
+    /// output into the record's `activity` (on by default).
+    pub agent_signals: bool,
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {
@@ -74,6 +77,7 @@ impl Default for Config {
             quic_clients: Vec::new(),
             login_records: "remote".into(),
             resume_rules: Vec::new(),
+            agent_signals: true,
         }
     }
 }
@@ -179,6 +183,9 @@ impl Config {
         }
         if let Some(v) = bool_of("notes")? {
             c.notes = v;
+        }
+        if let Some(v) = bool_of("agent_signals")? {
+            c.agent_signals = v;
         }
         if let Some(v) = secs_of("notes_quiet")? {
             c.notes_quiet_ms = v;

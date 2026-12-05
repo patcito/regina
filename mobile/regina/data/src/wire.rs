@@ -329,6 +329,11 @@ fn workspace(w: WireWorkspace) -> Workspace {
                 status: status(t.status),
                 status_kind: t.raw["status"]["kind"].as_str().unwrap_or_default().to_string(),
                 status_message: t.status_message.unwrap_or_default(),
+                // The core's `activity` (0.1.41 on; absent before): already clean and capped.
+                activity: serde_json::from_value(t.raw["activity"].clone()).unwrap_or_default(),
+                turn: t.raw["turn"].as_u64().unwrap_or(0),
+                reported: t.raw["reported"].as_bool().unwrap_or(false),
+                state_word: t.raw["status"]["state"].as_str().unwrap_or_default().to_string(),
                 last_activity_ms: t.last_activity_ms as f64,
                 cols: t.cols,
                 rows: t.rows,

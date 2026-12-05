@@ -368,3 +368,111 @@ async fn a15_complete_lists_for_a_shell_in_the_foreground() {
     let e = p.call_raw("terminal.complete", json!({"terminal": "notashell", "word": "a"})).await;
     assert_eq!(e["error"]["data"]["kind"], "unavailable", "only while a shell is in the foreground");
 }
+
+/// T8 activity (0.1.41, additive): what a program says it does, finished or waits
+/// for, from structured signals only (titles, OSC 777 / 99 / 9, OSC 9;4), and from
+/// an agent's hook through `terminal.notify`. A spinner in the title is paced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a13_activity_from_structured_signals_and_hooks() {
+    let (s, mut p) = plain().await;
+    let mut sub = Plain::unix(&s.socket()).await;
+    sub.call("events.subscribe", json!({})).await;
+    // A glyph in front of the title, Claude Code's OSC 777 notification and its progress.
+    let script = r#"printf '\033]0;\342\234\263 Fix the login bug\007'; printf '\033]9;4;3;\007'; printf '\033]777;notify;Claude Code;Claude needs your permission\007'; printf 'plain text that is never read\n'; sleep 600"#;
+    let t = p.call("terminal.run", json!({"argv": ["sh", "-c", script], "name": "ag"})).await;
+    let addr = t["address"].as_str().unwrap().to_string();
+    let mut got = Value::Null;
+    for _ in 0..100 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["activity"]["notice"]["body"].is_string() && got["activity"]["doing"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let a = &got["activity"];
+    assert_eq!(a["doing"], "Fix the login bug", "{got}");
+    assert_eq!(a["doing_from"], "title");
+    assert_eq!(a["progress"], json!({"state": "indeterminate"}));
+    assert_eq!(a["notice"]["title"], "Claude Code");
+    assert_eq!(a["notice"]["body"], "Claude needs your permission");
+    assert_eq!(a["notice"]["source"], "osc777");
+    assert_eq!(a["notice"]["seq"], 1);
+    // The change came as an `activity` event with the whole object.
+    let mut seen = false;
+    while let Some(n) = sub.next_line(Duration::from_secs(2)).await {
+        if n["params"]["type"] == "activity" && n["params"]["terminal"] == addr.as_str() {
+            assert!(n["params"]["data"]["activity"].is_object(), "{n}");
+            seen = true;
+        }
+        if seen && n["params"]["data"]["activity"]["notice"]["seq"] == 1 {
+            break;
+        }
+    }
+    assert!(seen, "an activity event");
+    // A hook's push: the summary, a done notice; a bad event is refused.
+    let r = p
+        .call("terminal.notify", json!({"terminal": addr, "event": "done", "body": "Fixed it.\n\nAll tests pass.", "doing": "fix the login bug"}))
+        .await;
+    assert_eq!(r["activity"]["summary"], "Fixed it. All tests pass.");
+    assert_eq!(r["activity"]["doing"], "fix the login bug");
+    assert_eq!(r["activity"]["doing_from"], "hook");
+    assert_eq!(r["activity"]["notice"]["kind"], "done");
+    assert_eq!(r["activity"]["notice"]["seq"], 2);
+    let e = p.call_raw("terminal.notify", json!({"terminal": addr, "event": "shout"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params");
+    // A process that names a terminal as its caller but does not run in it (an agent's shared
+    // daemon carrying another terminal's environment) is refused.
+    let e = p.call_raw("terminal.notify", json!({"caller": addr, "pid": 1, "event": "done", "body": "not mine"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "not_inside", "{e}");
+    // From inside the terminal, the CLI names its own terminal (the hook path never starts a core).
+    let hook = r#"echo '{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}' | rgn agent notify --from claude; echo rc=$?; sleep 600"#;
+    let h = p.call("terminal.run", json!({"argv": ["sh", "-c", hook], "name": "hk"})).await;
+    let haddr = h["address"].as_str().unwrap().to_string();
+    let mut hg = Value::Null;
+    for _ in 0..100 {
+        hg = p.call("terminal.get", json!({"terminal": haddr})).await;
+        if hg["activity"]["waiting"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(hg["activity"]["waiting"], "Claude needs your permission to use Bash", "{hg}");
+    assert_eq!(hg["activity"]["notice"]["kind"], "waiting");
+    // A hook whose stdin stays open without its JSON gives up within its two seconds, exit 0.
+    let open = r#"cd "$(mktemp -d)" && mkfifo f && exec 3<>f && rgn agent notify --from claude < f; exit $(($? + 40))"#;
+    let t0 = std::time::Instant::now();
+    p.call("terminal.run", json!({"argv": ["sh", "-c", open], "name": "hk-open"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "hk-open", "timeout": 20})).await;
+    assert_eq!((w["reason"].as_str(), w["exit_code"].as_i64()), (Some("exit"), Some(40)), "{w}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "the hook waited {:?}", t0.elapsed());
+
+    // 400 spinner frames in about two seconds: the title changes 400 times,
+    // its events are paced to four a second, and `activity` never changes.
+    let mut sub = Plain::unix(&s.socket()).await;
+    sub.call("events.subscribe", json!({})).await;
+    let spin = r#"i=0; while [ $i -lt 400 ]; do case $((i % 4)) in 0) g='⠋';; 1) g='⠙';; 2) g='⠹';; *) g='⠸';; esac; printf '\033]0;%s work\007' "$g"; i=$((i+1)); sleep 0.005; done; printf '\033]0;spun\007'; sleep 600"#;
+    let sp = p.call("terminal.run", json!({"argv": ["sh", "-c", spin], "name": "spin"})).await;
+    let saddr = sp["address"].as_str().unwrap().to_string();
+    let t0 = std::time::Instant::now();
+    let (mut titles, mut activities, mut last) = (0, 0, String::new());
+    while let Some(n) = sub.next_line(Duration::from_secs(3)).await {
+        if n["params"]["terminal"] != saddr.as_str() {
+            continue;
+        }
+        match n["params"]["type"].as_str() {
+            Some("title") => {
+                titles += 1;
+                last = n["params"]["data"]["title"].as_str().unwrap_or_default().to_string();
+            }
+            Some("activity") => activities += 1,
+            _ => {}
+        }
+        if last == "spun" {
+            break;
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    assert_eq!(last, "spun", "the newest title always follows");
+    assert!(f64::from(titles) <= secs * 4.0 + 3.0, "{titles} title events in {secs:.1} s");
+    assert!(activities <= 2, "{activities} activity events for a spinner over the folder's name");
+}

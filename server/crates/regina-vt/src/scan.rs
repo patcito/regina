@@ -1,6 +1,7 @@
 //! Splits a program's output into the pieces the core treats differently:
 //! plain bytes, terminal queries the core may answer, kitty graphics
-//! commands, and the few sequences it watches (mode 9001, OSC 7577).
+//! commands, and the few sequences it watches (mode 9001, OSC 7577, and the
+//! agent signals: OSC 9, 99, 777 and 21337, see [`AGENT_OSCS`]).
 //! Streaming: an escape sequence cut by a read is held until it completes,
 //! unless it grows past a bound (then it is passed on as plain bytes).
 
@@ -42,11 +43,24 @@ pub struct Scanner {
     passing: bool,
     /// OSC 7577 bodies seen.
     pub resume: Vec<Vec<u8>>,
+    /// Agent signal bodies seen (number included, e.g. `99;i=1;hi`), at most
+    /// [`MAX_AGENT`] between two drains; only while `agent_signals` is on.
+    pub agent: Vec<Vec<u8>>,
+    /// Watch the agent signals (config `agent_signals`, on by default).
+    pub agent_signals: bool,
 }
+
+/// OSC numbers carrying what a program (an agent) says it does or finished:
+/// desktop notifications (iTerm2 OSC 9, kitty OSC 99, OSC 777;notify),
+/// ConEmu progress (OSC 9;4), shell command marks (OSC 133) and the tab
+/// status line (OSC 21337).
+pub const AGENT_OSCS: &[&[u8]] = &[b"9;", b"99;", b"133;", b"777;", b"21337;"];
+/// Bodies kept between two drains; more are dropped (a flood costs nothing).
+pub const MAX_AGENT: usize = 32;
 
 impl Default for Scanner {
     fn default() -> Self {
-        Scanner { state: State::Ground, seq: Vec::new(), passing: false, resume: Vec::new() }
+        Scanner { state: State::Ground, seq: Vec::new(), passing: false, resume: Vec::new(), agent: Vec::new(), agent_signals: true }
     }
 }
 
@@ -86,13 +100,17 @@ fn csi_win32(s: &[u8]) -> Option<bool> {
     params[1..].split(|b| *b == b';').any(|p| p == b"9001").then_some(fin == b'h')
 }
 
+/// The longest prefix [`str_interest`] compares (`7501;?`, `21337;`), with room.
+const INTEREST_PREFIX: usize = 8;
+
 /// Whether an OSC/DCS/APC prefix (after ESC and the introducer) may still
 /// become a sequence we act on, and whether it is one once complete.
-fn str_interest(kind: u8, body: &[u8]) -> (bool, Option<Piece>) {
+fn str_interest(kind: u8, body: &[u8], agent: bool) -> (bool, Option<Piece>) {
     match kind {
         b']' => {
             let cands: &[&[u8]] = &[b"10;?", b"11;?", b"12;?", b"7501;?", b"4;", b"7577;"];
-            let maybe = cands.iter().any(|c| c.starts_with(body) || body.starts_with(c));
+            let hit = |c: &&[u8]| c.starts_with(body) || body.starts_with(c);
+            let maybe = cands.iter().any(hit) || (agent && AGENT_OSCS.iter().any(hit));
             (maybe, None)
         }
         b'P' => {
@@ -206,12 +224,20 @@ impl Scanner {
                     self.seq.push(b);
                     if end {
                         let s = std::mem::take(&mut self.seq);
-                        self.finish_str(k, s, &mut out);
+                        // A string passed on as plain bytes gives its buffer back: a stream of
+                        // watched sequences allocates nothing per sequence.
+                        if let Some(mut buf) = self.finish_str(k, s, &mut out) {
+                            buf.clear();
+                            self.seq = buf;
+                        }
                         self.state = State::Ground;
                     } else {
                         self.state = if b == 0x1b { State::StrEsc(k) } else { State::Str(k) };
                         let body_end = self.seq.len() - usize::from(b == 0x1b);
-                        let (maybe, _) = str_interest(k, &self.seq[2..body_end]);
+                        // Every prefix str_interest watches is at most INTEREST_PREFIX bytes: past
+                        // that its answer cannot change (it was yes, or the string would stream
+                        // already), so a long held body costs nothing more per byte.
+                        let maybe = body_end - 2 > INTEREST_PREFIX || str_interest(k, &self.seq[2..body_end], self.agent_signals).0;
                         let limit = if k == b'_' { 64 * 1024 } else { HOLD_STR };
                         if !maybe || self.seq.len() > limit {
                             push_plain(&mut out, &std::mem::take(&mut self.seq));
@@ -229,19 +255,43 @@ impl Scanner {
         out
     }
 
-    fn finish_str(&mut self, kind: u8, s: Vec<u8>, out: &mut Vec<Piece>) {
+    /// Hands a complete string on; returns its buffer when it went out as plain bytes.
+    fn finish_str(&mut self, kind: u8, s: Vec<u8>, out: &mut Vec<Piece>) -> Option<Vec<u8>> {
         let term = if s.ends_with(b"\x1b\\") { 2 } else { 1 };
         let body = &s[2..s.len() - term];
         match kind {
-            b']' if osc_query(body) => out.push(Piece::Query(s)),
+            b']' if osc_query(body) => {
+                out.push(Piece::Query(s));
+                return None;
+            }
             b']' if body.starts_with(b"7577;") => {
                 self.resume.push(body[5..].to_vec());
                 push_plain(out, &s);
             }
-            b'P' if body.starts_with(b"+q") || body.starts_with(b"$q") => out.push(Piece::Query(s)),
-            b'_' if body.first() == Some(&b'G') => out.push(Piece::Kitty(s)),
+            b']' if self.agent_signals && AGENT_OSCS.iter().any(|p| body.starts_with(p)) => {
+                // A progress value right after another replaces it (a bar that moves fast is one
+                // value per drain and never crowds a notification out), unless that one was an error.
+                let progress = |b: &[u8]| b.starts_with(b"9;4;") || b == b"9;4";
+                let replace = progress(body) && self.agent.last().is_some_and(|l| progress(l) && !l.starts_with(b"9;4;2"));
+                if let Some(last) = self.agent.last_mut().filter(|_| replace) {
+                    last.clear();
+                    last.extend_from_slice(body);
+                } else if self.agent.len() < MAX_AGENT {
+                    self.agent.push(body.to_vec());
+                }
+                push_plain(out, &s);
+            }
+            b'P' if body.starts_with(b"+q") || body.starts_with(b"$q") => {
+                out.push(Piece::Query(s));
+                return None;
+            }
+            b'_' if body.first() == Some(&b'G') => {
+                out.push(Piece::Kitty(s));
+                return None;
+            }
             _ => push_plain(out, &s),
         }
+        Some(s)
     }
 }
 
@@ -338,6 +388,87 @@ mod tests {
         assert_eq!(got, input);
     }
 
+    #[test]
+    fn agent_signals_are_seen_and_still_passed_on() {
+        let input: &[u8] = b"a\x1b]99;i=1:d=0;Claude Code\x1b\\b\x1b]9;4;3;\x07\x1b]777;notify;T;B\x07\x1b]21337;status=x\x07\x1b]2;title\x07\x1b]9;done\x1b\\";
+        for split in [1, 3, input.len()] {
+            let mut s = Scanner::default();
+            let mut seen = Seen::default();
+            let mut got = Vec::new();
+            for c in input.chunks(split) {
+                for p in s.feed(c, &mut seen) {
+                    let Piece::Plain(b) = p else { panic!("only plain bytes here") };
+                    got.extend_from_slice(&b);
+                }
+            }
+            assert_eq!(got, input, "split {split}");
+            let bodies: Vec<&[u8]> = s.agent.iter().map(Vec::as_slice).collect();
+            assert_eq!(bodies, vec![&b"99;i=1:d=0;Claude Code"[..], b"9;4;3;", b"777;notify;T;B", b"21337;status=x", b"9;done"]);
+        }
+        // Off: nothing is collected, nothing is held.
+        let mut s = Scanner { agent_signals: false, ..Scanner::default() };
+        let mut seen = Seen::default();
+        let p = s.feed(b"\x1b]99;", &mut seen);
+        assert_eq!(p, vec![Piece::Plain(b"\x1b]99;".to_vec())]);
+        s.feed(b"x\x07\x1b]9;y\x07", &mut seen);
+        assert!(s.agent.is_empty());
+        // A flood keeps a bounded list until the next drain.
+        let mut s = Scanner::default();
+        let flood = b"\x1b]99;;x\x07".repeat(1000);
+        s.feed(&flood, &mut seen);
+        assert_eq!(s.agent.len(), MAX_AGENT);
+        // A progress bar moving fast is one value per drain: the notification after it still fits.
+        let mut s = Scanner::default();
+        let mut bar: Vec<u8> = (0..1000).flat_map(|i| format!("\x1b]9;4;1;{}\x07", i % 100).into_bytes()).collect();
+        bar.extend_from_slice(b"\x1b]9;4;2;50\x07\x1b]9;4;1;60\x07\x1b]777;notify;Build;done\x07");
+        s.feed(&bar, &mut seen);
+        let bodies: Vec<&[u8]> = s.agent.iter().map(Vec::as_slice).collect();
+        assert_eq!(bodies, vec![&b"9;4;2;50"[..], b"9;4;1;60", b"777;notify;Build;done"]);
+        // Not ours: OSC 90, 999, 7770 are plain and unheld.
+        let mut s = Scanner::default();
+        for not in [&b"\x1b]90;x\x07"[..], b"\x1b]999;x\x07", b"\x1b]7770;x\x07", b"\x1b]213;x\x07"] {
+            s.feed(not, &mut seen);
+        }
+        assert!(s.agent.is_empty());
+    }
+
+    /// Every prefix str_interest compares fits INTEREST_PREFIX: past it the answer is fixed.
+    #[test]
+    fn interest_prefixes_fit_the_bound() {
+        let osc: &[&[u8]] = &[b"10;?", b"11;?", b"12;?", b"7501;?", b"4;", b"7577;", b"+q", b"$q"];
+        for p in osc.iter().chain(AGENT_OSCS) {
+            assert!(p.len() <= INTEREST_PREFIX, "{:?}", String::from_utf8_lossy(p));
+        }
+    }
+
+    /// Both bounds in one stream, agent signals on: a lone ESC with endless
+    /// intermediates is never held past HOLD_CSI, the agent signals after it
+    /// are still collected, a flood of them keeps at most MAX_AGENT, and
+    /// every byte goes out in order.
+    #[test]
+    fn esc_hold_bound_and_agent_flood_bound_together() {
+        let mut s = Scanner::default();
+        let mut seen = Seen::default();
+        let mut input = b"a\x1b".to_vec();
+        input.extend(std::iter::repeat_n(b' ', 1 << 16));
+        input.extend_from_slice(b"x\x1b]9;first\x07");
+        input.extend(b"\x1b]99;;flood\x07".repeat(1000));
+        let mut got = Vec::new();
+        for c in input.chunks(4093) {
+            for p in s.feed(c, &mut seen) {
+                let (Piece::Plain(b) | Piece::Query(b) | Piece::Kitty(b)) = p;
+                got.extend_from_slice(&b);
+            }
+            assert!(s.seq.len() <= HOLD_CSI + 1, "held {} bytes", s.seq.len());
+            assert!(s.agent.len() <= MAX_AGENT);
+        }
+        got.extend_from_slice(&s.seq);
+        assert_eq!(got, input);
+        assert_eq!(s.agent.len(), MAX_AGENT);
+        assert_eq!(s.agent[0], b"9;first");
+        assert!(s.agent[1..].iter().all(|b| b == b"99;;flood"));
+    }
+
     /// Whatever the split, the bytes come back complete and in order.
     #[test]
     fn fuzz_never_loses_bytes() {
@@ -348,7 +479,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        let alphabet: &[&[u8]] = &[b"\x1b", b"[", b"]", b"?", b"c", b"6n", b"\x07", b"\\", b"P", b"+q", b"a", b"11;", b"_G", b"9001h", b";", b"\r\n"];
+        let alphabet: &[&[u8]] = &[b"\x1b", b"[", b"]", b"?", b"c", b"6n", b"\x07", b"\\", b"P", b"+q", b"a", b"11;", b"_G", b"9001h", b";", b"\r\n", b"99;", b"9;4;", b"777;notify;", b"21337;"];
         for _ in 0..3000 {
             let mut input = Vec::new();
             for _ in 0..(next() % 40) {

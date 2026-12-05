@@ -56,6 +56,8 @@ pub struct Fed {
     pub title_changed: bool,
     /// OSC 7577 bodies (resume records), unverified.
     pub resume: Vec<Vec<u8>>,
+    /// Agent signal OSC bodies (9, 99, 777, 21337), unparsed (`scan::AGENT_OSCS`).
+    pub agent: Vec<Vec<u8>>,
 }
 
 pub struct Screen {
@@ -138,7 +140,22 @@ impl Screen {
         fed.statuses = std::mem::take(&mut self.vt.hooks.statuses);
         fed.title_changed = std::mem::take(&mut self.vt.hooks.title_changed);
         fed.resume = std::mem::take(&mut self.scan.resume);
+        if !self.scan.agent.is_empty() {
+            fed.agent = std::mem::take(&mut self.scan.agent);
+        }
         fed
+    }
+
+    pub fn agent_signals(&self) -> bool {
+        self.scan.agent_signals
+    }
+
+    /// Whether the agent signals are collected (config `agent_signals`).
+    pub fn set_agent_signals(&mut self, on: bool) {
+        self.scan.agent_signals = on;
+        if !on {
+            self.scan.agent.clear();
+        }
     }
 
     /// Replies the emulator queued on its own (mode 2031 colour reports).

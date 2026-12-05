@@ -4,6 +4,7 @@
 //! paths, connects (starting a core when none answers, C4), calls, and prints
 //! one JSON line (piped or `--json`) or text for people.
 
+mod agent;
 pub mod args;
 mod attach;
 pub mod autostart;
@@ -183,6 +184,7 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
             terminal::run_command(ctx, &cmd, rest)
         }
         "attach" => attach::main(ctx, rest),
+        "agent" => agent::main(ctx, rest),
         "exec" | "file" | "cp" | "forward" => files::main(ctx, &cmd, rest),
         "server" => server::main(ctx, rest),
         "machine" => machine::main(ctx, rest),

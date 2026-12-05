@@ -179,6 +179,10 @@ pub enum BackendEvent {
         from: Status,
         to: Status,
     },
+    /// The newest notice a terminal's program (or its hook) sent changed (its `seq` grew).
+    Notice {
+        key: TerminalKey,
+    },
     /// A terminal's attach request was answered: its stream runs from now on.
     Attached {
         key: TerminalKey,

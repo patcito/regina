@@ -230,8 +230,12 @@ pub struct Alert {
     pub body: String,
     /// The route a tap opens.
     pub url: String,
-    /// `blocked` (needs the person) or `done`: which attention sound it gets.
+    /// `urgent`, `error`, `waiting`, `done`, `command` or `message` (crate::notify): which
+    /// setting allows it and which attention sound it gets.
     pub kind: String,
+    /// The agent it is about (`claude@regina`): what "turn these off" names, and how the toast says it.
+    pub agent: String,
+    pub agent_label: String,
 }
 
 /// What the home screen asks for.
@@ -667,6 +671,8 @@ pub struct AppCore {
     logs: VecDeque<String>,
     alert: Option<Alert>,
     alert_seq: u64,
+    /// Decides which status changes and notices become a notification (crate::notify).
+    notifier: crate::notify::Notifier,
     /// What the person should be told about the workspace document (a write that failed), and its sequence number.
     note: String,
     note_seq: u64,
@@ -761,6 +767,7 @@ impl AppCore {
             logs: VecDeque::new(),
             alert: None,
             alert_seq: 0,
+            notifier: crate::notify::Notifier::default(),
             note: String::new(),
             note_seq: 0,
             attached: BTreeMap::new(),
@@ -1449,7 +1456,16 @@ impl AppCore {
                     }
                     self.stream.push((text, event));
                 }
-                BackendEvent::StatusChanged { key, to, .. } if to.notifies() => self.raise(&key, to),
+                BackendEvent::StatusChanged { key, to, .. } => {
+                    if let Some(t) = self.terminal_of(&key) {
+                        self.notifier.on_status(&key.encode(), to, &t, now);
+                    }
+                }
+                BackendEvent::Notice { key } => {
+                    if let Some(t) = self.terminal_of(&key) {
+                        self.notifier.on_notice(&key.encode(), &t, now);
+                    }
+                }
                 BackendEvent::Rpc { host, token, result } => {
                     if self.transfers.contains_key(&(host.clone(), token)) {
                         self.transfer_answer(&host, token, result);
@@ -1469,6 +1485,7 @@ impl AppCore {
         self.poll_previous(now);
         self.poll_git(now);
         self.send_due(now);
+        self.tell_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
         // screen the VT engine never draws right again, and a dropped
         // `PtyState` an acknowledgement echo prediction waits for. The data
@@ -1988,19 +2005,64 @@ impl AppCore {
         self.spaces(host).into_iter().find(|s| s.tabs.iter().any(|t| t.id == tab)).map(|s| s.id)
     }
 
-    fn raise(&mut self, key: &TerminalKey, to: Status) {
-        let Some((row, _)) = self.find_row(key) else { return };
+    /// A terminal as its core last reported it.
+    fn terminal_of(&self, key: &TerminalKey) -> Option<crate::model::Terminal> {
+        self.backend().workspaces(&key.host).into_iter().flat_map(|w| w.terminals).find(|t| t.id == key.terminal)
+    }
+
+    /// What a notification says a terminal is: its own name, else its project, else its program.
+    fn subject(&self, key: &str) -> Option<crate::notify::Subject> {
+        let key = TerminalKey::decode(key)?;
+        let h = self.config(&key.host)?;
+        let home = self.backend().server_info(&h.id).map(|s| s.home).unwrap_or_default();
+        for w in self.backend().workspaces(&key.host) {
+            if let Some(t) = w.terminals.iter().find(|t| t.id == key.terminal) {
+                let name = [t.custom_title.trim(), w.name.trim()].into_iter().find(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| t.display_title());
+                return Some(crate::notify::Subject { terminal: t.clone(), name, cwd: short_cwd(&t.cwd, &home), host: h.name.clone() });
+            }
+        }
+        None
+    }
+
+    /// Raises the next notification that is due (at most one a tick, crate::notify).
+    fn tell_due(&mut self, now: f64) {
+        let mut n = std::mem::take(&mut self.notifier);
+        let told = n.next(now, |k| self.subject(k));
+        self.notifier = n;
+        let Some(t) = told else { return };
         self.alert_seq += 1;
         self.alert = Some(Alert {
-            tag: key.encode(),
-            title: match to {
-                Status::Blocked => format!("{} needs you", row.title),
-                _ => format!("{} is done", row.title),
-            },
-            body: if row.detail.is_empty() { format!("{} on {}", row.cwd, row.host_name) } else { row.detail.clone() },
-            url: format!("/terminal/{}", key.encode()),
-            kind: if to == Status::Blocked { "blocked" } else { "done" }.into(),
+            url: if t.focus { format!("/terminal/{}", t.key) } else { String::new() },
+            tag: t.key,
+            title: t.title,
+            body: t.body,
+            kind: t.kind,
+            agent: t.agent,
+            agent_label: t.agent_label,
         });
+    }
+
+    /// What the person chose about notifications: the kinds that may raise one, the
+    /// `kind|agent` pairs turned off from a toast, and the terminal in front of the focused
+    /// window (`""` when the window is not focused).
+    pub fn set_notify_prefs(&mut self, kinds: &[String], opt_outs: &[String], focused: &str) {
+        self.notifier.prefs = crate::notify::Prefs {
+            kinds: kinds.iter().cloned().collect(),
+            opt_outs: opt_outs.iter().cloned().collect(),
+            focused: focused.to_string(),
+        };
+    }
+
+    #[cfg(test)]
+    fn raise(&mut self, key: &TerminalKey, to: Status) {
+        let now = self.now;
+        if let Some(t) = self.terminal_of(key) {
+            let mut t = t;
+            t.turn += 1;
+            self.notifier.on_status(&key.encode(), to, &t, now);
+        }
+        self.now += 60_000.0;
+        self.tell_due(self.now);
     }
 
     fn log(&mut self, line: impl Into<String>) {
@@ -3615,7 +3677,7 @@ mod tests {
         let key = a.all_configs().iter().find_map(|h| a.backend().workspaces(&h.id).into_iter().flat_map(|w| w.terminals).next().map(|t| TerminalKey::new(h.id.clone(), t.id)));
         let key = key.expect("the demo has a terminal");
         a.raise(&key, Status::Blocked);
-        assert_eq!(a.alert.as_ref().map(|x| x.kind.as_str()), Some("blocked"));
+        assert_eq!(a.alert.as_ref().map(|x| x.kind.as_str()), Some("waiting"));
         a.raise(&key, Status::Done);
         assert_eq!(a.alert.as_ref().map(|x| x.kind.as_str()), Some("done"));
     }

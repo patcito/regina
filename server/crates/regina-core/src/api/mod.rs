@@ -127,6 +127,7 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "terminal.keys" => agent::keys(ctx, p).await,
         "terminal.mouse" => agent::mouse(ctx, p).await,
         "terminal.interrupt" => agent::interrupt(ctx, p).await,
+        "terminal.notify" => agent::notify(ctx, p).await,
         "terminal.put" => files::put(ctx, p).await,
         "terminal.put_begin" => files::put_begin(ctx, p).await,
         "terminal.put_chunk" => files::put_chunk(ctx, p).await,

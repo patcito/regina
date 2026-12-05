@@ -18,6 +18,55 @@ use tokio::sync::watch;
 /// Escape-stripped output kept for `terminal.wait --output`.
 const RECENT: usize = 64 * 1024;
 
+/// `title` and `activity` events of one terminal are at most this often (a
+/// spinner in a title changes it ten times a second); the last value always
+/// follows once the window is over.
+pub const EVENT_GAP: Duration = Duration::from_millis(250);
+
+/// Spaces one kind of event: the first goes at once, the next waits out the gap.
+#[derive(Default)]
+pub struct Gate {
+    last: Option<Instant>,
+    /// A trailing send is scheduled.
+    armed: bool,
+}
+
+pub enum Pass {
+    Now,
+    /// Schedule one send after this long.
+    Later(Duration),
+    /// One is scheduled already: it sends the newest value.
+    Waiting,
+}
+
+impl Gate {
+    pub fn pass(&mut self, now: Instant) -> Pass {
+        if self.armed {
+            return Pass::Waiting;
+        }
+        match self.last {
+            Some(l) if now.duration_since(l) < EVENT_GAP => {
+                self.armed = true;
+                Pass::Later(EVENT_GAP - now.duration_since(l))
+            }
+            _ => {
+                self.last = Some(now);
+                Pass::Now
+            }
+        }
+    }
+
+    /// The scheduled send happens now.
+    pub fn fire(&mut self, now: Instant) -> bool {
+        let was = self.armed;
+        self.armed = false;
+        if was {
+            self.last = Some(now);
+        }
+        was
+    }
+}
+
 #[derive(Default)]
 pub struct Human {
     /// The last key a person typed.
@@ -55,6 +104,10 @@ pub struct TermState {
     pub ladder: usize,
     /// Kept terminal lost its program: replacement pending.
     pub lost: bool,
+    /// What feeds the record's `activity` and is not kept on disk.
+    pub tracker: crate::activity::Tracker,
+    pub title_gate: Gate,
+    pub activity_gate: Gate,
 }
 
 pub struct Term {
@@ -69,6 +122,7 @@ pub struct Term {
 impl Term {
     pub fn new(core: &Arc<Core>, num: u32, rec: Record, screen: Option<Screen>) -> Arc<Term> {
         let size = (rec.cols, rec.rows);
+        let tracker = crate::activity::Tracker::resume(&rec.activity);
         Arc::new(Term {
             num,
             addr: rec.address.clone(),
@@ -94,6 +148,9 @@ impl Term {
                 replaced_at: None,
                 ladder: 0,
                 lost: false,
+                tracker,
+                title_gate: Gate::default(),
+                activity_gate: Gate::default(),
             }),
             changed: watch::channel(0).0,
             core: Arc::downgrade(core),
@@ -157,10 +214,16 @@ impl Term {
     /// Program output from the holder.
     pub fn on_output(self: &Arc<Self>, bytes: &[u8]) {
         let mut events: Vec<(&'static str, Value)> = Vec::new();
+        let signals = self.core().is_none_or(|c| c.config.agent_signals);
+        // When a gate held an event back: send the newest after this long.
+        let mut later: Option<Duration> = None;
         {
             let mut st = self.lock();
             let st = &mut *st;
             let Some(screen) = st.screen.as_mut() else { return };
+            if screen.agent_signals() != signals {
+                screen.set_agent_signals(signals);
+            }
             let fed = screen.feed(bytes);
             if !fed.answers.is_empty() {
                 Term::write_pty(st, self.num, &fed.answers);
@@ -186,18 +249,45 @@ impl Term {
                 }
             }
             let now = now_ms();
+            let mut activity = false;
             for r in &fed.statuses {
                 let c = record::apply_status(&mut st.rec, r, now);
                 events.push(("status", json!({"status": st.rec.status, "records": st.rec.records, "reported": st.rec.reported})));
                 if let Some(word) = c.turn_ended {
                     events.push(("turn", json!({"turn": st.rec.turn, "state": word})));
                 }
+                if signals && r.id.is_empty() {
+                    let (state, msg) = st.rec.status.as_ref().map(|s| (Some(s.state.as_str()), s.msg.as_str())).unwrap_or((None, ""));
+                    activity |= crate::activity::on_status(&mut st.rec.activity, &mut st.tracker, state, msg);
+                }
             }
             if fed.title_changed {
                 let title = st.screen.as_ref().map(|s| s.title()).unwrap_or_default();
                 if title != st.rec.title {
                     st.rec.title = title.clone();
-                    events.push(("title", json!({"title": title})));
+                    match st.title_gate.pass(Instant::now()) {
+                        Pass::Now => events.push(("title", json!({"title": title}))),
+                        Pass::Later(d) => later = Some(d),
+                        Pass::Waiting => {}
+                    }
+                    if signals {
+                        let names = names(&st.rec);
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        activity |= crate::activity::on_title(&mut st.rec.activity, &mut st.tracker, &title, &names);
+                    }
+                }
+            }
+            if !fed.agent.is_empty() {
+                for body in &fed.agent {
+                    let state = st.rec.status.as_ref().map(|s| s.state.as_str());
+                    activity |= crate::activity::on_osc(&mut st.rec.activity, &mut st.tracker, body, state, now);
+                }
+            }
+            if activity {
+                match st.activity_gate.pass(Instant::now()) {
+                    Pass::Now => events.push(("activity", json!({"activity": st.rec.activity.api()}))),
+                    Pass::Later(d) => later = Some(later.map_or(d, |d0| d0.max(d))),
+                    Pass::Waiting => {}
                 }
             }
             if let Some(s) = &st.screen {
@@ -209,14 +299,67 @@ impl Term {
                 }
             }
         }
-        let persist = !events.is_empty();
+        let persist = !events.is_empty() || later.is_some();
         for (ty, d) in events {
             self.emit(ty, d);
+        }
+        if let Some(d) = later {
+            self.flush_later(d);
         }
         self.bump();
         if persist && let Some(c) = self.core() {
             c.dirty();
         }
+    }
+
+    /// Sends the newest `title` and `activity` once `d` is over, for gates
+    /// that held them back.
+    fn flush_later(self: &Arc<Self>, d: Duration) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.flush_gates();
+            return;
+        }
+        let t = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(d).await;
+            if let Some(t) = t.upgrade() {
+                t.flush_gates();
+            }
+        });
+    }
+
+    fn flush_gates(&self) {
+        let mut out = Vec::new();
+        {
+            let mut st = self.lock();
+            let now = Instant::now();
+            if st.title_gate.fire(now) {
+                out.push(("title", json!({"title": st.rec.title})));
+            }
+            if st.activity_gate.fire(now) {
+                out.push(("activity", json!({"activity": st.rec.activity.api()})));
+            }
+        }
+        for (ty, d) in out {
+            self.emit(ty, d);
+        }
+    }
+
+    /// Emits the activity now, or after the gate's gap (hooks, exits).
+    pub fn activity_changed(self: &Arc<Self>) {
+        let pass = self.lock().activity_gate.pass(Instant::now());
+        match pass {
+            Pass::Now => {
+                let a = self.lock().rec.activity.api();
+                self.emit("activity", json!({"activity": a}));
+            }
+            Pass::Later(d) => self.flush_later(d),
+            Pass::Waiting => {}
+        }
+        if let Some(c) = self.core() {
+            c.dirty();
+        }
+        self.bump();
     }
 
     /// The PTY's ECHO/ICANON changed: every viewer hears it.
@@ -463,6 +606,10 @@ impl Term {
                 st.rec.records.clear();
                 events.push(("status", json!({"status": null, "records": {}, "reported": st.rec.reported})));
             }
+            let act = {
+                let st = &mut *st;
+                crate::activity::on_exit(&mut st.rec.activity, &mut st.tracker)
+            };
             st.rec.exit_code = code.map(i64::from);
             st.rec.signal = signal.map(i64::from);
             st.rec.reason = Some(reason.clone());
@@ -491,6 +638,10 @@ impl Term {
             }
             st.typing = false;
             st.held.clear();
+            if act {
+                // After `finished`, which a status clear comes just before (E2).
+                events.push(("activity", json!({"activity": st.rec.activity.api()})));
+            }
         }
         if let Some(h) = release {
             h.send(hp::RELEASE, self.num, b"");
@@ -521,6 +672,28 @@ impl Term {
         };
         v.next_history_chunk(screen);
     }
+}
+
+/// Words that only name this terminal (its programs, its folders): a title
+/// saying just that tells nothing about what it does.
+fn names(rec: &Record) -> Vec<String> {
+    let base = |p: &str| p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    let mut v = Vec::new();
+    if let Some(a) = rec.argv.first() {
+        v.push(base(a));
+    }
+    if let Some(n) = rec.foreground.as_ref().and_then(|f| f["name"].as_str()) {
+        v.push(n.to_string());
+    }
+    v.push(base(&rec.cwd));
+    if let Some(c) = &rec.last_cwd {
+        v.push(base(c));
+    }
+    if let Some(n) = &rec.name {
+        v.push(n.clone());
+    }
+    v.retain(|n| !n.is_empty());
+    v
 }
 
 /// `#rrggbb` from a viewer's display facts. Hostile input: never slices a

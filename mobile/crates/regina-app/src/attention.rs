@@ -196,16 +196,92 @@ pub fn desktop_notify(title: &str, body: &str) {
     let _ = (title, body);
 }
 
+/// Clicks on [`desktop_notify_clickable`] notifications not yet taken: (number, token).
+static CLICKS: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, String)>)> = std::sync::Mutex::new((0, std::collections::VecDeque::new()));
+/// Notifications whose click is still awaited at once (a `notify-send --wait` each).
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_WAITING: usize = 8;
+const MAX_CLICKS: usize = 16;
+
+/// Records a click on the notification `token` stands for (the app asks with [`clicks_peek`]).
+pub fn record_click(token: &str) {
+    let mut c = CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.0 += 1;
+    let seq = c.0;
+    if c.1.len() >= MAX_CLICKS {
+        c.1.pop_front();
+    }
+    c.1.push_back((seq, token.to_string()));
+}
+
+/// The oldest click not yet acknowledged: (number, token).
+pub fn clicks_peek() -> Option<(u64, String)> {
+    CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.front().cloned()
+}
+
+/// The app acted on clicks up to `seq`.
+pub fn clicks_ack(seq: u64) {
+    CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.retain(|(s, _)| *s > seq);
+}
+
+/// [`desktop_notify`], with a click reported back: `notify-send` waits for the
+/// person's choice (its default action, "Open") and [`record_click`] keeps
+/// `token`. At most a few wait at once; past that the notification is shown
+/// without the click.
+pub fn desktop_notify_clickable(title: &str, body: &str, token: &str) {
+    if std::env::var_os("REGINA_NO_NOTIFY").is_some() {
+        return;
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        use std::sync::atomic::Ordering;
+        if token.is_empty() || WAITING.load(Ordering::Relaxed) >= MAX_WAITING {
+            return desktop_notify(title, body);
+        }
+        let mut args = vec!["--action=default=Open".to_string(), "--wait".to_string()];
+        args.extend(notify_send_args(title, body));
+        let token = token.to_string();
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("notify-send").args(&args).stdin(Stdio::null()).stderr(Stdio::null()).output();
+            WAITING.fetch_sub(1, Ordering::Relaxed);
+            if out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "default") {
+                record_click(&token);
+            }
+        });
+    }
+    #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+    let _ = (title, body, token, &WAITING, MAX_WAITING);
+}
+
 /// The arguments [`desktop_notify`] hands `notify-send`, the `--` keeping a
-/// title that starts with a dash out of the options.
+/// title that starts with a dash out of the options. The body is escaped: the
+/// notification service reads it as markup (`<a href>`, `<img src>`), and the
+/// words come from programs.
 pub fn notify_send_args(title: &str, body: &str) -> Vec<String> {
     vec![
         "--app-name=Regina".into(),
         "--icon=regina".into(),
         "--".into(),
         title.into(),
-        body.into(),
+        markup_escape(body),
     ]
+}
+
+/// Text as body markup shows it, never as tags or entities.
+pub fn markup_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -302,12 +378,42 @@ mod tests {
     }
 
     #[test]
+    fn clicks_queue_in_order_and_are_acknowledged() {
+        record_click("h~1|done|claude@regina|Claude Code in regina");
+        record_click("h~2|waiting|codex@x|Codex in x");
+        let (first, token) = clicks_peek().expect("a click");
+        assert_eq!(token, "h~1|done|claude@regina|Claude Code in regina");
+        clicks_ack(first);
+        assert_eq!(clicks_peek().map(|c| c.1).as_deref(), Some("h~2|waiting|codex@x|Codex in x"));
+        clicks_ack(first + 1);
+        assert!(clicks_peek().is_none());
+        for i in 0..40 {
+            record_click(&format!("t{i}"));
+        }
+        let (s, _) = clicks_peek().unwrap();
+        clicks_ack(s + 100);
+        assert!(clicks_peek().is_none());
+    }
+
+    #[test]
     fn notify_send_gets_the_app_name_and_a_dash_dash() {
         assert_eq!(
             notify_send_args("Regina", "Agent needs you"),
             vec!["--app-name=Regina", "--icon=regina", "--", "Regina", "Agent needs you"]
         );
         assert_eq!(notify_send_args("-done", "").last().expect("a body"), "");
+    }
+
+    /// A program's words never become markup: no link, no image, no entity.
+    #[test]
+    fn notify_send_escapes_the_body_markup() {
+        let body = r#"<a href="https://evil.example">click</a><img src="file:///etc/passwd"/>&amp; it's "x""#;
+        let args = notify_send_args("-t", body);
+        let got = args.last().expect("a body");
+        assert!(!got.contains('<') && !got.contains('>') && !got.contains('"'), "{got}");
+        assert_eq!(got, "&lt;a href=&quot;https://evil.example&quot;&gt;click&lt;/a&gt;&lt;img src=&quot;file:///etc/passwd&quot;/&gt;&amp;amp; it&#39;s &quot;x&quot;");
+        // The title is plain text by the specification: as given, after the `--`.
+        assert_eq!(args[args.len() - 2], "-t");
     }
 
     #[test]

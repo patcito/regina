@@ -171,6 +171,10 @@ pub struct Record {
     pub printed: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub full_screen: bool,
+    /// What its program says it does, finished or waits for (structured
+    /// signals only: titles, OSC 7501 messages, notifications, hooks).
+    #[serde(default, skip_serializing_if = "crate::activity::Activity::is_empty")]
+    pub activity: crate::activity::Activity,
     /// Fields of other versions, kept as they were.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -213,6 +217,9 @@ impl Record {
         }
         if let Some(g) = self.paste_gap_ms {
             o.insert("paste_gap_ms".into(), json!(g));
+        }
+        if !self.activity.is_empty() {
+            o.insert("activity".into(), self.activity.api());
         }
         v
     }

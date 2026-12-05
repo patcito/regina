@@ -282,6 +282,66 @@ pub async fn interrupt(ctx: &Ctx, p: &Value) -> RpcResult {
     }
 }
 
+// --------------------------------------------------------------- notify
+
+/// Longest text a hook may push in one field (it is cut much shorter).
+const PUSH_MAX: usize = 64 * 1024;
+
+/// `terminal.notify`: an agent's hook says what it does, finished or waits
+/// for (`rgn agent notify`). The words land in the record's `activity`, and a
+/// title or body raises a notice. Never logged.
+pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = match str_param(p, "terminal")? {
+        Some(_) => target(ctx, p)?,
+        None => super::terminal::caller_term(ctx, p)
+            .ok_or_else(|| RpcError::new("needs_target", "no terminal given and none can be picked").hint("run it inside a terminal, or name one"))?,
+    };
+    let text = |k: &str| -> Result<Option<String>, RpcError> {
+        match str_param(p, k)? {
+            Some(v) if v.len() > PUSH_MAX => Err(RpcError::invalid(format!("{k} is longer than {PUSH_MAX} bytes"))),
+            v => Ok(v.map(String::from)),
+        }
+    };
+    let event = str_param(p, "event")?.unwrap_or("info").to_string();
+    if !crate::activity::EVENTS.contains(&event.as_str()) {
+        return Err(RpcError::invalid(format!("event must be one of {}", crate::activity::EVENTS.join(", "))));
+    }
+    let push = crate::activity::Push {
+        event,
+        title: text("title")?.unwrap_or_default(),
+        body: text("body")?.unwrap_or_default(),
+        doing: text("doing")?,
+        summary: text("summary")?,
+        id: text("id")?.unwrap_or_default(),
+        quiet: bool_param(p, "quiet")?,
+    };
+    // A hook names its own process: it must run inside the terminal it names by
+    // `caller`. A shared agent daemon (Codex's app server) can carry another
+    // terminal's REGINA_TERMINAL_ID in its environment; its pushes are refused.
+    let by_caller = str_param(p, "terminal")?.is_none();
+    let pid = super::u64_param(p, "pid")?;
+    let (changed, activity) = {
+        let mut st = t.lock();
+        if !st.rec.live() {
+            return Err(lost_or_finished(&t, &st.rec));
+        }
+        if by_caller
+            && cfg!(target_os = "linux")
+            && let Some(pid) = pid
+            && !st.rec.pid.is_some_and(|root| crate::resume::owned_descendant(pid as i32, root))
+        {
+            return Err(RpcError::new("not_inside", format!("process {pid} does not run in {}", t.addr)).hint("name the terminal with --terminal"));
+        }
+        let st = &mut *st;
+        let changed = crate::activity::on_push(&mut st.rec.activity, &mut st.tracker, &push, crate::store::now_ms());
+        (changed, st.rec.activity.api())
+    };
+    if changed {
+        t.activity_changed();
+    }
+    Ok(json!({"terminal": t.addr, "activity": activity}))
+}
+
 // ----------------------------------------------------------------- wait
 
 pub async fn wait(ctx: &Ctx, p: &Value) -> RpcResult {
