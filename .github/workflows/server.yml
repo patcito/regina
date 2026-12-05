@@ -1,0 +1,57 @@
+name: server
+
+on:
+  pull_request:
+    paths:
+      - 'server/**'
+      - 'docs/rewrite/**'
+      - 'shared/**'
+      - 'scripts/server-notices.sh'
+      - '.github/workflows/server.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'server/**'
+      - 'docs/rewrite/**'
+      - 'shared/**'
+      - 'scripts/server-notices.sh'
+      - '.github/workflows/server.yml'
+
+jobs:
+  check:
+    # 24.04: GNU coreutils (later images ship an od that does not flush to a tty line by line, which w13 relies on).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server
+            shared
+            shared/ghostty-vt
+            docs/rewrite/conformance
+      - name: Clippy
+        run: cargo clippy --manifest-path server/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --manifest-path server/Cargo.toml --locked
+      - name: Build the server
+        run: cargo build --manifest-path server/Cargo.toml -p regina --locked
+      - name: Conformance suite
+        run: docs/rewrite/conformance/run.sh server/target/debug/regina-core -- --test-threads=4
+      - name: Shared crates (echo prediction, wire format, libghostty-vt bindings)
+        run: |
+          cargo clippy --manifest-path shared/Cargo.toml -p regina-wire --all-targets --locked -- -D warnings
+          cargo test --manifest-path shared/Cargo.toml --locked
+          cargo clippy --manifest-path shared/ghostty-vt/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path shared/ghostty-vt/Cargo.toml --locked
+      - name: Third-party notices are current
+        run: scripts/server-notices.sh --check

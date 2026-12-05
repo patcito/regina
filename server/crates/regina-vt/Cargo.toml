@@ -1,0 +1,13 @@
+[package]
+name = "regina-vt"
+description = "The terminal emulator the server keeps for every terminal (libghostty-vt), and the byte scanners around it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ghostty-sys.workspace = true
+
+[lints]
+workspace = true

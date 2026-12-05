@@ -1,0 +1,10 @@
+{
+  "example": {
+    "bytes": 6,
+    "path": "<root>"
+  },
+  "shape": {
+    "bytes": "number",
+    "path": "string"
+  }
+}

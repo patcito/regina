@@ -1,0 +1,26 @@
+{
+  "example": {
+    "error": {
+      "code": -32601,
+      "data": {
+        "hint": "see `rgn schema`",
+        "kind": "unknown_method"
+      },
+      "message": "unknown method \"no.such\""
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "shape": {
+    "error": {
+      "code": "number",
+      "data": {
+        "hint": "string",
+        "kind": "string"
+      },
+      "message": "string"
+    },
+    "id": "number",
+    "jsonrpc": "string"
+  }
+}

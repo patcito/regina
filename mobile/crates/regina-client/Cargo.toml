@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Regina mobile: a herdr-core client over QUIC (pinned Ed25519 certificate, token auth) with a pinned TLS-over-TCP fallback, and the pairing payload"
+description = "Regina mobile: a regina-core client over QUIC (pinned Ed25519 certificate, token auth) with a pinned TLS-over-TCP fallback, and the pairing payload"
 
 # Standalone so `cargo test` runs here; as a path dependency of the Exact data
 # crate this table is ignored.
@@ -14,9 +14,9 @@ description = "Regina mobile: a herdr-core client over QUIC (pinned Ed25519 cert
 name = "regina_client"
 
 [dependencies]
-# The wire format herdr-core itself uses (frames, datagrams, auth preamble,
+# The wire format regina-core itself uses (frames, datagrams, auth preamble,
 # certificate pinning, the hello offer, key retransmission).
-regina-wire = { path = "../../../core/crates/regina-wire" }
+regina-wire = { path = "../../../shared/regina-wire" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }

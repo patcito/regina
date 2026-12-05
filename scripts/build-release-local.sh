@@ -48,7 +48,7 @@ mkdir -p "$OUT_DIR"
 # all): the core and the packages must all say this tag.
 check_versions() {
   local want="${TAG#v}" bad=0 got f
-  for f in core/crates/herdr-core/Cargo.toml; do
+  for f in server/Cargo.toml; do
     got="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT}/${f}" | head -1)"
     [ "$got" = "$want" ] || { echo "${f} says ${got}, not ${want}" >&2; bad=1; }
   done
@@ -63,13 +63,30 @@ check_versions
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-# core/scripts/package defaults TMPDIR to /var/tmp,
-# which does not exist inside safewrap. Fall back to our own stage dir.
+# Tools default TMPDIR to /var/tmp, which does not exist inside safewrap.
+# Fall back to our own stage dir.
 if [ -z "${TMPDIR:-}" ] && ! { [ -d /var/tmp ] && [ -w /var/tmp ]; }; then
   export TMPDIR="$STAGE"
 fi
 
 # Builds the core tarball into OUT_DIR (skipped with --package-only).
+# The core tarball: regina-core, the `rgn` link, the licence (and the
+# third-party notices when the server tree carries them).
+package_core() {
+  local bin="$1" out="$2" stage
+  stage="$(mktemp -d)"
+  install -m755 "$bin" "${stage}/regina-core"
+  ln -s regina-core "${stage}/rgn"
+  cp "${ROOT}/LICENSE" "${stage}/LICENSE"
+  local files=(regina-core rgn LICENSE)
+  if [ -f "${ROOT}/server/THIRD-PARTY-NOTICES" ]; then
+    cp "${ROOT}/server/THIRD-PARTY-NOTICES" "${stage}/THIRD-PARTY-NOTICES"
+    files+=(THIRD-PARTY-NOTICES)
+  fi
+  tar -C "$stage" -czf "$out" "${files[@]}"
+  rm -rf "$stage"
+}
+
 build_tarballs() {
 # Resolve Zig 0.16.0 (needed by ghostty-vt; mise on vm-ft has
 # no global zig shim default).
@@ -119,26 +136,26 @@ EOF
   fi
 fi
 
-echo "==> Building static herdr-core (${TAG}, x86_64-unknown-linux-musl, CC=${MUSL_CC})"
+echo "==> Building static regina-core (${TAG}, x86_64-unknown-linux-musl, CC=${MUSL_CC})"
 (
-  cd "${ROOT}/core"
+  cd "${ROOT}"
   CC_x86_64_unknown_linux_musl="$MUSL_CC" \
-    cargo build --release --locked --target x86_64-unknown-linux-musl -p herdr-core
-  bin="target/x86_64-unknown-linux-musl/release/herdr-core"
+    cargo build --release --locked --target x86_64-unknown-linux-musl --manifest-path server/Cargo.toml -p regina
+  bin="server/target/x86_64-unknown-linux-musl/release/regina-core"
   "$bin" --version
-  file "$bin" | grep -q 'static' || { file "$bin"; echo "herdr-core is not statically linked" >&2; exit 1; }
-  sh scripts/package "$bin" "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
-  # The CLI's name and its old one ship as links beside herdr-core.
-  for name in rgn hc; do
-    tar -tvzf "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" "$name" | grep -q -- "-> herdr-core" \
-      || { echo "the core tarball has no $name -> herdr-core link" >&2; exit 1; }
+  file "$bin" | grep -q 'static' || { file "$bin"; echo "regina-core is not statically linked" >&2; exit 1; }
+  package_core "$bin" "${OUT_DIR}/regina-core-linux-x86_64.tar.gz"
+  # The CLI ships as a link beside regina-core.
+  for name in rgn; do
+    tar -tvzf "${OUT_DIR}/regina-core-linux-x86_64.tar.gz" "$name" | grep -q -- "-> regina-core" \
+      || { echo "the core tarball has no $name -> regina-core link" >&2; exit 1; }
   done
 )
 
 }
 
 if [ "$PACKAGE_ONLY" = 1 ]; then
-  for f in herdr-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz; do
+  for f in regina-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz; do
     test -s "${OUT_DIR}/${f}" || { echo "error: --package-only needs ${OUT_DIR}/${f} (build it first)" >&2; exit 1; }
   done
   echo "==> --package-only: reusing tarballs in ${OUT_DIR}"
@@ -149,13 +166,13 @@ fi
 ( cd "$OUT_DIR" && sha256sum regina-exact-linux-x86_64.tar.gz > regina-exact-linux-x86_64.tar.gz.sha256 )
 
 echo "==> Building Arch packages (regina-core, regina-app)"
-core_sha="$(sha256sum "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" | awk '{print $1}')"
+core_sha="$(sha256sum "${OUT_DIR}/regina-core-linux-x86_64.tar.gz" | awk '{print $1}')"
 app_sha="$(sha256sum "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz" | awk '{print $1}')"
 desktop_sha="$(sha256sum "${ROOT}/packaging/arch/regina-app/regina.desktop" | awk '{print $1}')"
 
 mkdir -p "${STAGE}/regina-core" "${STAGE}/regina-app"
 cp "${ROOT}/packaging/arch/regina-core/PKGBUILD" "${STAGE}/regina-core/PKGBUILD"
-cp "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz" "${STAGE}/regina-core/"
+cp "${OUT_DIR}/regina-core-linux-x86_64.tar.gz" "${STAGE}/regina-core/"
 sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${STAGE}/regina-core/PKGBUILD"
 sed -i "s/^sha256sums=.*/sha256sums=('${core_sha}')/" "${STAGE}/regina-core/PKGBUILD"
 
@@ -196,7 +213,7 @@ ls -lh "${OUT_DIR}"
 if [ "$UPLOAD" = 1 ]; then
   echo "==> Uploading assets to GitHub Release ${TAG}"
   assets=(
-    "${OUT_DIR}/herdr-core-linux-x86_64.tar.gz"
+    "${OUT_DIR}/regina-core-linux-x86_64.tar.gz"
     "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz"
     "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz.sha256"
     "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"

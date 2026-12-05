@@ -1,0 +1,8 @@
+{
+  "example": {
+    "bytes": 3
+  },
+  "shape": {
+    "bytes": "number"
+  }
+}

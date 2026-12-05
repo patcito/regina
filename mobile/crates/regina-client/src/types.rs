@@ -32,7 +32,7 @@ pub struct Host {
     /// pipe (`\\.\pipe\...`). A host that has one is only ever reached there.
     #[serde(default)]
     pub local_socket: Option<String>,
-    /// A core reached over ssh: `herdr-core connect`'s own stdio is the line.
+    /// A core reached over ssh: `regina-core connect`'s own stdio is the line.
     #[serde(default)]
     pub ssh: Option<SshRoute>,
     /// Where the last handshake completed, tried first next time.
@@ -48,7 +48,7 @@ pub struct Host {
     pub core_id: Option<String>,
 }
 
-/// How to reach a core over ssh: `herdr-core connect`'s own stdio is the line.
+/// How to reach a core over ssh: `regina-core connect`'s own stdio is the line.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshRoute {
     /// An ssh target (`user@host`, `ssh://u@h:2222`, a config alias), or (with
@@ -138,14 +138,14 @@ pub enum Transport {
     TcpTls,
     /// A core on this machine, over its unix socket (or Windows named pipe).
     Local,
-    /// `herdr-core connect`'s stdio on the other end of ssh.
+    /// `regina-core connect`'s stdio on the other end of ssh.
     Ssh,
 }
 
 /// What the core said it supports (`hello`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
-    /// The core's version line as sent (`0.1.26`, `hc 0.1.26`, `rgn 0.1.27`).
+    /// The core's version line as sent (`0.1.26`, `rgn 0.1.27`).
     pub version: String,
     pub core_id: String,
     pub core_name: String,
@@ -286,7 +286,7 @@ pub struct TerminalInfo {
     pub rows: u16,
     /// Last activity (status change or creation), ms since the epoch.
     pub last_activity_ms: u64,
-    /// The desktop app's workspace id (`herdr.space` label), if any.
+    /// The desktop app's workspace id (`regina.space` label), if any.
     pub space: Option<String>,
     /// The whole record as the core sent it.
     pub raw: serde_json::Value,
@@ -307,7 +307,7 @@ pub enum Event {
     State(ConnectionState),
     /// The terminal list or a record changed.
     Terminals,
-    /// The workspace layout changed (the desktop's `herdr-app` document).
+    /// The workspace layout changed (the desktop's `regina-app` document).
     Workspaces,
     /// A core event as it came (`created`, `status`, `finished`, ...).
     Core {
@@ -453,9 +453,9 @@ pub struct NewTerminal {
     pub cwd: Option<String>,
     pub cols: u16,
     pub rows: u16,
-    /// The desktop workspace to put it in (`herdr.space`).
+    /// The desktop workspace to put it in (`regina.space`).
     pub space: Option<String>,
-    /// The tab of that workspace it opens in (`herdr.tab`).
+    /// The tab of that workspace it opens in (`regina.tab`).
     pub tab: Option<String>,
     /// The machine to make it on (`terminal.run`'s `on`); None: the core itself.
     pub on: Option<String>,

@@ -1,4 +1,4 @@
-//! The app's data source against a real herdr-core: the screens' own sources
+//! The app's data source against a real regina-core: the screens' own sources
 //! (pair, connect, list, create, attach, type, read) answered through
 //! `Regina`, with the real client, the canvas's sessions and the one host
 //! store. The Exact runtime is left out: the test asks the sources itself,
@@ -15,7 +15,7 @@ const SENTINEL: &str = "\u{200B}";
 
 fn core_bin() -> PathBuf {
     std::env::var_os("REGINA_CORE_BIN").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/debug/herdr-core")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/target/debug/regina-core")
     })
 }
 
@@ -42,15 +42,15 @@ impl Core {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("rgd-core-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["state", "config/herdr-core", "run"] {
+        for d in ["state", "config/regina-core", "run"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         use std::os::unix::fs::PermissionsExt;
-        for d in ["", "state", "config", "config/herdr-core", "run"] {
+        for d in ["", "state", "config", "config/regina-core", "run"] {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let (quic, tcp) = (port(), port());
-        let cfg = root.join("config/herdr-core/config.toml");
+        let cfg = root.join("config/regina-core/config.toml");
         std::fs::write(
             &cfg,
             format!("quic_listen = \"127.0.0.1:{quic}\"\ntcp_listen = \"127.0.0.1:{tcp}\"\nquic_auth_token = \"{TOKEN}\"\n"),
@@ -75,7 +75,7 @@ impl Core {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("HC_SESSION", "data")
+            .env("REGINA_SESSION", "data")
             .output()
             .unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -90,7 +90,7 @@ impl Drop for Core {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("HC_SESSION", "data")
+            .env("REGINA_SESSION", "data")
             .output();
         let _ = std::fs::remove_dir_all(&self.root);
     }

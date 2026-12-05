@@ -38,7 +38,7 @@ expect() {
 
 wrap() { # in mobile/, under safewrap when present; the sandbox is started at the
   # repository root and sees the whole checkout (the mobile crates build on
-  # core/crates/regina-wire and shared/echo-predict)
+  # shared/regina-wire, shared/ghostty-vt and shared/echo-predict)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
     (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
@@ -56,8 +56,8 @@ if group vt; then
 fi
 
 if group terminal; then
-  expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
-    wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
+  expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
+    wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
   expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 35 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, search" 0 "test result: ok. 49 passed" -- \
@@ -193,7 +193,7 @@ if group scripts; then
     expect "the Exact macOS cross patch is applied to the SDK checkout" 0 "" -- \
       git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0001-macos-cross-from-linux.patch"
     # Without it a desktop terminal drew a key's echo only at the next key or
-    # timer (typing on a host with no echo prediction, such as herdr 0.1.19).
+    # timer (typing on a host with no echo prediction, such as a 0.1.19 core).
     expect "the Exact patch that draws a canvas's new screen is applied to the SDK checkout" 0 "" -- \
       git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0003-painted-frame-for-new-canvas-inputs.patch"
   fi
@@ -274,10 +274,10 @@ FAKE
       expect "the launcher sets EXACT_GPU_RENDER=1" 0 "EXACT_GPU_RENDER=1" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w "$T/pkg/x/bin/regina"
       # The window opens at the size it had (window.json), a size given in the environment wins, a damaged file is ignored.
       mkdir -p "$T/pkg/home" && printf '{\n  "state": "windowed",\n  "bounds": [0.0, 0.0, 1333.4, 777.0]\n}\n' >"$T/pkg/home/window.json"
-      expect "the launcher opens the window at the size window.json keeps" 0 "EXACT_SIZE=1333x777" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w HERDR_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
-      expect "a size in the environment wins over window.json" 0 "EXACT_SIZE=900x600" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w EXACT_SIZE=900x600 HERDR_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
+      expect "the launcher opens the window at the size window.json keeps" 0 "EXACT_SIZE=1333x777" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w REGINA_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
+      expect "a size in the environment wins over window.json" 0 "EXACT_SIZE=900x600" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w EXACT_SIZE=900x600 REGINA_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
       printf '{ nope' >"$T/pkg/home/window.json"
-      expect "a window.json that is not JSON leaves the default size" 0 "EXACT_SIZE=1100x720" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w HERDR_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
+      expect "a window.json that is not JSON leaves the default size" 0 "EXACT_SIZE=1100x720" -- env -i PATH=/usr/bin:/bin WAYLAND_DISPLAY=w REGINA_APP_HOME="$T/pkg/home" "$T/pkg/x/bin/regina"
       # A module that is not the one the host names is refused at packaging, not after the release.
       printf 'x' >>"$T/pkg/libregina_gpu.so"
       expect "package-linux refuses a GPU module the host does not name" 1 "is not the GPU module" -- \
@@ -310,43 +310,38 @@ fi
 
 if group client; then
   # regina-wire (the shared wire format) and regina-client, the client's
-  # integration tests against a real herdr-core built from this checkout.
+  # integration tests against a real regina-core built from this checkout.
   zig="${ZIG:-$(mise where zig@0.16.0 2>/dev/null)/zig}"
-  expect "herdr-core builds (the integration tests start it)" 0 "" -- \
-    wrap env ZIG="$zig" bash -c 'cd ../core && cargo build --locked -p herdr-core 2>&1'
-  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
-    wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
+  expect "regina-core builds (the integration tests start it)" 0 "" -- \
+    wrap env ZIG="$zig" bash -c 'cd .. && cargo build --locked --manifest-path server/Cargo.toml -p regina 2>&1'
+  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 17 passed" -- \
+    wrap bash -c 'cd ../shared && cargo test --locked -p regina-wire 2>&1'
   expect "regina-client: unit tests" 0 "test result: ok. 36 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
-  expect "regina-client vs herdr-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 13 passed" -- \
+  expect "regina-client vs regina-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 13 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
-  expect "regina-client vs herdr-core over its unix socket and the ssh stdio proxy (via command): shell, restart, QUIC then ssh fallback, login refusals" 0 "test result: ok. 6 passed" -- \
+  expect "regina-client vs regina-core over its unix socket and the ssh stdio proxy (via command): shell, restart, QUIC then ssh fallback, login refusals" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
-  expect "regina-client vs herdr-core: an attach never waits behind slow requests, the latest attach of a terminal wins" 0 "test result: ok. 2 passed" -- \
+  expect "regina-client vs regina-core: an attach never waits behind slow requests, the latest attach of a terminal wins" 0 "test result: ok. 2 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test lanes
   expect "regina-client over a REAL scratch sshd and the real ssh: shell on the core behind it (scratch keys, never the user's)" 0 "test result: ok. 1 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test ssh_real
-  # A real older release too (v0.1.22: no terminal_complete), when it can be fetched.
-  old="$ROOT/mobile/.build/old-core/herdr-core"
-  if [ ! -x "$old" ]; then
-    mkdir -p "$ROOT/mobile/.build/old-core"
-    curl -fsSL https://github.com/patcito/regina/releases/download/v0.1.22/herdr-core-linux-x86_64.tar.gz 2>/dev/null \
-      | tar xz -C "$ROOT/mobile/.build/old-core" herdr-core 2>/dev/null || rm -f "$old"
-  fi
-  [ -x "$old" ] && oldenv=(REGINA_OLD_CORE_BIN="$old") || { oldenv=(); echo "SKIP  the released v0.1.22 core: cannot download it"; }
+  # A real older release too (no terminal_complete), when REGINA_OLD_CORE_BIN names one.
+  old="${REGINA_OLD_CORE_BIN:-}"
+  [ -n "$old" ] && [ -x "$old" ] && oldenv=(REGINA_OLD_CORE_BIN="$old") || { oldenv=(); echo "SKIP  an older released core: set REGINA_OLD_CORE_BIN to one"; }
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-    expect "regina-data: the screens' sources against a real herdr-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
-      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
+    expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
+      wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
     expect "regina-data: a space made on another machine lives in that machine's document, restores after a restart and shows in the overview (two real scratch cores)" 0 "test result: ok. 1 passed" -- \
-      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test machine_space 2>&1'
+      wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test machine_space 2>&1'
     expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \
-      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
+      wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test local 2>&1'
     expect "regina-data: a file dropped on another machine's terminal is copied there (terminal.put) and its path typed in, a big file there downloads in pieces into Downloads, never over another (real scratch core)" 0 "test result: ok. 1 passed" -- \
-      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test transfer 2>&1'
+      wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test transfer 2>&1'
     expect "regina-data: the control socket against a real core: a script makes, lists, renames and closes a space with a program in it, the view hears its own commands, a refused one is refused" 0 "test result: ok. 1 passed" -- \
-      wrap env REGINA_CORE_BIN="$ROOT/core/target/debug/herdr-core" bash -c 'cd regina/data && cargo test --test control 2>&1'
+      wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test control 2>&1'
   else
     echo "SKIP  regina-data: run scripts/mobile/fetch-exact and (cd mobile/regina && bun exact.mjs lock) first"
   fi
@@ -361,8 +356,8 @@ if group netem; then
     if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
   done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
-    expect "regina-client vs herdr-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 13 passed" -- \
-      unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/core/target/debug/herdr-core' '$core_tests' --test-threads 2"
+    expect "regina-client vs regina-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 13 passed" -- \
+      unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/server/target/debug/regina-core' '$core_tests' --test-threads 2"
   else
     echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
   fi
@@ -485,11 +480,11 @@ if group screens; then
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
     expect "app.test.contract: every screen driven headless" 0 "^93 passed, 0 failed" -- \
-      wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
+      wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
         printf "%s\n" "{\"font_size\": 17, \"echo_prediction\": false, \"zoom\": 1.5, \"theme\": \"graphite\"}" > .exact/app-home-files/settings.json &&
-        REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 HERDR_APP_HOME=$PWD/.exact/app-home-files bun --no-env-file exact.mjs test linux files.test.contract &&
+        REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-files bun --no-env-file exact.mjs test linux files.test.contract &&
         cat .exact/app-home-files/settings.json'
     }
     expect "files.test.contract: settings.json seeds the app and a change is written back, the other keys kept" 0 '^2 passed, 0 failed' -- files_test

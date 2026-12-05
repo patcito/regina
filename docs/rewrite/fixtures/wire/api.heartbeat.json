@@ -1,0 +1,16 @@
+{
+  "example": {
+    "jsonrpc": "2.0",
+    "method": "heartbeat",
+    "params": {
+      "seq": 0
+    }
+  },
+  "shape": {
+    "jsonrpc": "string",
+    "method": "string",
+    "params": {
+      "seq": "number"
+    }
+  }
+}

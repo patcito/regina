@@ -1,6 +1,6 @@
 //! `machine.exec`: run one program (or a shell line) on the core's machine or
 //! on a machine it reaches, and read what it printed. The core's own types are
-//! `herdr-core`'s `ExecParams` and `ExecResult` (core/crates/herdr-core/src/api/types.rs):
+//! the `ExecResult` of the OpenRPC schema (docs/rewrite/fixtures/openrpc.json):
 //! the output comes base64, the input goes base64. This is the typed front over
 //! the generic call: [`ExecCall::params`] is the request body, [`ExecOutput::from_reply`]
 //! reads the answer, and [`crate::port::Request::Exec`] runs one on the network's

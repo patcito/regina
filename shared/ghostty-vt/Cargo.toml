@@ -1,0 +1,25 @@
+# Its own workspace: ghostty-sys beside it links the same native library,
+# which Cargo refuses within one workspace (see ../Cargo.toml).
+[workspace]
+
+[package]
+name = "ghostty-vt"
+version = "0.0.0"
+description = "Safe binding to upstream libghostty-vt (shared/vendor/ghostty) for the Regina apps"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+links = "ghostty-vt"
+
+[features]
+# Link the static libghostty-vt that scripts/build-mobile-libs.sh cross-compiles
+# into mobile/libs/<target>/lib (or GHOSTTY_VT_LIB_DIR) instead of building
+# vendor/ghostty with Zig. The Regina mobile crates use it: the phone toolchains
+# only link a `.a`, and the app and its tests share this one binding.
+prebuilt = []
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"

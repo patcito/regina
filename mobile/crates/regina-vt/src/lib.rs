@@ -1,7 +1,7 @@
 //! Regina mobile's terminal model: VT bytes in, a drawable grid out.
 //!
-//! The terminal itself is `ghostty_vt::Terminal` (core/crates/ghostty-vt), the
-//! one binding of libghostty-vt that herdr-core and the mobile app share: it
+//! The terminal itself is `ghostty_vt::Terminal` (shared/ghostty-vt), the
+//! one safe binding of libghostty-vt the apps share: it
 //! parses, answers queries, encodes keys and mouse events the way the program
 //! asked, and restores snapshots. With its `prebuilt` feature it links the
 //! static library scripts/build-mobile-libs.sh cross-compiles into

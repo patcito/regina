@@ -1,0 +1,14 @@
+{
+  "example": {
+    "first": 2,
+    "last": 2,
+    "lines": 3,
+    "text": "b\n"
+  },
+  "shape": {
+    "first": "number",
+    "last": "number",
+    "lines": "number",
+    "text": "string"
+  }
+}

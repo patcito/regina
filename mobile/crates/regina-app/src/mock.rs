@@ -185,7 +185,7 @@ impl MockGit {
             common
         };
         let code = |p: &str| format!("{HOME}/code/{p}");
-        let wt = |repo: &str, b: &str| format!("{HOME}/.herdr/worktrees/{repo}/{b}");
+        let wt = |repo: &str, b: &str| format!("{HOME}/.regina/worktrees/{repo}/{b}");
         match host {
             "demostudio" => {
                 let sf = repo(&code("storefront"), &[("main", 7_200), ("checkout-v2", 600), ("apple-pay", 3_000), ("old-cart", 40 * 86_400)]);
@@ -553,7 +553,7 @@ impl MockBackend {
                     ("deploys", "deploys", format!("{HOME}/deploys")),
                     // A worktree of infra (the sidebar draws it under api), and one agent of every program
                     // 0.1.27's table lists (the Agents panel shows each logo).
-                    ("tls-rotation", "tls-rotation", format!("{HOME}/.herdr/worktrees/infra/tls-rotation")),
+                    ("tls-rotation", "tls-rotation", format!("{HOME}/.regina/worktrees/infra/tls-rotation")),
                     ("agents", "agents", format!("{HOME}/agents")),
                 ],
                 {
@@ -570,7 +570,7 @@ impl MockBackend {
                         ),
                     ),
                         ("deploys", term("2", "bash", "", &format!("{HOME}/deploys"), Script::fixed(Idle), 2_400_000.0)),
-                        ("tls-rotation", term("3", "bash", "", &format!("{HOME}/.herdr/worktrees/infra/tls-rotation"), Script::fixed(Idle), 1_200_000.0)),
+                        ("tls-rotation", term("3", "bash", "", &format!("{HOME}/.regina/worktrees/infra/tls-rotation"), Script::fixed(Idle), 1_200_000.0)),
                     ];
                     for (i, process) in ZOO.iter().enumerate() {
                         let shown = crate::programs::of(None, &[process.to_string()]);

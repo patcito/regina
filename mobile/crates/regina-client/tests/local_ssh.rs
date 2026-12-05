@@ -1,6 +1,6 @@
-//! regina-client's two zero-config transports against a real herdr-core: its
+//! regina-client's two zero-config transports against a real regina-core: its
 //! unix socket (no pairing: the socket is the auth), and the ssh stdio proxy
-//! (`herdr-core connect` behind a command), here through a `via` command that
+//! (`regina-core connect` behind a command), here through a `via` command that
 //! stands in for ssh and runs the remote line exactly as sshd's shell would.
 //! `tests/ssh_real.rs` runs the same through a real sshd and the real ssh.
 
@@ -13,10 +13,10 @@ use std::time::Duration;
 
 const LONG: Duration = Duration::from_secs(20);
 
-/// Where the scratch core listens (`$XDG_RUNTIME_DIR/herdr-core/<session>.sock`,
+/// Where the scratch core listens (`$XDG_RUNTIME_DIR/regina-core/<session>.sock`,
 /// the default `Paths::from_env` computes).
 fn socket_of(core: &Core) -> PathBuf {
-    core.root.join("run").join("herdr-core").join(format!("{}.sock", core.session))
+    core.root.join("run").join("regina-core").join(format!("{}.sock", core.session))
 }
 
 /// A shell on `client`, typing a command and reading it back.
@@ -61,7 +61,7 @@ fn a_local_socket_with_no_core_retries_and_says_so_then_connects_when_it_starts(
     let core = Core::start();
     let socket = socket_of(&core);
     // Another path: nothing listens there.
-    let missing = core.root.join("run").join("herdr-core").join("nobody.sock");
+    let missing = core.root.join("run").join("regina-core").join("nobody.sock");
     let host = Host { name: "gone".into(), local_socket: Some(missing.display().to_string()), ..Host::default() };
     let client = Client::connect(host, quick());
     let st = wait_for(&client, "a backoff", LONG, |s| matches!(s, ConnectionState::Backoff { .. }));
@@ -95,17 +95,17 @@ fn a_restarted_core_is_found_again_on_its_socket() {
 
 /// A command that behaves like `ssh <host> <line>`: it runs the remote line in
 /// a shell, with the environment of a login on the machine that runs `core`
-/// (its runtime, state and config folders, `herdr-core` on PATH). The session
+/// (its runtime, state and config folders, `regina-core` on PATH). The session
 /// is NOT in the script's environment: the route has to send it itself.
 fn fake_ssh(core: &Core) -> PathBuf {
     let bin = core.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let _ = std::fs::remove_file(bin.join("herdr-core"));
+    let _ = std::fs::remove_file(bin.join("regina-core"));
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&core.bin, bin.join("herdr-core")).unwrap();
+    std::os::unix::fs::symlink(&core.bin, bin.join("regina-core")).unwrap();
     let script = bin.join("fake-ssh");
     let text = format!(
-        "#!/bin/sh\nexport XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' XDG_RUNTIME_DIR='{}' PATH='{}':\"$PATH\"\nunset HC_SESSION HC_SOCKET\nexec sh -c \"$1\"\n",
+        "#!/bin/sh\nexport XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' XDG_RUNTIME_DIR='{}' PATH='{}':\"$PATH\"\nunset REGINA_SESSION REGINA_SOCKET\nexec sh -c \"$1\"\n",
         core.root.join("state").display(),
         core.root.join("config").display(),
         core.root.join("run").display(),

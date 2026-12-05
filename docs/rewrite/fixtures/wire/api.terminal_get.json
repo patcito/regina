@@ -1,0 +1,72 @@
+{
+  "example": {
+    "address": "t1",
+    "argv": [
+      "sh",
+      "-c",
+      "echo life-$((3*3)); exec sleep 600"
+    ],
+    "cols": 100,
+    "created_ms": 0,
+    "cwd": "<root>",
+    "die_with_parent": false,
+    "exit_code": null,
+    "finished_ms": null,
+    "identity": "ghostty 1.3.2-dev",
+    "keep": false,
+    "labels": {
+      "role": "x"
+    },
+    "name": "life",
+    "notify": true,
+    "parent": null,
+    "pid": 0,
+    "reason": null,
+    "reported": false,
+    "rm": false,
+    "rows": 30,
+    "screen": "exact",
+    "signal": null,
+    "state": "live",
+    "status": null,
+    "status_ms": null,
+    "template": null,
+    "title": "",
+    "turn": 0,
+    "viewers": []
+  },
+  "shape": {
+    "address": "string",
+    "argv": [
+      "string"
+    ],
+    "cols": "number",
+    "created_ms": "number",
+    "cwd": "string",
+    "die_with_parent": "bool",
+    "exit_code": null,
+    "finished_ms": null,
+    "identity": "string",
+    "keep": "bool",
+    "labels": {
+      "role": "string"
+    },
+    "name": "string",
+    "notify": "bool",
+    "parent": null,
+    "pid": "number",
+    "reason": null,
+    "reported": "bool",
+    "rm": "bool",
+    "rows": "number",
+    "screen": "string",
+    "signal": null,
+    "state": "string",
+    "status": null,
+    "status_ms": null,
+    "template": null,
+    "title": "string",
+    "turn": "number",
+    "viewers": []
+  }
+}

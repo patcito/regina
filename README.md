@@ -4,72 +4,68 @@
 
 # Regina
 
-**Open-source Rex based on Herdr** — a native GPU-accelerated terminal workspace manager with **QUIC/UDP transport** and **local echo prediction** built for high-latency remote servers (such as Tailscale / Headscale links across continents).
+**Open-source** — a native GPU-accelerated terminal workspace manager with **QUIC/UDP transport** and **local echo prediction** built for high-latency remote servers (such as Tailscale / Headscale links across continents).
 
 ## What Regina Adds
 
-- **QUIC/UDP transport (`core/crates/herdr-core/src/quic/`)**:
+- **QUIC/UDP transport (`server/crates/regina-core/src/direct.rs`)**:
   - Built on `quinn` + `rustls` (Ed25519 self-signed cert persisted in the daemon state dir with SHA-256 fingerprint pinning — no CA needed over Tailscale).
   - Requires explicit client authentication (`quic_auth_token`, minimum 16 characters, constant-time verified in a pre-RPC auth preamble on stream 0) before binding `quic_listen` or `tcp_listen` and before any RPC, input, or datagram is dispatched.
   - Tuned for Tailscale / WireGuard (`initial_mtu = 1200`, `min_mtu = 1200`, no PMTU blackholing, 5s keepalive, 30s idle timeout).
-  - Direct QUIC clients can opt into ordered keystrokes across stream 0 and datagrams from sequence 1. The framed hello must confirm the offer. The default stream mode accepts increasing legacy offsets and gaps and supports relay attachments. See the [attach protocol](core/schema/README.md#sequenced-input).
+  - Direct QUIC clients can opt into ordered keystrokes across stream 0 and datagrams from sequence 1. The framed hello must confirm the offer. The default stream mode accepts increasing legacy offsets and gaps and supports relay attachments. See the [compatibility contract](docs/rewrite/COMPAT.md) (W9, D6).
   - A sequenced handoff that fails while the holder is lost for good closes the affected viewer; during a holder relink the input is parked and the ACK watermark never covers it (mixed mode keeps it for the retry, stream mode lets later keys through). A reconnecting relay keeps up to 4 KiB of whole unsent input frames. Overflow ends the attachment and discards the buffer. Input already sent on a lost line is never replayed automatically.
-  - Includes a zero-extra-dependency pinned-TLS direct TCP transport (`tcp_listen` / `TcpTlsServer` / `dial_tcp_tls`, sharing the same Ed25519 cert pinning and mandatory `quic_auth_token` auth) plus `DatagramClient` and `TransportSelector` library primitives. Stock remote sessions currently use QUIC stream 0 (or SSH fallback) for ordered input and receive `PTY_STATE` over the stream; `tcp_listen` serves separately integrated clients using `dial_tcp_tls` / `TransportSelector`.
+  - Includes a pinned-TLS direct TCP transport (`tcp_listen`, the same Ed25519 certificate pinning and mandatory `quic_auth_token` auth) for networks that block UDP.
 - **Local echo prediction for remote terminals (`shared/echo-predict`, used by the Exact apps)**, mosh style, on by default (`"echo_prediction": false` in the app's `settings.json` turns it off):
   - In a proven run, Regina draws the effect of a key as plain text (set `"echo_prediction_underline": true` in settings.json to underline it until confirmed) and moves the cursor immediately. It runs every incoming byte through a one-row model of the input line, checks the authoritative grid whenever the model settles, and drops predictions on any mismatch. Predicted keys live in a display overlay.
   - Predicted keys: printable characters, and the line-editing keys of readline's emacs mode (bash's default): Backspace and Ctrl+H, Delete and Ctrl+D (not on an empty line), Ctrl+W, Ctrl+U, Ctrl+K, Ctrl+T, Left / Right / Ctrl+B / Ctrl+F, Home / End / Ctrl+A / Ctrl+E, Alt+B / Alt+F, Alt+D and Alt+Backspace, also over text already on the line, and Enter at the end of a line (the cursor moves to the next row, the screen scrolls up one row on the last row; command output is never predicted). In the kernel's own cooked mode (`cat`, `read`) only characters, Backspace, Ctrl+W and Ctrl+U. A key that does nothing at that point (Backspace at the line's start) is expected to ring the bell or print nothing. When the start of the line is not known (prediction resumed in the middle of a line), keys that reach the start of the modelled part (Backspace, Ctrl+W, Ctrl+U, Home, Left, Alt+B, ...) are sent as usual. vi mode or another line editor answers differently: the first unexpected byte hides the prediction and it is dropped.
   - History: Up / Ctrl+P and Down / Ctrl+N recall the lines this terminal saw typed, echoed and submitted since it attached (the newest entries of the shell's history), as readline holds them, including edits made to a recalled entry (until that entry is submitted, which restores it, as readline does). Older entries come from the shell's history file, which the client does not read: Up past the known entries is sent as usual. A line whose text is not known (a password that was never echoed, a paste, an unmodelled key on a recalled entry, a line typed ahead of a predicted Enter), a line bash may record differently (a leading space for `HISTCONTROL=ignorespace`, a history expansion such as `!!` or `^a^b`) or any rollback drops what was learned, so a recall is never guessed. Lines typed to a program in cooked mode (`cat`, `read`) are not the shell's and are not recorded. Secrets never enter it: only echoed lines are recorded.
-  - Tab: filename completion of the last word of a simple command in bash, from a listing of the word's directory that the app fetches from the remote core ahead of the Tab (`terminal.complete`, which lists only while a shell is in the foreground, relative to its working directory, and names that shell). The listing is asked for only once something typed on the line has echoed. One match inserts its rest and `/` or a space, several insert their common prefix after the bell, none is a bell. Other shells (zsh, fish, ksh, dash complete differently), the command word, words with quotes, `$`, `~`, `@`, globs, redirections, pipes or assignments, names that readline would escape (or that are not UTF-8), symbolic links and directories with more than 512 matching entries are not predicted. A command whose Tab the shell answers differently (bash-completion's programmable completion, for example `git`) is rolled back and not predicted again in that terminal. Listings are dropped on Enter, and an answer that arrives after Enter is ignored. Cores that do not advertise `terminal_complete` (herdr 0.1.19 and Regina before this) are never asked; a relay to one is not asked again on that attachment after it refuses.
+  - Tab: filename completion of the last word of a simple command in bash, from a listing of the word's directory that the app fetches from the remote core ahead of the Tab (`terminal.complete`, which lists only while a shell is in the foreground, relative to its working directory, and names that shell). The listing is asked for only once something typed on the line has echoed. One match inserts its rest and `/` or a space, several insert their common prefix after the bell, none is a bell. Other shells (zsh, fish, ksh, dash complete differently), the command word, words with quotes, `$`, `~`, `@`, globs, redirections, pipes or assignments, names that readline would escape (or that are not UTF-8), symbolic links and directories with more than 512 matching entries are not predicted. A command whose Tab the shell answers differently (bash-completion's programmable completion, for example `git`) is rolled back and not predicted again in that terminal. Listings are dropped on Enter, and an answer that arrives after Enter is ignored. Cores that do not advertise `terminal_complete` (0.1.19 and older) are never asked; a relay to one is not asked again on that attachment after it refuses.
   - Not predicted, sent as usual: Tab in any other case, Ctrl+R, Ctrl+Y and other yanks, Ctrl+C, Ctrl+L, Ctrl+Z, Escape sequences other than the ones above, anything typed after a predicted Enter until its newline arrives, and everything in a full-screen program. History from before the attach needs the shell's history from the remote side and is planned as separate work, and so is an "Enter cache" for read-only commands.
   - First key of a line: when a line typed at a prompt was echoed where predicted and submitted, its prompt is remembered with the termios mode. At a row that starts with a remembered prompt the first key shows at once (and the line's text after the prompt is known, so erasing works there too). Typing keys that are never echoed (a password at sudo's prompt, a masked prompt, also when given up with Ctrl+C), a line submitted after a predicted Enter before its echo, a line running `stty`, a canonical no-echo sample, a first key or Enter that was not echoed as predicted, a lost line, or a new attachment forget every remembered prompt. Until something on such a line has echoed, its keys are dropped once their echo is later than twice the slowest of the last 8 echoes plus 150 ms (at least 300 ms, at most 2 s): a program that prints a remembered prompt in the same mode and reads silently (`read -s -n1`, bash after `stty -echo`) can still show the keys typed within that time.
-  - The core supplies termios samples (`PTY_STATE` with `ECHO` and `ICANON`) and an input ACK watermark (`INPUT_SEQ` and `ack_seq`). Regina waits for a positive ACK, a reported mode that allows prediction, and a matching visible key whose sequence is covered by the ACK. Cores without `regina_echo` (including herdr 0.1.19) keep legacy DATA input and authoritative echo.
+  - The core supplies termios samples (`PTY_STATE` with `ECHO` and `ICANON`) and an input ACK watermark (`INPUT_SEQ` and `ack_seq`). Regina waits for a positive ACK, a reported mode that allows prediction, and a matching visible key whose sequence is covered by the ACK. Cores without `regina_echo` (0.1.19 and older) keep legacy DATA input and authoritative echo.
   - Known canonical no-echo mode, alternate screens, mouse tracking, Kitty keyboard mode, a hidden cursor (as in Claude Code's input box), scrollback, IME composition, resizes, the last column, and unmodelled redraws fall back to remote echo. Control keys and pastes clear the run. An unechoed prediction expires 2 s after sending or 500 ms after its ACK, whichever is earlier.
   - Bash readline, zsh and fish can echo from the application while both termios bits are off. The same mode can also hide or mask passwords. A program can stop echoing after a proven key, and a canonical PTY can turn echo off before its next sample arrives. Either transition can expose subsequent input in the overlay. Set `echo_prediction` to `false` before attaching to a terminal where strict password privacy is required.
-- **Focus-aware priority & network-aware throttling (`core/crates/herdr-core/src/{wire.rs,viewers.rs,server.rs}`)**:
+- **Focus-aware priority & network-aware throttling (`server/crates/regina-core/src/conn.rs`)**:
   - Focused terminals always drain before background streams; under degraded network conditions (sampled live from `quinn` RTT/loss stats), background streams are paced at 250 ms intervals with an explicit writer deadline timer while the focused terminal stays 100% unthrottled.
   - Window-active state is factored into `wire::FOCUS` from the desktop app, and relayed focus state is restored automatically after remote reattachment.
-- **Remote Kitty graphics interception (`core/crates/herdr-core/src/relay/graphics.rs`)**:
-  - Disabled by default for security; operators opt in by configuring explicit `kitty_file_rewrite_roots = ["/path/to/allowed"]` in `config.toml`.
-  - Zero-allocation fast-path scan intercepts `\x1b_G` `t=f` (file) and `t=t` (temp file) transfers strictly inside authorized canonical roots (capped at 2 MiB raw so rewritten chunks fit inside the 4 MiB viewer queue; `t=t` temp files are verified non-symlink regular files under `temp_dir` with `tty-graphics-protocol` before unlinking) and rewrites them into 4096-byte chunked `t=d` inline base64 frames.
-- **Adaptive thread-to-epoll/kqueue PTY reader (`core/crates/herdr-core/src/{platform/unix.rs,holder.rs}`)**:
-  - Active PTYs stream on a dedicated fast-path reader thread; after 2s idle, the PTY fd parks in a single shared `PtyIdleReactor` (`epoll` on Linux, `kqueue` on macOS/BSD) freeing the OS thread until bytes arrive. Failed handoffs preserve `PtyIo` ownership and fall back cleanly to active streaming reads.
-- **Opt-in OSC 7577 resume ruleset (`core/crates/herdr-core/src/{config.rs,kept.rs,terminals.rs}`)**:
+- **One-loop PTY holder (`server/crates/regina-holder`)**:
+  - Programs live in a small holder process (one `poll` loop over every PTY and the core's socket, a 1 MiB output tail per terminal), so they survive core restarts, updates and crashes.
+- **Opt-in OSC 7577 resume ruleset (`server/crates/regina-core/src/{config.rs,keep.rs,resume.rs}`)**:
   - Configurable `[[resume_rules]]` in `config.toml` matching `program`, `path`, `cwd_prefix`, and `args_contains` (preserving the last foreground argv on terminal loss). First matching rule wins; unmatched authenticated OSC 7577 records retain legacy allow behavior unless you append a final `{ allow = false }` catch-all rule.
   - Claude Code and Codex resume on their session after a lost terminal through `scripts/agent-resume` (a SessionStart and UserPromptSubmit hook that sends OSC 7577 with `claude --resume <id>` or `codex resume <id>`, keeping only known flags). See [scripts/agent-resume/README.md](scripts/agent-resume/README.md).
 
 ## Repository Layout
 
-- `core/` — Regina daemon & CLI (`herdr-core` + `ghostty-vt` + `quic/` transport + `termios` state reporting).
+- `server/` — the Regina server: `regina-core` (the core, its holders and the `rgn` command line), see [docs/rewrite/ARCH.md](docs/rewrite/ARCH.md).
 - `mobile/` — the Exact app: the Regina desktop app (Linux, macOS, Windows) and the Android and iOS apps are one code base, see [mobile/README.md](mobile/README.md).
-- `shared/` — the `regina-echo` crate (`shared/echo-predict`, local echo prediction) and the `ghostty-sys` bindings its tests use, plus the pinned Ghostty checkout the mobile libraries are built from (`shared/vendor/ghostty`).
+- `shared/` — code the apps share: `regina-echo` (`shared/echo-predict`, local echo prediction), `regina-wire` (the direct-connection wire format the app client speaks), the libghostty-vt bindings (`ghostty-sys`, raw, used by the server; `ghostty-vt`, safe, used by the apps) and the pinned Ghostty checkout they all build from (`shared/vendor/ghostty`).
 - `assets/icons/` — the logo's source SVG; `scripts/gen-icons.sh` regenerates the app icons from it, see its [README](assets/icons/README.md). On Linux the app installs as `regina.desktop` with the `regina` icon.
 
 ## Quick Start (Tailscale / Headscale)
 
-### 1. Remote server (`core/`)
-On the **remote server**, add `quic_listen` and a shared secret `quic_auth_token` (minimum 16 characters, file mode `0600`) to `~/.config/herdr-core/config.toml` (for example, bound to your Tailscale IP):
+### 1. Remote server (`server/`)
+On the **remote server**, add `quic_listen` and a shared secret `quic_auth_token` (minimum 16 characters, file mode `0600`) to `~/.config/regina-core/config.toml` (for example, bound to your Tailscale IP):
 ```toml
 quic_listen = "100.64.x.x:4433"
 quic_auth_token = "replace-with-a-random-32-byte-secret"
 ```
-On the **dial-only client machine**, configure the matching `quic_auth_token` in `~/.config/herdr-core/config.toml` (no `quic_listen` is required on a dial-only client).
+On the **dial-only client machine**, configure the matching `quic_auth_token` in `~/.config/regina-core/config.toml` (no `quic_listen` is required on a dial-only client).
 
-Start the server daemon (`herdr-core` built from `core/`). On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine). Run `rgn machine ls --json` to inspect the configured `quic_addr` and `quic_cert_sha256` profile fields; note that if QUIC dialing fails, the supervisor falls back to SSH automatically, so verify live UDP/QUIC traffic (e.g. `ss -u` / firewall counters on your `quic_listen` port) if you need to confirm a live QUIC session rather than SSH fallback.
+Start the server (`regina-core` built from `server/`, or `rgn server start`). On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine). Run `rgn machine ls --json` to inspect the configured `quic_addr` and `quic_cert_sha256` profile fields; note that if QUIC dialing fails, the supervisor falls back to SSH automatically, so verify live UDP/QUIC traffic (e.g. `ss -u` / firewall counters on your `quic_listen` port) if you need to confirm a live QUIC session rather than SSH fallback.
 
 ### 2. Building from source
 Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:
 ```bash
-# Core daemon & CLI
-cd core
-git submodule update --init --depth 1
-cargo build --release --bin herdr-core
-cargo test -p herdr-core --lib
+# Server and CLI
+git submodule update --init --depth 1 shared/vendor/ghostty
+cargo build --release --manifest-path server/Cargo.toml -p regina
+cargo test --manifest-path server/Cargo.toml
 ```
 The desktop app is the Exact app in `mobile/`; build and package it as described in [mobile/README.md](mobile/README.md) (`scripts/mobile/package-linux` for the Linux tarball).
 
 ## Credits
 
-Regina is a fork of **Herdr** — built directly on top of [`herdrdev/herdr-app`](https://github.com/herdrdev/herdr-app) and [`herdrdev/herdr-core`](https://github.com/herdrdev/herdr-core), licensed under Apache-2.0. All credit for the core terminal runtime and the Ghostty VT integration belongs to the Herdr and Ghostty authors.
+Terminal emulation is Ghostty's `libghostty-vt` (MIT); all credit for it belongs to the Ghostty authors.
 
 ## License
 

@@ -1,0 +1,101 @@
+{
+  "example": {
+    "core": {
+      "id": "<id>",
+      "name": "<host>"
+    },
+    "features": [
+      "framed",
+      "attach",
+      "events",
+      "status",
+      "shell",
+      "resize_notifications",
+      "automatic_input",
+      "restart_environment",
+      "put_chunks",
+      "regina_echo",
+      "regina_seq_v2",
+      "deferred_history",
+      "terminal_complete",
+      "forward_loopback_host"
+    ],
+    "framed": false,
+    "generation": 1,
+    "host_id": "<id>",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "methods": [
+      "hello",
+      "server.status",
+      "server.whoami",
+      "server.clients",
+      "server.stop",
+      "server.restart",
+      "terminal.run",
+      "templates.list",
+      "terminal.list",
+      "terminal.get",
+      "terminal.describe",
+      "terminal.process",
+      "terminal.kill",
+      "terminal.rm",
+      "terminal.keep",
+      "terminal.label",
+      "terminal.rename",
+      "terminal.read",
+      "terminal.attach",
+      "terminal.send",
+      "terminal.wait",
+      "terminal.keys",
+      "terminal.mouse",
+      "terminal.interrupt",
+      "terminal.put",
+      "terminal.put_begin",
+      "terminal.put_chunk",
+      "terminal.put_finish",
+      "terminal.put_abort",
+      "terminal.complete",
+      "terminal.ports",
+      "machine.exec",
+      "file.read",
+      "file.read_bytes",
+      "file.write_bytes",
+      "file.copy",
+      "file.write",
+      "file.edit",
+      "doc.get",
+      "doc.set",
+      "events.subscribe",
+      "machine.add",
+      "machine.list",
+      "machine.connect",
+      "machine.rename",
+      "machine.rm",
+      "forward.add",
+      "forward.list",
+      "forward.rm",
+      "tunnel.open",
+      "rpc.discover"
+    ],
+    "version": "0.1.39"
+  },
+  "shape": {
+    "core": {
+      "id": "string",
+      "name": "string"
+    },
+    "features": [
+      "string"
+    ],
+    "framed": "bool",
+    "generation": "number",
+    "host_id": "string",
+    "keeps_running_after_logout": null,
+    "logout_linger_user": null,
+    "methods": [
+      "string"
+    ],
+    "version": "string"
+  }
+}

@@ -1,0 +1,568 @@
+//! What agents use: send (with the typing gates of T9), keys, mouse,
+//! interrupt, wait, templates (S7), notes between terminals.
+
+use super::{Ctx, bool_param, need_str, secs_param, str_param, target};
+use crate::core::Core;
+use crate::term::Term;
+use regina_proto::{RpcError, RpcResult, keys};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn env_ms(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+// --------------------------------------------------------------- typing
+
+/// Types `steps` (bytes, pause after) into the program; viewer input waits.
+async fn type_steps(t: &Arc<Term>, steps: Vec<(Vec<u8>, Duration)>) -> Result<(), RpcError> {
+    {
+        let mut st = t.lock();
+        if !st.rec.live() || st.rec.pid.is_none() {
+            return Err(lost_or_finished(t, &st.rec));
+        }
+        st.typing = true;
+    }
+    let mut res = Ok(());
+    for (bytes, pause) in steps {
+        let ok = {
+            let st = t.lock();
+            st.rec.live() && Term::write_pty(&st, t.num, &bytes)
+        };
+        if !ok {
+            res = Err(RpcError::new("finished", format!("{} ended while typing", t.addr)));
+            break;
+        }
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+    }
+    let mut st = t.lock();
+    st.typing = false;
+    for b in std::mem::take(&mut st.held) {
+        Term::write_pty(&st, t.num, &b);
+    }
+    res
+}
+
+fn lost_or_finished(t: &Term, rec: &crate::record::Record) -> RpcError {
+    if rec.live() {
+        RpcError::unavailable(format!("{} is lost, waiting for its new shell", t.addr)).hint("retry after the restarted event")
+    } else {
+        RpcError::new("finished", format!("{} has finished", t.addr))
+    }
+}
+
+/// Waits until an agent may type (T9). Errors when cancelled.
+async fn gate(ctx: Option<&Ctx>, core: &Core, t: &Arc<Term>) -> Result<(), RpcError> {
+    let quiet = Duration::from_millis(core.config.notes_quiet_ms);
+    let draft_wait = Duration::from_millis(core.config.draft_wait_ms);
+    let settle = Duration::from_millis(env_ms("REGINA_SETTLE_MS", 800));
+    let started_max = Duration::from_millis(env_ms("REGINA_STARTED_MS", 5000));
+    let mut rx = t.changed.subscribe();
+    let t0 = Instant::now();
+    loop {
+        let wait = {
+            let st = t.lock();
+            if !st.rec.live() || st.rec.pid.is_none() {
+                return Err(lost_or_finished(t, &st.rec));
+            }
+            let now = Instant::now();
+            let mut until: Option<Instant> = None;
+            // A young program: wait for its output to settle.
+            if st.born.elapsed() < Duration::from_secs(10) && st.last_output.elapsed() < settle {
+                if t0.elapsed() >= started_max {
+                    return Err(RpcError::unavailable(format!("{} is still starting", t.addr)).hint("retry in a moment"));
+                }
+                until = Some(st.last_output + settle);
+            }
+            if let Some(k) = st.human.last_key {
+                let hold = if st.human.draft > 0 {
+                    if draft_wait.is_zero() { Duration::ZERO } else { draft_wait.max(Duration::from_secs(3)) }
+                } else {
+                    quiet.min(Duration::from_millis(3000)).max(Duration::from_millis(200))
+                };
+                if now < k + hold {
+                    until = Some(until.map_or(k + hold, |u| u.max(k + hold)));
+                }
+            }
+            until
+        };
+        let Some(until) = wait else { return Ok(()) };
+        let sleep = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+        match ctx {
+            Some(c) => tokio::select! {
+                _ = tokio::time::sleep(sleep) => {}
+                _ = rx.changed() => {}
+                _ = c.cancelled() => return Err(RpcError::new("cancelled", "send cancelled before typing")),
+            },
+            None => {
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep) => {}
+                    _ = rx.changed() => {}
+                }
+            }
+        }
+    }
+}
+
+fn key_bytes(t: &Term, spec: &str) -> Result<Vec<u8>, RpcError> {
+    let k = keys::parse(spec).map_err(RpcError::invalid)?;
+    let st = t.lock();
+    let modes = st.screen.as_ref().map(|s| keys::Modes { app_cursor: s.dec_mode(1), kitty: s.kitty_flags() }).unwrap_or_default();
+    keys::encode(&k, modes).map_err(RpcError::refused)
+}
+
+fn sender_tag(ctx: &Ctx, p: &Value, target: &Term) -> Option<String> {
+    if !ctx.core.config.notes || !target.lock().rec.reported {
+        return None;
+    }
+    let caller = super::terminal::caller_term(ctx, p)?;
+    let st = caller.lock();
+    if !st.rec.reported {
+        return None;
+    }
+    Some(match &st.rec.name {
+        Some(n) => format!("{} {n}", caller.addr),
+        None => caller.addr.clone(),
+    })
+}
+
+/// Types `text` then the submit key (paste mode when the program asked).
+pub async fn deliver(t: &Arc<Term>, text: &str) -> Result<(), RpcError> {
+    let (paste, gap, submit) = {
+        let st = t.lock();
+        (
+            st.screen.as_ref().is_some_and(|s| s.dec_mode(2004)),
+            st.rec.paste_gap_ms.unwrap_or(200),
+            st.rec.submit.clone(),
+        )
+    };
+    let body = if paste {
+        format!("\x1b[200~{}\x1b[201~", text.replace("\x1b[201~", ""))
+    } else {
+        text.to_string()
+    };
+    let submit = match submit {
+        Some(k) => key_bytes(t, &k)?,
+        None => b"\r".to_vec(),
+    };
+    type_steps(t, vec![(body.into_bytes(), Duration::from_millis(gap)), (submit, Duration::ZERO)]).await
+}
+
+pub async fn send(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = target(ctx, p)?;
+    let text = need_str(p, "text")?;
+    let force = bool_param(p, "force")?;
+    let status = t.lock().rec.status_word().map(String::from);
+    if let Some(want) = str_param(p, "if")?
+        && status.as_deref() != Some(want)
+    {
+        return Err(RpcError::new("status_mismatch", format!("{} is {}, not {want}", t.addr, status.as_deref().unwrap_or("without a status"))));
+    }
+    if status.as_deref() == Some("blocked") && !force {
+        return Err(RpcError::new("blocked", format!("{} is blocked: it waits for a person", t.addr)).hint("answer it, or send with --force"));
+    }
+    gate(Some(ctx), &ctx.core, &t).await?;
+    let text = match sender_tag(ctx, p, &t) {
+        Some(from) => format!("<regina from=\"{from}\">{text}</regina>"),
+        None => text.to_string(),
+    };
+    let turn0 = t.lock().rec.turn;
+    deliver(&t, &text).await?;
+    let mut r = json!({"status": t.lock().rec.status_word(), "turn": turn0, "started": null});
+    if bool_param(p, "wait")? {
+        r["wait"] = wait_for(ctx, &t, p).await?;
+    }
+    Ok(r)
+}
+
+pub async fn keys(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = target(ctx, p)?;
+    let list = super::strings_param(p, "keys")?.ok_or_else(|| RpcError::invalid("missing keys"))?;
+    let mut steps = Vec::new();
+    for k in &list {
+        steps.push((key_bytes(&t, k)?, Duration::from_millis(30)));
+    }
+    gate(Some(ctx), &ctx.core, &t).await?;
+    type_steps(&t, steps).await?;
+    let st = t.lock();
+    Ok(json!({"status": st.rec.status_word(), "turn": st.rec.turn}))
+}
+
+pub async fn mouse(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = target(ctx, p)?;
+    let action = need_str(p, "action")?;
+    let at = p.get("at").and_then(Value::as_array).ok_or_else(|| RpcError::invalid("at must be [col, row]"))?;
+    let (col, row) = (at.first().and_then(Value::as_u64).unwrap_or(0) as u16, at.get(1).and_then(Value::as_u64).unwrap_or(0) as u16);
+    let button = match str_param(p, "button")?.unwrap_or("left") {
+        "left" => Some(1),
+        "right" => Some(2),
+        "middle" => Some(3),
+        "wheel_up" | "up" => Some(4),
+        "wheel_down" | "down" => Some(5),
+        "none" => None,
+        b => return Err(RpcError::invalid(format!("unknown button {b:?}"))),
+    };
+    let mut mods = 0u16;
+    for m in super::strings_param(p, "mods")?.unwrap_or_default() {
+        mods |= match m.as_str() {
+            "shift" => 1,
+            "ctrl" | "control" => 2,
+            "alt" | "meta" => 4,
+            _ => return Err(RpcError::invalid(format!("unknown modifier {m:?}"))),
+        };
+    }
+    let (bytes, mode, format, status, turn) = {
+        let st = t.lock();
+        let s = st.screen.as_ref().ok_or_else(|| RpcError::refused("no screen"))?;
+        let (mode, format) = s.mouse_mode();
+        let Some(mode) = mode else {
+            return Err(RpcError::refused(format!("{} did not ask for mouse reports", t.addr)));
+        };
+        let mk = |a| regina_vt::Mouse { action: a, button, mods, pressed: false };
+        let bytes = match action {
+            "press" => s.encode_mouse(mk(regina_vt::MouseAction::Press), col, row),
+            "release" => s.encode_mouse(mk(regina_vt::MouseAction::Release), col, row),
+            "move" | "motion" => s.encode_mouse(regina_vt::Mouse { action: regina_vt::MouseAction::Motion, button: None, mods, pressed: false }, col, row),
+            "click" => {
+                let mut b = s.encode_mouse(mk(regina_vt::MouseAction::Press), col, row);
+                b.extend(s.encode_mouse(mk(regina_vt::MouseAction::Release), col, row));
+                b
+            }
+            "scroll" | "wheel" => s.encode_mouse(mk(regina_vt::MouseAction::Press), col, row),
+            a => return Err(RpcError::invalid(format!("unknown action {a:?}"))),
+        };
+        (bytes, mode, format, st.rec.status_word().map(String::from), st.rec.turn)
+    };
+    if bytes.is_empty() {
+        return Err(RpcError::refused(format!("mouse mode {mode} does not report {action}")));
+    }
+    gate(Some(ctx), &ctx.core, &t).await?;
+    type_steps(&t, vec![(bytes, Duration::ZERO)]).await?;
+    Ok(json!({"turn": turn, "mode": mode, "format": format, "status": status}))
+}
+
+pub async fn interrupt(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = target(ctx, p)?;
+    let timeout = Duration::from_millis(secs_param(p, "timeout")?.unwrap_or(10_000));
+    let (key, root) = {
+        let st = t.lock();
+        let key = st.rec.stop.clone().unwrap_or_else(|| if st.rec.reported { "esc".into() } else { "ctrl+c".into() });
+        (key, st.rec.pid)
+    };
+    let bytes = key_bytes(&t, &key)?;
+    type_steps(&t, vec![(bytes, Duration::ZERO)]).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = t.changed.subscribe();
+    loop {
+        let (live, status) = {
+            let st = t.lock();
+            (st.rec.live() && st.rec.pid.is_some(), st.rec.status_word().map(String::from))
+        };
+        if !live {
+            return Ok(json!({"outcome": "exited", "key": key}));
+        }
+        if status.as_deref().is_some_and(|s| s != "working") {
+            return Ok(json!({"outcome": "stopped", "key": key}));
+        }
+        if status.is_none() {
+            let fg = super::terminal::refresh_foreground(&t).await;
+            if fg.as_ref().and_then(|f| f["pid"].as_i64()) == root {
+                return Ok(json!({"outcome": "stopped", "key": key}));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let st = t.lock();
+            let outcome = if st.rec.status_word() == Some("working") { "still_working" } else { "unknown" };
+            return Ok(json!({"outcome": outcome, "key": key}));
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    }
+}
+
+// ----------------------------------------------------------------- wait
+
+pub async fn wait(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = match str_param(p, "terminal")? {
+        Some(_) => target(ctx, p)?,
+        None => super::terminal::caller_term(ctx, p)
+            .ok_or_else(|| RpcError::new("needs_target", "no terminal given and none can be picked").hint("name one: rgn wait <t>"))?,
+    };
+    wait_for(ctx, &t, p).await
+}
+
+fn wait_result(t: &Term, ended: bool, reason: &str, children: Vec<Value>) -> Value {
+    let st = t.lock();
+    json!({
+        "terminal": t.addr, "ended": ended, "reason": reason, "status": st.rec.status_word(), "turn": st.rec.turn,
+        "exit_code": st.rec.exit_code, "signal": st.rec.signal, "children": children,
+    })
+}
+
+/// `terminal.wait` on one terminal (also `run --wait`, `send --wait`).
+pub async fn wait_for(ctx: &Ctx, t: &Arc<Term>, p: &Value) -> RpcResult {
+    let core = &ctx.core;
+    let timeout = Duration::from_millis(secs_param(p, "timeout")?.unwrap_or(core.config.wait_timeout_ms));
+    let needle = str_param(p, "output")?.map(String::from);
+    let children_mode = str_param(p, "children")?.map(String::from);
+    if let Some(m) = &children_mode
+        && m != "any"
+        && m != "all"
+    {
+        return Err(RpcError::invalid("children must be any or all"));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = t.changed.subscribe();
+    let (turn0, start) = {
+        let st = t.lock();
+        (st.rec.turn, st.recent_base + st.recent.len() as u64)
+    };
+    loop {
+        if let Some(mode) = &children_mode {
+            let kids: Vec<Arc<Term>> = core.terms().into_iter().filter(|c| c.lock().rec.parent.as_deref() == Some(t.addr.as_str())).collect();
+            let ended: Vec<&Arc<Term>> = kids.iter().filter(|c| !c.live()).collect();
+            let done = if mode == "any" { !ended.is_empty() } else { !kids.is_empty() && ended.len() == kids.len() };
+            if done || (kids.is_empty() && mode == "all") {
+                let ch = kids.iter().map(|c| wait_result(c, !c.live(), if c.live() { "timeout" } else { "exit" }, vec![])).collect();
+                return Ok(wait_result(t, true, "exit", ch));
+            }
+        } else {
+            let (live, lost, turn, found) = {
+                let st = t.lock();
+                let found = needle.as_ref().is_some_and(|n| {
+                    let from = start.saturating_sub(st.recent_base) as usize;
+                    st.recent.get(from.min(st.recent.len())..).is_some_and(|s| s.contains(n.as_str()))
+                });
+                (st.rec.live(), st.lost, st.rec.turn, found)
+            };
+            if !live || lost {
+                return Ok(wait_result(t, true, "exit", vec![]));
+            }
+            if found {
+                return Ok(wait_result(t, true, "output", vec![]));
+            }
+            if turn != turn0 && needle.is_none() {
+                return Ok(wait_result(t, true, "status", vec![]));
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(wait_result(t, false, "timeout", vec![]));
+        }
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(500))) => {}
+            _ = ctx.cancelled() => return Err(RpcError::new("cancelled", "wait cancelled")),
+        }
+    }
+}
+
+// ------------------------------------------------------------- templates
+
+#[derive(Clone, Debug)]
+pub struct Template {
+    pub name: String,
+    pub command: String,
+    pub description: String,
+    pub ready: Option<String>,
+    pub submit: Option<String>,
+    pub stop: Option<String>,
+    pub paste_gap_ms: Option<u64>,
+    pub body: String,
+}
+
+pub fn parse_template(name: &str, text: &str) -> Result<Template, String> {
+    let rest = text.strip_prefix("---\n").ok_or("a template starts with ---")?;
+    let (front, body) = match rest.find("\n---") {
+        Some(i) => (&rest[..i], rest[i + 4..].trim_start_matches(['\n', '\r'])),
+        None => return Err("the front matter has no closing ---".into()),
+    };
+    let mut t = Template { name: name.into(), command: String::new(), description: String::new(), ready: None, submit: None, stop: None, paste_gap_ms: None, body: body.trim_end().into() };
+    for line in front.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = v.trim().to_string();
+        match k.trim() {
+            "command" => t.command = v,
+            "description" => t.description = v,
+            "ready" => t.ready = Some(v),
+            "submit" => t.submit = Some(v),
+            "stop" => t.stop = Some(v),
+            "paste_gap_ms" => t.paste_gap_ms = Some(v.parse().map_err(|_| "paste_gap_ms is not a number")?),
+            _ => {}
+        }
+    }
+    if t.command.is_empty() {
+        return Err("command is required".into());
+    }
+    Ok(t)
+}
+
+pub fn find_template(core: &Core, name: &str) -> Result<Option<Template>, RpcError> {
+    if !regina_proto::ids::name_ok(name) {
+        return Ok(None);
+    }
+    let path = core.paths.templates().join(format!("{name}.md"));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_template(name, &text)
+            .map(Some)
+            .map_err(|e| RpcError::new("invalid_template", format!("{}: {e}", path.display()))),
+        Err(_) => Ok(None),
+    }
+}
+
+pub async fn templates_list(ctx: &Ctx) -> RpcResult {
+    let dir = ctx.core.paths.templates();
+    let mut out = Vec::new();
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".md").map(String::from))
+        .collect();
+    names.sort();
+    for n in names {
+        let text = std::fs::read_to_string(dir.join(format!("{n}.md"))).unwrap_or_default();
+        match parse_template(&n, &text) {
+            Ok(t) => out.push(json!({"name": n, "description": t.description, "command": t.command})),
+            Err(e) => out.push(json!({"name": n, "description": "", "command": "", "error": e})),
+        }
+    }
+    Ok(json!({"templates": out}))
+}
+
+/// Sends a template's first message once the program is ready.
+pub fn start_first_message(core: &Arc<Core>, t: &Arc<Term>, tpl: Template, task: String) {
+    let msg = [tpl.body.trim(), task.trim()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    if msg.is_empty() {
+        return;
+    }
+    let (core, t) = (core.clone(), t.clone());
+    t.lock().rec.first_message = Some(json!({"sent": false}));
+    tokio::spawn(async move {
+        let ready_max = Duration::from_millis(env_ms("REGINA_READY_MS", 60_000));
+        let t0 = Instant::now();
+        let mut rx = t.changed.subscribe();
+        loop {
+            let (live, reported, quiet) = {
+                let st = t.lock();
+                (st.rec.live(), st.rec.reported, st.last_output.elapsed() >= Duration::from_millis(env_ms("REGINA_SETTLE_MS", 800)))
+            };
+            if !live {
+                return;
+            }
+            let ready = if tpl.ready.as_deref() == Some("quiet") { quiet } else { reported };
+            if ready || t0.elapsed() >= ready_max {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+        }
+        let ok = gate(None, &core, &t).await.is_ok() && deliver(&t, &msg).await.is_ok();
+        let turn = t.lock().rec.turn;
+        t.lock().rec.first_message = Some(json!({"sent": ok, "turn": turn, "started": null, "reason": if ok { Value::Null } else { json!("not delivered") }}));
+        core.dirty();
+    });
+}
+
+// ----------------------------------------------------------------- notes
+
+/// After a program ended: a note to its parent, die-with-parent children.
+pub fn after_exit(core: &Arc<Core>, t: &Arc<Term>) {
+    let (parent, notify, addr, name, info, live) = {
+        let st = t.lock();
+        (st.rec.parent.clone(), st.rec.notify, t.addr.clone(), st.rec.name.clone(), st.rec.exit_info(), st.rec.live())
+    };
+    if !live {
+        // Children that die with this one.
+        for c in core.terms() {
+            let dies = {
+                let st = c.lock();
+                st.rec.live() && st.rec.die_with_parent && st.rec.parent.as_deref() == Some(addr.as_str())
+            };
+            if dies {
+                let c = c.clone();
+                tokio::spawn(async move { super::terminal::kill_term(&c).await });
+            }
+        }
+        crate::machines::parent_finished(core, &addr);
+    }
+    let Some(parent) = parent else { return };
+    if let Ok(p) = core.find(&parent) {
+        p.bump();
+        if !notify || !core.config.notes || live || !p.lock().rec.reported {
+            return;
+        }
+        let who = match name {
+            Some(n) => format!("{addr} {n}"),
+            None => addr.clone(),
+        };
+        let how = match (info["exit_code"].as_i64(), info["signal"].as_i64()) {
+            (Some(c), _) => format!("exited {c}"),
+            (_, Some(s)) => format!("ended by signal {s}"),
+            _ => info["reason"].as_str().unwrap_or("ended").to_string(),
+        };
+        let note = format!("<regina from=\"{who}\">finished: {how}</regina>");
+        let core = core.clone();
+        tokio::spawn(async move {
+            if gate(None, &core, &p).await.is_ok() {
+                let _ = deliver(&p, &note).await;
+            }
+        });
+    } else {
+        crate::machines::note_to_parent(core, &parent, &addr, &info);
+    }
+}
+
+pub fn parent_waits(_core: &Core, _t: &Term) -> bool {
+    false
+}
+
+/// Calls a core that dialed in makes back (M6): notes and orphaned children.
+pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
+    let Some(_peer) = ctx.peer() else {
+        return Err(regina_proto::rpc::unknown_method(method));
+    };
+    match method {
+        "notes" => {
+            let parent = need_str(p, "parent")?;
+            let text = need_str(p, "text")?.to_string();
+            let t = ctx.core.find(parent)?;
+            let core = ctx.core.clone();
+            tokio::spawn(async move {
+                if gate(None, &core, &t).await.is_ok() {
+                    let _ = deliver(&t, &text).await;
+                }
+            });
+            Ok(json!({}))
+        }
+        _ => {
+            let parent = crate::machines::peer_parent(&ctx.core, ctx.peer().as_deref(), need_str(p, "parent")?);
+            let parent = parent.as_str();
+            for c in ctx.core.terms() {
+                let dies = {
+                    let st = c.lock();
+                    st.rec.live() && st.rec.die_with_parent && st.rec.parent.as_deref() == Some(parent)
+                };
+                if dies {
+                    let c = c.clone();
+                    tokio::spawn(async move { super::terminal::kill_term(&c).await });
+                }
+            }
+            Ok(json!({}))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn templates() {
+        let t = super::parse_template("echoer", "---\ncommand: cat\ndescription: echoes: its task\nready: quiet\n---\nYou echo.\n").unwrap();
+        assert_eq!(t.command, "cat");
+        assert_eq!(t.description, "echoes: its task");
+        assert_eq!(t.body, "You echo.");
+        assert!(super::parse_template("x", "command: cat\n").is_err());
+        assert!(super::parse_template("x", "---\ndescription: d\n---\n").is_err());
+    }
+}

@@ -115,7 +115,7 @@ pub fn machine_params(name: &str) -> Value {
 pub fn explain(error: &str) -> String {
     let e = error.trim();
     let lower = e.to_ascii_lowercase();
-    if lower.contains("hc_missing") || lower.contains("has no rgn") || lower.contains("not found") && lower.contains("rgn") {
+    if lower.contains("core_missing") || lower.contains("has no rgn") || lower.contains("not found") && lower.contains("rgn") {
         return format!("{e}. The machine has no rgn: add it from this computer's own core to copy one there.");
     }
     if lower.contains("incompatible") || lower.contains("too old") {
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn a_failure_says_what_to_do() {
-        assert!(explain("hc_missing: vps has no rgn").contains("copy one"));
+        assert!(explain("core_missing: vps has no rgn").contains("copy one"));
         assert!(explain("Permission denied (publickey)").contains("rgn machine login"));
         assert_eq!(explain(" plain "), "plain");
     }

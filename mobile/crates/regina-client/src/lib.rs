@@ -1,4 +1,4 @@
-//! Regina mobile's client for herdr-core.
+//! Regina mobile's client for regina-core.
 //!
 //! - One [`Host`] is one paired core: its QUIC address, an optional
 //!   TLS-over-TCP fallback address, the pinned SHA-256 of its Ed25519
@@ -11,7 +11,7 @@
 //! - Everything is feature-gated on the core's `hello.features`: an old core
 //!   (no `regina_echo`, no `terminal_complete`, no `automatic_input`, no
 //!   `ordered_key_datagrams`) works, without the parts it lacks.
-//! - The wire format is herdr-core's own (`core/crates/regina-wire`).
+//! - The wire format is regina-core's (`shared/regina-wire`, docs/rewrite/COMPAT.md).
 //! - [`pairing`] reads the core's `pair` codes (address, pin, token).
 
 mod client;

@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// The desktop app's layout document, whose `spaces` are the workspaces.
-pub const LAYOUT_DOC: &str = "herdr-app";
+pub const LAYOUT_DOC: &str = "regina-app";
 
 #[derive(Default)]
 pub struct Terminals {
@@ -163,7 +163,7 @@ pub fn info(t: &Value) -> TerminalInfo {
         cols: t["cols"].as_u64().unwrap_or(0) as u16,
         rows: t["rows"].as_u64().unwrap_or(0) as u16,
         last_activity_ms: t["status_ms"].as_u64().unwrap_or(0).max(created),
-        space: text(&t["labels"]["herdr.space"]),
+        space: text(&t["labels"]["regina.space"]),
         raw: t.clone(),
     }
 }
@@ -254,9 +254,9 @@ mod tests {
     #[test]
     fn only_this_cores_layout_document_asks_for_a_reread() {
         let mut t = Terminals::default();
-        let p = t.push(&line(json!({"method": "event", "params": {"seq": 1, "type": "doc", "data": {"name": "herdr-app", "version": 3}}})));
+        let p = t.push(&line(json!({"method": "event", "params": {"seq": 1, "type": "doc", "data": {"name": "regina-app", "version": 3}}})));
         assert!(p.layout);
-        let p = t.push(&line(json!({"method": "event", "params": {"seq": 2, "type": "doc", "machine": "rohan", "data": {"name": "herdr-app"}}})));
+        let p = t.push(&line(json!({"method": "event", "params": {"seq": 2, "type": "doc", "machine": "rohan", "data": {"name": "regina-app"}}})));
         assert!(!p.layout);
         let p =
             t.push(&line(json!({"method": "event", "params": {"seq": 3, "type": "doc", "data": {"name": "other"}}})));
@@ -267,7 +267,7 @@ mod tests {
     fn sessions_group_by_desktop_space_then_by_folder() {
         let rec = |a: &str, cwd: &str, space: Option<&str>| {
             info(
-                &json!({"address": a, "state": "live", "cwd": cwd, "labels": space.map(|s| json!({"herdr.space": s})).unwrap_or(json!({}))}),
+                &json!({"address": a, "state": "live", "cwd": cwd, "labels": space.map(|s| json!({"regina.space": s})).unwrap_or(json!({}))}),
             )
         };
         let terminals = vec![

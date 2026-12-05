@@ -1,0 +1,12 @@
+[
+  {
+    "host": "box",
+    "id": "0123456789abcdef0123456789abcdef",
+    "name": "box",
+    "session": null,
+    "target": "user@box.example",
+    "temporary": false,
+    "version": "0.1.39",
+    "via": false
+  }
+]
