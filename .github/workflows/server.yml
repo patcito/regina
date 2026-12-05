@@ -17,7 +17,8 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # 24.04: GNU coreutils (later images ship an od that does not flush to a tty line by line, which w13 relies on).
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -42,10 +43,3 @@ jobs:
         run: cargo build --manifest-path server/Cargo.toml -p regina --locked
       - name: Conformance suite
         run: docs/rewrite/conformance/run.sh server/target/debug/regina-core -- --test-threads=4
-      - name: Diagnose w13 (temporary)
-        if: failure()
-        run: |
-          touch /tmp/regina-trace-on
-          REGINA_KEEP=1 docs/rewrite/conformance/run.sh server/target/debug/regina-core --test framed w13 || true
-          for f in /tmp/rgc-*/state/regina-core/*/core.log /tmp/rgc-*/state/regina-core/*/holder.log; do echo "== $f"; tail -40 "$f"; done
-          ls -la /bin/sh; od --version | head -1

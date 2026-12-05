@@ -211,9 +211,6 @@ impl Holder {
                 if let Some(t) = self.terms.get_mut(&m.terminal) {
                     t.input.extend(&m.payload);
                     write_input(t);
-                    if std::path::Path::new("/tmp/regina-trace-on").exists() {
-                        eprintln!("holder: trace: input t{} {} bytes, {} left, exit={:?} hup={}", m.terminal, m.payload.len(), t.input.len(), t.exit, t.hup);
-                    }
                     self.sample_termios(m.terminal);
                 }
             }
