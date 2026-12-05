@@ -602,6 +602,13 @@ pub fn parse_finished_note(text: &str) -> Option<(String, String)> {
 
 /// Notes taken from one call of a 0.1.39 core at most.
 const PREVIOUS_NOTES_MAX: usize = 64;
+/// Note openings tried in one call at most (including ones that are no note).
+const PREVIOUS_TRIES_MAX: usize = 4 * PREVIOUS_NOTES_MAX;
+/// The longest address looked for after an opening.
+const PREVIOUS_ADDR_MAX: usize = 256;
+/// The longest note looked through for its end (20 lines of 300 characters
+/// of up to 4 bytes, its label and address, with room to spare).
+const PREVIOUS_NOTE_MAX: usize = 64 * 1024;
 
 /// A 0.1.39 core's notes about children it ran for a parent here, one or
 /// several joined by newlines (M6):
@@ -610,16 +617,33 @@ const PREVIOUS_NOTES_MAX: usize = 64;
 /// parts (child `tN`, how it ended); its label and the program's last lines
 /// (text from the other machine) are dropped, and so are its blocked and
 /// error notes (they say `See:`, not `Read:`), which 0.1.40 does not carry.
+///
+/// Bounded work whatever the text (it comes from another core, and this runs
+/// on the core's only thread): an address is looked for in its first
+/// [`PREVIOUS_ADDR_MAX`] bytes, a note's end in its first
+/// [`PREVIOUS_NOTE_MAX`] (0.1.39 keeps at most 20 last lines of 300
+/// characters), and at most [`PREVIOUS_TRIES_MAX`] openings are tried.
 pub fn parse_previous_notes(text: &str) -> Vec<(String, String)> {
     const OPEN: &str = "<hc>";
+    // The longest prefix of `s` of at most `n` bytes.
+    fn head(s: &str, n: usize) -> &str {
+        let mut n = n.min(s.len());
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        &s[..n]
+    }
     let mut out = Vec::new();
     let mut rest = text;
-    while out.len() < PREVIOUS_NOTES_MAX {
+    let mut tries = 0;
+    while out.len() < PREVIOUS_NOTES_MAX && tries < PREVIOUS_TRIES_MAX {
+        tries += 1;
         let Some(at) = rest.find(OPEN) else { break };
         rest = &rest[at + OPEN.len()..];
-        let Some((addr, body)) = rest.split_once(' ') else { break };
+        let Some(sp) = head(rest, PREVIOUS_ADDR_MAX).find(' ') else { continue };
+        let (addr, body) = (&rest[..sp], &rest[sp + 1..]);
         let close = format!(": rgn read {addr}</hc>");
-        let Some(end) = body.find(&close) else { continue };
+        let Some(end) = head(body, PREVIOUS_NOTE_MAX).find(&close) else { continue };
         let note = &body[..end];
         rest = &body[end + close.len()..];
         if let Some(one) = previous_exit_note(addr, note) {
@@ -716,6 +740,29 @@ mod tests {
         // Bounded: one call carries at most so many.
         let many = (1..=200).map(|i| format!("<hc>old/t{i} exited (exit 0). Read: rgn read old/t{i}</hc>")).collect::<Vec<_>>().join("\n");
         assert_eq!(p(&many).len(), super::PREVIOUS_NOTES_MAX);
+    }
+
+    /// The parse runs on the core's only thread with text from another core:
+    /// its work is bounded whatever the text (looking for each opening's end
+    /// through the whole rest took 13 s for 512 KiB, growing as its square).
+    #[test]
+    fn notes_from_a_previous_release_parse_in_bounded_time() {
+        let p = super::parse_previous_notes;
+        // The longest note 0.1.39 sends: 20 last lines of 300 four-byte characters.
+        let line = "\u{1F600}".repeat(300);
+        let last = vec![line.as_str(); 20].join("\n");
+        let big = format!("<hc>old/t7 some-label exited (exit 0). Last lines:\n{last}\nRead: rgn read old/t7</hc>");
+        assert_eq!(p(&big), vec![("t7".to_string(), "exited 0".to_string())]);
+        let t = std::time::Instant::now();
+        for hostile in [
+            "<hc>x ".repeat(16 << 20 >> 3),
+            "<hc>".repeat(16 << 20 >> 2),
+            format!("<hc>{}", "\u{e9}".repeat(8 << 20)),
+            format!("{}{big}", "<hc>old/t1 exited (exit 0). ".repeat(1 << 16)),
+        ] {
+            assert!(p(&hostile).len() <= 1);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     #[test]
