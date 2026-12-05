@@ -41,8 +41,8 @@ More
   machine add|ls|login|update|rename|rm
   pair                       a QR code and link for the apps
   connect                    the API on stdin/stdout
-  migrate --from <dir>       move a previous server's session (its state folder) here,
-                             keeping its programs running
+  migrate --auto|--from dir  move a previous server's session (its state folder) here,
+                             keeping its programs running (--auto finds it)
 
 A terminal <t> is an address (t7, box/t7) or a name.
 Output is one JSON line when piped or with --json.
@@ -86,7 +86,7 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("machine", _) => "machine add|ls|login|update|rename|rm ...",
         ("pair", _) => "pair [--host H]... [--no-qr] [--light]",
         ("connect", _) => "connect [--session S]",
-        ("migrate", _) => "migrate --from <STATE DIR> [--force]\n\nThe previous core hands over; its state and running programs move to this session.",
+        ("migrate", _) => "migrate (--auto | --from <STATE DIR>) [--force] [--check]\n\nThe previous core hands over; its state and running programs move to this session.\n--auto finds your previous server's state directory in this user's state folders; --check only says what it found.",
         _ => return main_help(prog),
     };
     format!("Usage: {prog} {body}\n\nOptions: --json (JSON output even in a terminal), -h, --help\n")

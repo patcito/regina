@@ -61,6 +61,8 @@ pub struct Core {
     pub complete_slots: tokio::sync::Semaphore,
     pub machines: crate::machines::Machines,
     pub installed_by: Option<String>,
+    /// A previous server's state found at start (H9): offered once, until imported.
+    pub previous: Mutex<Option<crate::previous::Found>>,
 }
 
 impl Core {
@@ -94,6 +96,7 @@ impl Core {
             complete_slots: tokio::sync::Semaphore::new(4),
             machines: crate::machines::Machines::default(),
             installed_by,
+            previous: Mutex::new(None),
         })
     }
 

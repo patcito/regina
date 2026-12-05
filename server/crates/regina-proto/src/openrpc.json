@@ -946,6 +946,21 @@
         ],
         "type": "string"
       },
+      "ImportResult": {
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "importing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "importing",
+          "from"
+        ],
+        "type": "object"
+      },
       "InitialSize": {
         "properties": {
           "cols": {
@@ -1386,6 +1401,35 @@
         },
         "required": [
           "ports"
+        ],
+        "type": "object"
+      },
+      "PreviousState": {
+        "description": "A previous server's state folder found on this computer (by its layout), offered once to a core that has no terminals of its own yet. `server.import_previous` or `rgn migrate --auto` imports it; its programs keep running.",
+        "properties": {
+          "command": {
+            "description": "The command line that imports it.",
+            "type": "string"
+          },
+          "live": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "terminals": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "terminals",
+          "live",
+          "command"
         ],
         "type": "object"
       },
@@ -1951,6 +1995,10 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "previous_state": {
+            "$ref": "#/components/schemas/PreviousState",
+            "description": "Present only when a previous server's state is offered (see PreviousState)."
           },
           "quic_addr": {
             "description": "Optional QUIC UDP address advertised by this core.",
@@ -3028,6 +3076,34 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StopResult"
+        }
+      }
+    },
+    {
+      "description": "Imports the previous server's state that server.status.previous_state offers (rgn migrate runs beside this core): its terminals, documents, machines, identity and pairing move here and its programs keep running. This core hands over to the one that starts on the imported state.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "server.import_previous",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ImportResult"
         }
       }
     },

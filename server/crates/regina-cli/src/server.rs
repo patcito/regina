@@ -23,6 +23,9 @@ pub fn human_status(v: &Value) -> String {
     if let Some(q) = v["quic_addr"].as_str() {
         s.push_str(&format!("\ndirect: {q} (pin {})", v["quic_cert_sha256"].as_str().unwrap_or("")));
     }
+    if let Some(p) = v["previous_state"]["path"].as_str() {
+        s.push_str(&format!("\nyour previous server's state is at {p}: rgn migrate --auto imports it (its programs keep running)"));
+    }
     s
 }
 

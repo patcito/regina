@@ -168,6 +168,12 @@ async fn read_msg(r: &mut OwnedReadHalf, dec: &mut hp::Decoder, buf: &mut [u8]) 
 /// Connects to a holder socket and says HELLO; reads WELCOME and the tails.
 pub async fn hello(socket: &Path) -> Option<Welcome> {
     let s = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(socket)).await.ok()?.ok()?;
+    // A holder runs as this user; anything else at a holder path is not one.
+    #[cfg(unix)]
+    if s.peer_cred().ok().map(|c| c.uid()) != Some(unsafe { libc::getuid() }) {
+        crate::log(&format!("{}: not a holder of this user, not adopted", socket.display()));
+        return None;
+    }
     let (mut read, mut write) = s.into_split();
     write.write_all(&hp::encode(hp::HELLO, 0, br#"{"version":1,"tail_offsets":true}"#)).await.ok()?;
     let mut dec = hp::Decoder::default();

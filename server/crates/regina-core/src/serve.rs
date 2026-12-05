@@ -38,6 +38,10 @@ pub fn main() -> i32 {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let Some(lock) = take_lock(&paths) else { return 0 };
+    if crate::previous::import_running(&paths.state) {
+        crate::log("a previous server's state is being imported here: this core does not start");
+        return 0;
+    }
     #[cfg(unix)]
     if std::os::unix::net::UnixStream::connect(&paths.socket).is_ok() {
         crate::log(&format!("another core already listens at {}", paths.socket.display()));
@@ -101,6 +105,7 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
     let core = Core::new(paths, cfg, cfg_err, ident);
     let terms = core.load_registry();
     adopt(&core, terms).await;
+    look_for_previous(&core);
     core.start_writer();
     crate::direct::start(&core).await;
     crate::machines::start(&core);
@@ -142,8 +147,13 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
     let adopt_file = core.paths.state.join("adopt.json");
     if let Ok(b) = std::fs::read(&adopt_file) {
         if let Ok(v) = serde_json::from_slice::<Value>(&b) {
-            for s in v["holders"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                sockets.push(s.into());
+            // Only sockets of this user (the holder is checked again on connect).
+            for s in v["holders"].as_array().into_iter().flatten().filter_map(Value::as_str).map(std::path::PathBuf::from) {
+                match crate::previous::trusted_socket(&s) {
+                    Ok(()) if s.is_absolute() && !sockets.contains(&s) => sockets.push(s),
+                    Ok(()) => {}
+                    Err(e) => crate::log(&format!("adopt.json: not adopting {}: {e}", s.display())),
+                }
             }
         }
         let _ = std::fs::remove_file(&adopt_file);
@@ -222,6 +232,29 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
         }
     }
     core.dirty();
+}
+
+/// A previous server's state on this computer, when this session's core has
+/// none of its own yet (H9): logged once and offered in `server.status`.
+fn look_for_previous(core: &Arc<Core>) {
+    if !core.terms().is_empty() {
+        return;
+    }
+    let c = Arc::downgrade(core);
+    tokio::spawn(async move {
+        let Some(core) = c.upgrade() else { return };
+        let paths = core.paths.clone();
+        drop(core);
+        let Ok(Some(found)) = tokio::task::spawn_blocking(move || crate::previous::offer(&paths, true)).await else { return };
+        let Some(core) = c.upgrade() else { return };
+        crate::log(&format!(
+            "a previous server's state is at {} ({} terminals, {} running): `rgn migrate --auto` imports it, its programs keep running",
+            found.dir.display(),
+            found.terminals,
+            found.live
+        ));
+        *core.previous.lock().unwrap() = Some(found);
+    });
 }
 
 async fn futures_all<F: std::future::Future>(fs: Vec<F>) -> Vec<F::Output> {

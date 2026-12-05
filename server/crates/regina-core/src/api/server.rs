@@ -97,7 +97,39 @@ pub async fn status(ctx: &Ctx) -> RpcResult {
         r["quic_addr"] = json!(a);
         r["quic_cert_sha256"] = json!(c);
     }
+    if let Some(p) = core.previous.lock().unwrap().as_ref().filter(|_| terms.is_empty()) {
+        r["previous_state"] = p.api();
+    }
     Ok(r)
+}
+
+/// `server.import_previous` (H9): imports the previous server's state that
+/// `server.status.previous_state` offers, with `rgn migrate` run beside this
+/// core. This core hands over to the one that starts on the imported state.
+pub async fn import_previous(ctx: &Ctx) -> RpcResult {
+    let core = ctx.core.clone();
+    let found = core.previous.lock().unwrap().clone();
+    let Some(found) = found else {
+        return Err(RpcError::not_found("no previous server state to import here"));
+    };
+    if !core.terms().is_empty() {
+        return Err(RpcError::refused("this core has terminals of its own").hint("rgn migrate --from <dir> --force imports it anyway"));
+    }
+    let exe = std::env::current_exe().map_err(|e| RpcError::new("io", e.to_string()))?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(core.paths.core_log()).map_err(|e| RpcError::new("io", e.to_string()))?;
+    let dir = found.dir.to_string_lossy().into_owned();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--json", "migrate", "--from", &dir, "--force"]).stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| RpcError::new("io", e.to_string()))?).stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| RpcError::new("io", format!("cannot start the import: {e}")))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(json!({"importing": true, "from": dir}))
 }
 
 pub async fn whoami(ctx: &Ctx, _p: &Value) -> RpcResult {
