@@ -1,0 +1,124 @@
+//! Static texts: `--help`, per-command help, `--skill`, `--licenses`.
+
+pub fn main_help(prog: &str) -> String {
+    format!(
+        "{prog} - terminals that keep running, for people and coding agents
+
+Usage: {prog} <command> [options]
+       {prog}                    pick a live terminal and attach
+
+Terminals
+  run [opts] [--] <cmd...>   start it and wait for it (--bg: return at once)
+  ls [--all] [--table]       list terminals
+  get [t]                    one terminal (--methods, --process)
+  attach [t]                 put this terminal on it (--observe, --history N)
+  read [t]                   print its screen (--lines N, --format text|ansi|html)
+  kill [t] / rm [t]          end its program / forget a finished one
+  label <t> k=v...           set labels (k= removes)
+  rename <t> <name>          rename a live terminal
+  keep <t> [--off]           give it a new shell after a loss
+
+Talk to programs
+  send <t> <text>            paste and press enter (--force, --if, --wait)
+  keys <t> <keys...>         press keys: enter, esc, up, ctrl+c, alt+x, f5
+  mouse <t> <action> --at r,c
+  interrupt [t]              press its stop key and report
+  wait [t]                   wait for it (--children any|all, --output X)
+  put <t> <file>             send a file beside it
+  ports [t]                  ports its programs listen on (--udp)
+
+No terminal needed
+  exec [--on m] [-i] -- <cmd...>     run it, print its output, exit with its code
+  file read|write|edit [--on m] <path>
+  cp <from> <to>             copy files between machines (m:/path)
+  forward add|ls|rm          reach a port on a machine from here
+
+More
+  templates, events, clients, whoami, schema, call <method> [json]
+  script <file.lua> [args]   Lua over the API
+  server start|stop|status|restart
+  update                     install the latest release
+  machine add|ls|login|update|rename|rm
+  pair                       a QR code and link for the apps
+  connect                    the API on stdin/stdout
+
+A terminal <t> is an address (t7, box/t7) or a name.
+Output is one JSON line when piped or with --json.
+Config: ~/.config/herdr-core/config.toml. Agents: {prog} --skill
+"
+    )
+}
+
+pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
+    let body = match (cmd, sub) {
+        ("run", _) => "run [--name N] [--auto-name] [--cwd D] [--on M] [--label K=V]... [--parent T] [--no-parent]\n    [--no-notify] [--outlive-parent] [--rm] [--keep] [--bg] [--timeout S] [--] [ARGV]...\n\nStarts a program (or a template and its task) and waits like a shell:\nits output, then a [rgn] note; exits with its code (124 at the timeout).",
+        ("ls", _) => "ls [--all] [--label K=V]... [--table]",
+        ("get", _) => "get [TERMINAL] [--methods | --process]",
+        ("attach", _) => "attach [TERMINAL] [--observe] [--history N]\n\nThe detach key is config `detach_key` (default ctrl+\\).",
+        ("read", _) => "read [TERMINAL] [--lines N] [--format text|ansi|html]",
+        ("kill" | "rm", _) => "kill|rm [TERMINAL]",
+        ("label", _) => "label <TERMINAL> <K=V>...",
+        ("rename", _) => "rename <TERMINAL> <NAME>",
+        ("keep", _) => "keep <TERMINAL> [--off]\n\nWith --off the terminal is no longer kept after a loss.",
+        ("send", _) => "send <TERMINAL> <TEXT> [--force] [--if idle|working] [--wait] [--timeout S]",
+        ("keys", _) => "keys <TERMINAL> <KEYS>...   (enter, esc, tab, up, ctrl+c, alt+x, f5, a:up)",
+        ("mouse", _) => "mouse <TERMINAL> <move|down|up|drag|scroll> --at ROW,COL [--button B] [--mods shift,ctrl,alt]",
+        ("interrupt", _) => "interrupt [TERMINAL] [--timeout S]",
+        ("wait", _) => "wait [TERMINAL] [--children any|all] [--output TEXT] [--timeout S]\n\nAlways exits 0; the reason tells how it ended.",
+        ("put", _) => "put <TERMINAL> <FILE>",
+        ("ports", _) => "ports [TERMINAL] [--udp]",
+        ("exec", _) => "exec [--on M] [--cwd D] [--env K=V]... [--timeout S] [-i] [--] <ARGV>...",
+        ("file", Some("read")) => "file read [--on M] [--cwd D] [--offset N] [--limit N] [--bytes] <PATH>",
+        ("file", Some("write")) => "file write [--on M] [--cwd D] <PATH>   (the content comes on stdin)",
+        ("file", Some("edit")) => "file edit [--on M] [--cwd D] --old X --new Y [--old X --new Y]... <PATH>",
+        ("file", _) => "file read|write|edit ...",
+        ("cp", _) => "cp <FROM> <TO>   (machine:path or a local path; TO ending in / is a folder)",
+        ("forward", _) => "forward add --on M <PORT> [--host H] [--local P]\nforward ls\nforward rm <LOCAL>",
+        ("events", _) => "events [--terminal T] [--children-of T] [--label K=V]... [--doc NAME]...",
+        ("whoami", _) => "whoami [--on M]",
+        ("call", _) => "call <METHOD> [PARAMS-JSON]",
+        ("script", _) => "script [-e CODE] [--on M] [FILE [ARGS]...]\n\nGlobals: rgn.call(m, params), rgn.run(cmd, opts), rgn.events(filter), rgn.wait_event(secs), rgn.args, arg.",
+        ("server", _) => "server start|stop|status|restart [--fresh]",
+        ("update", _) => "update [--version X.Y.Z | --from FILE] [--force]",
+        ("machine", Some("add")) => "machine add [--name N] [--session S] [--temp] [--install] [--quic-addr A --quic-cert-sha256 PIN] (<TARGET> | --via CMD --name N)",
+        ("machine", _) => "machine add|ls|login|update|rename|rm ...",
+        ("pair", _) => "pair [--host H]... [--no-qr] [--light]",
+        ("connect", _) => "connect [--session S]",
+        _ => return main_help(prog),
+    };
+    format!("Usage: {prog} {body}\n\nOptions: --json (JSON output even in a terminal), -h, --help\n")
+}
+
+pub const SKILL: &str = "\
+# Using rgn as an agent
+
+rgn runs programs in terminals that outlive you, your shell and the core.
+Every command prints one JSON line when piped; errors are one JSON line on
+stderr with a stable `kind` and an exit code (3 not_found, 5 unavailable,
+6 invalid_params, 7 needs_target, 9 blocked).
+
+- Start work: `rgn run --bg --name build -- make test`; wait with
+  `rgn wait build` (never sleep), then `rgn read build --lines 200`.
+- Short commands: `rgn run -- cargo check` waits and exits with its code.
+- Talk to an agent in a terminal: `rgn send <t> \"text\"` (it waits for a
+  person's unfinished draft and for quiet), `rgn keys <t> esc`,
+  `rgn interrupt <t>`.
+- Your helpers: terminals you start are your children; `rgn wait --children any`
+  returns on the next news (a turn ended, a block, an exit, a message).
+- Files and commands without a terminal: `rgn exec -- git status`,
+  `rgn file read path`, `rgn file edit path --old X --new Y`.
+- Other machines: `--on <machine>` on run, exec and file; addresses look like
+  `box/t7`.
+- Status: programs report it with OSC 7501; `rgn ls` shows it.
+";
+
+pub const LICENSES: &str = "\
+herdr-core (rgn, hc) is licensed under the Apache License 2.0.
+
+It includes:
+- libghostty-vt (Ghostty's terminal emulator library), MIT License,
+  Copyright (c) Mitchell Hashimoto, Ghostty contributors.
+- Rust crates under the MIT and/or Apache-2.0 licenses (tokio, serde,
+  quinn, rustls, ring, mlua with Lua 5.4 (MIT), qrcodegen (MIT), and
+  their dependencies); see THIRD-PARTY-NOTICES in the release archive.
+";
