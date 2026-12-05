@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 const START_LIMIT: Duration = Duration::from_secs(15);
 const STEP: Duration = Duration::from_millis(10);
 
+/// Polls fast at first (a core starts in a few ms), then every 10 ms.
+fn pause(n: &mut u32) {
+    *n += 1;
+    std::thread::sleep(if *n <= 100 { Duration::from_millis(1) } else { STEP });
+}
+
 /// Whether some process holds the session's core.lock.
 pub fn lock_held(lock: &Path) -> bool {
     let Ok(f) = std::fs::File::open(lock) else { return false };
@@ -45,6 +51,7 @@ pub fn connect(paths: &Paths) -> RpcResult<Client> {
     }
     let deadline = Instant::now() + START_LIMIT;
     let mut spawned = false;
+    let mut polls = 0;
     loop {
         if let Ok(c) = Client::connect(&paths.socket) {
             return Ok(c);
@@ -56,7 +63,7 @@ pub fn connect(paths: &Paths) -> RpcResult<Client> {
         if Instant::now() > deadline {
             return Err(unavailable("core did not start within 15 s"));
         }
-        std::thread::sleep(STEP);
+        pause(&mut polls);
     }
 }
 
@@ -264,11 +271,12 @@ fn spawn_core(paths: &Paths) -> RpcResult<()> {
 /// Waits until no core answers on the socket and none holds the lock.
 pub fn wait_gone(paths: &Paths, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
+    let mut polls = 0;
     while Instant::now() < deadline {
         if Client::connect(&paths.socket).is_err() && !lock_held(&paths.lock()) {
             return true;
         }
-        std::thread::sleep(STEP);
+        pause(&mut polls);
     }
     false
 }

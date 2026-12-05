@@ -332,8 +332,24 @@ impl Term {
             let (c, r) = o.size();
             self.resize_to(st, c, r);
         } else if !st.viewers.iter().any(|v| !v.observe) && st.ever_viewed {
-            let (c, r) = self.core().map(|c| c.config.headless).unwrap_or((200, 120));
-            self.resize_to(st, c, r);
+            // The headless size, after a moment: a viewer that comes straight
+            // back (a reattach) spares the program two reflows.
+            let Some(core) = self.core() else { return };
+            let (c, r) = core.config.headless;
+            if tokio::runtime::Handle::try_current().is_err() {
+                self.resize_to(st, c, r);
+                return;
+            }
+            let (weak, num) = (Arc::downgrade(&core), self.num);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Some(core) = weak.upgrade() else { return };
+                let Some(t) = core.term(num) else { return };
+                let mut st = t.lock();
+                if st.rec.live() && !st.viewers.iter().any(|v| !v.observe) {
+                    t.resize_to(&mut st, c, r);
+                }
+            });
         }
     }
 
