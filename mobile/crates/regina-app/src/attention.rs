@@ -255,15 +255,33 @@ pub fn desktop_notify_clickable(title: &str, body: &str, token: &str) {
 }
 
 /// The arguments [`desktop_notify`] hands `notify-send`, the `--` keeping a
-/// title that starts with a dash out of the options.
+/// title that starts with a dash out of the options. The body is escaped: the
+/// notification service reads it as markup (`<a href>`, `<img src>`), and the
+/// words come from programs.
 pub fn notify_send_args(title: &str, body: &str) -> Vec<String> {
     vec![
         "--app-name=Regina".into(),
         "--icon=regina".into(),
         "--".into(),
         title.into(),
-        body.into(),
+        markup_escape(body),
     ]
+}
+
+/// Text as body markup shows it, never as tags or entities.
+pub fn markup_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -384,6 +402,18 @@ mod tests {
             vec!["--app-name=Regina", "--icon=regina", "--", "Regina", "Agent needs you"]
         );
         assert_eq!(notify_send_args("-done", "").last().expect("a body"), "");
+    }
+
+    /// A program's words never become markup: no link, no image, no entity.
+    #[test]
+    fn notify_send_escapes_the_body_markup() {
+        let body = r#"<a href="https://evil.example">click</a><img src="file:///etc/passwd"/>&amp; it's "x""#;
+        let args = notify_send_args("-t", body);
+        let got = args.last().expect("a body");
+        assert!(!got.contains('<') && !got.contains('>') && !got.contains('"'), "{got}");
+        assert_eq!(got, "&lt;a href=&quot;https://evil.example&quot;&gt;click&lt;/a&gt;&lt;img src=&quot;file:///etc/passwd&quot;/&gt;&amp;amp; it&#39;s &quot;x&quot;");
+        // The title is plain text by the specification: as given, after the `--`.
+        assert_eq!(args[args.len() - 2], "-t");
     }
 
     #[test]

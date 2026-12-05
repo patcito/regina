@@ -21,15 +21,22 @@
 //! never told (the sidebar still shows it). Floods are bounded: one
 //! notification per terminal per [`COOLDOWN_MS`] (a burst collapses into the
 //! most important), one at a time at least [`GAP_MS`] apart, at most
-//! [`PER_MINUTE`] a minute, a finish told once per turn, a notice id once,
-//! and the same words for one terminal once a minute.
+//! [`PER_MINUTE`] a minute and [`PER_TERMINAL_MINUTE`] for one terminal (a
+//! terminal that was told less goes first, so one noisy program cannot starve
+//! another agent's question), a finish told once per turn, a blocked spell
+//! once, a notice id once, and the same words of a message, an urgent notice,
+//! a failure or a long command once a minute. Titles and bodies are cleaned
+//! here too (no control, bidi or invisible format characters, one line,
+//! capped): a terminal's title reaches them unfiltered from older cores.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::{Status, Terminal, title_task};
 
-/// The kinds, most important first.
-pub const KINDS: [&str; 6] = ["urgent", "error", "waiting", "done", "command", "message"];
+/// The kinds, most important first: a burst of one terminal collapses into the
+/// first of these. The person being needed comes first: whatever else the
+/// program said (an urgent notice, a failed progress bar) is on its screen.
+pub const KINDS: [&str; 6] = ["waiting", "error", "urgent", "done", "command", "message"];
 /// The kinds that are on until the person turns them off.
 pub const DEFAULT_ON: [&str; 5] = ["urgent", "error", "waiting", "done", "command"];
 
@@ -41,6 +48,11 @@ pub const COOLDOWN_MS: f64 = 5000.0;
 /// Between any two notifications.
 pub const GAP_MS: f64 = 1000.0;
 pub const PER_MINUTE: usize = 6;
+/// At most this many of [`PER_MINUTE`] for one terminal: the rest is left for the others.
+pub const PER_TERMINAL_MINUTE: usize = 3;
+/// Longest title and body a notification gets (bytes of UTF-8, cut at a character).
+pub const TITLE_MAX: usize = 200;
+pub const BODY_MAX: usize = 1000;
 /// A candidate that could not go out for this long is dropped (it is stale).
 pub const STALE_MS: f64 = 120_000.0;
 const SAME_WORDS_MS: f64 = 60_000.0;
@@ -106,7 +118,8 @@ pub struct Notifier {
     pub prefs: Prefs,
     pending: BTreeMap<String, Candidate>,
     last_for: BTreeMap<String, f64>,
-    sent: VecDeque<f64>,
+    /// When each of the last minute's notifications went out, and for which terminal.
+    sent: VecDeque<(f64, String)>,
     /// The turn whose finish (or failure) was told, per terminal.
     told_turn: BTreeMap<String, u64>,
     /// Told while this blocked spell lasts (cleared when it is not blocked any more).
@@ -121,7 +134,8 @@ pub struct Notifier {
 pub fn agent_key(t: &Terminal, name: &str) -> String {
     let p = t.shown();
     let prog = if p.key.is_empty() { t.app().display().to_lowercase() } else { p.key };
-    format!("{prog}@{}", name.trim().to_lowercase())
+    // `|` separates the parts of a notification's token and of an opt-out (`kind|agent|label`).
+    clean(&format!("{prog}@{}", name.trim().to_lowercase()), TITLE_MAX).replace('|', "/")
 }
 
 /// How a person reads it: `Claude Code in regina`, or the name alone.
@@ -129,7 +143,42 @@ pub fn agent_label(t: &Terminal, name: &str) -> String {
     let p = t.shown();
     // An agent by its name; any other program by what it calls itself (its title).
     let prog = if t.is_agent() && !p.name.is_empty() { p.name } else { title_task(&t.display_title()).to_string() };
-    if prog.is_empty() || prog.eq_ignore_ascii_case(name) { name.to_string() } else { format!("{prog} in {name}") }
+    let label = if prog.is_empty() || prog.eq_ignore_ascii_case(name) { name.to_string() } else { format!("{prog} in {name}") };
+    clean(&label, TITLE_MAX).replace('|', "/")
+}
+
+/// Characters that change how text reads without showing: bidi controls, zero-width and
+/// invisible format characters, Unicode tags.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// One clean line for a notification: control, bidi and invisible characters become spaces,
+/// runs of white space one space, at most `max` bytes (cut at a character, `…`).
+pub fn clean(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max + 4));
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_control() || c.is_whitespace() || invisible(c) {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        if out.len() + c.len_utf8() > max {
+            while !out.is_empty() && out.len() + '…'.len_utf8() > max {
+                out.pop();
+            }
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The settings' words for a kind (`Turn off notifications about …`).
@@ -210,6 +259,8 @@ impl Notifier {
             c.kind = kind.into();
             c.when = when.into();
             c.due = c.due.min(now + settle);
+            // A newer, more important event: it is as fresh as it is (never dropped as stale for the old one).
+            c.since = now;
         }
     }
 
@@ -263,7 +314,10 @@ impl Notifier {
                 n.kind.as_str()
             }
             "waiting" => {
-                if self.told_blocked.contains(key) || (t.reported && t.status == Status::Blocked && self.pending.contains_key(key)) {
+                // While the status says it waits, this spell is told (or about to be) by the status: the
+                // notice only adds words. Otherwise (no blocked status: a hook, a notice) each new one is
+                // a new question; the cooldown and the per-terminal share bound a program that repeats it.
+                if t.status == Status::Blocked && (self.told_blocked.contains(key) || self.pending.contains_key(key)) {
                     return;
                 }
                 "waiting"
@@ -277,7 +331,7 @@ impl Notifier {
     /// The next notification to raise now, if one is due. `subject` describes
     /// a terminal (None: it is gone). At most one per call.
     pub fn next(&mut self, now: f64, subject: impl Fn(&str) -> Option<Subject>) -> Option<Told> {
-        while self.sent.front().is_some_and(|&at| now - at >= 60_000.0) {
+        while self.sent.front().is_some_and(|(at, _)| now - at >= 60_000.0) {
             self.sent.pop_front();
         }
         let stale: Vec<String> = self.pending.iter().filter(|(_, c)| now - c.since > STALE_MS).map(|(k, _)| k.clone()).collect();
@@ -285,14 +339,18 @@ impl Notifier {
             self.pending.remove(&k);
             self.dropped += 1;
         }
-        if self.sent.back().is_some_and(|&at| now - at < GAP_MS) || self.sent.len() >= PER_MINUTE {
+        if self.sent.back().is_some_and(|(at, _)| now - at < GAP_MS) || self.sent.len() >= PER_MINUTE {
             return None;
         }
+        let told_lately = |k: &str| self.sent.iter().filter(|(_, s)| s == k).count();
+        // Fair: the terminal told least in the last minute first, then the most important, then the oldest.
         let ready = self
             .pending
             .iter()
-            .filter(|(k, c)| c.due <= now && self.last_for.get(*k).is_none_or(|&at| now - at >= COOLDOWN_MS))
-            .min_by(|a, b| rank(&a.1.kind).cmp(&rank(&b.1.kind)).then(a.1.since.total_cmp(&b.1.since)))
+            .filter(|(k, c)| c.due <= now && self.last_for.get(*k).is_none_or(|&at| now - at >= COOLDOWN_MS) && told_lately(k) < PER_TERMINAL_MINUTE)
+            .min_by(|a, b| {
+                told_lately(a.0).cmp(&told_lately(b.0)).then(rank(&a.1.kind).cmp(&rank(&b.1.kind))).then(a.1.since.total_cmp(&b.1.since))
+            })
             .map(|(k, c)| (k.clone(), c.clone()))?;
         let (key, c) = ready;
         self.pending.remove(&key);
@@ -311,8 +369,14 @@ impl Notifier {
             return None;
         }
         let (title, body) = words(&c.kind, &s);
+        let (title, body) = (clean(&title, TITLE_MAX), clean(&body, BODY_MAX));
+        // A question and a finish are told once per blocked spell and per turn already: the same
+        // permission asked again, or a turn that finished with the same words, is a new one.
         let words_key = (key.clone(), format!("{title}\n{body}"), now);
-        if self.told_words.iter().any(|(k, w, at)| *k == words_key.0 && *w == words_key.1 && now - at < SAME_WORDS_MS) {
+        if c.kind != "waiting"
+            && c.kind != "done"
+            && self.told_words.iter().any(|(k, w, at)| *k == words_key.0 && *w == words_key.1 && now - at < SAME_WORDS_MS)
+        {
             self.dropped += 1;
             return None;
         }
@@ -324,13 +388,14 @@ impl Notifier {
             "done" | "error" => {
                 self.told_turn.insert(key.clone(), t.turn);
             }
-            "waiting" => {
+            // A blocked spell is told once; a question without a blocked status is not a spell.
+            "waiting" if t.status == Status::Blocked => {
                 self.told_blocked.insert(key.clone());
             }
             _ => {}
         }
         self.last_for.insert(key.clone(), now);
-        self.sent.push_back(now);
+        self.sent.push_back((now, key.clone()));
         let focus = t.activity.notice.as_ref().is_none_or(|n| n.focus || !matches!(c.kind.as_str(), "urgent" | "message"));
         Some(Told { key, kind: c.kind, title, body, agent, agent_label: agent_label(t, &s.name), focus })
     }

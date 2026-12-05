@@ -278,3 +278,107 @@ fn words_by_kind() {
     assert_eq!(words("command", &s), ("infra: command failed (exit 1)".into(), "Rotate the TLS certificates · ran 2m 15s".into()));
     assert_eq!(words("error", &s).0, "infra failed: Rotate the TLS certificates");
 }
+
+#[test]
+fn a_noisy_terminal_cannot_starve_another_agents_question() {
+    // h~3 sends a question, a critical notice and a progress error every 200 ms for two minutes (the
+    // most important kinds there are); Claude Code in h~1 asks for permission 30 s in, once the noisy
+    // one has had its first bursts.
+    let mut w = World::new();
+    w.t("h~3").reported = false;
+    let mut asked_at = None;
+    let mut first_waiting = None;
+    for tick in 0..600 {
+        w.notice("h~3", |n| { n.kind = "waiting".into(); n.source = "hook".into(); n.body = format!("approve step {tick}"); });
+        w.notice("h~3", |n| { n.body = format!("flood {tick}"); n.urgency = Some(2); });
+        w.notice("h~3", |n| { n.kind = "error".into(); n.source = "progress".into(); });
+        if tick == 150 {
+            w.status("h~1", Status::Blocked, "blocked");
+            asked_at = Some(w.now);
+        }
+        for t in w.run(200.0, 200.0) {
+            if t.key == "h~1" && first_waiting.is_none() {
+                first_waiting = Some((t.kind.clone(), w.now));
+            }
+        }
+    }
+    let (kind, at) = first_waiting.expect("the question is told during the flood");
+    assert_eq!(kind, "waiting");
+    let waited = at - asked_at.unwrap();
+    assert!(waited <= 3_000.0, "told {waited} ms after it asked");
+    // The noisy terminal never had more than its share of any minute.
+    let by_noisy = w.told.iter().filter(|t| t.key == "h~3").count();
+    assert!(by_noisy <= 2 * PER_TERMINAL_MINUTE + 1, "{by_noisy} for the noisy terminal");
+}
+
+#[test]
+fn a_question_is_not_swallowed_by_a_pending_urgent_notice_of_the_same_terminal() {
+    let mut w = World::new();
+    w.t("h~1").reported = false;
+    w.notice("h~1", |n| { n.body = "Disk almost full".into(); n.urgency = Some(2); });
+    w.notice("h~1", |n| { n.kind = "waiting".into(); n.body = "approve Bash: rm -rf build".into(); });
+    let told = w.run(5_000.0, 100.0);
+    assert_eq!(told.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), vec!["waiting"]);
+}
+
+#[test]
+fn the_same_question_or_finish_again_is_told_again() {
+    let mut w = World::new();
+    // The same permission asked twice within a minute, in two blocked spells.
+    w.t("h~1").activity.waiting = "approve Bash: npm test".into();
+    w.status("h~1", Status::Blocked, "blocked");
+    w.run(8_000.0, 250.0);
+    w.status("h~1", Status::Running, "working");
+    w.status("h~1", Status::Blocked, "blocked");
+    w.run(8_000.0, 250.0);
+    assert_eq!(w.told.iter().filter(|t| t.kind == "waiting").count(), 2);
+    // Two turns that finish with the same words.
+    w.t("h~2").activity.summary = "Done.".into();
+    w.status("h~2", Status::Done, "done");
+    w.run(8_000.0, 250.0);
+    w.status("h~2", Status::Running, "working");
+    w.status("h~2", Status::Done, "done");
+    w.run(8_000.0, 250.0);
+    assert_eq!(w.told.iter().filter(|t| t.key == "h~2" && t.kind == "done").count(), 2);
+}
+
+#[test]
+fn questions_without_a_blocked_status_are_each_told() {
+    // Codex asks for approval through its hook while its status stays `working`: each request is new.
+    let mut w = World::new();
+    for i in 0..3 {
+        w.notice("h~2", |n| { n.kind = "waiting".into(); n.source = "hook".into(); n.body = format!("approve: step {i}"); });
+        w.run(8_000.0, 250.0);
+    }
+    assert_eq!(w.told.iter().filter(|t| t.kind == "waiting").count(), 3);
+    // A terminal that never reports a status (only hooks): the same.
+    w.t("h~3").reported = false;
+    w.t("h~3").status = Status::Idle;
+    for _ in 0..2 {
+        w.notice("h~3", |n| { n.kind = "waiting".into(); n.source = "hook".into(); n.body = "Approval requested".into(); });
+        w.run(8_000.0, 250.0);
+    }
+    assert_eq!(w.told.iter().filter(|t| t.key == "h~3").count(), 2);
+}
+
+#[test]
+fn hostile_words_are_cleaned_and_cannot_break_the_token() {
+    let mut w = World::new();
+    w.t("h~3").reported = false;
+    w.t("h~3").title = "evil\u{202e}gnp.exe|done|x\nline two\u{200b}".into();
+    w.t("h~3").program = "evil".into();
+    w.t("h~3").argv = vec!["evil".into()];
+    w.notice("h~3", |n| {
+        n.urgency = Some(2);
+        n.title = "T\u{2066}i\u{e0041}tle".into();
+        n.body = format!("a\r\nb\u{1b}[31m\u{7}{}", "x".repeat(5000));
+    });
+    let t = &w.run(5_000.0, 100.0)[0];
+    for s in [&t.title, &t.body, &t.agent, &t.agent_label] {
+        assert!(!s.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}' | '\u{200b}' | '\u{e0041}')), "{s:?}");
+    }
+    assert!(t.body.len() <= BODY_MAX && t.title.len() <= TITLE_MAX);
+    assert!(!t.agent.contains('|') && !t.agent_label.contains('|'), "{t:?}");
+    assert_eq!(clean("a\u{202e}b\n\tc", 100), "a b c");
+    assert_eq!(clean("ééé", 5), "é…");
+}

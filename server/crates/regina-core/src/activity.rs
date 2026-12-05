@@ -228,9 +228,13 @@ impl Tracker {
 
 // ------------------------------------------------------------------ text
 
-/// Bidi controls that could reorder what a notification shows.
+/// Characters that change how text reads without showing: bidi controls
+/// (they could reorder what a notification shows), zero-width and invisible
+/// format characters, Unicode tags (hidden text).
 fn bidi(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}')
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// One clean line: control and bidi characters become spaces, runs of

@@ -4355,7 +4355,7 @@ component Regina
       // After a notification's click: stop this kind for this agent (Settings › General lists and undoes it).
       if optToast != ""
         row role="status" position="absolute" left=24 right=24 bottom="calc(132px + var(--exact-safe-area-inset-bottom))" align-items="center" gap=10 padding="8px 8px 8px 16px" border-radius=12 background-color="-exact-secondary-background" testId="opt-toast"
-          text `Turn off notifications about ${kindWords(nth(optToast.split("|"), 1))} from ${nth(optToast.split("|"), 3)}?` color="-exact-label" flex=1 min-width=0 line-clamp=2 testId="opt-toast-text"
+          text `Turn off notifications about ${kindWords(nth(optToast.split("|"), 1))} for ${nth(optToast.split("|"), 3)}?` color="-exact-label" flex=1 min-width=0 line-clamp=2 testId="opt-toast-text"
           button press=optAccept buttonStyle="bordered" testId="opt-toast-off"
             text "Turn Off"
           button press=optDismiss aria-label="Keep These Notifications" appearance="none" padding=6 testId="opt-toast-close"

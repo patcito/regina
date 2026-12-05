@@ -9,6 +9,8 @@ fn clean_makes_one_safe_line() {
     assert_eq!(clean("  a\tb\n\nc  ", 100), "a b c");
     assert_eq!(clean("x\x1b[31my\x07z\u{9b}w", 100), "x [31my z w");
     assert_eq!(clean("left\u{202e}right\u{2066}x", 100), "left right x");
+    // Invisible format characters and Unicode tags (hidden words) go too.
+    assert_eq!(clean("a\u{200b}b\u{feff}c\u{2060}d\u{e0041}\u{e0042}e\u{00ad}f", 100), "a b c d e f");
     assert_eq!(clean("abcdef", 4), "a…");
     // Never cut inside a character, never over the cap.
     for max in 3..20 {

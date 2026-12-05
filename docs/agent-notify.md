@@ -127,7 +127,7 @@ status words, turn counter and `activity` only.
 | status → `error` (OSC 7501) | yes, **error** | it failed |
 | status → blocked (OSC 7501) | yes, **waiting** | it needs permission or input: once per blocked spell |
 | hook `--event done` / Stop | yes, **done**, unless the terminal reports its status | then the status already said it; the hook only adds the words |
-| hook `--event waiting` / Notification (permission, idle, elicitation) | yes, **waiting**, unless that blocked spell was told | same spell, one notification |
+| hook `--event waiting` / Notification (permission, idle, elicitation) | yes, **waiting**, unless the status is blocked and that spell was told | same spell, one notification; without a blocked status (Codex's approval hook) each request is a new one |
 | hook `--event error` | yes, **error** | |
 | OSC 99 / 9 / 777 while the status is blocked | yes, **waiting** (same spell rule) | the program says why it waits |
 | OSC 99 / 9 / 777 while the status is error | yes, **error** | |
@@ -147,10 +147,19 @@ status words, turn counter and `activity` only.
 Flood limits, whatever the signals: a finish waits 1.5 s (a question 0.7 s)
 for the words that follow it, then goes out; one notification per terminal
 per 5 s, and what arrives in between merges into it (the most important kind
-wins: urgent, error, waiting, done, command, message); at most one a second
-and six a minute in all, the rest wait and are dropped after two minutes; a
-finish is told once per turn, a kitty id once, the same words for one
-terminal once a minute.
+wins: waiting, error, urgent, done, command, message); at most one a second
+and six a minute in all, at most three a minute for one terminal, and the
+terminal told least in the last minute goes first, so a noisy program cannot
+starve another agent's question; the rest wait and are dropped after two
+minutes. A finish is told once per turn, a blocked spell once, a kitty id
+once, and the same words of a message, an urgent notice, a failure or a long
+command for one terminal once a minute (the same question or the same
+summary again is a new one and is told).
+
+Every title and body is one clean line (no control, bidi or invisible
+format characters), capped; on Linux the body is escaped for the
+notification service's markup, so a program's words never become a link or
+an image.
 
 What it says: the title is who and what (`regina finished: Fix README typo`,
 `Claude Code in regina needs you`, `regina: command failed (exit 2)`), the
@@ -160,7 +169,7 @@ else the folder and host. **Show Message Text** off leaves the body out.
 ### Turning a kind off for one agent
 
 Clicking a notification opens its terminal and shows, once per agent and
-kind, "Turn off notifications about finished turns from Claude Code in
+kind, "Turn off notifications about finished turns for Claude Code in
 regina?". **Turn Off** stops that kind from that agent only (other agents,
 other kinds still notify). The agent is its program and its session's name
 (or project): `claude@regina`. The toast goes away after 8 s and comes back

@@ -298,7 +298,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 308 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 314 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 22 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -493,7 +493,7 @@ if group screens; then
     # offers to turn that kind off for that agent; Settings lists and undoes it.
     expect "notify.test.contract: a notification's click, the turn-off toast, re-enable" 0 '^2 passed, 0 failed' -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-notify && REGINA_NOTIFY_CLICKED=1 REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-notify REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux notify.test.contract' 
-    expect "screenshots of every screen, light and dark" 0 "^122$" -- \
+    expect "screenshots of every screen, light and dark" 0 "^144$" -- \
       wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"

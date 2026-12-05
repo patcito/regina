@@ -20,6 +20,8 @@ use std::time::Duration;
 const STDIN_MAX: u64 = 1 << 20;
 /// Text sent per field (the core cuts it much shorter).
 const FIELD_MAX: usize = 8 * 1024;
+/// The longest a hook waits for its JSON on stdin, and for the core.
+const HOOK_WAIT: Duration = Duration::from_secs(2);
 
 pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     match rest.first().map(String::as_str) {
@@ -117,8 +119,15 @@ fn hook_json(from: &str, pos: &[String]) -> Option<Value> {
     if stdin.is_terminal() {
         return None;
     }
-    let mut buf = Vec::new();
-    stdin.lock().take(STDIN_MAX).read_to_end(&mut buf).ok()?;
+    // A hook never waits long: stdin left open without its JSON is given up after the deadline
+    // (the reading thread ends with the process).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let ok = std::io::stdin().lock().take(STDIN_MAX).read_to_end(&mut buf).is_ok();
+        let _ = tx.send(ok.then_some(buf));
+    });
+    let buf = rx.recv_timeout(HOOK_WAIT).ok()??;
     serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object)
 }
 
@@ -177,8 +186,8 @@ fn notify(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         Client::connect(std::path::Path::new(&sock))
             .map_err(|e| crate::client::unavailable(format!("cannot reach the core: {e}")))
             .and_then(|mut c| {
-                let _ = c.stream().set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = c.stream().set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = c.stream().set_read_timeout(Some(HOOK_WAIT));
+                let _ = c.stream().set_write_timeout(Some(HOOK_WAIT));
                 c.call("terminal.notify", params)
             })
     } else {

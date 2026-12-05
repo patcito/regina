@@ -22,7 +22,7 @@ test "a notification's click opens its terminal and offers once to turn that kin
   expect state home.alertAgent == "pnpm@design-system"
   expect tree has "route-terminal"
   expect tree has "opt-toast"
-  expect text "opt-toast-text" == "Turn off notifications about finished turns from Turborepo in design-system?"
+  expect text "opt-toast-text" == "Turn off notifications about finished turns for Turborepo in design-system?"
   tap "opt-toast-off"
   clock settle
   expect tree missing "opt-toast"
@@ -40,7 +40,7 @@ test "a notification's click opens its terminal and offers once to turn that kin
   clock settle
   expect state home.alertKind == "done"
   expect state home.alertAgent == "claude@storefront"
-  expect text "opt-toast-text" == "Turn off notifications about finished turns from Claude Code in storefront?"
+  expect text "opt-toast-text" == "Turn off notifications about finished turns for Claude Code in storefront?"
   // Closing it keeps these notifications and does not ask again.
   tap "opt-toast-close"
   clock settle
@@ -56,7 +56,7 @@ test "a notification's click opens its terminal and offers once to turn that kin
   clock settle
   expect state home.alertKind == "waiting"
   expect state home.alertAgent == "codex@storefront"
-  expect text "opt-toast-text" == "Turn off notifications about permission and input requests from Codex in storefront?"
+  expect text "opt-toast-text" == "Turn off notifications about permission and input requests for Codex in storefront?"
   tap "opt-toast-close"
   clock settle
   // Settings lists the agent's turned-off kind, and Re-enable undoes it.
@@ -92,7 +92,7 @@ test "the turn-off toast goes away by itself and is offered again on a later cli
   clock +1000
   clock data
   clock settle
-  expect text "opt-toast-text" == "Turn off notifications about finished turns from Turborepo in design-system?"
+  expect text "opt-toast-text" == "Turn off notifications about finished turns for Turborepo in design-system?"
   clock +9000
   clock settle
   expect tree missing "opt-toast"

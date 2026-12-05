@@ -438,6 +438,13 @@ async fn a13_activity_from_structured_signals_and_hooks() {
     }
     assert_eq!(hg["activity"]["waiting"], "Claude needs your permission to use Bash", "{hg}");
     assert_eq!(hg["activity"]["notice"]["kind"], "waiting");
+    // A hook whose stdin stays open without its JSON gives up within its two seconds, exit 0.
+    let open = r#"cd "$(mktemp -d)" && mkfifo f && exec 3<>f && rgn agent notify --from claude < f; exit $(($? + 40))"#;
+    let t0 = std::time::Instant::now();
+    p.call("terminal.run", json!({"argv": ["sh", "-c", open], "name": "hk-open"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "hk-open", "timeout": 20})).await;
+    assert_eq!((w["reason"].as_str(), w["exit_code"].as_i64()), (Some("exit"), Some(40)), "{w}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "the hook waited {:?}", t0.elapsed());
 
     // 400 spinner frames in about two seconds: the title changes 400 times,
     // its events are paced to four a second, and `activity` never changes.
