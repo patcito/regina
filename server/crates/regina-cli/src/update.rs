@@ -45,14 +45,36 @@ fn io(e: impl std::fmt::Display) -> RpcError {
     RpcError::new("install_failed", e.to_string())
 }
 
+/// Release URLs are https, or plain http only to this machine's loopback (a
+/// local mirror or a test server: nothing crosses a network in clear).
+fn release_url_ok(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((h, port)) if port.is_empty() || port.starts_with(':') => h,
+            _ => return false,
+        },
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 fn curl(url: &str, out: Option<&Path>) -> RpcResult<Vec<u8>> {
-    if !url.starts_with("https://") {
-        return Err(RpcError::invalid(format!("{url}: releases are fetched over https only"))
+    if !release_url_ok(url) {
+        return Err(RpcError::invalid(format!("{url}: releases are fetched over https only (plain http only from this machine's loopback)"))
             .hint("set REGINA_RELEASES_URL to an https:// address, or use --from"));
     }
     let mut c = Command::new("curl");
-    // https only, redirects included: the manifest names the checksums.
-    c.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", url]);
+    // https (or loopback http); a redirect may only lead to https.
+    c.args(["-fsSL", "--proto", "=https,http", "--proto-redir", "=https", url]);
     if let Some(o) = out {
         c.arg("-o").arg(o);
     }
@@ -223,9 +245,20 @@ mod tests {
 
     #[test]
     fn releases_come_over_https_only() {
-        for url in ["http://example.invalid/regina-core.json", "file:///etc/passwd", "ftp://example.invalid/x"] {
+        for url in [
+            "http://example.invalid/regina-core.json",
+            "file:///etc/passwd",
+            "ftp://example.invalid/x",
+            "http://127.0.0.1.example.invalid/x",
+            "http://localhost@example.invalid/x",
+            "http://127.0.0.1:80@example.invalid/x",
+            "http://[::1].example.invalid/x",
+        ] {
             let e = curl(url, None).unwrap_err();
             assert!(e.message.contains("https only"), "{url}: {}", e.message);
+        }
+        for ok in ["https://github.com/patcito/regina/releases/latest/download/regina-core.json", "http://127.0.0.1:8080/good/x", "http://localhost/x", "http://[::1]:9/x"] {
+            assert!(release_url_ok(ok), "{ok}");
         }
     }
 }
