@@ -29,7 +29,10 @@ listed here. Each item names the COMPAT rule it owes.
 - [ ] `.cmd` shims for `rgn` on PATH (`REGINA_CLI_EXE`, T4).
 - [ ] `MachineGuid` as the OS machine id (S2).
 - [ ] Zip installs and `install.ps1` for `rgn update` and `machine add
-  --install` (H7, M9). Today: `unsupported`.
+  --install` (H7, M9). Today: `unsupported`, and the release's `install.ps1`
+  (`packaging/install/install.ps1.in`) only says Windows is not supported yet;
+  `scripts/release-installers.sh` refuses a `regina-core-windows-*` archive
+  until a real one is written.
 - [ ] `server status` must not autostart on Windows (C4, quirk 5).
 
 ## Phase 3: the previous tree is gone
