@@ -25,6 +25,24 @@ fn io_err(what: &str, path: &Path, e: std::io::Error) -> RpcError {
     RpcError::new(kind, format!("cannot {what} {}: {e}", path.display()))
 }
 
+/// Opens a file to read, only if it is a regular file: a FIFO would hang the
+/// call (and a worker thread) forever, a device like /dev/zero reports size
+/// 0 and never ends. O_NONBLOCK keeps the open itself from waiting for a
+/// FIFO's writer; it changes nothing for a regular file.
+async fn open_regular(path: &Path) -> Result<(tokio::fs::File, std::fs::Metadata), RpcError> {
+    let mut o = tokio::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    o.custom_flags(libc::O_NONBLOCK);
+    let f = o.open(path).await.map_err(|e| io_err("read", path, e))?;
+    let md = f.metadata().await.map_err(|e| io_err("read", path, e))?;
+    if !md.is_file() {
+        let what = if md.is_dir() { "a folder" } else { "not a regular file" };
+        return Err(RpcError::invalid(format!("cannot read {}: {what}", path.display())));
+    }
+    Ok((f, md))
+}
+
 /// A path as the caller meant it: absolute, else under `cwd`, else under
 /// $HOME (another machine) or the core's folder.
 fn resolve(ctx: &Ctx, path: &str, cwd: Option<&str>) -> PathBuf {
@@ -147,11 +165,16 @@ pub async fn read(ctx: &Ctx, p: &Value) -> RpcResult {
     let path = resolve(ctx, need_str(p, "path")?, str_param(p, "cwd")?);
     let offset = u64_param(p, "offset")?.unwrap_or(1).max(1) as usize;
     let limit = u64_param(p, "limit")?.map(|l| l as usize);
-    let md = tokio::fs::metadata(&path).await.map_err(|e| io_err("read", &path, e))?;
+    let (f, md) = open_regular(&path).await?;
+    let too_big = |n: u64| RpcError::new("too_big", format!("{} is {n} bytes; file.read takes at most 8 MB (use file.read_bytes)", path.display()));
     if md.len() > MAX_READ {
-        return Err(RpcError::new("too_big", format!("{} is {} bytes; file.read takes at most 8 MB (use file.read_bytes)", path.display(), md.len())));
+        return Err(too_big(md.len()));
     }
-    let bytes = tokio::fs::read(&path).await.map_err(|e| io_err("read", &path, e))?;
+    let mut bytes = Vec::with_capacity(md.len() as usize);
+    f.take(MAX_READ + 1).read_to_end(&mut bytes).await.map_err(|e| io_err("read", &path, e))?;
+    if bytes.len() as u64 > MAX_READ {
+        return Err(too_big(bytes.len() as u64));
+    }
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let total = lines.len();
@@ -168,8 +191,7 @@ pub async fn read_bytes(ctx: &Ctx, p: &Value) -> RpcResult {
     let path = resolve(ctx, need_str(p, "path")?, str_param(p, "cwd")?);
     let offset = u64_param(p, "offset")?.unwrap_or(0);
     let limit = u64_param(p, "limit")?.unwrap_or(MAX_PIECE as u64).min(MAX_PIECE as u64);
-    let mut f = tokio::fs::File::open(&path).await.map_err(|e| io_err("read", &path, e))?;
-    let md = f.metadata().await.map_err(|e| io_err("read", &path, e))?;
+    let (mut f, md) = open_regular(&path).await?;
     use tokio::io::AsyncSeekExt;
     f.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| io_err("read", &path, e))?;
     let mut buf = vec![0u8; limit as usize];
@@ -256,7 +278,10 @@ pub async fn write_bytes(ctx: &Ctx, p: &Value) -> RpcResult {
 pub async fn edit(ctx: &Ctx, p: &Value) -> RpcResult {
     let path = resolve(ctx, need_str(p, "path")?, str_param(p, "cwd")?);
     let edits = p.get("edits").and_then(Value::as_array).ok_or_else(|| RpcError::invalid("edits must be a list of {old, new}"))?;
-    let mut text = tokio::fs::read_to_string(&path).await.map_err(|e| io_err("read", &path, e))?;
+    let (mut f, _) = open_regular(&path).await?;
+    let mut text = String::new();
+    f.read_to_string(&mut text).await.map_err(|e| io_err("read", &path, e))?;
+    drop(f);
     for (i, e) in edits.iter().enumerate() {
         let old = e["old"].as_str().ok_or_else(|| RpcError::invalid(format!("edits[{i}].old must be a string")))?;
         let new = e["new"].as_str().ok_or_else(|| RpcError::invalid(format!("edits[{i}].new must be a string")))?;

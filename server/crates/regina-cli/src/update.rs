@@ -46,8 +46,13 @@ fn io(e: impl std::fmt::Display) -> RpcError {
 }
 
 fn curl(url: &str, out: Option<&Path>) -> RpcResult<Vec<u8>> {
+    if !url.starts_with("https://") {
+        return Err(RpcError::invalid(format!("{url}: releases are fetched over https only"))
+            .hint("set REGINA_RELEASES_URL to an https:// address, or use --from"));
+    }
     let mut c = Command::new("curl");
-    c.args(["-fsSL", "--proto", "=https,http", url]);
+    // https only, redirects included: the manifest names the checksums.
+    c.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", url]);
     if let Some(o) = out {
         c.arg("-o").arg(o);
     }
@@ -214,5 +219,13 @@ mod tests {
         assert_eq!(version_cmp("0.1.40", "0.1.9"), std::cmp::Ordering::Greater);
         assert_eq!(version_cmp("v0.2.0", "0.2.0"), std::cmp::Ordering::Equal);
         assert_eq!(installed_by(Path::new("/opt/homebrew/Cellar/x/bin/regina-core")).as_deref(), Some("homebrew"));
+    }
+
+    #[test]
+    fn releases_come_over_https_only() {
+        for url in ["http://example.invalid/regina-core.json", "file:///etc/passwd", "ftp://example.invalid/x"] {
+            let e = curl(url, None).unwrap_err();
+            assert!(e.message.contains("https only"), "{url}: {}", e.message);
+        }
     }
 }

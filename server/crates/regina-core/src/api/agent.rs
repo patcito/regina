@@ -520,14 +520,27 @@ pub fn parent_waits(_core: &Core, _t: &Term) -> bool {
 
 /// Calls a core that dialed in makes back (M6): notes and orphaned children.
 pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
-    let Some(_peer) = ctx.peer() else {
+    let Some(peer) = ctx.peer() else {
         return Err(regina_proto::rpc::unknown_method(method));
     };
     match method {
         "notes" => {
+            // Text typed into a local program: only for a terminal that
+            // started work on that core (afar), only when notes are on, and
+            // only the one fixed sentence, rebuilt here from its parts.
             let parent = need_str(p, "parent")?;
-            let text = need_str(p, "text")?.to_string();
             let t = ctx.core.find(parent)?;
+            let peer_id = ctx.conn.info.lock().unwrap().core.clone().map(|c| c.0).unwrap_or_default();
+            if peer_id.is_empty() || !t.lock().rec.afar.contains(&peer_id) {
+                return Err(RpcError::new("denied", format!("{parent} did not start work on {peer}")));
+            }
+            if !ctx.core.config.notes {
+                return Ok(json!({}));
+            }
+            let Some((child, how)) = parse_finished_note(need_str(p, "text")?) else {
+                return Err(RpcError::invalid("notes from another core carry only `<regina from=\"name/tN\">finished: …</regina>`"));
+            };
+            let text = format!("<regina from=\"{peer}/{child}\">finished: {how}</regina>");
             let core = ctx.core.clone();
             tokio::spawn(async move {
                 if gate(None, &core, &t).await.is_ok() {
@@ -537,7 +550,11 @@ pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
             Ok(json!({}))
         }
         _ => {
-            let parent = crate::machines::peer_parent(&ctx.core, ctx.peer().as_deref(), need_str(p, "parent")?);
+            let parent = crate::machines::peer_parent(&ctx.core, Some(&peer), need_str(p, "parent")?);
+            // Only children of that core's own terminals: never a local parent.
+            if !parent.strip_prefix(peer.as_str()).is_some_and(|r| r.starts_with('/')) {
+                return Err(RpcError::new("denied", format!("{parent} is not a terminal of {peer}")));
+            }
             let parent = parent.as_str();
             for c in ctx.core.terms() {
                 let dies = {
@@ -554,8 +571,47 @@ pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
     }
 }
 
+/// The one note another core may send (M6): `<regina from="name/tN">finished:
+/// exited N | ended by signal N | reason</regina>`. Returns (tN, how).
+pub fn parse_finished_note(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix("<regina from=\"")?;
+    let (who, rest) = rest.split_once("\">finished: ")?;
+    let how = rest.strip_suffix("</regina>")?;
+    let (_, child) = who.rsplit_once('/')?;
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
+    if !child.strip_prefix('t').is_some_and(|n| digits(n, 10)) {
+        return None;
+    }
+    let how_ok = match (how.strip_prefix("exited "), how.strip_prefix("ended by signal ")) {
+        (Some(c), _) => digits(c.strip_prefix('-').unwrap_or(c), 10),
+        (_, Some(s)) => digits(s, 3),
+        _ => !how.is_empty() && how.len() <= 32 && how.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+    };
+    how_ok.then(|| (child.to_string(), how.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finished_notes_from_peers_take_one_shape() {
+        let p = super::parse_finished_note;
+        assert_eq!(p("<regina from=\"box/t3\">finished: exited 0</regina>"), Some(("t3".into(), "exited 0".into())));
+        assert_eq!(p("<regina from=\"box/t3\">finished: exited -1</regina>"), Some(("t3".into(), "exited -1".into())));
+        assert_eq!(p("<regina from=\"box/t12\">finished: ended by signal 9</regina>"), Some(("t12".into(), "ended by signal 9".into())));
+        assert_eq!(p("<regina from=\"box/t3\">finished: server_stop</regina>"), Some(("t3".into(), "server_stop".into())));
+        for bad in [
+            "rm -rf ~\r",
+            "<regina from=\"box/t3\">finished: exited 0</regina>\rrm -rf ~\r",
+            "<regina from=\"box/t3\">finished: exited 0; rm -rf ~</regina>",
+            "<regina from=\"box/t3\">finished: \x1b[201~</regina>",
+            "<regina from=\"box/x\">finished: exited 0</regina>",
+            "<regina from=\"box/t3\">finished: </regina>",
+            "<regina from=\"box/t3\">done: exited 0</regina>",
+        ] {
+            assert_eq!(p(bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn templates() {
         let t = super::parse_template("echoer", "---\ncommand: cat\ndescription: echoes: its task\nready: quiet\n---\nYou echo.\n").unwrap();

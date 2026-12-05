@@ -14,23 +14,36 @@ pub async fn hello(ctx: &Ctx, p: &Value) -> RpcResult {
         return Err(RpcError::new("unsupported_generation", format!("protocol generation {g} not supported"))
             .hint("this core speaks generation 1"));
     }
-    let framed = bool_param(p, "framed")?;
+    let asked_framed = bool_param(p, "framed")?;
     let offered = strings_param(p, "features")?.unwrap_or_default();
-    let core_hello = p.get("core").filter(|c| c.is_object());
+    let mut core_hello = p.get("core").filter(|c| c.is_object());
     if core_hello.is_some() && ctx.conn.read_only {
         return Err(RpcError::new("forbidden", "a read-only key cannot dial in as a core"));
     }
+    // Once framed, the connection's contract is settled: a later hello
+    // answers with it and changes nothing (input contract, streams, client
+    // kind, peer identity). Viewers already attached rely on it.
+    let settled = ctx.conn.framed();
+    let framed = settled || asked_framed;
     let direct_quic = ctx.conn.quic.is_some() && framed && core_hello.is_none();
     let mut features: Vec<Value> = FEATURES.iter().map(|f| json!(f)).collect();
-    let mixed = direct_quic && offered.iter().any(|f| f == "ordered_key_datagrams") && !offered.iter().any(|f| f == "stream_input_only");
-    let per_channel = direct_quic && offered.iter().any(|f| f == "per_channel_streams");
+    let (mixed, per_channel) = if settled {
+        core_hello = None;
+        let info = ctx.conn.info.lock().unwrap();
+        (info.mixed_input, info.per_channel_streams)
+    } else {
+        (
+            direct_quic && offered.iter().any(|f| f == "ordered_key_datagrams") && !offered.iter().any(|f| f == "stream_input_only"),
+            direct_quic && offered.iter().any(|f| f == "per_channel_streams"),
+        )
+    };
     if mixed {
         features.push(json!("ordered_key_datagrams"));
     }
     if per_channel {
         features.push(json!("per_channel_streams"));
     }
-    {
+    if !settled {
         let mut info = ctx.conn.info.lock().unwrap();
         if let Some(c) = str_param(p, "client")? {
             info.client = Some(c.to_string());
