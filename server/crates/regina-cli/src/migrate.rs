@@ -338,7 +338,7 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     };
     if p.has("check") {
         // What the core offers: nothing once something was imported or this session has terminals.
-        let offered = !paths.state.join(prev::IMPORTED).exists() && own_live(&paths) == 0;
+        let offered = !paths.state.join(prev::IMPORTED).exists() && own_terminals(&paths).0 == 0;
         let v = json!({"previous_state": if offered { found.api() } else { Value::Null }});
         ctx.print(&v, |v| if v["previous_state"].is_null() { "nothing to import here".into() } else { format!("previous server state: {}", found.dir.display()) });
         return Ok(0);
