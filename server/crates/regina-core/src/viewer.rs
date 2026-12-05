@@ -423,4 +423,16 @@ impl Chan for Viewer {
     fn focused(&self) -> bool {
         self.st.lock().unwrap().focused
     }
+
+    fn key_datagram(&self, seq: u64, bytes: &[u8]) -> Option<(u64, u8)> {
+        if !self.mixed {
+            return None;
+        }
+        let term = self.term.upgrade()?;
+        let me = term.lock().viewers.iter().find(|v| std::ptr::eq(v.as_ref(), self)).cloned()?;
+        if !self.observe {
+            me.input_seq(&term, seq, bytes);
+        }
+        Some(me.echo_state(&term))
+    }
 }
