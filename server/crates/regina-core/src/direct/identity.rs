@@ -37,12 +37,20 @@ fn generate() -> Result<Identity, String> {
 
 /// Loads `quic-cert.der` / `quic-key.der`, creating them the first time
 /// (never replaced while both exist: a new certificate breaks every pin).
+/// Only a missing or empty file is created anew; a file that exists but
+/// cannot be read (EACCES, EIO, ...) is an error, so a passing permission
+/// problem never rotates the identity paired phones pin.
 pub fn load_or_create(state: &Path) -> Result<Identity, String> {
     let (cp, kp) = (state.join("quic-cert.der"), state.join("quic-key.der"));
-    if let (Ok(cert), Ok(key)) = (std::fs::read(&cp), std::fs::read(&kp))
-        && !cert.is_empty()
-        && !key.is_empty()
-    {
+    let read = |p: &Path| -> Result<Option<Vec<u8>>, String> {
+        match std::fs::read(p) {
+            Ok(b) if b.is_empty() => Ok(None),
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e} (left as it is: a new certificate would break every pin)", p.display())),
+        }
+    };
+    if let (Some(cert), Some(key)) = (read(&cp)?, read(&kp)?) {
         return Ok(Identity { cert, key });
     }
     let id = generate()?;
@@ -76,11 +84,23 @@ pub enum Who {
 impl Keys {
     /// Builds the key set from the config, logging every entry left out (D8).
     /// `trusted` is false when config.toml may be changed by others.
-    pub fn from_config(token: Option<&str>, entries: &[(String, String, bool)], trusted: bool, log: &mut dyn FnMut(String)) -> Keys {
+    pub fn from_config(
+        token: Option<&str>,
+        entries: &[Result<(String, String, bool), String>],
+        trusted: bool,
+        log: &mut dyn FnMut(String),
+    ) -> Keys {
         let token = token.filter(|t| token_ok(t)).map(|t| t.as_bytes().to_vec());
         let mut clients: Vec<Client> = Vec::new();
         if trusted {
-            for (i, (name, digest, ro)) in entries.iter().enumerate() {
+            for (i, entry) in entries.iter().enumerate() {
+                let (name, digest, ro) = match entry {
+                    Ok(e) => e,
+                    Err(why) => {
+                        log(format!("quic_clients[{i}] {why}: left out"));
+                        continue;
+                    }
+                };
                 let why = if name.is_empty() {
                     Some("has an empty name".to_string())
                 } else if clients.iter().any(|c| &c.name == name) {
@@ -156,16 +176,18 @@ mod tests {
     fn keys_validate_and_match() {
         let mut logs = Vec::new();
         let entries = vec![
-            ("laptop".to_string(), sha("named-token-0123456789"), false),
-            ("".to_string(), sha("x"), false),
-            ("laptop".to_string(), sha("other"), false),
-            ("dash".to_string(), format!("sha256:{}", sha("reader-token-0123456789").to_uppercase()), true),
-            ("bad".to_string(), "abc".to_string(), false),
-            ("dup".to_string(), sha("named-token-0123456789"), false),
+            Ok(("laptop".to_string(), sha("named-token-0123456789"), false)),
+            Ok(("".to_string(), sha("x"), false)),
+            Ok(("laptop".to_string(), sha("other"), false)),
+            Ok(("dash".to_string(), format!("sha256:{}", sha("reader-token-0123456789").to_uppercase()), true)),
+            Ok(("bad".to_string(), "abc".to_string(), false)),
+            Ok(("dup".to_string(), sha("named-token-0123456789"), false)),
+            Err("has no token_sha256".to_string()),
         ];
         let k = Keys::from_config(Some("shared-token-0123456789"), &entries, true, &mut |l| logs.push(l));
         assert_eq!(k.clients.len(), 2);
-        assert_eq!(logs.len(), 4, "{logs:?}");
+        assert_eq!(logs.len(), 5, "{logs:?}");
+        assert_eq!(logs[4], "quic_clients[6] has no token_sha256: left out");
         assert!(logs[0].starts_with("quic_clients[1] ") && logs[0].ends_with(": left out"));
         assert_eq!(k.check(b"named-token-0123456789"), Some(Who::Named { name: "laptop".into(), read_only: false }));
         assert_eq!(k.check(b"reader-token-0123456789"), Some(Who::Named { name: "dash".into(), read_only: true }));
@@ -193,6 +215,30 @@ mod tests {
                 assert_eq!(std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600);
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_certificate_is_an_error_not_a_new_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads mode 000 files");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rgn-cert-eacces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = load_or_create(&dir).unwrap();
+        let cert = dir.join("quic-cert.der");
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e = load_or_create(&dir).err().expect("EACCES is reported");
+        assert!(e.contains("quic-cert.der"), "{e}");
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&cert).unwrap(), a.cert, "the certificate was not replaced");
+        assert_eq!(load_or_create(&dir).unwrap().pin(), a.pin());
+        // A missing or empty file is still created anew.
+        std::fs::write(&cert, b"").unwrap();
+        assert_ne!(load_or_create(&dir).unwrap().pin(), a.pin());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

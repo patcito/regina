@@ -53,6 +53,15 @@ On the **dial-only client machine**, configure the matching `quic_auth_token` in
 
 Start the server (`regina-core` built from `server/`, or `rgn server start`). On first start it generates an Ed25519 certificate in its state directory and advertises `quic_addr` and `quic_cert_sha256` during `hello` (or pass `--quic-addr` and `--quic-cert-sha256` when adding the machine). Run `rgn machine ls --json` to inspect the configured `quic_addr` and `quic_cert_sha256` profile fields; note that if QUIC dialing fails, the supervisor falls back to SSH automatically, so verify live UDP/QUIC traffic (e.g. `ss -u` / firewall counters on your `quic_listen` port) if you need to confirm a live QUIC session rather than SSH fallback.
 
+### Upgrading from 0.1.39 or earlier (one time)
+0.1.40 keeps its state in new folders (`~/.local/state/regina-core`, `~/.config/regina-core`), so it starts empty. Your previous server's state directory is still there, and your programs in it keep running. Import it once:
+```bash
+rgn migrate --auto          # finds your previous server's state directory and imports it
+rgn migrate --auto --check  # only says what it would import
+rgn migrate --from <dir>    # or name the directory yourself
+```
+The previous core hands its programs over (they keep running, with their screens), and its terminals, the apps' spaces and tabs, its machines, its identity, its certificate and its `config.toml` (when this computer has none yet) move to the new core, so paired phones keep working without pairing again. Machines added with `--via` are not imported (their command line would run here): add them again with `rgn machine add --via`. The apps also offer it: when the core finds your previous server's state, the home screen shows **Import previous server state**, and `rgn server status` says so too. Every file is checked first: it must be yours, not writable by others, and not a symlink.
+
 ### 2. Building from source
 Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:
 ```bash

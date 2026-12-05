@@ -1,0 +1,22 @@
+[
+  {
+    "name": "box",
+    "target": "user@box.example",
+    "id": "0123456789abcdef0123456789abcdef",
+    "host": "box",
+    "version": "0.1.39",
+    "session": null,
+    "via": false,
+    "temporary": false
+  },
+  {
+    "name": "jump",
+    "target": "ssh -J bastion user@inner",
+    "id": "fedcba9876543210fedcba9876543210",
+    "host": "inner",
+    "version": "0.1.39",
+    "session": null,
+    "via": true,
+    "temporary": false
+  }
+]

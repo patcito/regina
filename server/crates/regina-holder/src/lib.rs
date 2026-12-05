@@ -119,16 +119,62 @@ fn now_ms_hex8() -> String {
     regina_proto::direct::hex(&b)
 }
 
-/// Random bytes from the OS.
-pub fn random(buf: &mut [u8]) {
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(buf).is_ok()
-    {
-        return;
+/// Whether the process at the other end of a Unix socket runs as this
+/// user. The socket's folder is private already; this holds even when a
+/// socket path is placed somewhere shared (`socket` in config.toml).
+pub fn peer_is_same_user(fd: RawFd) -> bool {
+    let me = unsafe { libc::geteuid() };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        let mut c: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut len) == 0 && c.uid == me
     }
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = (t >> ((i % 16) * 8)) as u8 ^ (std::process::id() as u8).wrapping_mul(i as u8 + 1);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    unsafe {
+        let (mut uid, mut gid) = (0, 0);
+        libc::getpeereid(fd, &mut uid, &mut gid) == 0 && uid == me
+    }
+}
+
+/// A listening socket only its owner may open (mode 0600).
+pub fn make_socket_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+/// Random bytes from the OS, or the error why there are none.
+pub fn try_random(buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut at = 0;
+        while at < buf.len() {
+            let n = unsafe { libc::getrandom(buf[at..].as_mut_ptr().cast(), buf.len() - at, 0) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    // No getrandom(2) (seccomp, old kernel): the device below.
+                    Some(libc::ENOSYS) | Some(libc::EPERM) => break,
+                    _ => return Err(e),
+                }
+            }
+            at += n as usize;
+        }
+        if at == buf.len() {
+            return Ok(());
+        }
+    }
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+/// Random bytes from the OS. These become tokens, ids and nonces, so there
+/// is no weaker fallback: without the OS's randomness the process stops
+/// with an error instead of handing out guessable values.
+pub fn random(buf: &mut [u8]) {
+    if let Err(e) = try_random(buf) {
+        eprintln!("regina-core: cannot read random bytes from the OS: {e}");
+        std::process::abort();
     }
 }
 
@@ -490,6 +536,7 @@ pub fn run(socket: &Path) -> i32 {
             return 1;
         }
     };
+    make_socket_private(socket);
     let _ = listener.set_nonblocking(true);
     pty::set_cloexec(listener.as_raw_fd());
     unsafe {
@@ -592,6 +639,10 @@ pub fn run(socket: &Path) -> i32 {
                 reaped = true;
             } else if fd == listener.as_raw_fd() {
                 while let Ok((s, _)) = listener.accept() {
+                    if !peer_is_same_user(s.as_raw_fd()) {
+                        // Another user: never a core of ours.
+                        continue;
+                    }
                     let _ = s.set_nonblocking(true);
                     pty::set_cloexec(s.as_raw_fd());
                     pending_ready.push(s.as_raw_fd());
@@ -697,4 +748,35 @@ fn read_conn(c: &mut Conn) {
 
 fn env_ms(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sockets_are_private_and_peers_are_checked() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rgh-sock-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("t.sock");
+        let _ = std::fs::remove_file(&p);
+        let l = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        super::make_socket_private(&p);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let c = std::os::unix::net::UnixStream::connect(&p).unwrap();
+        let (s, _) = l.accept().unwrap();
+        assert!(super::peer_is_same_user(s.as_raw_fd()));
+        assert!(super::peer_is_same_user(c.as_raw_fd()));
+        assert!(!super::peer_is_same_user(-1), "no socket, no trust");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn random_bytes_come_from_the_os() {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        super::try_random(&mut a).expect("the OS gives random bytes");
+        super::try_random(&mut b).expect("the OS gives random bytes");
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 32]);
+    }
 }

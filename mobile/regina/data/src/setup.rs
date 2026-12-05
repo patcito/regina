@@ -107,20 +107,18 @@ pub fn package_hint(os: &str, installed: bool) -> String {
     }
 }
 
-/// The newest core release, from the latest release's manifest
-/// (`latest/download/regina-core.json`, the one `rgn update` reads).
+/// The newest core release: the release manifest `rgn update` reads too
+/// (`<releases>/latest/download/regina-core.json`, COMPAT H7).
 fn fetch_core_latest() -> Option<String> {
-    let base = std::env::var("REGINA_RELEASES_URL").unwrap_or_else(|_| core_local::RELEASES_URL.into());
     let out = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", &format!("{}/latest/download/regina-core.json", base.trim_end_matches('/'))])
+        .args(["-fsSL", "--max-time", "10", "--proto", "=https", "--proto-redir", "=https", &core_local::latest_manifest_url()])
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    v.get("version")?.as_str().map(str::to_owned)
+    core_local::manifest_version(&out.stdout)
 }
 
 /// One look at the core: where it is, what it runs, whether it answers.

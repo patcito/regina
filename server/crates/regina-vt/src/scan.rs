@@ -149,7 +149,10 @@ impl Scanner {
                             push_plain(&mut out, &self.seq[..1]);
                             self.seq.drain(..1);
                         }
-                        0x20..=0x2f => {} // intermediates: keep collecting
+                        // Intermediates: keep collecting, but never more than a
+                        // CSI may hold (a lone ESC followed by endless spaces
+                        // would otherwise grow without bound and hold output back).
+                        0x20..=0x2f if self.seq.len() <= HOLD_CSI => {}
                         _ => {
                             push_plain(&mut out, &self.seq);
                             self.seq.clear();
@@ -313,6 +316,26 @@ mod tests {
         assert_eq!(p, vec![Piece::Plain(seq.clone())]);
         let (p, _, _) = run(&[b"\x1b_Ga=q,i=1;AAAA\x1b\\"]);
         assert_eq!(p, vec![Piece::Kitty(b"\x1b_Ga=q,i=1;AAAA\x1b\\".to_vec())]);
+    }
+
+    /// A lone ESC followed by endless intermediates is bounded: the bytes go
+    /// out as plain output, nothing is held past HOLD_CSI.
+    #[test]
+    fn lone_esc_with_endless_intermediates_is_bounded() {
+        let mut s = Scanner::default();
+        let mut seen = Seen::default();
+        let mut got = Vec::new();
+        let mut input = vec![0x1b];
+        input.extend(std::iter::repeat_n(b' ', 1 << 20));
+        for c in input.chunks(4096) {
+            for p in s.feed(c, &mut seen) {
+                let (Piece::Plain(b) | Piece::Query(b) | Piece::Kitty(b)) = p;
+                got.extend_from_slice(&b);
+            }
+            assert!(s.seq.len() <= HOLD_CSI + 1, "held {} bytes", s.seq.len());
+        }
+        got.extend_from_slice(&s.seq);
+        assert_eq!(got, input);
     }
 
     /// Whatever the split, the bytes come back complete and in order.

@@ -2,10 +2,12 @@
 //! same pinned self-signed identity, take the `REGINA-AUTH` preamble, then
 //! speak the plain/framed protocol of the local socket.
 
+pub mod gate;
 pub mod identity;
 
 use crate::conn::{self, Conn, QuicExtra, QuicSink};
 use crate::core::Core;
+use gate::{Admit, Gate, Ticket};
 use identity::{Identity, Keys, Who};
 use regina_proto::direct::{self as d, ALPN, AUTH_MAGIC};
 use std::collections::HashMap;
@@ -16,6 +18,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// How long a client has to present its token.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Clients open exactly one bidirectional stream (stream 0, D5) and never a
+/// unidirectional one: the server opens those (D7), under the client's limit.
+const CLIENT_BIDI_STREAMS: u32 = 1;
+/// Receive window of stream 0, and of the whole connection (D3 leaves them
+/// open; a few MiB keep a fast upload going without letting one peer park
+/// unbounded memory in the core).
+const STREAM_RECEIVE_WINDOW: u32 = 4 << 20;
+const CONNECTION_RECEIVE_WINDOW: u32 = 6 << 20;
+/// The connection window until the token checks out: room for the preamble
+/// and the first calls, not for a peer that parks data in a pending handshake.
+const UNAUTHENTICATED_RECEIVE_WINDOW: u32 = 64 << 10;
+/// Handshakes the endpoint keeps waiting at once, and what it buffers for them.
+const MAX_INCOMING: usize = 1024;
+const INCOMING_BUFFER: u64 = 64 << 10;
+const INCOMING_BUFFER_TOTAL: u64 = 8 << 20;
+/// Pause after a failed accept (EMFILE and the like) instead of spinning.
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 static ENDPOINT: Mutex<Option<quinn::Endpoint>> = Mutex::new(None);
 
@@ -44,7 +64,14 @@ fn quic_config(id: &Identity) -> Result<quinn::ServerConfig, String> {
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
     tc.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("idle timeout")));
     tc.datagram_receive_buffer_size(Some(64 * 1024));
+    tc.max_concurrent_bidi_streams(CLIENT_BIDI_STREAMS.into());
+    tc.max_concurrent_uni_streams(0u32.into());
+    tc.stream_receive_window(STREAM_RECEIVE_WINDOW.into());
+    tc.receive_window(UNAUTHENTICATED_RECEIVE_WINDOW.into());
     sc.transport_config(Arc::new(tc));
+    sc.max_incoming(MAX_INCOMING);
+    sc.incoming_buffer_size(INCOMING_BUFFER);
+    sc.incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
     Ok(sc)
 }
 
@@ -130,21 +157,23 @@ pub async fn stop(_core: &Arc<Core>) {
 }
 
 /// Reads the preamble (D4): the magic, a token length, the token.
-async fn read_preamble<R: AsyncRead + Unpin>(r: &mut R, keys: &Keys) -> Option<Who> {
+/// `Err(true)`: refused (bad magic, length or token); `Err(false)`: the
+/// client went away before it finished.
+async fn read_preamble<R: AsyncRead + Unpin>(r: &mut R, keys: &Keys) -> Result<Who, bool> {
     let mut magic = [0u8; 12];
-    r.read_exact(&mut magic).await.ok()?;
+    r.read_exact(&mut magic).await.map_err(|_| false)?;
     if !d::ct_eq(&magic, AUTH_MAGIC) {
-        return None;
+        return Err(true);
     }
     let mut len = [0u8; 4];
-    r.read_exact(&mut len).await.ok()?;
+    r.read_exact(&mut len).await.map_err(|_| false)?;
     let len = u32::from_le_bytes(len);
     if !d::token_len_ok(len) {
-        return None;
+        return Err(true);
     }
     let mut token = vec![0u8; len as usize];
-    r.read_exact(&mut token).await.ok()?;
-    keys.check(&token)
+    r.read_exact(&mut token).await.map_err(|_| false)?;
+    keys.check(&token).ok_or(true)
 }
 
 fn who_parts(who: Who) -> (bool, Option<String>) {
@@ -155,27 +184,56 @@ fn who_parts(who: Who) -> (bool, Option<String>) {
 }
 
 async fn quic_accept(core: Arc<Core>, keys: Arc<Keys>, ep: quinn::Endpoint) {
+    let gate = Gate::default();
     while let Some(incoming) = ep.accept().await {
         if core.stopping() {
             incoming.refuse();
             continue;
         }
-        tokio::spawn(quic_conn(core.clone(), keys.clone(), incoming));
+        // The source address counts once it is proven (D3): a Retry proves it.
+        match gate.admit(incoming.remote_address().ip(), incoming.remote_address_validated()) {
+            // Busy: refused before any crypto (CONNECTION_REFUSED); clients retry.
+            Admit::Busy => incoming.refuse(),
+            Admit::Validate => {
+                if incoming.may_retry() {
+                    let _ = incoming.retry().map_err(|e| e.into_incoming().refuse());
+                } else {
+                    // It carried a Retry token that did not prove its address.
+                    incoming.refuse();
+                }
+            }
+            Admit::Check(t) => {
+                tokio::spawn(quic_conn(core.clone(), keys.clone(), incoming, t));
+            }
+        }
     }
 }
 
-async fn quic_conn(core: Arc<Core>, keys: Arc<Keys>, incoming: quinn::Incoming) {
-    let Ok(qc) = incoming.await else { return };
+async fn quic_conn(core: Arc<Core>, keys: Arc<Keys>, incoming: quinn::Incoming, ticket: Ticket) {
+    // The handshake counts against the same 10 s as the token.
+    let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
+    let qc = tokio::select! {
+        r = tokio::time::timeout_at(deadline, incoming) => match r {
+            Ok(Ok(qc)) => qc,
+            _ => return,
+        },
+        // Its slot went to a newer connection (the gate was full).
+        _ = ticket.evicted() => return,
+    };
     let peer = qc.remote_address();
+    // Err(true): a refusal that counts towards a ban; Err(false): the client left.
     let auth = async {
-        let (send, mut recv) = qc.accept_bi().await.ok()?;
+        let (send, mut recv) = qc.accept_bi().await.map_err(|_| false)?;
         let who = read_preamble(&mut recv, &keys).await?;
-        Some((who, send, recv))
+        Ok((who, send, recv))
     };
     let (who, send, recv) = tokio::select! {
-        r = tokio::time::timeout(AUTH_TIMEOUT, auth) => match r {
-            Ok(Some(x)) => x,
-            Ok(None) => {
+        r = tokio::time::timeout_at(deadline, auth) => match r {
+            Ok(Ok(x)) => x,
+            Ok(Err(counts)) => {
+                if counts {
+                    ticket.failed();
+                }
                 qc.close(1u32.into(), b"unauthorized");
                 return;
             }
@@ -184,12 +242,21 @@ async fn quic_conn(core: Arc<Core>, keys: Arc<Keys>, incoming: quinn::Incoming) 
                 return;
             }
         },
+        _ = ticket.evicted() => {
+            qc.close(1u32.into(), b"auth timeout");
+            return;
+        }
         // A datagram before the token: not a client of ours.
-        _ = qc.read_datagram() => {
+        d = qc.read_datagram() => {
+            if d.is_ok() {
+                ticket.failed();
+            }
             qc.close(1u32.into(), b"unauthorized");
             return;
         }
     };
+    ticket.passed();
+    qc.set_receive_window(CONNECTION_RECEIVE_WINDOW.into());
     let (read_only, key) = who_parts(who);
     if let Some(name) = &key {
         crate::log(&format!("quic client {name:?} connected from {peer}"));
@@ -220,23 +287,58 @@ async fn datagrams(c: Arc<Conn>, qc: quinn::Connection) {
 }
 
 async fn tcp_accept(core: Arc<Core>, keys: Arc<Keys>, l: tokio::net::TcpListener, acceptor: tokio_rustls::TlsAcceptor) {
+    let gate = Gate::default();
+    let mut logged = false;
     loop {
-        let Ok((s, peer)) = l.accept().await else { continue };
+        let (s, peer) = match l.accept().await {
+            Ok(x) => {
+                logged = false;
+                x
+            }
+            Err(e) => {
+                // Out of descriptors (EMFILE) and the like: wait instead of spinning.
+                if !logged {
+                    crate::log(&format!("tcp_listen: accept failed: {e} (retrying)"));
+                    logged = true;
+                }
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
         if core.stopping() {
             continue;
         }
+        let ticket = match gate.admit(peer.ip(), true) {
+            // Busy: dropped before TLS; the client sees the connection end and retries.
+            Admit::Busy | Admit::Validate => continue,
+            Admit::Check(t) => t,
+        };
         let _ = s.set_nodelay(true);
         let (core, keys, acceptor) = (core.clone(), keys.clone(), acceptor.clone());
         tokio::spawn(async move {
-            let Ok(Ok(mut tls)) = tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(s)).await else { return };
-            let who = match tokio::time::timeout(AUTH_TIMEOUT, read_preamble(&mut tls, &keys)).await {
-                Ok(Some(w)) => w,
-                _ => {
-                    // Refused: the stream ends before any reply.
-                    let _ = tls.shutdown().await;
-                    return;
-                }
+            let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
+            let handshake = async {
+                let Ok(Ok(mut tls)) = tokio::time::timeout_at(deadline, acceptor.accept(s)).await else { return None };
+                let who = tokio::time::timeout_at(deadline, read_preamble(&mut tls, &keys)).await.unwrap_or(Err(false));
+                Some((tls, who))
             };
+            let (mut tls, who) = tokio::select! {
+                r = handshake => match r {
+                    Some(x) => x,
+                    None => return,
+                },
+                // Its slot went to a newer connection (the gate was full).
+                _ = ticket.evicted() => return,
+            };
+            let Ok(who) = who else {
+                if who == Err(true) {
+                    ticket.failed();
+                }
+                // Refused: the stream ends before any reply.
+                let _ = tls.shutdown().await;
+                return;
+            };
+            ticket.passed();
             let (read_only, key) = who_parts(who);
             if let Some(name) = &key {
                 crate::log(&format!("tcp-tls client {name:?} connected from {peer}"));

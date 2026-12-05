@@ -417,6 +417,12 @@ pub async fn forward_call(ctx: &Ctx, m: &Arc<Machine>, method: &str, mut p: Valu
             }
         }
     }
+    // A local caller travels as `<our core id>/tN` (M6), as 0.1.39 dialers
+    // send it: a 0.1.39 machine takes a bare `tN` for one of its own
+    // terminals, and would make it the parent.
+    if let Some(c) = p["caller"].as_str().filter(|c| !c.starts_with("ppid:")).and_then(|c| core.find(c).ok()) {
+        p["caller"] = json!(format!("{}/{}", core.ident.id, c.addr));
+    }
     if method == "terminal.put_begin"
         && let Some(t) = p["transfer"].as_str()
     {

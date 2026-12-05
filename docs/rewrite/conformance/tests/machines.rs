@@ -135,3 +135,45 @@ async fn m3_forward_reaches_a_port_on_the_machine() {
     p.call("forward.rm", json!({"local": local})).await;
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err(), "stopped listening");
 }
+
+/// M6 across releases: a machine still on 0.1.39 sends its notes in its own
+/// older shape (several joined by newlines, with the program's last lines);
+/// a parent here must still hear, as the one 0.1.40 sentence, that the child
+/// it started there finished. Needs `REGINA_PREVIOUS_BIN` (a 0.1.39 binary).
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_a_previous_release_machine_tells_a_parent_here_its_child_finished() {
+    let Some(old) = std::env::var_os("REGINA_PREVIOUS_BIN").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set REGINA_PREVIOUS_BIN to a 0.1.39 binary");
+        return;
+    };
+    let s = Server::new();
+    s.start();
+    // The via line finds only the previous release: its `rgn` (and `sh`)
+    // alone on PATH, and a HOME without this server's ~/.local/bin.
+    let (bin, home) = (s.root.join("prevbin"), s.root.join("prevhome"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&old, bin.join("rgn")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+    let via = format!("env HOME={} PATH={} /bin/sh -c", home.display(), bin.display());
+    let mut p = Plain::unix(&s.socket()).await;
+    let r = p.call_raw("machine.add", json!({"via": via, "name": "old", "session": "m2"})).await;
+    assert!(r.get("error").is_none(), "machine.add of a 0.1.39 core: {r}");
+    let parent = p.call("terminal.run", json!({"argv": ["cat"], "name": "boss"})).await;
+    let boss = parent["address"].as_str().unwrap().to_string();
+    let child = p
+        .call("terminal.run", json!({"on": "old", "argv": ["/bin/sh", "-c", "echo last-words; exit 3"], "caller": boss}))
+        .await;
+    let child = child["address"].as_str().unwrap().strip_prefix("old/").expect("a terminal there").to_string();
+    let want = format!("<regina from=\"old/{child}\">finished: exited 3</regina>");
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = p.call("terminal.read", json!({"terminal": boss})).await["text"].as_str().unwrap_or_default().to_string();
+        if text.contains(&want) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(text.contains(&want), "the parent never heard: {text:?}\n{}", s.core_log());
+    assert!(!text.contains("last-words"), "nothing of the other machine's own text is typed: {text:?}");
+}

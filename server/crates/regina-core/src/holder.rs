@@ -139,11 +139,17 @@ impl HolderLink {
 
     /// GOODBYE ("handover" or "shutdown"), waiting for BYE.
     pub async fn goodbye(&self, how: &str, wait: Duration) {
-        let (tx, rx) = oneshot::channel();
-        *self.bye.lock().unwrap() = Some(tx);
-        if self.send(hp::GOODBYE, 0, &serde_json::to_vec(&json!(how)).unwrap()) {
+        if let Some(rx) = self.send_goodbye(how) {
             let _ = tokio::time::timeout(wait, rx).await;
         }
+    }
+
+    /// Sends GOODBYE; the receiver resolves when BYE came back, after every
+    /// OUTPUT the holder sent before it was applied (None: the link is gone).
+    pub fn send_goodbye(&self, how: &str) -> Option<oneshot::Receiver<()>> {
+        let (tx, rx) = oneshot::channel();
+        *self.bye.lock().unwrap() = Some(tx);
+        self.send(hp::GOODBYE, 0, &serde_json::to_vec(&json!(how)).unwrap()).then_some(rx)
     }
 
     pub fn info(&self, terminals: usize) -> Value {
@@ -168,6 +174,12 @@ async fn read_msg(r: &mut OwnedReadHalf, dec: &mut hp::Decoder, buf: &mut [u8]) 
 /// Connects to a holder socket and says HELLO; reads WELCOME and the tails.
 pub async fn hello(socket: &Path) -> Option<Welcome> {
     let s = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(socket)).await.ok()?.ok()?;
+    // A holder runs as this user; anything else at a holder path is not one.
+    #[cfg(unix)]
+    if s.peer_cred().ok().map(|c| c.uid()) != Some(unsafe { libc::getuid() }) {
+        crate::log(&format!("{}: not a holder of this user, not adopted", socket.display()));
+        return None;
+    }
     let (mut read, mut write) = s.into_split();
     write.write_all(&hp::encode(hp::HELLO, 0, br#"{"version":1,"tail_offsets":true}"#)).await.ok()?;
     let mut dec = hp::Decoder::default();

@@ -71,11 +71,50 @@ pub(crate) mod testrng {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn openrpc_lists_the_51_methods() {
+    fn openrpc_lists_the_52_methods() {
         let m = super::methods();
-        assert_eq!(m.len(), 51);
+        assert_eq!(m.len(), 52);
         assert_eq!(m[0], "hello");
         assert!(m.contains(&"rpc.discover".to_string()));
         assert_eq!(super::openrpc()["info"]["version"], super::VERSION);
+    }
+
+    /// Every parser of client- or peer-supplied bytes, fed noise (raw bytes,
+    /// and the same bytes as lossy UTF-8 with multibyte characters): none
+    /// panics. A panic aborts the core (panic = "abort").
+    #[test]
+    fn hostile_input_never_panics() {
+        use crate::{direct, frame, holder, ids, keys, pair, rpc};
+        let mut rng = crate::testrng::Rng(0x0123_4567_89ab_cdef);
+        let pieces: [&[u8]; 10] = [b"\x1b", "é".as_bytes(), "€".as_bytes(), "😀".as_bytes(), b"\0", b"\xff", b"{", b"\"", b"regina://pair?", b"t9"];
+        for round in 0..4000 {
+            let mut b: Vec<u8> = Vec::new();
+            for _ in 0..rng.below(64) {
+                if rng.below(3) == 0 {
+                    b.extend_from_slice(pieces[rng.below(pieces.len() as u64) as usize]);
+                } else {
+                    b.push(rng.next() as u8);
+                }
+            }
+            if round % 7 == 0 {
+                // Lengths that claim more than there is.
+                b.splice(0..0, u32::MAX.to_le_bytes());
+            }
+            let s = String::from_utf8_lossy(&b).into_owned();
+            let mut fd = frame::Decoder::default();
+            fd.push(&b);
+            while let Ok(Some(_)) = fd.next_frame() {}
+            let mut hd = holder::Decoder::default();
+            hd.push(&b);
+            while let Ok(Some(_)) = hd.next_msg() {}
+            let _ = (frame::parse_size(&b), frame::parse_pty_state(&b), frame::parse_ready(&b), frame::parse_history(&b), frame::parse_input_seq(&b));
+            let _ = (frame::u16_at(&b, usize::MAX - 1), frame::u32_at(&b, usize::MAX - 3), frame::u64_at(&b, usize::MAX - 7));
+            let _ = direct::parse_datagram(&b);
+            let _ = (direct::normalize_pin(&s), direct::unhex(&s), direct::token_ok(&s), direct::ct_eq(&b, &b[..b.len() / 2]));
+            let _ = rpc::classify(&b);
+            let _ = (ids::number(&s), ids::is_id(&s), ids::name_ok(&s), ids::clean_name(&s));
+            let _ = (keys::parse(&s), pair::Pairing::parse(&s), pair::encode_value(&s));
+            let _ = holder::is_holder_socket(&s, &s);
+        }
     }
 }

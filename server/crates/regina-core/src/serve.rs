@@ -38,6 +38,10 @@ pub fn main() -> i32 {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let Some(lock) = take_lock(&paths) else { return 0 };
+    if crate::previous::import_running(&paths.state) {
+        crate::log("a previous server's state is being imported here: this core does not start");
+        return 0;
+    }
     #[cfg(unix)]
     if std::os::unix::net::UnixStream::connect(&paths.socket).is_ok() {
         crate::log(&format!("another core already listens at {}", paths.socket.display()));
@@ -96,11 +100,14 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
             return 1;
         }
     };
+    #[cfg(unix)]
+    regina_holder::make_socket_private(&paths.socket);
     let _ = lock.set_len(0);
     let _ = lock.write_all(paths.socket.as_os_str().as_encoded_bytes());
     let core = Core::new(paths, cfg, cfg_err, ident);
     let terms = core.load_registry();
     adopt(&core, terms).await;
+    look_for_previous(&core);
     core.start_writer();
     crate::direct::start(&core).await;
     crate::machines::start(&core);
@@ -108,9 +115,29 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
     // Accept loop.
     let c2 = core.clone();
     tokio::spawn(async move {
+        let mut logged = false;
         loop {
-            let Ok((s, _)) = listener.accept().await else { continue };
+            let s = match listener.accept().await {
+                Ok((s, _)) => {
+                    logged = false;
+                    s
+                }
+                Err(e) => {
+                    // Out of descriptors (EMFILE) and the like: wait instead of spinning.
+                    if !logged {
+                        crate::log(&format!("accept failed on the local socket: {e} (retrying)"));
+                        logged = true;
+                    }
+                    tokio::time::sleep(crate::direct::ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
             if c2.stopping() {
+                continue;
+            }
+            // Only this user's processes talk to its core (P2).
+            if !s.peer_cred().is_ok_and(|c| c.uid() == unsafe { libc::geteuid() }) {
+                crate::log("refused a local connection from another user");
                 continue;
             }
             let (r, w) = s.into_split();
@@ -140,10 +167,19 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
     let mut sockets = crate::holder::list_sockets(&core.paths.holder_base);
     // Holders of a previous server handed over by `rgn migrate`.
     let adopt_file = core.paths.state.join("adopt.json");
+    // The first start on an imported state: the registry is the previous
+    // server's, so a program a holder here runs that it does not list is not
+    // one this core may end (H9); it is left running, never killed.
+    let imported = adopt_file.exists();
     if let Ok(b) = std::fs::read(&adopt_file) {
         if let Ok(v) = serde_json::from_slice::<Value>(&b) {
-            for s in v["holders"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                sockets.push(s.into());
+            // Only sockets of this user (the holder is checked again on connect).
+            for s in v["holders"].as_array().into_iter().flatten().filter_map(Value::as_str).map(std::path::PathBuf::from) {
+                match crate::previous::trusted_socket(&s) {
+                    Ok(()) if s.is_absolute() && !sockets.contains(&s) => sockets.push(s),
+                    Ok(()) => {}
+                    Err(e) => crate::log(&format!("adopt.json: not adopting {}: {e}", s.display())),
+                }
             }
         }
         let _ = std::fs::remove_file(&adopt_file);
@@ -160,6 +196,18 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
                 st.rec.live() && st.rec.holder.as_deref().is_none_or(|h| h == link.instance)
             });
             let Some(t) = t else {
+                if imported {
+                    crate::log(&format!(
+                        "after the import: holder {} runs terminal {id} (pid {}) that the imported registry does not list: left running",
+                        link.instance,
+                        entry["pid"]
+                    ));
+                    // Its id is never given to a new terminal: a holder
+                    // answers a SPAWN of an id it holds with that program.
+                    let mut r = core.reg.lock().unwrap();
+                    r.next_id = r.next_id.max(u64::from(id) + 1);
+                    continue;
+                }
                 link.send(hp::SIGNAL, id, br#"{"signal":9}"#);
                 link.send(hp::RELEASE, id, b"");
                 continue;
@@ -222,6 +270,25 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
         }
     }
     core.dirty();
+}
+
+/// A previous server's state on this computer, when this session's core has
+/// none of its own yet (H9): logged once and offered in `server.status`.
+/// Looked for before the first client is accepted (a few directory reads),
+/// so the first `server.status` already carries it: an app asks once per
+/// connection.
+fn look_for_previous(core: &Arc<Core>) {
+    if !core.terms().is_empty() {
+        return;
+    }
+    let Some(found) = crate::previous::offer(&core.paths, true) else { return };
+    crate::log(&format!(
+        "a previous server's state is at {} ({} terminals, {} running): `rgn migrate --auto` imports it, its programs keep running",
+        found.dir.display(),
+        found.terminals,
+        found.live
+    ));
+    *core.previous.lock().unwrap() = Some(found);
 }
 
 async fn futures_all<F: std::future::Future>(fs: Vec<F>) -> Vec<F::Output> {
@@ -326,6 +393,23 @@ pub async fn handover(core: &Arc<Core>) {
         return;
     }
     let _ = std::fs::remove_file(&core.paths.socket);
+    // GOODBYE first, to every holder at once: each records `saved_offset` at
+    // the end of what it sent us and answers BYE behind that output. Our
+    // reader applies every OUTPUT before the BYE, so once a holder said BYE
+    // its screens hold exactly the bytes up to `saved_offset`: the snapshot
+    // taken now plus the tail after it is the whole stream (H5, "exact").
+    // Snapshotting first would lose whatever arrived in between.
+    let holders: Vec<_> = core.holders.lock().unwrap().clone();
+    let byes: Vec<_> = holders.iter().map(|h| h.send_goodbye("handover")).collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut said_bye: Vec<String> = Vec::new();
+    for (h, rx) in holders.iter().zip(byes) {
+        if let Some(rx) = rx
+            && tokio::time::timeout_at(deadline, rx).await.is_ok_and(|r| r.is_ok())
+        {
+            said_bye.push(h.instance.clone());
+        }
+    }
     let dir = core.paths.state.join("screens");
     let _ = paths::mkdir_private(&dir);
     let snaps: Vec<(String, Vec<u8>)> = core
@@ -333,7 +417,13 @@ pub async fn handover(core: &Arc<Core>) {
         .iter()
         .filter_map(|t| {
             let st = t.lock();
-            if !st.rec.live() || st.holder.is_none() {
+            if !st.rec.live() {
+                return None;
+            }
+            // A holder that never said BYE may have sent output we did not
+            // read: no snapshot, so the next core rebuilds from its tail (inexact).
+            let held = st.holder.as_ref()?;
+            if !said_bye.contains(&held.instance) {
                 return None;
             }
             st.screen.as_ref().and_then(|s| s.snapshot()).map(|b| (t.addr.clone(), b))
@@ -342,16 +432,11 @@ pub async fn handover(core: &Arc<Core>) {
     let d2 = dir.clone();
     let _ = tokio::task::spawn_blocking(move || {
         for (a, b) in snaps {
-            let _ = std::fs::write(d2.join(format!("{a}.snap")), b);
+            let _ = store::write_atomic(&d2.join(format!("{a}.snap")), &b);
         }
     })
     .await;
     save_now(core);
-    let holders: Vec<_> = core.holders.lock().unwrap().clone();
-    let byes: Vec<_> = holders.iter().map(|h| h.goodbye("handover", Duration::from_secs(2))).collect();
-    for b in byes {
-        b.await;
-    }
     core.shutdown.notify_one();
 }
 

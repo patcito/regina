@@ -257,10 +257,20 @@ async fn plain(core: Arc<Core>, conn: Arc<Conn>, mut read: BoxRead, mut write: B
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = vec![0u8; 64 * 1024];
     let mut eof = false;
+    // Bytes of `buf` already known to hold no newline (each byte is scanned once).
+    let mut scanned = 0usize;
+    // Bytes of `buf` already checked for `$/cancelRequest` lines.
+    let mut cancel_scanned = 0usize;
     loop {
         // Every whole line in the buffer.
-        while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+        loop {
+            let Some(nl) = buf[scanned..].iter().position(|b| *b == b'\n').map(|p| scanned + p) else {
+                scanned = buf.len();
+                break;
+            };
             let line: Vec<u8> = buf.drain(..=nl).collect();
+            scanned = 0;
+            cancel_scanned = cancel_scanned.saturating_sub(line.len());
             let line = trim_line(&line);
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -299,7 +309,15 @@ async fn plain(core: Arc<Core>, conn: Arc<Conn>, mut read: BoxRead, mut write: B
                                     Ok(0) | Err(_) => eof = true,
                                     Ok(n) => {
                                         buf.extend_from_slice(&chunk[..n]);
-                                        cancel_lines(&conn, &buf);
+                                        if buf.len() > MAX_LINE {
+                                            // A line past the bound: the call still answers, then the connection ends.
+                                            eof = true;
+                                            buf.clear();
+                                            scanned = 0;
+                                            cancel_scanned = 0;
+                                        } else {
+                                            cancel_scanned = cancel_lines(&conn, &buf, cancel_scanned);
+                                        }
                                     }
                                 }
                             }
@@ -337,21 +355,35 @@ async fn plain(core: Arc<Core>, conn: Arc<Conn>, mut read: BoxRead, mut write: B
             Ok(0) | Err(_) => eof = true,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
+        if buf.len() > MAX_LINE && !buf[scanned..].contains(&b'\n') {
+            // One line longer than any message the API takes: refuse it and hang up.
+            let _ = write_line(&mut write, &rpc::reply_err(&Value::Null, &RpcError::new("invalid_request", "line too long"))).await;
+            return;
+        }
         if conn.closed.load(Ordering::Relaxed) {
             return;
         }
     }
 }
 
-/// `$/cancelRequest` lines that arrived while a plain call runs.
-fn cancel_lines(conn: &Conn, buf: &[u8]) {
-    for line in buf.split(|b| *b == b'\n') {
+/// The longest plain-mode line (one JSON-RPC message), as large as a frame payload.
+pub const MAX_LINE: usize = frame::MAX_PAYLOAD;
+
+/// `$/cancelRequest` lines that arrived while a plain call runs. Whole lines
+/// from `from` on are checked; returns where the unchecked rest starts, so
+/// every byte is looked at once however the bytes arrive.
+fn cancel_lines(conn: &Conn, buf: &[u8], from: usize) -> usize {
+    let mut at = from.min(buf.len());
+    while let Some(p) = buf[at..].iter().position(|b| *b == b'\n') {
+        let line = &buf[at..at + p];
         if let Incoming::Call { method, params, .. } = rpc::classify(line)
             && method == "$/cancelRequest"
         {
             api::cancel(conn, &params["id"]);
         }
+        at += p + 1;
     }
+    at
 }
 
 fn trim_line(l: &[u8]) -> &[u8] {

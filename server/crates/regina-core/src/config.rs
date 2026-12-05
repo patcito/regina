@@ -40,8 +40,11 @@ pub struct Config {
     pub quic_listen: Option<String>,
     pub tcp_listen: Option<String>,
     pub quic_auth_token: Option<String>,
-    /// Raw entries (validated when listeners start, D8).
-    pub quic_clients: Vec<(String, String, bool)>,
+    /// Raw entries `(name, token_sha256, read_only)`, validated when the
+    /// listeners start (D8). An entry of the wrong shape is kept as `Err(why)`
+    /// so it alone is left out (with its index in the log line), instead of
+    /// breaking the whole file and with it every listener.
+    pub quic_clients: Vec<Result<(String, String, bool), String>>,
     pub login_records: String,
     pub resume_rules: Vec<ResumeRule>,
 }
@@ -212,15 +215,7 @@ impl Config {
         if let Some(v) = table.get("quic_clients") {
             let list = v.as_array().ok_or_else(|| bad("[[quic_clients]]"))?;
             for e in list {
-                let t = e.as_table().ok_or_else(|| bad("[[quic_clients]]"))?;
-                let name = t.get("name").and_then(Value::as_str).ok_or_else(|| bad("[[quic_clients]]"))?;
-                let digest = t.get("token_sha256").and_then(Value::as_str).ok_or_else(|| bad("[[quic_clients]]"))?;
-                let ro = match t.get("read_only") {
-                    None => false,
-                    Some(Value::Boolean(b)) => *b,
-                    Some(_) => return Err(bad("[[quic_clients]]")),
-                };
-                c.quic_clients.push((name.to_string(), digest.to_string(), ro));
+                c.quic_clients.push(quic_client_entry(e));
             }
         }
         if let Some(v) = str_of("login_records")? {
@@ -290,6 +285,19 @@ impl Config {
     }
 }
 
+/// One `[[quic_clients]]` entry, or why it has the wrong shape.
+fn quic_client_entry(e: &Value) -> Result<(String, String, bool), String> {
+    let t = e.as_table().ok_or("is not a table")?;
+    let name = t.get("name").ok_or("has no name")?.as_str().ok_or("has a name that is not a string")?;
+    let digest = t.get("token_sha256").ok_or("has no token_sha256")?.as_str().ok_or("has a token_sha256 that is not a string")?;
+    let ro = match t.get("read_only") {
+        None => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(_) => return Err("has a read_only that is not true or false".into()),
+    };
+    Ok((name.to_string(), digest.to_string(), ro))
+}
+
 /// The config, and the error that broke it (then the defaults are in use).
 pub fn load_lenient(path: &Path) -> (Config, Option<RpcError>) {
     match Config::load(path) {
@@ -309,13 +317,29 @@ mod tests {
         assert_eq!(c.shell, Some(vec!["zsh".into()]));
         assert_eq!(c.headless, (80, 24));
         assert_eq!(c.wait_timeout_ms, 2500);
-        assert_eq!(c.quic_clients, vec![("a".into(), "x".into(), false)]);
+        assert_eq!(c.quic_clients, vec![Ok(("a".into(), "x".into(), false))]);
         let e = Config::parse("this is = = not toml [", p).unwrap_err();
         assert_eq!(e.kind, "config");
         assert!(e.message.starts_with("/c/config.toml: invalid configuration at line 1, column "), "{}", e.message);
         let e = Config::parse("a = 1\nnotes = \"yes\"\n", p).unwrap_err();
         assert!(e.message.contains("line 2"), "{}", e.message);
-        assert!(Config::parse("[[quic_clients]]\nname = \"a\"\n", p).is_err(), "token_sha256 is required");
+        // One entry of the wrong shape is left out on its own; the file and
+        // the other entries stay good.
+        let c = Config::parse(
+            "quic_auth_token = \"t\"\n[[quic_clients]]\nname = \"a\"\n[[quic_clients]]\nname = \"b\"\ntoken_sha256 = \"y\"\n[[quic_clients]]\nname = \"c\"\ntoken_sha256 = \"z\"\nread_only = \"yes\"\n",
+            p,
+        )
+        .unwrap();
+        assert_eq!(c.quic_auth_token.as_deref(), Some("t"));
+        assert_eq!(
+            c.quic_clients,
+            vec![
+                Err("has no token_sha256".into()),
+                Ok(("b".into(), "y".into(), false)),
+                Err("has a read_only that is not true or false".into())
+            ]
+        );
+        assert!(Config::parse("quic_clients = 3\n", p).is_err(), "a quic_clients that is not an array still breaks the file");
         assert!(Config::parse("unknown_key = [1, 2]\n", p).is_ok());
     }
 

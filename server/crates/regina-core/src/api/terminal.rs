@@ -212,7 +212,7 @@ pub async fn run(ctx: &Ctx, p: &Value) -> RpcResult {
             if c == 0 || r == 0 || c > 65535 || r > 65535 {
                 return Err(RpcError::invalid("size needs cols and rows of at least 1"));
             }
-            (c as u16, r as u16)
+            crate::term::clamp_size(c as u16, r as u16)
         }
         None => core.config.headless,
     };
@@ -279,12 +279,24 @@ pub async fn run(ctx: &Ctx, p: &Value) -> RpcResult {
         Some(core.find(par)?.addr.clone())
     } else {
         match (ctx.peer(), str_param(p, "caller")?) {
-            // A terminal on the core that dialed in: `<peer>/tN` (M6).
-            (Some(peer), Some(c)) if !c.starts_with("ppid:") => Some(format!("{peer}/{c}")),
+            // A terminal on the core that dialed in: `<peer>/tN` (M6). The
+            // dialer names it `<its core id>/tN` (0.1.39 and 0.1.40 alike);
+            // a bare `tN` is taken too.
+            (Some(peer), Some(c)) if !c.starts_with("ppid:") => {
+                let dialer = ctx.conn.info.lock().unwrap().core.clone().map(|c| c.0).unwrap_or_default();
+                let c = c.strip_prefix(dialer.as_str()).and_then(|r| r.strip_prefix('/')).filter(|_| !dialer.is_empty()).unwrap_or(c);
+                Some(format!("{peer}/{c}"))
+            }
             _ => caller.as_ref().map(|c| c.addr.clone()),
         }
     };
     let keep = bool_param(p, "keep")?;
+    // H9: this session's state is being replaced by an import; a terminal
+    // started now would be lost with it. Checked with no await before the
+    // terminal is registered, so `server.restart {for_import}` sees it or it sees that.
+    if core.importing.load(std::sync::atomic::Ordering::Relaxed) || crate::previous::import_running(&core.paths.state) {
+        return Err(RpcError::unavailable("a previous server's state is being imported into this session").hint("try again once the import is done"));
+    }
     let num = core.alloc_id()?;
     let addr = ids::address(u64::from(num));
     let peer = ctx.peer();
@@ -679,7 +691,8 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
     let observe = bool_param(p, "observe")? || ctx.conn.read_only;
     let deferred = bool_param(p, "deferred_history")?;
     let resumed = bool_param(p, "resumed")?;
-    let history = u64_param(p, "history")?.unwrap_or(0) as usize;
+    let history = u64_param(p, "history")?.unwrap_or(0).min(crate::term::MAX_HISTORY as u64) as usize;
+    let (cols, rows) = crate::term::clamp_size(cols as u16, rows as u16);
     let mixed = ctx.conn.info.lock().unwrap().mixed_input;
     {
         let st = t.lock();
@@ -700,7 +713,7 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
         mixed,
         relay: None,
     };
-    let v = Viewer::new(&ctx.conn, ch, &t, (cols as u16, rows as u16), opts);
+    let v = Viewer::new(&ctx.conn, ch, &t, (cols, rows), opts);
     if let Some(d) = p.get("display").filter(|d| d.is_object()) {
         v.merge_display(d);
     }

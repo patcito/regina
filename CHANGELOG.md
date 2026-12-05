@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
+### New
+- **Import your previous server's state in one step.** 0.1.40 keeps its state in new folders and starts empty. `rgn migrate --auto` finds your previous server's state directory and imports it: its running programs are handed over and keep running with their screens, and its terminals, the apps' spaces and tabs, machines, identity, certificate and config come along, so paired phones keep working. The apps show an **Import previous server state** button when the core finds one, and `rgn server status` mentions it. `rgn migrate --from <dir>` still names a directory. Machines added with `--via` and the saved restart environment are not imported, and every file must be yours and not writable by others.
+- **Machines still on 0.1.39 stay reachable.** When a machine has no `regina-core`, the core and the apps fall back to its `rgn`.
+- **An import that fails says so.** If importing the previous server's state fails, `rgn server status` shows why (`import_error`) and the apps show the reason with a **Try the import again** button, instead of looking as if it worked. Pressing the button twice starts one import, and a folder that would fail is checked before any core is stopped. While an import replaces a session's state no terminal starts there, and a program the imported state does not know about is left running, never killed. `rgn migrate --auto` asks for `--force` when the session's own identity may already be in use (paired devices pin its certificate, or other cores know it).
+- **A child on a 0.1.39 machine tells its parent here when it finished.** The note a 0.1.39 machine sends is read and typed in as 0.1.40's own `<regina from="machine/tN">finished: …</regina>` line (only that: the program's last lines from the other machine are not typed), and work started on a 0.1.39 machine is linked to the terminal that started it.
+
 ### Changed
+- **Wrong tokens from one network no longer lock out the right one.** A source that presents 10 wrong tokens within a minute (an IPv4 address, or an IPv6 /64) gets one token check a second for 5 minutes instead of being refused: a device with the right token behind the same address still gets in, and its other connections are refused as busy before the handshake, which the apps retry with backoff (they no longer stop as if their own token were refused). Wrong tokens from any number of addresses can no longer fill the core's memory of them and keep new clients out. Under load, a QUIC client first proves its address (a Retry) before it counts against it.
 - **Third-party notices ship with the core.** The `regina-core` tarball and the Arch packages carry `THIRD-PARTY-NOTICES` beside `LICENSE`: libghostty-vt and the libraries inside it, musl, Lua, the Rust standard library and every Rust crate built into `regina-core`.
 
 ## [0.1.39] - 2026-12-04

@@ -58,7 +58,7 @@ Legend of names used below: `<state>` is the session state directory (P2),
 | P6 | Path length: if the client socket, or the holder base plus 9 bytes, exceeds the OS limit (Linux 107, macOS 103, Windows 256) every command fails with kind `usage`: `the socket path for session "S" is too long here (N bytes; this system allows M)`, hint `use a shorter REGINA_SESSION (or socket in the config)`. | MUST |
 | P7 | Directories the server creates (state dir, socket dir, every missing ancestor) get mode 0700. Existing directories are never re-moded. | MUST |
 | P8 | `<state>/core.lock`: opened without truncation, exclusive non-blocking `flock` held for the core's life. A `serve` that cannot take it exits 0 silently. If something already answers on the socket, `serve` fails "another core already listens at <path>". The winner truncates the file and writes the socket path's raw bytes, **no trailing newline**. Clients and the desktop app read it (trimmed) as "where the core listens". | MUST |
-| P9 | Socket mode: the Unix socket is created with the process umask inside the 0700 directory (legacy: `srwxr-xr-x`). Windows pipes: DACL `D:P(A;;GA;;;SY)(A;;GA;;;<user SID>)`, mandatory label ME (HI when elevated), remote clients rejected. | MUST (Windows ACL), MAY (Unix mode) |
+| P9 | Socket mode: the Unix socket is created inside the 0700 directory (legacy: umask, `srwxr-xr-x`); 0.1.40 sets the core's and the holders' sockets to 0600 and accepts only peers of the same uid (`SO_PEERCRED`, `getpeereid`). Windows pipes: DACL `D:P(A;;GA;;;SY)(A;;GA;;;<user SID>)`, mandatory label ME (HI when elevated), remote clients rejected. | MUST (Windows ACL), MAY (Unix mode) |
 
 ---
 
@@ -83,6 +83,8 @@ Legend of names used below: `<state>` is the session state directory (P2),
 - Plain-mode `machine.exec` and `terminal.send` are cancelled when the client
   closes its side; `terminal.put` finishes only once its reply cannot be
   delivered (so `printf … | rgn connect` still gets the path). MUST.
+- A plain-mode line longer than 16 MiB (the frame payload limit) is refused
+  with `invalid_request` "line too long" and the connection ends. MAY (bound).
 
 ### A2. Messages and errors
 
@@ -179,14 +181,15 @@ The 51 methods of 0.1.39 (full params/results in `fixtures/openrpc.json`):
 `file.edit`, `doc.get`, `doc.set`, `events.subscribe`, `machine.add`,
 `machine.list`, `machine.connect`, `machine.rename`, `machine.rm`,
 `forward.add`, `forward.list`, `forward.rm`, `tunnel.open`, `rpc.discover`.
-MUST [T: a1, a11, c9].
+MUST [T: a1, a11, c9]. 0.1.40 adds one: `server.import_previous` (H9).
 
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
-`machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`. The apps
+`machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from
+0.1.40 `server.status` / `server.import_previous` for the one-time import (H9). The apps
 never send FACTS, SCHED_FOCUS, PING, `display`, `caller` or `observe`; the
 server must not require them. MUST.
 
@@ -216,7 +219,7 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
 - **terminal.list** `{all?, labels?}` → `{terminals, hidden_finished, machines}`;
   machines' terminals included (3 s cap per machine, slow ones left out). MUST.
 - **terminal.get** → `Terminal` plus `viewers` (`ViewerView`: client, channel,
-  kind, mode `type|observe`, relay, size, owns_size, input, focused, since_ms).
+  kind, mode `attach|observe`, relay, size, owns_size, input, focused, since_ms).
   MUST [T: w4, d8].
 - **terminal.kill** → hangup, 500 ms, TERM, 500 ms, KILL, 2 s; each signal to the
   session leader's group and the foreground group. Returns the observed record
@@ -466,6 +469,11 @@ mode [Q-4].
   non-observe viewer the terminal takes the headless size (config `headless`,
   default 200x120). A size change (both values non-zero, different) resizes
   the PTY, emits a `size` event. MUST [T: w4, w15_last_active_viewer_owns_the_size].
+- Grid sizes from RESIZE, `terminal.attach` and `terminal.run` are clamped to
+  1024 columns by 512 rows, attach `history` to 100 000 lines, FACTS `cell`
+  to 1..1024 px (others ignored); out-of-range values are clamped, never
+  refused beyond the 1-65535 check above, so existing clients keep working.
+  MAY (the bounds).
 - FOCUS: 1 is activity; the server types `ESC[I` / `ESC[O` into the program only
   for a non-observer and only while the program enabled DEC mode 1004. Also
   sets scheduling priority. MUST [T: w13].
@@ -551,9 +559,12 @@ than 4096 lines or 1 Mi cells.
   more stream bytes than the credit allows (HISTORY may overdraw by one chunk,
   repaid from later credit) [T: w6_credit_window_bounds_unacknowledged_output].
   MUST.
-- A viewer that falls more than 4 MiB behind (unsent backlog) gets its backlog
-  dropped and a fresh repaint instead (starting with CAN; the last PTY_STATE and
-  RESIZE are kept). MUST (the apps rely on it when backgrounded).
+- A viewer that falls more than 4 MiB behind (unsent DATA backlog) gets its
+  unsent output DATA dropped and a fresh repaint instead (starting with CAN).
+  Only output is dropped: the newest PTY_STATE and RESIZE, READY, unsent
+  HISTORY chunks, HISTORY_END and CLOSE are kept in order, so a deferred
+  history stream always completes. MUST (the apps rely on it when
+  backgrounded).
 - A stalled stream never blocks channel 0 or other streams. MUST.
 - The apps return credit per DATA payload length, and for HISTORY the payload
   length plus 6. A server must accept credit beyond what it sent (credit is a
@@ -629,6 +640,29 @@ use 3 s keep-alive and 12 s idle), datagram receive buffer 64 KiB. Stream
 priorities: control stream 10, focused channel 5, background 0. MUST (MTU 1200,
 datagrams on), SHOULD (timers).
 
+Server limits (SHOULD; clients never reach them): a client may open one
+bidirectional stream (stream 0) and no unidirectional stream; stream receive
+window 4 MiB; connection receive window 64 KiB until the token checks out,
+then 6 MiB. A **source** is an IPv4 address, or the /64 of an IPv6 address
+(IPv4-mapped IPv6 is the IPv4 address). At most 128 connections per transport
+may be handshaking or authenticating at once (16 per source); when all are
+taken, the oldest that has had 250 ms gives way (from the source holding the
+most). What cannot be admitted is refused as **busy** (D4) before any crypto.
+A QUIC source address counts only once it is proven: below 32 pending
+connections an unproven one shares one bucket (no per-source cap); from 32 on,
+or when it claims a throttled source, it gets a stateless Retry first and
+counts once it comes back with the Retry token. A source that presents 10
+wrong tokens (bad preamble, bad length, unknown token, datagram before auth)
+within 60 s is **throttled** for 5 min: one of its connections per second
+still has its token checked (the right token gets in: another device behind
+the same address is not locked out, and authenticated connections never count
+as failures), its other connections are refused as busy, and a wrong token
+checked is still `unauthorized`. The core remembers failures of at most 16384
+sources and throttles at most 4096: the oldest record gives way, so wrong
+tokens from any number of addresses never refuse a source the core has not
+seen. A failed `accept` (out of descriptors) is retried after 100 ms, not in a
+busy loop.
+
 ### D4. Authentication preamble
 
 - Client opens one bidirectional stream (QUIC) or completes TLS (TCP), then
@@ -647,6 +681,18 @@ datagrams on), SHOULD (timers).
     `unauthorized`) [T: d3_quic_datagram_before_auth_closes];
   - TCP: shut the TLS stream before any reply (the client sees EOF)
     [T: d5_tcp_framed_route_ping_and_refusal].
+- Busy (D3: too many connections authenticating, or a throttled source whose
+  check is not due), before anything else (MUST, so clients can tell it from
+  a refused token):
+  - QUIC: the Initial is answered with transport error CONNECTION_REFUSED
+    (0x2), no handshake, no application close;
+  - TCP: the connection is closed before the TLS handshake.
+  Clients retry it with backoff; a busy refusal is never "this device's token
+  was refused". 0.1.39 apps already do (checked black-box against the 0.1.39
+  release's client: the QUIC refusal is a failed handshake, which it retries;
+  only a close with reason `unauthorized` after the handshake stops it).
+  [T: r2_wrong_tokens_slow_an_address_down_but_the_right_token_gets_in,
+  r3_one_wrong_token_from_each_of_many_addresses_locks_nobody_out]
 - Tokens are never logged. MUST.
 
 ### D5. After authentication
@@ -693,8 +739,10 @@ datagrams on), SHOULD (timers).
 - Config array of tables `{name, token_sha256, read_only?}`; `token_sha256` is
   the SHA-256 of the raw token (64 hex, `sha256:` prefix and colons allowed,
   case-insensitive). Entries with an empty name, a repeated name, a bad digest
-  or a repeated digest are left out with core.log
-  `core: quic_clients[i] <why>: left out`. MUST.
+  or a repeated digest, and entries of the wrong shape (no `name` or
+  `token_sha256`, a value of the wrong type), are left out with core.log
+  `core: quic_clients[i] <why>: left out`; the other entries and the shared
+  token still work. MUST.
 - If config.toml is owned by another uid or is writable by group/others
   (`mode & 0o022`), all `quic_clients` are ignored (shared token unaffected):
   `core: ignoring quic_clients: config.toml is writable by others (mode 6xx)` /
@@ -952,6 +1000,10 @@ program gets two answers). Answers:
   name the command to resume a kept terminal (`argv` base64 list, `cwd`).
   Never shown in any reply; passes through to viewers unchanged.
   `scripts/agent-resume` (Claude Code / Codex hooks) emits them. MUST [Q-5].
+  The MAC stays SHA-256 over body and token (not HMAC): it is the Program
+  Resume Protocol other terminals and the shell hook speak, a token-suffixed
+  SHA-256 is not open to length extension, and the record is also bound to
+  a live descendant process of the same user within 60 s. Accepted.
 
 ### T9. Agent typing gates
 
@@ -988,8 +1040,11 @@ wiped at start). MAY: any memory-saving scheme; must be invisible to clients.
   `sh -c '<CMD> "$1"' sh '<remote line>'`; Windows CMD split
   CommandLineToArgvW-style plus the line as one argument. MUST.
 - Remote line, byte-exact (MUST; the apps use the same for their SSH fallback):
-  `sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x "$p" ] || { echo "regina-core is not installed here" >&2; exit 127; }; [REGINA_SESSION=<s> ]exec "$p" connect'`
-  and on Windows targets
+  `sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x "$p" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x "$p" ] || { echo "regina-core is not installed here" >&2; exit 127; }; [REGINA_SESSION=<s> ]exec "$p" connect'`
+  When no `regina-core` is found the line tries `rgn` (on PATH, then in
+  `~/.local/bin`), so a machine still on the previous release answers through
+  its `rgn` link.
+  On Windows targets
   `cmd /d /c "if exist .\AppData\Local\Programs\regina-core\regina-core.exe (.\AppData\Local\Programs\regina-core\regina-core.exe connect[ --session <s>]) else (echo regina-core is not installed here 1>&2 & exit /b 127)"`.
 - The dialer writes `{"jsonrpc":"2.0","id":1,"method":"hello","params":{"generation":1,"framed":true,"core":{"id","name"},"calls_you":"<its name for the remote>","features":[its feature list]}}`
   and takes the first stdout line that is JSON with `"id":1` (skipping banner
@@ -1001,6 +1056,13 @@ wiped at start). MAY: any memory-saving scheme; must be invisible to clients.
   from its hello on first connect, never updated) and the local config has a
   valid `quic_auth_token`, the dialer tries QUIC (D2-D4, hello with `core`,
   stream-only) and falls back to ssh/via silently. MUST.
+  Accepted risk: the dialer presents its **own** `quic_auth_token` to the
+  address the remote advertised, so a remote core (or whoever holds that
+  address and the pinned certificate's key) learns the dialer's shared token.
+  The certificate pin limits this to the machine first reached over ssh/via;
+  setups that do not trust their machines that much use `quic_clients` named
+  keys on the dialer instead of a shared token, or leave the remote without
+  `quic_listen`.
 - The remote `core.id` must equal the saved `id` (else "a different core answers
   there (<id>)"). `version` is refreshed on change. MUST.
 
@@ -1077,6 +1139,29 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
   dialer are `{"method":"notes","params":{"parent":"tN","text":…}}`; parent
   finished → `{"method":"$/orphaned","params":{"parent":"<dialer id>/tN"}}`
   (accepted only from a peer; kills `die_with_parent` children). MUST.
+- Both come from another core, so both are checked (0.1.40): `notes` needs a
+  parent with `afar` naming that core, is dropped when config `notes` is off,
+  and carries only `<regina from="name/tN">finished: exited N | ended by
+  signal N | reason</regina>` (rebuilt locally with the peer's name; anything
+  else is `invalid_params`). `$/orphaned` reaches only children whose parent
+  is one of that peer's own terminals (`<peer name>/tN`). MUST.
+- A 0.1.39 machine sends its own notes instead: one or more joined by `\n`,
+  each `<hc>name/tN[ label] exited (exit N | signal N | reason). [Last
+  lines:\n…\n]Read: rgn read name/tN</hc>`, or a blocked or error note
+  (`… See: rgn read …`). Each exit note becomes the sentence above, rebuilt
+  from its checked parts (`tN`, how it ended; at most 64 per call); its label
+  and the program's last lines are never typed, and blocked and error notes
+  are dropped. The same checks apply (parent with `afar`, `notes` on). The
+  parse does bounded work whatever the text: an address is looked for in the
+  256 bytes after `<hc>`, a note's end in the 64 KiB after it (0.1.39 sends at
+  most 20 last lines of 300 characters), and at most 256 openings are tried
+  per call. MUST
+  [T: m4_a_previous_release_machine_tells_a_parent_here_its_child_finished,
+  with `REGINA_PREVIOUS_BIN`].
+- The dialer sends a local `caller` as `<its core id>/tN` (as 0.1.39 does: a
+  0.1.39 machine takes a bare `tN` for one of its own terminals); the far core
+  strips that prefix (a bare `tN` is accepted too) and names the parent
+  `<peer name>/tN`. MUST.
 
 ### M7. Relayed attach
 
@@ -1283,7 +1368,7 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `machine_timeout` | seconds | 30 | call and line-silence timeout for machines | MUST |
 | `quic_listen`, `tcp_listen` | `"IP:port"` | none | D1; read at start | MUST |
 | `quic_auth_token` | string | none | D4; also the token this core presents when dialing a machine's QUIC address and the one `rgn pair` embeds | MUST |
-| `quic_clients` | array of `{name, token_sha256, read_only?}` | [] | D8; `name` and `token_sha256` required (missing one breaks the file) | MUST |
+| `quic_clients` | array of `{name, token_sha256, read_only?}` | [] | D8; `name` and `token_sha256` required: an entry missing one, or with a value of the wrong type, is left out on its own (D8 log line), the rest of the file stays valid; a `quic_clients` that is not an array breaks the file | MUST |
 | `login_records` | `remote`\|`all`\|`off` | `remote` | T4 | MUST |
 | `resume_rules` | array of `{program?, path?, cwd_prefix?, args_contains?, allow?, command?}` | [] | T5 | MUST |
 | `kitty_file_rewrite_roots` | string[] | [] | parsed, no effect in 0.1.39 | MAY |
@@ -1628,8 +1713,9 @@ reattach after a line loss (M7), `server.restart --fresh`.
 
 - **Q-1 Upgrade in place.** Adopt the previous release's holders so running
   programs survive the first switch, accepting `screen:"inexact"` once where a
-  saved screen does not decode. Done by `rgn migrate --from <dir>` (H9); the
-  server itself never looks for a previous install's paths.
+  saved screen does not decode. Done by `rgn migrate --auto` or
+  `rgn migrate --from <dir>` (H9). The server finds a previous install's
+  state folder by its layout only (never by a product name) and only offers it.
 - **Q-2 Downgrade.** Not required. The new server still writes every field the
   previous release's files had, but nothing tests a downgrade.
 - **Q-3 Corrupt state.** A corrupt state file is renamed `<name>.bad`, logged,
@@ -1654,17 +1740,105 @@ reattach after a line loss (M7), `server.restart --fresh`.
 
 ### H9. Migrating from a previous install
 
-`rgn migrate --from <dir>` takes a previous server's state directory. It reads
-`<dir>/core.lock` (that server's socket path), asks that server for a planned
-handover (`server.restart`) and waits for it to stop answering, copies
-`core.json`, `terminals.json`, `docs.json`, `machines.json`, `peers.json`,
-`quic-cert.der`, `quic-key.der`, `restart-env.json` and `screens/` into the new
-state directory (refused when one exists already, unless `--force`), writes
-`<state>/adopt.json` `{"holders": [socket paths beside the old socket]}`, and
-starts the new core at once. The core reads and deletes `adopt.json` at start
-and adopts those holders with the H2 protocol, within their 3 s grace.
-Installers pass the path in (for example from an environment variable); no
-previous product name is written in this repository.
+`rgn migrate --from <dir>` takes a previous server's state directory;
+`rgn migrate --auto` finds it. `--auto` looks in this user's state homes
+(`$XDG_STATE_HOME`, `~/.local/state`) for `<folder>/<session>` with the
+layout of a core's state folder: a `core.json` whose `id` is 32 lowercase hex,
+and a `terminals.json` registry or a `core.lock` (this server's own
+`regina-core` folder is skipped). None found: `not_found`; more than one:
+`usage`, listing them (pick one with `--from`). `--check` prints
+`{"previous_state": PreviousState|null}` and changes nothing.
+
+Every file read from that folder must be a regular file (opened with
+`O_NOFOLLOW`, never a FIFO or device), owned by this user and not writable by
+group or others, within a size cap (64 KiB for `core.json`, the certificate,
+the key and `core.lock`, 64 MiB for the registry, documents, machines, peers
+and each screen); the folder itself the same (a real folder, this user's).
+The import:
+
+1. A core of this session that has live terminals is never replaced. One that
+   never had a terminal (a fresh install whose core already started) is
+   replaced without `--force`; any other state needs `--force`. While the
+   import runs, `<state>/importing.pid` holds the importer's pid and a core
+   that starts there exits at once (`a previous server's state is being
+   imported here`).
+2. The previous core (the socket in its `core.lock`, when it is a socket of
+   this user whose peer runs as this user, SO_PEERCRED) is asked for a planned
+   handover (`server.restart`); the import waits until its socket stops
+   answering and its `core.lock` flock is released (its screens are saved).
+3. Copied: `core.json`, `quic-cert.der`, `quic-key.der` (paired apps keep
+   their pin and core id), `terminals.json`, `docs.json`, `peers.json` (names
+   checked), `machines.json` (a machine with an invalid name or a target that
+   is not a plain ssh host is left out; a `via` machine is always left out:
+   its command line would run here; a QUIC address without a valid pin loses
+   both) and `screens/*.snap`. `restart-env.json` is never imported (the new
+   core takes the environment of the shell that runs the import).
+4. The app keys the current apps renamed are rewritten by shape: the layout
+   document `<prefix>-app` becomes `regina-app`, terminal labels
+   `<prefix>.space` / `<prefix>.tab` become `regina.space` / `regina.tab`
+   (never over an existing key). The prefix is the previous folder's name
+   without `-core`, else the one `*-app` document that is not `regina-app`,
+   else the one label prefix seen.
+5. The previous core's `config.toml` (`<config home>/<folder>/config.toml`,
+   same checks, and it must parse) is copied when this computer has none, so
+   the direct listener, `quic_auth_token` and `quic_clients` keep paired
+   phones working; an existing one is kept and the report says so. The
+   previous app's folder (`<config home>/<prefix>-app`) gives its files to
+   `<config home>/regina-app` where that has none yet (not with
+   `REGINA_APP_HOME`).
+6. `<state>/adopt.json` `{"holders": [socket paths beside the old socket]}` and
+   `<state>/imported.json` `{"from", "ms"}` are written, and a core starts at
+   once. The output is the `server.status` result plus `migrated` `{from,
+   holders, screens, layout_renamed, labels_renamed, config:
+   copied|kept|skipped|none, app_files, left_out: [reasons]}`.
+
+The core reads and deletes `adopt.json` at start and adopts those holders with
+the H2 protocol, within their 3 s grace; an entry that is not an absolute path
+to a socket owned by this user is logged (`adopt.json: not adopting …`) and
+skipped, and every holder it connects to must run as this user (SO_PEERCRED).
+
+The core itself never imports. When its registry is empty, no
+`imported.json` exists and exactly one previous state folder is found, it logs
+`a previous server's state is at <dir> …` once at start and `server.status`
+carries `previous_state` `{path, terminals, live, command: "rgn migrate
+--auto"}` (absent otherwise; it goes once the core has a terminal). The scan
+runs before the core accepts its first client, so the first `server.status`
+already carries it (apps ask once per connection) [T: h9f].
+`server.import_previous {}` (additive) starts `rgn migrate --from <that dir>
+--force` beside the core and answers `{"importing": true, "from"}`: the core
+hands over to the one that starts on the imported state. It refuses
+`not_found` when nothing is offered and `refused` when the core has terminals.
+One import at a time: while one runs (this core's, or an `rgn migrate` holding
+`importing.pid`), another call answers the same `{"importing": true, "from"}`
+and starts nothing [T: h9g]. `importing.pid` is created only when absent
+(atomically, with its content: a hard link, which fails like `O_EXCL`); a
+second `rgn migrate` fails `busy` and records nothing.
+
+Failure (0.1.40, additive): every failure of an import once it started
+(after `importing.pid`; for `server.import_previous` also one before, such as
+a folder that changed since it was offered) is written to
+`<state>/import-error.json` `{kind, message, hint, from, ms}` and
+`server.status` carries it as `import_error` until an import starts again or
+one succeeds; `server.status.importing` `{from}` says one this core started
+still runs. The folder is read and checked before any core is asked to hand
+over, so a folder that would fail leaves the asking core up. The apps show
+the reason with a button that tries again, and ask `server.status` every 2 s
+while an import they started runs [T: h9h].
+
+Replacing this session's state (0.1.40): `rgn migrate` asks this session's
+core `server.restart {"for_import": true}` (additive): the core refuses
+`refused` when it has live terminals, else from that answer on starts no
+terminal (`terminal.run` answers `unavailable` "a previous server's state is
+being imported into this session", as it does while `importing.pid` names a
+live importer), checked and promised in one step [T: h9i]. On the first start
+on an imported state (`adopt.json` present), a program a holder runs that the
+imported registry does not list is logged (`… does not list: left running`)
+and left running, never killed or released [T: h9j]; its id is never given
+to a new terminal (a holder answers a SPAWN of an id it holds with the
+program it runs) [T: h9l]. Without `--force`,
+`--auto` replaces a session only when nothing can depend on its identity: no
+terminals, no earlier import, no `quic-cert.der` (paired devices pin it), no
+`peers.json` or `machines.json`; otherwise `usage` naming which [T: h9k].
 
 ## 18. Conformance suite map
 
@@ -1683,12 +1857,17 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 | `tests/cli.rs` | B, C, P, R | 14 |
 | `tests/api.rs` | A, E, S7 | 15 |
 | `tests/framed.rs` | W | 18 |
-| `tests/direct.rs` | D | 12 |
-| `tests/machines.rs` | M | 3 |
+| `tests/direct.rs` | D | 13 |
+| `tests/machines.rs` | M (the 0.1.39 notes test needs `REGINA_PREVIOUS_BIN`) | 4 |
 | `tests/state.rs` | S, H | 8 |
+| `tests/regress.rs` | review regressions: hostile input, handover, peers, sockets, files | 7 |
+| `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token throttling, many-address floods | 3 |
+| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 12 |
 | `tests/perf.rs` | ARCH §2 (ignored by default; prints numbers) | 1 |
 
 Golden fixtures: `REGINA_CAPTURE=1 run.sh` rewrites them from the legacy binary
 (do not run it against the new binary). `fixtures/openrpc.json` is the 0.1.39
 API baseline (`rpc.discover`); `fixtures/state/` a legacy state directory;
-`fixtures/wire/*.json` shapes with normalized examples; `*.hex` exact frames.
+`fixtures/wire/*.json` shapes with normalized examples; `*.hex` exact frames;
+`fixtures/previous/` a state folder written by the 0.1.39 release (the
+previous app's prefix replaced by `prev`; `machines.json` written by hand).

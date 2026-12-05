@@ -138,7 +138,7 @@ pub struct Dial {
 pub fn remote_line(session: Option<&str>) -> String {
     let s = session.map(|s| format!("REGINA_SESSION={s} ")).unwrap_or_default();
     format!(
-        "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || {{ echo \"regina-core is not installed here\" >&2; exit 127; }}; {s}exec \"$p\" connect'"
+        "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x \"$p\" ] || {{ echo \"regina-core is not installed here\" >&2; exit 127; }}; {s}exec \"$p\" connect'"
     )
 }
 
@@ -264,15 +264,22 @@ pub async fn handshake(core: &Arc<crate::core::Core>, name: &str, mut read: BoxR
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // Bytes of `buf` known to hold no newline: each byte is scanned once.
+    let mut scanned = 0usize;
     let reply = loop {
-        if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+        if let Some(nl) = buf[scanned..].iter().position(|b| *b == b'\n').map(|p| scanned + p) {
             let line: Vec<u8> = buf.drain(..=nl).collect();
+            scanned = 0;
             if let Ok(v) = serde_json::from_slice::<Value>(&line)
                 && v["id"] == json!(1)
             {
                 break v;
             }
             continue;
+        }
+        scanned = buf.len();
+        if buf.len() > crate::conn::MAX_LINE {
+            return Err(RpcError::new("dial", format!("{name} sent a line longer than {} bytes before its hello reply", crate::conn::MAX_LINE)));
         }
         match tokio::time::timeout_at(deadline, read.read(&mut chunk)).await {
             Ok(Ok(0)) | Ok(Err(_)) => return Err(RpcError::new("dial", "closed")),
@@ -432,9 +439,44 @@ mod tests {
     fn remote_line_is_exact() {
         assert_eq!(
             remote_line(Some("m2")),
-            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; REGINA_SESSION=m2 exec \"$p\" connect'"
+            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; REGINA_SESSION=m2 exec \"$p\" connect'"
         );
         assert!(remote_line(None).contains("; exec \"$p\" connect'"));
+    }
+
+    /// A machine still on the previous release has `rgn` (no `regina-core`):
+    /// the line finds it, on PATH or in ~/.local/bin, after `regina-core`.
+    #[cfg(unix)]
+    #[test]
+    fn remote_line_falls_back_to_rgn() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rgn-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (bin, local) = (root.join("bin"), root.join("home/.local/bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let script = |p: std::path::PathBuf, word: &str| {
+            std::fs::write(&p, format!("#!/bin/sh\necho {word} \"$1\"\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = || {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &remote_line(None)])
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", root.join("home"))
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert_eq!(run().0, Some(127), "nothing installed");
+        script(local.join("rgn"), "local-rgn");
+        assert_eq!(run(), (Some(0), "local-rgn connect".into()));
+        script(bin.join("rgn"), "path-rgn");
+        assert_eq!(run(), (Some(0), "path-rgn connect".into()));
+        script(local.join("regina-core"), "local-core");
+        assert_eq!(run(), (Some(0), "local-core connect".into()), "regina-core first");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

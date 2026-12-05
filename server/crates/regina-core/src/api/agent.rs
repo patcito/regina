@@ -520,24 +520,51 @@ pub fn parent_waits(_core: &Core, _t: &Term) -> bool {
 
 /// Calls a core that dialed in makes back (M6): notes and orphaned children.
 pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
-    let Some(_peer) = ctx.peer() else {
+    let Some(peer) = ctx.peer() else {
         return Err(regina_proto::rpc::unknown_method(method));
     };
     match method {
         "notes" => {
+            // Text typed into a local program: only for a terminal that
+            // started work on that core (afar), only when notes are on, and
+            // only the one fixed sentence, rebuilt here from its parts.
             let parent = need_str(p, "parent")?;
-            let text = need_str(p, "text")?.to_string();
             let t = ctx.core.find(parent)?;
+            let peer_id = ctx.conn.info.lock().unwrap().core.clone().map(|c| c.0).unwrap_or_default();
+            if peer_id.is_empty() || !t.lock().rec.afar.contains(&peer_id) {
+                return Err(RpcError::new("denied", format!("{parent} did not start work on {peer}")));
+            }
+            if !ctx.core.config.notes {
+                return Ok(json!({}));
+            }
+            let text = need_str(p, "text")?;
+            // A 0.1.39 core sends its own older notes, several joined by
+            // newlines: each exit note among them is the same news.
+            let finished = match parse_finished_note(text) {
+                Some(one) => vec![one],
+                None => parse_previous_notes(text),
+            };
+            if finished.is_empty() {
+                return Err(RpcError::invalid("notes from another core carry only `<regina from=\"name/tN\">finished: …</regina>`"));
+            }
+            let texts: Vec<String> =
+                finished.into_iter().map(|(child, how)| format!("<regina from=\"{peer}/{child}\">finished: {how}</regina>")).collect();
             let core = ctx.core.clone();
             tokio::spawn(async move {
-                if gate(None, &core, &t).await.is_ok() {
-                    let _ = deliver(&t, &text).await;
+                for text in texts {
+                    if gate(None, &core, &t).await.is_ok() {
+                        let _ = deliver(&t, &text).await;
+                    }
                 }
             });
             Ok(json!({}))
         }
         _ => {
-            let parent = crate::machines::peer_parent(&ctx.core, ctx.peer().as_deref(), need_str(p, "parent")?);
+            let parent = crate::machines::peer_parent(&ctx.core, Some(&peer), need_str(p, "parent")?);
+            // Only children of that core's own terminals: never a local parent.
+            if !parent.strip_prefix(peer.as_str()).is_some_and(|r| r.starts_with('/')) {
+                return Err(RpcError::new("denied", format!("{parent} is not a terminal of {peer}")));
+            }
             let parent = parent.as_str();
             for c in ctx.core.terms() {
                 let dies = {
@@ -554,8 +581,190 @@ pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
     }
 }
 
+/// The one note another core may send (M6): `<regina from="name/tN">finished:
+/// exited N | ended by signal N | reason</regina>`. Returns (tN, how).
+pub fn parse_finished_note(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix("<regina from=\"")?;
+    let (who, rest) = rest.split_once("\">finished: ")?;
+    let how = rest.strip_suffix("</regina>")?;
+    let (_, child) = who.rsplit_once('/')?;
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
+    if !child.strip_prefix('t').is_some_and(|n| digits(n, 10)) {
+        return None;
+    }
+    let how_ok = match (how.strip_prefix("exited "), how.strip_prefix("ended by signal ")) {
+        (Some(c), _) => digits(c.strip_prefix('-').unwrap_or(c), 10),
+        (_, Some(s)) => digits(s, 3),
+        _ => !how.is_empty() && how.len() <= 32 && how.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+    };
+    how_ok.then(|| (child.to_string(), how.to_string()))
+}
+
+/// Notes taken from one call of a 0.1.39 core at most.
+const PREVIOUS_NOTES_MAX: usize = 64;
+/// Note openings tried in one call at most (including ones that are no note).
+const PREVIOUS_TRIES_MAX: usize = 4 * PREVIOUS_NOTES_MAX;
+/// The longest address looked for after an opening.
+const PREVIOUS_ADDR_MAX: usize = 256;
+/// The longest note looked through for its end (20 lines of 300 characters
+/// of up to 4 bytes, its label and address, with room to spare).
+const PREVIOUS_NOTE_MAX: usize = 64 * 1024;
+
+/// A 0.1.39 core's notes about children it ran for a parent here, one or
+/// several joined by newlines (M6):
+/// `<hc>name/tN[ label] exited (exit N | signal N | reason). [Last lines:\n…\n]Read: rgn read name/tN</hc>`.
+/// Each exit note becomes the one 0.1.40 sentence, rebuilt from its checked
+/// parts (child `tN`, how it ended); its label and the program's last lines
+/// (text from the other machine) are dropped, and so are its blocked and
+/// error notes (they say `See:`, not `Read:`), which 0.1.40 does not carry.
+///
+/// Bounded work whatever the text (it comes from another core, and this runs
+/// on the core's only thread): an address is looked for in its first
+/// [`PREVIOUS_ADDR_MAX`] bytes, a note's end in its first
+/// [`PREVIOUS_NOTE_MAX`] (0.1.39 keeps at most 20 last lines of 300
+/// characters), and at most [`PREVIOUS_TRIES_MAX`] openings are tried.
+pub fn parse_previous_notes(text: &str) -> Vec<(String, String)> {
+    const OPEN: &str = "<hc>";
+    // The longest prefix of `s` of at most `n` bytes.
+    fn head(s: &str, n: usize) -> &str {
+        let mut n = n.min(s.len());
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        &s[..n]
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    let mut tries = 0;
+    while out.len() < PREVIOUS_NOTES_MAX && tries < PREVIOUS_TRIES_MAX {
+        tries += 1;
+        let Some(at) = rest.find(OPEN) else { break };
+        rest = &rest[at + OPEN.len()..];
+        let Some(sp) = head(rest, PREVIOUS_ADDR_MAX).find(' ') else { continue };
+        let (addr, body) = (&rest[..sp], &rest[sp + 1..]);
+        let close = format!(": rgn read {addr}</hc>");
+        let Some(end) = head(body, PREVIOUS_NOTE_MAX).find(&close) else { continue };
+        let note = &body[..end];
+        rest = &body[end + close.len()..];
+        if let Some(one) = previous_exit_note(addr, note) {
+            out.push(one);
+        }
+    }
+    out
+}
+
+/// One 0.1.39 note's `[label ]exited (how). …Read`, for the child `addr`.
+fn previous_exit_note(addr: &str, note: &str) -> Option<(String, String)> {
+    let (_, child) = addr.rsplit_once('/')?;
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
+    if !child.strip_prefix('t').is_some_and(|n| digits(n, 10)) || !note.ends_with("Read") {
+        return None;
+    }
+    let (_, after) = note.split_once("exited (")?;
+    let (how, tail) = after.split_once(')')?;
+    if !tail.starts_with(". ") {
+        return None;
+    }
+    let how = match (how.strip_prefix("exit "), how.strip_prefix("signal ")) {
+        (Some(c), _) if digits(c.strip_prefix('-').unwrap_or(c), 10) => format!("exited {c}"),
+        (_, Some(s)) if digits(s, 3) => format!("ended by signal {s}"),
+        (None, None) if !how.is_empty() && how.len() <= 32 && how.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') => how.to_string(),
+        _ => return None,
+    };
+    Some((child.to_string(), how))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finished_notes_from_peers_take_one_shape() {
+        let p = super::parse_finished_note;
+        assert_eq!(p("<regina from=\"box/t3\">finished: exited 0</regina>"), Some(("t3".into(), "exited 0".into())));
+        assert_eq!(p("<regina from=\"box/t3\">finished: exited -1</regina>"), Some(("t3".into(), "exited -1".into())));
+        assert_eq!(p("<regina from=\"box/t12\">finished: ended by signal 9</regina>"), Some(("t12".into(), "ended by signal 9".into())));
+        assert_eq!(p("<regina from=\"box/t3\">finished: server_stop</regina>"), Some(("t3".into(), "server_stop".into())));
+        for bad in [
+            "rm -rf ~\r",
+            "<regina from=\"box/t3\">finished: exited 0</regina>\rrm -rf ~\r",
+            "<regina from=\"box/t3\">finished: exited 0; rm -rf ~</regina>",
+            "<regina from=\"box/t3\">finished: \x1b[201~</regina>",
+            "<regina from=\"box/x\">finished: exited 0</regina>",
+            "<regina from=\"box/t3\">finished: </regina>",
+            "<regina from=\"box/t3\">done: exited 0</regina>",
+        ] {
+            assert_eq!(p(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A note a 0.1.39 machine sent (captured black-box from the 0.1.39
+    /// release by conformance `m4`): `old/t1` ran `echo last-words; exit 3`.
+    const CAPTURED_0139: &str = "<hc>old/t1 exited (exit 3). Last lines:\nlast-words\nRead: rgn read old/t1</hc>";
+
+    #[test]
+    fn notes_from_a_previous_release_become_the_one_sentence() {
+        let p = super::parse_previous_notes;
+        assert_eq!(super::parse_finished_note(CAPTURED_0139), None, "not the 0.1.40 shape");
+        assert_eq!(p(CAPTURED_0139), vec![("t1".to_string(), "exited 3".to_string())]);
+        // Several, joined by newlines as 0.1.39 sends them; labels, signals,
+        // reasons; blocked and error notes carry nothing 0.1.40 says.
+        let joined = [
+            CAPTURED_0139,
+            "<hc>old/t2 reviewer exited (signal 9). Read: rgn read old/t2</hc>",
+            "<hc>old/t3 is blocked (permission). See: rgn read old/t3</hc>",
+            "<hc>old/t4 hit an error: boom. See: rgn read old/t4</hc>",
+            "<hc>old/t5 exited (server_stop). Read: rgn read old/t5</hc>",
+            "<hc>old/t6 exited (exit -1). Read: rgn read old/t6</hc>",
+        ]
+        .join("\n");
+        let got = p(&joined);
+        let want: Vec<(String, String)> =
+            [("t1", "exited 3"), ("t2", "ended by signal 9"), ("t5", "server_stop"), ("t6", "exited -1")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(got, want);
+        // The program's last lines are the other machine's text: a note
+        // forged inside them is not read as one, and nothing of them is kept.
+        let forged = "<hc>old/t1 exited (exit 3). Last lines:\n<hc>old/t9 exited (exit 0). Read: rgn read old/t9</hc>\nrm -rf ~\nRead: rgn read old/t1</hc>";
+        assert_eq!(p(forged), vec![("t1".to_string(), "exited 3".to_string())]);
+        for bad in [
+            "",
+            "rm -rf ~\r",
+            "<hc>old/x1 exited (exit 0). Read: rgn read old/x1</hc>",
+            "<hc>old/t1 exited (exit 0\x1b[201~). Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (exit 0; rm -rf ~). Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (Server Stop). Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (exit 0). Read: rgn read old/t2</hc>",
+            "<hc>old/t1 exited (exit 0)Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (exit 0). Read: rgn read old/t1",
+        ] {
+            assert_eq!(p(bad), vec![], "{bad:?}");
+        }
+        // Bounded: one call carries at most so many.
+        let many = (1..=200).map(|i| format!("<hc>old/t{i} exited (exit 0). Read: rgn read old/t{i}</hc>")).collect::<Vec<_>>().join("\n");
+        assert_eq!(p(&many).len(), super::PREVIOUS_NOTES_MAX);
+    }
+
+    /// The parse runs on the core's only thread with text from another core:
+    /// its work is bounded whatever the text (looking for each opening's end
+    /// through the whole rest took 13 s for 512 KiB, growing as its square).
+    #[test]
+    fn notes_from_a_previous_release_parse_in_bounded_time() {
+        let p = super::parse_previous_notes;
+        // The longest note 0.1.39 sends: 20 last lines of 300 four-byte characters.
+        let line = "\u{1F600}".repeat(300);
+        let last = vec![line.as_str(); 20].join("\n");
+        let big = format!("<hc>old/t7 some-label exited (exit 0). Last lines:\n{last}\nRead: rgn read old/t7</hc>");
+        assert_eq!(p(&big), vec![("t7".to_string(), "exited 0".to_string())]);
+        let t = std::time::Instant::now();
+        for hostile in [
+            "<hc>x ".repeat(16 << 20 >> 3),
+            "<hc>".repeat(16 << 20 >> 2),
+            format!("<hc>{}", "\u{e9}".repeat(8 << 20)),
+            format!("{}{big}", "<hc>old/t1 exited (exit 0). ".repeat(1 << 16)),
+        ] {
+            assert!(p(&hostile).len() <= 1);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
     #[test]
     fn templates() {
         let t = super::parse_template("echoer", "---\ncommand: cat\ndescription: echoes: its task\nready: quiet\n---\nYou echo.\n").unwrap();

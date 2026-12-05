@@ -105,6 +105,7 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "server.clients" => server::clients(ctx).await,
         "server.stop" => server::stop(ctx).await,
         "server.restart" => server::restart(ctx, p).await,
+        "server.import_previous" => server::import_previous(ctx).await,
         "rpc.discover" => Ok(regina_proto::openrpc()),
         "templates.list" => agent::templates_list(ctx).await,
         "terminal.run" => terminal::run(ctx, p).await,
