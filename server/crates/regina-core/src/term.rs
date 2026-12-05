@@ -298,8 +298,8 @@ impl Term {
 
     fn apply_display(&self, st: &mut TermState, v: &Viewer) {
         let d = v.display();
-        let rgb = |k: &str| d[k].as_str().and_then(parse_rgb);
-        let cell = d["cell"].as_array().and_then(|a| Some((a.first()?.as_u64()? as u32, a.get(1)?.as_u64()? as u32)));
+        let rgb = |k: &str| d.get(k).and_then(Value::as_str).and_then(parse_rgb);
+        let cell = d.get("cell").and_then(parse_cell);
         let Some(screen) = st.screen.as_mut() else { return };
         screen.set_display(rgb("fg"), rgb("bg"), rgb("cursor"), cell);
         let answers = screen.take_answers();
@@ -358,6 +358,7 @@ impl Term {
     }
 
     pub fn resize_to(&self, st: &mut TermState, cols: u16, rows: u16) {
+        let (cols, rows) = clamp_size(cols, rows);
         if cols == 0 || rows == 0 || (st.rec.cols, st.rec.rows) == (cols, rows) {
             return;
         }
@@ -522,13 +523,41 @@ impl Term {
     }
 }
 
+/// `#rrggbb` from a viewer's display facts. Hostile input: never slices a
+/// string by byte index (a multibyte character would panic, and a panic
+/// aborts the core).
 pub fn parse_rgb(s: &str) -> Option<[u8; 3]> {
-    let h = s.strip_prefix('#')?;
-    if h.len() != 6 {
+    let h = s.strip_prefix('#')?.as_bytes();
+    if h.len() != 6 || !h.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
-    Some([p(0)?, p(2)?, p(4)?])
+    let nib = |b: u8| (b as char).to_digit(16).unwrap_or(0) as u8;
+    let p = |i: usize| nib(h[i]) << 4 | nib(h[i + 1]);
+    Some([p(0), p(2), p(4)])
+}
+
+/// Largest grid a viewer or a caller may ask for. Sizes past it are clamped,
+/// never refused (clients that ask for more keep working): a 65535x65535
+/// grid costs seconds of emulator work under the terminal's lock.
+pub const MAX_COLS: u16 = 1024;
+pub const MAX_ROWS: u16 = 512;
+/// Most scrollback lines one attach may ask to have painted or replayed.
+pub const MAX_HISTORY: usize = 100_000;
+/// Cell pixel sizes a viewer may report (FACTS / display `cell`).
+pub const MAX_CELL_PX: u32 = 1024;
+
+/// A requested grid size, clamped to what the core serves (0 stays 0: callers refuse it).
+pub fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.min(MAX_COLS), rows.min(MAX_ROWS))
+}
+
+/// The `cell` of a display facts object, `[w, h]` in pixels, when sane.
+pub fn parse_cell(v: &Value) -> Option<(u32, u32)> {
+    let a = v.as_array()?;
+    let w = a.first()?.as_u64()?;
+    let h = a.get(1)?.as_u64()?;
+    let ok = |n: u64| (1..=u64::from(MAX_CELL_PX)).contains(&n);
+    (ok(w) && ok(h)).then_some((w as u32, h as u32))
 }
 
 /// Draft tracking (T9): printable +1, BS/DEL -1; CR, ^C, ^U end it.
@@ -615,6 +644,37 @@ pub fn pty_state_payload(flags: u8, ack: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hostile display facts never panic (a panic aborts the core).
+    #[test]
+    fn display_facts_parse_without_panics() {
+        assert_eq!(parse_rgb("#0a0B0c"), Some([10, 11, 12]));
+        for bad in ["#ééé", "#aéééb", "#€€", "#12345", "#1234567", "#gg0000", "#+1+1+1", "123456", "#", "", "#\u{1f600}ab"] {
+            assert_eq!(parse_rgb(bad), None, "{bad:?}");
+        }
+        // Every string of up to 7 chars from a mixed alphabet: no panic.
+        let alphabet = ['#', 'a', 'F', '0', 'é', '€', '\u{1f600}', '\0', ' '];
+        let mut s = String::new();
+        fn walk(s: &mut String, alphabet: &[char], depth: usize) {
+            let _ = parse_rgb(s);
+            if depth == 0 {
+                return;
+            }
+            for c in alphabet {
+                s.push(*c);
+                walk(s, alphabet, depth - 1);
+                s.pop();
+            }
+        }
+        walk(&mut s, &alphabet, 5);
+        assert_eq!(parse_cell(&json!([10, 20])), Some((10, 20)));
+        for bad in [json!([0, 20]), json!([10, u64::MAX]), json!([4_294_967_297u64, 1]), json!([10]), json!("10x20"), json!(null), json!([-1, 5]), json!([1.5, 2])] {
+            assert_eq!(parse_cell(&bad), None, "{bad}");
+        }
+        assert_eq!(clamp_size(65535, 65535), (MAX_COLS, MAX_ROWS));
+        assert_eq!(clamp_size(80, 24), (80, 24));
+        assert_eq!(clamp_size(0, 24), (0, 24), "0 stays 0 for callers to refuse");
+    }
 
     #[test]
     fn drafts() {

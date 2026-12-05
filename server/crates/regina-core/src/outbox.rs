@@ -75,34 +75,69 @@ impl Outbox {
         }
     }
 
-    /// Drops unsent output (keeps the newest PTY_STATE and RESIZE).
-    pub fn drop_backlog(&mut self) {
+    /// Drops unsent output DATA for a repaint (W11). Keeps the newest
+    /// PTY_STATE and RESIZE, and every history frame in order (HISTORY,
+    /// HISTORY_END): a deferred history stream always completes. A READY not
+    /// sent yet is taken out and returned: it must follow the replacement
+    /// paint and carry its grid (W10).
+    pub fn drop_backlog(&mut self) -> Option<Vec<u8>> {
         let mut pty = None;
         let mut resize = None;
-        let items: Vec<Item> = self.q.drain(..).collect();
-        for it in items {
+        let mut ready = None;
+        let mut kept = VecDeque::new();
+        let mut queued = 0;
+        for it in std::mem::take(&mut self.q) {
             match it {
+                Item::Data(_) => {}
                 Item::Frame(frame::PTY_STATE, p) => pty = Some(p),
                 Item::Frame(frame::RESIZE, p) => resize = Some(p),
+                Item::Frame(frame::READY, p) => ready = Some(p),
                 Item::Frame(frame::CLOSE, p) => {
-                    // Never lose a CLOSE.
-                    self.closing = false;
-                    resize.take();
-                    pty.take();
-                    self.q.push_back(Item::Frame(frame::CLOSE, p));
-                    self.closing = true;
+                    // Never lose a CLOSE; nothing follows it.
+                    resize = None;
+                    pty = None;
+                    ready = None;
+                    kept.push_back(Item::Frame(frame::CLOSE, p));
                     break;
                 }
-                _ => {}
+                Item::History(p) => {
+                    queued += p.len();
+                    kept.push_back(Item::History(p));
+                }
+                f @ Item::Frame(..) => kept.push_back(f),
             }
         }
+        self.q = kept;
         if let Some(p) = resize {
             self.q.push_front(Item::Frame(frame::RESIZE, p));
         }
         if let Some(p) = pty {
             self.q.push_back(Item::Frame(frame::PTY_STATE, p));
         }
-        self.queued = 0;
+        self.queued = queued;
+        ready
+    }
+
+    /// A confirmed observer's grid changed (W8): unsent output DATA and
+    /// RESIZE frames are superseded; PTY_STATE and history frames stay in
+    /// order. A READY not sent yet is returned (it follows the new paint).
+    pub fn supersede_for_resize(&mut self) -> Option<Vec<u8>> {
+        let mut ready = None;
+        let mut queued = 0;
+        self.q.retain(|i| match i {
+            Item::Data(_) | Item::Frame(frame::RESIZE, _) => false,
+            Item::Frame(frame::READY, p) => {
+                ready = Some(p.clone());
+                false
+            }
+            Item::History(p) => {
+                queued += p.len();
+                true
+            }
+            Item::Frame(..) => true,
+        });
+        self.queued = queued;
+        ready
     }
 
     pub fn add_credit(&mut self, n: u32) {
@@ -201,6 +236,42 @@ mod tests {
         o.close(Vec::new());
         o.drop_backlog();
         assert!(matches!(o.q.back(), Some(Item::Frame(frame::CLOSE, _))));
+    }
+
+    /// A backlog drop while deferred history streams keeps READY (moved to
+    /// the caller), HISTORY and HISTORY_END: the app's history completes.
+    #[test]
+    fn backlog_drop_keeps_ready_and_history() {
+        let mut o = Outbox::default();
+        o.push_data(Bytes::from_static(b"paint"));
+        o.push_frame(frame::READY, frame::ready(80, 24, 100).to_vec());
+        o.push_history(frame::history(16, 80, b"rows"));
+        o.push_data(Bytes::from(vec![b'x'; 100]));
+        o.push_frame(frame::HISTORY_END, 16u32.to_le_bytes().to_vec());
+        let ready = o.drop_backlog();
+        assert_eq!(ready.as_deref(), Some(&frame::ready(80, 24, 100)[..]), "READY goes after the new paint");
+        let kinds: Vec<u8> = o
+            .q
+            .iter()
+            .map(|i| match i {
+                Item::History(_) => frame::HISTORY,
+                Item::Frame(k, _) => *k,
+                Item::Data(_) => frame::DATA,
+            })
+            .collect();
+        assert_eq!(kinds, vec![frame::HISTORY, frame::HISTORY_END]);
+        assert_eq!(o.queued, frame::history(16, 80, b"rows").len());
+
+        let mut o = Outbox::default();
+        o.push_frame(frame::PTY_STATE, vec![1; 9]);
+        o.push_data(Bytes::from_static(b"old paint"));
+        o.push_frame(frame::READY, frame::ready(80, 24, 5).to_vec());
+        o.push_frame(frame::RESIZE, vec![1, 0, 1, 0]);
+        o.push_frame(frame::HISTORY_END, 0u32.to_le_bytes().to_vec());
+        assert!(o.supersede_for_resize().is_some());
+        assert!(matches!(o.q.front(), Some(Item::Frame(frame::PTY_STATE, _))));
+        assert!(matches!(o.q.back(), Some(Item::Frame(frame::HISTORY_END, _))));
+        assert_eq!(o.q.len(), 2);
     }
 
     #[test]

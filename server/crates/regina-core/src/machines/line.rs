@@ -264,15 +264,22 @@ pub async fn handshake(core: &Arc<crate::core::Core>, name: &str, mut read: BoxR
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // Bytes of `buf` known to hold no newline: each byte is scanned once.
+    let mut scanned = 0usize;
     let reply = loop {
-        if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+        if let Some(nl) = buf[scanned..].iter().position(|b| *b == b'\n').map(|p| scanned + p) {
             let line: Vec<u8> = buf.drain(..=nl).collect();
+            scanned = 0;
             if let Ok(v) = serde_json::from_slice::<Value>(&line)
                 && v["id"] == json!(1)
             {
                 break v;
             }
             continue;
+        }
+        scanned = buf.len();
+        if buf.len() > crate::conn::MAX_LINE {
+            return Err(RpcError::new("dial", format!("{name} sent a line longer than {} bytes before its hello reply", crate::conn::MAX_LINE)));
         }
         match tokio::time::timeout_at(deadline, read.read(&mut chunk)).await {
             Ok(Ok(0)) | Ok(Err(_)) => return Err(RpcError::new("dial", "closed")),

@@ -212,7 +212,7 @@ pub async fn run(ctx: &Ctx, p: &Value) -> RpcResult {
             if c == 0 || r == 0 || c > 65535 || r > 65535 {
                 return Err(RpcError::invalid("size needs cols and rows of at least 1"));
             }
-            (c as u16, r as u16)
+            crate::term::clamp_size(c as u16, r as u16)
         }
         None => core.config.headless,
     };
@@ -679,7 +679,8 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
     let observe = bool_param(p, "observe")? || ctx.conn.read_only;
     let deferred = bool_param(p, "deferred_history")?;
     let resumed = bool_param(p, "resumed")?;
-    let history = u64_param(p, "history")?.unwrap_or(0) as usize;
+    let history = u64_param(p, "history")?.unwrap_or(0).min(crate::term::MAX_HISTORY as u64) as usize;
+    let (cols, rows) = crate::term::clamp_size(cols as u16, rows as u16);
     let mixed = ctx.conn.info.lock().unwrap().mixed_input;
     {
         let st = t.lock();
@@ -700,7 +701,7 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
         mixed,
         relay: None,
     };
-    let v = Viewer::new(&ctx.conn, ch, &t, (cols as u16, rows as u16), opts);
+    let v = Viewer::new(&ctx.conn, ch, &t, (cols, rows), opts);
     if let Some(d) = p.get("display").filter(|d| d.is_object()) {
         v.merge_display(d);
     }

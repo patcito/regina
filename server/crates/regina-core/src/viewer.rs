@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, Weak};
 /// Mixed contract (D6): waiting frames and bytes before the viewer is closed.
 const REORDER_FRAMES: usize = 64;
 const REORDER_BYTES: usize = 4 << 20;
+/// The Display fields a viewer may report (W2 FACTS).
+const DISPLAY_KEYS: [&str; 4] = ["fg", "bg", "cursor", "cell"];
 
 pub struct Opts {
     pub observe: bool,
@@ -62,6 +64,9 @@ pub struct Viewer {
     pub since_ms: u64,
     st: Mutex<State>,
     out: Mutex<Outbox>,
+    /// Serializes sequenced input from the stream and from key datagrams
+    /// (D6): numbering, delivery and the ACK move together.
+    input: Mutex<()>,
 }
 
 impl Viewer {
@@ -80,7 +85,7 @@ impl Viewer {
             relay: o.relay,
             since_ms: crate::store::now_ms(),
             st: Mutex::new(State {
-                size,
+                size: crate::term::clamp_size(size.0, size.1),
                 focused: false,
                 active: 0,
                 ack: 0,
@@ -91,6 +96,7 @@ impl Viewer {
                 history: None,
             }),
             out: Mutex::new(Outbox { paused: true, ..Default::default() }),
+            input: Mutex::new(()),
         })
     }
 
@@ -110,7 +116,7 @@ impl Viewer {
         self.st.lock().unwrap().size
     }
     pub fn set_size(&self, c: u16, r: u16) {
-        self.st.lock().unwrap().size = (c, r);
+        self.st.lock().unwrap().size = crate::term::clamp_size(c, r);
     }
     pub fn set_focused(&self, on: bool) {
         self.st.lock().unwrap().focused = on;
@@ -121,11 +127,15 @@ impl Viewer {
     pub fn display(&self) -> Value {
         self.st.lock().unwrap().display.clone()
     }
+    /// A Display update (W2 FACTS, attach `display`): only the known keys are
+    /// kept, so a client cannot grow the core's memory with FACTS.
     pub fn merge_display(&self, d: &Value) {
         let mut st = self.st.lock().unwrap();
         if let (Some(o), Some(n)) = (st.display.as_object_mut(), d.as_object()) {
-            for (k, v) in n {
-                o.insert(k.clone(), v.clone());
+            for k in DISPLAY_KEYS {
+                if let Some(v) = n.get(k) {
+                    o.insert(k.to_string(), v.clone());
+                }
             }
         }
     }
@@ -182,11 +192,15 @@ impl Viewer {
             return;
         }
         if o.queued + b.len() > BEHIND_LIMIT {
-            // Too far behind: drop the backlog, repaint.
-            o.drop_backlog();
+            // Too far behind: drop the output backlog, repaint (W11). A READY
+            // still queued follows the new paint with its grid (W10).
+            let ready = o.drop_backlog();
             let extra = rec.status_oscs();
             let paint = screen.map(|s| s.paint(0, &extra)).unwrap_or_else(|| vec![0x18]);
             o.push_data(Bytes::from(paint));
+            if let Some(r) = ready {
+                o.push_frame(frame::READY, regrid_ready(&r, screen.map(Screen::size)));
+            }
         } else {
             o.push_data(b);
         }
@@ -214,10 +228,12 @@ impl Viewer {
         if o.closing {
             return;
         }
-        o.q.retain(|i| matches!(i, crate::outbox::Item::Frame(k, _) if *k == frame::PTY_STATE));
-        o.queued = 0;
+        let ready = o.supersede_for_resize();
         o.push_frame(frame::RESIZE, frame::size_payload(cols, rows).to_vec());
         o.push_data(Bytes::from(paint));
+        if let Some(r) = ready {
+            o.push_frame(frame::READY, regrid_ready(&r, Some((cols, rows))));
+        }
         drop(o);
         self.wake();
     }
@@ -299,6 +315,10 @@ impl Viewer {
         if seq == 0 || bytes.is_empty() {
             return true;
         }
+        // One sequenced input at a time per viewer, whichever path it came
+        // by: a key datagram and a stream frame never interleave their
+        // delivery, and a number is never delivered twice.
+        let _turn = self.input.lock().unwrap_or_else(|e| e.into_inner());
         if !self.mixed {
             let ack = self.ack();
             if seq > ack {
@@ -323,6 +343,9 @@ impl Viewer {
             while let Some(b) = st.pending.remove(&next) {
                 st.pending_bytes -= b.len();
                 deliver.push((next, b));
+                // Taken into the server's input handling: the watermark moves
+                // now, so a retry of this number is a duplicate (W9).
+                st.ack = next;
                 next += 1;
             }
         }
@@ -336,6 +359,14 @@ impl Viewer {
     pub fn echo_state(&self, term: &Term) -> (u64, u8) {
         let flags = term.lock().flags.unwrap_or(0);
         (self.ack(), flags)
+    }
+}
+
+/// A READY that waited for a replacement paint carries that paint's grid (W10).
+fn regrid_ready(old: &[u8], grid: Option<(u16, u16)>) -> Vec<u8> {
+    match (frame::parse_ready(old), grid) {
+        (Some((_, _, lines)), Some((c, r))) => frame::ready(c, r, lines).to_vec(),
+        _ => old.to_vec(),
     }
 }
 
