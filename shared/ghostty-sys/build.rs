@@ -16,6 +16,8 @@ fn zig_target(target: &str) -> &'static str {
         "aarch64-apple-darwin" => "aarch64-macos",
         "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
+        // The Windows server cross-built from Linux (scripts/windows/build.sh).
+        "x86_64-pc-windows-gnu" => "x86_64-windows-gnu",
         other => panic!("ghostty-sys: no Zig target for {other}"),
     }
 }
@@ -52,8 +54,13 @@ fn main() {
     // Only the static archive in the search path, so the linker can't pick the shared one.
     let lib = out.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
+    // On Windows Zig names the archive ghostty-vt-static.lib for either ABI;
+    // the GNU linker looks for lib<name>.a.
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         std::fs::copy(out.join("zig-out/lib/ghostty-vt-static.lib"), lib.join("ghostty-vt.lib")).unwrap();
+    } else if windows {
+        std::fs::copy(out.join("zig-out/lib/ghostty-vt-static.lib"), lib.join("libghostty-vt.a")).unwrap();
     } else {
         std::fs::copy(out.join("zig-out/lib/libghostty-vt.a"), lib.join("libghostty-vt.a")).unwrap();
     }

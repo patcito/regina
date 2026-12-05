@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The dlltool rustc runs for raw-dylib imports (windows-sys) on
+# x86_64-pc-windows-gnu: LLVM's, as `zig dlltool`. rustc speaks GNU dlltool;
+# drop the options LLVM's does not take (-f <assembler flags>, --temp-prefix).
+set -euo pipefail
+args=()
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -f | --temp-prefix) shift 2 ;;
+    --temp-prefix=*) shift ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+exec "${ZIG:-zig}" dlltool "${args[@]}"

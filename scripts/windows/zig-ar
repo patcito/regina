@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Archiver for x86_64-pc-windows-gnu (see zig-cc).
+exec "${ZIG:-zig}" ar "$@"
