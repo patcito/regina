@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### New
+- **Import your previous server's state in one step.** 0.1.40 keeps its state in new folders and starts empty. `rgn migrate --auto` finds your previous server's state directory and imports it: its running programs are handed over and keep running with their screens, and its terminals, the apps' spaces and tabs, machines, identity, certificate and config come along, so paired phones keep working. The apps show an **Import previous server state** button when the core finds one, and `rgn server status` mentions it. `rgn migrate --from <dir>` still names a directory. Machines added with `--via` and the saved restart environment are not imported, and every file must be yours and not writable by others.
+- **Machines still on 0.1.39 stay reachable.** When a machine has no `regina-core`, the core and the apps fall back to its `rgn`.
+
 ### Changed
 - **Third-party notices ship with the core.** The `regina-core` tarball and the Arch packages carry `THIRD-PARTY-NOTICES` beside `LICENSE`: libghostty-vt and the libraries inside it, musl, Lua, the Rust standard library and every Rust crate built into `regina-core`.
 
