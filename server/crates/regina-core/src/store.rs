@@ -125,8 +125,17 @@ pub fn load_identity(state: &Path) -> std::io::Result<Loaded> {
     let fresh = |mid: Option<String>| Identity { id: random_hex(16), name: default_name(), machine_id: mid };
     let loaded = match std::fs::read(&path) {
         Ok(b) => {
-            let mut id: Identity = serde_json::from_slice(&b)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
+            let mut id: Identity = match serde_json::from_slice(&b) {
+                Ok(id) => id,
+                Err(e) => {
+                    // Set aside (Q-3): the core starts with a new identity.
+                    let _ = std::fs::rename(&path, state.join("core.json.bad"));
+                    crate::log(&format!("cannot read {}, set aside as core.json.bad: {e}", path.display()));
+                    let fresh = fresh(mid);
+                    write_atomic(&path, serde_json::to_string_pretty(&fresh).unwrap().as_bytes())?;
+                    return Ok(Loaded::New(fresh));
+                }
+            };
             match (&id.machine_id, &mid) {
                 (Some(saved), Some(now)) if saved != now => Loaded::Cloned(Identity { name: id.name.clone(), ..fresh(mid) }),
                 (None, Some(_)) => {

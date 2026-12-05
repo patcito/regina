@@ -11,7 +11,7 @@ COMPAT, COMPAT wins.
    every MUST in COMPAT holds, the apps and 0.1.x cores on the other end of a
    line cannot tell the difference.
 2. **Clean room and open**: no code, structure or names copied from the legacy
-   herdr sources beyond what COMPAT fixes as a wire or file contract.
+   sources of the previous server beyond what COMPAT fixes as a wire or file contract.
 3. **Simpler**: one emulator mode, one input path, one output scheduler, one
    state writer; fewer threads and processes; a small number of crates with
    pure (I/O-free) protocol code that tests without processes.
@@ -53,7 +53,7 @@ restarts and crashes (COMPAT H1):
    apps / rgn CLI / other cores
         |  (unix socket | QUIC | TLS-TCP | ssh stdio via `rgn connect`)
    +----v-------------------------------+
-   | core  (herdr-core serve)           |   one per session, holds core.lock
+   | core  (regina-core serve)           |   one per session, holds core.lock
    |  transports -> connections -> api  |
    |  terminal actors (emulator, viewers)|
    |  registry + state writer, events   |
@@ -134,8 +134,8 @@ Ed25519 certificate (COMPAT D).
 
 ## 5. Crate and module layout
 
-One binary `herdr-core` (plus `rgn`/`hc` links). Workspace `server/` (new tree,
-nothing shared with `core/`):
+One binary `regina-core` (plus the `rgn` link). Workspace `server/` (new tree,
+no dependency on the previous server):
 
 | crate | content | I/O |
 |---|---|---|
@@ -144,7 +144,7 @@ nothing shared with `core/`):
 | `regina-holder` | holder protocol codec (H2) and the holder process (PTY spawn, epoll loop, tails) | PTY, socket |
 | `regina-core` | paths, config, state files, registry, terminal actors, viewers/outboxes, events, docs, input gating, transports, machine lines, relays, forwards, platform glue (systemd-run, launchd, Windows) | yes |
 | `regina-cli` | argument parsing, autostart, `connect`, `attach` (tty), human/JSON output, `pair`, `update`, `machine add/login/update` | yes |
-| `herdr-core` (bin) | `main`: dispatch argv to cli / `serve` / `hold` / `__resume` | |
+| `regina` (package; bin `regina-core`) | `main`: dispatch argv to cli / `serve` / `hold` / `__resume` | |
 
 Rules: protocol and decision code stays in the I/O-free crates and is unit
 tested there; platform `cfg` only in a `platform` module of `regina-core`;
@@ -175,8 +175,8 @@ a client can see:
   socket names and the bare `<session>.holder.sock` (keep reading them only if
   Q-1 requires adoption).
 
-Keep, even though they look odd, because COMPAT fixes them: the `hc` version
-prefix, the byte-exact SSH dial line, `herdr-core` paths and names,
+Keep, even though they look odd, because COMPAT fixes them: the `rgn` version
+prefix, the byte-exact SSH dial line, `regina-core` paths and names,
 `regina_seq_v2` in features, PING on non-QUIC lines only, CAN at the start of
 every paint, `{"stopped":true}` replies, exit codes.
 
@@ -213,12 +213,13 @@ every paint, `{"stopped":true}` replies, exit codes.
 ## 9. Reproducing the baseline
 
 ```
-cd core && cargo build --release --bin herdr-core      # legacy, needs Zig 0.16
-docs/rewrite/conformance/run.sh core/target/release/herdr-core \
+cargo build --release --manifest-path server/Cargo.toml -p regina      # needs Zig 0.16
+docs/rewrite/conformance/run.sh server/target/release/regina-core \
     --release --test perf -- --ignored --nocapture --test-threads=1
 ```
 
-Raw output of the phase 1 runs (two runs, release legacy):
+The same command with a previous release's binary gives the baseline. Raw output
+of the phase 1 runs (two runs, release 0.1.39):
 
 ```
 PERF idle_rss_kib core=7944 holders=0

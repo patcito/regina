@@ -1,7 +1,7 @@
 # Regina server: compatibility contract (COMPAT)
 
 Status: phase 1 of the clean-room rewrite. Describes the observable behaviour of
-the legacy server, `herdr-core` 0.1.39 (CLI names `rgn` and `hc`), as read from
+the legacy server, release 0.1.39 of this server, as read from
 its sources and observed by running it. It is the only input the phase 2
 implementer gets besides `ARCH.md`, `fixtures/` and the conformance suite.
 
@@ -37,11 +37,11 @@ Legend of names used below: `<state>` is the session state directory (P2),
 
 | # | Rule | Level |
 |---|---|---|
-| B1 | One executable, `herdr-core` (`herdr-core.exe` on Windows). Installs put links `rgn` and `hc` beside it (symlinks on Unix; hard links or `.cmd` shims on Windows). Other cores, the apps and the SSH dial line look for **`herdr-core`** by that name. | MUST |
-| B2 | `-V` / `--version` prints exactly one line `hc <version>\n` on stdout, exit 0. If argv0's file stem is `rgn` (case-insensitive) the prefix is `rgn` instead. Parsers accept `hc ` or `rgn ` followed by a digit. [T: c1_version_line_and_argv0] | MUST |
+| B1 | One executable, `regina-core` (`regina-core.exe` on Windows). Installs put links `rgn` beside it (symlinks on Unix; hard links or `.cmd` shims on Windows). Other cores, the apps and the SSH dial line look for **`regina-core`** by that name. | MUST |
+| B2 | `-V` / `--version` prints exactly one line `rgn <version>\n` on stdout, exit 0. Parsers accept `rgn ` followed by a digit. [T: c1_version_line_and_argv0] | MUST |
 | B3 | Version string of this release: `0.1.39`. It is `hello.version`, `server.status.version`, `rpc.discover.info.version`. The new server continues the numbering (next release 0.1.40 or later); clients never gate on it numerically. | MUST |
 | B4 | Protocol **generation 1**. `hello` with another `generation` fails with kind `unsupported_generation` (message `protocol generation G not supported`, hint `this core speaks generation 1`). A missing `generation` is accepted. | MUST |
-| B5 | Hidden argv the binary must accept: `serve` (run the core in the foreground of a detached process), `hold --socket <path>` (run a holder, H1), `__resume <file> [--first]` (kept-terminal resume helper, run by shells of kept terminals; returns its own exit code). macOS only: `--hc-launchd [<socket>]`, `--hc-install-bundle <src> <dest>`. `--help`/`-h`/`help`, `--skill` (prints the agent manual), `--licenses` print static text, exit 0, never start a core. | MUST (serve, hold, __resume, help); MAY (`--skill`, `--licenses` text) |
+| B5 | Hidden argv the binary must accept: `serve` (run the core in the foreground of a detached process), `hold --socket <path>` (run a holder, H1), `__resume <file> [--first]` (kept-terminal resume helper, run by shells of kept terminals; returns its own exit code). macOS only: `--regina-launchd [<socket>]`, `--regina-install-bundle <src> <dest>`. `--help`/`-h`/`help`, `--skill` (prints the agent manual), `--licenses` print static text, exit 0, never start a core. | MUST (serve, hold, __resume, help); MAY (`--skill`, `--licenses` text) |
 | B6 | `--json` is a global flag accepted before or after the subcommand. | MUST |
 
 ---
@@ -50,12 +50,12 @@ Legend of names used below: `<state>` is the session state directory (P2),
 
 | # | Rule | Level |
 |---|---|---|
-| P1 | Session: `HC_SESSION`, trimmed; empty or unset means `default`. Refused with kind `usage` (exit 2): `.`, `..`, any control character, any of `/ \ : * ? " < > \|`. [T: c3_bad_session_and_bad_config] | MUST |
-| P2 | State dir: `<state_home>/herdr-core/<session>`. `state_home` = `$XDG_STATE_HOME` if non-empty (all OSes), else Unix `$HOME/.local/state`, Windows `%LOCALAPPDATA%` (else `%USERPROFILE%\AppData\Local`). | MUST |
-| P3 | Config file: `<config_home>/herdr-core/config.toml`, `config_home` = `$XDG_CONFIG_HOME` if non-empty, else `$HOME/.config` (Windows `%APPDATA%`). Shared by all sessions. Never written by the server. Templates: `<config_home>/herdr-core/templates/`. | MUST |
-| P4 | Client socket, first match wins: `$HC_SOCKET` (not trimmed); `socket` key in config.toml (ignored if the file does not parse); `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`; `/run/user/<uid>/herdr-core/<session>.sock` if `/run/user/<uid>` is a directory; else `<state>/<session>.sock` (no `herdr-core` subfolder). Windows: named pipe `\\.\pipe\herdr-core-<USERNAME with only ASCII alphanumerics>-<session>.sock`. A custom socket does not move the state dir. | MUST |
-| P5 | Holder sockets live beside the client socket. Base `<dir>/<session>.holder.sock` (with `HC_SOCKET`/`socket`: the socket path with its last extension replaced by `holder.sock`). Each holder listens on `<base without .sock>.<8 lowercase hex>.sock` (older holders: 32 hex; the bare base also existed). Windows: same names as pipes. | MUST (for holder adoption, H2) |
-| P6 | Path length: if the client socket, or the holder base plus 9 bytes, exceeds the OS limit (Linux 107, macOS 103, Windows 256) every command fails with kind `usage`: `the socket path for session "S" is too long here (N bytes; this system allows M)`, hint `use a shorter HC_SESSION (or socket in the config)`. | MUST |
+| P1 | Session: `REGINA_SESSION`, trimmed; empty or unset means `default`. Refused with kind `usage` (exit 2): `.`, `..`, any control character, any of `/ \ : * ? " < > \|`. [T: c3_bad_session_and_bad_config] | MUST |
+| P2 | State dir: `<state_home>/regina-core/<session>`. `state_home` = `$XDG_STATE_HOME` if non-empty (all OSes), else Unix `$HOME/.local/state`, Windows `%LOCALAPPDATA%` (else `%USERPROFILE%\AppData\Local`). | MUST |
+| P3 | Config file: `<config_home>/regina-core/config.toml`, `config_home` = `$XDG_CONFIG_HOME` if non-empty, else `$HOME/.config` (Windows `%APPDATA%`). Shared by all sessions. Never written by the server. Templates: `<config_home>/regina-core/templates/`. | MUST |
+| P4 | Client socket, first match wins: `$REGINA_SOCKET` (not trimmed); `socket` key in config.toml (ignored if the file does not parse); `$XDG_RUNTIME_DIR/regina-core/<session>.sock`; `/run/user/<uid>/regina-core/<session>.sock` if `/run/user/<uid>` is a directory; else `<state>/<session>.sock` (no `regina-core` subfolder). Windows: named pipe `\\.\pipe\regina-core-<USERNAME with only ASCII alphanumerics>-<session>.sock`. A custom socket does not move the state dir. | MUST |
+| P5 | Holder sockets live beside the client socket. Base `<dir>/<session>.holder.sock` (with `REGINA_SOCKET`/`socket`: the socket path with its last extension replaced by `holder.sock`). Each holder listens on `<base without .sock>.<8 lowercase hex>.sock` (older holders: 32 hex; the bare base also existed). Windows: same names as pipes. | MUST (for holder adoption, H2) |
+| P6 | Path length: if the client socket, or the holder base plus 9 bytes, exceeds the OS limit (Linux 107, macOS 103, Windows 256) every command fails with kind `usage`: `the socket path for session "S" is too long here (N bytes; this system allows M)`, hint `use a shorter REGINA_SESSION (or socket in the config)`. | MUST |
 | P7 | Directories the server creates (state dir, socket dir, every missing ancestor) get mode 0700. Existing directories are never re-moded. | MUST |
 | P8 | `<state>/core.lock`: opened without truncation, exclusive non-blocking `flock` held for the core's life. A `serve` that cannot take it exits 0 silently. If something already answers on the socket, `serve` fails "another core already listens at <path>". The winner truncates the file and writes the socket path's raw bytes, **no trailing newline**. Clients and the desktop app read it (trimmed) as "where the core listens". | MUST |
 | P9 | Socket mode: the Unix socket is created with the process umask inside the 0700 directory (legacy: `srwxr-xr-x`). Windows pipes: DACL `D:P(A;;GA;;;SY)(A;;GA;;;<user SID>)`, mandatory label ME (HI when elevated), remote clients rejected. | MUST (Windows ACL), MAY (Unix mode) |
@@ -107,7 +107,7 @@ Legend of names used below: `<state>` is the session state directory (P2),
 - Kinds (stable, MUST; the CLI maps them to exit codes, C3): `usage`, `not_found`,
   `machine_unknown`, `unavailable`, `invalid_params`, `needs_target`, `config`,
   `blocked`, `status_mismatch`, `finished`, `cancelled`, `internal`, `refused`,
-  `needs_framed`, `needs_login`, `needs_update`, `hc_missing`, `incompatible`,
+  `needs_framed`, `needs_login`, `needs_update`, `core_missing`, `incompatible`,
   `unsupported_generation`, `unreachable`, `forbidden`, `denied`, `conflict`,
   `name_taken`, `already_added`, `taken`, `live`, `too_big`, `changed`, `io`,
   `spawn_failed`, `install_failed`, `invalid_template`, `unsupported`, `script`.
@@ -135,7 +135,7 @@ Result (schema `HelloResult`, [fixtures/wire/api.hello.json]):
 named key, D7). MUST.
 
 - `host_id`: first 12 bytes (24 lowercase hex) of SHA-256 of
-  `"hc-host:" + identity`, identity = Linux `<boot_id>:<readlink /proc/self/ns/net>`,
+  `"regina-host:" + identity`, identity = Linux `<boot_id>:<readlink /proc/self/ns/net>`,
   elsewhere the OS machine id. Two cores with equal `host_id` share loopback
   (used to refuse a forward onto itself). SHOULD keep the derivation.
 - `features` of 0.1.39, in this order (MUST all be present; order MAY change)
@@ -183,7 +183,7 @@ MUST [T: a1, a11, c9].
 
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
-(`herdr-app`, also with `on`), `terminal.attach`, `terminal.run`,
+(`regina-app`, also with `on`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
 `machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`. The apps
@@ -289,7 +289,7 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   `..`; at most 512 matches (65 536 entries scanned), byte-wise sorted; all
   errors `unavailable`; at most 4 listings at once. MUST.
 - **terminal.ports** `{terminal, udp?}` → `{ports[{proto,address,port,pid,process}]}`
-  for processes carrying the terminal's `HC_SCOPE`, the root pid and their
+  for processes carrying the terminal's `REGINA_SCOPE`, the root pid and their
   descendants (Linux `/proc/<pid>/net/tcp{,6}` LISTEN; macOS `lsof`; Windows
   `unsupported`). MUST.
 - **terminal.describe / terminal.process**: the methods taking a terminal and the
@@ -298,7 +298,7 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   input? (base64)}` → `{code, signal, stdout, stderr (base64), truncated,
   timed_out, ms}`. stdout capped 8 MiB, stderr 1 MiB. A nonzero exit is a
   result, not an error. Max 16 at once. Children get the core env minus
-  terminal identity vars plus a fresh `HC_SCOPE`. On timeout: TERM to the
+  terminal identity vars plus a fresh `REGINA_SCOPE`. On timeout: TERM to the
   group, sweep, KILL. MUST [T: a13, c7].
 - **file.read** `{path, on?, cwd?, offset? (1-based line), limit?}` → `{text,
   first, last, lines, ...}` (≤ 8 MB); **file.read_bytes** `{path, on?, cwd?,
@@ -378,7 +378,7 @@ on the wire and the apps answer them.
   same 8 bytes, immediately. MUST [T: w2_ping_pong_on_local_framed].
 - On framed connections that are **not QUIC** (local socket, `rgn connect`/SSH,
   TLS-over-TCP) the server itself sends a PING every 2 s
-  (`HC_PING_INTERVAL_MS`, minimum 10 ms), starting after one full interval (so
+  (`REGINA_PING_INTERVAL_MS`, minimum 10 ms), starting after one full interval (so
   short-lived framed requests never see an unsolicited PING first). It uses the
   PONG round trip to judge the link (W14). Clients answer; the apps and the CLI
   answer every 8-byte PING. The server never pings on QUIC (it reads QUIC's own
@@ -755,7 +755,7 @@ Then notifications (no `id`) [T: a8, a9, a10, w14]:
 
 - `seq` rises by exactly one per event, in order, per core process; restarts with
   the process. MUST.
-- `heartbeat` every 15 s (`HC_HEARTBEAT_MS`) with the current `seq`, only when
+- `heartbeat` every 15 s (`REGINA_HEARTBEAT_MS`) with the current `seq`, only when
   nothing is queued. The apps declare a line dead after 45 s of silence and on
   non-QUIC lines this is the only keepalive they get, so it MUST be well under
   45 s. MUST [T: a10].
@@ -805,7 +805,7 @@ unfiltered and document subscribers. MUST [fixtures/wire/api.event_*.json].
   deletes the value but keeps (and bumps) the version. MUST [T: a7].
 - Names follow the terminal name rules (T2); each value ≤ 1 MiB of serialized
   JSON (larger: error). Values are opaque and returned exactly (unknown keys
-  round-trip). The apps store their layout in `herdr-app`. MUST.
+  round-trip). The apps store their layout in `regina-app`. MUST.
 - Persisted atomically in `<state>/docs.json` (S6), survive restart; a broken
   file is renamed `docs.json.bad` and the core starts with no documents. MUST
   [T: s6].
@@ -833,7 +833,7 @@ starting with a letter or digit, not id-shaped; error invalid_params
 ``bad name "X": use 1-32 of a-z 0-9 - _ . starting with a letter or digit, not shaped like an id (t7)``.
 Unique among live terminals. `auto_name` makes `adjective-noun` not held by any
 terminal (then `-N`). Labels: free `key=value`, never interpreted; the apps use
-`herdr.space`, `herdr.tab`. MUST [T: a5].
+`regina.space`, `regina.tab`. MUST [T: a5].
 
 ### T3. States and reasons
 
@@ -853,24 +853,24 @@ Built from the core's own environment (UTF-8 entries), then:
   (`INVOCATION_ID RUNTIME_DIRECTORY JOURNAL_STREAM SYSTEMD_EXEC_PID MANAGERPID
   MANAGERPIDFDID MEMORY_PRESSURE_* NOTIFY_SOCKET WATCHDOG_* LISTEN_*`), dead
   `DISPLAY`/`XAUTHORITY`/`WAYLAND_DISPLAY`, macOS `XPC_FLAGS`, and the core's
-  own `TERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORTERM HC_TERMINAL_ID
-  HC_SCOPE HC_RUNTIME`; Linux: session variables refreshed from the systemd
+  own `TERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORTERM REGINA_TERMINAL_ID
+  REGINA_SCOPE REGINA_RUNTIME`; Linux: session variables refreshed from the systemd
   user manager;
 - set: `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=ghostty`,
   `TERM_PROGRAM_VERSION=<vendored ghostty version, 1.3.2-dev>` unless given;
   then the caller's `env` (overrides anything except `OSC7577_TOKEN`, always
-  stripped); `TERM_PROGRAM=herdr` rewritten to `ghostty`; `HC_SESSION=<core's>`
-  if the core has it; `HC_TERMINAL_ID=tN`; `HC_TERMINAL_SOCKET=<core socket>`;
-  `HC_SCOPE=<clock>-<32 hex>` (process sweep token, new per program);
+  stripped); `REGINA_SESSION=<core's>`
+  if the core has it; `REGINA_TERMINAL_ID=tN`; `REGINA_TERMINAL_SOCKET=<core socket>`;
+  `REGINA_SCOPE=<clock>-<32 hex>` (process sweep token, new per program);
   `PWD=<cwd as requested>`; `OSC7577_TOKEN=<32 hex>` when resume is available;
-  `PATH` prefixed with a folder holding `rgn` and `hc` (the binary's own folder
+  `PATH` prefixed with a folder holding `rgn` (the binary's own folder
   if it already has both, else `<state>/bin/` with links; Windows `.cmd`
-  shims containing `@setlocal DisableDelayedExpansion\r\n@"%HC_CLI_EXE%" %*\r\n`
-  and `HC_CLI_EXE=<exe>`); macOS `LANG` when no locale is set.
+  shims containing `@setlocal DisableDelayedExpansion\r\n@"%REGINA_CLI_EXE%" %*\r\n`
+  and `REGINA_CLI_EXE=<exe>`); macOS `LANG` when no locale is set.
 - the record's `identity` is `"$TERM_PROGRAM $TERM_PROGRAM_VERSION"`.
 
-Programs, agents and the CLI inside terminals rely on `HC_TERMINAL_ID` and
-`HC_TERMINAL_SOCKET` (the CLI uses them as `caller` only when the socket
+Programs, agents and the CLI inside terminals rely on `REGINA_TERMINAL_ID` and
+`REGINA_TERMINAL_SOCKET` (the CLI uses them as `caller` only when the socket
 matches). MUST. Login records (utmp/wtmp) per config `login_records`
 (`remote` default: only terminals another machine started; `all`; `off`),
 written directly when allowed, else through the setgid `utempter` helper;
@@ -894,7 +894,7 @@ replays the old screen above the new shell with a dim separator line. MUST.
 
 ### T6. Retention
 
-Finished records are kept 24 h (`HC_RETAIN_MS`) or while a live parent has not
+Finished records are kept 24 h (`REGINA_RETAIN_MS`) or while a live parent has not
 seen their news; at most 500 finished; `rm: true` removes right after exit
 unless a waiting parent still needs the code. `hidden_finished` counts the ones
 `terminal.list` hides without `all`. MUST.
@@ -961,7 +961,7 @@ program gets two answers). Answers:
   key is `max(3 s, draft_wait)` old (default 60 s, 0 disables); after an
   ended draft 200 ms; otherwise 3 s of quiet (`notes_quiet`). MUST.
 - Notes and tags: with config `notes` on (default), a send between two terminals
-  that both report status is wrapped `<hc from="tN[ name]">TEXT</hc>`, and a
+  that both report status is wrapped `<regina from="tN[ name]">TEXT</regina>`, and a
   child's end types a note into its parent. MUST (agents parse the tag).
 
 ### T10. Parking
@@ -988,13 +988,13 @@ wiped at start). MAY: any memory-saving scheme; must be invisible to clients.
   `sh -c '<CMD> "$1"' sh '<remote line>'`; Windows CMD split
   CommandLineToArgvW-style plus the line as one argument. MUST.
 - Remote line, byte-exact (MUST; the apps use the same for their SSH fallback):
-  `sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x "$p" ] || { echo "herdr-core is not installed here" >&2; exit 127; }; [HC_SESSION=<s> ]exec "$p" connect'`
+  `sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x "$p" ] || { echo "regina-core is not installed here" >&2; exit 127; }; [REGINA_SESSION=<s> ]exec "$p" connect'`
   and on Windows targets
-  `cmd /d /c "if exist .\AppData\Local\Programs\herdr-core\herdr-core.exe (.\AppData\Local\Programs\herdr-core\herdr-core.exe connect[ --session <s>]) else (echo herdr-core is not installed here 1>&2 & exit /b 127)"`.
+  `cmd /d /c "if exist .\AppData\Local\Programs\regina-core\regina-core.exe (.\AppData\Local\Programs\regina-core\regina-core.exe connect[ --session <s>]) else (echo regina-core is not installed here 1>&2 & exit /b 127)"`.
 - The dialer writes `{"jsonrpc":"2.0","id":1,"method":"hello","params":{"generation":1,"framed":true,"core":{"id","name"},"calls_you":"<its name for the remote>","features":[its feature list]}}`
   and takes the first stdout line that is JSON with `"id":1` (skipping banner
-  lines; 20 s limit). Failures: exit 127 or `herdr-core is not installed here`
-  → `hc_missing`; ssh auth messages → `needs_login`; `unsupported_generation`
+  lines; 20 s limit). Failures: exit 127 or `regina-core is not installed here`
+  → `core_missing`; ssh auth messages → `needs_login`; `unsupported_generation`
   → `incompatible`; else `unreachable` with the last stderr line. MUST
   [T: m1 via a `--via` line].
 - QUIC first: when the machine has `quic_addr` and `quic_cert_sha256` (learned
@@ -1059,7 +1059,7 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
 - Deadlines: default `machine_timeout`; waits add their timeout; `machine.exec`
   adds its timeout + 5 s; a forwarded `terminal.send` has none. A waiting call
   survives a dropped line (a `terminal.run` is stamped with label
-  `hc.run=<32 hex>` to find it again). MUST.
+  `regina.run=<32 hex>` to find it again). MUST.
 
 ### M6. Peers (cores that dialed in)
 
@@ -1132,13 +1132,13 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
 
 `machine add --install` / `machine update`: probe `uname -sm`; copy this binary
 when OS and CPU match, else download this version's release for that target;
-upload with `head -c N` to `$HOME/.local/bin/.herdr-core.new.$$`, check size
-(exit 3) and `--version` (exit 4), `mv` over `herdr-core`, add `rgn`/`hc`
-links only where no such command exists, run `[HC_SESSION=s] herdr-core server
+upload with `head -c N` to `$HOME/.local/bin/.regina-core.new.$$`, check size
+(exit 3) and `--version` (exit 4), `mv` over `regina-core`, add `rgn`
+links only where no such command exists, run `[REGINA_SESSION=s] regina-core server
 restart` (a planned handover there), print `--version`. Windows: scp the zip
 and `install.ps1`, run `powershell -NoProfile -ExecutionPolicy Bypass -File
-hc-install.ps1 hc-install.zip [session]`. MUST (the remote must end up with
-`~/.local/bin/herdr-core`), MAY (mechanics).
+regina-install.ps1 regina-install.zip [session]`. MUST (the remote must end up with
+`~/.local/bin/regina-core`), MAY (mechanics).
 
 ---
 
@@ -1191,7 +1191,7 @@ hc-install.ps1 hc-install.zip [session]`. MUST (the remote must end up with
 | command | API | notes (all MUST unless said) |
 |---|---|---|
 | bare `rgn` | `terminal.list` | piped: the list plus `"commands":[…]`; tty: picker, then attach (MAY) |
-| `run [opts] [--] argv…` | `terminal.run` | `--name --auto-name --cwd --on --label K=V --parent --no-parent --no-notify --outlive-parent --rm --keep --bg --timeout S`; one argv word with spaces or shell signs is sent as `line`; relative `--cwd` made absolute (logical `$PWD`); `caller` = `$HC_TERMINAL_ID` (when `HC_TERMINAL_SOCKET` matches) else `ppid:<pid>`. Waiting (default): prints the output, then `[rgn] <note>` lines; exit per C2. Template trailing `--flags` after the task are lifted out. [T: c5, c6] |
+| `run [opts] [--] argv…` | `terminal.run` | `--name --auto-name --cwd --on --label K=V --parent --no-parent --no-notify --outlive-parent --rm --keep --bg --timeout S`; one argv word with spaces or shell signs is sent as `line`; relative `--cwd` made absolute (logical `$PWD`); `caller` = `$REGINA_TERMINAL_ID` (when `REGINA_TERMINAL_SOCKET` matches) else `ppid:<pid>`. Waiting (default): prints the output, then `[rgn] <note>` lines; exit per C2. Template trailing `--flags` after the task are lifted out. [T: c5, c6] |
 | `ls [--all] [--label] [--table]` | `terminal.list` | [T: c5] |
 | `get [t] [--methods\|--process]` | `terminal.get` / `describe` / `process` | |
 | `attach [t] [--observe] [--history N]` | framed `terminal.attach` | raw tty; detach key config `detach_key` (default `ctrl+\`); prints `[detached from t]`, `[t finished: reason]` or `[lost the core; it keeps t running: rgn attach t]` on stderr; exit 0; no tty and no `--observe`: usage. Answers PING. Rewrites `ESC[?1004l`→`h`, strips `?9001`. |
@@ -1221,8 +1221,8 @@ Every command that calls the API starts a core when none answers, except
 (Windows) `server status`. Procedure: try to connect; if `core.lock` names
 another socket that answers: `unavailable` "the core listens at X, but this
 shell looks at Y"; create dirs (0700); spin on `core.lock` (10 ms steps, 15 s)
-until it is free; spawn `<this exe> serve` detached (env minus `HC_SCOPE` and
-`OSC7577_TOKEN`, plus `HC_RUNTIME=1`; stderr appended to `<state>/core.log`;
+until it is free; spawn `<this exe> serve` detached (env minus `REGINA_SCOPE` and
+`OSC7577_TOKEN`, plus `REGINA_RUNTIME=1`; stderr appended to `<state>/core.log`;
 Linux with a systemd user manager: a transient `systemd-run --user` unit, H3;
 macOS: a one-shot launchd job; else `setsid`); poll the socket every 10 ms up to
 15 s ("core did not start within 15 s"). The desktop app runs `server start`
@@ -1235,7 +1235,7 @@ unbuffered. Counts plain replies owed: blank lines and notifications get none,
 everything else (invalid JSON included) one. After `events.subscribe` or a
 framed `hello` it pumps raw. On stdin EOF it half-closes and keeps relaying
 until the core closes (Windows: until owed replies arrived). Exit 0; connect
-errors exit 5. `--session S` sets `HC_SESSION`. MUST [T: c8, m1].
+errors exit 5. `--session S` sets `REGINA_SESSION`. MUST [T: c8, m1].
 
 ---
 
@@ -1244,8 +1244,8 @@ errors exit 5. `--session S` sets `HC_SESSION`. MUST [T: c8, m1].
 General: every state file is written atomically (`<name>.tmp` beside it,
 `O_NOFOLLOW`, mode 0600, fsync, rename). JSON files carry **no version
 field**; readers ignore unknown fields; missing optional fields take defaults.
-Legacy refuses to start on a corrupt `terminals.json`, `core.json`,
-`machines.json` or `peers.json` (only `docs.json` is quarantined) [Q-3].
+A corrupt state file is renamed `<name>.bad`, logged, and the core starts
+without it (release 0.1.39 refused to start on most of them) [Q-3].
 Rule for the new server: it MUST read every file below as written by 0.1.39
 and SHOULD write files 0.1.39 can read back (keep every field 0.1.39
 requires), so a downgrade keeps working [Q-2].
@@ -1254,7 +1254,7 @@ requires), so a downgrade keeps working [Q-2].
 
 Unknown keys are ignored; any type or syntax error makes the whole file invalid
 (kind `config`, message `<path>: invalid configuration at line L, column C`,
-never quoting content; hint `fix ~/.config/herdr-core/config.toml`). A broken
+never quoting content; hint `fix ~/.config/regina-core/config.toml`). A broken
 file: `terminal.run` returns the error; listeners do not bind; other settings
 fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 
@@ -1263,9 +1263,9 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `shell` | string[] | `$SHELL` or `/bin/sh` (+`-l` on macOS) | new shells and kept replacements; empty is an error | MUST |
 | `detach_key` | string | `ctrl+\` | `ctrl+<a-z@[\]^_>`, CLI attach | MUST |
 | `wait_timeout` | seconds | 180 | default wait timeout | MUST |
-| `notes` | bool | true | notes to parents and `<hc from>` tags | MUST |
-| `notes_quiet` | seconds | 3 (`HC_QUIET_MS`) | quiet before typing | MUST |
-| `draft_wait` | seconds | 60 (`HC_DRAFT_MS`) | draft hold; 0 off | MUST |
+| `notes` | bool | true | notes to parents and `<regina from>` tags | MUST |
+| `notes_quiet` | seconds | 3 (`REGINA_QUIET_MS`) | quiet before typing | MUST |
+| `draft_wait` | seconds | 60 (`REGINA_DRAFT_MS`) | draft hold; 0 off | MUST |
 | `headless` | `"COLSxROWS"` | `200x120` | size with no viewer | MUST |
 | `history_mb` | float | 5 | scrollback per terminal (MiB) | MUST |
 | `raw_ring_mb` | float | max(4, history_mb) | legacy raw output ring | MAY |
@@ -1347,7 +1347,7 @@ decodable only by the same Ghostty version; undecodable means "no screen".
 | `quic-cert.der`, `quic-key.der` | D2 | MUST |
 | `restart-env.json` | H5 | MUST for cross-version restart [Q-1] |
 | `resume-<id>-<32hex>.json` / `.claim` | `{argv, cwd, shell}` ≤ 128 KiB, mode 0600, for `__resume` | MUST if kept terminals must resume across a swap |
-| `files/tN/` | uploads (A5 `terminal.put`); part files `.hc-put-<hex>` swept at start | MUST (paths returned to clients) |
+| `files/tN/` | uploads (A5 `terminal.put`); part files `.rgn-put-<hex>` swept at start | MUST (paths returned to clients) |
 | `file-copies/`, `execs/`, `parked/`, `bin/` | internal (copies in flight, exec sweep tokens, parked screens, CLI links for PATH) | MAY |
 
 ### S7. Templates
@@ -1356,7 +1356,7 @@ decodable only by the same Ghostty version; undecodable means "no screen".
 `---\n`; frontmatter until `\n---`; lines `key: value` (first colon; no YAML,
 quotes literal). Keys: `command` (required, run as `sh -c`), `description`,
 `ready` (`quiet` = wait for quiet; else wait for a status report, 60 s
-`HC_READY_MS`), `submit`, `stop`, `paste_gap_ms`; others ignored. Body = the
+`REGINA_READY_MS`), `submit`, `stop`, `paste_gap_ms`; others ignored. Body = the
 first message, joined with the task by a blank line. Errors: kind
 `invalid_template`. `templates.list` → `{templates[{name, description, command}]}`
 (a broken one is listed with its error). MUST [T: a12].
@@ -1384,7 +1384,7 @@ given up` [T: d8, d9, d10, s2].
   restart or update never ends them. A holder owns many PTYs; one "current"
   holder per core takes new terminals; holders of another build are told to
   drain and exit when empty. A holder with terminals and no core for 3 s
-  (`HC_HOLDER_GRACE_MS`) starts `<its exe path> serve` (backoff 3 s doubling to
+  (`REGINA_HOLDER_GRACE_MS`) starts `<its exe path> serve` (backoff 3 s doubling to
   60 s); with no terminals it exits. MUST (the property: programs survive core
   restarts and core crashes) [T: s3, s4].
 - `server.status.holders[]` lists `{instance (32 hex), pid, terminals,
@@ -1427,12 +1427,12 @@ No unit files are installed or enabled; nothing starts at boot. When the
 runtime dir is `/run/user/<uid>` and `/run/user/<uid>/systemd/private` exists,
 cores and holders are started as transient user units:
 `systemd-run --user --quiet --collect --service-type=exec (simple before 240)
---unit hc-serve-<8hex>|hc-hold-<8hex> -p EnvironmentFile=/run/user/<uid>/<unit>/environment
+--unit regina-serve-<8hex>|regina-hold-<8hex> -p EnvironmentFile=/run/user/<uid>/<unit>/environment
 -p RuntimeDirectory=<unit> -p RuntimeDirectoryMode=0700 -p RuntimeDirectoryPreserve=restart
 -p WorkingDirectory=<cwd or /> -p KillMode=process -p StandardOutput=null
 -p StandardError=append:<state>/core.log|holder.log -p OOMPolicy=continue (≥243)
 -p UnsetEnvironment=…`, with a per-state-dir ordering guard unit
-`hc-shutdown-<FNV-1a-64 of the state path, 16 hex>.service` (cores `After=`,
+`regina-shutdown-<FNV-1a-64 of the state path, 16 hex>.service` (cores `After=`,
 holders `Before=`) so at shutdown the core hands over before holders stop.
 Each holder is its own unit (killing the core's unit never touches programs).
 The core runs `loginctl --no-ask-password enable-linger -- <user>` once if no
@@ -1447,17 +1447,17 @@ the core's unit; linger fields), SHOULD (unit names).
 ### H4. macOS and Windows
 
 - macOS: the core is started as a one-shot launchd job in `gui/<uid>`
-  (label `dev.herdr.core.<pid>.<nanos>`, `ProgramArguments [exe, --hc-launchd]`,
+  (label `app.regina.core.<pid>.<nanos>`, `ProgramArguments [exe, --regina-launchd]`,
   `AbandonProcessGroup`, stderr to core.log), handing over env and rlimits
   through a private socket (JSON `{env:[[k,v]…], limits:[[res,soft,hard]…]}`,
-  ack byte 0x01), unless started over SSH. Bundle `Herdr Core.app`, bundle id
-  `dev.herdr.core`, installed under `~/.local/share/herdr-core/` (`current`,
+  ack byte 0x01), unless started over SSH. Bundle `Regina Core.app`, bundle id
+  `app.regina.core`, installed under `~/.local/share/regina-core/` (`current`,
   `active/`, `versions/`), entry links in `~/.local/bin/`. Codesign team
   `2W9652Q7QR`. MUST for installed Macs [Q-9].
 - Windows: no service, scheduled task or Run key; started on demand. Named pipes
   (P4, P9), ConPTY (`conpty\conpty.dll` beside the exe if present), one job
   object per terminal (programs die with their holder on Windows), installed
-  to `%LOCALAPPDATA%\Programs\herdr-core`. `server status` never autostarts.
+  to `%LOCALAPPDATA%\Programs\regina-core`. `server status` never autostarts.
   MUST.
 
 ### H5. Restart and handover
@@ -1469,7 +1469,7 @@ exit 0; programs keep running; the next core (started by the CLI's follow-up
 `screen:"exact"` [T: s3, s4]. `restart-env.json` `{machine_id, boot_id,
 written_ms, vars: [[{"Unix":[bytes]}, {"Unix":[bytes]}], …], fresh}` passes the
 environment to the next core (valid 3 min, same machine and boot; local keys
-`HOME XDG_* HC_SESSION HC_SOCKET …` come from the new launcher). `environment`
+`HOME XDG_* REGINA_SESSION REGINA_SOCKET …` come from the new launcher). `environment`
 requires `PATH` (else invalid_params). MUST (programs and screens survive a
 restart), [Q-1] for the file formats.
 
@@ -1482,52 +1482,52 @@ ones, replies `{"stopped":true}`, removes the socket, flushes, exits 0
 [T: c2, s5]. SIGTERM = handover (above). SIGHUP/SIGINT to the core are not
 handled (holders see a crash and restart a core; screens come back `inexact`).
 The holder installs no handlers. After a holder is lost the core sweeps
-processes carrying its terminals' `HC_SCOPE` (HUP, TERM, KILL), skipping any with
-`HC_RUNTIME=1`. MUST.
+processes carrying its terminals' `REGINA_SCOPE` (HUP, TERM, KILL), skipping any with
+`REGINA_RUNTIME=1`. MUST.
 
 ### H7. Updates and packaging
 
 - `rgn update [--version X] [--from F] [--force]`: manifest
-  `$HERDR_RELEASES_URL` (default `https://releases.herdr.dev`) +
-  `/core/latest.json` or `/core/<X.Y.Z>/manifest.json`, schema `{version,
+  `$REGINA_RELEASES_URL` (default `https://github.com/patcito/regina/releases`) +
+  `/latest/download/regina-core.json` or `/download/v<X.Y.Z>/regina-core.json`, schema `{version,
   generation, notes?, targets{"<os>-<arch>": {url, sha256}}}`; archives
-  `herdr-core-<target>.tar.gz` (Windows `.zip`) containing `herdr-core`, `rgn`
-  and `hc` links, `LICENSE`, `THIRD-PARTY-NOTICES` (macOS also the app bundle;
+  `regina-core-<target>.tar.gz` (Windows `.zip`) containing `regina-core`, `rgn`
+  link, `LICENSE`, `THIRD-PARTY-NOTICES` (macOS also the app bundle;
   Windows `conpty/`). Generation ≠ 1 refused without `--force`. Refused when a
   package manager owns the binary (`/Cellar/`, `/nix/store/`, `/mise/installs/`,
   or an unwritable folder: `installed_by` in `server.status`). Swap: copy to
-  `.herdr-core.new.<pid>`, check `--version`, rename over, restart a running
+  `.regina-core.new.<pid>`, check `--version`, rename over, restart a running
   core. JSON output `{path, was, now, restarted, pid, release?}` or up to date
-  `{release, now, updated:false}`; `now` is `hc <version>`. MUST (the app
+  `{release, now, updated:false}`; `now` is `rgn <version>`. MUST (the app
   parses `now`) [Q-10 for the release URL].
-- Arch packages (`packaging/arch`): `regina-core` installs `/usr/bin/herdr-core`
-  with `rgn` and `hc` symlinks and the licenses; no units, completions or man
+- Arch packages (`packaging/arch`): `regina-core` installs `/usr/bin/regina-core`
+  with `rgn` symlinks and the licenses; no units, completions or man
   page. MUST (names, links).
 
 ---
 
 ## 13. Environment variables (V)
 
-Read by server or CLI (MUST): `HC_SESSION`, `HC_SOCKET`, `XDG_STATE_HOME`,
+Read by server or CLI (MUST): `REGINA_SESSION`, `REGINA_SOCKET`, `XDG_STATE_HOME`,
 `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `HOME` (Windows `USERPROFILE`,
-`LOCALAPPDATA`, `APPDATA`, `USERNAME`), `SHELL`, `HC_TERMINAL_ID`,
-`HC_TERMINAL_SOCKET`, `PWD`, `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` (an SSH
+`LOCALAPPDATA`, `APPDATA`, `USERNAME`), `SHELL`, `REGINA_TERMINAL_ID`,
+`REGINA_TERMINAL_SOCKET`, `PWD`, `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` (an SSH
 login: Linux captures the login shell's environment with `$SHELL -l -c` for a
-new core; stripped from programs), `HC_RUNTIME` (marks core/holder processes:
-never swept), `HERDR_RELEASES_URL`.
+new core; stripped from programs), `REGINA_RUNTIME` (marks core/holder processes:
+never swept), `REGINA_RELEASES_URL`.
 
 Set for programs (MUST): T4.
 
 Tunables (SHOULD keep names and defaults; tests and docs use them; values in
-ms): `HC_HEARTBEAT_MS` 15000, `HC_PING_INTERVAL_MS` 2000, `HC_RECONNECT_MS`
-30000, `HC_SPAWN_MS` 10000, `HC_READY_MS` 60000, `HC_FOREGROUND_MS` 500,
-`HC_PORTS_MS` 2000, `HC_STITCH_MS` 15000, `HC_HOLDER_GRACE_MS` 3000,
-`HC_IMAGE_ANSWER_MS` 100, `HC_SETTLE_MS` 800, `HC_STARTED_MS` 5000,
-`HC_QUIET_MS` 3000, `HC_DRAFT_MS` 60000, `HC_RETAIN_MS` 86400000.
+ms): `REGINA_HEARTBEAT_MS` 15000, `REGINA_PING_INTERVAL_MS` 2000, `REGINA_RECONNECT_MS`
+30000, `REGINA_SPAWN_MS` 10000, `REGINA_READY_MS` 60000, `REGINA_FOREGROUND_MS` 500,
+`REGINA_PORTS_MS` 2000, `REGINA_STITCH_MS` 15000, `REGINA_HOLDER_GRACE_MS` 3000,
+`REGINA_IMAGE_ANSWER_MS` 100, `REGINA_SETTLE_MS` 800, `REGINA_STARTED_MS` 5000,
+`REGINA_QUIET_MS` 3000, `REGINA_DRAFT_MS` 60000, `REGINA_RETAIN_MS` 86400000.
 
-Test-only (MAY): `HC_TEST_TMPDIR`, `HC_SSH` (fake ssh), `HC_LOGIN_FILES`,
-`HC_LOGIN_CAPTURE`, macOS `HC_LAUNCHD_*`, `_HC_RESPONSIBLE_PID`,
-`HC_INSTALL_DIR`, `HC_CLI_EXE`.
+Test-only (MAY): `REGINA_TEST_TMPDIR`, `REGINA_SSH` (fake ssh), `REGINA_LOGIN_FILES`,
+`REGINA_LOGIN_CAPTURE`, macOS `REGINA_LAUNCHD_*`, `_REGINA_RESPONSIBLE_PID`,
+`REGINA_INSTALL_DIR`, `REGINA_CLI_EXE`.
 
 ---
 
@@ -1587,7 +1587,7 @@ Deliberately left to the implementer (MAY), with the property that must hold:
 - Internal registry fields of `terminals.json` that only the legacy core reads
   (S3) beyond what H2 adoption needs [Q-1].
 - The Lua scripting API of `rgn script` [Q-8].
-- Agent note wording typed into parent terminals (only the `<hc from="…">` tag
+- Agent note wording typed into parent terminals (only the `<regina from="…">` tag
   is a contract).
 
 Specified here but **not covered by the suite** (phase 2 must check these by
@@ -1605,54 +1605,47 @@ reattach after a line loss (M7), `server.restart --fresh`.
 
 ---
 
-## 17. Open questions for Pat
+## 17. Decisions (phase 1 questions, answered for 0.1.40)
 
-- **Q-1 Upgrade in place from 0.1.39.** Must the first switch from the legacy
-  server to the rewrite keep running programs? That needs the holder protocol
-  (H2), `restart-env.json` and either the libghostty-vt snapshot format (S5)
-  or accepting `screen:"inexact"` once. Options: (a) full adoption with exact
-  screens; (b) adopt holders, rebuild screens from the 1 MiB tail (inexact,
-  one time); (c) no adoption: the upgrade ends programs, kept terminals get new
-  shells. Recommendation: (b).
-- **Q-2 Downgrade.** Must 0.1.39 still start on a state directory the rewrite
-  wrote (S intro)? If yes the rewrite keeps every field 0.1.39 requires.
-- **Q-3 Corrupt state.** Legacy refuses to start on a broken `terminals.json`,
-  `core.json`, `machines.json` or `peers.json`. Keep, or quarantine to `.bad`
-  and start (like `docs.json`)? Recommendation: quarantine, except `core.json`
-  (identity: refuse, so pairings never silently break).
-- **Q-4 VT emulator.** The server needs a terminal emulator for paints, query
-  answers and history. Legacy links libghostty-vt (Ghostty, MIT, not herdr
-  code) and also has a lighter "raw ring" mode that answers some queries
-  differently (quirk 7). OK to keep libghostty-vt as a dependency of the open
-  rewrite, with one mode only? Recommendation: yes, emulator always on.
-- **Q-5 OSC 7577 resume.** `scripts/agent-resume` and `resume_rules` depend on
-  it. Keep as MUST?
-- **Q-6 Login records (utmp/wtmp, utempter).** Keep, or drop (records are
-  observable through `who`/`last` and `terminal.get.login`)?
-- **Q-7 Kitty file rewriting.** The README advertises `kitty_file_rewrite_roots`
-  but 0.1.39 never activates it. Implement it in the rewrite, or drop the
-  claim and keep ignoring the key?
-- **Q-8 `rgn script` (Lua 5.4, mlua).** Keep in the rewrite?
-- **Q-9 Herdr identities.** Bundle id `dev.herdr.core`, Apple team `2W9652Q7QR`,
-  launchd label `dev.herdr.core.*` and `Herdr Core.app` are upstream Herdr's.
-  Keep them for installed Macs, or move to Regina identities (with migration)?
-- **Q-10 Release source.** `rgn update` and the installers default to
-  `https://releases.herdr.dev`; the Arch packages use GitHub releases of
-  patcito/regina. Which one should the rewrite's `update` use?
-- **Q-11 Names.** `herdr-core`, `hc`, `HC_*` variables, `~/.config/herdr-core`,
-  the `herdr-app` document name and `HERDR_*` variables are MUST for
-  compatibility. Keep exactly, or add Regina names with these as aliases?
-- **Q-12 Platform scope for phase 2.** Linux only first, or Linux, macOS and
-  Windows at once?
-- **Q-13 Agent features.** About half of the API serves coding agents rather
-  than the apps (templates, notes and `<hc>` tags, draft gating, `wait
-  --children`, `interrupt`, stitched reads, `afar` call-backs between
-  machines). Must the rewrite keep all of it (this spec says MUST), or may some
-  move to a later phase?
-- **Q-14 Version number.** Continue `0.1.40`, or start `0.2.0`? (Protocol
-  generation stays 1 either way.)
+- **Q-1 Upgrade in place.** Adopt the previous release's holders so running
+  programs survive the first switch, accepting `screen:"inexact"` once where a
+  saved screen does not decode. Done by `rgn migrate --from <dir>` (H9); the
+  server itself never looks for a previous install's paths.
+- **Q-2 Downgrade.** Not required. The new server still writes every field the
+  previous release's files had, but nothing tests a downgrade.
+- **Q-3 Corrupt state.** A corrupt state file is renamed `<name>.bad`, logged,
+  and the core starts without it (`core.json` included: a new identity).
+- **Q-4 Emulator.** libghostty-vt (MIT), one mode: every terminal has an
+  emulator from its first byte. Built from `shared/vendor/ghostty` through
+  `shared/ghostty-sys`.
+- **Q-5, Q-6, Q-8, Q-13.** OSC 7577 resume, login records, `rgn script` and
+  every agent feature are kept (MUST as written above).
+- **Q-7 Kitty file rewriting.** Dropped: the key is parsed and ignored, the
+  claim is gone from the docs.
+- **Q-9, Q-10, Q-11 Names.** One product name throughout: binary
+  `regina-core`, CLI `rgn` (no other alias), `REGINA_*` variables,
+  `regina-core` folders, `app.regina.core` / `Regina Core.app` on macOS,
+  releases from GitHub (`REGINA_RELEASES_URL`, default
+  `https://github.com/patcito/regina/releases`). What clients already speak on
+  the wire stays: ALPN `regina/1`, `REGINA-AUTH`, `regina://pair`, frames,
+  features, methods.
+- **Q-12 Platforms.** Linux (x86_64, aarch64) first; macOS and Windows keep
+  compiling, their gaps are listed in `PORTING.md`.
+- **Q-14 Version.** 0.1.40.
 
----
+### H9. Migrating from a previous install
+
+`rgn migrate --from <dir>` takes a previous server's state directory. It reads
+`<dir>/core.lock` (that server's socket path), asks that server for a planned
+handover (`server.restart`) and waits for it to stop answering, copies
+`core.json`, `terminals.json`, `docs.json`, `machines.json`, `peers.json`,
+`quic-cert.der`, `quic-key.der`, `restart-env.json` and `screens/` into the new
+state directory (refused when one exists already, unless `--force`), writes
+`<state>/adopt.json` `{"holders": [socket paths beside the old socket]}`, and
+starts the new core at once. The core reads and deletes `adopt.json` at start
+and adopts those holders with the H2 protocol, within their 3 s grace.
+Installers pass the path in (for example from an environment variable); no
+previous product name is written in this repository.
 
 ## 18. Conformance suite map
 

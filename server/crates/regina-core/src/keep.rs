@@ -39,7 +39,8 @@ fn replacement(core: &Core, t: &Term) -> (Vec<String>, String) {
     let resumed = match (rule, &st.resume_cmd) {
         (Some(r), _) if r.allow == Some(false) => None,
         (Some(r), _) if r.command.is_some() => Some((r.command.clone().unwrap(), cwd.clone())),
-        (Some(r), Some(cmd)) if r.allow == Some(true) => Some((cmd.0.clone(), if cmd.1.is_empty() { cwd.clone() } else { cmd.1.clone() })),
+        (Some(r), Some(cmd)) if r.allow != Some(false) => Some((cmd.0.clone(), if cmd.1.is_empty() { cwd.clone() } else { cmd.1.clone() })),
+        (None, Some(cmd)) => Some((cmd.0.clone(), if cmd.1.is_empty() { cwd.clone() } else { cmd.1.clone() })),
         _ => None,
     };
     drop(st);
