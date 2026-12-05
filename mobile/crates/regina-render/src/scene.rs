@@ -450,10 +450,10 @@ mod tests {
     #[test]
     fn the_link_under_the_pointer_is_underlined_whoever_marked_it() {
         let mut f = Frame::blank(6, 1, Rgb::new(200, 200, 200), Rgb::new(10, 10, 10));
-        for c in 1..4 {
-            f.cells[c].text = "u".into();
-            f.cells[c].link = 1;
-            f.cells[c].attrs.set(Attrs::LINK, true);
+        for cell in &mut f.cells[1..4] {
+            cell.text = "u".into();
+            cell.link = 1;
+            cell.attrs.set(Attrs::LINK, true);
         }
         // A link found in the text (not marked by the program): no line until the pointer is on it.
         f.links.push(regina_frame::Link { uri: "https://x.example".into(), explicit: false });
