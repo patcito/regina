@@ -1,25 +1,67 @@
 # Regina server: porting notes
 
 Phase 2 implements the server for Linux (x86_64 and aarch64); Windows
-x86_64 is cross-built and listed below. macOS keeps compiling: its code
-paths are behind `cfg` in
-`server/crates/regina-core/src/platform.rs`, `paths.rs`, `store.rs`,
-`resume.rs`, `regina-holder` and `regina-cli`, and do the reduced thing
-listed here. Each item names the COMPAT rule it owes.
+x86_64 is cross-built and macOS (aarch64, x86_64) is built on a Mac, both
+listed below. Each item names the COMPAT rule it owes.
+
+## Building where
+
+| what | where | how |
+|---|---|---|
+| Linux core, Linux app, Arch packages | vm-ft | `scripts/build-release-local.sh` |
+| Windows core (zip, setup exe) | vm-ft, cross | `scripts/windows/build.sh` |
+| macOS core (aarch64, x86_64) | GitHub `macos-latest` | `scripts/macos/build-core.sh` |
+| macOS app (`Regina.app`, aarch64) | GitHub `macos-latest` | `scripts/macos/build-app.sh` |
+| Windows app (zip, setup exe) | GitHub `windows-latest` | `scripts/windows/build-app.sh`, `scripts/windows/package-app.sh` |
+
+`.github/workflows/desktop-builds.yml` runs the GitHub half, only when a
+release is published (`release: published`, or `workflow_dispatch`, which
+`release.yml` uses after it publishes); never on a push or a pull request.
+Each job tests what it built on the runner before it uploads it:
+`scripts/smoke-core.sh` (the core, natively), `scripts/test-release-installers.sh`
+(install.sh and `rgn update` on the Mac), `scripts/macos/smoke-app.sh`
+(install.sh `--app`, the app opens and starts the core) and
+`scripts/windows/smoke-install.sh` (install.ps1, both setup exes, the
+installed app opens and starts the core). With a tag, its last job attaches
+what passed to the release, regenerates install.sh / install.ps1 /
+regina-core.json for every target and runs `release.yml` again for
+SHA256SUMS.txt and the notes. To build and test without attaching anything:
+`gh workflow run desktop-builds.yml --ref <branch>`.
+
+The Mac and Windows builds are unsigned for distribution: the macOS app and
+core are signed ad hoc and not notarized (notarization needs an Apple
+Developer ID certificate), the Windows exes carry no Authenticode signature
+(SmartScreen asks once). install.sh and install.ps1 download with curl and
+Invoke-WebRequest, which set no quarantine flag or mark of the web.
 
 ## macOS
 
-- [ ] Autostart as a one-shot launchd job in `gui/<uid>` with label
-  `app.regina.core.<pid>.<nanos>`, env and rlimits handed over a private
-  socket, `--regina-launchd` on the core side (H4). Today: plain `setsid`.
+- [x] Autostart as a one-shot launchd job in `gui/<uid>` with label
+  `app.regina.core.<pid>.<nanos>` (`AbandonProcessGroup`, stderr to
+  core.log), env and rlimits handed over a private socket (JSON, ack 0x01),
+  `--regina-launchd <socket>` on the core side, which then execs `serve`
+  (H4). Finished jobs are unloaded before the next start. Over SSH, or when
+  `launchctl bootstrap` fails, the CLI says so and starts the core with
+  `setsid` (`regina-cli/src/autostart.rs`, `launchd`).
 - [ ] `--regina-install-bundle <src> <dest>` and the `Regina Core.app` bundle
-  layout under `~/.local/share/regina-core/` (H4, H7). Today: a stub.
-- [ ] Process facts (`foreground`, `terminal.process`, `terminal.complete`,
-  resume owner checks) through libproc / `proc_pidinfo` instead of `/proc`
-  (A5, T8). Today: no foreground, so `complete` is `unavailable`.
-- [ ] `terminal.ports` through `lsof` (A5). Today: an empty list.
+  layout under `~/.local/share/regina-core/` (H4, H7): needs the signing
+  identity; it answers that install.sh is the way. install.sh puts the plain
+  binary and the `rgn` link in `~/.local/bin`, as on Linux.
+- [x] Process facts (`foreground`, `terminal.process`, `terminal.complete`,
+  resume owner checks, scope sweeps) through libproc (`proc_pidinfo`,
+  `proc_listchildpids`, `proc_listallpids`) and `sysctl(KERN_PROCARGS2)` for
+  argv and environment (A5, T8; `regina-core/src/platform.rs`, `mac`). Only
+  this user's processes' argv, cwd and environment are readable; another
+  user's program shows its name.
+- [x] `terminal.ports` through `lsof -F` (A5).
+- [x] The holder waits with `select(2)`: macOS's `poll(2)` and kqueue do not
+  report terminal devices reliably.
 - [ ] Login records through `utmpx` (T4) are written but untested.
-- [ ] `host_id` uses the OS machine id (`IOPlatformUUID`, via `ioreg`) (A3).
+- [x] `host_id` uses the OS machine id (`IOPlatformUUID`, via `ioreg`) (A3).
+- `server.yml`'s `macos-check` job lints the server for both Apple targets on
+  Linux on every change (Zig's macOS headers, nothing linked): the server had
+  stopped compiling for Apple targets (`openpty`'s pointer types) without
+  anything noticing.
 
 ## Windows
 
@@ -71,13 +113,17 @@ the zip and runs `scripts/windows/smoke-wine.sh` under a pinned Wine.
   breaking away from a parent job, `install.ps1` end to end (pwsh on Linux
   runs it up to the Windows binary), and SmartScreen on the unsigned exe.
 
-The desktop app has no Windows build: Exact's Windows host
+The desktop app is built on GitHub's `windows-latest`
+(`scripts/windows/build-app.sh`): Exact's Windows host
 (`mobile/regina/.vendor/exact`, `host/windows/build.mjs`) refuses to build
-off Windows, needs the MSVC target (its Hermes bundle is
-`x86_64-pc-windows-msvc` only, and it copies the Visual C++ runtime found by
-`vswhere`) and `fxc.exe` from the Windows SDK for its D3D shaders. Building it
-needs a Windows machine with Visual Studio Build Tools, the Windows SDK and
-Zig; the app's own Rust crates are not the blocker.
+off Windows, needs the MSVC target, Visual Studio's C++ tools and
+redistributable (it copies the Visual C++ runtime found by `vswhere` beside
+the exe) and `fxc.exe` from the Windows SDK for its D3D shaders; the runner
+image has all of them. libghostty-vt is built by `shared/ghostty-vt`'s
+build script with Zig's MSVC target. `scripts/windows/package-app.sh` wraps
+the folder in `regina-app-windows-x86_64-setup.exe` (Inno Setup 6,
+`packaging/windows/regina-app.iss`: per user, Start menu, uninstaller), which
+also runs the release's `regina-core.exe __setup` so the app finds a core.
 
 ## Phase 3: the previous tree is gone
 

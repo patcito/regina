@@ -3,10 +3,14 @@
 # archives:
 #
 #   install.sh        what the app's "install core" runs on Linux and macOS
-#                     (curl -fsSL <releases>/latest/download/install.sh | sh)
+#                     (curl -fsSL <releases>/latest/download/install.sh | sh);
+#                     with REGINA_INSTALL_APP=1 on a Mac it also installs
+#                     Regina.app from the release's regina-app-macos-<arch>.zip
 #   install.ps1       the same on Windows (irm ... | iex): installs the
 #                     regina-core-windows-<arch>.zip of the release, or says
-#                     Windows is not supported yet when the release has none
+#                     Windows is not supported yet when the release has none;
+#                     with REGINA_INSTALL_APP=1 also the desktop app from its
+#                     regina-app-windows-<arch>.zip
 #   regina-core.json  the manifest `rgn update` reads (COMPAT.md H7):
 #                     {version, generation, targets{"<os>-<arch>": {url, sha256}}}
 #
@@ -14,8 +18,10 @@
 #   scripts/release-installers.sh <tag> <dir> [--releases-url URL]
 #
 # <dir> holds the release's regina-core-<os>-<arch>.tar.gz archives and its
-# regina-core-windows-<arch>.zip (the output of scripts/build-release-local.sh
-# and scripts/windows/build.sh). The manifest points at
+# regina-core-windows-<arch>.zip (the output of scripts/build-release-local.sh,
+# scripts/windows/build.sh and scripts/macos/build-core.sh), and may hold the
+# desktop apps (regina-app-windows-<arch>.zip, regina-app-macos-<arch>.zip, from
+# .github/workflows/desktop-builds.yml): install.ps1 lists the Windows ones. The manifest points at
 # <releases-url>/download/<tag>/<archive>; the default releases URL is the
 # GitHub one, a test passes a local server's.
 set -euo pipefail
@@ -65,7 +71,27 @@ for f in "$DIR"/regina-core-windows-*; do
 done
 archives=("$DIR"/regina-core-*.tar.gz)
 zips=("$DIR"/regina-core-windows-*.zip)
-[ "${#archives[@]}" -gt 0 ] || die "no regina-core-<os>-<arch>.tar.gz in $DIR"
+[ "$(( ${#archives[@]} + ${#zips[@]} ))" -gt 0 ] || die "no regina-core-<os>-<arch>.tar.gz or regina-core-windows-<arch>.zip in $DIR"
+app_targets=()
+for f in "$DIR"/regina-app-*; do
+  name=${f##*/}
+  case "$name" in
+    regina-app-windows-x86_64.zip | regina-app-windows-x86_64-setup.exe | regina-app-macos-aarch64.zip | regina-app-macos-x86_64.zip) ;;
+    *) die "$name: a desktop app is regina-app-windows-x86_64.zip (and its -setup.exe) or regina-app-macos-<aarch64|x86_64>.zip" ;;
+  esac
+  case "$name" in
+    regina-app-windows-*.zip)
+      command -v unzip >/dev/null 2>&1 || die "needs unzip to check $name"
+      unzip -Z1 "$f" | grep -iE '^Regina/[^/]+\.exe$' >/dev/null || die "$name holds no Regina/<app>.exe"
+      t=${name#regina-app-}
+      app_targets+=("'${t%.zip}'")
+      ;;
+    regina-app-macos-*.zip)
+      command -v unzip >/dev/null 2>&1 || die "needs unzip to check $name"
+      unzip -Z1 "$f" | grep -x 'Regina.app/Contents/Info.plist' >/dev/null || die "$name holds no Regina.app"
+      ;;
+  esac
+done
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -130,7 +156,9 @@ done
 sed "s/@@TAG@@/${TAG}/g" "${ROOT}/packaging/install/install.sh.in" > "${DIR}/install.sh"
 list="$(IFS=,; echo "${targets[*]}")"
 wlist="$(IFS=,; echo "${windows_targets[*]}")"
-sed -e "s/@@TAG@@/${TAG}/g" -e "s/@@TARGETS@@/${list//,/, }/g" -e "s/@@WINDOWS_TARGETS@@/${wlist//,/, }/g" "${ROOT}/packaging/install/install.ps1.in" > "${DIR}/install.ps1"
+alist="$(IFS=,; echo "${app_targets[*]}")"
+sed -e "s/@@TAG@@/${TAG}/g" -e "s/@@TARGETS@@/${list//,/, }/g" -e "s/@@WINDOWS_TARGETS@@/${wlist//,/, }/g" \
+  -e "s/@@WINDOWS_APP_TARGETS@@/${alist//,/, }/g" "${ROOT}/packaging/install/install.ps1.in" > "${DIR}/install.ps1"
 for f in install.sh install.ps1; do
   ! grep -q '@@' "${DIR}/${f}" || die "${f}: a placeholder is left"
 done

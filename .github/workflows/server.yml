@@ -13,6 +13,9 @@ on:
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
       - 'scripts/windows/**'
+      - 'scripts/macos/check-env.sh'
+      - 'scripts/macos/zig-cc'
+      - 'scripts/smoke-core.sh'
       - '.github/workflows/server.yml'
   push:
     branches: [main]
@@ -27,6 +30,9 @@ on:
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
       - 'scripts/windows/**'
+      - 'scripts/macos/check-env.sh'
+      - 'scripts/macos/zig-cc'
+      - 'scripts/smoke-core.sh'
       - '.github/workflows/server.yml'
 
 jobs:
@@ -121,6 +127,43 @@ jobs:
               *) echo "mobile/crates/$c is not in the clippy list of .github/workflows/server.yml" >&2; exit 1 ;;
             esac
           done
+
+  macos-check:
+    # The server type-checked for both Apple targets on Linux (Zig compiles
+    # the C dependencies against its macOS headers, nothing is linked), and
+    # the native smoke test on Linux. The macOS binaries themselves are built
+    # and tested on a Mac only when a release is published (desktop-builds.yml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-check
+          workspaces: |
+            server
+      - name: Clippy (aarch64-apple-darwin, x86_64-apple-darwin)
+        run: |
+          . scripts/macos/check-env.sh
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo clippy --manifest-path server/Cargo.toml --workspace --all-targets --locked --target "$t" -- -D warnings
+          done
+      - name: Native smoke test (scripts/smoke-core.sh)
+        run: |
+          cargo build --manifest-path server/Cargo.toml -p regina --locked
+          mkdir -p "$RUNNER_TEMP/core"
+          cp server/target/debug/regina-core "$RUNNER_TEMP/core/"
+          ln -s regina-core "$RUNNER_TEMP/core/rgn"
+          scripts/smoke-core.sh "$RUNNER_TEMP/core"
 
   windows:
     # The Windows server, cross-built on Linux (scripts/windows/build.sh): no

@@ -35,6 +35,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY=${PYTHON:-python3}
 command -v jq >/dev/null || { echo "$0: needs jq" >&2; exit 64; }
 jqt() { jq -e "$@" >/dev/null; }
+# GNU sha256sum, or macOS's shasum: the same output format.
+sha256sum() { if command -v sha256sum >/dev/null 2>&1; then command sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
 T="$(mktemp -d)"
 server_pid=""
@@ -83,7 +85,7 @@ mkdir -p "$srv/bad/download" "$srv/bad/latest"
 cp -r "$good" "$srv/bad/download/$TAG"
 printf 'tampered\n' > "$T/pkg/EXTRA"
 tar -C "$T/pkg" -czf "$srv/bad/download/$TAG/$ASSET" regina-core rgn LICENSE EXTRA
-sed -i "s|$URL/good/|$URL/bad/|" "$srv/bad/download/$TAG/regina-core.json"
+sed "s|$URL/good/|$URL/bad/|" "$srv/bad/download/$TAG/regina-core.json" >"$T/bad.json" && mv "$T/bad.json" "$srv/bad/download/$TAG/regina-core.json"
 ln -s "../download/$TAG" "$srv/bad/latest/download"
 
 $PY -m http.server --bind 127.0.0.1 --directory "$srv" "$port" >"$T/http.log" 2>&1 &
