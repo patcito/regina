@@ -1,7 +1,8 @@
 # Regina server: porting notes
 
-Phase 2 implements the server for Linux (x86_64 and aarch64). macOS and
-Windows keep compiling: their code paths are behind `cfg` in
+Phase 2 implements the server for Linux (x86_64 and aarch64); Windows
+x86_64 is cross-built and listed below. macOS keeps compiling: its code
+paths are behind `cfg` in
 `server/crates/regina-core/src/platform.rs`, `paths.rs`, `store.rs`,
 `resume.rs`, `regina-holder` and `regina-cli`, and do the reduced thing
 listed here. Each item names the COMPAT rule it owes.
@@ -22,18 +23,61 @@ listed here. Each item names the COMPAT rule it owes.
 
 ## Windows
 
-- [ ] Named-pipe listener at `\\.\pipe\regina-core-<user>-<session>.sock` with
-  the DACL / mandatory label of P9; the core's accept loop is Unix-socket only.
-- [ ] Holders on ConPTY (`conpty\conpty.dll` beside the exe when present), one
-  job object per terminal, pipe sockets for the holder protocol (H1, H4).
-- [ ] `.cmd` shims for `rgn` on PATH (`REGINA_CLI_EXE`, T4).
-- [ ] `MachineGuid` as the OS machine id (S2).
-- [ ] Zip installs and `install.ps1` for `rgn update` and `machine add
-  --install` (H7, M9). Today: `unsupported`, and the release's `install.ps1`
-  (`packaging/install/install.ps1.in`) only says Windows is not supported yet;
-  `scripts/release-installers.sh` refuses a `regina-core-windows-*` archive
-  until a real one is written.
-- [ ] `server status` must not autostart on Windows (C4, quirk 5).
+Built by cross-compiling on Linux (`scripts/windows/build.sh`): Rust's
+`x86_64-pc-windows-gnu` target with Zig 0.16 as C compiler, linker and
+dlltool (`scripts/windows/env.sh`), so no Windows machine, MSVC or mingw
+install is involved. The runtime is static: `scripts/windows/deploy.py` walks
+the PE import tables and fails on any DLL Windows does not ship (none today).
+Output: `regina-core-windows-x86_64.zip` (`regina-core.exe`, its copy
+`rgn.exe`, `LICENSE`, `THIRD-PARTY-NOTICES`) and
+`regina-core-windows-x86_64-setup.exe` (the same binary; double-clicked it
+installs per user). CI's `windows` job (`.github/workflows/server.yml`)
+cross-builds, runs clippy for the target, tests the release installers with
+the zip and runs `scripts/windows/smoke-wine.sh` under a pinned Wine.
+
+- [x] Named-pipe listener at `\\.\pipe\regina-core-<user>-<session>.sock` with
+  the DACL / mandatory label of P9, remote clients rejected, first instance
+  exclusive; clients check the pipe's server runs as the same user
+  (`regina-holder/src/pipe.rs`, `regina-core/src/local.rs`).
+- [x] Holders on ConPTY (`conpty\conpty.dll` beside the exe when present, else
+  the system's), one job object per terminal (kill on close), pipes for the
+  holder protocol (`regina-holder/src/{windows,conpty}.rs`). Holder pipes are
+  per user (P5) and recorded in `<state>/holder-pipes` besides the
+  `\\.\pipe\` listing (S6).
+- [x] `.cmd` shims for `rgn` on PATH (`REGINA_CLI_EXE`, T4) when no `rgn.exe`
+  sits beside the core.
+- [x] `MachineGuid` as the OS machine id (S2); `core.lock` with `LockFileEx`
+  (P8); process tree, parent and names from the Tool Help snapshot (resume
+  owner checks, `terminal.process` names, exec timeouts end the tree).
+- [x] Zip installs: `install.ps1` and the setup exe (H7), `rgn update` swaps
+  by renaming the running binary aside. `rgn machine add --install` to a
+  Windows machine (M9) still answers `unsupported`.
+- [x] `server status` does not autostart on Windows (C4, quirk 5).
+- [x] `rgn attach` on the console: raw VT input and output, UTF-8 code page,
+  the size polled (no SIGWINCH).
+- Reduced: no signals (SIGNAL 2 types Ctrl+C, any other ends the job),
+  FOREGROUND -1, TERMIOS 0, so `terminal.complete` and the foreground facts
+  are `unavailable`; process `argv`/`cwd` of other processes are not read (the
+  image name only); `terminal.ports` is an empty list; no login records; the
+  scope sweep after a lost holder is not needed (the job ends its programs).
+- Tested under Wine 11.22 only (headless, `scripts/windows/smoke-wine.sh`):
+  autostart over the pipe, a `cmd.exe` program's output and exit code, typed
+  input, a planned restart and a crashed core both adopting the held terminal,
+  kill, stop, `server status`, the setup into `%LOCALAPPDATA%` and the user
+  PATH. **Not yet run on a real Windows**: the P9 security descriptor and the
+  mandatory label (Wine does not enforce them), the `\\.\pipe\` listing (Wine
+  cannot list pipes, so adoption there used `holder-pipes`), ConPTY's own
+  conhost (Wine has its own), `rgn attach` in a real console, job objects
+  breaking away from a parent job, `install.ps1` end to end (pwsh on Linux
+  runs it up to the Windows binary), and SmartScreen on the unsigned exe.
+
+The desktop app has no Windows build: Exact's Windows host
+(`mobile/regina/.vendor/exact`, `host/windows/build.mjs`) refuses to build
+off Windows, needs the MSVC target (its Hermes bundle is
+`x86_64-pc-windows-msvc` only, and it copies the Visual C++ runtime found by
+`vswhere`) and `fxc.exe` from the Windows SDK for its D3D shaders. Building it
+needs a Windows machine with Visual Studio Build Tools, the Windows SDK and
+Zig; the app's own Rust crates are not the blocker.
 
 ## Phase 3: the previous tree is gone
 
