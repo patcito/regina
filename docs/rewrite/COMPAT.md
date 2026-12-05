@@ -58,7 +58,7 @@ Legend of names used below: `<state>` is the session state directory (P2),
 | P6 | Path length: if the client socket, or the holder base plus 9 bytes, exceeds the OS limit (Linux 107, macOS 103, Windows 256) every command fails with kind `usage`: `the socket path for session "S" is too long here (N bytes; this system allows M)`, hint `use a shorter REGINA_SESSION (or socket in the config)`. | MUST |
 | P7 | Directories the server creates (state dir, socket dir, every missing ancestor) get mode 0700. Existing directories are never re-moded. | MUST |
 | P8 | `<state>/core.lock`: opened without truncation, exclusive non-blocking `flock` held for the core's life. A `serve` that cannot take it exits 0 silently. If something already answers on the socket, `serve` fails "another core already listens at <path>". The winner truncates the file and writes the socket path's raw bytes, **no trailing newline**. Clients and the desktop app read it (trimmed) as "where the core listens". | MUST |
-| P9 | Socket mode: the Unix socket is created with the process umask inside the 0700 directory (legacy: `srwxr-xr-x`). Windows pipes: DACL `D:P(A;;GA;;;SY)(A;;GA;;;<user SID>)`, mandatory label ME (HI when elevated), remote clients rejected. | MUST (Windows ACL), MAY (Unix mode) |
+| P9 | Socket mode: the Unix socket is created inside the 0700 directory (legacy: umask, `srwxr-xr-x`); 0.1.40 sets the core's and the holders' sockets to 0600 and accepts only peers of the same uid (`SO_PEERCRED`, `getpeereid`). Windows pipes: DACL `D:P(A;;GA;;;SY)(A;;GA;;;<user SID>)`, mandatory label ME (HI when elevated), remote clients rejected. | MUST (Windows ACL), MAY (Unix mode) |
 
 ---
 
@@ -83,6 +83,8 @@ Legend of names used below: `<state>` is the session state directory (P2),
 - Plain-mode `machine.exec` and `terminal.send` are cancelled when the client
   closes its side; `terminal.put` finishes only once its reply cannot be
   delivered (so `printf … | rgn connect` still gets the path). MUST.
+- A plain-mode line longer than 16 MiB (the frame payload limit) is refused
+  with `invalid_request` "line too long" and the connection ends. MAY (bound).
 
 ### A2. Messages and errors
 
@@ -466,6 +468,11 @@ mode [Q-4].
   non-observe viewer the terminal takes the headless size (config `headless`,
   default 200x120). A size change (both values non-zero, different) resizes
   the PTY, emits a `size` event. MUST [T: w4, w15_last_active_viewer_owns_the_size].
+- Grid sizes from RESIZE, `terminal.attach` and `terminal.run` are clamped to
+  1024 columns by 512 rows, attach `history` to 100 000 lines, FACTS `cell`
+  to 1..1024 px (others ignored); out-of-range values are clamped, never
+  refused beyond the 1-65535 check above, so existing clients keep working.
+  MAY (the bounds).
 - FOCUS: 1 is activity; the server types `ESC[I` / `ESC[O` into the program only
   for a non-observer and only while the program enabled DEC mode 1004. Also
   sets scheduling priority. MUST [T: w13].
@@ -968,6 +975,10 @@ program gets two answers). Answers:
   name the command to resume a kept terminal (`argv` base64 list, `cwd`).
   Never shown in any reply; passes through to viewers unchanged.
   `scripts/agent-resume` (Claude Code / Codex hooks) emits them. MUST [Q-5].
+  The MAC stays SHA-256 over body and token (not HMAC): it is the Program
+  Resume Protocol other terminals and the shell hook speak, a token-suffixed
+  SHA-256 is not open to length extension, and the record is also bound to
+  a live descendant process of the same user within 60 s. Accepted.
 
 ### T9. Agent typing gates
 
@@ -1100,6 +1111,12 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
   dialer are `{"method":"notes","params":{"parent":"tN","text":…}}`; parent
   finished → `{"method":"$/orphaned","params":{"parent":"<dialer id>/tN"}}`
   (accepted only from a peer; kills `die_with_parent` children). MUST.
+- Both come from another core, so both are checked (0.1.40): `notes` needs a
+  parent with `afar` naming that core, is dropped when config `notes` is off,
+  and carries only `<regina from="name/tN">finished: exited N | ended by
+  signal N | reason</regina>` (rebuilt locally with the peer's name; anything
+  else is `invalid_params`). `$/orphaned` reaches only children whose parent
+  is one of that peer's own terminals (`<peer name>/tN`). MUST.
 
 ### M7. Relayed attach
 
@@ -1695,9 +1712,11 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 | `tests/cli.rs` | B, C, P, R | 14 |
 | `tests/api.rs` | A, E, S7 | 15 |
 | `tests/framed.rs` | W | 18 |
-| `tests/direct.rs` | D | 12 |
+| `tests/direct.rs` | D | 13 |
 | `tests/machines.rs` | M | 3 |
 | `tests/state.rs` | S, H | 8 |
+| `tests/regress.rs` | review regressions: hostile input, handover, peers, sockets, files | 7 |
+| `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token bans | 2 |
 | `tests/perf.rs` | ARCH §2 (ignored by default; prints numbers) | 1 |
 
 Golden fixtures: `REGINA_CAPTURE=1 run.sh` rewrites them from the legacy binary
