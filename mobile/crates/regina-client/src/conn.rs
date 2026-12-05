@@ -481,7 +481,7 @@ fn remote_line(session: Option<&str>) -> Result<String, Error> {
         None => String::new(),
     };
     Ok(format!(
-        "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {env}exec \"$p\" connect'"
+        "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {env}exec \"$p\" connect'"
     ))
 }
 
@@ -1054,11 +1054,11 @@ mod tests {
     fn the_remote_line_is_the_old_cores_own_words() {
         assert_eq!(
             remote_line(None).unwrap(),
-            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; exec \"$p\" connect'"
+            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; exec \"$p\" connect'"
         );
         assert_eq!(
             remote_line(Some("work")).unwrap(),
-            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; REGINA_SESSION=work exec \"$p\" connect'"
+            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; REGINA_SESSION=work exec \"$p\" connect'"
         );
         // No session and an empty one are the same thing.
         assert_eq!(remote_line(Some("")).unwrap(), remote_line(None).unwrap());

@@ -143,6 +143,38 @@ struct MachineBook {
     asked_at: f64,
 }
 
+/// A host's core offering a previous server's state to import (COMPAT H9):
+/// asked once per connection (`server.status.previous_state`).
+#[derive(Clone, Debug, Default)]
+struct PreviousBook {
+    /// Asked on this connection already.
+    asked: bool,
+    /// The `server.status` call in flight.
+    status: Option<u64>,
+    /// The previous state folder the core offers ("" when none).
+    path: String,
+    /// The `server.import_previous` call in flight.
+    importing: Option<u64>,
+    /// What the last import said.
+    note: String,
+}
+
+/// The one-button import prompt for one host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviousView {
+    /// The host's core found a previous server's state and offers it.
+    pub offered: bool,
+    pub path: String,
+    pub busy: bool,
+    pub note: String,
+}
+
+/// The previous state folder a `server.status` answer offers, if any.
+pub fn previous_path(status_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(status_json).ok()?;
+    v.get("previous_state")?.get("path")?.as_str().filter(|p| !p.is_empty()).map(str::to_owned)
+}
+
 /// What the Machines screen shows for one host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MachinesView {
@@ -634,6 +666,8 @@ pub struct AppCore {
     settled: BTreeSet<String>,
     /// What each host's core says about the machines it reaches, while the Machines screen is open.
     machine_books: BTreeMap<HostId, MachineBook>,
+    /// What each host's core offers to import from a previous server.
+    previous: BTreeMap<HostId, PreviousBook>,
     /// When the Machines screen last asked (ms), so the lists are only fetched while it is in use.
     machines_wanted: f64,
     now: f64,
@@ -712,6 +746,7 @@ impl AppCore {
             zoomed: BTreeSet::new(),
             settled: BTreeSet::new(),
             machine_books: BTreeMap::new(),
+            previous: BTreeMap::new(),
             machines_wanted: f64::NEG_INFINITY,
             now: 0.0,
             hosts_dirty: false,
@@ -1313,6 +1348,13 @@ impl AppCore {
             match e {
                 BackendEvent::Log { host, line } => self.log(format!("{host}: {line}")),
                 BackendEvent::State { host, state } => {
+                    // A core that comes back (after an import, a new one) is asked again.
+                    if !state.is_connected() {
+                        if let Some(b) = self.previous.get_mut(&host) {
+                            b.asked = false;
+                            b.status = None;
+                        }
+                    }
                     if matches!(state, ConnectionState::Reconnecting { .. }) && !self.auto_reconnect {
                         // The client would retry on its own: hang up instead, as asked.
                         self.log(format!("{host}: connection lost; not reconnecting (Reconnect Automatically is off)"));
@@ -1385,6 +1427,7 @@ impl AppCore {
                         self.git_answer(&host, token, result);
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
+                    } else if self.previous_answer(&host, token, &result) {
                     } else {
                         self.machine_answer(&host, token, result);
                     }
@@ -1393,6 +1436,7 @@ impl AppCore {
             }
         }
         self.poll_machines(now);
+        self.poll_previous();
         self.poll_git(now);
         self.send_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
@@ -1474,6 +1518,70 @@ impl AppCore {
             },
             None => MachinesView { connected, ..Default::default() },
         }
+    }
+
+    // ---- a previous server's state (COMPAT H9) --------------------------------------
+
+    /// The import prompt for `host`: shown while its core offers a previous
+    /// server's state (a core with no terminals of its own yet).
+    pub fn previous_state(&self, host: &str) -> PreviousView {
+        match self.previous.get(host) {
+            Some(b) => PreviousView { offered: !b.path.is_empty(), path: b.path.clone(), busy: b.importing.is_some(), note: b.note.clone() },
+            None => PreviousView::default(),
+        }
+    }
+
+    /// The one button: `server.import_previous` on `host`'s core. Its core
+    /// hands over to one on the imported state; the connection comes back to it.
+    pub fn import_previous(&mut self, host: &str) -> Result<(), String> {
+        if self.previous.get(host).is_none_or(|b| b.path.is_empty()) {
+            return Err("Nothing to import on this host.".into());
+        }
+        let token = self.backend_mut().rpc(host, "server.import_previous", "{}".into()).map_err(|e| e.to_string())?;
+        let b = self.previous.entry(host.to_string()).or_default();
+        b.importing = Some(token);
+        b.note.clear();
+        Ok(())
+    }
+
+    /// Asks each newly connected host's core once whether it offers a previous state.
+    fn poll_previous(&mut self) {
+        for c in self.all_configs() {
+            if !self.backend().state(&c.id).is_connected() || self.previous.get(&c.id).is_some_and(|b| b.asked) {
+                continue;
+            }
+            self.previous.entry(c.id.clone()).or_default().asked = true;
+            if let Ok(token) = self.backend_mut().rpc(&c.id, "server.status", "{}".into()) {
+                if let Some(b) = self.previous.get_mut(&c.id) {
+                    b.status = Some(token);
+                }
+            }
+        }
+    }
+
+    /// A `server.status` or `server.import_previous` answer of this book (true when it was one).
+    fn previous_answer(&mut self, host: &str, token: u64, result: &Result<String, String>) -> bool {
+        let Some(b) = self.previous.get_mut(host) else { return false };
+        if b.status == Some(token) {
+            b.status = None;
+            // An older core (or an error) offers nothing.
+            b.path = result.as_ref().ok().and_then(|t| previous_path(t)).unwrap_or_default();
+            return true;
+        }
+        if b.importing == Some(token) {
+            b.importing = None;
+            match result {
+                Ok(_) => {
+                    b.note = "Importing your previous server's state. Its terminals keep running.".into();
+                    b.path.clear();
+                }
+                Err(e) => b.note = format!("Could not import: {e}"),
+            }
+            let note = b.note.clone();
+            self.log(format!("{host}: {note}"));
+            return true;
+        }
+        false
     }
 
     /// Asks every connected host for its machines now and then while the
@@ -3325,6 +3433,36 @@ mod tests {
         // A host that is not connected has no list.
         assert!(!a.machines("nohost").connected);
         assert!(a.machine_op("nohost", MachineOp::Remove { name: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn a_core_that_offers_a_previous_state_gets_the_one_import_button() {
+        assert_eq!(previous_path(r#"{"live":0,"previous_state":{"path":"/s/prev-core/default","terminals":2}}"#).as_deref(), Some("/s/prev-core/default"));
+        assert_eq!(previous_path(r#"{"live":0}"#), None, "a core with nothing to offer (or 0.1.39)");
+        assert_eq!(previous_path("not json"), None);
+        let mut a = demo_app();
+        a.tick(1_000.0);
+        a.tick(2_000.0);
+        // The demo core is asked once and offers nothing.
+        assert!(a.previous.get("demostudio").is_some_and(|b| b.asked && b.status.is_none()));
+        assert!(!a.previous_state("demostudio").offered);
+        assert!(a.import_previous("demostudio").is_err(), "no button without an offer");
+        // A core that offers one: the button shows, a press calls the core, and its answer is the note.
+        a.previous.insert("demostudio".into(), PreviousBook { asked: true, status: Some(7), ..Default::default() });
+        assert!(a.previous_answer("demostudio", 7, &Ok(r#"{"previous_state":{"path":"/s/prev-core/default"}}"#.into())));
+        let v = a.previous_state("demostudio");
+        assert!(v.offered && v.path == "/s/prev-core/default" && !v.busy, "{v:?}");
+        a.import_previous("demostudio").unwrap();
+        assert!(a.previous_state("demostudio").busy);
+        a.tick(3_000.0);
+        let v = a.previous_state("demostudio");
+        assert!(!v.busy && v.note.starts_with("Could not import"), "the demo core has no import: {v:?}");
+        let token = 99;
+        a.previous.get_mut("demostudio").unwrap().importing = Some(token);
+        assert!(a.previous_answer("demostudio", token, &Ok(r#"{"importing":true}"#.into())));
+        let v = a.previous_state("demostudio");
+        assert!(!v.offered && v.note.starts_with("Importing"), "{v:?}");
+        assert!(!a.previous_answer("demostudio", 12345, &Ok(String::new())), "another call's answer is not ours");
     }
 
     #[test]
