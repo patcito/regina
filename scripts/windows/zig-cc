@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# C compiler and linker for x86_64-pc-windows-gnu: `zig cc`, which carries
+# the mingw-w64 headers and import libraries, so no mingw toolchain is needed.
+# cargo uses it as CC_x86_64_pc_windows_gnu and as the target's linker.
+set -euo pipefail
+args=()
+for a in "$@"; do
+  case $a in
+    # cc-rs names the target itself; zig takes it from -target below.
+    --target=*) ;;
+    # rustc's windows-gnu link line names GCC's runtime and unwinder, mingw's
+    # pthread archive and msvcrt; zig links compiler-rt and the UCRT itself,
+    # and its libunwind is the unwinder.
+    -lgcc_s | -lgcc | -l:libpthread.a | -lmsvcrt) ;;
+    -lgcc_eh) args+=(-lunwind) ;;
+    # GNU ld only (lld ignores -O1 with a warning, and rejects the other).
+    -Wl,--disable-auto-image-base | -Wl,-O1) ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec "${ZIG:-zig}" cc -target x86_64-windows-gnu "${args[@]}"
