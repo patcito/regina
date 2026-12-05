@@ -5,8 +5,9 @@
 # which uploads the built assets to the GitHub Release for `<tag>`.
 #
 # This workflow takes those uploaded release assets for `<tag>`, verifies them,
-# computes & uploads SHA256SUMS.txt + release notes (with asset and unpacked
-# binary SHA-256 checksums), and optionally publishes all four AUR packages
+# checks that install.sh / install.ps1 / regina-core.json describe the core
+# archive, computes & uploads SHA256SUMS.txt + release notes (with asset and
+# unpacked binary SHA-256 checksums), and optionally publishes all four AUR packages
 # (regina-core, regina-app, regina-core-bin, regina-app-bin).
 name: release
 
@@ -53,6 +54,9 @@ jobs:
 
           expected=(
             "regina-core-linux-x86_64.tar.gz"
+            "install.sh"
+            "install.ps1"
+            "regina-core.json"
             "regina-exact-linux-x86_64.tar.gz"
             "regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
             "regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
@@ -80,12 +84,32 @@ jobs:
               || { echo "regina-core-linux-x86_64.tar.gz has no $name -> regina-core link" >&2; exit 1; }
           done
 
+          # install.sh, install.ps1 and regina-core.json (scripts/release-installers.sh)
+          # must describe these very archives: the app's "install core" runs
+          # install.sh / install.ps1 from /latest/download, and `rgn update`
+          # reads regina-core.json (COMPAT.md H7).
+          core_tar_sha="$(sha256sum release-assets/regina-core-linux-x86_64.tar.gz | awk '{print $1}')"
+          core_url="https://github.com/${GH_REPO}/releases/download/${TAG}/regina-core-linux-x86_64.tar.gz"
+          jq -e --arg v "${TAG#v}" --arg u "$core_url" --arg s "$core_tar_sha" '
+              .version == $v
+              and (.generation | type) == "number"
+              and (.targets | keys) == ["linux-x86_64"]
+              and .targets["linux-x86_64"] == {url: $u, sha256: $s}
+            ' release-assets/regina-core.json >/dev/null \
+            || { echo "regina-core.json does not describe ${TAG}'s core archive:" >&2; cat release-assets/regina-core.json >&2; exit 1; }
+          sh -n release-assets/install.sh
+          grep -qx "TAG='${TAG}'" release-assets/install.sh \
+            || { echo "install.sh does not install ${TAG}" >&2; exit 1; }
+          grep -q "Windows is not supported yet: release ${TAG} has no Windows build" release-assets/install.ps1 \
+            || { echo "install.ps1 is not ${TAG}'s" >&2; exit 1; }
+
           core_bin_sha="$(sha256sum inspect/regina-core | awk '{print $1}')"
           app_bin_sha="$(sha256sum inspect/*/bin/regina-linux | awk '{print $1}')"
 
           (
             cd release-assets
-            sha256sum regina-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz "$core_pkg" "$app_pkg" > SHA256SUMS.txt
+            sha256sum regina-core-linux-x86_64.tar.gz install.sh install.ps1 regina-core.json \
+              regina-exact-linux-x86_64.tar.gz "$core_pkg" "$app_pkg" > SHA256SUMS.txt
           )
           sums_sha="$(sha256sum release-assets/SHA256SUMS.txt | awk '{print $1}')"
 
@@ -112,7 +136,8 @@ jobs:
             echo ""
             echo "- **Arch Linux**: \`sudo pacman -U ${core_pkg} ${app_pkg}\`"
             echo "- **AUR**: \`yay -S regina-core-bin regina-app-bin\` (or from-source \`regina-core regina-app\`)"
-            echo "- **Linux VMs (core only)**: extract \`regina-core-linux-x86_64.tar.gz\` into a folder on PATH: it holds \`regina-core\` and the CLI link \`${CLI} -> regina-core\`"
+            echo "- **Linux (core only, no sudo)**: \`curl -fsSL https://github.com/${GH_REPO}/releases/latest/download/install.sh | sh\` installs \`regina-core\` and \`${CLI}\` in \`~/.local/bin\`, checked against \`SHA256SUMS.txt\`"
+            echo "- **Linux VMs (core only, by hand)**: extract \`regina-core-linux-x86_64.tar.gz\` into a folder on PATH: it holds \`regina-core\` and the CLI link \`${CLI} -> regina-core\`"
           } > RELEASE_NOTES.md
 
           cat RELEASE_NOTES.md

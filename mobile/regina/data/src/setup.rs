@@ -107,11 +107,12 @@ pub fn package_hint(os: &str, installed: bool) -> String {
     }
 }
 
-/// The newest core release, from the release list (`core/latest.json`).
+/// The newest core release, from the latest release's manifest
+/// (`latest/download/regina-core.json`, the one `rgn update` reads).
 fn fetch_core_latest() -> Option<String> {
     let base = std::env::var("REGINA_RELEASES_URL").unwrap_or_else(|_| core_local::RELEASES_URL.into());
     let out = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", &format!("{}/core/latest.json", base.trim_end_matches('/'))])
+        .args(["-fsSL", "--max-time", "10", &format!("{}/latest/download/regina-core.json", base.trim_end_matches('/'))])
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;

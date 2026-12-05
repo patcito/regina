@@ -70,7 +70,7 @@ impl Decoder {
         self.buf.extend_from_slice(bytes);
     }
 
-    pub fn next(&mut self) -> Result<Option<(u32, u8, Vec<u8>)>, String> {
+    pub fn next_frame(&mut self) -> Result<Option<(u32, u8, Vec<u8>)>, String> {
         if self.buf.len() < HEADER {
             return Ok(None);
         }
@@ -159,8 +159,8 @@ mod tests {
         for b in &wire {
             d.push(std::slice::from_ref(b));
         }
-        assert_eq!(d.next().unwrap(), Some((1, CLOSE, vec![])));
-        assert_eq!(d.next().unwrap(), Some((2, RESIZE, vec![80, 0, 24, 0])));
-        assert_eq!(d.next().unwrap(), None);
+        assert_eq!(d.next_frame().unwrap(), Some((1, CLOSE, vec![])));
+        assert_eq!(d.next_frame().unwrap(), Some((2, RESIZE, vec![80, 0, 24, 0])));
+        assert_eq!(d.next_frame().unwrap(), None);
     }
 }

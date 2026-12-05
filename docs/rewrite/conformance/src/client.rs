@@ -262,7 +262,7 @@ async fn read_frames(mut read: BoxRead, stream: u64, sink: Sink) {
             Ok(n) => n,
         };
         dec.push(&buf[..n]);
-        while let Ok(Some((channel, kind, payload))) = dec.next() {
+        while let Ok(Some((channel, kind, payload))) = dec.next_frame() {
             if channel == 0 && kind == wire::DATA {
                 let v: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
                 if v.get("method").is_none() && v.get("id").is_some() {

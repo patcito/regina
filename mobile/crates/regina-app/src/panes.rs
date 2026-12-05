@@ -325,7 +325,8 @@ fn walk_node(node: &Value, rect: Rect, out: &mut Walk) {
                 return;
             }
             let mut weights: Vec<f64> = kids.iter().map(|c| weight_of(c)).collect();
-            if !(weights.iter().sum::<f64>() > 0.0) {
+            let sum: f64 = weights.iter().sum();
+            if sum.is_nan() || sum <= 0.0 {
                 for weight in weights.iter_mut() {
                     *weight = 1.0;
                 }
@@ -605,16 +606,13 @@ fn remove_in(node: &mut Value, pane: &str) -> Option<Value> {
 /// Drops empty containers and replaces a row or column left with one child by
 /// that child, which takes the container's `size`. `None` keeps the node.
 fn normalize(node: &mut Value, is_root: bool) -> Option<Value> {
-    let kind = match kind_of(node) {
-        Some(kind) => kind.to_string(),
-        None => return None,
-    };
+    let kind = kind_of(node)?.to_string();
     if !is_container(node) {
         return None;
     }
     let mut only: Option<Value> = None;
     {
-        let Some(children) = children_mut(node) else { return None };
+        let children = children_mut(node)?;
         let mut index = 0;
         while index < children.len() {
             match normalize(&mut children[index], false) {
@@ -770,7 +768,7 @@ pub fn drag_divider(root: &Value, container: &str, index: usize, delta: f64, min
         return None;
     }
     let total: f64 = kids.iter().map(|c| weight_of(c)).sum();
-    if !(total > 0.0) {
+    if total.is_nan() || total <= 0.0 {
         return None;
     }
     let before = weight_of(kids[index]);
@@ -868,7 +866,7 @@ fn side_candidate(root: &Value, path: &[usize], dir: Dir, on_dir_side: bool, rec
         let Some(id) = id_of(node) else { continue };
         let Some((_, rect)) = rects.iter().find(|(found, _)| found == id) else { continue };
         let extent = if dir.horizontal() { rect.w } else { rect.h };
-        if !(extent > 0.0) {
+        if extent.is_nan() || extent <= 0.0 {
             continue;
         }
         return Some((id.to_string(), divider, sign, extent));
@@ -1480,7 +1478,7 @@ mod tests {
         assert!(!set_weights(&mut root, "t", &[("p1".to_string(), 1.0), ("p2".to_string(), -1.0)]));
         assert!(!set_weights(&mut root, "t", &[("p2".to_string(), f64::INFINITY)]));
         assert_eq!(root, before);
-        assert!(set_weights(&mut root, "nope", &[("p1".to_string(), 1.0)]) == false);
+        assert!(!set_weights(&mut root, "nope", &[("p1".to_string(), 1.0)]));
 
         // px sizes are rewritten as weights.
         let mut px = row(vec![{ let mut p = pane("p1", "t1"); p["size"] = json!({ "px": 90.0 }); p }]);

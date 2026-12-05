@@ -2,6 +2,10 @@
 
 const MAX_DISCONNECTED_BYTES: usize = 4096;
 
+/// Input typed while disconnected outgrew the buffer: all of it was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overflowed;
+
 #[derive(Default)]
 pub struct TerminalInput {
     last_seq: u64,
@@ -34,9 +38,9 @@ impl TerminalInput {
         }
     }
 
-    pub fn take_buffer(&mut self) -> Result<Vec<u8>, ()> {
+    pub fn take_buffer(&mut self) -> Result<Vec<u8>, Overflowed> {
         if std::mem::take(&mut self.overflow) {
-            Err(())
+            Err(Overflowed)
         } else {
             Ok(std::mem::take(&mut self.disconnected))
         }
@@ -59,7 +63,7 @@ mod tests {
         input.buffer(&[0; MAX_DISCONNECTED_BYTES]);
         input.buffer(b"cd");
         input.buffer(b"e");
-        assert_eq!(input.take_buffer(), Err(()));
+        assert_eq!(input.take_buffer(), Err(Overflowed));
         input.buffer(b"ab");
         input.buffer(&[3]);
         assert_eq!(input.take_buffer(), Ok(vec![]));
@@ -71,7 +75,7 @@ mod tests {
         input.buffer(b"rm -rf ./build");
         input.buffer(&vec![b'x'; MAX_DISCONNECTED_BYTES + 1]);
         input.buffer(b"\r");
-        assert_eq!(input.take_buffer(), Err(()), "no partial command survives an overflow");
+        assert_eq!(input.take_buffer(), Err(Overflowed), "no partial command survives an overflow");
         assert_eq!(input.take_buffer(), Ok(vec![]), "the overflow is reported once");
         input.buffer(b"ok");
         assert_eq!(input.take_buffer(), Ok(b"ok".to_vec()));

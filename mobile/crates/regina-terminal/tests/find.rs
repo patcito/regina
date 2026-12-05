@@ -164,7 +164,7 @@ fn a_secondary_click_notes_the_link_under_it() {
 fn the_selection_moves_by_command_and_selects_all() {
     let mut s = session(20, 5);
     feed(&mut s, "hello world\r\nsecond line\r\n");
-    assert_eq!(s.adjust_selection("right").frame, false, "no selection, nothing to move");
+    assert!(!s.adjust_selection("right").frame, "no selection, nothing to move");
     s.select_all();
     let all = s.selection_text().unwrap();
     assert!(all.contains("hello world") && all.contains("second line"), "{all:?}");

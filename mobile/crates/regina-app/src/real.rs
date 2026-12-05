@@ -439,7 +439,7 @@ impl<C: ClientPort> RealBackend<C> {
         for host in hosts {
             let Some(link) = self.links.get_mut(&host) else { continue };
             let (Some(conn), true) = (link.conn, link.state.is_connected()) else { continue };
-            if let Some(send) = link.layout.next() {
+            if let Some(send) = link.layout.next_request() {
                 let (request, op) = match send {
                     Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into(), on: None }, PendingOp::DocGet(None)),
                     Send::Set { version, value } => (
@@ -458,7 +458,7 @@ impl<C: ClientPort> RealBackend<C> {
                 }
             }
             for (machine, sync) in link.machines.iter_mut() {
-                let Some(send) = sync.next() else { continue };
+                let Some(send) = sync.next_request() else { continue };
                 let on = Some(machine.clone());
                 let (request, op) = match send {
                     Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into(), on: on.clone() }, PendingOp::DocGet(on)),
@@ -547,12 +547,9 @@ impl<C: ClientPort> RealBackend<C> {
 impl<C: ClientPort> Backend for RealBackend<C> {
     fn connect(&mut self, host: &HostConfig, _now_ms: f64) {
         if let Some(l) = self.links.get_mut(&host.id) {
-            match l.conn {
-                Some(conn) => {
-                    self.client.reconnect(conn);
-                    return;
-                }
-                None => {}
+            if let Some(conn) = l.conn {
+                self.client.reconnect(conn);
+                return;
             }
         }
         let client_host = ClientHost {
