@@ -48,7 +48,7 @@ impl Server {
         for name in ["regina-core", "rgn"] {
             let _ = std::os::unix::fs::symlink(&target, root.join("bin").join(name));
         }
-        let _ = std::os::unix::fs::symlink(&target, root.join("home/.local/bin/herdr-core"));
+        let _ = std::os::unix::fs::symlink(&target, root.join("home/.local/bin/regina-core"));
         set_mode(&root.join("run"), 0o700);
         set_mode(&root, 0o700);
         Server {
