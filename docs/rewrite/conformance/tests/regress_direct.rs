@@ -310,5 +310,11 @@ async fn r3_one_wrong_token_from_each_of_many_addresses_locks_nobody_out() {
     assert_eq!(ok["id"], 1, "{ok}");
     assert_eq!(quic_try("127.0.0.1", &d, TOKEN).await, None, "a real QUIC client gets in after the flood");
     assert_eq!(tcp_refused, ADDRS, "every wrong TLS token refused");
-    assert_eq!(quic_why.get("1:unauthorized"), Some(&ADDRS), "every wrong QUIC token refused as unauthorized: {quic_why:?}");
+    // Every wrong QUIC token refused: as unauthorized, or, on a loaded machine
+    // where a handshake and its token took longer than D4's 10 s, as an auth
+    // timeout (CI saw 3 of 16584). None let in, none refused as busy (the
+    // gate never refuses a source it has not seen).
+    let refused = quic_why.get("1:unauthorized").copied().unwrap_or(0) + quic_why.get("1:auth timeout").copied().unwrap_or(0);
+    assert_eq!(refused, ADDRS, "every wrong QUIC token refused: {quic_why:?}");
+    assert!(quic_why.get("1:unauthorized").is_some_and(|n| *n * 10 >= ADDRS * 9), "mostly checked and refused: {quic_why:?}");
 }
