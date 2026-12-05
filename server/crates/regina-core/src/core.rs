@@ -63,6 +63,12 @@ pub struct Core {
     pub installed_by: Option<String>,
     /// A previous server's state found at start (H9): offered once, until imported.
     pub previous: Mutex<Option<crate::previous::Found>>,
+    /// The `server.import_previous` this core started and that still runs:
+    /// the folder it imports (one at a time).
+    pub import_running: Mutex<Option<String>>,
+    /// Set by `server.restart {for_import}` once this core agreed to hand
+    /// over for an import: from then on no terminal starts here (H9).
+    pub importing: AtomicBool,
 }
 
 impl Core {
@@ -97,6 +103,8 @@ impl Core {
             machines: crate::machines::Machines::default(),
             installed_by,
             previous: Mutex::new(None),
+            import_running: Mutex::new(None),
+            importing: AtomicBool::new(false),
         })
     }
 

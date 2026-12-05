@@ -241,3 +241,172 @@ async fn h9e_a_running_previous_release_is_adopted() {
     assert!(rd["text"].as_str().unwrap().contains("before-42"), "{rd}");
     s.refresh_pids();
 }
+
+fn alive(pid: i64) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// The core looks for a previous state before it answers anyone, so the very
+/// first `server.status` already offers it (an app asks once per
+/// connection). A state home crowded with other folders makes a scan that
+/// runs after the core started answering lose that race.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9f_the_first_status_already_offers_the_previous_state() {
+    let s = Server::new();
+    previous_world(&s);
+    for i in 0..4000 {
+        let d = s.root.join(format!("state/other-{i}")).join(&s.session);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("core.json"), r#"{"id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+    }
+    let st = s.start();
+    assert_eq!(st["previous_state"]["path"], previous_dir(&s).to_string_lossy().as_ref(), "the first status offers it: {st}");
+}
+
+/// Two presses of the import button start one import: the second call
+/// answers the running one's status.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9g_two_import_calls_start_one_import() {
+    let s = Server::new();
+    previous_world(&s);
+    s.start();
+    eventually(10, "previous_state", || status(&s).get("previous_state").cloned());
+    let mut p = Plain::unix(&s.socket()).await;
+    let first = p.call_raw("server.import_previous", json!({})).await;
+    let second = p.call_raw("server.import_previous", json!({})).await;
+    assert_eq!(first["result"]["importing"], true, "{first}");
+    assert_eq!(second["result"], first["result"], "the running import's status, not a second import: {second}");
+    drop(p);
+    let fixture = read_json(&golden::fixtures().join("previous/core.json"));
+    let st = eventually(30, "a core on the imported state", || {
+        let out = s.cli(&["server", "status"]);
+        serde_json::from_slice::<Value>(&out.stdout).ok().filter(|v| v["core"]["id"] == fixture["id"])
+    });
+    s.remember(&st);
+    // A second import would hand this core over again and import again.
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = status(&s);
+        s.remember(&now);
+        assert_eq!(now["pid"], st["pid"], "the imported core was handed over again:\n{}", s.core_log());
+    }
+    let log = s.core_log();
+    assert_eq!(log.matches("\"migrated\"").count(), 1, "one import ran:\n{log}");
+    assert!(!log.contains("{\"error\":"), "and nothing failed:\n{log}");
+    assert!(st.get("import_error").is_none(), "{st}");
+}
+
+/// An import that fails is said in `server.status.import_error` (an app must
+/// not take it for success), and the core that was asked stays up: a folder
+/// that would fail is checked before any core hands over.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9h_a_failed_import_is_reported() {
+    let s = Server::new();
+    previous_world(&s);
+    let st0 = s.start();
+    eventually(10, "previous_state", || status(&s).get("previous_state").cloned());
+    // The registry becomes writable by others after the core offered it.
+    set_mode(&previous_dir(&s).join("terminals.json"), 0o666);
+    let mut p = Plain::unix(&s.socket()).await;
+    let r = p.call("server.import_previous", json!({})).await;
+    assert_eq!(r["importing"], true, "{r}");
+    let st = eventually(30, "the import's failure in server.status", || {
+        let v = status(&s);
+        (v.get("import_error").is_some() && v.get("importing").is_none()).then_some(v)
+    });
+    assert_eq!(st["pid"], st0["pid"], "the same core: nothing was handed over");
+    let e = &st["import_error"];
+    assert!(e["message"].as_str().unwrap().contains("terminals.json"), "{e}");
+    assert_eq!(e["from"], previous_dir(&s).to_string_lossy().as_ref());
+    assert!(st.get("previous_state").is_some(), "still offered, to try again: {st}");
+    // Fixed and pressed again: the failure is gone, the import runs.
+    set_mode(&previous_dir(&s).join("terminals.json"), 0o600);
+    let r = p.call("server.import_previous", json!({})).await;
+    assert_eq!(r["importing"], true, "{r}");
+    drop(p);
+    let fixture = read_json(&golden::fixtures().join("previous/core.json"));
+    let st = eventually(30, "a core on the imported state", || {
+        let out = s.cli(&["server", "status"]);
+        serde_json::from_slice::<Value>(&out.stdout).ok().filter(|v| v["core"]["id"] == fixture["id"])
+    });
+    s.remember(&st);
+    assert!(st.get("import_error").is_none(), "{st}");
+}
+
+/// While an import replaces this session's state no terminal starts here
+/// (it would be lost with it), and the core agrees to hand over for an
+/// import only with no live terminals, in one step.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9i_no_terminal_starts_while_an_import_replaces_the_session() {
+    let s = Server::new();
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    let t = p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "busy"})).await;
+    let e = p.call_raw("server.restart", json!({"for_import": true})).await;
+    assert_eq!(e["error"]["data"]["kind"], "refused", "a core with a live terminal does not hand over for an import: {e}");
+    assert_eq!(p.call("terminal.get", json!({"terminal": "busy"})).await["state"], "live");
+    p.call("terminal.kill", json!({"terminal": t["address"]})).await;
+    // An import from a shell holds the marker: no terminal starts meanwhile.
+    std::fs::write(s.state_dir().join("importing.pid"), std::process::id().to_string()).unwrap();
+    let e = p.call_raw("terminal.run", json!({"argv": ["true"]})).await;
+    assert_eq!(e["error"]["data"]["kind"], "unavailable", "{e}");
+    std::fs::remove_file(s.state_dir().join("importing.pid")).unwrap();
+    let r = p.call_raw("terminal.run", json!({"argv": ["true"]})).await;
+    assert!(r.get("error").is_none(), "{r}");
+}
+
+/// The first start on an imported state never kills a program a holder here
+/// runs that the imported registry does not list: it is left running.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9j_a_program_the_imported_registry_does_not_list_is_left_running() {
+    let mut s = Server::new();
+    // The holder must not start a core of its own while this one is down.
+    s.extra_env.push(("REGINA_HOLDER_GRACE_MS".into(), "60000".into()));
+    let st = s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    let t = p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "stray"})).await;
+    let pid = eventually(10, "its pid", || {
+        let st = status(&s);
+        s.remember(&st);
+        let v = s.cli_json(&["get", "stray"]);
+        v["pid"].as_i64().or(v["terminal"]["pid"].as_i64())
+    });
+    assert_eq!(t["address"], "t1");
+    drop(p);
+    // The core goes away at once (its holder keeps the program), and the
+    // session's state is replaced as `rgn migrate` leaves it.
+    let core = st["pid"].as_i64().unwrap();
+    assert!(std::process::Command::new("kill").args(["-9", &core.to_string()]).status().unwrap().success());
+    eventually(10, "the core gone", || (!alive(core)).then_some(()));
+    std::fs::copy(golden::fixtures().join("previous/terminals.json"), s.state_dir().join("terminals.json")).unwrap();
+    std::fs::write(s.state_dir().join("adopt.json"), r#"{"holders":[]}"#).unwrap();
+    std::fs::write(s.state_dir().join("imported.json"), r#"{"from":"/elsewhere","ms":1}"#).unwrap();
+    s.start();
+    eventually(10, "the start logged", || s.core_log().contains("left running").then_some(()));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(alive(pid), "the program was killed:\n{}", s.core_log());
+    assert!(s.core_log().contains("does not list: left running"), "{}", s.core_log());
+}
+
+/// `rgn migrate --auto` replaces a session without --force only while
+/// nothing can depend on its identity: once a direct listener made the
+/// certificate paired devices pin, it needs --force.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9k_a_fresh_core_with_an_identity_in_use_needs_force() {
+    let s = Server::new();
+    previous_world(&s);
+    s.write_config(&format!("quic_listen = \"127.0.0.1:{}\"\nquic_auth_token = \"{TOKEN}\"\n", free_port()));
+    set_mode(&s.config_path(), 0o600);
+    let st = s.start();
+    assert!(st["quic_cert_sha256"].is_string());
+    let out = s.cli(&["migrate", "--auto"]);
+    assert!(!out.status.success(), "replaced without --force");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("certificate"), "{err}");
+    assert_eq!(status(&s)["core"]["id"], st["core"]["id"], "untouched");
+    assert!(!s.state_dir().join("import-error.json").exists(), "a refusal before the import is not an import's failure");
+    let out = s.cli_json(&["migrate", "--auto", "--force"]);
+    s.remember(&out);
+    let fixture = read_json(&golden::fixtures().join("previous/core.json"));
+    assert_eq!(out["core"]["id"], fixture["id"]);
+}

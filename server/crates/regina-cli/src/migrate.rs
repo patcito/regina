@@ -93,8 +93,9 @@ fn own_live(paths: &Paths) -> usize {
     own_terminals(paths).1
 }
 
-/// Asks the core at `socket` for a planned handover and waits until it stops answering.
-fn hand_over(socket: &Path, what: &str) -> RpcResult<()> {
+/// Asks the core at `socket` for a planned handover (`server.restart` with
+/// `params`) and waits until it stops answering.
+fn hand_over(socket: &Path, what: &str, params: Value) -> RpcResult<()> {
     let Ok(mut c) = Client::connect(socket) else { return Ok(()) };
     #[cfg(unix)]
     {
@@ -103,7 +104,7 @@ fn hand_over(socket: &Path, what: &str) -> RpcResult<()> {
             return Err(RpcError::refused(format!("{what} at {} runs as another user", socket.display())));
         }
     }
-    c.call("server.restart", json!({}))?;
+    c.call("server.restart", params)?;
     drop(c);
     let deadline = Instant::now() + Duration::from_secs(30);
     while Client::connect(socket).is_ok() {
@@ -159,12 +160,30 @@ fn lock_state(paths: &Paths) -> RpcResult<Lock> {
 struct Marker(PathBuf);
 
 impl Marker {
+    /// Created only when absent, with its content already in place (a hard
+    /// link fails with EEXIST, as O_EXCL does): two imports into one session
+    /// never both run. A marker whose importer is gone is stale and replaced.
     fn new(paths: &Paths) -> RpcResult<Marker> {
         let p = paths.state.join(prev::IMPORTING);
-        write(&p, std::process::id().to_string().as_bytes())?;
-        Ok(Marker(p))
+        let tmp = paths.state.join(format!(".{}.{}", prev::IMPORTING, std::process::id()));
+        write(&tmp, std::process::id().to_string().as_bytes())?;
+        let mut linked = std::fs::hard_link(&tmp, &p);
+        if linked.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) && !prev::import_running(&paths.state) {
+            linked = std::fs::hard_link(&tmp, &p);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(Marker(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(RpcError::new(ALREADY, "an import into this session is already running").hint("wait for it: rgn server status says when it is done"))
+            }
+            Err(e) => Err(io(&p, e)),
+        }
     }
 }
+
+/// The error kind of a second import while one runs: it is not that import's failure.
+const ALREADY: &str = "busy";
 
 impl Drop for Marker {
     fn drop(&mut self) {
@@ -183,23 +202,47 @@ struct Report {
     screens: usize,
 }
 
-/// Copies and rewrites the previous state into `to` (this session's state folder).
-fn import_state(found: &Found, to: &Path, r: &mut Report) -> RpcResult<()> {
+/// What is read from the previous state folder, before anything is written.
+struct Read {
+    verbatim: Vec<(&'static str, Vec<u8>)>,
+    reg: Option<Value>,
+    docs: Option<Map<String, Value>>,
+    machines: Option<Value>,
+    peers: Option<Value>,
+}
+
+/// Reads (with the trust checks) everything the import copies but the
+/// screens: an untrusted or broken file stops the import before anything is
+/// written or any core is asked to hand over.
+fn read_state(found: &Found) -> RpcResult<Read> {
     let from = &found.dir;
+    let mut verbatim = Vec::new();
     for f in VERBATIM {
         match prev::read_trusted(&from.join(f), CAP_SMALL) {
-            Ok(b) => write(&to.join(f), &b)?,
+            Ok(b) => verbatim.push((*f, b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io(&from.join(f), e)),
         }
     }
-    // The registry: the app's labels get the current names.
-    let mut reg = read_json(&from.join("terminals.json"), CAP_STATE)?;
-    let mut docs: Option<Map<String, Value>> = match read_json(&from.join("docs.json"), CAP_STATE)? {
+    let docs = match read_json(&from.join("docs.json"), CAP_STATE)? {
         Some(Value::Object(m)) => Some(m),
         Some(_) => return Err(RpcError::new("io", format!("{}: not a document map", from.join("docs.json").display()))),
         None => None,
     };
+    Ok(Read {
+        verbatim,
+        reg: read_json(&from.join("terminals.json"), CAP_STATE)?,
+        docs,
+        machines: read_json(&from.join("machines.json"), CAP_STATE)?,
+        peers: read_json(&from.join("peers.json"), CAP_STATE)?,
+    })
+}
+
+/// Writes what was read into `to` (this session's state folder), the app's
+/// keys renamed, and copies the screens.
+fn import_state(found: &Found, read: Read, to: &Path, r: &mut Report) -> RpcResult<()> {
+    let from = &found.dir;
+    let Read { verbatim, mut reg, mut docs, machines, peers } = read;
     let prefix = found
         .prefix
         .clone()
@@ -213,19 +256,22 @@ fn import_state(found: &Found, to: &Path, r: &mut Report) -> RpcResult<()> {
             r.renamed_docs = prev::rewrite_docs(d, p);
         }
     }
+    for (f, b) in &verbatim {
+        write(&to.join(f), b)?;
+    }
     if let Some(reg) = &reg {
         write(&to.join("terminals.json"), &serde_json::to_vec(reg).unwrap())?;
     }
     if let Some(d) = &docs {
         write(&to.join("docs.json"), &serde_json::to_vec(d).unwrap())?;
     }
-    if let Some(m) = read_json(&from.join("machines.json"), CAP_STATE)? {
-        let (keep, dropped) = prev::sanitize_machines(&m);
+    if let Some(m) = &machines {
+        let (keep, dropped) = prev::sanitize_machines(m);
         r.dropped.extend(dropped);
         write(&to.join("machines.json"), &serde_json::to_vec_pretty(&keep).unwrap())?;
     }
-    if let Some(p) = read_json(&from.join("peers.json"), CAP_STATE)? {
-        write(&to.join("peers.json"), &serde_json::to_vec(&prev::sanitize_peers(&p)).unwrap())?;
+    if let Some(p) = &peers {
+        write(&to.join("peers.json"), &serde_json::to_vec(&prev::sanitize_peers(p)).unwrap())?;
     }
     if from.join("restart-env.json").exists() {
         r.dropped.push("restart-env.json: the saved restart environment is not imported; the new core takes this shell's".into());
@@ -310,6 +356,56 @@ fn import_app_home(found: &Found, r: &mut Report) {
     }
 }
 
+/// The import itself, while the marker is held: this session's core and the
+/// previous one hand over, the state is copied. Returns the holders to
+/// adopt, what was done, and the state lock (dropped before a core starts).
+fn import(paths: &Paths, found: &Found, force: bool) -> RpcResult<(Vec<String>, Report, Lock)> {
+    // A folder that would fail the import fails it now, before any core is
+    // asked to hand over (read again below, once the previous core saved).
+    read_state(found)?;
+    // This session's own core: only a core with no live terminals is
+    // replaced. It checks that and stops taking terminals in one step
+    // (`server.restart {for_import}`), so none starts in between.
+    if Client::connect(&paths.socket).is_ok() {
+        if !force {
+            return Err(usage("a core already runs in this session").hint("stop it first (rgn server stop), use another REGINA_SESSION, or --force when it has no terminals"));
+        }
+        hand_over(&paths.socket, "this session's core", json!({"for_import": true}))?;
+    } else if own_live(paths) > 0 {
+        return Err(RpcError::refused("this session's state has live terminals: importing would end them").hint("start its core and end them, or use another REGINA_SESSION"));
+    }
+    // The previous core: a planned handover, so its programs keep running.
+    if let Some(old) = &found.socket
+        && prev::trusted_socket(old).is_ok()
+    {
+        hand_over(old, "the previous core", json!({}))?;
+    }
+    // It stops answering before its screens are saved: wait for its exit.
+    wait_unlocked(&found.dir.join("core.lock"))?;
+    let lock = lock_state(paths)?;
+    let mut report = Report::default();
+    let read = read_state(found)?;
+    import_state(found, read, &paths.state, &mut report)?;
+    import_config(found, paths, &mut report);
+    import_app_home(found, &mut report);
+    let holders: Vec<String> = found
+        .socket
+        .as_deref()
+        .map(holder_sockets)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| prev::trusted_socket(s).is_ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let adopt = paths.state.join("adopt.json");
+    write(&adopt, json!({"holders": holders}).to_string().as_bytes())?;
+    write(
+        &paths.state.join(prev::IMPORTED),
+        json!({"from": found.dir.to_string_lossy(), "ms": regina_core::store::now_ms()}).to_string().as_bytes(),
+    )?;
+    Ok((holders, report, lock))
+}
+
 pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     let p = args::parse(rest, &[("from", None, Value), ("auto", None, Flag), ("check", None, Flag), ("force", None, Flag)], false)?;
     no_extra(&p.pos, 0)?;
@@ -347,59 +443,44 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         return Err(usage("that is this session's own state folder"));
     }
     // A session that never had a terminal (a core that only started) is
-    // replaced without --force: nothing of it would be lost but its new identity.
-    let fresh = own_terminals(&paths).0 == 0 && !paths.state.join(prev::IMPORTED).exists();
-    let force = p.has("force") || fresh;
+    // replaced without --force: nothing of it would be lost but its new
+    // identity. Not once that identity may be in use: phones pin its
+    // certificate (a direct listener made it), other cores know it (peers,
+    // machines), or something was imported here already.
+    let used: Vec<&str> = [
+        (own_terminals(&paths).0 > 0, "terminals"),
+        (paths.state.join(prev::IMPORTED).exists(), "an earlier import"),
+        (paths.state.join("quic-cert.der").exists(), "a direct-connection certificate that paired devices pin"),
+        (paths.state.join("peers.json").exists() || paths.state.join("machines.json").exists(), "other cores it knows"),
+    ]
+    .into_iter()
+    .filter_map(|(has, what)| has.then_some(what))
+    .collect();
+    let force = p.has("force") || used.is_empty();
     let has_state = paths.state.join("core.json").exists();
     if has_state && !force {
-        return Err(usage(format!("{} already has a core's state", paths.state.display())).hint("--force replaces it"));
+        return Err(usage(format!(
+            "{} already has a core's state of its own ({}): importing would replace its identity",
+            paths.state.display(),
+            used.join(", ")
+        ))
+        .hint("--force replaces it (paired devices pair again)"));
     }
     // No core starts here (an autostart, a holder) until the import is done.
     mkdir_private(&paths.state).map_err(|e| io(&paths.state, e))?;
     let marker = Marker::new(&paths)?;
-    // This session's own core: only a core with no live terminals is replaced.
-    if let Ok(mut c) = Client::connect(&paths.socket) {
-        if !force {
-            return Err(usage("a core already runs in this session").hint("stop it first (rgn server stop), use another REGINA_SESSION, or --force when it has no terminals"));
+    let from = found.dir.to_string_lossy().into_owned();
+    let (holders, report, lock) = match import(&paths, &found, force) {
+        Ok(x) => {
+            let _ = std::fs::remove_file(paths.state.join(prev::IMPORT_ERROR));
+            x
         }
-        let live = c.call("server.status", json!({}))?["live"].as_u64().unwrap_or(0);
-        if live > 0 {
-            return Err(RpcError::refused(format!("this session's core runs {live} terminals: importing would end them"))
-                .hint("end them, or import into another REGINA_SESSION"));
+        Err(e) => {
+            // Said where the apps look (server.status.import_error), not only here.
+            prev::record_import_error(&paths.state, &from, &e.kind, &e.message, &e.hint);
+            return Err(e);
         }
-        drop(c);
-        hand_over(&paths.socket, "this session's core")?;
-    } else if own_live(&paths) > 0 {
-        return Err(RpcError::refused("this session's state has live terminals: importing would end them").hint("start its core and end them, or use another REGINA_SESSION"));
-    }
-    // The previous core: a planned handover, so its programs keep running.
-    if let Some(old) = &found.socket
-        && prev::trusted_socket(old).is_ok()
-    {
-        hand_over(old, "the previous core")?;
-    }
-    // It stops answering before its screens are saved: wait for its exit.
-    wait_unlocked(&found.dir.join("core.lock"))?;
-    let lock = lock_state(&paths)?;
-    let mut report = Report::default();
-    import_state(&found, &paths.state, &mut report)?;
-    import_config(&found, &paths, &mut report);
-    import_app_home(&found, &mut report);
-    let holders: Vec<String> = found
-        .socket
-        .as_deref()
-        .map(holder_sockets)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| prev::trusted_socket(s).is_ok())
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    let adopt = paths.state.join("adopt.json");
-    write(&adopt, json!({"holders": holders}).to_string().as_bytes())?;
-    write(
-        &paths.state.join(prev::IMPORTED),
-        json!({"from": found.dir.to_string_lossy(), "ms": regina_core::store::now_ms()}).to_string().as_bytes(),
-    )?;
+    };
     drop(marker);
     drop(lock);
     let mut v = ctx.call("server.status", json!({}))?;

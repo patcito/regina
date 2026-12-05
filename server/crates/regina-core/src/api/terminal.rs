@@ -279,12 +279,24 @@ pub async fn run(ctx: &Ctx, p: &Value) -> RpcResult {
         Some(core.find(par)?.addr.clone())
     } else {
         match (ctx.peer(), str_param(p, "caller")?) {
-            // A terminal on the core that dialed in: `<peer>/tN` (M6).
-            (Some(peer), Some(c)) if !c.starts_with("ppid:") => Some(format!("{peer}/{c}")),
+            // A terminal on the core that dialed in: `<peer>/tN` (M6). The
+            // dialer names it `<its core id>/tN` (0.1.39 and 0.1.40 alike);
+            // a bare `tN` is taken too.
+            (Some(peer), Some(c)) if !c.starts_with("ppid:") => {
+                let dialer = ctx.conn.info.lock().unwrap().core.clone().map(|c| c.0).unwrap_or_default();
+                let c = c.strip_prefix(dialer.as_str()).and_then(|r| r.strip_prefix('/')).filter(|_| !dialer.is_empty()).unwrap_or(c);
+                Some(format!("{peer}/{c}"))
+            }
             _ => caller.as_ref().map(|c| c.addr.clone()),
         }
     };
     let keep = bool_param(p, "keep")?;
+    // H9: this session's state is being replaced by an import; a terminal
+    // started now would be lost with it. Checked with no await before the
+    // terminal is registered, so `server.restart {for_import}` sees it or it sees that.
+    if core.importing.load(std::sync::atomic::Ordering::Relaxed) || crate::previous::import_running(&core.paths.state) {
+        return Err(RpcError::unavailable("a previous server's state is being imported into this session").hint("try again once the import is done"));
+    }
     let num = core.alloc_id()?;
     let addr = ids::address(u64::from(num));
     let peer = ctx.peer();

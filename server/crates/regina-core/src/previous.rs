@@ -19,6 +19,23 @@ pub const IMPORTED: &str = "imported.json";
 /// `rgn migrate` replaces it: no core starts there until it is gone.
 pub const IMPORTING: &str = "importing.pid";
 
+/// Written into this session's state folder when an import into it failed
+/// (`{"kind", "message", "hint", "from", "ms"}`), removed when one starts or
+/// succeeds: `server.status.import_error`, so the apps can say so.
+pub const IMPORT_ERROR: &str = "import-error.json";
+
+/// The last import's failure, if it failed.
+pub fn import_error(state: &Path) -> Option<Value> {
+    let b = read_trusted(&state.join(IMPORT_ERROR), CAP_SMALL).ok()?;
+    serde_json::from_slice::<Value>(&b).ok().filter(|v| v["message"].is_string())
+}
+
+/// Records that an import from `from` into `state` failed.
+pub fn record_import_error(state: &Path, from: &str, kind: &str, message: &str, hint: &str) {
+    let v = json!({"kind": kind, "message": message, "hint": hint, "from": from, "ms": crate::store::now_ms()});
+    let _ = crate::store::write_atomic(&state.join(IMPORT_ERROR), v.to_string().as_bytes());
+}
+
 /// Whether an import into `state` is running now (a stale marker is removed).
 pub fn import_running(state: &Path) -> bool {
     let marker = state.join(IMPORTING);

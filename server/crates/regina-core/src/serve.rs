@@ -167,6 +167,10 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
     let mut sockets = crate::holder::list_sockets(&core.paths.holder_base);
     // Holders of a previous server handed over by `rgn migrate`.
     let adopt_file = core.paths.state.join("adopt.json");
+    // The first start on an imported state: the registry is the previous
+    // server's, so a program a holder here runs that it does not list is not
+    // one this core may end (H9); it is left running, never killed.
+    let imported = adopt_file.exists();
     if let Ok(b) = std::fs::read(&adopt_file) {
         if let Ok(v) = serde_json::from_slice::<Value>(&b) {
             // Only sockets of this user (the holder is checked again on connect).
@@ -192,6 +196,14 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
                 st.rec.live() && st.rec.holder.as_deref().is_none_or(|h| h == link.instance)
             });
             let Some(t) = t else {
+                if imported {
+                    crate::log(&format!(
+                        "after the import: holder {} runs terminal {id} (pid {}) that the imported registry does not list: left running",
+                        link.instance,
+                        entry["pid"]
+                    ));
+                    continue;
+                }
                 link.send(hp::SIGNAL, id, br#"{"signal":9}"#);
                 link.send(hp::RELEASE, id, b"");
                 continue;
@@ -258,25 +270,21 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
 
 /// A previous server's state on this computer, when this session's core has
 /// none of its own yet (H9): logged once and offered in `server.status`.
+/// Looked for before the first client is accepted (a few directory reads),
+/// so the first `server.status` already carries it: an app asks once per
+/// connection.
 fn look_for_previous(core: &Arc<Core>) {
     if !core.terms().is_empty() {
         return;
     }
-    let c = Arc::downgrade(core);
-    tokio::spawn(async move {
-        let Some(core) = c.upgrade() else { return };
-        let paths = core.paths.clone();
-        drop(core);
-        let Ok(Some(found)) = tokio::task::spawn_blocking(move || crate::previous::offer(&paths, true)).await else { return };
-        let Some(core) = c.upgrade() else { return };
-        crate::log(&format!(
-            "a previous server's state is at {} ({} terminals, {} running): `rgn migrate --auto` imports it, its programs keep running",
-            found.dir.display(),
-            found.terminals,
-            found.live
-        ));
-        *core.previous.lock().unwrap() = Some(found);
-    });
+    let Some(found) = crate::previous::offer(&core.paths, true) else { return };
+    crate::log(&format!(
+        "a previous server's state is at {} ({} terminals, {} running): `rgn migrate --auto` imports it, its programs keep running",
+        found.dir.display(),
+        found.terminals,
+        found.live
+    ));
+    *core.previous.lock().unwrap() = Some(found);
 }
 
 async fn futures_all<F: std::future::Future>(fs: Vec<F>) -> Vec<F::Output> {

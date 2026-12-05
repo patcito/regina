@@ -113,34 +113,91 @@ pub async fn status(ctx: &Ctx) -> RpcResult {
     if let Some(p) = core.previous.lock().unwrap().as_ref().filter(|_| terms.is_empty()) {
         r["previous_state"] = p.api();
     }
+    // H9: an import this core started and that still runs, and the last
+    // import's failure (so an app does not take a failed import for success).
+    if let Some(from) = core.import_running.lock().unwrap().clone() {
+        r["importing"] = json!({"from": from});
+    }
+    if let Some(e) = crate::previous::import_error(&core.paths.state) {
+        r["import_error"] = e;
+    }
     Ok(r)
 }
 
 /// `server.import_previous` (H9): imports the previous server's state that
 /// `server.status.previous_state` offers, with `rgn migrate` run beside this
 /// core. This core hands over to the one that starts on the imported state.
+/// One import at a time: a second call while one runs answers its status.
+/// A failed import is recorded (`server.status.import_error`).
 pub async fn import_previous(ctx: &Ctx) -> RpcResult {
     let core = ctx.core.clone();
     let found = core.previous.lock().unwrap().clone();
     let Some(found) = found else {
         return Err(RpcError::not_found("no previous server state to import here"));
     };
+    let dir = found.dir.to_string_lossy().into_owned();
+    let mut running = core.import_running.lock().unwrap();
+    if let Some(from) = running.as_ref() {
+        return Ok(json!({"importing": true, "from": from}));
+    }
+    // One started from a shell (`rgn migrate`) holds the marker.
+    if crate::previous::import_running(&core.paths.state) {
+        return Ok(json!({"importing": true, "from": dir}));
+    }
     if !core.terms().is_empty() {
         return Err(RpcError::refused("this core has terminals of its own").hint("rgn migrate --from <dir> --force imports it anyway"));
     }
     let exe = std::env::current_exe().map_err(|e| RpcError::new("io", e.to_string()))?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(core.paths.core_log()).map_err(|e| RpcError::new("io", e.to_string()))?;
-    let dir = found.dir.to_string_lossy().into_owned();
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--json", "migrate", "--from", &dir, "--force"]).stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| RpcError::new("io", e.to_string()))?).stderr(log);
+    let out = log.try_clone().map_err(|e| RpcError::new("io", e.to_string()))?;
+    cmd.args(["--json", "migrate", "--from", &dir, "--force"])
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let _ = std::fs::remove_file(core.paths.state.join(crate::previous::IMPORT_ERROR));
     let mut child = cmd.spawn().map_err(|e| RpcError::new("io", format!("cannot start the import: {e}")))?;
+    *running = Some(dir.clone());
+    drop(running);
+    let (c, from) = (core.clone(), dir.clone());
     std::thread::spawn(move || {
-        let _ = child.wait();
+        use std::io::{BufRead, Write};
+        // Its error output goes to core.log; its last error (one JSON line
+        // with --json) is kept. A successful import hands this core over:
+        // only a failure is seen here.
+        let mut said: Option<Value> = None;
+        let mut log = log;
+        if let Some(err) = child.stderr.take() {
+            for line in std::io::BufReader::new(err).split(b'\n').map_while(Result::ok).take(10_000) {
+                let line = &line[..line.len().min(16 * 1024)];
+                let _ = log.write_all(line).and_then(|_| log.write_all(b"\n"));
+                if let Ok(v) = serde_json::from_slice::<Value>(line)
+                    && v["error"]["message"].is_string()
+                {
+                    said = Some(v["error"].clone());
+                }
+            }
+        }
+        let status = child.wait();
+        // `rgn migrate` records a failure of the import itself; one before
+        // it started (the folder changed since it was offered) is recorded here.
+        if !status.as_ref().is_ok_and(|s| s.success()) && crate::previous::import_error(&c.paths.state).is_none() {
+            let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+            let (kind, message, hint) = match &said {
+                Some(e) => (s(e, "kind"), s(e, "message"), s(e, "hint")),
+                None => {
+                    let how = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
+                    ("error".into(), format!("the import stopped ({how})"), "core.log says why".into())
+                }
+            };
+            crate::previous::record_import_error(&c.paths.state, &from, &kind, &message, &hint);
+        }
+        *c.import_running.lock().unwrap() = None;
     });
     Ok(json!({"importing": true, "from": dir}))
 }
@@ -225,6 +282,17 @@ pub async fn restart(ctx: &Ctx, p: &Value) -> RpcResult {
     };
     if core.stopping() {
         return Err(RpcError::unavailable("the core is restarting"));
+    }
+    // `rgn migrate` replacing this session's state (H9): the live check and
+    // the promise to start no terminal are one step, so none can start
+    // between them (the core runs one task at a time; nothing here awaits).
+    if bool_param(p, "for_import")? {
+        let live = core.terms().iter().filter(|t| t.lock().rec.live()).count();
+        if live > 0 {
+            return Err(RpcError::refused(format!("this session's core runs {live} terminals: importing would end them"))
+                .hint("end them, or import into another REGINA_SESSION"));
+        }
+        core.importing.store(true, Ordering::Relaxed);
     }
     crate::serve::write_restart_env(&core, env);
     let c = core.clone();
