@@ -18,7 +18,7 @@ use line::Line;
 use regina_proto::frame::Frame;
 use regina_proto::{RpcError, RpcResult, ids};
 use route::{Dest, Localizer};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -643,6 +643,3 @@ pub fn peer_parent(core: &Core, ctx_peer: Option<&str>, parent: &str) -> String 
     }
     parent.to_string()
 }
-
-#[allow(dead_code)]
-fn _m(_: Map<String, Value>) {}

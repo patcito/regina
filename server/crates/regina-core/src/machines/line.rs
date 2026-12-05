@@ -142,10 +142,6 @@ pub fn remote_line(session: Option<&str>) -> String {
     )
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// The argv of the dial command.
 pub fn dial_argv(paths: &crate::paths::Paths, d: &Dial) -> Vec<String> {
     let line = remote_line(d.session.as_deref());
@@ -451,7 +447,6 @@ mod tests {
         let e = dial_failure(Some(255), "ssh: connect to host box port 22: Connection refused\n");
         assert_eq!(e.kind, "unreachable");
         assert!(e.message.contains("Connection refused"));
-        let _ = shell_quote("x");
     }
 }
 

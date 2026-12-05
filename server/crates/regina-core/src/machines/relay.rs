@@ -46,9 +46,7 @@ struct St {
 
 pub struct Relay {
     conn: Weak<Conn>,
-    channel: u32,
     machine: Weak<Machine>,
-    core: Weak<Core>,
     st: Mutex<St>,
     out: Mutex<Outbox>,
 }
@@ -363,9 +361,7 @@ pub async fn attach(ctx: &Ctx, m: &Arc<Machine>, mut p: Value) -> RpcResult {
     let ch = ctx.conn.new_channel();
     let relay = Arc::new(Relay {
         conn: Arc::downgrade(&ctx.conn),
-        channel: ch,
         machine: Arc::downgrade(m),
-        core: Arc::downgrade(core),
         st: Mutex::new(St {
             line: Some(l.clone()),
             remote: Some(rch),
@@ -399,7 +395,6 @@ pub async fn attach(ctx: &Ctx, m: &Arc<Machine>, mut p: Value) -> RpcResult {
         rr.out.lock().unwrap().paused = false;
         rr.wake();
     });
-    let _ = relay.channel;
     Ok(json!({
         "channel": ch, "terminal": terminal,
         "resize_notifications": r["resize_notifications"] == true,
@@ -420,8 +415,4 @@ pub fn reattach_all(_core: &Arc<Core>, m: &Arc<Machine>, l: &Arc<Line>) {
             tokio::spawn(r.clone().reattach(l.clone()));
         }
     }
-    let _ = &r_core;
 }
-
-#[allow(non_upper_case_globals)]
-const r_core: () = ();

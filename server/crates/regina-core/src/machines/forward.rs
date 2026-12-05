@@ -2,7 +2,7 @@
 
 use super::Machine;
 use super::line::{Line, LineChan};
-use crate::api::{Ctx, bool_param, need_str, str_param, u64_param};
+use crate::api::{Ctx, need_str, str_param, u64_param};
 use crate::conn::Chan;
 use crate::core::Core;
 use crate::outbox::Outbox;
@@ -451,9 +451,4 @@ pub async fn copy(ctx: &Ctx, from: &Value, to: &Value) -> RpcResult {
             return Ok(json!({"bytes": offset, "from": from["path"], "to": w["path"]}));
         }
     }
-}
-
-#[allow(dead_code)]
-fn _unused(_: bool) -> Result<bool, RpcError> {
-    bool_param(&json!({}), "x")
 }

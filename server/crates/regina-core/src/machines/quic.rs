@@ -7,7 +7,6 @@ use regina_proto::direct::{ALPN, SERVER_NAME, normalize_pin, preamble};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 #[derive(Debug)]
 struct Pin(String);
@@ -54,6 +53,7 @@ impl rustls::client::danger::ServerCertVerifier for Pin {
     }
 }
 
+#[allow(deprecated)]
 pub async fn dial(core: &Arc<crate::core::Core>, name: &str, addr: &str, pin: &str, token: &str, cb: Callback) -> Result<Arc<Line>, RpcError> {
     let fail = |e: String| RpcError::new("unreachable", e);
     let pin = normalize_pin(pin).ok_or_else(|| fail("bad pin".into()))?;
