@@ -1,0 +1,161 @@
+# What agents are doing, and when Regina notifies
+
+Regina shows, for every terminal, what its program says it is doing now,
+what it last finished and what it waits for, and raises a desktop
+notification when that deserves one. It reads only **structured signals**
+that programs already send. It never reads the screen, the scrollback or the
+text a program prints: no pattern matching on output, no second pass over it.
+
+## Where the words come from
+
+The core reads these from a terminal's output, in the single pass that
+already splits the output for its emulator (`regina-vt` `scan.rs`): the OSC
+bodies below are handed over whole, at most 32 between two reads, each at
+most 16 KiB. A terminal that sends none of them costs nothing more. They
+still reach viewers unchanged.
+
+| Signal | What Regina takes from it |
+|---|---|
+| OSC 0 / OSC 2 window title | `doing`, without the spinner or status glyph in front (`✳ Fix README typo` gives `Fix README typo`), unless it only names the program (`Claude Code`, `Codex`) or the folder |
+| OSC 7501 program status (`state`, `msg`) | the status (Working, Blocked, Done, error); its `msg` is `doing` while working, `waiting` while blocked and `summary` when done |
+| OSC 99 kitty notification (`i`, `d`, `p=title/body`, `e`, `a`, `o`, `u`) | a notice: chunks gathered by `i=` until `d=1`, base64 (`e=1`), `a=-focus`, `o=unfocused/invisible`, urgency `u=0/1/2`. `p=?`, `p=close`, `p=alive`, icons and buttons change nothing |
+| OSC 9 (iTerm2) | a notice (its text is the body). `OSC 9;<n>;…` is ConEmu's, not a notice |
+| OSC 777;notify;title;body | a notice |
+| OSC 9;4;state;percent | `progress` (set, error, indeterminate, pause; 0 removes it). Turning to error is a failure notice |
+| OSC 133 C and D | a shell command's start and end: one that ran 30 s or more is a `command` notice (with its exit code) |
+| OSC 21337 tab status (`status`, `detail`) | `doing` when it says more than "Working" |
+| `rgn agent notify` (hooks) | `doing`, `summary`, `waiting` and a notice of kind done, waiting, error or info |
+
+`doing` takes, in this order, a hook's word, the working status message, the
+tab status, the title. Every text is one line without control or bidi
+characters, cut at 200 bytes (`doing`, notice title), 300 (`waiting`) or
+1000 (`summary`, notice body). Message bodies are never logged.
+
+The record carries this as `activity` (`terminal.get`, `terminal.list`, the
+`created` record), and each change is an `activity` event with the whole
+object. `activity` and `title` events of one terminal go out at most four
+times a second; the newest value always follows. A spinner in a title is a
+title event a quarter second at most and no `activity` event at all.
+`agent_signals = false` in `config.toml` turns the reading off.
+
+### What Claude Code and Codex send (captured)
+
+Recorded in isolated runs against a fake API (no account, no network), kept
+in `docs/rewrite/fixtures/agents/` and replayed by the core's tests:
+
+- **Claude Code 2.1.317** asks `OSC 7501;?` and, answered, reports
+  `state=idle|working|done|blocked` with `app=claude-code`; a permission
+  prompt is `blocked` with `kind=permission` and
+  `msg=approve Bash: <command>`. Its title is `✳ Claude Code`, then the
+  session's topic (`Fix README typo`). It sends `OSC 9;4;3` while working and
+  `OSC 9;4;0` when done. Its own desktop notification ("Claude needs your
+  permission", "Claude is waiting for your input") is OSC 777 in a Regina
+  terminal (it sees `TERM_PROGRAM=ghostty`), or OSC 99 with
+  `preferredNotifChannel: "kitty"`: title chunk `d=0`, body chunk, then
+  `d=1:a=focus` with nothing (Regina keeps one notice). The working and
+  done messages (`msg`) are sent only by some builds and settings; the Stop
+  hook below always has the last message.
+- **Codex 0.166.0** reports `state=working|idle|done` with `app=codex`,
+  titles `⠋ <folder>` (a braille spinner, ten a second) and, with
+  `[tui] notifications = true`, sends its last message as OSC 9 when a turn
+  ends (by default only while its terminal is not focused).
+
+## The hooks (optional)
+
+Nothing needs them: the signals above already fill the sidebar. They add
+the agent's own last message as the summary and the prompt as what it works
+on. `rgn agent notify --from …` reads the hook's JSON, never starts a core,
+waits at most two seconds, prints nothing and always exits 0. Outside a
+Regina terminal it does nothing.
+
+**Claude Code** (`~/.claude/settings.json`, or a project's `.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "rgn agent notify --from claude", "timeout": 5 }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "rgn agent notify --from claude", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "rgn agent notify --from claude", "timeout": 5 }] }]
+  }
+}
+```
+
+`Stop` gives `last_assistant_message` (the summary, a finish), `Notification`
+gives `message` and `notification_type` (`permission_prompt`, `idle_prompt`
+and `elicitation_dialog` are "waiting"), `UserPromptSubmit` gives the
+prompt's first line as what it works on (no notification). Leave out the ones
+you do not want. Merge these into the `hooks` you already have (for example
+`scripts/agent-resume`'s).
+
+**Codex** (`~/.codex/config.toml`): its `notify` program gets the turn's JSON
+as its last argument.
+
+```toml
+notify = ["rgn", "agent", "notify", "--from", "codex"]
+
+[tui]
+# Optional: Codex's own OSC 9 notification at the end of a turn, also while focused.
+notifications = true
+notification_condition = "always"
+```
+
+`agent-turn-complete` gives `last-assistant-message` (the summary, a finish)
+and the last of `input-messages` (what it worked on); `approval-requested`
+is "waiting". Codex's hooks (`~/.codex/hooks.json`, `[features] hooks = true`)
+send Claude Code's JSON shape and take the same `--from claude` command.
+
+**Anything else**: `rgn agent notify --event done|waiting|error|working|info
+[--title T] [--body B] [--doing D] [--summary S] [--id I] [--quiet]` in the
+terminal (or `--terminal t7`). A program can also print OSC 99, 9 or 777
+itself.
+
+## When a notification is raised
+
+The app decides (`mobile/crates/regina-app/src/notify.rs`), from the core's
+status words, turn counter and `activity` only.
+
+| Signal | Notified? | Why |
+|---|---|---|
+| status working → done (OSC 7501) | yes, **done** | the agent finished its turn: once per turn |
+| status → `error` (OSC 7501) | yes, **error** | it failed |
+| status → blocked (OSC 7501) | yes, **waiting** | it needs permission or input: once per blocked spell |
+| hook `--event done` / Stop | yes, **done**, unless the terminal reports its status | then the status already said it; the hook only adds the words |
+| hook `--event waiting` / Notification (permission, idle, elicitation) | yes, **waiting**, unless that blocked spell was told | same spell, one notification |
+| hook `--event error` | yes, **error** | |
+| OSC 99 / 9 / 777 while the status is blocked | yes, **waiting** (same spell rule) | the program says why it waits |
+| OSC 99 / 9 / 777 while the status is error | yes, **error** | |
+| OSC 99 with `u=2` (critical) | yes, **urgent** | the sender marked it critical; even for the terminal in front, unless it also says `o=unfocused` or `o=invisible` |
+| OSC 99 with `u=0` (low) | no | the sender said low: the sidebar only |
+| any other OSC 99 / 9 / 777 | only if **Other Messages** is on (off by default) | without a kind it is chatter; the sidebar shows it |
+| OSC 9;4 progress turning to error | yes, **error** | a failure |
+| OSC 9;4 progress set, moving, paused, indeterminate or removed | no | progress churn |
+| OSC 133 D after 30 s or more since C | yes, **command** | a long command ended; with its exit code |
+| OSC 133 D sooner | no | |
+| title changes, spinners (OSC 0/2) | no | churn |
+| OSC 21337 tab status | no | churn |
+| status → working, idle | no | not a finish, a question or a failure |
+| any of the above for the terminal in front of the focused window | no (urgent excepted) | the person is looking at it |
+| a kind turned off in Settings, or for this agent from the toast | no | the sidebar still shows it |
+
+Flood limits, whatever the signals: a finish waits 1.5 s (a question 0.7 s)
+for the words that follow it, then goes out; one notification per terminal
+per 5 s, and what arrives in between merges into it (the most important kind
+wins: urgent, error, waiting, done, command, message); at most one a second
+and six a minute in all, the rest wait and are dropped after two minutes; a
+finish is told once per turn, a kitty id once, the same words for one
+terminal once a minute.
+
+What it says: the title is who and what (`regina finished: Fix README typo`,
+`Claude Code in regina needs you`, `regina: command failed (exit 2)`), the
+body the agent's own words (its summary, why it waits, the notice's text),
+else the folder and host. **Show Message Text** off leaves the body out.
+
+### Turning a kind off for one agent
+
+Clicking a notification opens its terminal and shows, once per agent and
+kind, "Turn off notifications about finished turns from Claude Code in
+regina?". **Turn Off** stops that kind from that agent only (other agents,
+other kinds still notify). The agent is its program and its session's name
+(or project): `claude@regina`. The toast goes away after 8 s and comes back
+on a later click until answered; closing it answers "keep them". Settings ›
+General › Turned Off for One Agent lists these, each with **Re-enable**.

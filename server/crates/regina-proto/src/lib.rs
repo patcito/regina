@@ -71,9 +71,12 @@ pub(crate) mod testrng {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn openrpc_lists_the_52_methods() {
+    fn openrpc_lists_the_51_methods_and_the_added_ones() {
         let m = super::methods();
-        assert_eq!(m.len(), 52);
+        // 0.1.39's 51, server.import_previous (0.1.40) and terminal.notify.
+        assert_eq!(m.len(), 53);
+        assert!(m.contains(&"server.import_previous".to_string()));
+        assert!(m.contains(&"terminal.notify".to_string()));
         assert_eq!(m[0], "hello");
         assert!(m.contains(&"rpc.discover".to_string()));
         assert_eq!(super::openrpc()["info"]["version"], super::VERSION);

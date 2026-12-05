@@ -1,6 +1,7 @@
 //! The Regina core (`regina-core serve`). See docs/rewrite/ARCH.md for the
 //! shape and docs/rewrite/COMPAT.md for the contract.
 
+pub mod activity;
 pub mod api;
 pub mod config;
 pub mod conn;

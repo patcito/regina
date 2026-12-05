@@ -116,6 +116,7 @@ impl Terminals {
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
             "foreground" => t["foreground"] = data.clone(),
+            "activity" => set(&["activity"]),
             _ => return false,
         }
         true
@@ -214,6 +215,19 @@ mod tests {
         let mut s = v.to_string().into_bytes();
         s.push(b'\n');
         s
+    }
+
+    #[test]
+    fn an_activity_event_replaces_the_records_activity() {
+        let mut t = Terminals::from_snapshot(&json!({"seq": 1, "terminals": [
+            {"address": "t1", "state": "live", "cwd": "/w", "created_ms": 1, "activity": {"doing": "old"}}
+        ]}));
+        let a = json!({"doing": "Fix the login bug", "doing_from": "title", "notice": {"seq": 1, "source": "osc777", "ms": 5, "body": "Claude needs your permission"}});
+        t.push(&line(json!({"method": "event", "params": {"seq": 2, "type": "activity", "terminal": "t1", "data": {"activity": a}}})));
+        assert_eq!(t.live()[0].raw["activity"], a);
+        // A core without activity (0.1.39) leaves the field out: nothing breaks.
+        let old = Terminals::from_snapshot(&json!({"seq": 1, "terminals": [{"address": "t2", "state": "live", "cwd": "/w"}]}));
+        assert!(old.live()[0].raw.get("activity").is_none());
     }
 
     #[test]

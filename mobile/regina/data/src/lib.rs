@@ -818,6 +818,8 @@ fn placeholder(source: &str) -> Option<Value> {
             alert_body: String::new(),
             alert_url: String::new(),
             alert_kind: String::new(),
+            alert_agent: String::new(),
+            alert_agent_label: String::new(),
             attention: 0.0,
             created: String::new(),
             note: String::new(),
@@ -927,6 +929,11 @@ impl Regina {
             "home" => {
                 core.set_demo(flag(args, 1));
                 core.set_auto_reconnect(args.get(7).and_then(Value::as_bool).unwrap_or(true));
+                // (…, notifyKinds, notifyOff `kind|agent|label`, the terminal in front of a focused window)
+                if args.len() > 9 {
+                    let off: Vec<String> = texts(args, 10).iter().map(|o| o.splitn(3, '|').take(2).collect::<Vec<_>>().join("|")).collect();
+                    core.set_notify_prefs(&texts(args, 9), &off, &text(args, 11));
+                }
                 core.tick(number(args, 0));
                 let q = HomeQuery {
                     query: text(args, 2),
@@ -970,7 +977,9 @@ impl Regina {
                     alert_title: alert.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
                     alert_body: alert.as_ref().map(|a| a.body.clone()).unwrap_or_default(),
                     alert_url: alert.as_ref().map(|a| a.url.clone()).unwrap_or_default(),
-                    alert_kind: alert.map(|a| a.kind).unwrap_or_default(),
+                    alert_kind: alert.as_ref().map(|a| a.kind.clone()).unwrap_or_default(),
+                    alert_agent: alert.as_ref().map(|a| a.agent.clone()).unwrap_or_default(),
+                    alert_agent_label: alert.map(|a| a.agent_label).unwrap_or_default(),
                     attention: v.attention as f64,
                     note: v.note,
                     note_seq: v.note_seq as f64,

@@ -27,6 +27,7 @@ pub mod legacy;
 pub mod mock;
 pub mod panes;
 pub mod model;
+pub mod notify;
 pub mod pairing;
 pub mod programs;
 pub mod git;

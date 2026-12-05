@@ -109,7 +109,7 @@ pub fn bare(ctx: &mut Ctx) -> RpcResult<i32> {
         list["commands"] = json!([
             "run", "ls", "get", "attach", "read", "kill", "rm", "label", "rename", "keep", "send", "keys", "mouse", "interrupt",
             "wait", "put", "ports", "exec", "forward", "file", "cp", "templates", "events", "clients", "script", "server", "update",
-            "machine", "pair", "whoami", "connect", "schema", "call"
+            "machine", "pair", "whoami", "connect", "schema", "call", "agent"
         ]);
         println!("{list}");
         return Ok(0);

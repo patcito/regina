@@ -24,6 +24,7 @@ Talk to programs
   mouse <t> <action> --at r,c
   interrupt [t]              press its stop key and report
   wait [t]                   wait for it (--children any|all, --output X)
+  agent notify               say what this terminal's agent does or finished (hooks)
   put <t> <file>             send a file beside it
   ports [t]                  ports its programs listen on (--udp)
 
@@ -66,6 +67,7 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("keys", _) => "keys <TERMINAL> <KEYS>...   (enter, esc, tab, up, ctrl+c, alt+x, f5, a:up)",
         ("mouse", _) => "mouse <TERMINAL> <move|down|up|drag|scroll> --at ROW,COL [--button B] [--mods shift,ctrl,alt]",
         ("interrupt", _) => "interrupt [TERMINAL] [--timeout S]",
+        ("agent", _) => "agent notify [--from claude|codex|auto] [--event done|waiting|working|info] [--title T] [--body B]\n    [--doing D] [--summary S] [--id I] [--quiet] [--terminal T]\n\nTells Regina what this terminal's agent does, finished or waits for: the record's activity, and a\nnotification when there is a title or body. With --from it reads an agent hook's JSON (Claude Code:\nstdin; Codex notify: the last argument), never starts a core, prints nothing and always exits 0.\nSee docs/agent-notify.md for the hook settings.",
         ("wait", _) => "wait [TERMINAL] [--children any|all] [--output TEXT] [--timeout S]\n\nAlways exits 0; the reason tells how it ended.",
         ("put", _) => "put <TERMINAL> <FILE>",
         ("ports", _) => "ports [TERMINAL] [--udp]",

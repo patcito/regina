@@ -21,6 +21,40 @@
         },
         "type": "object"
       },
+      "Activity": {
+        "description": "What the program says it does, finished or waits for, from structured signals only (titles without spinner glyphs, OSC 7501 messages, OSC 99/9/777 notifications, OSC 9;4 progress, OSC 21337, hooks through terminal.notify). Never read from the screen. Every text is one clean line, capped; absent fields are unknown. `activity` events (at most 4 a second per terminal; the newest always follows) carry the whole object.",
+        "properties": {
+          "doing": {
+            "description": "What it works on now (or last worked on), at most 200 bytes.",
+            "type": "string"
+          },
+          "doing_from": {
+            "description": "Where `doing` came from.",
+            "enum": [
+              "hook",
+              "status",
+              "tab",
+              "title"
+            ],
+            "type": "string"
+          },
+          "notice": {
+            "$ref": "#/components/schemas/Notice"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          },
+          "summary": {
+            "description": "What its last turn finished with, in its own words, at most 1000 bytes.",
+            "type": "string"
+          },
+          "waiting": {
+            "description": "Why it waits for a person, while blocked, at most 300 bytes.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "AttachResult": {
         "properties": {
           "automatic_input": {
@@ -1389,6 +1423,70 @@
         ],
         "type": "object"
       },
+      "Notice": {
+        "description": "The newest desktop notification the program or its hook asked for. Show it when `seq` grows (not the one found at connect).",
+        "properties": {
+          "body": {
+            "description": "At most 1000 bytes.",
+            "type": "string"
+          },
+          "focus": {
+            "default": true,
+            "description": "Clicking it opens the terminal (kitty a=-focus: false).",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Kitty's i= or the hook's id: the same id updates, never repeats.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "What a hook said it is about.",
+            "enum": [
+              "done",
+              "waiting",
+              "info"
+            ],
+            "type": "string"
+          },
+          "ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "osc99",
+              "osc9",
+              "osc777",
+              "hook"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "description": "At most 200 bytes.",
+            "type": "string"
+          },
+          "when": {
+            "description": "Kitty's o=: show only when the terminal is not focused, or not visible.",
+            "enum": [
+              "unfocused",
+              "invisible"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "source",
+          "ms"
+        ],
+        "type": "object"
+      },
       "PortsResult": {
         "properties": {
           "ports": {
@@ -1503,6 +1601,30 @@
         ],
         "type": "object"
       },
+      "Progress": {
+        "description": "ConEmu progress (OSC 9;4) of the current turn.",
+        "properties": {
+          "percent": {
+            "format": "uint8",
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "set",
+              "error",
+              "indeterminate",
+              "pause"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "PutBeginResult": {
         "properties": {
           "transfer": {
@@ -1601,6 +1723,9 @@
       },
       "RunResult": {
         "properties": {
+          "activity": {
+            "$ref": "#/components/schemas/Activity"
+          },
           "address": {
             "description": "`t7`: this terminal forever on this core.",
             "type": "string"
@@ -2145,6 +2270,9 @@
       },
       "Terminal": {
         "properties": {
+          "activity": {
+            "$ref": "#/components/schemas/Activity"
+          },
           "address": {
             "description": "`t7`: this terminal forever on this core.",
             "type": "string"
@@ -2388,6 +2516,9 @@
       "TerminalInfo": {
         "description": "One terminal's facts plus who is looking at it.",
         "properties": {
+          "activity": {
+            "$ref": "#/components/schemas/Activity"
+          },
           "address": {
             "description": "`t7`: this terminal forever on this core.",
             "type": "string"
@@ -4716,6 +4847,183 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/InterruptResult"
+        }
+      }
+    },
+    {
+      "description": "An agent's hook says what its terminal's program does, finished or waits for (`rgn agent notify`). The words land in the record's `activity` (cleaned, capped, never logged); a title or body also raises a notice unless `quiet`. Changes no status: that comes only from OSC 7501.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_target"
+          },
+          "message": "needs_target"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        }
+      ],
+      "name": "terminal.notify",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`. Default: the caller's.",
+          "name": "terminal",
+          "required": false,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`. Default: the caller's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "`done`, `waiting`, `working` or `info` (default).",
+          "name": "event",
+          "required": false,
+          "schema": {
+            "description": "`done`, `waiting`, `working` or `info` (default).",
+            "enum": [
+              "done",
+              "waiting",
+              "working",
+              "info",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The notice's title.",
+          "name": "title",
+          "required": false,
+          "schema": {
+            "description": "The notice's title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The notice's body (for done: also the summary, for waiting: the reason).",
+          "name": "body",
+          "required": false,
+          "schema": {
+            "description": "The notice's body (for done: also the summary, for waiting: the reason).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "What it works on now.",
+          "name": "doing",
+          "required": false,
+          "schema": {
+            "description": "What it works on now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "What it finished.",
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "description": "What it finished.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Dedupes repeats of one notice.",
+          "name": "id",
+          "required": false,
+          "schema": {
+            "description": "Dedupes repeats of one notice.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Update the activity only, raise no notice.",
+          "name": "quiet",
+          "required": false,
+          "schema": {
+            "description": "Update the activity only, raise no notice.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The calling terminal (`REGINA_TERMINAL_ID`).",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "The calling terminal (`REGINA_TERMINAL_ID`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "activity": {
+              "$ref": "#/components/schemas/Activity"
+            },
+            "terminal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal",
+            "activity"
+          ],
+          "type": "object"
         }
       }
     },

@@ -462,6 +462,7 @@ pub async fn describe(ctx: &Ctx, p: &Value) -> RpcResult {
         ("ports", "listening TCP sockets changed: ports, added, removed"),
         ("attached", "a viewer attached: viewer"),
         ("detached", "a viewer detached: viewer"),
+        ("activity", "what its program says it does, finished or waits for changed: activity (at most 4 a second)"),
     ];
     Ok(json!({
         "kind": "terminal",

@@ -13,10 +13,12 @@
 //! - `settingsFile(now)` and `settingsSave(..)`: the preferences the Exact app
 //!   has, read from and written to the file, everything else in it left alone.
 //! - `keysReset()`: the escape hatch, the old keys file set aside.
-//! - `soundPlay(kind, file)` and `alertNotify(title, body)`: an attention sound
-//!   (the built-in one, or the file the settings name) and, on Linux, the
+//! - `soundPlay(kind, file)` and `alertNotify(title, body, token)`: an attention
+//!   sound (the built-in one, or the file the settings name) and, on Linux, the
 //!   desktop's own notification (Exact has no notification module there). Both
-//!   return at once: the work is on a thread.
+//!   return at once: the work is on a thread. A click on that notification comes
+//!   back through `notifyClicks(now)` (the oldest, `TrayIn` with the token as
+//!   `arg`) until `notifyClickAck(seq)`.
 
 use exact_runner::{DataError, Value};
 use regina_app::attention;
@@ -26,11 +28,11 @@ use regina_app::settings_file::{self, Prefs};
 use regina_app::{commands, themes};
 use serde_json::Value as Json;
 
-use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply, Short, Theme};
+use crate::shapes::{Bind, Cmd, ContractValue, FileSettings, KeysRev, LayoutItem, LayoutView, Reply, Short, Theme, TrayIn};
 use crate::{flag, number, text};
 
 pub const SOURCES: &[&str] =
-    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "keyRows", "keyEdit", "soundPlay", "alertNotify", "fontFamilies", "windowSave", "themeFiles", "systemAppearance", "layoutView", "layoutList", "layoutDo"];
+    &["keysRev", "keymap", "keysHelp", "commandList", "settingsFile", "settingsSave", "keysReset", "keyRows", "keyEdit", "soundPlay", "alertNotify", "notifyClicks", "notifyClickAck", "fontFamilies", "windowSave", "themeFiles", "systemAppearance", "layoutView", "layoutList", "layoutDo"];
 
 /// Whether the source reads or writes the files (the bake must not).
 pub fn is_source(source: &str) -> bool {
@@ -49,6 +51,7 @@ pub fn placeholder(source: &str) -> Option<Value> {
         "themeFiles" => Value::list(vec![]),
         "layoutView" => layout_view(&regina_app::layouts::Effective { name: "main".into(), tree: serde_json::from_str(regina_app::layouts::SHIPPED[0].1).expect("valid"), problem: String::new() }),
         "layoutList" => Value::list(vec![]),
+        "notifyClicks" => TrayIn { seq: 0.0, action: String::new(), arg: String::new() }.to_value(),
         "settingsFile" => file_settings(&settings_file::Loaded { prefs: Prefs::default(), present: vec![], rev: String::new(), problem: String::new() }, String::new()),
         _ => return None,
     })
@@ -214,7 +217,24 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
             reply(true, "")
         }
         "alertNotify" => {
-            attention::desktop_notify(&text(args, 0), &text(args, 1));
+            // (title, body, token): the token comes back through notifyClicks when the person clicks it.
+            // REGINA_NOTIFY_CLICKED=1 (notify.test.contract): every notification counts as clicked at once.
+            if std::env::var_os("REGINA_NOTIFY_CLICKED").is_some() {
+                attention::record_click(&text(args, 2));
+            } else {
+                attention::desktop_notify_clickable(&text(args, 0), &text(args, 1), &text(args, 2));
+            }
+            reply(true, "")
+        }
+        "notifyClicks" => {
+            if number(args, 0) == 0.0 {
+                return placeholder(source).map(Ok);
+            }
+            let (seq, arg) = attention::clicks_peek().unwrap_or_default();
+            TrayIn { seq: seq as f64, action: if arg.is_empty() { String::new() } else { "notified".into() }, arg }.to_value()
+        }
+        "notifyClickAck" => {
+            attention::clicks_ack(number(args, 0).max(0.0) as u64);
             reply(true, "")
         }
         "keyRows" => {

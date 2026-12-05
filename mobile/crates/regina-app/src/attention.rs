@@ -196,6 +196,64 @@ pub fn desktop_notify(title: &str, body: &str) {
     let _ = (title, body);
 }
 
+/// Clicks on [`desktop_notify_clickable`] notifications not yet taken: (number, token).
+static CLICKS: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, String)>)> = std::sync::Mutex::new((0, std::collections::VecDeque::new()));
+/// Notifications whose click is still awaited at once (a `notify-send --wait` each).
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_WAITING: usize = 8;
+const MAX_CLICKS: usize = 16;
+
+/// Records a click on the notification `token` stands for (the app asks with [`clicks_peek`]).
+pub fn record_click(token: &str) {
+    let mut c = CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.0 += 1;
+    let seq = c.0;
+    if c.1.len() >= MAX_CLICKS {
+        c.1.pop_front();
+    }
+    c.1.push_back((seq, token.to_string()));
+}
+
+/// The oldest click not yet acknowledged: (number, token).
+pub fn clicks_peek() -> Option<(u64, String)> {
+    CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.front().cloned()
+}
+
+/// The app acted on clicks up to `seq`.
+pub fn clicks_ack(seq: u64) {
+    CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.retain(|(s, _)| *s > seq);
+}
+
+/// [`desktop_notify`], with a click reported back: `notify-send` waits for the
+/// person's choice (its default action, "Open") and [`record_click`] keeps
+/// `token`. At most a few wait at once; past that the notification is shown
+/// without the click.
+pub fn desktop_notify_clickable(title: &str, body: &str, token: &str) {
+    if std::env::var_os("REGINA_NO_NOTIFY").is_some() {
+        return;
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        use std::sync::atomic::Ordering;
+        if token.is_empty() || WAITING.load(Ordering::Relaxed) >= MAX_WAITING {
+            return desktop_notify(title, body);
+        }
+        let mut args = vec!["--action=default=Open".to_string(), "--wait".to_string()];
+        args.extend(notify_send_args(title, body));
+        let token = token.to_string();
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("notify-send").args(&args).stdin(Stdio::null()).stderr(Stdio::null()).output();
+            WAITING.fetch_sub(1, Ordering::Relaxed);
+            if out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "default") {
+                record_click(&token);
+            }
+        });
+    }
+    #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+    let _ = (title, body, token, &WAITING, MAX_WAITING);
+}
+
 /// The arguments [`desktop_notify`] hands `notify-send`, the `--` keeping a
 /// title that starts with a dash out of the options.
 pub fn notify_send_args(title: &str, body: &str) -> Vec<String> {
@@ -299,6 +357,24 @@ mod tests {
         let error = play_file_within(players, &sound, Duration::from_millis(100)).expect_err("it hangs");
         assert!(error.contains("hang.sh"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn clicks_queue_in_order_and_are_acknowledged() {
+        record_click("h~1|done|claude@regina|Claude Code in regina");
+        record_click("h~2|waiting|codex@x|Codex in x");
+        let (first, token) = clicks_peek().expect("a click");
+        assert_eq!(token, "h~1|done|claude@regina|Claude Code in regina");
+        clicks_ack(first);
+        assert_eq!(clicks_peek().map(|c| c.1).as_deref(), Some("h~2|waiting|codex@x|Codex in x"));
+        clicks_ack(first + 1);
+        assert!(clicks_peek().is_none());
+        for i in 0..40 {
+            record_click(&format!("t{i}"));
+        }
+        let (s, _) = clicks_peek().unwrap();
+        clicks_ack(s + 100);
+        assert!(clicks_peek().is_none());
     }
 
     #[test]

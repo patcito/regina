@@ -134,15 +134,24 @@ fn statuses_change_over_time_and_raise_alerts() {
     let mut app = demo();
     assert_eq!(app.home(&HomeQuery::default()).alert_seq, 0);
     // The Turborepo build finishes after 20 s, the Claude Code session its turn after 40 s.
+    // A finish waits a moment for its words (crate::notify::SETTLE_MS), then says who finished where.
     app.tick(T0 + 21_000.0);
-    assert_eq!(app.home(&HomeQuery::default()).alert.unwrap().title, "Turborepo is done");
+    assert!(app.home(&HomeQuery::default()).alert.is_none());
+    app.tick(T0 + 23_000.0);
+    let alert = app.home(&HomeQuery::default()).alert.unwrap();
+    assert_eq!(alert.title, "Turborepo in design-system finished");
+    assert_eq!(alert.kind, "done");
     app.tick(T0 + 41_000.0);
+    app.tick(T0 + 43_000.0);
     let home = app.home(&HomeQuery::default());
     let claude = &home.hosts[0].workspaces[0].rows[0];
     assert_eq!(claude.status, Status::Done);
     assert_eq!(claude.ago, "now");
     let alert = home.alert.expect("a Done raises a notification");
-    assert_eq!(alert.title, "Claude Code is done");
+    // It says what finished, and the agent's own summary.
+    assert_eq!(alert.title, "storefront finished: Adding Apple Pay to checkout");
+    assert!(alert.body.starts_with("Apple Pay works in checkout"), "{}", alert.body);
+    assert_eq!(alert.agent, "claude@storefront");
     assert_eq!(alert.url, "/terminal/demostudio~1");
     assert_eq!(alert.tag, "demostudio~1");
     let seq = home.alert_seq;
@@ -150,6 +159,7 @@ fn statuses_change_over_time_and_raise_alerts() {
     // Codex goes Blocked -> Running -> Blocked again: Running raises nothing.
     app.tick(T0 + 26_000.0 + 20_000.0);
     app.tick(T0 + 45_500.0 + 25_000.0);
+    app.tick(T0 + 45_500.0 + 27_000.0);
     let home = app.home(&HomeQuery::default());
     assert!(home.alert_seq > seq);
     assert!(home.alert.unwrap().title.ends_with("needs you") || home.alert_seq > seq + 1);
