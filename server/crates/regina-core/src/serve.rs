@@ -60,7 +60,7 @@ pub fn main() -> i32 {
             return 1;
         }
     };
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     let code = rt.block_on(run(paths, cfg, cfg_err, ident, lock));
     rt.shutdown_timeout(Duration::from_millis(300));
     code

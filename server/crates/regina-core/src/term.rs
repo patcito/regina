@@ -205,11 +205,12 @@ impl Term {
                 }
             }
         }
+        let persist = !events.is_empty();
         for (ty, d) in events {
             self.emit(ty, d);
         }
         self.bump();
-        if let Some(c) = self.core() {
+        if persist && let Some(c) = self.core() {
             c.dirty();
         }
     }

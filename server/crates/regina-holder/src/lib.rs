@@ -6,6 +6,7 @@
 //! crash) can rebuild the screens. The protocol is COMPAT H2.
 
 mod login;
+mod poller;
 pub mod pty;
 
 use regina_proto::holder::{self as h, Msg};
@@ -528,8 +529,13 @@ pub fn run(socket: &Path) -> i32 {
         shutdown: false,
     };
     let grace = Duration::from_millis(env_ms("REGINA_HOLDER_GRACE_MS", 3000));
+    let mut poller = poller::Poller::new();
+    let mut reaped = true;
     loop {
-        hd.reap();
+        if reaped || hd.terms.values().any(|t| t.exit.is_none() && t.hup) {
+            hd.reap();
+            reaped = false;
+        }
         if hd.shutdown {
             break;
         }
@@ -553,22 +559,17 @@ pub fn run(socket: &Path) -> i32 {
             }
         }
 
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(hd.terms.len() + 4);
-        let pfd = |fd: RawFd, events: i16| libc::pollfd { fd, events, revents: 0 };
-        fds.push(pfd(listener.as_raw_fd(), libc::POLLIN));
-        fds.push(pfd(unsafe { SIGCHLD_READ }, libc::POLLIN));
         let owner_backlogged = hd.owner.as_ref().is_some_and(|o| o.out.len() > BACKLOG);
+        poller.want(listener.as_raw_fd(), libc::POLLIN);
+        poller.want(unsafe { SIGCHLD_READ }, libc::POLLIN);
         if let Some(o) = &hd.owner {
-            fds.push(pfd(o.sock.as_raw_fd(), libc::POLLIN | if o.out.is_empty() { 0 } else { libc::POLLOUT }));
+            poller.want(o.sock.as_raw_fd(), libc::POLLIN | if o.out.is_empty() { 0 } else { libc::POLLOUT });
         }
-        let first_pending = fds.len();
-        let polled_pending = hd.pending.len();
         for c in &hd.pending {
-            fds.push(pfd(c.sock.as_raw_fd(), libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT }));
+            poller.want(c.sock.as_raw_fd(), libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT });
         }
-        let first_term = fds.len();
-        let ids: Vec<u32> = hd.terms.keys().copied().collect();
-        for t in hd.terms.values() {
+        let mut by_fd: std::collections::HashMap<RawFd, u32> = std::collections::HashMap::with_capacity(hd.terms.len());
+        for (id, t) in &hd.terms {
             let mut ev = 0;
             if !t.hup && !owner_backlogged {
                 ev |= libc::POLLIN;
@@ -576,44 +577,45 @@ pub fn run(socket: &Path) -> i32 {
             if !t.input.is_empty() {
                 ev |= libc::POLLOUT;
             }
-            fds.push(pfd(if ev == 0 { -1 } else { t.master.as_raw_fd() }, ev));
+            poller.want(t.master.as_raw_fd(), ev);
+            by_fd.insert(t.master.as_raw_fd(), *id);
         }
         let timeout = if hd.owner.is_none() { 250 } else if hd.terms.values().any(|t| t.exit.is_none() && t.hup) { 100 } else { 1000 };
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        if n < 0 {
-            continue;
-        }
-        if fds[1].revents != 0 {
-            let mut b = [0u8; 64];
-            while unsafe { libc::read(SIGCHLD_READ, b.as_mut_ptr().cast(), b.len()) } > 0 {}
-        }
-        if fds[0].revents & libc::POLLIN != 0 {
-            while let Ok((s, _)) = listener.accept() {
-                let _ = s.set_nonblocking(true);
-                pty::set_cloexec(s.as_raw_fd());
-                hd.pending.push(Conn { sock: s, dec: h::Decoder::default(), out: Vec::new(), hello: false, dead: false });
-            }
-        }
-        // PTYs.
-        for (i, id) in ids.iter().enumerate() {
-            let re = fds[first_term + i].revents;
-            if re == 0 {
-                continue;
-            }
-            if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                hd.read_pty(*id);
-            }
-            if re & libc::POLLOUT != 0
-                && let Some(t) = hd.terms.get_mut(id)
-            {
-                write_input(t);
+        let ready = poller.wait(timeout);
+        let owner_fd = hd.owner.as_ref().map(|o| o.sock.as_raw_fd());
+        let mut owner_ready = false;
+        let mut pending_ready: Vec<RawFd> = Vec::new();
+        for (fd, re) in ready {
+            if fd == unsafe { SIGCHLD_READ } {
+                let mut b = [0u8; 64];
+                while unsafe { libc::read(SIGCHLD_READ, b.as_mut_ptr().cast(), b.len()) } > 0 {}
+                reaped = true;
+            } else if fd == listener.as_raw_fd() {
+                while let Ok((s, _)) = listener.accept() {
+                    let _ = s.set_nonblocking(true);
+                    pty::set_cloexec(s.as_raw_fd());
+                    pending_ready.push(s.as_raw_fd());
+                    hd.pending.push(Conn { sock: s, dec: h::Decoder::default(), out: Vec::new(), hello: false, dead: false });
+                }
+            } else if Some(fd) == owner_fd {
+                owner_ready = true;
+            } else if let Some(id) = by_fd.get(&fd) {
+                if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    hd.read_pty(*id);
+                }
+                if re & libc::POLLOUT != 0
+                    && let Some(t) = hd.terms.get_mut(id)
+                {
+                    write_input(t);
+                }
+            } else {
+                pending_ready.push(fd);
             }
         }
         // Pending connections: wait for HELLO.
         let mut adopted = None;
         for (i, c) in hd.pending.iter_mut().enumerate() {
-            let re = if i < polled_pending { fds[first_pending + i].revents } else { libc::POLLIN };
-            if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if pending_ready.contains(&c.sock.as_raw_fd()) {
                 read_conn(c);
                 while let Ok(Some(m)) = c.dec.next_msg() {
                     if m.kind == h::HELLO {
@@ -630,11 +632,14 @@ pub fn run(socket: &Path) -> i32 {
         if let Some(i) = adopted {
             let c = hd.pending.remove(i);
             hd.adopt(c);
+            owner_ready = true;
         }
         // The owner.
         let mut msgs = Vec::new();
         let mut lost = false;
-        if let Some(o) = hd.owner.as_mut() {
+        if let Some(o) = hd.owner.as_mut()
+            && owner_ready
+        {
             read_conn(o);
             loop {
                 match o.dec.next_msg() {

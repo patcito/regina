@@ -478,6 +478,7 @@ async fn writer(conn: Arc<Conn>, mut write: BoxWrite, mut sink: Option<QuicSink>
         let per_channel = sink.is_some() && conn.info.lock().unwrap().per_channel_streams;
         let mut finished = Vec::new();
         let mut sent_unfocused = false;
+        let mut more: Vec<Arc<dyn Chan>> = Vec::new();
         for i in order {
             let (ch, c) = &chans[i];
             let focused = c.focused();
@@ -505,8 +506,7 @@ async fn writer(conn: Arc<Conn>, mut write: BoxWrite, mut sink: Option<QuicSink>
                 target.extend_from_slice(&f.payload);
             }
             if wants_more {
-                c.more();
-                conn.wake.notify_one();
+                more.push(c.clone());
             }
             if closing_done {
                 finished.push(*ch);
@@ -529,6 +529,12 @@ async fn writer(conn: Arc<Conn>, mut write: BoxWrite, mut sink: Option<QuicSink>
             next_ping = Instant::now() + interval;
         }
         let has_uni = uni.iter().any(|(_, b, fin)| !b.is_empty() || *fin);
+        if buf.is_empty() && !has_uni && !more.is_empty() {
+            for c in more.drain(..) {
+                c.more();
+            }
+            continue;
+        }
         if buf.is_empty() && !has_uni {
             let wait = if pings { next_ping.saturating_duration_since(Instant::now()) } else { Duration::from_secs(3600) };
             let wait = if degraded { wait.min(Duration::from_millis(250)) } else { wait };
@@ -567,6 +573,13 @@ async fn writer(conn: Arc<Conn>, mut write: BoxWrite, mut sink: Option<QuicSink>
                     s.uni.remove(&ch);
                 }
             }
+        }
+        // Deferred history after the live bytes went out (they take turns).
+        if !more.is_empty() {
+            for c in more {
+                c.more();
+            }
+            conn.wake.notify_one();
         }
     }
     conn.close();
