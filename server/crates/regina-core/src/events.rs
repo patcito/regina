@@ -142,6 +142,16 @@ impl Events {
         }
     }
 
+    /// Tells the subscribers `pick` selects that they missed events (a fresh snapshot follows).
+    pub fn missed_where(&self, pick: impl Fn(&Filter) -> bool) {
+        let subs: Vec<Arc<Sub>> = self.inner.lock().unwrap().1.iter().filter_map(Weak::upgrade).collect();
+        for s in subs {
+            if pick(&s.filter) {
+                s.missed();
+            }
+        }
+    }
+
     /// Registers a subscriber; returns it and the sequence number its snapshot starts at.
     pub fn subscribe(&self, core: &Arc<crate::core::Core>, filter: Filter, framed: Option<(Weak<Conn>, u32)>) -> (Arc<Sub>, u64) {
         let s = Arc::new(Sub {
