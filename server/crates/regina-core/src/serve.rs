@@ -202,6 +202,10 @@ async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
                         link.instance,
                         entry["pid"]
                     ));
+                    // Its id is never given to a new terminal: a holder
+                    // answers a SPAWN of an id it holds with that program.
+                    let mut r = core.reg.lock().unwrap();
+                    r.next_id = r.next_id.max(u64::from(id) + 1);
                     continue;
                 }
                 link.send(hp::SIGNAL, id, br#"{"signal":9}"#);

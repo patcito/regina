@@ -1151,7 +1151,11 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
   (`… See: rgn read …`). Each exit note becomes the sentence above, rebuilt
   from its checked parts (`tN`, how it ended; at most 64 per call); its label
   and the program's last lines are never typed, and blocked and error notes
-  are dropped. The same checks apply (parent with `afar`, `notes` on). MUST
+  are dropped. The same checks apply (parent with `afar`, `notes` on). The
+  parse does bounded work whatever the text: an address is looked for in the
+  256 bytes after `<hc>`, a note's end in the 64 KiB after it (0.1.39 sends at
+  most 20 last lines of 300 characters), and at most 256 openings are tried
+  per call. MUST
   [T: m4_a_previous_release_machine_tells_a_parent_here_its_child_finished,
   with `REGINA_PREVIOUS_BIN`].
 - The dialer sends a local `caller` as `<its core id>/tN` (as 0.1.39 does: a
@@ -1829,7 +1833,9 @@ being imported into this session", as it does while `importing.pid` names a
 live importer), checked and promised in one step [T: h9i]. On the first start
 on an imported state (`adopt.json` present), a program a holder runs that the
 imported registry does not list is logged (`… does not list: left running`)
-and left running, never killed or released [T: h9j]. Without `--force`,
+and left running, never killed or released [T: h9j]; its id is never given
+to a new terminal (a holder answers a SPAWN of an id it holds with the
+program it runs) [T: h9l]. Without `--force`,
 `--auto` replaces a session only when nothing can depend on its identity: no
 terminals, no earlier import, no `quic-cert.der` (paired devices pin it), no
 `peers.json` or `machines.json`; otherwise `usage` naming which [T: h9k].
@@ -1856,7 +1862,7 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 | `tests/state.rs` | S, H | 8 |
 | `tests/regress.rs` | review regressions: hostile input, handover, peers, sockets, files | 7 |
 | `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token throttling, many-address floods | 3 |
-| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 11 |
+| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 12 |
 | `tests/perf.rs` | ARCH §2 (ignored by default; prints numbers) | 1 |
 
 Golden fixtures: `REGINA_CAPTURE=1 run.sh` rewrites them from the legacy binary

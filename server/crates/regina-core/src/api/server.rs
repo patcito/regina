@@ -186,7 +186,10 @@ pub async fn import_previous(ctx: &Ctx) -> RpcResult {
         let status = child.wait();
         // `rgn migrate` records a failure of the import itself; one before
         // it started (the folder changed since it was offered) is recorded here.
-        if !status.as_ref().is_ok_and(|s| s.success()) && crate::previous::import_error(&c.paths.state).is_none() {
+        // Another import that was already running (`busy`, from a shell
+        // between the check above and the marker) is not this one failing.
+        let busy = said.as_ref().is_some_and(|e| e["kind"] == "busy");
+        if !busy && !status.as_ref().is_ok_and(|s| s.success()) && crate::previous::import_error(&c.paths.state).is_none() {
             let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
             let (kind, message, hint) = match &said {
                 Some(e) => (s(e, "kind"), s(e, "message"), s(e, "hint")),

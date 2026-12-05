@@ -388,6 +388,47 @@ async fn h9j_a_program_the_imported_registry_does_not_list_is_left_running() {
     assert!(s.core_log().contains("does not list: left running"), "{}", s.core_log());
 }
 
+/// A program left running after the import keeps its id to itself: a new
+/// terminal never gets that id (a holder answers a SPAWN of an id it holds
+/// with the program it runs, so the new terminal would be that program).
+#[tokio::test(flavor = "multi_thread")]
+async fn h9l_a_new_terminal_never_takes_the_id_of_one_left_running() {
+    let mut s = Server::new();
+    s.extra_env.push(("REGINA_HOLDER_GRACE_MS".into(), "60000".into()));
+    let st = s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    p.call("terminal.run", json!({"argv": ["true"], "name": "first"})).await;
+    // t2: newer than the imported registry's next id (2), as a terminal a
+    // previous core started and never saved would be.
+    let t = p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "stray"})).await;
+    assert_eq!(t["address"], "t2");
+    let stray = eventually(10, "its pid", || {
+        let v = s.cli_json(&["get", "stray"]);
+        v["pid"].as_i64().or(v["terminal"]["pid"].as_i64())
+    });
+    drop(p);
+    let core = st["pid"].as_i64().unwrap();
+    assert!(std::process::Command::new("kill").args(["-9", &core.to_string()]).status().unwrap().success());
+    eventually(10, "the core gone", || (!alive(core)).then_some(()));
+    std::fs::copy(golden::fixtures().join("previous/terminals.json"), s.state_dir().join("terminals.json")).unwrap();
+    std::fs::write(s.state_dir().join("adopt.json"), r#"{"holders":[]}"#).unwrap();
+    std::fs::write(s.state_dir().join("imported.json"), r#"{"from":"/elsewhere","ms":1}"#).unwrap();
+    let st = s.start();
+    s.remember(&st);
+    eventually(10, "the start logged", || s.core_log().contains("left running").then_some(()));
+    let mut p = Plain::unix(&s.socket()).await;
+    let n = p.call("terminal.run", json!({"argv": ["sleep", "601"], "name": "new"})).await;
+    assert_ne!(n["address"], "t2", "the id of the program left running: {n}");
+    let pid = eventually(10, "the new pid", || {
+        let v = s.cli_json(&["get", "new"]);
+        v["pid"].as_i64().or(v["terminal"]["pid"].as_i64())
+    });
+    assert_ne!(pid, stray, "the new terminal is the program left running:\n{}", s.core_log());
+    assert!(alive(stray), "left running");
+    let st = status(&s);
+    s.remember(&st);
+}
+
 /// `rgn migrate --auto` replaces a session without --force only while
 /// nothing can depend on its identity: once a direct listener made the
 /// certificate paired devices pin, it needs --force.
