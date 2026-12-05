@@ -22,7 +22,7 @@
 //!
 //! When it shows nothing early:
 //! - The terminal is local, the setting is off, or the core lacks `regina_echo`
-//!   (older herdr cores send plain DATA and no `PTY_STATE`).
+//!   (older regina cores send plain DATA and no `PTY_STATE`).
 //! - No positive input ACK has arrived on this attachment yet (`ack_seq == 0`).
 //!   A relay to a hop without `regina_echo` never confirms a sequence, so it
 //!   never predicts.
@@ -2099,7 +2099,7 @@ mod tests {
 
     #[test]
     fn older_cores_and_unconfirmed_relays_never_predict() {
-        // herdr 0.1.19: no regina_echo, input goes as DATA (seq 0), no PTY_STATE.
+        // regina 0.1.19: no regina_echo, input goes as DATA (seq 0), no PTY_STATE.
         let mut p = Predictor::new();
         p.attach(false);
         let now = Instant::now();

@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ghostty-vt.workspace = true
+ghostty-sys.workspace = true
 
 [lints]
 workspace = true

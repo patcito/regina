@@ -95,10 +95,10 @@ free_gb() { df -Pk "$1" | awk 'NR == 2 { printf "%d", $4 / 1024 / 1024 }'; }
 
 # The release version baked into the Exact binary (REGINA_APP_VERSION, read at
 # compile time by the update notice in regina-data). One source: the version
-# scripts/bump-version.sh writes into core/crates/herdr-core/Cargo.toml, the
+# scripts/bump-version.sh writes into server/Cargo.toml, the
 # same number as the PKGBUILD pkgver, so a build off Arch (macOS, Windows,
 # the tarball) knows what it is. An explicit REGINA_APP_VERSION wins.
 regina_version() {
   if [ -n "${REGINA_APP_VERSION:-}" ]; then echo "$REGINA_APP_VERSION"; return; fi
-  sed -n '0,/^version = "\(.*\)"/s//\1/p' "$ROOT/core/crates/herdr-core/Cargo.toml" | head -1
+  sed -n '0,/^version = "\(.*\)"/s//\1/p' "$ROOT/server/Cargo.toml" | head -1
 }

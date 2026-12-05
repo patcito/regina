@@ -1,5 +1,5 @@
 //! The control socket against a real scratch core: `regina-app do / ls` over
-//! `$HERDR_APP_HOME/herdr-app.sock`, the window answering them from its own
+//! `$REGINA_APP_HOME/regina-app.sock`, the window answering them from its own
 //! polls (`controlInbox`). A space is made, listed, renamed and closed by
 //! name, a tab made in it, a view command (`space.next`) reaches the view
 //! with its argument, one with two arguments is refused, and a program asked
@@ -17,7 +17,7 @@ const SESSION: &str = "ctl";
 
 fn core_bin() -> PathBuf {
     std::env::var_os("REGINA_CORE_BIN").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/debug/herdr-core")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/target/debug/regina-core")
     })
 }
 
@@ -30,10 +30,10 @@ impl Scratch {
         let root = std::env::temp_dir().join(format!("rgd-ctl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         use std::os::unix::fs::PermissionsExt;
-        for d in ["home", "state", "config/herdr-core", "run", "bin"] {
+        for d in ["home", "state", "config/regina-core", "run", "bin"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for d in ["", "home", "state", "config", "config/herdr-core", "run"] {
+        for d in ["", "home", "state", "config", "config/regina-core", "run"] {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         Scratch { root }
@@ -45,8 +45,8 @@ impl Scratch {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("HC_SESSION", SESSION)
-            .env_remove("HC_SOCKET");
+            .env("REGINA_SESSION", SESSION)
+            .env_remove("REGINA_SOCKET");
         cmd
     }
 
@@ -149,7 +149,7 @@ fn call(sock: &Path, cmd: serde_json::Value) -> std::sync::mpsc::Receiver<serde_
 #[test]
 fn a_script_makes_lists_renames_and_closes_spaces_and_the_view_hears_its_own_commands() {
     let scratch = Scratch::new();
-    std::fs::write(scratch.root.join("config/herdr-core/config.toml"), "").unwrap();
+    std::fs::write(scratch.root.join("config/regina-core/config.toml"), "").unwrap();
     scratch.run(&["server", "start"]);
     let apphome = scratch.root.join("apphome");
     std::fs::create_dir_all(&apphome).unwrap();
@@ -160,12 +160,12 @@ fn a_script_makes_lists_renames_and_closes_spaces_and_the_view_hears_its_own_com
             ("XDG_STATE_HOME", scratch.root.join("state")),
             ("XDG_CONFIG_HOME", scratch.root.join("config")),
             ("XDG_RUNTIME_DIR", scratch.root.join("run")),
-            ("HERDR_APP_HOME", apphome.clone()),
+            ("REGINA_APP_HOME", apphome.clone()),
         ] {
             std::env::set_var(k, v);
         }
-        std::env::set_var("HC_SESSION", SESSION);
-        std::env::remove_var("HC_SOCKET");
+        std::env::set_var("REGINA_SESSION", SESSION);
+        std::env::remove_var("REGINA_SOCKET");
         std::env::remove_var("REGINA_NO_OLD_IMPORT");
         std::env::set_var("REGINA_NET_ON_HOST", "1");
     }
@@ -176,7 +176,7 @@ fn a_script_makes_lists_renames_and_closes_spaces_and_the_view_hears_its_own_com
         (hosts.len() == 1 && hosts[0].2 == "online").then_some(hosts)
     });
     let host = hosts[0].0.clone();
-    let sock = apphome.join("herdr-app.sock");
+    let sock = apphome.join("regina-app.sock");
     let poll = |app: &mut App, tab: &str| -> Vec<(f64, String, String)> {
         let v = app.ask("controlInbox", &[Value::Number(now()), s(&host), s(""), s(""), s(tab), s("home"), Value::Number(13.0)]);
         list(&v).iter().map(|c| (c_num(field(c, 0)), text(field(c, 1)), text(field(c, 2)))).collect()

@@ -1,6 +1,6 @@
 //! The desktop's files, the old app's two: `keys.json` (the keymap) and
-//! `settings.json`, in the app's folder (`$HERDR_APP_HOME`, else
-//! `~/.config/herdr-app`: an earlier install's files keep working). The logic
+//! `settings.json`, in the app's folder (`$REGINA_APP_HOME`, else
+//! `~/.config/regina-app`: an earlier install's files keep working). The logic
 //! is regina-app's (`keymap`, `commands`, `settings_file`); this module answers
 //! the view's sources from it.
 //!
@@ -610,9 +610,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("regina-desk-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("HERDR_APP_HOME", &dir);
+        std::env::set_var("REGINA_APP_HOME", &dir);
         let out = f(&dir);
-        std::env::remove_var("HERDR_APP_HOME");
+        std::env::remove_var("REGINA_APP_HOME");
         let _ = std::fs::remove_dir_all(&dir);
         out
     }

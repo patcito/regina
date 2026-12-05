@@ -39,7 +39,7 @@ pub struct TermState {
     pub human: Human,
     /// An agent call is typing: viewer input waits in `held`.
     pub typing: bool,
-    pub held: Vec<(Vec<u8>, Option<(Weak<Viewer>, u64)>)>,
+    pub held: Vec<Vec<u8>>,
     pub recent: String,
     pub recent_base: u64,
     strip: Strip,
@@ -205,11 +205,12 @@ impl Term {
                 }
             }
         }
+        let persist = !events.is_empty();
         for (ty, d) in events {
             self.emit(ty, d);
         }
         self.bump();
-        if let Some(c) = self.core() {
+        if persist && let Some(c) = self.core() {
             c.dirty();
         }
     }
@@ -237,7 +238,7 @@ impl Term {
             self.claim_size(&mut st, v);
         }
         if st.typing {
-            st.held.push((bytes.to_vec(), seq.map(|s| (Arc::downgrade(v), s))));
+            st.held.push(bytes.to_vec());
             if let Some(s) = seq {
                 v.accept_seq(s);
             }
@@ -265,7 +266,7 @@ impl Term {
         if st.rec.live() && st.screen.as_ref().is_some_and(|s| s.dec_mode(1004)) {
             let b: &[u8] = if on { b"\x1b[I" } else { b"\x1b[O" };
             if st.typing {
-                st.held.push((b.to_vec(), None));
+                st.held.push(b.to_vec());
             } else {
                 Term::write_pty(&st, self.num, b);
             }

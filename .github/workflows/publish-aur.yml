@@ -115,8 +115,6 @@ jobs:
                   -e "s|@@EXACT_SHA256@@|${EXACT_SHA256}|g" \
                   "/work/packaging/arch/${base}/PKGBUILD.src.in" > "/tmp/aur-${base}/PKGBUILD"
                 if [ "$base" = "regina-app" ]; then
-                  # Up to 0.1.28 the entry was herdr-app.desktop; drop it from the AUR repo.
-                  rm -f "/tmp/aur-${base}/herdr-app.desktop"
                   cp /work/packaging/arch/regina-app/regina.desktop "/tmp/aur-${base}/regina.desktop"
                 fi
                 commit_and_push_aur "$base"

@@ -15,9 +15,8 @@ regina-vt = { path = "crates/regina-vt" }
 regina-holder = { path = "crates/regina-holder" }
 regina-core = { path = "crates/regina-core" }
 regina-cli = { path = "crates/regina-cli" }
-# libghostty-vt (MIT), through the binding the apps share. Phase 3 moves it
-# out of core/ together with vendor/ghostty (see docs/rewrite/PORTING.md).
-ghostty-vt = { path = "../core/crates/ghostty-vt" }
+# libghostty-vt (MIT): raw bindings generated from shared/vendor/ghostty.
+ghostty-sys = { path = "../shared/ghostty-sys" }
 base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

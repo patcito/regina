@@ -110,7 +110,7 @@ impl Wire {
 impl ClientPort for Wire {
     fn dial(&mut self, host: &ClientHost) -> Connection {
         // A core on this machine is reached at its socket; one over ssh by
-        // `herdr-core connect`'s stdio on the other end. A host can carry both
+        // `regina-core connect`'s stdio on the other end. A host can carry both
         // a socket and a route (an old ssh import of this computer): the client
         // dials the socket and nothing else, because a socket path names one
         // core.

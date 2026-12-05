@@ -9,9 +9,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=.exact/shots
 # The desktop's files (keys.json, settings.json) are a scratch folder's, never the person's own.
-export HERDR_APP_HOME="${HERDR_APP_HOME:-$PWD/.exact/app-home-shots}"
+export REGINA_APP_HOME="${REGINA_APP_HOME:-$PWD/.exact/app-home-shots}"
 export REGINA_SETTINGS_FILE=off
-rm -rf "$HERDR_APP_HOME"
+rm -rf "$REGINA_APP_HOME"
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
@@ -76,7 +76,7 @@ drive_desktop file-download 1100x720 "tap space-demostudio~storefront" "clock se
 drive_desktop palette-filtered 1100x720 "type app key Control+Shift+P" "clock settle" "clock data" "type palette-input theme" "clock data"
 drive_desktop layout-hidden 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type app key Control+Shift+B" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 # That drive hid the sidebar: the clicks on the layout are kept in the (scratch) app folder, so they go before the next drive.
-rm -rf "$HERDR_APP_HOME/layouts/.state"
+rm -rf "$REGINA_APP_HOME/layouts/.state"
 drive_desktop settings-layout 1100x720 "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "clock +1000" "clock data"
 drive_desktop settings-themes-pair 1100x720 "tap open-settings" "clock settle" "tap settings-themes" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
 drive_desktop keys 1100x720 "type app key Control+Shift+/" "clock settle" "clock data"

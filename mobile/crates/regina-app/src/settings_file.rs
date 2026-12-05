@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 /// The config folder the desktop app uses.
 ///
-/// `$HERDR_APP_HOME` wins, then `$XDG_CONFIG_HOME/herdr-app`, then
-/// `<home>/.config/herdr-app` (`$HOME`, or `%USERPROFILE%` on Windows). An
+/// `$REGINA_APP_HOME` wins, then `$XDG_CONFIG_HOME/regina-app`, then
+/// `<home>/.config/regina-app` (`$HOME`, or `%USERPROFILE%` on Windows). An
 /// environment value that is empty is ignored, as if it were unset.
 pub fn app_dir() -> PathBuf {
     app_dir_from(&|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
@@ -29,18 +29,18 @@ pub fn app_dir() -> PathBuf {
 /// [`app_dir`] over a given environment, so the precedence can be tested.
 pub fn app_dir_from(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     let var = |name: &str| env(name).filter(|v| !v.trim().is_empty());
-    if let Some(home) = var("HERDR_APP_HOME") {
+    if let Some(home) = var("REGINA_APP_HOME") {
         return PathBuf::from(home);
     }
     if let Some(config) = var("XDG_CONFIG_HOME") {
-        return PathBuf::from(config).join("herdr-app");
+        return PathBuf::from(config).join("regina-app");
     }
     let home = if cfg!(windows) {
         var("USERPROFILE").or_else(|| var("HOME"))
     } else {
         var("HOME").or_else(|| var("USERPROFILE"))
     };
-    PathBuf::from(home.unwrap_or_else(|| "/".into())).join(".config").join("herdr-app")
+    PathBuf::from(home.unwrap_or_else(|| "/".into())).join(".config").join("regina-app")
 }
 
 /// The preferences file in `dir`.
@@ -626,29 +626,29 @@ mod tests {
     #[test]
     fn app_dir_prefers_its_own_home_then_xdg_then_the_user_home() {
         assert_eq!(
-            dir_from(&[("HERDR_APP_HOME", "/tmp/h"), ("XDG_CONFIG_HOME", "/tmp/x"), ("HOME", "/home/u")]),
+            dir_from(&[("REGINA_APP_HOME", "/tmp/h"), ("XDG_CONFIG_HOME", "/tmp/x"), ("HOME", "/home/u")]),
             PathBuf::from("/tmp/h")
         );
         assert_eq!(
-            dir_from(&[("HERDR_APP_HOME", ""), ("XDG_CONFIG_HOME", "/tmp/x"), ("HOME", "/home/u")]),
-            PathBuf::from("/tmp/x").join("herdr-app")
+            dir_from(&[("REGINA_APP_HOME", ""), ("XDG_CONFIG_HOME", "/tmp/x"), ("HOME", "/home/u")]),
+            PathBuf::from("/tmp/x").join("regina-app")
         );
         assert_eq!(
             dir_from(&[("XDG_CONFIG_HOME", "   "), ("HOME", "/home/u")]),
-            PathBuf::from("/home/u").join(".config").join("herdr-app")
+            PathBuf::from("/home/u").join(".config").join("regina-app")
         );
         assert_eq!(
             dir_from(&[("USERPROFILE", "/profile/u")]),
-            PathBuf::from("/profile/u").join(".config").join("herdr-app"),
+            PathBuf::from("/profile/u").join(".config").join("regina-app"),
             "USERPROFILE stands in when HOME is unset"
         );
         let home = if cfg!(windows) { PathBuf::from("/profile/u") } else { PathBuf::from("/home/u") };
         assert_eq!(
             dir_from(&[("HOME", "/home/u"), ("USERPROFILE", "/profile/u")]),
-            home.join(".config").join("herdr-app"),
+            home.join(".config").join("regina-app"),
             "the platform's own home variable wins"
         );
-        assert!(dir_from(&[]).ends_with("herdr-app"));
+        assert!(dir_from(&[]).ends_with("regina-app"));
         assert_eq!(path(Path::new("/tmp/x")), PathBuf::from("/tmp/x").join("settings.json"));
     }
 
@@ -842,7 +842,7 @@ mod tests {
   "theme": "graphite",
   "colors": {"a": "#fff"},
   "sounds": {"enabled": false, "done": "done.mp3"},
-  "core": "/opt/herdr-core",
+  "core": "/opt/regina-core",
   "copy_on_select": false,
   "telemetry": false,
   "font_size": 15

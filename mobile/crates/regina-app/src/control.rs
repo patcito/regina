@@ -1,8 +1,8 @@
-//! The control socket and its command line, 0.1.27's `herdr-app do / ls /
+//! The control socket and its command line, 0.1.27's `regina-app do / ls /
 //! commands / status / check` on `regina-app`: drive a running window from a
-//! shell (agents, tests) over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line
+//! shell (agents, tests) over `$REGINA_APP_HOME/regina-app.sock`, one JSON line
 //! each way. The names, the arguments and the replies are the old ones, so the
-//! agent skill (`regina-app --skill`) and scripts written for `herdr-app` keep
+//! agent skill (`regina-app --skill`) and scripts written for `regina-app` keep
 //! working.
 //!
 //! Three parts:
@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 /// How long a `do` waits for the window to run it.
 const DO_WAIT: Duration = Duration::from_secs(5);
 
-/// The socket: `herdr-app.sock` in the app's folder (`$HERDR_APP_HOME`).
+/// The socket: `regina-app.sock` in the app's folder (`$REGINA_APP_HOME`).
 pub fn socket_path() -> PathBuf {
-    crate::settings_file::app_dir().join("herdr-app.sock")
+    crate::settings_file::app_dir().join("regina-app.sock")
 }
 
 /// One command waiting for the window.
@@ -246,7 +246,7 @@ usage: regina-app ls | commands | status | do <command> [--arg value ... | json]
   check [path]            read keys.json, settings.json and the other files of the app's folder (or one file) and say what is wrong
   --skill                 the Agent Skill: driving the window, and where rgn fits
 
-Home: ~/.config/herdr-app (HERDR_APP_HOME picks another).";
+Home: ~/.config/regina-app (REGINA_APP_HOME picks another).";
 
 /// The agent skill text.
 pub const SKILL: &str = include_str!("../SKILL.md");
@@ -301,7 +301,7 @@ pub fn cli_in(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Wr
         },
         _ => return fail(USAGE),
     };
-    let path = dir.join("herdr-app.sock");
+    let path = dir.join("regina-app.sock");
     let reply = match send(&path, &cmd) {
         Ok(r) => r,
         Err(e) => return fail(&format!("no Regina window at {}: {e}", path.display())),
@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn a_command_goes_to_the_window_which_answers_and_ls_and_status_are_what_it_published() {
         let dir = scratch("serve");
-        let sock = dir.join("herdr-app.sock");
+        let sock = dir.join("regina-app.sock");
         let hub = Hub::new();
         serve(&sock, hub.clone()).unwrap();
         // Nothing drawn yet.
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn a_second_window_on_the_same_home_does_not_take_the_socket_and_a_stale_one_is_replaced() {
         let dir = scratch("twice");
-        let sock = dir.join("herdr-app.sock");
+        let sock = dir.join("regina-app.sock");
         serve(&sock, Hub::new()).unwrap();
         assert!(serve(&sock, Hub::new()).unwrap_err().contains("another Regina"));
         // A socket file nobody listens on (a crash) is replaced.

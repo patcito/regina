@@ -1,15 +1,15 @@
 # regina-app: drive the person's Regina window
 
-Regina shows spaces, tabs and panes. herdr-core (`rgn`) runs their terminals
+Regina shows spaces, tabs and panes. regina-core (`rgn`) runs their terminals
 and keeps them alive when the window closes. Use `regina-app` only to change
 what the person sees. For starting, reading, messaging, waiting on or cleaning
 up agents and programs, read `rgn --skill` and use rgn.
-Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
+Your terminal address is `$REGINA_TERMINAL_ID`; it is not a pane ID.
 
 `regina-app` is the Exact app's command line and takes the same names as
-0.1.27's `herdr-app` (`do`, `ls`, `commands`, `status`, `check`, `--skill`).
-It talks to the window over `$HERDR_APP_HOME/herdr-app.sock` (home defaults to
-`~/.config/herdr-app`), one JSON line each way.
+0.1.27's `regina-app` (`do`, `ls`, `commands`, `status`, `check`, `--skill`).
+It talks to the window over `$REGINA_APP_HOME/regina-app.sock` (home defaults to
+`~/.config/regina-app`), one JSON line each way.
 
 ## Inspect before acting
 
@@ -85,7 +85,7 @@ person's key, not a command.
   reload. A broken save keeps the old version running and reports in `status`
   (`errors`).
 - After every edit: `regina-app check` reads the files and says what is wrong
-  (it never writes). `regina-app check ~/.config/herdr-app/keys.json` checks one.
+  (it never writes). `regina-app check ~/.config/regina-app/keys.json` checks one.
 - JavaScript mods, the tray, several windows and `shot` do not exist in the
   Exact app: `shot` answers an error. Use the compositor's screenshot tool.
 

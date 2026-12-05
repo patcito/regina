@@ -88,7 +88,7 @@ token is not on any command line.
 ## Limiting what can resume
 
 Every authenticated report is accepted by default. To allow only Claude Code
-and Codex, add to `~/.config/herdr-core/config.toml` (the first rule that
+and Codex, add to `~/.config/regina-core/config.toml` (the first rule that
 matches wins, and `allow` defaults to `false`):
 
 ```toml
@@ -113,7 +113,7 @@ In a kept terminal running an agent, after one prompt:
 
 ```sh
 jq '.terminals[].resume.words[]?.record | select(.) | {argv, reported_cwd}' \
-  "${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/default/terminals.json"
+  "${XDG_STATE_HOME:-$HOME/.local/state}/regina-core/default/terminals.json"
 ```
 
 shows the saved command. After the terminal is lost and comes back, the screen

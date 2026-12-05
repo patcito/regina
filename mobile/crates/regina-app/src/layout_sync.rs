@@ -1,4 +1,4 @@
-//! One host's copy of the workspace document (`herdr-app`) and how edits reach
+//! One host's copy of the workspace document (`regina-app`) and how edits reach
 //! the core. The core keeps the document with a `version`: a write names the
 //! version it was made against and is refused (a conflict) when someone else
 //! wrote first. Edits are therefore kept as [`Op`]s, not as a finished

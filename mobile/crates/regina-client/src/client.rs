@@ -604,10 +604,10 @@ fn create_params(spec: &NewTerminal) -> Value {
     }
     let mut labels = serde_json::Map::new();
     if let Some(space) = &spec.space {
-        labels.insert("herdr.space".into(), space.as_str().into());
+        labels.insert("regina.space".into(), space.as_str().into());
     }
     if let Some(tab) = &spec.tab {
-        labels.insert("herdr.tab".into(), tab.as_str().into());
+        labels.insert("regina.tab".into(), tab.as_str().into());
     }
     if !labels.is_empty() {
         params["labels"] = labels.into();
@@ -1785,7 +1785,7 @@ mod tests {
         let params = create_params(&spec);
         assert_eq!(params["on"], json!("buildbox"));
         assert_eq!(params["cwd"], json!("/w"));
-        assert_eq!(params["labels"], json!({"herdr.space": "sp1"}));
+        assert_eq!(params["labels"], json!({"regina.space": "sp1"}));
         assert_eq!(params["size"], json!({"cols": 80, "rows": 24}));
 
         let none = create_params(&NewTerminal { on: None, ..spec.clone() });
@@ -1923,16 +1923,16 @@ mod tests {
             name: "here".into(),
             address: "100.64.0.7:4433".into(),
             tcp_address: Some("100.64.0.7:4434".into()),
-            local_socket: Some("/run/herdr/core.sock".into()),
+            local_socket: Some("/run/regina/core.sock".into()),
             ssh: Some(ssh_route("can@rohan")),
             ..Host::default()
         };
         assert!(host.direct(), "the candidates are still there, they are just not used");
-        assert_eq!(host.local(), Some("/run/herdr/core.sock"));
+        assert_eq!(host.local(), Some("/run/regina/core.sock"));
         let p = plan(&host, &o, Transport::Local);
         assert_eq!(p.len(), 1, "nothing else is planned: {:?}", p.iter().map(|p| p.transport).collect::<Vec<_>>());
         assert_eq!(p[0].transport, Transport::Local);
-        assert_eq!(p[0].addr, "/run/herdr/core.sock");
+        assert_eq!(p[0].addr, "/run/regina/core.sock");
         assert_eq!(p[0].delay, Duration::ZERO);
         assert_eq!(p[0].timeout, o.local_budget);
         assert!(p[0].ssh.is_none());

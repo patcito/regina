@@ -6,7 +6,6 @@ use crate::core::Core;
 use crate::term::Term;
 use regina_proto::{RpcError, RpcResult, keys};
 use serde_json::{Value, json};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,7 +40,7 @@ async fn type_steps(t: &Arc<Term>, steps: Vec<(Vec<u8>, Duration)>) -> Result<()
     }
     let mut st = t.lock();
     st.typing = false;
-    for (b, _) in std::mem::take(&mut st.held) {
+    for b in std::mem::take(&mut st.held) {
         Term::write_pty(&st, t.num, &b);
     }
     res
@@ -565,9 +564,5 @@ mod tests {
         assert_eq!(t.body, "You echo.");
         assert!(super::parse_template("x", "command: cat\n").is_err());
         assert!(super::parse_template("x", "---\ndescription: d\n---\n").is_err());
-        let _ = std::path::Path::new("");
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Path) {}
