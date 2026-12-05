@@ -207,9 +207,26 @@ fn install_dir(home: &Path) -> PathBuf {
     if cfg!(windows) { usual_dirs(home).remove(0) } else { home.join(".local/bin") }
 }
 
-/// The core's releases base, as `REGINA_RELEASES_URL` gives it.
+/// The core's releases base, as `REGINA_RELEASES_URL` gives it (empty: the default).
 fn releases_url() -> String {
-    std::env::var("REGINA_RELEASES_URL").unwrap_or_else(|_| RELEASES_URL.into())
+    std::env::var("REGINA_RELEASES_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| RELEASES_URL.into()).trim_end_matches('/').to_string()
+}
+
+/// The latest release's manifest, the same file `rgn update` reads (COMPAT H7):
+/// `<releases>/latest/download/regina-core.json`.
+pub fn latest_manifest_url() -> String {
+    format!("{}/latest/download/regina-core.json", releases_url())
+}
+
+/// The version a release manifest offers (`{version, generation, targets…}`),
+/// None when it is not one, or speaks another protocol generation (which
+/// `rgn update` would refuse).
+pub fn manifest_version(bytes: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if v.get("generation").and_then(serde_json::Value::as_u64).is_some_and(|g| g != 1) {
+        return None;
+    }
+    v.get("version")?.as_str().map(|s| s.trim_start_matches('v').to_owned()).filter(|s| !s.is_empty())
 }
 
 /// Installs the core's latest release with its own installer (into
@@ -268,6 +285,19 @@ fn update_outcome(status_ok: bool, stdout: &[u8], stderr: &[u8]) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_latest_manifest_is_the_release_asset_rgn_update_reads() {
+        if std::env::var_os("REGINA_RELEASES_URL").is_none() {
+            assert_eq!(latest_manifest_url(), "https://github.com/patcito/regina/releases/latest/download/regina-core.json");
+        }
+        assert!(latest_manifest_url().ends_with("/latest/download/regina-core.json"));
+        let m = br#"{"version":"0.1.40","generation":1,"targets":{"linux-x86_64":{"url":"u","sha256":"s"}}}"#;
+        assert_eq!(manifest_version(m).as_deref(), Some("0.1.40"));
+        assert_eq!(manifest_version(br#"{"version":"v0.1.41"}"#).as_deref(), Some("0.1.41"));
+        assert_eq!(manifest_version(br#"{"version":"0.2.0","generation":2}"#), None);
+        assert_eq!(manifest_version(b"<html>Not Found</html>"), None);
+    }
 
     #[test]
     fn a_login_shell_answer_is_the_path_inside_the_frame() {
