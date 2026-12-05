@@ -139,11 +139,17 @@ impl HolderLink {
 
     /// GOODBYE ("handover" or "shutdown"), waiting for BYE.
     pub async fn goodbye(&self, how: &str, wait: Duration) {
-        let (tx, rx) = oneshot::channel();
-        *self.bye.lock().unwrap() = Some(tx);
-        if self.send(hp::GOODBYE, 0, &serde_json::to_vec(&json!(how)).unwrap()) {
+        if let Some(rx) = self.send_goodbye(how) {
             let _ = tokio::time::timeout(wait, rx).await;
         }
+    }
+
+    /// Sends GOODBYE; the receiver resolves when BYE came back, after every
+    /// OUTPUT the holder sent before it was applied (None: the link is gone).
+    pub fn send_goodbye(&self, how: &str) -> Option<oneshot::Receiver<()>> {
+        let (tx, rx) = oneshot::channel();
+        *self.bye.lock().unwrap() = Some(tx);
+        self.send(hp::GOODBYE, 0, &serde_json::to_vec(&json!(how)).unwrap()).then_some(rx)
     }
 
     pub fn info(&self, terminals: usize) -> Value {

@@ -96,6 +96,8 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
             return 1;
         }
     };
+    #[cfg(unix)]
+    regina_holder::make_socket_private(&paths.socket);
     let _ = lock.set_len(0);
     let _ = lock.write_all(paths.socket.as_os_str().as_encoded_bytes());
     let core = Core::new(paths, cfg, cfg_err, ident);
@@ -111,6 +113,11 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
         loop {
             let Ok((s, _)) = listener.accept().await else { continue };
             if c2.stopping() {
+                continue;
+            }
+            // Only this user's processes talk to its core (P2).
+            if !s.peer_cred().is_ok_and(|c| c.uid() == unsafe { libc::geteuid() }) {
+                crate::log("refused a local connection from another user");
                 continue;
             }
             let (r, w) = s.into_split();
@@ -326,6 +333,23 @@ pub async fn handover(core: &Arc<Core>) {
         return;
     }
     let _ = std::fs::remove_file(&core.paths.socket);
+    // GOODBYE first, to every holder at once: each records `saved_offset` at
+    // the end of what it sent us and answers BYE behind that output. Our
+    // reader applies every OUTPUT before the BYE, so once a holder said BYE
+    // its screens hold exactly the bytes up to `saved_offset`: the snapshot
+    // taken now plus the tail after it is the whole stream (H5, "exact").
+    // Snapshotting first would lose whatever arrived in between.
+    let holders: Vec<_> = core.holders.lock().unwrap().clone();
+    let byes: Vec<_> = holders.iter().map(|h| h.send_goodbye("handover")).collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut said_bye: Vec<String> = Vec::new();
+    for (h, rx) in holders.iter().zip(byes) {
+        if let Some(rx) = rx
+            && tokio::time::timeout_at(deadline, rx).await.is_ok_and(|r| r.is_ok())
+        {
+            said_bye.push(h.instance.clone());
+        }
+    }
     let dir = core.paths.state.join("screens");
     let _ = paths::mkdir_private(&dir);
     let snaps: Vec<(String, Vec<u8>)> = core
@@ -333,7 +357,13 @@ pub async fn handover(core: &Arc<Core>) {
         .iter()
         .filter_map(|t| {
             let st = t.lock();
-            if !st.rec.live() || st.holder.is_none() {
+            if !st.rec.live() {
+                return None;
+            }
+            // A holder that never said BYE may have sent output we did not
+            // read: no snapshot, so the next core rebuilds from its tail (inexact).
+            let held = st.holder.as_ref()?;
+            if !said_bye.contains(&held.instance) {
                 return None;
             }
             st.screen.as_ref().and_then(|s| s.snapshot()).map(|b| (t.addr.clone(), b))
@@ -342,16 +372,11 @@ pub async fn handover(core: &Arc<Core>) {
     let d2 = dir.clone();
     let _ = tokio::task::spawn_blocking(move || {
         for (a, b) in snaps {
-            let _ = std::fs::write(d2.join(format!("{a}.snap")), b);
+            let _ = store::write_atomic(&d2.join(format!("{a}.snap")), &b);
         }
     })
     .await;
     save_now(core);
-    let holders: Vec<_> = core.holders.lock().unwrap().clone();
-    let byes: Vec<_> = holders.iter().map(|h| h.goodbye("handover", Duration::from_secs(2))).collect();
-    for b in byes {
-        b.await;
-    }
     core.shutdown.notify_one();
 }
 
