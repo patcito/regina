@@ -125,6 +125,18 @@ impl Paths {
     pub fn file(&self, name: &str) -> PathBuf {
         self.state.join(name)
     }
+
+    /// The ssh ControlPath shared by `rgn machine login` (which opens a master
+    /// that persists 600 s) and the core's dials to that target (M1): beside
+    /// the client socket, named by a hash of the target.
+    pub fn ssh_control(&self, target: &str) -> PathBuf {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in target.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.socket.with_file_name(format!("ssh-{h:016x}"))
+    }
 }
 
 fn default_socket(session: &str, state: &Path) -> PathBuf {
