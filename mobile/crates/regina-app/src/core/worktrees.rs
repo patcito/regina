@@ -192,16 +192,13 @@ impl AppCore {
             }
             slot.checked = now.max(1.0);
             let call = git::look_call(&place.1, place.0.as_deref());
-            match self.backend_mut().exec(&host, call) {
-                Ok(token) => {
-                    self.git_calls.insert((host.clone(), token), GitCall::Look { slot: key.clone() });
-                    if let Some(s) = self.git_book.get_mut(&key) {
-                        s.busy = true;
-                    }
-                    *busy.entry(host.clone()).or_default() += 1;
+            // A host that cannot run commands (an old core) refuses: looked at again later.
+            if let Ok(token) = self.backend_mut().exec(&host, call) {
+                self.git_calls.insert((host.clone(), token), GitCall::Look { slot: key.clone() });
+                if let Some(s) = self.git_book.get_mut(&key) {
+                    s.busy = true;
                 }
-                // A host that cannot run commands (an old core): looked at again later.
-                Err(_) => {}
+                *busy.entry(host.clone()).or_default() += 1;
             }
         }
     }

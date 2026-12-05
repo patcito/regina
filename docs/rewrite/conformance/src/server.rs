@@ -34,6 +34,10 @@ pub struct Server {
 
 impl Server {
     /// A scratch world (short path: Unix socket paths are limited to ~107 bytes).
+    #[allow(
+        clippy::new_without_default,
+        reason = "new() creates directories and links on disk and Drop deletes them; a Default doing that would surprise"
+    )]
     pub fn new() -> Server {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let root = PathBuf::from(format!("/tmp/rgc-{}-{}", std::process::id(), n));

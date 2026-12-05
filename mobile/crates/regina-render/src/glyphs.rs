@@ -167,6 +167,15 @@ const MAX_RUNS: usize = 8192;
 /// The atlas it starts with.
 const INITIAL_ATLAS: u32 = 1024;
 
+/// A grapheme cluster as [`Glyphs::cluster`] caches it: text, bold, italic, cells wide.
+type ClusterKey = (String, bool, bool, u8);
+
+/// A run of cells as [`Glyphs::run`] caches it: text, bold, italic.
+type RunKey = (String, bool, bool);
+
+/// One cluster out of the shaper: its source byte range and its glyphs (id, x and y offset).
+type Shaped = (usize, usize, Vec<(u16, f32, f32)>);
+
 /// Rasterizes and caches every glyph the terminal draws.
 pub struct Glyphs {
     fonts: &'static Fonts,
@@ -176,9 +185,9 @@ pub struct Glyphs {
     pub atlas: Atlas,
     metrics: CellMetrics,
     sprites: HashMap<Key, Option<Sprite>>,
-    clusters: HashMap<(String, bool, bool, u8), Vec<Placed>>,
+    clusters: HashMap<ClusterKey, Vec<Placed>>,
     /// Shaped runs of cells (ligatures), by their text: `None` where shaping changed nothing.
-    runs: HashMap<(String, bool, bool), Option<Arc<[Placed]>>>,
+    runs: HashMap<RunKey, Option<Arc<[Placed]>>>,
     /// Draw programming ligatures (the `font_ligatures` setting; off unless asked for).
     ligatures: bool,
     /// The widest atlas the GPU takes (its `max_texture_dimension_2d`), at most [`MAX_ATLAS`].
@@ -319,7 +328,7 @@ impl Glyphs {
         let face = if italic { self.fonts.italic } else { self.fonts.mono };
         let nominal: Vec<u16> = text.chars().map(|c| face.glyph(c)).collect::<Option<_>>()?;
         let m = self.metrics;
-        let mut shaped: Vec<(usize, usize, Vec<(u16, f32, f32)>)> = Vec::new();
+        let mut shaped: Vec<Shaped> = Vec::new();
         let mut shaper = self.shape.builder(face.font).size(m.px).build();
         shaper.add_str(text);
         shaper.shape_with(|c| {

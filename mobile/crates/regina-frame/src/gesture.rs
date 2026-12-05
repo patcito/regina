@@ -37,6 +37,9 @@ pub const MOUSE_SLOP: f32 = 3.0;
 /// Below this speed (points per second) a fling stops.
 const MIN_FLING: f32 = 40.0;
 
+/// A selection handle's viewport cell (column, row), when it shows.
+pub type Handle = Option<(u16, u16)>;
+
 /// What the recognizer needs to know about the terminal right now.
 #[derive(Clone, Copy)]
 pub struct View<'a> {
@@ -45,7 +48,7 @@ pub struct View<'a> {
     /// The program asked for mouse reports.
     pub mouse: bool,
     /// The selection's handles, in viewport cells.
-    pub handles: (Option<(u16, u16)>, Option<(u16, u16)>),
+    pub handles: (Handle, Handle),
     /// The link under a cell, if any.
     pub link_at: &'a dyn Fn(u16, u16) -> Option<String>,
     /// The font size now, in points.
@@ -387,6 +390,7 @@ impl Gesture {
     /// - otherwise the left button selects: a drag selects cells, a double
     ///   click a word, a triple click a line (a drag after either extends by
     ///   that unit), a plain click is a [`Msg::Tap`], and Ctrl+click opens a link.
+    ///
     /// The wheel is not a pointer event and is handled by the canvas.
     #[allow(clippy::too_many_arguments)]
     pub fn mouse(&mut self, view: &View, phase: Phase, buttons: u32, held: u16, x: f32, y: f32, at: f64) -> Vec<Msg> {

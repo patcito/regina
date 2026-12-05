@@ -8,7 +8,7 @@ use regina_conformance::wire::{self, *};
 use regina_conformance::{golden, spawn_sh};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 
 const TOKEN: &str = "conformance-shared-token-0123456789";
 const NAMED: &str = "named-client-token-abcdefghijklmnop";

@@ -158,10 +158,12 @@ const HOME: &str = "/home/dev";
 /// The demo hosts' git: checkouts by folder, each repo's branches (with their last commit's
 /// time), and the counts against an upstream. `machine.exec` of `git` (the sidebar's look, the
 /// worktree dialogs) answers from it as git would, and `git worktree add` changes it.
+/// (folder, the repo's git folder, branch, ahead and behind its upstream when it has one).
+type Checkout = (String, String, String, Option<(u32, u32)>);
+
 #[derive(Clone, Debug, Default)]
 struct MockGit {
-    /// (folder, the repo's git folder, branch, ahead and behind its upstream when it has one).
-    checkouts: Vec<(String, String, String, Option<(u32, u32)>)>,
+    checkouts: Vec<Checkout>,
     /// The repo's git folder -> its branches and their last commit (unix seconds).
     branches: BTreeMap<String, Vec<(String, u64)>>,
 }
@@ -209,7 +211,7 @@ impl MockGit {
     }
 
     /// The checkout a folder is in (the deepest).
-    fn at(&self, cwd: &str) -> Option<&(String, String, String, Option<(u32, u32)>)> {
+    fn at(&self, cwd: &str) -> Option<&Checkout> {
         let cwd = cwd.trim_end_matches('/');
         self.checkouts
             .iter()
@@ -574,7 +576,7 @@ impl MockBackend {
                     ];
                     for (i, process) in ZOO.iter().enumerate() {
                         let shown = crate::programs::of(None, &[process.to_string()]);
-                        let mut t = term(&(4 + i).to_string(), *process, &shown.name, &format!("{HOME}/agents"), Script::fixed(Idle), 3_600_000.0 + i as f64 * 60_000.0);
+                        let mut t = term(&(4 + i).to_string(), process, &shown.name, &format!("{HOME}/agents"), Script::fixed(Idle), 3_600_000.0 + i as f64 * 60_000.0);
                         t.term.argv = vec![process.to_string()];
                         v.push(("agents", t));
                     }

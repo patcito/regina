@@ -57,6 +57,9 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 
 type Layout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
+/// An SNI icon pixmap: width, height, ARGB32 bytes.
+type Pixmap = (i32, i32, Vec<u8>);
+
 fn layout(conn: &Connection, service: &str) -> Vec<(i32, String, bool)> {
     let reply = conn
         .call_method(Some(service), "/MenuBar", Some("com.canonical.dbusmenu"), "GetLayout", &(0i32, -1i32, Vec::<String>::new()))
@@ -111,7 +114,7 @@ fn the_item_registers_answers_its_menu_and_hands_choices_back() {
     assert_eq!(property::<String>(&client, &service, "Id"), "regina");
     assert_eq!(property::<String>(&client, &service, "Title"), "Regina");
     assert_eq!(property::<String>(&client, &service, "Status"), "Active");
-    let pixmaps: Vec<(i32, i32, Vec<u8>)> = property(&client, &service, "IconPixmap");
+    let pixmaps: Vec<Pixmap> = property(&client, &service, "IconPixmap");
     assert_eq!(pixmaps.len(), 4, "the logo at four sizes");
     assert!(pixmaps.iter().all(|(w, h, d)| d.len() == (w * h * 4) as usize));
 
@@ -141,11 +144,11 @@ fn the_item_registers_answers_its_menu_and_hands_choices_back() {
     // Sessions waiting: the attention status, the badge icon, the tooltip and the list in the menu.
     tray.set(State { attention: 2, waiting: vec![Waiting { key: "h~a".into(), title: "build agent".into() }, Waiting { key: "h~b".into(), title: "review agent".into() }] });
     until("the status turns to NeedsAttention", || (property::<String>(&client, &service, "Status") == "NeedsAttention").then_some(()));
-    let attention: Vec<(i32, i32, Vec<u8>)> = property(&client, &service, "AttentionIconPixmap");
+    let attention: Vec<Pixmap> = property(&client, &service, "AttentionIconPixmap");
     assert_eq!(attention.len(), 4);
     let (_, plain_dot) = (&pixmaps[3].2, &attention[3].2);
     assert_ne!(&pixmaps[3].2, plain_dot, "the attention icon is the logo with its dot");
-    let tip: (String, Vec<(i32, i32, Vec<u8>)>, String, String) = property(&client, &service, "ToolTip");
+    let tip: (String, Vec<Pixmap>, String, String) = property(&client, &service, "ToolTip");
     assert_eq!((tip.2.as_str(), tip.3.as_str()), ("Regina", "2 sessions are waiting for you"));
     let waiting = until("the menu lists the waiting sessions", || {
         let l: Vec<String> = layout(&client, &service).into_iter().map(|(_, l, _)| l).collect();
