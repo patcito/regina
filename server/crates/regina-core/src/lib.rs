@@ -25,3 +25,9 @@ pub mod viewer;
 pub fn log(msg: &str) {
     eprintln!("core: {msg}");
 }
+
+/// `REGINA_TRACE=1` (or /tmp/regina-trace-on): log the input path (diagnostics).
+pub fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("REGINA_TRACE").is_some_and(|v| v == "1") || std::path::Path::new("/tmp/regina-trace-on").exists())
+}

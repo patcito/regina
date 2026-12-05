@@ -375,6 +375,9 @@ impl Chan for Viewer {
             }
             _ => {}
         }
+        if crate::trace() {
+            crate::log(&format!("trace: frame kind {kind} on {} ({} bytes) viewer={}", self.channel, payload.len(), me.is_some()));
+        }
         let Some(me) = me else { return };
         if self.observe && !matches!(kind, frame::SCHED_FOCUS) {
             return;

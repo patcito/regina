@@ -142,10 +142,14 @@ impl Term {
 
     /// Writes to the program (through its holder).
     pub fn write_pty(st: &TermState, num: u32, bytes: &[u8]) -> bool {
-        match &st.holder {
+        let ok = match &st.holder {
             Some(h) if st.rec.live() && st.rec.pid.is_some() => h.send(hp::INPUT, num, bytes),
             _ => false,
+        };
+        if crate::trace() {
+            crate::log(&format!("trace: input t{num} {} bytes holder={} live={} pid={:?} ok={ok}", bytes.len(), st.holder.is_some(), st.rec.live(), st.rec.pid));
         }
+        ok
     }
 
     // ------------------------------------------------------------ output
