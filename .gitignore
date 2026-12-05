@@ -6,3 +6,4 @@
 /mobile/crates/*/target/
 /mobile/**/.vendor/
 /shared/target/
+/docs/rewrite/conformance/target

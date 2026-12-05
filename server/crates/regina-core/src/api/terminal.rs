@@ -419,7 +419,7 @@ pub async fn refresh_foreground(t: &Arc<Term>) -> Option<Value> {
 }
 
 pub async fn describe(ctx: &Ctx, p: &Value) -> RpcResult {
-    let _ = target(ctx, p)?;
+    let t = target(ctx, p)?;
     let doc = regina_proto::openrpc();
     let methods: Vec<Value> = doc["methods"]
         .as_array()
@@ -448,6 +448,7 @@ pub async fn describe(ctx: &Ctx, p: &Value) -> RpcResult {
     ];
     Ok(json!({
         "kind": "terminal",
+        "terminal": t.addr,
         "methods": methods,
         "events": events.iter().map(|(t, d)| json!({"type": t, "description": d})).collect::<Vec<_>>(),
     }))
