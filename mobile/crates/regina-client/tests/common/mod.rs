@@ -1,4 +1,4 @@
-//! A real regina-core for the integration tests: built from core/ (or named by
+//! A real regina-core for the integration tests: built from server/ (or named by
 //! REGINA_CORE_BIN), started with scratch XDG directories, a QUIC and a
 //! TLS-over-TCP listener on loopback, stopped when dropped.
 

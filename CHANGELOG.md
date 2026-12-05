@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **Third-party notices ship with the core.** The `regina-core` tarball and the Arch packages carry `THIRD-PARTY-NOTICES` beside `LICENSE`: libghostty-vt and the libraries inside it, musl, Lua, the Rust standard library and every Rust crate built into `regina-core`.
+
 ## [0.1.39] - 2026-12-04
 
 ### New

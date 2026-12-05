@@ -37,9 +37,8 @@
 ## Repository Layout
 
 - `server/` — the Regina server: `regina-core` (the core, its holders and the `rgn` command line), see [docs/rewrite/ARCH.md](docs/rewrite/ARCH.md).
-- `core/` — the previous server tree, kept until the switch to `server/` is complete.
 - `mobile/` — the Exact app: the Regina desktop app (Linux, macOS, Windows) and the Android and iOS apps are one code base, see [mobile/README.md](mobile/README.md).
-- `shared/` — the `regina-echo` crate (`shared/echo-predict`, local echo prediction) and the `ghostty-sys` bindings its tests use, plus the pinned Ghostty checkout the mobile libraries are built from (`shared/vendor/ghostty`).
+- `shared/` — code the apps share: `regina-echo` (`shared/echo-predict`, local echo prediction), `regina-wire` (the direct-connection wire format the app client speaks), the libghostty-vt bindings (`ghostty-sys`, raw, used by the server; `ghostty-vt`, safe, used by the apps) and the pinned Ghostty checkout they all build from (`shared/vendor/ghostty`).
 - `assets/icons/` — the logo's source SVG; `scripts/gen-icons.sh` regenerates the app icons from it, see its [README](assets/icons/README.md). On Linux the app installs as `regina.desktop` with the `regina` icon.
 
 ## Quick Start (Tailscale / Headscale)

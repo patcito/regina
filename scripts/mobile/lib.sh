@@ -43,8 +43,8 @@ use_safewrap() { [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/n
 
 # Runs a command from mobile/, under safewrap when the machine has it unless
 # REGINA_NO_SAFEWRAP=1. The sandbox is started at the repository root, which is
-# all it can see: the mobile crates depend on crates beside them in core/ (the
-# shared ghostty-vt binding, the wire format) and shared/ (echo prediction) and mobile/assets (the
+# all it can see: the mobile crates depend on crates in shared/ (the
+# ghostty-vt binding, the wire format, echo prediction) and mobile/assets (the
 # terminal fonts). safewrap clears the environment, so the variables to keep go
 # through a private (0600) file under mobile/.build that the sandboxed shell
 # sources and deletes: never through the command line, where any local user
@@ -63,7 +63,7 @@ in_mobile() {
     for v in "${keep[@]}"; do printf 'export %s=%q\n' "$v" "${!v}"; done >"$envfile"
     status=0
     # The sandbox sees the whole repository (the mobile crates build on
-    # core/crates/regina-wire) and the command runs in mobile/.
+    # shared/regina-wire) and the command runs in mobile/.
     (cd "$ROOT" && safewrap bash -c 'cd "$1" && . "$2" && rm -f -- "$2" && shift 2 && exec "$@"' bash "$MOBILE" "$envfile" "$@") || status=$?
     rm -f -- "$envfile"
     return "$status"

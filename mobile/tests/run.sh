@@ -38,7 +38,7 @@ expect() {
 
 wrap() { # in mobile/, under safewrap when present; the sandbox is started at the
   # repository root and sees the whole checkout (the mobile crates build on
-  # core/crates/regina-wire and shared/echo-predict)
+  # shared/regina-wire, shared/ghostty-vt and shared/echo-predict)
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
     (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
   else
@@ -56,8 +56,8 @@ if group vt; then
 fi
 
 if group terminal; then
-  expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 24 passed" -- \
-    wrap cargo test --manifest-path ../core/Cargo.toml -p ghostty-vt --features prebuilt
+  expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
+    wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
   expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 35 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, search" 0 "test result: ok. 49 passed" -- \
@@ -314,8 +314,8 @@ if group client; then
   zig="${ZIG:-$(mise where zig@0.16.0 2>/dev/null)/zig}"
   expect "regina-core builds (the integration tests start it)" 0 "" -- \
     wrap env ZIG="$zig" bash -c 'cd .. && cargo build --locked --manifest-path server/Cargo.toml -p regina 2>&1'
-  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 16 passed" -- \
-    wrap bash -c 'cd ../core && cargo test --locked -p regina-wire 2>&1'
+  expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 17 passed" -- \
+    wrap bash -c 'cd ../shared && cargo test --locked -p regina-wire 2>&1'
   expect "regina-client: unit tests" 0 "test result: ok. 36 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
   expect "regina-client vs regina-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 13 passed" -- \

@@ -63,8 +63,8 @@ check_versions
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-# core/scripts/package defaults TMPDIR to /var/tmp,
-# which does not exist inside safewrap. Fall back to our own stage dir.
+# Tools default TMPDIR to /var/tmp, which does not exist inside safewrap.
+# Fall back to our own stage dir.
 if [ -z "${TMPDIR:-}" ] && ! { [ -d /var/tmp ] && [ -w /var/tmp ]; }; then
   export TMPDIR="$STAGE"
 fi

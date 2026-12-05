@@ -6,6 +6,7 @@ on:
       - 'server/**'
       - 'docs/rewrite/**'
       - 'shared/**'
+      - 'scripts/server-notices.sh'
       - '.github/workflows/server.yml'
   push:
     branches: [main]
@@ -13,6 +14,7 @@ on:
       - 'server/**'
       - 'docs/rewrite/**'
       - 'shared/**'
+      - 'scripts/server-notices.sh'
       - '.github/workflows/server.yml'
 
 jobs:
@@ -34,6 +36,8 @@ jobs:
         with:
           workspaces: |
             server
+            shared
+            shared/ghostty-vt
             docs/rewrite/conformance
       - name: Clippy
         run: cargo clippy --manifest-path server/Cargo.toml --all-targets --locked -- -D warnings
@@ -43,3 +47,11 @@ jobs:
         run: cargo build --manifest-path server/Cargo.toml -p regina --locked
       - name: Conformance suite
         run: docs/rewrite/conformance/run.sh server/target/debug/regina-core -- --test-threads=4
+      - name: Shared crates (echo prediction, wire format, libghostty-vt bindings)
+        run: |
+          cargo clippy --manifest-path shared/Cargo.toml -p regina-wire --all-targets --locked -- -D warnings
+          cargo test --manifest-path shared/Cargo.toml --locked
+          cargo clippy --manifest-path shared/ghostty-vt/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path shared/ghostty-vt/Cargo.toml --locked
+      - name: Third-party notices are current
+        run: scripts/server-notices.sh --check

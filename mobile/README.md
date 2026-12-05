@@ -45,18 +45,17 @@ scripts/build-mobile-libs.sh   cross-compiles libghostty-vt per target
 scripts/mobile/                fetch-exact, preflight, build-native, sign-ios, upload
 ```
 
-Phase 0 changed nothing under `core/`. Phase 1's transport adds to
-core: the shared wire-format crate `core/crates/regina-wire` (regina-core
-re-exports it, the protocol is unchanged), a stateless `pair` command that
-prints what is already configured, and a QUIC close when the core stops. No
-API method, auth path or state file is added.
+Phase 0 changed nothing in the core. Phase 1's transport added the
+wire-format crate `shared/regina-wire` (the protocol is unchanged), a
+stateless `pair` command that prints what is already configured, and a QUIC
+close when the core stops. No API method, auth path or state file is added.
 
-Phase 1's terminal lane shares more with the core, outside
-`mobile/`: `core/crates/ghostty-vt` (the one libghostty-vt binding; its
+Phase 1's terminal lane shares more, outside
+`mobile/`: `shared/ghostty-vt` (the one safe libghostty-vt binding; its
 `prebuilt` feature links `mobile/libs`), `shared/echo-predict` (crate
 `regina-echo`, the echo prediction) and the terminal fonts in
-`mobile/assets/fonts`. Without the `prebuilt` feature the daemon builds
-exactly as before (see [The terminal](#the-terminal), "Tests").
+`mobile/assets/fonts`. Without the `prebuilt` feature it builds the library
+with Zig (see [The terminal](#the-terminal), "Tests").
 
 ## Architecture
 
@@ -85,9 +84,9 @@ hardware-accelerated Material canvas on Android, from one source:
 ### How the terminal engine gets into the app
 
 libghostty-vt is ghostty's VT engine with a C ABI, the same one the core
-uses (`core/crates/ghostty-vt`). It is built by Zig from the
-`shared/vendor/ghostty` submodule (the `shared/ghostty-sys` bindings drive it
-in the echo tests).
+uses (the core through `shared/ghostty-sys`, the apps through
+`shared/ghostty-vt`). It is built by Zig from the `shared/vendor/ghostty`
+submodule.
 
 1. `scripts/build-mobile-libs.sh` cross-compiles it into a **static library**
    per target, `mobile/libs/<target>/lib/libghostty-vt.a`:
@@ -176,13 +175,12 @@ hatch), all statically linked into the host library Exact builds.
 
 `crates/regina-client` is the app's client for regina-core. It speaks the
 core's own wire format, which lives in one shared crate,
-`core/crates/regina-wire`: frames and their payloads, key and echo-sync
+`shared/regina-wire`: frames and their payloads, key and echo-sync
 datagrams, the `REGINA-AUTH` preamble, certificate pinning (SHA-256 of the
 core's Ed25519 certificate, no CA), the QUIC settings, the direct `hello`
-offer, key retransmission, and the pairing code. regina-core re-exports each of
-these from where they were (`wire`, `quic::proto`, `quic::cert`,
-`quic::client`), so the core and the phone run the same code and the wire
-protocol did not change.
+offer, key retransmission, and the pairing code. The server has its own codec
+(`server/crates/regina-proto`); both are held to the same bytes by
+`docs/rewrite/COMPAT.md`, its fixtures and the conformance suite.
 
 What the client does:
 
@@ -260,7 +258,7 @@ regina-client link none). What attach and input need from the library is
 the terminal lane's one binding: phase 0's `regina-vt` wrapped only the
 render state, while snapshots and keys encoded the way the terminal's modes
 ask (Kitty keyboard, application cursor keys) need more of it.
-`core/crates/ghostty-vt` gained a `prebuilt` feature (link
+`shared/ghostty-vt` gained a `prebuilt` feature (link
 `mobile/libs/<target>/lib/libghostty-vt.a`, no Zig) and the calls a viewer
 needs, and `regina-vt` now wraps `ghostty_vt::Terminal`, declaring only the
 render-state calls that crate does not (no `links` of its own). The
@@ -893,7 +891,7 @@ the few differences are decided at run time from `page.platform` (the view's
 |---|---|---|
 | Linux | **works, packaged** | `scripts/mobile/package-linux` builds Exact's Linux host and writes `regina-exact-linux-<sha8>.tar.gz` (+ `.sha256`, + a PKGBUILD with the real sum) to `~/apk-outbox` |
 | macOS | **cross-built here, packaged, not launched** | `scripts/mobile/package-macos` builds Exact's native AppKit host on Linux with the Apple cross SDK and writes `regina-exact-macos-<sha8>.tar.gz` (Apple silicon; `--arch x86_64` for Intel) to `~/apk-outbox`. Ad hoc signed, **not notarized**: see "The Mac app" below |
-| Windows | code paths in; **not built or run here** | `host.windows` in `app.json` (Cargo.lock has its crates). `bun exact.mjs windows` needs Windows with the MSVC toolchain and Zig (libghostty-vt is built from `core/vendor/ghostty` there, see `core/crates/ghostty-vt/build.rs`). From Linux only the pure crates type-check for `x86_64-pc-windows-msvc` (`regina-frame`, `-render`, `-terminal` against a Zig-built `ghostty-vt-static.lib`, `-app`); `regina-client` stops at `ring`'s C build (no MSVC CRT headers or `lib.exe`), which Exact itself reports for its own cross-builds |
+| Windows | code paths in; **not built or run here** | `host.windows` in `app.json` (Cargo.lock has its crates). `bun exact.mjs windows` needs Windows with the MSVC toolchain and Zig (libghostty-vt is built from `shared/vendor/ghostty` there, see `shared/ghostty-vt/build.rs`). From Linux only the pure crates type-check for `x86_64-pc-windows-msvc` (`regina-frame`, `-render`, `-terminal` against a Zig-built `ghostty-vt-static.lib`, `-app`); `regina-client` stops at `ring`'s C build (no MSVC CRT headers or `lib.exe`), which Exact itself reports for its own cross-builds |
 | Android phones, tablets, Chromebooks | existing build | the mouse, wheel, Ctrl+Shift+C/V, Ctrl+V and a Desktop layout (Settings › Interface) work the same; not run on a device here |
 
 The layout is chosen by `page.platform` (`desktop` in the view): Linux, Windows

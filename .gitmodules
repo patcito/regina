@@ -1,7 +1,3 @@
-[submodule "core/vendor/ghostty"]
-	path = core/vendor/ghostty
-	url = https://github.com/ghostty-org/ghostty
-	shallow = true
 [submodule "shared/vendor/ghostty"]
 	path = shared/vendor/ghostty
 	url = https://github.com/ghostty-org/ghostty

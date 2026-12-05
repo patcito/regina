@@ -32,11 +32,15 @@ listed here. Each item names the COMPAT rule it owes.
   --install` (H7, M9). Today: `unsupported`.
 - [ ] `server status` must not autostart on Windows (C4, quirk 5).
 
-## Before the previous tree is deleted (phase 3)
+## Phase 3: the previous tree is gone
 
-- `mobile/crates/regina-client` depends on `core/crates/regina-wire` and
-  `mobile/crates/regina-vt` on `core/crates/ghostty-vt` (prebuilt feature);
-  `mobile/tests/run.sh` tests `regina-wire` from `core/`. Move or replace them
-  first. The server depends on neither (it uses `shared/ghostty-sys`).
-- Add `server/THIRD-PARTY-NOTICES` (Ghostty's MIT notice and the Rust crate
-  licences); the release tarball picks it up when present.
+- The previous server tree is deleted. What the apps still needed from it
+  moved to `shared/`: `shared/regina-wire` (the wire format
+  `mobile/crates/regina-client` speaks) and `shared/ghostty-vt` (the safe
+  libghostty-vt binding `mobile/crates/regina-vt` links with its `prebuilt`
+  feature). Both build from `shared/vendor/ghostty`, the one pinned Ghostty
+  checkout. Nothing in the repository depends on the previous tree.
+- `server/THIRD-PARTY-NOTICES` lists the libraries built into `regina-core`;
+  `scripts/server-notices.sh` regenerates it from `server/Cargo.lock` and
+  the texts in `server/notices/`. The release tarball and the Arch packages
+  ship it beside `LICENSE`.
