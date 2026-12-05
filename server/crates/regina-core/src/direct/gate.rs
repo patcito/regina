@@ -122,9 +122,18 @@ impl Gate {
             return Admit::Full;
         }
         if g.slots.len() >= self.max_pending {
-            // Evict the oldest pending connection if it had its chance.
-            let oldest = g.slots.iter().next().filter(|(_, s)| now.duration_since(s.since) >= EVICT_AFTER).map(|(k, _)| *k);
-            match oldest.and_then(|k| g.free(k, now)) {
+            // Evict a pending connection that had its chance: the oldest one
+            // of the address holding the most slots, so a flood from a few
+            // addresses gives way before a lone client in the middle of its
+            // handshake (a phone on a slow link can take longer than 250 ms).
+            let pending_of = |ip: &IpAddr| g.by_ip.get(ip).map_or(0, |e| e.pending);
+            let victim = g
+                .slots
+                .iter()
+                .filter(|(_, s)| now.duration_since(s.since) >= EVICT_AFTER)
+                .max_by(|(ka, a), (kb, b)| pending_of(&a.ip).cmp(&pending_of(&b.ip)).then(kb.cmp(ka)))
+                .map(|(k, _)| *k);
+            match victim.and_then(|k| g.free(k, now)) {
                 Some(slot) => slot.evict.notify_one(),
                 None => return Admit::Full,
             }
@@ -242,6 +251,22 @@ mod tests {
         assert!(matches!(g.admit_at(ip("10.0.0.4"), t0 + EVICT_AFTER), Admit::Full), "the others are too fresh");
         drop(new);
         assert_eq!(g.pending(), 1);
+    }
+
+    #[test]
+    fn a_flooding_address_gives_way_before_a_lone_client() {
+        let g = Gate::new(4, 3);
+        let t0 = Instant::now();
+        let Admit::Check(lone) = g.admit_at(ip("10.0.0.9"), t0) else { panic!() };
+        let flood: Vec<_> = (0..3).map(|i| g.admit_at(ip("10.0.0.1"), t0 + Duration::from_millis(i))).collect();
+        assert!(flood.iter().all(|a| matches!(a, Admit::Check(_))));
+        let later = t0 + EVICT_AFTER + Duration::from_millis(10);
+        let Admit::Check(_new) = g.admit_at(ip("10.0.0.2"), later) else { panic!("a stale flood slot gives way") };
+        let inner = g.inner.lock().unwrap();
+        assert!(inner.slots.values().any(|s| s.ip == ip("10.0.0.9")), "the lone client, though oldest, keeps its slot");
+        assert_eq!(inner.by_ip[&ip("10.0.0.1")].pending, 2);
+        drop(inner);
+        drop(lone);
     }
 
     #[test]
