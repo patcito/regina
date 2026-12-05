@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds all Regina Linux release artifacts locally on vm-ft (core static musl
-# tarball, its install.sh / install.ps1 / regina-core.json, Exact desktop app
-# tarball, and Arch .pkg.tar.zst packages), uploads them
+# Builds all Regina release artifacts locally on vm-ft (core static musl
+# tarball, the Windows core zip and setup exe cross-built by
+# scripts/windows/build.sh, their install.sh / install.ps1 / regina-core.json,
+# Exact desktop app tarball, and Arch .pkg.tar.zst packages), uploads them
 # to the GitHub Release for <tag>, and optionally triggers the publishing-only
 # GitHub Actions workflow (`release.yml`) to write SHA256SUMS.txt, release
 # notes, and publish the 4 AUR packages.
@@ -153,10 +154,13 @@ echo "==> Building static regina-core (${TAG}, x86_64-unknown-linux-musl, CC=${M
   done
 )
 
+echo "==> Cross-building the Windows core (${TAG}, x86_64-pc-windows-gnu)"
+"${ROOT}/scripts/windows/build.sh" --out "$OUT_DIR"
+
 }
 
 if [ "$PACKAGE_ONLY" = 1 ]; then
-  for f in regina-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz; do
+  for f in regina-core-linux-x86_64.tar.gz regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe regina-exact-linux-x86_64.tar.gz; do
     test -s "${OUT_DIR}/${f}" || { echo "error: --package-only needs ${OUT_DIR}/${f} (build it first)" >&2; exit 1; }
   done
   echo "==> --package-only: reusing tarballs in ${OUT_DIR}"
@@ -220,6 +224,8 @@ if [ "$UPLOAD" = 1 ]; then
   echo "==> Uploading assets to GitHub Release ${TAG}"
   assets=(
     "${OUT_DIR}/regina-core-linux-x86_64.tar.gz"
+    "${OUT_DIR}/regina-core-windows-x86_64.zip"
+    "${OUT_DIR}/regina-core-windows-x86_64-setup.exe"
     "${OUT_DIR}/install.sh"
     "${OUT_DIR}/install.ps1"
     "${OUT_DIR}/regina-core.json"
