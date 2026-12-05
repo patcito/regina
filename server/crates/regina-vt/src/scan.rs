@@ -1,0 +1,352 @@
+//! Splits a program's output into the pieces the core treats differently:
+//! plain bytes, terminal queries the core may answer, kitty graphics
+//! commands, and the few sequences it watches (mode 9001, OSC 7577).
+//! Streaming: an escape sequence cut by a read is held until it completes,
+//! unless it grows past a bound (then it is passed on as plain bytes).
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    /// Bytes for the emulator and the viewers.
+    Plain(Vec<u8>),
+    /// A query: feed alone; if the emulator answered, viewers never see it.
+    Query(Vec<u8>),
+    /// A kitty graphics command (APC G): viewers get it, the emulator's own reply is dropped.
+    Kitty(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Ground,
+    Esc,
+    Csi,
+    /// OSC, DCS or APC string, until BEL (OSC) or ST.
+    Str(u8),
+    StrEsc(u8),
+}
+
+/// Longest sequence held back while it may still be one we care about.
+const HOLD_CSI: usize = 256;
+const HOLD_STR: usize = 16 * 1024;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// The program set (Some(true)) or reset (Some(false)) win32-input-mode.
+    pub win32: Option<bool>,
+}
+
+pub struct Scanner {
+    state: State,
+    /// The sequence being collected (from its ESC).
+    seq: Vec<u8>,
+    /// The sequence is being streamed out as plain bytes (too long to hold).
+    passing: bool,
+    /// OSC 7577 bodies seen.
+    pub resume: Vec<Vec<u8>>,
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Scanner { state: State::Ground, seq: Vec::new(), passing: false, resume: Vec::new() }
+    }
+}
+
+fn push_plain(out: &mut Vec<Piece>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(Piece::Plain(p)) = out.last_mut() {
+        p.extend_from_slice(bytes);
+    } else {
+        out.push(Piece::Plain(bytes.to_vec()));
+    }
+}
+
+/// Whether a complete CSI sequence (ESC [ ... final) is a query.
+fn csi_query(s: &[u8]) -> bool {
+    let body = &s[2..];
+    let Some((&fin, params)) = body.split_last() else { return false };
+    match fin {
+        b'c' => matches!(params, b"" | b"0" | b">" | b">0" | b"=" | b"=0"),
+        b'q' => matches!(params, b">" | b">0"),
+        b'n' => matches!(params, b"5" | b"6" | b"?6" | b"?996" | b"?15" | b"?25" | b"?26"),
+        b't' => matches!(params, b"14" | b"16" | b"18" | b"19"),
+        b'u' => params == b"?",
+        b'p' => params.ends_with(b"$") && params.len() > 1,
+        _ => false,
+    }
+}
+
+/// Mode 9001 in a CSI ? ... h/l.
+fn csi_win32(s: &[u8]) -> Option<bool> {
+    let body = &s[2..];
+    let (&fin, params) = body.split_last()?;
+    if !(fin == b'h' || fin == b'l') || params.first() != Some(&b'?') {
+        return None;
+    }
+    params[1..].split(|b| *b == b';').any(|p| p == b"9001").then_some(fin == b'h')
+}
+
+/// Whether an OSC/DCS/APC prefix (after ESC and the introducer) may still
+/// become a sequence we act on, and whether it is one once complete.
+fn str_interest(kind: u8, body: &[u8]) -> (bool, Option<Piece>) {
+    match kind {
+        b']' => {
+            let cands: &[&[u8]] = &[b"10;?", b"11;?", b"12;?", b"7501;?", b"4;", b"7577;"];
+            let maybe = cands.iter().any(|c| c.starts_with(body) || body.starts_with(c));
+            (maybe, None)
+        }
+        b'P' => {
+            let maybe = [&b"+q"[..], b"$q"].iter().any(|c| c.starts_with(body) || body.starts_with(c));
+            (maybe, None)
+        }
+        b'_' => (body.is_empty() || body[0] == b'G', None),
+        _ => (false, None),
+    }
+}
+
+fn osc_query(body: &[u8]) -> bool {
+    if [&b"10;"[..], b"11;", b"12;", b"7501;"].iter().any(|p| body.starts_with(p)) {
+        return body.split(|b| *b == b';').skip(1).all(|x| x == b"?");
+    }
+    if let Some(rest) = body.strip_prefix(b"4;") {
+        let parts: Vec<&[u8]> = rest.split(|b| *b == b';').collect();
+        return parts.len() >= 2 && parts.chunks(2).any(|c| c.len() == 2 && c[1] == b"?");
+    }
+    false
+}
+
+impl Scanner {
+    /// Splits `input`; `seen` collects the watched modes.
+    pub fn feed(&mut self, input: &[u8], seen: &mut Seen) -> Vec<Piece> {
+        let mut out = Vec::new();
+        let mut plain_from = 0;
+        let mut i = 0;
+        while i < input.len() {
+            let b = input[i];
+            match self.state {
+                State::Ground => {
+                    if b == 0x1b {
+                        push_plain(&mut out, &input[plain_from..i]);
+                        self.seq.clear();
+                        self.seq.push(b);
+                        self.passing = false;
+                        self.state = State::Esc;
+                    } else if let Some(n) = input[i..].iter().position(|c| *c == 0x1b) {
+                        i += n;
+                        continue;
+                    } else {
+                        i = input.len();
+                        continue;
+                    }
+                }
+                State::Esc => {
+                    self.seq.push(b);
+                    match b {
+                        b'[' => self.state = State::Csi,
+                        b']' | b'P' | b'_' | b'^' | b'X' => self.state = State::Str(b),
+                        0x1b => {
+                            // ESC ESC: the first one stands alone.
+                            push_plain(&mut out, &self.seq[..1]);
+                            self.seq.drain(..1);
+                        }
+                        0x20..=0x2f => {} // intermediates: keep collecting
+                        _ => {
+                            push_plain(&mut out, &self.seq);
+                            self.seq.clear();
+                            self.state = State::Ground;
+                        }
+                    }
+                    plain_from = i + 1;
+                }
+                State::Csi => {
+                    self.seq.push(b);
+                    if (0x40..=0x7e).contains(&b) {
+                        if let Some(w) = csi_win32(&self.seq) {
+                            seen.win32 = Some(w);
+                        }
+                        let s = std::mem::take(&mut self.seq);
+                        if csi_query(&s) { out.push(Piece::Query(s)) } else { push_plain(&mut out, &s) }
+                        self.state = State::Ground;
+                    } else if b == 0x1b || b == 0x18 || b == 0x1a {
+                        // Cancelled: pass what we had, re-scan this byte.
+                        self.seq.pop();
+                        push_plain(&mut out, &std::mem::take(&mut self.seq));
+                        self.state = State::Ground;
+                        plain_from = i;
+                        continue;
+                    } else if self.seq.len() > HOLD_CSI {
+                        push_plain(&mut out, &std::mem::take(&mut self.seq));
+                        self.state = State::Ground;
+                    }
+                    plain_from = i + 1;
+                }
+                State::Str(k) | State::StrEsc(k) => {
+                    let esc_before = matches!(self.state, State::StrEsc(_));
+                    let end = (k == b']' && b == 0x07) || (esc_before && b == b'\\');
+                    if self.passing {
+                        // Streaming a long string: find its end.
+                        if end {
+                            push_plain(&mut out, &input[plain_from..=i]);
+                            plain_from = i + 1;
+                            self.state = State::Ground;
+                            self.passing = false;
+                        } else {
+                            self.state = if b == 0x1b { State::StrEsc(k) } else { State::Str(k) };
+                            if esc_before && b != b'\\' && b != 0x1b {
+                                // ESC then something else: the string ended at the ESC.
+                                // (Rare; keep streaming as plain.)
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    self.seq.push(b);
+                    if end {
+                        let s = std::mem::take(&mut self.seq);
+                        self.finish_str(k, s, &mut out);
+                        self.state = State::Ground;
+                    } else {
+                        self.state = if b == 0x1b { State::StrEsc(k) } else { State::Str(k) };
+                        let body_end = self.seq.len() - usize::from(b == 0x1b);
+                        let (maybe, _) = str_interest(k, &self.seq[2..body_end]);
+                        let limit = if k == b'_' { 64 * 1024 } else { HOLD_STR };
+                        if !maybe || self.seq.len() > limit {
+                            push_plain(&mut out, &std::mem::take(&mut self.seq));
+                            self.passing = true;
+                        }
+                    }
+                    plain_from = i + 1;
+                }
+            }
+            i += 1;
+        }
+        if self.state == State::Ground || self.passing {
+            push_plain(&mut out, &input[plain_from.min(input.len())..]);
+        }
+        out
+    }
+
+    fn finish_str(&mut self, kind: u8, s: Vec<u8>, out: &mut Vec<Piece>) {
+        let term = if s.ends_with(b"\x1b\\") { 2 } else { 1 };
+        let body = &s[2..s.len() - term];
+        match kind {
+            b']' if osc_query(body) => out.push(Piece::Query(s)),
+            b']' if body.starts_with(b"7577;") => {
+                self.resume.push(body[5..].to_vec());
+                push_plain(out, &s);
+            }
+            b'P' if body.starts_with(b"+q") || body.starts_with(b"$q") => out.push(Piece::Query(s)),
+            b'_' if body.first() == Some(&b'G') => out.push(Piece::Kitty(s)),
+            _ => push_plain(out, &s),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(chunks: &[&[u8]]) -> (Vec<Piece>, Seen, Vec<Vec<u8>>) {
+        let mut s = Scanner::default();
+        let mut seen = Seen::default();
+        let mut all = Vec::new();
+        for c in chunks {
+            for p in s.feed(c, &mut seen) {
+                match (all.last_mut(), p) {
+                    (Some(Piece::Plain(a)), Piece::Plain(b)) => a.extend_from_slice(&b),
+                    (_, p) => all.push(p),
+                }
+            }
+        }
+        (all, seen, s.resume)
+    }
+
+    #[test]
+    fn plain_passes() {
+        let (p, _, _) = run(&[b"hello \x1b[31mred\x1b[0m\r\n"]);
+        assert_eq!(p, vec![Piece::Plain(b"hello \x1b[31mred\x1b[0m\r\n".to_vec())]);
+    }
+
+    #[test]
+    fn queries_split_out_even_across_reads() {
+        let (p, _, _) = run(&[b"a\x1b[", b"c", b"b\x1b]11;", b"?\x07c"]);
+        assert_eq!(
+            p,
+            vec![
+                Piece::Plain(b"a".to_vec()),
+                Piece::Query(b"\x1b[c".to_vec()),
+                Piece::Plain(b"b".to_vec()),
+                Piece::Query(b"\x1b]11;?\x07".to_vec()),
+                Piece::Plain(b"c".to_vec()),
+            ]
+        );
+        for q in [&b"\x1b[6n"[..], b"\x1b[>q", b"\x1b[?996n", b"\x1b[18t", b"\x1b[?u", b"\x1b[?2004$p", b"\x1bP+q544e\x1b\\", b"\x1b]4;1;?\x1b\\", b"\x1b]7501;?\x07"] {
+            let (p, _, _) = run(&[q]);
+            assert_eq!(p, vec![Piece::Query(q.to_vec())], "{:?}", String::from_utf8_lossy(q));
+        }
+        for not in [&b"\x1b[2J"[..], b"\x1b]2;title\x07", b"\x1b]4;1;rgb:00/00/00\x07", b"\x1b[?1049h"] {
+            let (p, _, _) = run(&[not]);
+            assert_eq!(p, vec![Piece::Plain(not.to_vec())]);
+        }
+    }
+
+    #[test]
+    fn watches_9001_and_7577() {
+        let (_, seen, _) = run(&[b"\x1b[?1;9001h"]);
+        assert_eq!(seen.win32, Some(true));
+        let (_, seen, _) = run(&[b"\x1b[?9001l"]);
+        assert_eq!(seen.win32, Some(false));
+        let (p, _, r) = run(&[b"x\x1b]7577;argv=YQ==:mac=00\x1b\\y"]);
+        assert_eq!(r, vec![b"argv=YQ==:mac=00".to_vec()]);
+        assert_eq!(p, vec![Piece::Plain(b"x\x1b]7577;argv=YQ==:mac=00\x1b\\y".to_vec())]);
+    }
+
+    #[test]
+    fn long_strings_stream_and_kitty_is_marked() {
+        let big = vec![b'A'; 100_000];
+        let mut seq = b"\x1b]52;c;".to_vec();
+        seq.extend_from_slice(&big);
+        seq.push(0x07);
+        seq.extend_from_slice(b"z");
+        let chunks: Vec<&[u8]> = seq.chunks(4096).collect();
+        let (p, _, _) = run(&chunks);
+        assert_eq!(p, vec![Piece::Plain(seq.clone())]);
+        let (p, _, _) = run(&[b"\x1b_Ga=q,i=1;AAAA\x1b\\"]);
+        assert_eq!(p, vec![Piece::Kitty(b"\x1b_Ga=q,i=1;AAAA\x1b\\".to_vec())]);
+    }
+
+    /// Whatever the split, the bytes come back complete and in order.
+    #[test]
+    fn fuzz_never_loses_bytes() {
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let alphabet: &[&[u8]] = &[b"\x1b", b"[", b"]", b"?", b"c", b"6n", b"\x07", b"\\", b"P", b"+q", b"a", b"11;", b"_G", b"9001h", b";", b"\r\n"];
+        for _ in 0..3000 {
+            let mut input = Vec::new();
+            for _ in 0..(next() % 40) {
+                input.extend_from_slice(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            let mut s = Scanner::default();
+            let mut seen = Seen::default();
+            let mut got = Vec::new();
+            let mut at = 0;
+            while at < input.len() {
+                let n = ((next() % 7) as usize + 1).min(input.len() - at);
+                for p in s.feed(&input[at..at + n], &mut seen) {
+                    match p {
+                        Piece::Plain(b) | Piece::Query(b) | Piece::Kitty(b) => got.extend_from_slice(&b),
+                    }
+                }
+                at += n;
+            }
+            // Whatever is still held is an unfinished sequence at the very end.
+            got.extend_from_slice(&s.seq);
+            assert_eq!(got, input, "{:?}", String::from_utf8_lossy(&input));
+        }
+    }
+}

@@ -1,0 +1,36 @@
+# The Regina server: a clean-room rewrite of herdr-core (see docs/rewrite).
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.40"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+regina-proto = { path = "crates/regina-proto" }
+regina-vt = { path = "crates/regina-vt" }
+regina-holder = { path = "crates/regina-holder" }
+regina-core = { path = "crates/regina-core" }
+regina-cli = { path = "crates/regina-cli" }
+# libghostty-vt (MIT), through the binding the apps share. Phase 3 moves it
+# out of core/ together with vendor/ghostty (see docs/rewrite/PORTING.md).
+ghostty-vt = { path = "../core/crates/ghostty-vt" }
+base64 = "0.22"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process", "signal", "fs"] }
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
