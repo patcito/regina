@@ -225,7 +225,7 @@ impl<L: Link> TerminalSession<L> {
         let predict = self.settings.echo_prediction && self.link.supports_echo();
         self.predictor.attach(predict);
         if !self.link.supports_complete() {
-            // Older cores (herdr 0.1.19, Regina before terminal.complete) are never asked.
+            // Older cores (regina 0.1.19, Regina before terminal.complete) are never asked.
             self.predictor.listing_unsupported();
         }
         let (cols, rows) = self.term.size();

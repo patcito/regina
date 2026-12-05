@@ -1,7 +1,7 @@
 //! This computer's core and the app's own updates, for the desktop: what the
 //! old app's setup screen and Settings > Updates did.
 //!
-//! - `coreStatus(now)`: whether `herdr-core` is installed, which release, whether it is
+//! - `coreStatus(now)`: whether `regina-core` is installed, which release, whether it is
 //!   running, whether a newer release exists, and what the one background step (install,
 //!   start, update, add a machine from this computer) is doing. The answer is a snapshot:
 //!   finding the core can start the login shell, so the work is on a thread and a tick
@@ -102,14 +102,14 @@ pub fn package_hint(os: &str, installed: bool) -> String {
     match (os, installed) {
         ("linux", false) => "On Arch: yay -S regina-core, or install it here".into(),
         ("linux", true) => "Installed by your package manager: yay -Syu regina-core".into(),
-        ("macos", true) => "Installed by Homebrew: brew upgrade herdr-core".into(),
+        ("macos", true) => "Installed by Homebrew: brew upgrade regina-core".into(),
         _ => String::new(),
     }
 }
 
 /// The newest core release, from the release list (`core/latest.json`).
 fn fetch_core_latest() -> Option<String> {
-    let base = std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| core_local::RELEASES_URL.into());
+    let base = std::env::var("REGINA_RELEASES_URL").unwrap_or_else(|_| core_local::RELEASES_URL.into());
     let out = std::process::Command::new("curl")
         .args(["-fsSL", "--max-time", "10", &format!("{}/core/latest.json", base.trim_end_matches('/'))])
         .stdin(std::process::Stdio::null())
@@ -201,9 +201,9 @@ pub fn start_job(kind: &str, a: &str, b: &str, c: &str, d: &str) -> Result<(), S
         return Err("This is for a computer.".into());
     }
     let label = match kind {
-        "install" => "Installing herdr-core".to_string(),
-        "start" => "Starting herdr-core".to_string(),
-        "update" => "Updating herdr-core, your terminals keep running".to_string(),
+        "install" => "Installing regina-core".to_string(),
+        "start" => "Starting regina-core".to_string(),
+        "update" => "Updating regina-core, your terminals keep running".to_string(),
         "add-machine" => format!("Adding {}", if c.is_empty() { a } else { c }),
         other => return Err(format!("unknown step {other}")),
     };
@@ -234,7 +234,7 @@ pub fn start_job(kind: &str, a: &str, b: &str, c: &str, d: &str) -> Result<(), S
 }
 
 fn found() -> Result<core_local::Found, String> {
-    core_local::locate(configured_core().as_deref(), &home()).ok_or_else(|| "herdr-core is not installed.".to_string())
+    core_local::locate(configured_core().as_deref(), &home()).ok_or_else(|| "regina-core is not installed.".to_string())
 }
 
 fn run(kind: &str, a: &str, b: &str, c: &str, d: &str) -> Result<String, String> {
@@ -251,22 +251,22 @@ fn run(kind: &str, a: &str, b: &str, c: &str, d: &str) -> Result<String, String>
         "start" => {
             let f = found()?;
             if core_local::start(&f.bin) {
-                Ok("herdr-core is running.".into())
+                Ok("regina-core is running.".into())
             } else {
-                Err("herdr-core did not start. Run herdr-core server start in a terminal to see why.".into())
+                Err("regina-core did not start. Run regina-core server start in a terminal to see why.".into())
             }
         }
         "update" => {
             let f = found()?;
             let now = core_local::update(&f.bin)?;
-            Ok(format!("herdr-core is at {now}."))
+            Ok(format!("regina-core is at {now}."))
         }
         "add-machine" => add_machine(a, b == "via", c, d == "install"),
         other => Err(format!("unknown step {other}")),
     }
 }
 
-/// `herdr-core machine add`, the old app's way: the CLI of this computer's own
+/// `regina-core machine add`, the old app's way: the CLI of this computer's own
 /// core, which can also copy rgn to the machine (`--install`), what the core's
 /// own RPC does not do.
 fn add_machine(target: &str, via: bool, name: &str, install: bool) -> Result<String, String> {
@@ -276,7 +276,7 @@ fn add_machine(target: &str, via: bool, name: &str, install: bool) -> Result<Str
         .args(&args)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("cannot run herdr-core: {e}"))?;
+        .map_err(|e| format!("cannot run regina-core: {e}"))?;
     if out.status.success() {
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         let shown = v.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).unwrap_or(target);
@@ -418,7 +418,7 @@ mod tests {
     /// notice knows what it runs on macOS and Windows too.
     #[test]
     fn the_release_version_is_baked_into_the_binary_from_the_core_manifest() {
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/crates/herdr-core/Cargo.toml");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/Cargo.toml");
         let Ok(text) = std::fs::read_to_string(manifest) else { return };
         let want = text
             .lines()
@@ -442,9 +442,9 @@ mod tests {
 
     #[test]
     fn a_package_manager_owns_the_system_folders() {
-        assert!(is_managed(std::path::Path::new("/usr/bin/herdr-core")));
-        assert!(is_managed(std::path::Path::new("/opt/homebrew/Cellar/herdr-core/1/bin/herdr-core")));
-        assert!(!is_managed(std::path::Path::new("/home/me/.local/bin/herdr-core")));
+        assert!(is_managed(std::path::Path::new("/usr/bin/regina-core")));
+        assert!(is_managed(std::path::Path::new("/opt/homebrew/Cellar/regina-core/1/bin/regina-core")));
+        assert!(!is_managed(std::path::Path::new("/home/me/.local/bin/regina-core")));
         assert!(package_hint("linux", true).contains("yay -Syu regina-core"));
         assert!(package_hint("linux", false).contains("yay -S regina-core"));
         assert_eq!(package_hint("windows", true), "");
@@ -469,7 +469,7 @@ mod tests {
     fn one_step_runs_at_a_time_and_an_unknown_one_is_refused() {
         assert!(start_job("nope", "", "", "", "").is_err());
         // A step that fails at once (no core in an empty search path) ends with its error.
-        std::env::set_var("HERDR_CORE_DIRS", std::env::temp_dir().join("regina-no-core-here"));
+        std::env::set_var("REGINA_CORE_DIRS", std::env::temp_dir().join("regina-no-core-here"));
         start_job("start", "", "", "", "").unwrap();
         let mut waited = 0;
         while state().job.busy && waited < 200 {
@@ -477,7 +477,7 @@ mod tests {
             waited += 1;
         }
         let job = state().job.clone();
-        std::env::remove_var("HERDR_CORE_DIRS");
+        std::env::remove_var("REGINA_CORE_DIRS");
         assert!(!job.busy);
         assert!(job.error.contains("not installed"), "{job:?}");
     }

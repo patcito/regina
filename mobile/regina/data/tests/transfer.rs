@@ -19,7 +19,7 @@ const SESSION: &str = "xfer";
 
 fn core_bin() -> PathBuf {
     std::env::var_os("REGINA_CORE_BIN").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/debug/herdr-core")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/target/debug/regina-core")
     })
 }
 
@@ -32,10 +32,10 @@ impl Scratch {
         let root = std::env::temp_dir().join(format!("rgd-xfer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         use std::os::unix::fs::PermissionsExt;
-        for d in ["home", "state", "config/herdr-core", "run", "bin"] {
+        for d in ["home", "state", "config/regina-core", "run", "bin"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for d in ["", "home", "state", "config", "config/herdr-core", "run"] {
+        for d in ["", "home", "state", "config", "config/regina-core", "run"] {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         Scratch { root }
@@ -47,8 +47,8 @@ impl Scratch {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("HC_SESSION", SESSION)
-            .env_remove("HC_SOCKET");
+            .env("REGINA_SESSION", SESSION)
+            .env_remove("REGINA_SOCKET");
         cmd
     }
 
@@ -141,15 +141,15 @@ impl App {
 #[test]
 fn a_file_dropped_on_a_machines_terminal_is_copied_there_and_a_file_there_is_downloaded() {
     let scratch = Scratch::new();
-    std::fs::write(scratch.root.join("config/herdr-core/config.toml"), "").unwrap();
+    std::fs::write(scratch.root.join("config/regina-core/config.toml"), "").unwrap();
     scratch.run(&["server", "start"]);
-    let state = scratch.root.join("state/herdr-core").join(SESSION);
-    std::os::unix::fs::symlink(core_bin(), scratch.root.join("bin/herdr-core")).unwrap();
+    let state = scratch.root.join("state/regina-core").join(SESSION);
+    std::os::unix::fs::symlink(core_bin(), scratch.root.join("bin/regina-core")).unwrap();
     let script = scratch.root.join("bin/fake-ssh");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nexport XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' XDG_RUNTIME_DIR='{}' PATH='{}':\"$PATH\"\nunset HC_SESSION HC_SOCKET\nexec sh -c \"$1\"\n",
+            "#!/bin/sh\nexport XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' XDG_RUNTIME_DIR='{}' PATH='{}':\"$PATH\"\nunset REGINA_SESSION REGINA_SOCKET\nexec sh -c \"$1\"\n",
             scratch.root.join("state").display(),
             scratch.root.join("config").display(),
             scratch.root.join("run").display(),
@@ -180,8 +180,8 @@ fn a_file_dropped_on_a_machines_terminal_is_copied_there_and_a_file_there_is_dow
         ] {
             std::env::set_var(k, v);
         }
-        std::env::set_var("HC_SESSION", SESSION);
-        std::env::remove_var("HC_SOCKET");
+        std::env::set_var("REGINA_SESSION", SESSION);
+        std::env::remove_var("REGINA_SOCKET");
         std::env::remove_var("REGINA_NO_OLD_IMPORT");
         std::env::set_var("REGINA_NET_ON_HOST", "1");
     }

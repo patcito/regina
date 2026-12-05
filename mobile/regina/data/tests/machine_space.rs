@@ -5,13 +5,13 @@
 //! its session, a listener the app pairs with), core B is another machine,
 //! reached the way ssh reaches one: a `--via` command that is handed the
 //! remote shell line and runs it with B's own HOME and XDG folders (so
-//! `herdr-core connect` starts B's core there, on demand, in its own
+//! `regina-core connect` starts B's core there, on demand, in its own
 //! session). Nothing of the person's own machine is touched: both cores are
 //! scratch ones under the temp folder, and the app runs with A's environment,
 //! never a real one.
 //!
 //! What it proves, step by step: `machine add` connects over that line;
-//! `space.new_on` puts the space and its terminal in B's `herdr-app` document
+//! `space.new_on` puts the space and its terminal in B's `regina-app` document
 //! (A's has no such space, and A only mirrors the terminal) and home shows it
 //! as a section of its own under the machine; the overview lists it; and a
 //! brand new app (a new store, re-paired) finds it again, because the
@@ -35,7 +35,7 @@ const TOKEN: &str = "shared-test-token-0123456789abcdef";
 
 fn core_bin() -> PathBuf {
     std::env::var_os("REGINA_CORE_BIN").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/debug/herdr-core")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/target/debug/regina-core")
     })
 }
 
@@ -51,8 +51,8 @@ fn port() -> u16 {
 }
 
 /// One scratch core: its own HOME, its own XDG folders, its own session. Its
-/// `bin/herdr-core` is the build under test, so a `--via` line that says
-/// `herdr-core` finds it on the remote PATH, as an installed rgn would.
+/// `bin/regina-core` is the build under test, so a `--via` line that says
+/// `regina-core` finds it on the remote PATH, as an installed rgn would.
 struct Node {
     root: PathBuf,
     session: &'static str,
@@ -63,14 +63,14 @@ impl Node {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("rgd-machine-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["", "home", "state", "config/herdr-core", "run", "bin"] {
+        for d in ["", "home", "state", "config/regina-core", "run", "bin"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        std::os::unix::fs::symlink(core_bin(), root.join("bin/herdr-core")).unwrap();
+        std::os::unix::fs::symlink(core_bin(), root.join("bin/regina-core")).unwrap();
         let node = Node { root, session };
         // Nothing in the config: no direct listener unless a test asks for one.
-        std::fs::write(node.path("config/herdr-core/config.toml"), "").unwrap();
+        std::fs::write(node.path("config/regina-core/config.toml"), "").unwrap();
         node
     }
 
@@ -85,8 +85,8 @@ impl Node {
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
-            .env("HC_SESSION", self.session)
-            .env_remove("HC_SOCKET");
+            .env("REGINA_SESSION", self.session)
+            .env_remove("REGINA_SOCKET");
         cmd
     }
 
@@ -94,7 +94,7 @@ impl Node {
         let out = self.command(&core_bin()).args(args).output().unwrap();
         assert!(
             out.status.success(),
-            "herdr-core {args:?} (session {}): {}",
+            "regina-core {args:?} (session {}): {}",
             self.session,
             String::from_utf8_lossy(&out.stderr)
         );
@@ -109,7 +109,7 @@ impl Node {
     fn listen(&self) {
         use std::os::unix::fs::PermissionsExt;
         let (quic, tcp) = (port(), port());
-        let cfg = self.path("config/herdr-core/config.toml");
+        let cfg = self.path("config/regina-core/config.toml");
         std::fs::write(
             &cfg,
             format!("quic_listen = \"127.0.0.1:{quic}\"\ntcp_listen = \"127.0.0.1:{tcp}\"\nquic_auth_token = \"{TOKEN}\"\n"),
@@ -222,7 +222,7 @@ impl App {
         list(field(&home, 1)).iter().map(|h| (text(field(h, 0)), text(field(h, 1)), text(field(h, 3)))).collect()
     }
 
-    /// Pairs core A by the code `herdr-core pair` prints (what a link or the
+    /// Pairs core A by the code `regina-core pair` prints (what a link or the
     /// camera gives the app), and answers A's host id.
     fn pair(&mut self, uri: &str) -> String {
         let paired = self.ask("pairPayload", &[s(uri), Value::Bool(false), Value::Bool(false)]);
@@ -279,9 +279,9 @@ fn addresses(node: &Node) -> Vec<String> {
         .collect()
 }
 
-/// A core's `herdr-app` document (the spaces and tabs the app keeps there).
+/// A core's `regina-app` document (the spaces and tabs the app keeps there).
 fn doc(node: &Node) -> Json {
-    node.run(&["call", "doc.get", r#"{"name":"herdr-app"}"#])
+    node.run(&["call", "doc.get", r#"{"name":"regina-app"}"#])
 }
 
 fn space_names(doc: &Json) -> Vec<String> {
@@ -327,14 +327,14 @@ fn a_space_made_on_another_machine_lives_in_that_machines_document() {
     // ---- 2. The machine, added through core A's own CLI over a `--via` line.
     // The command stands in for ssh: it gets the remote shell line as its last
     // argument and runs it there, with B's own folders and session exported,
-    // so `herdr-core connect` starts B's core on demand.
+    // so `regina-core connect` starts B's core on demand.
     let script = b.path("bin/fake-ssh");
     std::fs::write(
         &script,
         format!(
             "#!/bin/sh\nexport HOME='{home}' XDG_STATE_HOME='{state}' XDG_CONFIG_HOME='{config}' \
-             XDG_RUNTIME_DIR='{run}' HC_SESSION='{session}' PATH='{bin}':\"$PATH\"\n\
-             unset HC_SOCKET\nexec sh -c \"$1\"\n",
+             XDG_RUNTIME_DIR='{run}' REGINA_SESSION='{session}' PATH='{bin}':\"$PATH\"\n\
+             unset REGINA_SOCKET\nexec sh -c \"$1\"\n",
             home = b.path("home").display(),
             state = b.path("state").display(),
             config = b.path("config").display(),
@@ -358,7 +358,7 @@ fn a_space_made_on_another_machine_lives_in_that_machines_document() {
     assert_eq!(connected, "connected");
     // B's core really is up there, started by that line, in its own session
     // and folders: its socket is B's alone, and it is a different core.
-    let socket_b = b.path("run/herdr-core").join(format!("{SESSION_B}.sock"));
+    let socket_b = b.path("run/regina-core").join(format!("{SESSION_B}.sock"));
     assert!(socket_b.exists(), "B's core runs in its own folders at {}", socket_b.display());
     let (b_core, a_core) = (b.run(&["server", "status"]), a.run(&["server", "status"]));
     assert!(!b_core["core"]["id"].as_str().unwrap_or_default().is_empty(), "core B answers: {b_core}");
@@ -375,8 +375,8 @@ fn a_space_made_on_another_machine_lives_in_that_machines_document() {
         ] {
             std::env::set_var(k, v);
         }
-        std::env::set_var("HC_SESSION", SESSION_A);
-        std::env::remove_var("HC_SOCKET");
+        std::env::set_var("REGINA_SESSION", SESSION_A);
+        std::env::remove_var("REGINA_SOCKET");
     }
     let mut app = App::new();
     let uri = a.run(&["pair", "--host", "127.0.0.1"])["uri"].as_str().expect("rgn pair prints a uri").to_string();
@@ -417,7 +417,7 @@ fn a_space_made_on_another_machine_lives_in_that_machines_document() {
     });
     assert!(b_doc.1.contains(&local), "B's document holds {}: {:?}", local, b_doc.1);
     let held = space_names(&b_doc.0);
-    assert_eq!(held.iter().filter(|n| *n == SPACE).count(), 1, "B's herdr-app holds the space, once: {held:?}");
+    assert_eq!(held.iter().filter(|n| *n == SPACE).count(), 1, "B's regina-app holds the space, once: {held:?}");
     let space_id = b_doc.0["value"]["spaces"]
         .as_array()
         .into_iter()

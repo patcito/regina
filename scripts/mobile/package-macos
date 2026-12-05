@@ -298,10 +298,10 @@ cat >"$pkg/README.txt" <<EOF
 Regina $sha8 — the Exact native macOS app
 ========================================
 
-Regina is a terminal for herdr-core hosts. This tarball holds one app:
+Regina is a terminal for regina-core hosts. This tarball holds one app:
 Regina.app, the native macOS app Exact built for this release, for Apple
 silicon (the -x86_64 tarball is the Intel Mac build). It pairs with a
-herdr-core host (rgn or herdr-core) running on a machine you own; on its own it
+regina-core host (rgn or regina-core) running on a machine you own; on its own it
 shows the app and its Connect screen. It needs macOS 14 or newer.
 
 This build is NOT signed by an Apple Developer ID and NOT notarized
@@ -339,7 +339,7 @@ Keyboard and mouse
 
 Connecting to a host
 --------------------
-Run "rgn pair" (or "herdr-core pair") on the machine with the sessions. It
+Run "rgn pair" (or "regina-core pair") on the machine with the sessions. It
 prints a QR code and a regina://pair?... link: copy that link and paste it into
 the app's Connect to Remote Host field, confirm, and the session list appears.
 A Mac has no pairing camera in the window, so the app shows a paste field

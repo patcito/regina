@@ -1,7 +1,7 @@
 //! Pairing: the `regina://pair` code a core shows as a QR code (and opens as
 //! a deep link), and the manual form's validation.
 //!
-//! The format is herdr-core's (`rgn pair`, `regina_wire::pairing`), read by
+//! The format is regina-core's (`rgn pair`, `regina_wire::pairing`), read by
 //! `regina_client::pairing::parse`, which the app plugs into the
 //! [`PayloadParser`] seam (mobile/regina/data). [`QueryParser`] applies the
 //! same rules without that dependency, for this crate's tests and tools:
@@ -73,7 +73,7 @@ impl PayloadParser for QueryParser {
     }
 }
 
-/// herdr-core's limits (`regina_wire::pairing`, `regina_wire::auth`).
+/// regina-core's limits (`regina_wire::pairing`, `regina_wire::auth`).
 pub const MAX_CODE_LEN: usize = 8 * 1024;
 pub const MAX_CANDIDATES: usize = 16;
 pub const MAX_LABEL_LEN: usize = 256;
@@ -86,7 +86,7 @@ fn unsafe_char(c: char) -> bool {
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
-/// Whether a token is one herdr-core accepts: 16 to 4096 printable characters.
+/// Whether a token is one regina-core accepts: 16 to 4096 printable characters.
 pub fn check_token(token: &str) -> Result<(), String> {
     if token.is_empty() {
         return Err("Enter the token from the host's config (quic_auth_token).".into());
@@ -277,7 +277,7 @@ pub fn check_address(address: &str) -> Result<(), String> {
     }
 }
 
-/// herdr-core's fingerprint rules: 64 hex digits, `sha256:` and colons allowed.
+/// regina-core's fingerprint rules: 64 hex digits, `sha256:` and colons allowed.
 /// Answers the canonical lowercase form, or `""` for blank input (which
 /// [`validate`] then refuses: a pin is required).
 pub fn normalize_fingerprint(text: &str) -> Result<String, String> {
@@ -336,7 +336,7 @@ impl Checked {
     }
 }
 
-/// The default QUIC port the manual form fills in (herdr-core has no default;
+/// The default QUIC port the manual form fills in (regina-core has no default;
 /// its sample config listens on 4433).
 pub const DEFAULT_PORT: u16 = 4433;
 
@@ -369,7 +369,7 @@ pub fn validate(form: &ManualForm) -> Checked {
         }
     };
     let fp = match normalize_fingerprint(&form.fingerprint) {
-        // herdr-core has no trust on first use: every dial pins the certificate.
+        // regina-core has no trust on first use: every dial pins the certificate.
         Ok(f) if f.is_empty() => {
             c.fingerprint = FINGERPRINT_NEEDED.into();
             f
@@ -472,7 +472,7 @@ mod tests {
             (r.address.as_str(), r.port, r.cert_sha256.as_str(), r.name.as_str()),
             ("studio.local", 4433, FP, "studio.local")
         );
-        // No trust on first use: a blank fingerprint is refused, as herdr-core and regina-client would.
+        // No trust on first use: a blank fingerprint is refused, as regina-core and regina-client would.
         let unpinned =
             validate(&ManualForm { address: "studio.local".into(), token: TOK.into(), ..Default::default() });
         assert!(unpinned.result.is_none());
@@ -497,7 +497,7 @@ mod tests {
         assert!(bad.fingerprint.contains("64 hex digits"));
         assert_eq!(bad.token, "A token has no spaces or control characters.");
         assert!(bad.name.contains("64"));
-        // herdr-core's token rule: 16 to 4096 printable characters.
+        // regina-core's token rule: 16 to 4096 printable characters.
         let short = validate(&ManualForm { token: "tok".into(), ..Default::default() });
         assert_eq!(short.token, "A token has at least 16 characters.");
         assert!(validate(&ManualForm::default()).token.starts_with("Enter the token"));

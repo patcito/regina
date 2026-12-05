@@ -469,7 +469,7 @@ shape FileSettings
   themeLight: string
   themeDark: string
 
-// What the core on this computer is (herdr-core): installed, running, updatable, and the
+// What the core on this computer is (regina-core): installed, running, updatable, and the
 // step (install, start, update, add a machine) in progress or just done.
 shape CoreStatus
   checked: bool
@@ -891,7 +891,7 @@ component Regina
   resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
-  // The desktop's files: keys.json and settings.json in the app's folder (herdr-app's, so an old install's keep working).
+  // The desktop's files: keys.json and settings.json in the app's folder (regina-app's, so an old install's keep working).
   // The shown layout file (layouts/<name>.json and the person's clicks): what it says about the sidebar and the tab bar.
   resource lay = layoutView(now) when desktop and now > 0 as shape LayoutView else empty(name="main", sidebarShown=true, sidebarPx=268, tabsShown=true, tabsVertical=false, tabsPx=0, themeLight="", themeDark="", fontSize=0, unsupported="", problem="")
   resource layList = layoutList(lay.name) when desktop and now > 0 as shape LayoutItem[] else empty()
@@ -1960,7 +1960,7 @@ component Regina
     if home.created != openedCreated
       openedCreated = home.created
       openTerminal(home.created)
-  // ---- spaces and tabs (the document herdr-app: shared with the previous desktop app) ----
+  // ---- spaces and tabs (the document regina-app: shared with the previous desktop app) ----
   // Every edit is one request; a new space or tab opens its terminal when the host answers (openNew).
   action newSpaceOn(machine: string)
     wsDo("space.new_on", aimed, machine, "", "")
@@ -2794,15 +2794,15 @@ component Regina
             // after it, so it stays above it and its buttons stay reachable.
             if home.ready and home.empty == "no-hosts"
               column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
-                EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message=(desktop and coreSt.checked and not coreSt.found ? "herdr-core runs the terminals on this computer, and it is not installed. Install it, or pair with another computer running Regina." : "Pair with a computer running Regina to see its sessions here."))
+                EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message=(desktop and coreSt.checked and not coreSt.found ? "regina-core runs the terminals on this computer, and it is not installed. Install it, or pair with another computer running Regina." : "Pair with a computer running Regina to see its sessions here."))
                   if desktop and coreSt.checked and coreSt.busy
                     text coreSt.label color="-exact-secondary-label" testId="core-busy"
                   if desktop and coreSt.checked and not coreSt.busy and not coreSt.found
                     button press=installCore buttonStyle="filled" padding-top=9 padding-bottom=7 testId="core-install"
-                      text "Install herdr-core"
+                      text "Install regina-core"
                   if desktop and coreSt.checked and not coreSt.busy and coreSt.found and not coreSt.running
                     button press=startCore buttonStyle="filled" padding-top=9 padding-bottom=7 testId="core-start"
-                      text "Start herdr-core"
+                      text "Start regina-core"
                   if desktop and coreSt.error != "" and not coreSt.busy
                     text coreSt.error color="-exact-system-red" testId="core-error"
                   if painted
@@ -3728,28 +3728,28 @@ component Regina
                     text "This Computer's Core"
                   if not coreSt.checked
                     row
-                      text "Looking for herdr-core" color="-exact-secondary-label"
+                      text "Looking for regina-core" color="-exact-secondary-label"
                   else if coreSt.found
-                    DiagRow(label="herdr-core", value=`${coreSt.version}${coreSt.running ? ", running" : ", stopped"}`, id="core-version")
+                    DiagRow(label="regina-core", value=`${coreSt.version}${coreSt.running ? ", running" : ", stopped"}`, id="core-version")
                     DiagRow(label="Where", value=coreSt.bin, id="core-bin")
                   else
                     row
-                      text "herdr-core is not installed." color="-exact-secondary-label" testId="core-missing"
+                      text "regina-core is not installed." color="-exact-secondary-label" testId="core-missing"
                   if coreSt.busy
                     row
                       progress aria-label="Working"
                       text coreSt.label flex=1 min-width=0 testId="core-busy"
                   if coreSt.checked and not coreSt.busy and not coreSt.found
                     button press=installCore testId="core-install"
-                      text "Install herdr-core"
+                      text "Install regina-core"
                   if coreSt.checked and not coreSt.busy and coreSt.found and not coreSt.running
                     button press=startCore testId="core-start"
-                      text "Start herdr-core"
+                      text "Start regina-core"
                   if coreSt.checked and not coreSt.busy and coreSt.updatable and not coreSt.managed
                     button press=updateCore testId="core-update"
                       text `Update to ${coreSt.latest}`
                   footer
-                    text (coreSt.error != "" ? coreSt.error : coreSt.done != "" ? coreSt.done : coreSt.updatable and coreSt.managed ? `${coreSt.latest} is available. ${coreSt.hint}` : coreSt.hint != "" ? coreSt.hint : "herdr-core keeps your terminals running when this app closes. Updating it keeps them.") color=(coreSt.error != "" ? "-exact-system-red" : "-exact-secondary-label") testId="core-hint"
+                    text (coreSt.error != "" ? coreSt.error : coreSt.done != "" ? coreSt.done : coreSt.updatable and coreSt.managed ? `${coreSt.latest} is available. ${coreSt.hint}` : coreSt.hint != "" ? coreSt.hint : "regina-core keeps your terminals running when this app closes. Updating it keeps them.") color=(coreSt.error != "" ? "-exact-system-red" : "-exact-secondary-label") testId="core-hint"
               if e.params.page == "general" and desktop
                 section
                   header

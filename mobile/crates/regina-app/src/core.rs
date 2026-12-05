@@ -1108,7 +1108,7 @@ impl AppCore {
         if info.address.trim().is_empty() || info.token.trim().is_empty() || info.port == 0 {
             return Err(PairError::Invalid("The pairing is incomplete.".into()));
         }
-        // herdr-core has no trust on first use and regina-client dials only a
+        // regina-core has no trust on first use and regina-client dials only a
         // pinned certificate: a host without a pin could never connect, and
         // its token would go to whoever answered first.
         if pairing::normalize_fingerprint(&info.cert_sha256).map_or(true, |f| f.is_empty() || f != info.cert_sha256) {

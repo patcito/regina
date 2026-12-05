@@ -1,5 +1,5 @@
 // The desktop's settings.json, driven headless against a scratch folder that
-// tests/run.sh fills before the run (HERDR_APP_HOME):
+// tests/run.sh fills before the run (REGINA_APP_HOME):
 //
 //   {"font_size": 17, "echo_prediction": false, "zoom": 1.5, "theme": "graphite"}
 //

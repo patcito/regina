@@ -3,7 +3,7 @@
 //! loopback port that only accepts that key, and a `ssh` shim first on PATH
 //! that adds `-F /dev/null -i <that key> -o UserKnownHostsFile=<scratch>` so
 //! nothing of the person's own keys, agent, config or known_hosts is read or
-//! written. The remote end is the scratch herdr-core (`herdr-core connect`
+//! written. The remote end is the scratch regina-core (`regina-core connect`
 //! found on the login shell's PATH, as on a real machine).
 //!
 //! One test in this file, on purpose: it changes PATH for its process, which
@@ -63,7 +63,7 @@ fn a_real_ssh_reaches_the_core_with_the_users_agentless_key_and_runs_a_shell() {
     let user = Command::new("id").arg("-un").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let user = user.ok().filter(|u| !u.is_empty()).expect("the user's name");
     let bin = core.root.join("bin");
-    // What a login on "the other machine" has: herdr-core on PATH and this
+    // What a login on "the other machine" has: regina-core on PATH and this
     // scratch core's folders (sshd hands its sessions only what SetEnv says).
     let remote_env = format!(
         "PATH={}:/usr/bin:/bin XDG_STATE_HOME={} XDG_CONFIG_HOME={} XDG_RUNTIME_DIR={}",
@@ -123,8 +123,8 @@ fn a_real_ssh_reaches_the_core_with_the_users_agentless_key_and_runs_a_shell() {
         ),
     )
     .unwrap();
-    let _ = std::fs::remove_file(bin.join("herdr-core"));
-    std::os::unix::fs::symlink(&core.bin, bin.join("herdr-core")).unwrap();
+    let _ = std::fs::remove_file(bin.join("regina-core"));
+    std::os::unix::fs::symlink(&core.bin, bin.join("regina-core")).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();

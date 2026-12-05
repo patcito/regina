@@ -1,4 +1,4 @@
-//! The port's request lanes against a real herdr-core: an attach never waits
+//! The port's request lanes against a real regina-core: an attach never waits
 //! behind slow requests. A click on a terminal used to queue its attach behind
 //! every `machine.exec` the desktop sidebar's git had in flight (and the git
 //! look the click itself asks for), on one worker thread: six local

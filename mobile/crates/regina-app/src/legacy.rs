@@ -1,27 +1,32 @@
-//! What the previous (desktop) Regina app left on this computer, read once on
-//! a first launch and folded into this app's host store and settings.
+//! What a previous install (the earlier desktop app and its core) left on this
+//! computer, read once on a first launch and folded into this app's host store
+//! and settings. The places default to the current layout (where `rgn migrate`
+//! puts a previous server's state); an installer that knows where a previous
+//! install kept its files passes them in `REGINA_IMPORT_STATE` (the core's
+//! state folder for the session), `REGINA_IMPORT_CONFIG` (its config.toml) and
+//! `REGINA_IMPORT_SETTINGS` (the app's settings.json).
 //!
-//! The old app had a herdr-core on every machine, and reached the others over
+//! The old app had a core on every machine, and reached the others over
 //! ssh (or QUIC when it had recorded the address and the certificate pin). It
 //! kept:
 //!
-//! - `<state>/herdr-core/<session>/machines.json`: the machines it reached,
+//! - `<state>/regina-core/<session>/machines.json`: the machines it reached,
 //!   each with its name, its ssh target, and, when it had one, its QUIC
 //!   `host:port` and pinned certificate.
-//! - `<state>/herdr-core/<session>/core.json`: this computer's own core (its
+//! - `<state>/regina-core/<session>/core.json`: this computer's own core (its
 //!   permanent id and hostname).
-//! - `<state>/herdr-core/<session>/quic-cert.der`: this computer's core's
+//! - `<state>/regina-core/<session>/quic-cert.der`: this computer's core's
 //!   certificate; its pin is the SHA-256 of those bytes.
-//! - `<state>/herdr-core/<session>/core.lock`: the socket path the running core
+//! - `<state>/regina-core/<session>/core.lock`: the socket path the running core
 //!   wrote there, for clients whose environment points elsewhere.
-//! - `<config>/herdr-core/config.toml`: where that core listens, the socket it
+//! - `<config>/regina-core/config.toml`: where that core listens, the socket it
 //!   was told to use, and the shared `quic_auth_token` a client authenticates
 //!   with.
-//! - `<config>/herdr-app/settings.json` (or `$HERDR_APP_HOME`): the app's look.
+//! - `<config>/regina-app/settings.json` (or `$REGINA_APP_HOME`): the app's look.
 //!
 //! What can be carried over is what this app can reach:
 //!
-//! - a machine the old core reached over ssh: `herdr-core connect`'s stdio on
+//! - a machine the old core reached over ssh: `regina-core connect`'s stdio on
 //!   the other end of `ssh <target>` (or of a `via` command line, which runs a
 //!   shell line there). This is every machine the old core had, so nothing is
 //!   left behind;
@@ -82,9 +87,9 @@ pub struct Locations {
     pub state: PathBuf,
     pub config_file: PathBuf,
     pub app_settings: PathBuf,
-    /// `HC_SOCKET`, when the environment names one: the first place the old
+    /// `REGINA_SOCKET`, when the environment names one: the first place the old
     /// app's own process looked, before the config file or any default.
-    pub hc_socket: Option<String>,
+    pub env_socket: Option<String>,
     /// Where the core listens when the environment names no socket, in the
     /// order it looks: the runtime dir, then its state folder (`\\.\pipe\...`
     /// on Windows). Only one of these exists on any machine; the live one is
@@ -96,7 +101,7 @@ impl Locations {
     /// Reads the variables the old app and its core went by. Pure (the caller
     /// passes `get`, the environment or a test's map); `windows` picks the
     /// fallbacks, as the old core's platform module did. `None` when there is
-    /// no home to look under, or `HC_SESSION` cannot be a folder name (the old
+    /// no home to look under, or `REGINA_SESSION` cannot be a folder name (the old
     /// core refused to run then, so nothing was written).
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>, windows: bool) -> Option<Locations> {
         let var = |k: &str| get(k).filter(|v| !v.is_empty());
@@ -112,8 +117,8 @@ impl Locations {
         };
         let state_dir = var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or(state_dir);
         let config_dir = var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(config_dir);
-        // `HC_SESSION` named an isolated core (`rgn -s work`): its state is its own folder.
-        let session = match var("HC_SESSION").map(|s| s.trim().to_string()) {
+        // `REGINA_SESSION` named an isolated core (`rgn -s work`): its state is its own folder.
+        let session = match var("REGINA_SESSION").map(|s| s.trim().to_string()) {
             Some(s) if !s.is_empty() => {
                 if s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) || s == "." || s == ".." {
                     return None;
@@ -122,17 +127,17 @@ impl Locations {
             }
             _ => "default".to_string(),
         };
-        // The app's folder: `$HERDR_APP_HOME`, else `$XDG_CONFIG_HOME/herdr-app`,
-        // else `~/.config/herdr-app` (`home().join(".config")`, on every OS).
+        // The app's folder: `$REGINA_APP_HOME`, else `$XDG_CONFIG_HOME/regina-app`,
+        // else `~/.config/regina-app` (`home().join(".config")`, on every OS).
         let app_config = var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-        let app_dir = var("HERDR_APP_HOME").map(PathBuf::from).unwrap_or_else(|| app_config.join("herdr-app"));
-        let state = state_dir.join("herdr-core").join(&session);
+        let app_dir = var("REGINA_APP_HOME").map(PathBuf::from).unwrap_or_else(|| app_config.join("regina-app"));
+        let state = state_dir.join("regina-core").join(&session);
         let mut socket_candidates = Vec::new();
         if windows {
             // The old core's pipes carried the user, so two users' cores never met.
             let user: String =
                 get("USERNAME").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            socket_candidates.push(format!(r"\\.\pipe\herdr-core-{user}-{session}.sock"));
+            socket_candidates.push(format!(r"\\.\pipe\regina-core-{user}-{session}.sock"));
         } else {
             match var("XDG_RUNTIME_DIR") {
                 Some(run) => {
@@ -142,18 +147,22 @@ impl Locations {
                     // A login without XDG_RUNTIME_DIR (some ssh setups) still has the
                     // runtime dir when the user is logged in; the core checks the same.
                     if let Some(uid) = unix_uid() {
-                        socket_candidates.push(format!("/run/user/{uid}/herdr-core/{session}.sock"));
+                        socket_candidates.push(format!("/run/user/{uid}/regina-core/{session}.sock"));
                     }
                     // The core's own last resort: its state folder, inside this user's home.
                     socket_candidates.push(state.join(format!("{session}.sock")).to_string_lossy().into_owned());
                 }
             }
         }
+        // A previous install somewhere else: the installer names its files.
+        let state = var("REGINA_IMPORT_STATE").map(PathBuf::from).unwrap_or(state);
         Some(Locations {
             state,
-            config_file: config_dir.join("herdr-core").join("config.toml"),
-            app_settings: app_dir.join("settings.json"),
-            hc_socket: var("HC_SOCKET").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            config_file: var("REGINA_IMPORT_CONFIG")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config_dir.join("regina-core").join("config.toml")),
+            app_settings: var("REGINA_IMPORT_SETTINGS").map(PathBuf::from).unwrap_or_else(|| app_dir.join("settings.json")),
+            env_socket: var("REGINA_SOCKET").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             socket_candidates,
         })
     }
@@ -161,7 +170,7 @@ impl Locations {
 
 /// The socket a core started with this `XDG_RUNTIME_DIR` listens on.
 fn run_dir(run: &str, session: &str) -> String {
-    let dir = Path::new(run).join("herdr-core");
+    let dir = Path::new(run).join("regina-core");
     dir.join(format!("{session}.sock")).to_string_lossy().into_owned()
 }
 
@@ -239,7 +248,7 @@ impl OldStore {
 }
 
 /// This computer's core's socket: the first candidate that answers now. The
-/// order is the core's own — `HC_SOCKET`, the config's `socket`, the path the
+/// order is the core's own — `REGINA_SOCKET`, the config's `socket`, the path the
 /// running core wrote in its lock file, then the defaults for this session —
 /// because a core started from another shell (or by the old app's own service)
 /// listens where *its* environment said, and only one of these is live.
@@ -248,7 +257,7 @@ fn live_socket(at: &Locations, config_toml: Option<&str>, locked: Option<&str>) 
     // The running core truncates this file and writes its own path there.
     let from_lock = locked.map(str::trim).filter(|p| !p.is_empty() && !p.contains('\n')).map(str::to_string);
     let candidates = at
-        .hc_socket
+        .env_socket
         .iter()
         .cloned()
         .chain(from_config)
@@ -350,7 +359,7 @@ struct Candidate {
     core_id: Option<String>,
 }
 
-/// A machine's ssh route: `herdr-core connect`'s stdio at the other end.
+/// A machine's ssh route: `regina-core connect`'s stdio at the other end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SshRoute {
     target: String,
@@ -797,100 +806,114 @@ mod tests {
     #[test]
     fn locations_follow_the_old_app_on_unix() {
         let at = Locations::from_env(&map(&[("HOME", "/home/ann")]), false).unwrap();
-        assert_eq!(at.state, PathBuf::from("/home/ann/.local/state/herdr-core/default"));
-        assert_eq!(at.config_file, PathBuf::from("/home/ann/.config/herdr-core/config.toml"));
-        assert_eq!(at.app_settings, PathBuf::from("/home/ann/.config/herdr-app/settings.json"));
+        assert_eq!(at.state, PathBuf::from("/home/ann/.local/state/regina-core/default"));
+        assert_eq!(at.config_file, PathBuf::from("/home/ann/.config/regina-core/config.toml"));
+        assert_eq!(at.app_settings, PathBuf::from("/home/ann/.config/regina-app/settings.json"));
         // XDG overrides, for both the core and the app.
         let xdg = Locations::from_env(
             &map(&[
                 ("HOME", "/home/ann"),
                 ("XDG_STATE_HOME", "/state"),
                 ("XDG_CONFIG_HOME", "/conf"),
-                ("HERDR_APP_HOME", "/app"),
+                ("REGINA_APP_HOME", "/app"),
             ]),
             false,
         )
         .unwrap();
-        assert_eq!(xdg.state, PathBuf::from("/state/herdr-core/default"));
-        assert_eq!(xdg.config_file, PathBuf::from("/conf/herdr-core/config.toml"));
+        assert_eq!(xdg.state, PathBuf::from("/state/regina-core/default"));
+        assert_eq!(xdg.config_file, PathBuf::from("/conf/regina-core/config.toml"));
         assert_eq!(xdg.app_settings, PathBuf::from("/app/settings.json"));
         // An isolated core's state is its own folder; a blank one is the default.
-        let isolated = Locations::from_env(&map(&[("HOME", "/home/ann"), ("HC_SESSION", "  work  ")]), false).unwrap();
-        assert_eq!(isolated.state, PathBuf::from("/home/ann/.local/state/herdr-core/work"));
-        let blank = Locations::from_env(&map(&[("HOME", "/home/ann"), ("HC_SESSION", " ")]), false).unwrap();
-        assert_eq!(blank.state, PathBuf::from("/home/ann/.local/state/herdr-core/default"));
+        let isolated = Locations::from_env(&map(&[("HOME", "/home/ann"), ("REGINA_SESSION", "  work  ")]), false).unwrap();
+        assert_eq!(isolated.state, PathBuf::from("/home/ann/.local/state/regina-core/work"));
+        let blank = Locations::from_env(&map(&[("HOME", "/home/ann"), ("REGINA_SESSION", " ")]), false).unwrap();
+        assert_eq!(blank.state, PathBuf::from("/home/ann/.local/state/regina-core/default"));
         // A session that cannot be a folder name: the old core never ran, so is no location.
-        assert!(Locations::from_env(&map(&[("HOME", "/home/ann"), ("HC_SESSION", "../up")]), false).is_none());
+        assert!(Locations::from_env(&map(&[("HOME", "/home/ann"), ("REGINA_SESSION", "../up")]), false).is_none());
         // No home at all.
         assert!(Locations::from_env(&map(&[]), false).is_none());
+        // A previous install elsewhere: the installer names its files.
+        let given = Locations::from_env(
+            &map(&[
+                ("HOME", "/home/ann"),
+                ("REGINA_IMPORT_STATE", "/old/state/default"),
+                ("REGINA_IMPORT_CONFIG", "/old/config.toml"),
+                ("REGINA_IMPORT_SETTINGS", "/old/app/settings.json"),
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(given.state, PathBuf::from("/old/state/default"));
+        assert_eq!(given.config_file, PathBuf::from("/old/config.toml"));
+        assert_eq!(given.app_settings, PathBuf::from("/old/app/settings.json"));
     }
 
     /// Where the core's socket is, from the environment alone: the runtime dir
     /// it was started with, else the state folder it falls back to, and
-    /// `HC_SOCKET` when someone said so.
+    /// `REGINA_SOCKET` when someone said so.
     #[test]
     fn socket_candidates_follow_the_old_core() {
         // XDG_RUNTIME_DIR: the core's runtime folder for this session's socket.
         let at = Locations::from_env(&map(&[("HOME", "/home/ann"), ("XDG_RUNTIME_DIR", "/run/user/1234")]), false)
             .unwrap();
-        assert_eq!(at.socket_candidates, vec!["/run/user/1234/herdr-core/default.sock".to_string()]);
-        assert_eq!(at.hc_socket, None);
+        assert_eq!(at.socket_candidates, vec!["/run/user/1234/regina-core/default.sock".to_string()]);
+        assert_eq!(at.env_socket, None);
         // No runtime dir: the state folder, beside this session's core files.
         let at = Locations::from_env(&map(&[("HOME", "/home/ann")]), false).unwrap();
         let last = at.socket_candidates.last().expect("a fallback");
-        assert_eq!(last, "/home/ann/.local/state/herdr-core/default/default.sock", "the state folder's own socket");
+        assert_eq!(last, "/home/ann/.local/state/regina-core/default/default.sock", "the state folder's own socket");
         // An isolated core's socket is its own.
         let at = Locations::from_env(
-            &map(&[("HOME", "/home/ann"), ("XDG_RUNTIME_DIR", "/run/user/1234"), ("HC_SESSION", "work")]),
+            &map(&[("HOME", "/home/ann"), ("XDG_RUNTIME_DIR", "/run/user/1234"), ("REGINA_SESSION", "work")]),
             false,
         )
         .unwrap();
-        assert_eq!(at.socket_candidates, vec!["/run/user/1234/herdr-core/work.sock".to_string()]);
-        // HC_SOCKET names the socket itself: it is not a candidate, it is the answer.
+        assert_eq!(at.socket_candidates, vec!["/run/user/1234/regina-core/work.sock".to_string()]);
+        // REGINA_SOCKET names the socket itself: it is not a candidate, it is the answer.
         let at = Locations::from_env(
-            &map(&[("HOME", "/home/ann"), ("XDG_RUNTIME_DIR", "/run/user/1234"), ("HC_SOCKET", " /tmp/hc.sock ")]),
+            &map(&[("HOME", "/home/ann"), ("XDG_RUNTIME_DIR", "/run/user/1234"), ("REGINA_SOCKET", " /tmp/core.sock ")]),
             false,
         )
         .unwrap();
-        assert_eq!(at.hc_socket.as_deref(), Some("/tmp/hc.sock"));
-        assert_eq!(at.socket_candidates, vec!["/run/user/1234/herdr-core/default.sock".to_string()]);
-        let blank = Locations::from_env(&map(&[("HOME", "/home/ann"), ("HC_SOCKET", " ")]), false).unwrap();
-        assert_eq!(blank.hc_socket, None, "a blank HC_SOCKET names nothing");
+        assert_eq!(at.env_socket.as_deref(), Some("/tmp/core.sock"));
+        assert_eq!(at.socket_candidates, vec!["/run/user/1234/regina-core/default.sock".to_string()]);
+        let blank = Locations::from_env(&map(&[("HOME", "/home/ann"), ("REGINA_SOCKET", " ")]), false).unwrap();
+        assert_eq!(blank.env_socket, None, "a blank REGINA_SOCKET names nothing");
     }
 
     #[test]
     fn locations_follow_the_old_app_on_windows() {
         let profile = PathBuf::from(r"C:\Users\ann");
         let at = Locations::from_env(&map(&[("USERPROFILE", r"C:\Users\ann")]), true).unwrap();
-        assert_eq!(at.state, profile.join("AppData").join("Local").join("herdr-core").join("default"));
-        assert_eq!(at.config_file, profile.join("AppData").join("Roaming").join("herdr-core").join("config.toml"));
+        assert_eq!(at.state, profile.join("AppData").join("Local").join("regina-core").join("default"));
+        assert_eq!(at.config_file, profile.join("AppData").join("Roaming").join("regina-core").join("config.toml"));
         // The old app's own folder was `home().join(".config")` on every OS.
-        assert_eq!(at.app_settings, profile.join(".config").join("herdr-app").join("settings.json"));
+        assert_eq!(at.app_settings, profile.join(".config").join("regina-app").join("settings.json"));
         // Pipes live in their own namespace and carry the user, so two users'
-        // cores never meet: `\\.\pipe\herdr-core-<user>-<session>.sock`.
-        assert_eq!(at.socket_candidates, vec![r"\\.\pipe\herdr-core--default.sock".to_string()]);
+        // cores never meet: `\\.\pipe\regina-core-<user>-<session>.sock`.
+        assert_eq!(at.socket_candidates, vec![r"\\.\pipe\regina-core--default.sock".to_string()]);
         let env = Locations::from_env(
             &map(&[
                 ("USERPROFILE", r"C:\Users\ann"),
                 ("LOCALAPPDATA", r"C:\Local"),
                 ("APPDATA", r"C:\Roaming"),
                 ("USERNAME", "Ann.Example"),
-                ("HC_SESSION", "work"),
+                ("REGINA_SESSION", "work"),
             ]),
             true,
         )
         .unwrap();
-        assert_eq!(env.state, PathBuf::from(r"C:\Local").join("herdr-core").join("work"));
-        assert_eq!(env.config_file, PathBuf::from(r"C:\Roaming").join("herdr-core").join("config.toml"));
+        assert_eq!(env.state, PathBuf::from(r"C:\Local").join("regina-core").join("work"));
+        assert_eq!(env.config_file, PathBuf::from(r"C:\Roaming").join("regina-core").join("config.toml"));
         // A user name a pipe name can hold: letters and digits only.
-        assert_eq!(env.socket_candidates, vec![r"\\.\pipe\herdr-core-AnnExample-work.sock".to_string()]);
+        assert_eq!(env.socket_candidates, vec![r"\\.\pipe\regina-core-AnnExample-work.sock".to_string()]);
     }
 
     #[test]
     fn the_config_reader_takes_its_strings_and_stops_at_a_table() {
         let text = concat!(
             "# this computer's core\n",
-            "socket = \"/run/user/1000/herdr-core.sock\"\n",
+            "socket = \"/run/user/1000/regina-core.sock\"\n",
             "quic_listen = \"0.0.0.0:4433\" # every interface\n",
             "detach_key = \"ctrl+\\\\\"\n",
             "tcp_listen = \"[::]:4434\"\n",
@@ -906,7 +929,7 @@ mod tests {
         assert_eq!(c.quic_listen.as_deref(), Some("0.0.0.0:4433"));
         assert_eq!(c.tcp_listen.as_deref(), Some("[::]:4434"));
         assert_eq!(c.quic_auth_token.as_deref(), Some("fixture-token-0123456789abcdef"));
-        assert_eq!(c.socket.as_deref(), Some("/run/user/1000/herdr-core.sock"));
+        assert_eq!(c.socket.as_deref(), Some("/run/user/1000/regina-core.sock"));
         // A quote inside a string, and a `#` inside one, are the string's.
         let c = parse_config("quic_auth_token = \"a \\\"b\\\" #c\"\n");
         assert_eq!(c.quic_auth_token.as_deref(), Some("a \"b\" #c"));
@@ -1139,7 +1162,7 @@ mod tests {
     #[test]
     fn a_live_socket_carries_this_computer_without_its_listener() {
         let store = OldStore {
-            local_socket: Some("/run/user/1000/herdr-core/default.sock".into()),
+            local_socket: Some("/run/user/1000/regina-core/default.sock".into()),
             config_toml: Some(format!("quic_listen = \"0.0.0.0:4433\"\nquic_auth_token = \"{TOKEN}\"\n")),
             core_json: Some("{\"id\":\"0123456789abcdef\",\"name\":\"studio\"}".into()),
             cert_der: Some(vec![7u8; 100]),
@@ -1149,7 +1172,7 @@ mod tests {
         assert_eq!(planned.hosts.len(), 1, "{planned:?}");
         let host = &planned.hosts[0];
         assert_eq!(host.name, LOCAL_NAME);
-        assert_eq!(host.local_socket.as_deref(), Some("/run/user/1000/herdr-core/default.sock"));
+        assert_eq!(host.local_socket.as_deref(), Some("/run/user/1000/regina-core/default.sock"));
         assert!(host.address.is_empty() && host.cert_pin.is_empty() && host.token.is_empty());
         assert_eq!(host.core_id, None, "the id is not enforced: it is this very core");
         // The loopback listener entry is the same core: it says so instead.
@@ -1157,12 +1180,12 @@ mod tests {
         // The pair the launch code needs on every launch: the socket and the core's id.
         assert_eq!(
             local_core(&store),
-            Some(("/run/user/1000/herdr-core/default.sock".to_string(), Some("0123456789abcdef".to_string())))
+            Some(("/run/user/1000/regina-core/default.sock".to_string(), Some("0123456789abcdef".to_string())))
         );
         assert_eq!(local_core(&OldStore::default()), None, "no socket, no core to add");
         // The socket is presence only in a Debug line, like the token.
         let shown = format!("{store:?}");
-        assert!(!shown.contains("herdr-core/default.sock") && shown.contains("<a socket>"), "{shown}");
+        assert!(!shown.contains("regina-core/default.sock") && shown.contains("<a socket>"), "{shown}");
         assert!(!shown.contains(TOKEN), "{shown}");
     }
 

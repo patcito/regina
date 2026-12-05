@@ -1,6 +1,6 @@
 //! What the screens show: paired hosts, their connection, and the workspaces
 //! and terminals a core reports. These mirror regina-client's records (the
-//! brief in mobile/README.md, "Talking to herdr-core") so the real client maps
+//! brief in mobile/README.md, "Talking to regina-core") so the real client maps
 //! onto them field for field.
 
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub struct HostConfig {
     /// Host name or IP literal, without brackets or port.
     pub address: String,
     pub port: u16,
-    /// Lowercase hex SHA-256 of the core's certificate. Always set: herdr-core
+    /// Lowercase hex SHA-256 of the core's certificate. Always set: regina-core
     /// and regina-client pin the certificate on every dial (no trust on first use).
     pub cert_sha256: String,
     /// The bearer token: the core's `quic_auth_token`, as `rgn pair`'s code
@@ -196,8 +196,8 @@ impl HostConfig {
     }
 }
 
-/// Which wire a connection runs on (herdr-core's QUIC, its pinned TLS-over-TCP
-/// fallback, a socket on this machine, or `herdr-core connect`'s stdio over ssh).
+/// Which wire a connection runs on (regina-core's QUIC, its pinned TLS-over-TCP
+/// fallback, a socket on this machine, or `regina-core connect`'s stdio over ssh).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transport {
     Quic,
@@ -798,10 +798,10 @@ mod tests {
         let mut c = HostConfig {
             id: "h".into(),
             name: "This computer".into(),
-            local_socket: "/run/user/1000/herdr-core/default.sock".into(),
+            local_socket: "/run/user/1000/regina-core/default.sock".into(),
             ..Default::default()
         };
-        assert_eq!(c.endpoint(), "/run/user/1000/herdr-core/default.sock");
+        assert_eq!(c.endpoint(), "/run/user/1000/regina-core/default.sock");
         assert_eq!(c.route_kind(), "local");
         assert!(!c.has_direct());
         assert!(c.quic_candidates().is_empty(), "{:?}", c.quic_candidates());

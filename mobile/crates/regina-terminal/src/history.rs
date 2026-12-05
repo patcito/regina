@@ -1,4 +1,4 @@
-//! Deferred history (herdr-core's `deferred_history` attach, the desktop's
+//! Deferred history (regina-core's `deferred_history` attach, the desktop's
 //! `HistoryLoad`): the screen arrives first, then the scrollback in chunks,
 //! newest chunk first. libghostty cannot insert rows above its scrollback,
 //! so the terminal takes older rows by being rebuilt: a new one gets those

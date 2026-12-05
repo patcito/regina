@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub const REFRESH_MS: f64 = 45_000.0;
 
 /// The setting's default (`worktrees.directory` in settings.json).
-pub const DEFAULT_ROOT: &str = "~/.herdr/worktrees";
+pub const DEFAULT_ROOT: &str = "~/.regina/worktrees";
 
 /// One place's git.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn the_worktree_root_is_the_setting_with_the_machines_home() {
-        assert_eq!(root("", "/home/dev").unwrap(), "/home/dev/.herdr/worktrees");
+        assert_eq!(root("", "/home/dev").unwrap(), "/home/dev/.regina/worktrees");
         assert_eq!(root("~/wt/", "/home/dev/").unwrap(), "/home/dev/wt");
         assert_eq!(root("~", "/root").unwrap(), "/root");
         assert_eq!(root("/srv/wt", "").unwrap(), "/srv/wt");
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(root("~/x", r"C:\Users\pe").unwrap(), "C:/Users/pe/x");
         assert!(root("wt", "/home/dev").is_err(), "relative");
         assert!(root("~/x", "").is_err(), "no home to put it in");
-        assert_eq!(worktree_path("/home/dev/.herdr/worktrees", "storefront", "feature/apple pay"), "/home/dev/.herdr/worktrees/storefront/feature-apple-pay");
+        assert_eq!(worktree_path("/home/dev/.regina/worktrees", "storefront", "feature/apple pay"), "/home/dev/.regina/worktrees/storefront/feature-apple-pay");
     }
 
     #[test]
@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(parse_home("/home/dev"), Some("/home/dev".into()));
         assert_eq!(parse_home(" \n"), None);
         assert_eq!(parse_home(r"C:\Users\pe"), Some("C:/Users/pe".into()));
-        assert_eq!(tilde("/home/dev/.herdr/worktrees/x", "/home/dev"), "~/.herdr/worktrees/x");
+        assert_eq!(tilde("/home/dev/.regina/worktrees/x", "/home/dev"), "~/.regina/worktrees/x");
         assert_eq!(tilde("/home/dev", "/home/dev/"), "~");
         assert_eq!(tilde("/home/devx/a", "/home/dev"), "/home/devx/a");
         assert_eq!(tilde("/a", ""), "/a");
@@ -371,7 +371,7 @@ mod tests {
     fn a_look_reads_the_top_the_repo_and_the_branch() {
         let main = parse_look("/home/dev/code/storefront\n/home/dev/code/storefront/.git\ncheckout-v2\n").unwrap();
         assert_eq!((main.name.as_str(), main.branch.as_str(), main.linked), ("storefront", "checkout-v2", false));
-        let wt = parse_look("/home/dev/.herdr/worktrees/storefront/apple-pay\n/home/dev/code/storefront/.git\napple-pay\n").unwrap();
+        let wt = parse_look("/home/dev/.regina/worktrees/storefront/apple-pay\n/home/dev/code/storefront/.git\napple-pay\n").unwrap();
         assert!(wt.linked);
         assert_eq!(wt.name, "storefront");
         assert_eq!(main_of(&wt.common), "/home/dev/code/storefront");
@@ -397,10 +397,10 @@ mod tests {
     #[test]
     fn the_porcelain_list_gives_the_checkouts_main_first_then_newest() {
         let porcelain = "worktree /home/dev/code/storefront\nHEAD 1111\nbranch refs/heads/main\n\n\
-worktree /home/dev/.herdr/worktrees/storefront/old\nHEAD 2222\nbranch refs/heads/old\n\n\
-worktree /home/dev/.herdr/worktrees/storefront/apple-pay\nHEAD 3333\nbranch refs/heads/apple-pay\n\n\
+worktree /home/dev/.regina/worktrees/storefront/old\nHEAD 2222\nbranch refs/heads/old\n\n\
+worktree /home/dev/.regina/worktrees/storefront/apple-pay\nHEAD 3333\nbranch refs/heads/apple-pay\n\n\
 worktree /tmp/gone\nHEAD 4444\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\n\
-worktree /home/dev/.herdr/worktrees/storefront/spike\nHEAD 5555\ndetached\n";
+worktree /home/dev/.regina/worktrees/storefront/spike\nHEAD 5555\ndetached\n";
         let refs = "main\t1700000000\nold\t1600000000\napple-pay\t1700000500\n";
         let list = checkouts(porcelain, refs);
         let paths: Vec<_> = list.iter().map(|c| c.path.rsplit('/').next().unwrap()).collect();
@@ -445,10 +445,10 @@ worktree /home/dev/.herdr/worktrees/storefront/spike\nHEAD 5555\ndetached\n";
     fn the_tail_says_only_what_the_name_does_not() {
         let g = |name: &str, branch: &str| GitInfo { name: name.into(), branch: branch.into(), ..Default::default() };
         assert_eq!(tail(&g("storefront", "checkout-v2"), "storefront", false), "checkout-v2");
-        assert_eq!(tail(&g("herdr", "spike"), "work", false), "herdr \u{b7} spike");
-        assert_eq!(tail(&g("herdr", "main"), "work", false), "herdr");
-        assert_eq!(tail(&g("herdr", "master"), "herdr", false), "");
-        assert_eq!(tail(&g("herdr", "tls"), "tls", true), "", "a nested worktree named after its branch");
+        assert_eq!(tail(&g("regina", "spike"), "work", false), "regina \u{b7} spike");
+        assert_eq!(tail(&g("regina", "main"), "work", false), "regina");
+        assert_eq!(tail(&g("regina", "master"), "regina", false), "");
+        assert_eq!(tail(&g("regina", "tls"), "tls", true), "", "a nested worktree named after its branch");
     }
 
     #[test]

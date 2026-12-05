@@ -8,7 +8,7 @@
 //! never holds up a screen.
 //!
 //! Silence is a setting as well as an environment: `REGINA_NO_SOUND` (or the
-//! desktop app's `HERDR_APP_NO_SOUND`) turns sounds off, `REGINA_NO_NOTIFY`
+//! desktop app's `REGINA_APP_NO_SOUND`) turns sounds off, `REGINA_NO_NOTIFY`
 //! turns notifications off.
 
 use std::path::{Path, PathBuf};
@@ -103,7 +103,7 @@ pub fn play(kind: Kind, custom: Option<&str>, app_dir: &Path) {
 
 /// Whether sounds are switched off for this process.
 fn muted() -> bool {
-    std::env::var_os("REGINA_NO_SOUND").is_some() || std::env::var_os("HERDR_APP_NO_SOUND").is_some()
+    std::env::var_os("REGINA_NO_SOUND").is_some() || std::env::var_os("REGINA_APP_NO_SOUND").is_some()
 }
 
 /// A settings.json sound path, made absolute against the app's folder.

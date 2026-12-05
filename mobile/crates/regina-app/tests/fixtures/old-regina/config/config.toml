@@ -1,10 +1,10 @@
-# herdr-core: this computer's core (rgn)
+# regina-core: this computer's core (rgn)
 
 # How new shells start. An array: ignored by the import.
 shell = ["/bin/zsh", "-lc"]
 
 # Where `rgn attach` runs. The import leaves this alone.
-socket = "/run/user/1000/herdr-core/default.sock"
+socket = "/run/user/1000/regina-core/default.sock"
 
 # Where clients connect, and the shared token they authenticate with.
 quic_listen = "0.0.0.0:4433"

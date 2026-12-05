@@ -1,4 +1,4 @@
-//! regina-client against a real herdr-core: pairing, QUIC and the TCP
+//! regina-client against a real regina-core: pairing, QUIC and the TCP
 //! fallback, a shell's input and output, resize, lists, completion, restart,
 //! refusals. `mobile/tests/run.sh client` builds the core and runs these.
 
@@ -97,7 +97,7 @@ fn pair_then_run_a_shell_over_quic() {
 }
 
 fn regina_wire_version(v: &str) -> (u64, u64, u64) {
-    // The client reads `0.1.27`, `hc 0.1.27` and `rgn 0.1.27` alike.
+    // The client reads `0.1.27` and `rgn 0.1.27` alike.
     let words: Vec<&str> = v.split_whitespace().collect();
     let last = words.last().copied().unwrap_or_default();
     let mut p = last.split('.').map(|n| n.parse::<u64>().unwrap_or(0));
@@ -517,7 +517,7 @@ fn dropping_a_client_mid_dial_returns_at_once() {
 
 /// The workspace document the port reads and writes with a version: a write against an old
 /// version comes back as the conflict with what the core holds, and a space's terminal carries
-/// the `herdr.space` and `herdr.tab` labels it was made with.
+/// the `regina.space` and `regina.tab` labels it was made with.
 #[test]
 fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
     use regina_client::port::{Network, PortEvent, Request};
@@ -540,7 +540,7 @@ fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
         };
         serde_json::from_str(&result.unwrap()).unwrap()
     };
-    let name = "herdr-app".to_string();
+    let name = "regina-app".to_string();
     let first = reply(Request::DocGet { name: name.clone(), on: None });
     assert!(first["value"].is_null());
     let v0 = first["version"].as_u64().unwrap();
@@ -565,7 +565,7 @@ fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
     };
     let got = core.ok(&["get", &address, "--json"]);
     let labels = got.to_string();
-    assert!(labels.contains("herdr.space") && labels.contains("sp1") && labels.contains("herdr.tab") && labels.contains("tb1"), "{labels}");
+    assert!(labels.contains("regina.space") && labels.contains("sp1") && labels.contains("regina.tab") && labels.contains("tb1"), "{labels}");
 }
 
 /// A call the port has no typed request for (`machine.list`, `machine.add`, ...) goes to the core as
