@@ -486,6 +486,14 @@ shape CoreStatus
   error: string
   done: string
 
+// A previous server's state that the active host's core found and offers to import
+// (`server.status.previous_state`): one button, `server.import_previous`.
+shape PreviousState
+  offered: bool
+  path: string
+  busy: bool
+  note: string
+
 // A newer release of the app than the one running (never installed by the app).
 shape AppUpdate
   available: bool
@@ -908,6 +916,8 @@ component Regina
   resource coreSt = coreStatus(now) when desktop and now > 0 as shape CoreStatus else empty(checked=false, found=false, bin="", version="", running=false, latest="", updatable=false, managed=false, hint="", busy=false, label="", error="", done="") transient
   resource appupd = appUpdate(now) when desktop and now > 0 as shape AppUpdate else empty(available=false, current="", version="", url="", hint="", checking=false) transient
   resource mach = machines(home.activeHost, now, demoMode) when onPage == "machines" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
+  // The active host's core found a previous server's state (after an upgrade): the import banner.
+  resource prevSt = previousState(home.activeHost, now, demoMode) when home.activeHost != "" and now > 0 as shape PreviousState else empty(offered=false, path="", busy=false, note="") transient
   // The system's appearance ("light" or "dark"): what a light/dark theme pair follows when Appearance is Auto.
   resource sysApp = systemAppearance(now) when desktop and now > 0 as shape string else empty()
   resource themeList = themes() as shape Theme[] else empty()
@@ -956,6 +966,7 @@ component Regina
   mutation chimed as shape Reply
   mutation stepped as shape Reply refreshes coreSt then afterStep
   mutation machined as shape Reply refreshes mach then afterMachine
+  mutation imported as shape Reply refreshes prevSt then afterImport
   mutation worktreeEdited as shape Reply queue refreshes wt, home then afterWorktree
   mutation notified as shape Reply
   mutation asked as shape NotificationStatus refreshes permission
@@ -2719,6 +2730,11 @@ component Regina
   action afterMachine
     if reply(machined) != ""
       toast = reply(machined)
+  action importPrevious
+    send imported = importPrevious(home.activeHost, demoMode)
+  action afterImport
+    if reply(imported) != ""
+      toast = reply(imported)
   action installCore
     send stepped = coreJob("install", "", "", "", "")
   action startCore
@@ -2870,6 +2886,13 @@ component Regina
                 text `Regina ${appupd.version} is available. ${appupd.hint}` flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="update-banner-text"
                 button press=dismissUpdate buttonStyle="bordered" testId="update-dismiss"
                   text "Dismiss"
+            if prevSt.offered or prevSt.busy
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="previous-banner"
+                image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
+                text (prevSt.busy ? "Importing your previous server's state. Its terminals keep running." : "This core found your previous server's state (its terminals, spaces and pairing).") flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="previous-banner-text"
+                if not prevSt.busy
+                  button press=importPrevious buttonStyle="bordered" testId="previous-import"
+                    text "Import previous server state"
             if home.bannerKind != ""
               row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="banner"
                 if home.bannerKind == "connecting" or home.bannerKind == "reconnecting"

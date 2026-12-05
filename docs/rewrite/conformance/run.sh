@@ -21,6 +21,8 @@ cd "$repo"
 args=(env REGINA_BIN="$bin" REGINA_EXPECT_VERSION="${REGINA_EXPECT_VERSION:-0.1.40}")
 [ -n "${REGINA_CAPTURE:-}" ] && args+=(REGINA_CAPTURE=1)
 [ -n "${REGINA_KEEP:-}" ] && args+=(REGINA_KEEP=1)
+# A previous release's binary for the live upgrade test (tests/migrate.rs).
+[ -n "${REGINA_PREVIOUS_BIN:-}" ] && args+=(REGINA_PREVIOUS_BIN="$(readlink -f "$REGINA_PREVIOUS_BIN")")
 args+=(cargo test --manifest-path docs/rewrite/conformance/Cargo.toml "$@")
 # On the maintainer's machines cargo runs inside the safewrap sandbox.
 if command -v safewrap >/dev/null 2>&1; then

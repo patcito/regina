@@ -61,7 +61,7 @@ mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
@@ -826,6 +826,7 @@ fn placeholder(source: &str) -> Option<Value> {
         .to_value(),
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
+        "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new() }.to_value(),
         "controlInbox" => Value::list(vec![]),
         "controlAck" => reply(true, String::new(), "", String::new()),
         "coreStatus" => CoreStatus {
@@ -1007,6 +1008,20 @@ impl Regina {
                         .collect(),
                 }
                 .to_value()
+            }
+            // A previous server's state the host's core offers (H9), and its one button.
+            "previousState" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let v = core.previous_state(&text(args, 0));
+                PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note }.to_value()
+            }
+            "importPrevious" => {
+                core.set_demo(flag(args, 1));
+                match core.import_previous(&text(args, 0)) {
+                    Ok(()) => ok("Importing your previous server's state."),
+                    Err(e) => refused(e),
+                }
             }
             // Add, rename or remove a machine over the host's core (the answer is the list's note, later).
             "machineDo" => {
@@ -2298,7 +2313,7 @@ impl Regina {
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
-        "machines" | "worktreeView" => Some(number(args, 1)),
+        "machines" | "worktreeView" | "previousState" => Some(number(args, 1)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
         _ => None,
     }

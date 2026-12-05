@@ -181,14 +181,15 @@ The 51 methods of 0.1.39 (full params/results in `fixtures/openrpc.json`):
 `file.edit`, `doc.get`, `doc.set`, `events.subscribe`, `machine.add`,
 `machine.list`, `machine.connect`, `machine.rename`, `machine.rm`,
 `forward.add`, `forward.list`, `forward.rm`, `tunnel.open`, `rpc.discover`.
-MUST [T: a1, a11, c9].
+MUST [T: a1, a11, c9]. 0.1.40 adds one: `server.import_previous` (H9).
 
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
-`machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`. The apps
+`machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from
+0.1.40 `server.status` / `server.import_previous` for the one-time import (H9). The apps
 never send FACTS, SCHED_FOCUS, PING, `display`, `caller` or `observe`; the
 server must not require them. MUST.
 
@@ -1015,8 +1016,11 @@ wiped at start). MAY: any memory-saving scheme; must be invisible to clients.
   `sh -c '<CMD> "$1"' sh '<remote line>'`; Windows CMD split
   CommandLineToArgvW-style plus the line as one argument. MUST.
 - Remote line, byte-exact (MUST; the apps use the same for their SSH fallback):
-  `sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x "$p" ] || { echo "regina-core is not installed here" >&2; exit 127; }; [REGINA_SESSION=<s> ]exec "$p" connect'`
-  and on Windows targets
+  `sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x "$p" ] || p=$(command -v rgn) || p=$HOME/.local/bin/rgn; [ -x "$p" ] || { echo "regina-core is not installed here" >&2; exit 127; }; [REGINA_SESSION=<s> ]exec "$p" connect'`
+  When no `regina-core` is found the line tries `rgn` (on PATH, then in
+  `~/.local/bin`), so a machine still on the previous release answers through
+  its `rgn` link.
+  On Windows targets
   `cmd /d /c "if exist .\AppData\Local\Programs\regina-core\regina-core.exe (.\AppData\Local\Programs\regina-core\regina-core.exe connect[ --session <s>]) else (echo regina-core is not installed here 1>&2 & exit /b 127)"`.
 - The dialer writes `{"jsonrpc":"2.0","id":1,"method":"hello","params":{"generation":1,"framed":true,"core":{"id","name"},"calls_you":"<its name for the remote>","features":[its feature list]}}`
   and takes the first stdout line that is JSON with `"id":1` (skipping banner
@@ -1657,8 +1661,9 @@ reattach after a line loss (M7), `server.restart --fresh`.
 
 - **Q-1 Upgrade in place.** Adopt the previous release's holders so running
   programs survive the first switch, accepting `screen:"inexact"` once where a
-  saved screen does not decode. Done by `rgn migrate --from <dir>` (H9); the
-  server itself never looks for a previous install's paths.
+  saved screen does not decode. Done by `rgn migrate --auto` or
+  `rgn migrate --from <dir>` (H9). The server finds a previous install's
+  state folder by its layout only (never by a product name) and only offers it.
 - **Q-2 Downgrade.** Not required. The new server still writes every field the
   previous release's files had, but nothing tests a downgrade.
 - **Q-3 Corrupt state.** A corrupt state file is renamed `<name>.bad`, logged,
@@ -1683,17 +1688,72 @@ reattach after a line loss (M7), `server.restart --fresh`.
 
 ### H9. Migrating from a previous install
 
-`rgn migrate --from <dir>` takes a previous server's state directory. It reads
-`<dir>/core.lock` (that server's socket path), asks that server for a planned
-handover (`server.restart`) and waits for it to stop answering, copies
-`core.json`, `terminals.json`, `docs.json`, `machines.json`, `peers.json`,
-`quic-cert.der`, `quic-key.der`, `restart-env.json` and `screens/` into the new
-state directory (refused when one exists already, unless `--force`), writes
-`<state>/adopt.json` `{"holders": [socket paths beside the old socket]}`, and
-starts the new core at once. The core reads and deletes `adopt.json` at start
-and adopts those holders with the H2 protocol, within their 3 s grace.
-Installers pass the path in (for example from an environment variable); no
-previous product name is written in this repository.
+`rgn migrate --from <dir>` takes a previous server's state directory;
+`rgn migrate --auto` finds it. `--auto` looks in this user's state homes
+(`$XDG_STATE_HOME`, `~/.local/state`) for `<folder>/<session>` with the
+layout of a core's state folder: a `core.json` whose `id` is 32 lowercase hex,
+and a `terminals.json` registry or a `core.lock` (this server's own
+`regina-core` folder is skipped). None found: `not_found`; more than one:
+`usage`, listing them (pick one with `--from`). `--check` prints
+`{"previous_state": PreviousState|null}` and changes nothing.
+
+Every file read from that folder must be a regular file (opened with
+`O_NOFOLLOW`, never a FIFO or device), owned by this user and not writable by
+group or others, within a size cap (64 KiB for `core.json`, the certificate,
+the key and `core.lock`, 64 MiB for the registry, documents, machines, peers
+and each screen); the folder itself the same (a real folder, this user's).
+The import:
+
+1. A core of this session that has live terminals is never replaced. One that
+   never had a terminal (a fresh install whose core already started) is
+   replaced without `--force`; any other state needs `--force`. While the
+   import runs, `<state>/importing.pid` holds the importer's pid and a core
+   that starts there exits at once (`a previous server's state is being
+   imported here`).
+2. The previous core (the socket in its `core.lock`, when it is a socket of
+   this user whose peer runs as this user, SO_PEERCRED) is asked for a planned
+   handover (`server.restart`); the import waits until its socket stops
+   answering and its `core.lock` flock is released (its screens are saved).
+3. Copied: `core.json`, `quic-cert.der`, `quic-key.der` (paired apps keep
+   their pin and core id), `terminals.json`, `docs.json`, `peers.json` (names
+   checked), `machines.json` (a machine with an invalid name or a target that
+   is not a plain ssh host is left out; a `via` machine is always left out:
+   its command line would run here; a QUIC address without a valid pin loses
+   both) and `screens/*.snap`. `restart-env.json` is never imported (the new
+   core takes the environment of the shell that runs the import).
+4. The app keys the current apps renamed are rewritten by shape: the layout
+   document `<prefix>-app` becomes `regina-app`, terminal labels
+   `<prefix>.space` / `<prefix>.tab` become `regina.space` / `regina.tab`
+   (never over an existing key). The prefix is the previous folder's name
+   without `-core`, else the one `*-app` document that is not `regina-app`,
+   else the one label prefix seen.
+5. The previous core's `config.toml` (`<config home>/<folder>/config.toml`,
+   same checks, and it must parse) is copied when this computer has none, so
+   the direct listener, `quic_auth_token` and `quic_clients` keep paired
+   phones working; an existing one is kept and the report says so. The
+   previous app's folder (`<config home>/<prefix>-app`) gives its files to
+   `<config home>/regina-app` where that has none yet (not with
+   `REGINA_APP_HOME`).
+6. `<state>/adopt.json` `{"holders": [socket paths beside the old socket]}` and
+   `<state>/imported.json` `{"from", "ms"}` are written, and a core starts at
+   once. The output is the `server.status` result plus `migrated` `{from,
+   holders, screens, layout_renamed, labels_renamed, config:
+   copied|kept|skipped|none, app_files, left_out: [reasons]}`.
+
+The core reads and deletes `adopt.json` at start and adopts those holders with
+the H2 protocol, within their 3 s grace; an entry that is not an absolute path
+to a socket owned by this user is logged (`adopt.json: not adopting …`) and
+skipped, and every holder it connects to must run as this user (SO_PEERCRED).
+
+The core itself never imports. When its registry is empty, no
+`imported.json` exists and exactly one previous state folder is found, it logs
+`a previous server's state is at <dir> …` once at start and `server.status`
+carries `previous_state` `{path, terminals, live, command: "rgn migrate
+--auto"}` (absent otherwise; it goes once the core has a terminal).
+`server.import_previous {}` (additive) starts `rgn migrate --from <that dir>
+--force` beside the core and answers `{"importing": true, "from"}`: the core
+hands over to the one that starts on the imported state. It refuses
+`not_found` when nothing is offered and `refused` when the core has terminals.
 
 ## 18. Conformance suite map
 
@@ -1717,9 +1777,12 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 | `tests/state.rs` | S, H | 8 |
 | `tests/regress.rs` | review regressions: hostile input, handover, peers, sockets, files | 7 |
 | `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token bans | 2 |
+| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 5 |
 | `tests/perf.rs` | ARCH §2 (ignored by default; prints numbers) | 1 |
 
 Golden fixtures: `REGINA_CAPTURE=1 run.sh` rewrites them from the legacy binary
 (do not run it against the new binary). `fixtures/openrpc.json` is the 0.1.39
 API baseline (`rpc.discover`); `fixtures/state/` a legacy state directory;
-`fixtures/wire/*.json` shapes with normalized examples; `*.hex` exact frames.
+`fixtures/wire/*.json` shapes with normalized examples; `*.hex` exact frames;
+`fixtures/previous/` a state folder written by the 0.1.39 release (the
+previous app's prefix replaced by `prev`; `machines.json` written by hand).
