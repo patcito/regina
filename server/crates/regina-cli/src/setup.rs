@@ -59,9 +59,11 @@ pub fn main(args: &[String]) -> i32 {
             1
         }
     };
-    // Double-clicked: the console is this process's alone and closes with it.
+    // The setup exe double-clicked: the console is this process's alone and
+    // closes with it. `__setup` run by an installer (install.ps1, the desktop
+    // app's setup, which runs it hidden) never waits for a key.
     let mut pids = [0u32; 2];
-    if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) } == 1 {
+    if is_setup_exe() && unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) } == 1 {
         println!("Press Enter to close this window.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
