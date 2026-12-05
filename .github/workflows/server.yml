@@ -12,6 +12,7 @@ on:
       - 'scripts/build-mobile-libs.sh'
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
+      - 'scripts/windows/**'
       - '.github/workflows/server.yml'
   push:
     branches: [main]
@@ -25,6 +26,7 @@ on:
       - 'scripts/build-mobile-libs.sh'
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
+      - 'scripts/windows/**'
       - '.github/workflows/server.yml'
 
 jobs:
@@ -119,3 +121,55 @@ jobs:
               *) echo "mobile/crates/$c is not in the clippy list of .github/workflows/server.yml" >&2; exit 1 ;;
             esac
           done
+
+  windows:
+    # The Windows server, cross-built on Linux (scripts/windows/build.sh): no
+    # Windows runner. Clippy for the target, the zip and setup exe with their
+    # DLL closure checked, the release installers with the zip (pwsh runs
+    # install.ps1 up to the Windows binary), and a smoke test of the zip
+    # under a pinned Wine build. Wine is not Windows: see docs/rewrite/PORTING.md.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          workspaces: |
+            server
+      - name: Clippy (x86_64-pc-windows-gnu)
+        run: |
+          . scripts/windows/env.sh
+          cargo clippy --manifest-path server/Cargo.toml --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Cross-build the zip and the setup exe
+        run: scripts/windows/build.sh
+      - name: Release installers with the Windows zip
+        run: |
+          cargo build --manifest-path server/Cargo.toml -p regina --locked
+          scripts/test-release-installers.sh server/target/debug/regina-core dist/windows/regina-core-windows-x86_64.zip
+      - name: Wine (pinned portable build)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wine.tar.xz" https://github.com/Kron4ek/Wine-Builds/releases/download/11.22/wine-11.22-amd64-wow64.tar.xz
+          echo "e2967393d203121195cba94159efe9b575a6fa8fad2815c557036e69285093d8  $RUNNER_TEMP/wine.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wine"
+          tar -xJf "$RUNNER_TEMP/wine.tar.xz" -C "$RUNNER_TEMP/wine" --strip-components=1
+      - name: Smoke test under Wine
+        run: |
+          mkdir -p "$RUNNER_TEMP/regina-win"
+          unzip -q dist/windows/regina-core-windows-x86_64.zip -d "$RUNNER_TEMP/regina-win"
+          WINE="$RUNNER_TEMP/wine/bin/wine" scripts/windows/smoke-wine.sh "$RUNNER_TEMP/regina-win"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regina-core-windows-x86_64
+          path: |
+            dist/windows/regina-core-windows-x86_64.zip
+            dist/windows/regina-core-windows-x86_64-setup.exe
