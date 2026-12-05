@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds all Regina Linux release artifacts locally on vm-ft (core static musl
-# tarball, Exact desktop app tarball, and Arch .pkg.tar.zst packages), uploads them
+# tarball, its install.sh / install.ps1 / regina-core.json, Exact desktop app
+# tarball, and Arch .pkg.tar.zst packages), uploads them
 # to the GitHub Release for <tag>, and optionally triggers the publishing-only
 # GitHub Actions workflow (`release.yml`) to write SHA256SUMS.txt, release
 # notes, and publish the 4 AUR packages.
@@ -165,6 +166,11 @@ else
 fi
 ( cd "$OUT_DIR" && sha256sum regina-exact-linux-x86_64.tar.gz > regina-exact-linux-x86_64.tar.gz.sha256 )
 
+# What the app's "install core" (install.sh, install.ps1) and `rgn update`
+# (regina-core.json) download, written from the core archives above.
+echo "==> Writing install.sh, install.ps1 and regina-core.json"
+"${ROOT}/scripts/release-installers.sh" "$TAG" "$OUT_DIR"
+
 echo "==> Building Arch packages (regina-core, regina-app)"
 core_sha="$(sha256sum "${OUT_DIR}/regina-core-linux-x86_64.tar.gz" | awk '{print $1}')"
 app_sha="$(sha256sum "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz" | awk '{print $1}')"
@@ -214,6 +220,9 @@ if [ "$UPLOAD" = 1 ]; then
   echo "==> Uploading assets to GitHub Release ${TAG}"
   assets=(
     "${OUT_DIR}/regina-core-linux-x86_64.tar.gz"
+    "${OUT_DIR}/install.sh"
+    "${OUT_DIR}/install.ps1"
+    "${OUT_DIR}/regina-core.json"
     "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz"
     "${OUT_DIR}/regina-exact-linux-x86_64.tar.gz.sha256"
     "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"

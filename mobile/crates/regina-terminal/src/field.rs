@@ -310,10 +310,10 @@ mod tests {
         /// After an answer: the reset when this phone applies it, then the
         /// restock command (`setRangeText`), which lands on every phone.
         fn write_back(&mut self, f: &mut Field) {
-            if self.lands {
-                if let Some(r) = f.reset() {
-                    self.native = r;
-                }
+            if self.lands
+                && let Some(r) = f.reset()
+            {
+                self.native = r;
             }
             if let Some(r) = f.restock() {
                 self.native = r;

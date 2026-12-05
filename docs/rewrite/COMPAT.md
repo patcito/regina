@@ -1552,6 +1552,17 @@ processes carrying its terminals' `REGINA_SCOPE` (HUP, TERM, KILL), skipping any
   core. JSON output `{path, was, now, restarted, pid, release?}` or up to date
   `{release, now, updated:false}`; `now` is `rgn <version>`. MUST (the app
   parses `now`) [Q-10 for the release URL].
+- Each release also publishes `regina-core.json` (above), `install.sh` and
+  `install.ps1`, all listed in `SHA256SUMS.txt` and written from the core
+  archives by `scripts/release-installers.sh`. The app's "install core" runs
+  `curl -fsSL $REGINA_RELEASES_URL/latest/download/install.sh | sh` (Windows:
+  `irm …/install.ps1 | iex`); `install.sh` picks `regina-core-<os>-<arch>.tar.gz`,
+  checks it against `SHA256SUMS.txt`, and puts `regina-core` and an `rgn` link
+  in `$REGINA_INSTALL_DIR` (default `~/.local/bin`, no sudo), leaving another
+  program called `rgn` alone. Until there is a Windows build, `install.ps1`
+  fails saying Windows is not supported yet. The app's "a newer core exists"
+  check reads `version` from the same `latest/download/regina-core.json`.
+  SHOULD (names and URLs MUST: the app requests them).
 - Arch packages (`packaging/arch`): `regina-core` installs `/usr/bin/regina-core`
   with `rgn` symlinks and the licenses; no units, completions or man
   page. MUST (names, links).

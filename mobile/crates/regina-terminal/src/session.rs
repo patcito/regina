@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use regina_echo::input::TerminalInput;
+use regina_echo::input::{Overflowed, TerminalInput};
 use regina_echo::{Overlay, PredictContext, Predictor};
 use regina_frame::frame::modes;
 use regina_frame::msg::{self, Button, KeyAction, MouseAction, Msg, SelectUnit};
@@ -414,7 +414,7 @@ impl<L: Link> TerminalSession<L> {
                         self.send(&buffered, false, now);
                     }
                     Ok(_) => {}
-                    Err(()) => self.notice = Some("Input typed while offline was too long and was not sent.".into()),
+                    Err(Overflowed) => self.notice = Some("Input typed while offline was too long and was not sent.".into()),
                 }
                 changed = self.bump();
             }
@@ -568,7 +568,7 @@ impl<L: Link> TerminalSession<L> {
     fn send_backlog(&mut self) -> Result<(), LinkDown> {
         let backlog = match self.input.take_buffer() {
             Ok(b) => b,
-            Err(()) => {
+            Err(Overflowed) => {
                 self.notice = Some("Input typed while offline was too long and was not sent.".into());
                 return Ok(());
             }

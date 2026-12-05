@@ -268,14 +268,12 @@ fn an_old_core_never_predicts() {
 
 #[test]
 fn prediction_is_off_when_the_setting_is_and_underlined_only_when_asked() {
-    let mut off = Settings::default();
-    off.echo_prediction = false;
+    let off = Settings { echo_prediction: false, ..Settings::default() };
     let mut s = TerminalSession::new(80, 24, RecordingLink::new(true), off).unwrap();
     assert!(!s.predictor().is_enabled());
     // Underline setting: off by default (plain predicted text), on draws an underline.
     let run = |underline: bool| {
-        let mut set = Settings::default();
-        set.echo_prediction_underline = underline;
+        let set = Settings { echo_prediction_underline: underline, ..Settings::default() };
         let mut s = TerminalSession::new(80, 24, RecordingLink::new(true), set).unwrap();
         let now = Instant::now();
         data(&mut s, b"$ ", now);

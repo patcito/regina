@@ -37,7 +37,7 @@ pub fn state_detail(state: &str, why: &str) -> String {
         "needs_update" => "Its rgn is too old: add the machine again to copy a new one".into(),
         "unreachable" if !why.is_empty() => format!("Unreachable: {why}"),
         "unreachable" => "Unreachable".into(),
-        other if other.is_empty() => String::new(),
+        "" => String::new(),
         other => other.replace('_', " "),
     }
 }

@@ -2440,7 +2440,7 @@ impl AppCore {
     pub fn tab_picture(&self, key_text: &str) -> Option<OverviewTab> {
         let key = TerminalKey::decode(key_text)?;
         for space in self.spaces(&key.host) {
-            for tab in space.tabs.iter().filter(|t| t.terminals.iter().any(|k| k == key_text)) {
+            if let Some(tab) = space.tabs.iter().find(|t| t.terminals.iter().any(|k| k == key_text)) {
                 return Some(OverviewTab {
                     id: tab.id.clone(),
                     key: tab.key.clone(),
@@ -3476,7 +3476,7 @@ mod tests {
         assert!(first.tabs.len() > 2, "{first:?}");
         let second = first.tabs[1].id.clone();
         let second_key = first.tabs[1].key.clone();
-        a.set_settled(&[second.clone()]);
+        a.set_settled(std::slice::from_ref(&second));
         // Out of the Tab Next/Previous walk of the others: the first tab's next
         // is the third, the third's previous is the first, and the last tab's
         // next wraps to the first.

@@ -363,10 +363,11 @@ pub fn check(home: &Path, only: Option<&Path>) -> Vec<String> {
                 }
             }
             Ok(_) if name == "settings.json" => {}
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Err(e) => problems.push(format!("{}: {e}", path.display())),
-                                Ok(_) => {}
-            },
+            Ok(text) => {
+                if let Err(e) = serde_json::from_str::<Value>(&text) {
+                    problems.push(format!("{}: {e}", path.display()));
+                }
+            }
         }
     };
     match only {
@@ -450,7 +451,7 @@ mod tests {
         let window = {
             let hub = hub.clone();
             std::thread::spawn(move || loop {
-                for c in hub.take() {
+                if let Some(c) = hub.take().into_iter().next() {
                     hub.ack(c.seq, json!({"ok": true, "ran": c.name, "arg": c.args}));
                     return;
                 }
