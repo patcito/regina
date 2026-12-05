@@ -106,7 +106,7 @@ pub const INDEX: &[SettingEntry] = &[
     e("reconnect", "Reconnect Automatically", "general", "General", "connection resume network"),
     e("confirm-close", "Confirm Before Closing", "general", "General", "close session ask"),
     e("sounds", "Attention Sounds", "general", "General", "sound audio chime blocked done mp3 bell file"),
-    e("core", "This Computer's Core", "general", "General", "herdr-core install update start rgn local daemon"),
+    e("core", "This Computer's Core", "general", "General", "regina-core install update start rgn local daemon"),
     e("updates", "Updates", "general", "General", "release version available aur new"),
     e("machines", "Machines", "machines", "Machines", "ssh add remote rgn host reach"),
     e("hosts", "Remote Hosts", "hosts", "Remote Hosts", "servers pair connect machines qr manual"),

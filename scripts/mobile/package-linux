@@ -204,7 +204,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
 # The size the window had last time: window.json in the app's folder (the app writes it a moment
 # after a resize). Exact's hosts take a size and no place, and a Wayland client cannot place itself.
 if [ -z "${EXACT_SIZE:-}" ]; then
-  appdir=${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/herdr-app}
+  appdir=${REGINA_APP_HOME:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/regina-app}
   if [ -r "$appdir/window.json" ]; then
     kept=$(tr -d ' \n\r\t' <"$appdir/window.json" | sed -n 's/.*"bounds":\[[^,]*,[^,]*,\([0-9][0-9]*\)\(\.[0-9]*\)\{0,1\},\([0-9][0-9]*\)\(\.[0-9]*\)\{0,1\}\].*/\1x\3/p')
     [ -z "$kept" ] || export EXACT_SIZE=$kept
@@ -246,7 +246,7 @@ cat >"$pkg/share/applications/$APP_ID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Regina
-Comment=Terminal for herdr-core hosts
+Comment=Terminal for regina-core hosts
 Exec=regina %u
 Icon=$APP_ID
 Terminal=false
@@ -356,7 +356,7 @@ cat >"$stage/PKGBUILD.in" <<'EOF'
 pkgname=regina-exact-bin
 pkgver=@SHA8@
 pkgrel=1
-pkgdesc="Regina terminal host (Exact Linux build, for herdr-core hosts)"
+pkgdesc="Regina terminal host (Exact Linux build, for regina-core hosts)"
 arch=('x86_64')
 url="https://github.com/patcito/regina"
 license=('Apache-2.0')
@@ -397,8 +397,8 @@ Regina $sha8 — the Exact Linux host of the Regina terminal
 ========================================================
 
 This tarball is one app: bin/regina-linux, the terminal Exact built for Linux,
-with bin/regina, a launcher that runs it. It talks to a herdr-core host (rgn
-or herdr-core) running on a machine you own; on its own it shows the app and
+with bin/regina, a launcher that runs it. It talks to a regina-core host (rgn
+or regina-core) running on a machine you own; on its own it shows the app and
 its Connect screen.
 
 Install it, or run it in place
@@ -424,7 +424,7 @@ Requirements
 
 Connecting to a host
 --------------------
-Run "rgn pair" (or "herdr-core pair") on the machine with the sessions. It
+Run "rgn pair" (or "regina-core pair") on the machine with the sessions. It
 prints a QR code and a regina://pair?... link: paste that link into the app's
 Connect to Remote Host field, confirm, and the session list appears. The
 manual form (address, port, name, token, fingerprint) does the same by hand.
@@ -446,7 +446,7 @@ Command line
 bin/regina-app drives a running window: regina-app ls, regina-app do space.new
 --name api, regina-app commands, regina-app status, regina-app check, and
 regina-app --skill (the agent skill). It talks to the window over
-\$HERDR_APP_HOME/herdr-app.sock, as herdr-app did.
+\$REGINA_APP_HOME/regina-app.sock, as the earlier desktop app did.
 
 Arch Linux
 ----------

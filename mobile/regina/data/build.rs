@@ -18,7 +18,7 @@ fn main() {
     contract::build_module_rust(std::path::Path::new("../app.contract")).expect("module bindings");
 
     println!("cargo:rerun-if-env-changed=REGINA_APP_VERSION");
-    let manifest = std::path::Path::new("../../../core/crates/herdr-core/Cargo.toml");
+    let manifest = std::path::Path::new("../../../server/Cargo.toml");
     println!("cargo:rerun-if-changed={}", manifest.display());
     let version = std::env::var("REGINA_APP_VERSION")
         .ok()

@@ -456,7 +456,7 @@ pub(crate) async fn dial_local(path: &str, client: &str, timeout: Duration) -> R
 // --- A core over ssh -------------------------------------------------------
 
 /// What a remote line says when the core is not installed there.
-const NOT_HERE: &str = "herdr-core is not installed here";
+const NOT_HERE: &str = "regina-core is not installed here";
 
 /// A session name the core can use: one path-free word (`[A-Za-z0-9._-]+`,
 /// never `.` or `..`, which name its own folders).
@@ -467,7 +467,7 @@ fn session_ok(session: &str) -> bool {
         && session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The shell line that runs there: `herdr-core connect`, found on PATH, else in
+/// The shell line that runs there: `regina-core connect`, found on PATH, else in
 /// `~/.local/bin`. Copied word for word from the old core's `pipe()`: a line
 /// this client sends must mean there exactly what the core's own line means.
 fn remote_line(session: Option<&str>) -> Result<String, Error> {
@@ -476,12 +476,12 @@ fn remote_line(session: Option<&str>) -> Result<String, Error> {
             if !session_ok(session) {
                 return Err(Error::new(ErrorKind::Incompatible, format!("bad session name {session:?}")));
             }
-            format!("HC_SESSION={session} ")
+            format!("REGINA_SESSION={session} ")
         }
         None => String::new(),
     };
     Ok(format!(
-        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {env}exec \"$p\" connect'"
+        "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {env}exec \"$p\" connect'"
     ))
 }
 
@@ -540,7 +540,7 @@ fn windows_words(target: &str) -> Result<Vec<String>, Error> {
     Ok(words)
 }
 
-/// The program and arguments that put `herdr-core connect`'s stdio on our end:
+/// The program and arguments that put `regina-core connect`'s stdio on our end:
 /// either ssh to a target, or a `via` command line that runs the line itself.
 /// Pure, so what goes to the OS can be checked without an OS.
 pub(crate) fn ssh_argv(route: &SshRoute) -> Result<(String, Vec<String>), Error> {
@@ -595,7 +595,7 @@ fn ssh_failure(route: &SshRoute, exit_code: Option<i32>, stderr: &str) -> Error 
     let lower = stderr.to_ascii_lowercase();
     // The remote line says so itself, and exits 127 like a missing command.
     if stderr.contains(NOT_HERE) || exit_code == Some(127) {
-        return Error::new(ErrorKind::Rpc("hc_missing".into()), format!("herdr-core is not installed on {target}"));
+        return Error::new(ErrorKind::Rpc("core_missing".into()), format!("regina-core is not installed on {target}"));
     }
     // A host key nobody has accepted yet: only a person at a terminal can.
     if stderr.contains("Host key verification failed") || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
@@ -1054,11 +1054,11 @@ mod tests {
     fn the_remote_line_is_the_old_cores_own_words() {
         assert_eq!(
             remote_line(None).unwrap(),
-            "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || { echo \"herdr-core is not installed here\" >&2; exit 127; }; exec \"$p\" connect'"
+            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; exec \"$p\" connect'"
         );
         assert_eq!(
             remote_line(Some("work")).unwrap(),
-            "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || { echo \"herdr-core is not installed here\" >&2; exit 127; }; HC_SESSION=work exec \"$p\" connect'"
+            "sh -c 'p=$(command -v regina-core) || p=$HOME/.local/bin/regina-core; [ -x \"$p\" ] || { echo \"regina-core is not installed here\" >&2; exit 127; }; REGINA_SESSION=work exec \"$p\" connect'"
         );
         // No session and an empty one are the same thing.
         assert_eq!(remote_line(Some("")).unwrap(), remote_line(None).unwrap());
@@ -1085,8 +1085,8 @@ mod tests {
         let r = SshRoute { target: "box".into(), session: Some("work".into()), ..SshRoute::default() };
         let (_, args) = ssh_argv(&r).unwrap();
         let line = args.last().unwrap();
-        assert!(line.contains("; HC_SESSION=work exec \"$p\" connect'"), "{line}");
-        assert!(!remote_line(None).unwrap().contains("HC_SESSION"));
+        assert!(line.contains("; REGINA_SESSION=work exec \"$p\" connect'"), "{line}");
+        assert!(!remote_line(None).unwrap().contains("REGINA_SESSION"));
     }
 
     /// An ssh target is one argument: never an option, never two words.
@@ -1159,12 +1159,12 @@ mod tests {
     #[test]
     fn ssh_failures_are_classified_from_what_ssh_says() {
         let r = route("can@rohan");
-        let e = ssh_failure(&r, Some(1), &format!("sh: herdr-core: not found\n{NOT_HERE}\n"));
-        assert_eq!(e.kind, ErrorKind::Rpc("hc_missing".into()));
-        assert_eq!(e.message, "herdr-core is not installed on can@rohan");
+        let e = ssh_failure(&r, Some(1), &format!("sh: regina-core: not found\n{NOT_HERE}\n"));
+        assert_eq!(e.kind, ErrorKind::Rpc("core_missing".into()));
+        assert_eq!(e.message, "regina-core is not installed on can@rohan");
         assert_eq!(
             ssh_failure(&r, Some(127), "").kind,
-            ErrorKind::Rpc("hc_missing".into()),
+            ErrorKind::Rpc("core_missing".into()),
             "the exit code says it too"
         );
 
@@ -1419,7 +1419,7 @@ mod tests {
                 .await
                 .err()
                 .expect("nothing to connect to");
-        assert_eq!(e.kind, ErrorKind::Rpc("hc_missing".into()));
-        assert_eq!(e.message, "herdr-core is not installed on can@rohan");
+        assert_eq!(e.kind, ErrorKind::Rpc("core_missing".into()));
+        assert_eq!(e.message, "regina-core is not installed on can@rohan");
     }
 }

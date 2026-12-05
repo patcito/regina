@@ -452,9 +452,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_table_agrees_with_herdr_cores_key_values() {
-        // core/crates/herdr-core/src/keys.rs names these values and checks them
-        // against Ghostty; the order here must land on the same numbers.
+    fn the_table_agrees_with_regina_cores_key_values() {
+        // The Ghostty key enum (shared/vendor/ghostty include/ghostty/vt/key.h) names these values
+        // and the order here must land on the same numbers.
         for (code, v) in [
             ("Backquote", 1),
             ("Backslash", 2),

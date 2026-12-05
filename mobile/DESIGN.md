@@ -49,7 +49,7 @@ logo.
 
 ## Hierarchy the screens show
 
-A paired **host** (a machine running herdr-core) holds **workspaces** (a
+A paired **host** (a machine running regina-core) holds **workspaces** (a
 project directory), which hold **sessions** (a terminal, often running an
 agent or a tool). Home lists them in that order; the switcher pages through
 them.
@@ -109,7 +109,7 @@ A content-height sheet over the dimmed home screen, rounded top corners:
 - a full-width filled blue pill button with a QR glyph, "Pair via QR Code",
   which opens the camera scanner.
 
-Pairing data: the QR code carries the herdr-core QUIC address, the pinned
+Pairing data: the QR code carries the regina-core QUIC address, the pinned
 Ed25519 certificate fingerprint and the `quic_auth_token`. The token is kept
 in the platform keychain/keystore, never in plain app storage.
 
@@ -215,7 +215,7 @@ new session or returns to the list.
 ## 6. Desktop keys, command palette and files (desktop host only)
 
 A desktop window (the `desktop` derive) has a hardware keyboard and keeps two files in the folder the
-earlier desktop app used: `$HERDR_APP_HOME`, else `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`.
+earlier desktop app used: `$REGINA_APP_HOME`, else `$XDG_CONFIG_HOME/regina-app`, else `~/.config/regina-app`.
 An earlier install's files keep working, and a hand edit is followed within a second.
 
 - **keys.json** is the old app's keymap, same format and same defaults (0.1.27: `ctrl-shift-p` palette,

@@ -1,4 +1,4 @@
-//! A real herdr-core for the integration tests: built from core/ (or named by
+//! A real regina-core for the integration tests: built from core/ (or named by
 //! REGINA_CORE_BIN), started with scratch XDG directories, a QUIC and a
 //! TLS-over-TCP listener on loopback, stopped when dropped.
 
@@ -17,10 +17,10 @@ pub fn core_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("REGINA_CORE_BIN") {
         return PathBuf::from(bin);
     }
-    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/debug/herdr-core");
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/target/debug/regina-core");
     assert!(
         bin.exists(),
-        "no herdr-core at {}: build it (cd core && cargo build -p herdr-core) or set REGINA_CORE_BIN",
+        "no regina-core at {}: build it (cargo build --manifest-path server/Cargo.toml -p regina) or set REGINA_CORE_BIN",
         bin.display()
     );
     bin
@@ -61,13 +61,13 @@ impl Core {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("rgc-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["state", "config/herdr-core", "run"] {
+        for d in ["state", "config/regina-core", "run"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for d in ["", "state", "config", "config/herdr-core", "run"] {
+            for d in ["", "state", "config", "config/regina-core", "run"] {
                 std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
@@ -75,7 +75,7 @@ impl Core {
         let config = format!(
             "quic_listen = \"127.0.0.1:{quic}\"\ntcp_listen = \"127.0.0.1:{tcp}\"\nquic_auth_token = \"{TOKEN}\"\n{extra}"
         );
-        let path = root.join("config/herdr-core/config.toml");
+        let path = root.join("config/regina-core/config.toml");
         std::fs::write(&path, config).unwrap();
         #[cfg(unix)]
         {
@@ -94,8 +94,8 @@ impl Core {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("HC_SESSION", &self.session)
-            .env_remove("HC_SOCKET")
+            .env("REGINA_SESSION", &self.session)
+            .env_remove("REGINA_SOCKET")
             .output()
             .unwrap()
     }

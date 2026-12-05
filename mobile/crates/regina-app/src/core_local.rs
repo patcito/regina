@@ -1,4 +1,4 @@
-//! Finding herdr-core (`rgn`, `hc` up to 0.1.26) on this machine, starting it
+//! Finding regina-core (`rgn`) on this machine, starting it
 //! and updating it. The app carries no core of its own: it runs the one people
 //! installed, or the core's own release.
 //!
@@ -6,67 +6,62 @@
 //! caller passes, the person's login shell's PATH (a launcher does not inherit
 //! it), then the usual install places, with the Arch `regina-core` package's
 //! `/usr/bin` first on Linux. A candidate counts only if `--version` says
-//! `hc -` or `rgn -` and a release: some window managers ship an unrelated
-//! `hc` and another program may be called `rgn`.
+//! `rgn ` and a release: another program may be called `rgn`.
 //!
 //! Nothing here reads the person's settings: `home` and the PATH arrive as
 //! arguments, so the tests decide both. The only environment lookups are the
-//! installers' (`HERDR_RELEASES_URL`, `HC_INSTALL_DIR`) and the tests'
-//! `HERDR_CORE_DIRS`, which replaces every place when it is set.
+//! installers' (`REGINA_RELEASES_URL`, `REGINA_INSTALL_DIR`) and the tests'
+//! `REGINA_CORE_DIRS`, which replaces every place when it is set.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The core's command line, as people type it (herdr-core has its own,
-/// `herdr_core::CLI`).
+/// The core's command line, as people type it (regina-core has its own,
+/// `regina_core::CLI`).
 pub const CLI: &str = "rgn";
 
-/// The command line's name up to 0.1.26: cores from then answer to it, and
-/// mods and scripts still call it.
-pub const LEGACY_CLI: &str = "hc";
-
-/// Where the core's releases live, unless `HERDR_RELEASES_URL` says otherwise.
-pub const RELEASES_URL: &str = "https://releases.herdr.dev";
+/// Where the core's releases live, unless `REGINA_RELEASES_URL` says otherwise.
+pub const RELEASES_URL: &str = "https://github.com/patcito/regina/releases";
 
 /// A core found on this machine: where it is, and the release it runs
-/// (`hc 0.1.26` is `0.1.26`).
+/// (`rgn 0.1.26` is `0.1.26`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub bin: PathBuf,
     pub version: String,
 }
 
-/// The release in a core's `--version` line, whichever name printed it
-/// (`hc 0.1.26`, `rgn 0.1.27`): `0.1.26`. None when it is not a core's.
+/// The release in a core's `--version` line
+/// (`rgn 0.1.27`): `0.1.26`. None when it is not a core's.
 pub fn release(version: &str) -> Option<&str> {
     let version = version.trim();
-    let rest = [CLI, LEGACY_CLI].iter().find_map(|name| version.strip_prefix(name)?.strip_prefix(' '))?;
+    let rest = version.strip_prefix(CLI)?.strip_prefix(' ')?;
     rest.starts_with(|c: char| c.is_ascii_digit()).then_some(rest)
 }
 
 /// A version as the core or a person gave it, without the name in front:
-/// `hc 0.1.26` and `rgn 0.1.26` are `0.1.26`, anything else stays as it is.
+/// `rgn 0.1.26` is `0.1.26`, anything else stays as it is.
 pub fn bare_version(version: &str) -> &str {
     release(version).unwrap_or(version.trim())
 }
 
-/// `hc X.Y.Z` (`rgn X.Y.Z` run as `rgn`) if this binary is herdr-core and runs.
+/// `rgn X.Y.Z` if this binary is regina-core and runs.
 pub fn version(bin: &Path) -> Option<String> {
     let out = Command::new(bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && release(&text).is_some()).then_some(text)
 }
 
-/// The first herdr-core found, or None. `configured` is the `core` setting
+/// The first regina-core found, or None. `configured` is the `core` setting
 /// (a path, `~/` allowed), `env_path` the PATH to search.
 pub fn find(configured: Option<&str>, home: &Path, env_path: &std::ffi::OsStr) -> Option<PathBuf> {
     let pick = |candidates: Vec<PathBuf>| candidates.into_iter().filter(|c| c.is_file()).find(|c| version(c).is_some());
     if let Some(found) = pick(configured.map(|c| vec![expand(c, home)]).unwrap_or_default()) {
         return Some(found);
     }
-    // Tests: HERDR_CORE_DIRS replaces every place Herdr would look.
-    if let Some(dirs) = std::env::var_os("HERDR_CORE_DIRS") {
+    // Tests: REGINA_CORE_DIRS replaces every place Regina would look.
+    if let Some(dirs) = std::env::var_os("REGINA_CORE_DIRS") {
         return pick(std::env::split_paths(&dirs).flat_map(|d| names(&d)).collect());
     }
     // The quick places first, the login shell (slow) only if they have none.
@@ -74,7 +69,7 @@ pub fn find(configured: Option<&str>, home: &Path, env_path: &std::ffi::OsStr) -
     pick(quick).or_else(|| pick(dirs_on(&login_shell_path()?).flat_map(|d| names(&d)).collect()))
 }
 
-/// The first herdr-core found on the real PATH, with the release it runs.
+/// The first regina-core found on the real PATH, with the release it runs.
 pub fn locate(configured: Option<&str>, home: &Path) -> Option<Found> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let bin = find(configured, home, &path)?;
@@ -116,25 +111,25 @@ fn expand(p: &str, home: &Path) -> PathBuf {
     }
 }
 
-fn names(dir: &Path) -> [PathBuf; 3] {
+fn names(dir: &Path) -> [PathBuf; 2] {
     let exe = std::env::consts::EXE_SUFFIX;
-    [dir.join(format!("herdr-core{exe}")), dir.join(format!("{CLI}{exe}")), dir.join(format!("{LEGACY_CLI}{exe}"))]
+    [dir.join(format!("regina-core{exe}")), dir.join(format!("{CLI}{exe}"))]
 }
 
 fn dirs_on(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     std::env::split_paths(path)
 }
 
-/// Where herdr-core gets installed: its own installer and Regina 1.x's
+/// Where regina-core gets installed: its own installer and Regina 1.x's
 /// (~/.local/bin), the Arch package's /usr/bin, Homebrew, mise, Nix, cargo.
 fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Local"));
-        return vec![local.join("Programs/herdr-core"), home.join(".cargo/bin")];
+        return vec![local.join("Programs/regina-core"), home.join(".cargo/bin")];
     }
     let mut dirs = Vec::new();
     if cfg!(target_os = "linux") {
-        // The Arch regina-core package installs /usr/bin/herdr-core.
+        // The Arch regina-core package installs /usr/bin/regina-core.
         dirs.push(PathBuf::from("/usr/bin"));
         dirs.push(PathBuf::from("/opt/regina/bin"));
     }
@@ -148,9 +143,9 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
         home.join(".cargo/bin"),
     ]);
     if cfg!(target_os = "macos") {
-        dirs.push(home.join(".local/share/herdr-core/current/Contents/MacOS"));
-        // Older installers placed the bundle directly in herdr-core.
-        dirs.push(home.join(".local/share/herdr-core/Herdr Core.app/Contents/MacOS"));
+        dirs.push(home.join(".local/share/regina-core/current/Contents/MacOS"));
+        // Older installers placed the bundle directly in regina-core.
+        dirs.push(home.join(".local/share/regina-core/Regina Core.app/Contents/MacOS"));
     }
     dirs
 }
@@ -163,7 +158,7 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let mut child = Command::new(shell)
-        .args(["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""])
+        .args(["-lc", "printf 'regina-path[%s]regina-path' \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -189,8 +184,8 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
 /// shell that doesn't speak sh (nushell) answers an error, nothing, or `$PATH`
 /// literally.
 fn login_path_answer(out: &str) -> Option<std::ffi::OsString> {
-    let (_, rest) = out.split_once("herdr-path[")?;
-    let (path, _) = rest.rsplit_once("]herdr-path")?;
+    let (_, rest) = out.split_once("regina-path[")?;
+    let (path, _) = rest.rsplit_once("]regina-path")?;
     (!path.is_empty() && path != "$PATH").then(|| path.into())
 }
 
@@ -199,10 +194,10 @@ fn login_path_answer(out: &str) -> Option<std::ffi::OsString> {
 pub fn installer_command(releases: &str, windows: bool) -> (String, Vec<String>) {
     let releases = releases.trim_end_matches('/');
     if windows {
-        let script = format!("irm {releases}/core/install.ps1 | iex");
+        let script = format!("irm {releases}/latest/download/install.ps1 | iex");
         ("powershell".into(), vec!["-NoProfile".into(), "-Command".into(), script])
     } else {
-        let script = format!("curl -fsSL {releases}/core/install.sh | sh");
+        let script = format!("curl -fsSL {releases}/latest/download/install.sh | sh");
         ("sh".into(), vec!["-c".into(), script])
     }
 }
@@ -212,13 +207,13 @@ fn install_dir(home: &Path) -> PathBuf {
     if cfg!(windows) { usual_dirs(home).remove(0) } else { home.join(".local/bin") }
 }
 
-/// The core's releases base, as `HERDR_RELEASES_URL` gives it.
+/// The core's releases base, as `REGINA_RELEASES_URL` gives it.
 fn releases_url() -> String {
-    std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| RELEASES_URL.into())
+    std::env::var("REGINA_RELEASES_URL").unwrap_or_else(|_| RELEASES_URL.into())
 }
 
 /// Installs the core's latest release with its own installer (into
-/// ~/.local/bin, or `HC_INSTALL_DIR`), then checks it runs. Err: what went
+/// ~/.local/bin, or `REGINA_INSTALL_DIR`), then checks it runs. Err: what went
 /// wrong.
 pub fn install(home: &Path) -> Result<PathBuf, String> {
     let (program, args) = installer_command(&releases_url(), cfg!(windows));
@@ -231,14 +226,14 @@ pub fn install(home: &Path) -> Result<PathBuf, String> {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() { "the installer failed".into() } else { err });
     }
-    let dir = std::env::var_os("HC_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| install_dir(home));
-    let bin = dir.join(format!("herdr-core{}", std::env::consts::EXE_SUFFIX));
-    version(&bin).map(|_| bin).ok_or_else(|| "installed, but herdr-core doesn't run".into())
+    let dir = std::env::var_os("REGINA_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| install_dir(home));
+    let bin = dir.join(format!("regina-core{}", std::env::consts::EXE_SUFFIX));
+    version(&bin).map(|_| bin).ok_or_else(|| "installed, but regina-core doesn't run".into())
 }
 
 /// Updates the core at `bin` to its latest release (`rgn update`: same
 /// generation only, terminals kept). Ok: the version it runs now. Err: what it
-/// said, for example "belongs to Homebrew (brew upgrade herdr-core)".
+/// said, for example "belongs to Homebrew (brew upgrade regina-core)".
 pub fn update(bin: &Path) -> Result<String, String> {
     update_to(bin, None)
 }
@@ -251,7 +246,7 @@ pub fn update_to(bin: &Path, at_least: Option<&str>) -> Result<String, String> {
     if let Some(v) = at_least {
         cmd.args(["--version", v]);
     }
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("cannot run hc update: {e}"))?;
+    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("cannot run rgn update: {e}"))?;
     update_outcome(out.status.success(), &out.stdout, &out.stderr)
 }
 
@@ -283,7 +278,7 @@ mod tests {
             ":/usr/bin:",
             ":",
         ] {
-            let framed = format!("Welcome!\nherdr-path[{path}]herdr-path\nbye\n");
+            let framed = format!("Welcome!\nregina-path[{path}]regina-path\nbye\n");
             assert_eq!(login_path_answer(&framed).as_deref(), Some(std::ffi::OsStr::new(path)), "{path:?}");
         }
         // What nushell answers, a shell that printed nothing, and an unexpanded PATH.
@@ -291,22 +286,22 @@ mod tests {
             "Error: nu::parser::missing_flag_param",
             "",
             "/usr/bin:/bin",
-            "herdr-path[]herdr-path",
-            "herdr-path[$PATH]herdr-path",
+            "regina-path[]regina-path",
+            "regina-path[$PATH]regina-path",
         ] {
             assert_eq!(login_path_answer(garbage), None, "{garbage:?}");
         }
     }
 
     #[test]
-    fn a_core_answers_to_either_name_and_another_program_does_not_count() {
-        assert_eq!(release("hc 0.1.26"), Some("0.1.26"));
+    fn a_core_answers_to_its_name_and_another_program_does_not_count() {
+        assert_eq!(release("rgn 0.1.26"), Some("0.1.26"));
         assert_eq!(release("rgn 0.1.27-dev\n"), Some("0.1.27-dev"));
         assert_eq!(release("rgn version 1.7.4"), None, "another program called rgn");
         assert_eq!(release("rc version 1.7.4"), None, "the rc shell");
         assert_eq!(release("herbstclient 0.9.5"), None);
         assert_eq!(bare_version("rgn 0.1.27"), "0.1.27");
-        assert_eq!(bare_version("hc 0.1.26"), "0.1.26");
+        assert_eq!(bare_version("rgn 0.1.26"), "0.1.26");
         assert_eq!(bare_version("0.1.26"), "0.1.26");
     }
 
@@ -314,10 +309,10 @@ mod tests {
     fn the_installer_is_the_cores_own_script() {
         let (program, args) = installer_command("https://releases.example", false);
         assert_eq!(program, "sh");
-        assert_eq!(args, ["-c", "curl -fsSL https://releases.example/core/install.sh | sh"]);
+        assert_eq!(args, ["-c", "curl -fsSL https://releases.example/latest/download/install.sh | sh"]);
         let (program, args) = installer_command("https://releases.example", true);
         assert_eq!(program, "powershell");
-        assert_eq!(args, ["-NoProfile", "-Command", "irm https://releases.example/core/install.ps1 | iex"]);
+        assert_eq!(args, ["-NoProfile", "-Command", "irm https://releases.example/latest/download/install.ps1 | iex"]);
     }
 
     #[cfg(target_os = "linux")]
@@ -325,7 +320,7 @@ mod tests {
     fn linux_looks_in_usr_bin_first() {
         let dirs = usual_dirs(Path::new("/home/test"));
         assert_eq!(dirs[..2], [PathBuf::from("/usr/bin"), PathBuf::from("/opt/regina/bin")]);
-        assert_eq!(names(&dirs[0])[0], PathBuf::from("/usr/bin/herdr-core"));
+        assert_eq!(names(&dirs[0])[0], PathBuf::from("/usr/bin/regina-core"));
     }
 
     /// A temp root for one test, empty at the start.
@@ -348,13 +343,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_a_binary_that_says_hc_or_rgn_counts() {
-        let root = temp_root("says-hc");
-        // A window manager's `hc` prints its own name and version: not a core.
-        assert_eq!(version(&script(&root, "hc", "#!/bin/sh\necho hc version 4.2\n")), None);
+    fn only_a_binary_that_says_rgn_counts() {
+        let root = temp_root("says-rgn");
+        // Another program called `rgn` prints its own name and version: not a core.
+        assert_eq!(version(&script(&root, "other", "#!/bin/sh\necho rgn version 4.2\n")), None);
         // A core that exits nonzero does not count either.
         assert_eq!(version(&script(&root, "rgn", "#!/bin/sh\necho rgn 0.1.32\nexit 1\n")), None);
-        let core = script(&root, "herdr-core", "#!/bin/sh\necho 'rgn 0.1.32'\n");
+        let core = script(&root, "regina-core", "#!/bin/sh\necho 'rgn 0.1.32'\n");
         assert_eq!(version(&core).as_deref(), Some("rgn 0.1.32"));
         assert_eq!(find(Some(core.to_str().unwrap()), &root, std::ffi::OsStr::new("")), Some(core));
     }
@@ -366,22 +361,22 @@ mod tests {
         let home = root.join("home");
         let bins = home.join(".local/bin");
         std::fs::create_dir_all(&bins).unwrap();
-        let installed = script(&bins, "herdr-core", "#!/bin/sh\necho 'hc 0.1.26'\n");
+        let installed = script(&bins, "regina-core", "#!/bin/sh\necho 'rgn 0.1.26'\n");
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
-        // A window manager's `hc`, earlier on PATH: a file, but not a core.
-        script(&other, "hc", "#!/bin/sh\necho hc version 4.2\n");
+        // Another program called `rgn`, earlier on PATH: a file, but not a core.
+        script(&other, "rgn", "#!/bin/sh\necho rgn version 4.2\n");
         let local = root.join("local");
         std::fs::create_dir_all(&local).unwrap();
-        let chosen = script(&local, "herdr-core", "#!/bin/sh\necho 'rgn 0.1.32'\n");
+        let chosen = script(&local, "regina-core", "#!/bin/sh\necho 'rgn 0.1.32'\n");
         let custom = home.join(".local/share/core");
         std::fs::create_dir_all(&custom).unwrap();
-        let mine = script(&custom, "herdr-core", "#!/bin/sh\necho 'rgn 0.1.30'\n");
+        let mine = script(&custom, "regina-core", "#!/bin/sh\necho 'rgn 0.1.30'\n");
 
         // The settings' core wins over every other place, `~/` is the home passed in.
         let path = std::env::join_paths([&other, &local]).unwrap();
         assert_eq!(find(Some(mine.to_str().unwrap()), &home, &path), Some(mine.clone()));
-        assert_eq!(find(Some("~/.local/share/core/herdr-core"), &home, &path), Some(mine.clone()));
+        assert_eq!(find(Some("~/.local/share/core/regina-core"), &home, &path), Some(mine.clone()));
         // A candidate that is not a core is skipped, then PATH wins over the usual places.
         let path = std::env::join_paths([&other, &local, &bins]).unwrap();
         assert_eq!(find(None, &home, &path), Some(chosen.clone()));
@@ -398,9 +393,9 @@ mod tests {
             update_outcome(
                 false,
                 b"",
-                br#"{"error":{"message":"belongs to Homebrew","hint":"brew upgrade herdr-core"}}"#
+                br#"{"error":{"message":"belongs to Homebrew","hint":"brew upgrade regina-core"}}"#
             ),
-            Err("belongs to Homebrew (brew upgrade herdr-core)".into())
+            Err("belongs to Homebrew (brew upgrade regina-core)".into())
         );
         assert_eq!(update_outcome(false, b"", br#"{"error":{"message":"no network"}}"#), Err("no network".into()));
         assert_eq!(update_outcome(false, b"", b"  boom\n"), Err("boom".into()));

@@ -47,7 +47,7 @@ impl std::fmt::Display for BackendError {
 /// What the core says about itself once connected (its `hello`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ServerInfo {
-    /// `rgn 0.1.26` or `hc 0.1.19`: the version line as sent.
+    /// `rgn 0.1.26`: the version line as sent.
     pub version: String,
     /// The hello's feature list (`regina_echo`, ...).
     pub features: Vec<String>,
@@ -248,7 +248,7 @@ pub trait Backend {
     fn screen(&self, key: &TerminalKey) -> Option<Screen>;
     /// Advances to `now_ms` and drains what happened since the last call.
     fn poll(&mut self, now_ms: f64) -> Vec<BackendEvent>;
-    /// The host's spaces and tabs (its `herdr-app` document), with our edits on it;
+    /// The host's spaces and tabs (its `regina-app` document), with our edits on it;
     /// `None` for a backend that has none.
     fn layout(&self, _host: &str) -> Option<LayoutState> {
         None

@@ -18,7 +18,7 @@ const SESSION: &str = "zero";
 
 fn core_bin() -> PathBuf {
     std::env::var_os("REGINA_CORE_BIN").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/debug/herdr-core")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../server/target/debug/regina-core")
     })
 }
 
@@ -31,10 +31,10 @@ impl Scratch {
         let root = std::env::temp_dir().join(format!("rgd-zero-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         use std::os::unix::fs::PermissionsExt;
-        for d in ["home", "state", "config/herdr-core", "run", "bin"] {
+        for d in ["home", "state", "config/regina-core", "run", "bin"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for d in ["", "home", "state", "config", "config/herdr-core", "run"] {
+        for d in ["", "home", "state", "config", "config/regina-core", "run"] {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         Scratch { root }
@@ -46,8 +46,8 @@ impl Scratch {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("HC_SESSION", SESSION)
-            .env_remove("HC_SOCKET");
+            .env("REGINA_SESSION", SESSION)
+            .env_remove("REGINA_SOCKET");
         cmd
     }
 
@@ -142,9 +142,9 @@ impl App {
 fn a_first_launch_shows_this_computer_and_the_old_ssh_machine_online_with_no_config() {
     let scratch = Scratch::new();
     // The core: NO quic_listen, NO tcp_listen, NO token. Its socket only.
-    std::fs::write(scratch.root.join("config/herdr-core/config.toml"), "").unwrap();
+    std::fs::write(scratch.root.join("config/regina-core/config.toml"), "").unwrap();
     scratch.run(&["server", "start"]);
-    let socket = scratch.root.join("run/herdr-core").join(format!("{SESSION}.sock"));
+    let socket = scratch.root.join("run/regina-core").join(format!("{SESSION}.sock"));
     assert!(socket.exists(), "the core's socket is at {}", socket.display());
     let status = scratch.run(&["server", "status"]);
     assert!(status["quic_cert_sha256"].is_null(), "no direct listener: {status}");
@@ -153,14 +153,14 @@ fn a_first_launch_shows_this_computer_and_the_old_ssh_machine_online_with_no_con
     // the running core), and a machines.json with one machine reached over
     // ssh. The machine's "ssh" is a command that runs the remote line in a
     // shell with this scratch core's folders, as sshd's shell would.
-    let state = scratch.root.join("state/herdr-core").join(SESSION);
+    let state = scratch.root.join("state/regina-core").join(SESSION);
     assert!(state.join("core.json").exists(), "the running core wrote its identity");
-    std::os::unix::fs::symlink(core_bin(), scratch.root.join("bin/herdr-core")).unwrap();
+    std::os::unix::fs::symlink(core_bin(), scratch.root.join("bin/regina-core")).unwrap();
     let script = scratch.root.join("bin/fake-ssh");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nexport XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' XDG_RUNTIME_DIR='{}' PATH='{}':\"$PATH\"\nunset HC_SESSION HC_SOCKET\nexec sh -c \"$1\"\n",
+            "#!/bin/sh\nexport XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' XDG_RUNTIME_DIR='{}' PATH='{}':\"$PATH\"\nunset REGINA_SESSION REGINA_SOCKET\nexec sh -c \"$1\"\n",
             scratch.root.join("state").display(),
             scratch.root.join("config").display(),
             scratch.root.join("run").display(),
@@ -190,8 +190,8 @@ fn a_first_launch_shows_this_computer_and_the_old_ssh_machine_online_with_no_con
         ] {
             std::env::set_var(k, v);
         }
-        std::env::set_var("HC_SESSION", SESSION);
-        std::env::remove_var("HC_SOCKET");
+        std::env::set_var("REGINA_SESSION", SESSION);
+        std::env::remove_var("REGINA_SOCKET");
         std::env::remove_var("REGINA_NO_OLD_IMPORT");
         std::env::set_var("REGINA_NET_ON_HOST", "1");
     }
