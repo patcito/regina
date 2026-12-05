@@ -826,7 +826,7 @@ fn placeholder(source: &str) -> Option<Value> {
         .to_value(),
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
-        "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new() }.to_value(),
+        "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new() }.to_value(),
         "controlInbox" => Value::list(vec![]),
         "controlAck" => reply(true, String::new(), "", String::new()),
         "coreStatus" => CoreStatus {
@@ -1014,7 +1014,7 @@ impl Regina {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
                 let v = core.previous_state(&text(args, 0));
-                PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note }.to_value()
+                PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note, error: v.error }.to_value()
             }
             "importPrevious" => {
                 core.set_demo(flag(args, 1));
