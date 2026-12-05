@@ -216,7 +216,7 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
 - **terminal.list** `{all?, labels?}` → `{terminals, hidden_finished, machines}`;
   machines' terminals included (3 s cap per machine, slow ones left out). MUST.
 - **terminal.get** → `Terminal` plus `viewers` (`ViewerView`: client, channel,
-  kind, mode `type|observe`, relay, size, owns_size, input, focused, since_ms).
+  kind, mode `attach|observe`, relay, size, owns_size, input, focused, since_ms).
   MUST [T: w4, d8].
 - **terminal.kill** → hangup, 500 ms, TERM, 500 ms, KILL, 2 s; each signal to the
   session leader's group and the foreground group. Returns the observed record
@@ -551,9 +551,12 @@ than 4096 lines or 1 Mi cells.
   more stream bytes than the credit allows (HISTORY may overdraw by one chunk,
   repaid from later credit) [T: w6_credit_window_bounds_unacknowledged_output].
   MUST.
-- A viewer that falls more than 4 MiB behind (unsent backlog) gets its backlog
-  dropped and a fresh repaint instead (starting with CAN; the last PTY_STATE and
-  RESIZE are kept). MUST (the apps rely on it when backgrounded).
+- A viewer that falls more than 4 MiB behind (unsent DATA backlog) gets its
+  unsent output DATA dropped and a fresh repaint instead (starting with CAN).
+  Only output is dropped: the newest PTY_STATE and RESIZE, READY, unsent
+  HISTORY chunks, HISTORY_END and CLOSE are kept in order, so a deferred
+  history stream always completes. MUST (the apps rely on it when
+  backgrounded).
 - A stalled stream never blocks channel 0 or other streams. MUST.
 - The apps return credit per DATA payload length, and for HISTORY the payload
   length plus 6. A server must accept credit beyond what it sent (credit is a

@@ -107,11 +107,14 @@ impl Framed {
         hello: Value,
         quic: Option<quinn::Connection>,
     ) -> Result<Framed, Value> {
-        if !pre.is_empty() {
-            write.write_all(pre).await.unwrap();
+        // The preamble and the hello go out in one write: a server that
+        // refuses the token may close before a second write, which is its
+        // correct answer (D4), not a client failure.
+        let mut first = pre.to_vec();
+        first.extend_from_slice(format!("{}\n", request(json!(0), "hello", hello)).as_bytes());
+        if write.write_all(&first).await.is_err() || write.flush().await.is_err() {
+            return Err(json!({"closed": true}));
         }
-        write.write_all(format!("{}\n", request(json!(0), "hello", hello)).as_bytes()).await.unwrap();
-        write.flush().await.unwrap();
         let mut read = BufReader::new(read);
         let mut line = String::new();
         let n = timeout(T, "hello reply", read.read_line(&mut line)).await.unwrap_or(0);
@@ -397,9 +400,10 @@ pub async fn quic_dial(addr: &str, pin: &str, token: &str) -> Result<QuicDial, S
 }
 
 pub async fn quic_framed(addr: &str, pin: &str, token: &str, hello: Value) -> Result<(Framed, quinn::Endpoint), Value> {
-    let d = quic_dial(addr, pin, token).await.map_err(|e| json!({"dial": e}))?;
-    let f = Framed::handshake(Box::new(d.recv), Box::new(d.send), b"", hello, Some(d.conn.clone())).await?;
-    Ok((f, d.endpoint))
+    let (endpoint, conn) = quic_connect(addr, pin, wire::ALPN).await.map_err(|e| json!({"dial": e}))?;
+    let (send, recv) = conn.open_bi().await.map_err(|e| json!({"dial": e.to_string()}))?;
+    let f = Framed::handshake(Box::new(recv), Box::new(send), &wire::preamble(token), hello, Some(conn.clone())).await?;
+    Ok((f, endpoint))
 }
 
 // -------------------------------------------------------------- TLS over TCP
@@ -425,9 +429,15 @@ pub async fn tls_framed(addr: &str, pin: &str, token: &str, hello: Value) -> Res
     Framed::handshake(Box::new(r), Box::new(w), &wire::preamble(token), hello, None).await
 }
 
-pub async fn tls_plain(addr: &str, pin: &str, token: &str) -> Plain {
+/// A plain-mode TLS connection: the preamble and `first_line` go out in one
+/// write. A refused token may close the stream before that write lands, so
+/// write errors are left for the read side to show.
+pub async fn tls_plain(addr: &str, pin: &str, token: &str, first_line: &str) -> Plain {
     let s = tls_connect(addr, pin, wire::ALPN).await.unwrap();
     let (r, mut w) = tokio::io::split(s);
-    w.write_all(&wire::preamble(token)).await.unwrap();
+    let mut first = wire::preamble(token);
+    first.extend_from_slice(format!("{first_line}\n").as_bytes());
+    let _ = w.write_all(&first).await;
+    let _ = w.flush().await;
     Plain::new(Box::new(r), Box::new(w))
 }

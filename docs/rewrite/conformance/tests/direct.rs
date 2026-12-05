@@ -8,7 +8,7 @@ use regina_conformance::wire::{self, *};
 use regina_conformance::{golden, spawn_sh};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 
 const TOKEN: &str = "conformance-shared-token-0123456789";
 const NAMED: &str = "named-client-token-abcdefghijklmnop";
@@ -84,7 +84,8 @@ async fn d2_alpn_and_pin_are_enforced() {
 async fn d3_quic_wrong_token_closes_unauthorized() {
     let d = direct();
     let mut q = client::quic_dial(&d.quic, &d.pin, "wrong-token-but-long-enough").await.unwrap();
-    q.send.write_all(format!("{}\n", client::request(json!(1), "hello", json!({}))).as_bytes()).await.unwrap();
+    // The server may already have closed: a failed write is its correct answer too.
+    let _ = q.send.write_all(format!("{}\n", client::request(json!(1), "hello", json!({}))).as_bytes()).await;
     let why = timeout(T, "close", q.conn.closed()).await;
     match why {
         quinn::ConnectionError::ApplicationClosed(c) => {
@@ -126,8 +127,9 @@ async fn d5_tcp_framed_route_ping_and_refusal() {
     assert_eq!(who["route"][0]["kind"], "tls");
     f.frame(0, PING, Duration::from_secs(6)).await.expect("the core probes TCP connections with PING");
     // A wrong token: the TLS stream ends with no reply.
-    let mut p = tls_plain(&d.tcp, &d.pin, "wrong-token-but-long-enough").await;
-    p.send_line(&client::request(json!(1), "hello", json!({}))).await;
+    // Preamble and hello in one write; the server may close before reading
+    // the hello, so a failed write or a reset read count as "no reply".
+    let mut p = tls_plain(&d.tcp, &d.pin, "wrong-token-but-long-enough", &client::request(json!(1), "hello", json!({}))).await;
     let mut line = String::new();
     let n = timeout(T, "refusal", p.read.read_line(&mut line)).await.unwrap_or(0);
     assert_eq!(n, 0, "no reply to a refused token: {line:?}");
@@ -253,4 +255,28 @@ async fn d11_quic_clients_told_when_the_core_stops() {
         quinn::ConnectionError::ApplicationClosed(c) => assert_eq!(c.error_code, quinn::VarInt::from_u32(0)),
         other => panic!("expected an application close, got {other}"),
     }
+}
+
+/// A second `hello` on a framed connection changes nothing: the input
+/// contract the first one settled (stream-only here) stays, so key
+/// datagrams stay ignored and the features answered stay the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn d12_a_second_hello_does_not_change_the_contract() {
+    let d = direct();
+    let (f, _ep) = quic_framed(&d.quic, &d.pin, TOKEN, framed_hello(&["stream_input_only"])).await.unwrap();
+    assert!(!f.hello["features"].as_array().unwrap().iter().any(|x| x == "ordered_key_datagrams"));
+    let again = f.call("hello", framed_hello(&["per_channel_streams", "ordered_key_datagrams"])).await;
+    let feats = again["features"].as_array().unwrap();
+    assert!(!feats.iter().any(|x| x == "ordered_key_datagrams" || x == "per_channel_streams"), "{again}");
+    assert_eq!(again["framed"], true);
+    let t = spawn_sh(&f, "two").await;
+    let r = f.call("terminal.attach", json!({"terminal": t, "cols": 80, "rows": 24})).await;
+    let ch = r["channel"].as_u64().unwrap() as u32;
+    f.data_until(ch, b"$ ", T).await.expect("prompt");
+    let conn = f.quic.clone().unwrap();
+    conn.send_datagram(bytes::Bytes::from(key_datagram(ch, 1, b"x"))).unwrap();
+    let echo = tokio::time::timeout(Duration::from_millis(800), conn.read_datagram()).await;
+    assert!(echo.is_err(), "a stream-only connection takes no key datagrams after a second hello");
+    f.send(ch, INPUT_SEQ, &input_seq(1, b"echo second-$((2*21))\r"));
+    f.data_until(ch, b"second-42", T).await.expect("stream input still flows");
 }
