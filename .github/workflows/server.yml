@@ -1,0 +1,44 @@
+name: server
+
+on:
+  pull_request:
+    paths:
+      - 'server/**'
+      - 'docs/rewrite/**'
+      - 'shared/**'
+      - '.github/workflows/server.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'server/**'
+      - 'docs/rewrite/**'
+      - 'shared/**'
+      - '.github/workflows/server.yml'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server
+            docs/rewrite/conformance
+      - name: Clippy
+        run: cargo clippy --manifest-path server/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --manifest-path server/Cargo.toml --locked
+      - name: Build the server
+        run: cargo build --manifest-path server/Cargo.toml -p regina --locked
+      - name: Conformance suite
+        run: docs/rewrite/conformance/run.sh server/target/debug/regina-core -- --test-threads=4

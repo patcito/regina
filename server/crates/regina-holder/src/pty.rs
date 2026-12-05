@@ -180,3 +180,41 @@ pub fn foreground(master: RawFd) -> i32 {
     let pg = unsafe { libc::tcgetpgrp(master) };
     if pg <= 0 { -1 } else { pg }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_reads_output_and_exit() {
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let s = spawn(&["sh".into(), "-c".into(), "stty size; exit 3".into()], &env, "/", 77, 11).unwrap();
+        assert_eq!(termios_flags(s.master.as_raw_fd()) & 3, 3, "a fresh PTY echoes and is canonical");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let n = unsafe { libc::read(s.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                out.extend_from_slice(&buf[..n as usize]);
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                break;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        assert!(String::from_utf8_lossy(&out).contains("11 77"), "{:?}", String::from_utf8_lossy(&out));
+        let mut status = 0;
+        unsafe { libc::waitpid(s.pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3);
+    }
+
+    #[test]
+    fn missing_program_is_an_error() {
+        let env = vec![("PATH".to_string(), "/nonexistent".to_string())];
+        let e = spawn(&["no-such-program-here".into()], &env, "/", 80, 24).err().unwrap();
+        assert!(e.to_string().contains("cannot start"));
+        let e = spawn(&["/bin/sh".into()], &env, "/no/such/dir", 80, 24).err().unwrap();
+        assert!(e.to_string().contains("/no/such/dir"), "{e}");
+    }
+}
