@@ -643,13 +643,25 @@ datagrams on), SHOULD (timers).
 Server limits (SHOULD; clients never reach them): a client may open one
 bidirectional stream (stream 0) and no unidirectional stream; stream receive
 window 4 MiB; connection receive window 64 KiB until the token checks out,
-then 6 MiB. At most 128 connections per transport may be handshaking or
-authenticating at once (16 per source address); more are refused before any
-crypto (QUIC CONNECTION_REFUSED, TCP closed). A source address that presents
-10 wrong tokens (bad preamble, bad length, unknown token, datagram before
-auth) within 60 s is refused for 5 min: it still gets D4's refusal, and its
-token is not checked meanwhile. A failed `accept` (out of descriptors) is
-retried after 100 ms, not in a busy loop.
+then 6 MiB. A **source** is an IPv4 address, or the /64 of an IPv6 address
+(IPv4-mapped IPv6 is the IPv4 address). At most 128 connections per transport
+may be handshaking or authenticating at once (16 per source); when all are
+taken, the oldest that has had 250 ms gives way (from the source holding the
+most). What cannot be admitted is refused as **busy** (D4) before any crypto.
+A QUIC source address counts only once it is proven: below 32 pending
+connections an unproven one shares one bucket (no per-source cap); from 32 on,
+or when it claims a throttled source, it gets a stateless Retry first and
+counts once it comes back with the Retry token. A source that presents 10
+wrong tokens (bad preamble, bad length, unknown token, datagram before auth)
+within 60 s is **throttled** for 5 min: one of its connections per second
+still has its token checked (the right token gets in: another device behind
+the same address is not locked out, and authenticated connections never count
+as failures), its other connections are refused as busy, and a wrong token
+checked is still `unauthorized`. The core remembers failures of at most 16384
+sources and throttles at most 4096: the oldest record gives way, so wrong
+tokens from any number of addresses never refuse a source the core has not
+seen. A failed `accept` (out of descriptors) is retried after 100 ms, not in a
+busy loop.
 
 ### D4. Authentication preamble
 
@@ -669,6 +681,18 @@ retried after 100 ms, not in a busy loop.
     `unauthorized`) [T: d3_quic_datagram_before_auth_closes];
   - TCP: shut the TLS stream before any reply (the client sees EOF)
     [T: d5_tcp_framed_route_ping_and_refusal].
+- Busy (D3: too many connections authenticating, or a throttled source whose
+  check is not due), before anything else (MUST, so clients can tell it from
+  a refused token):
+  - QUIC: the Initial is answered with transport error CONNECTION_REFUSED
+    (0x2), no handshake, no application close;
+  - TCP: the connection is closed before the TLS handshake.
+  Clients retry it with backoff; a busy refusal is never "this device's token
+  was refused". 0.1.39 apps already do (checked black-box against the 0.1.39
+  release's client: the QUIC refusal is a failed handshake, which it retries;
+  only a close with reason `unauthorized` after the handshake stops it).
+  [T: r2_wrong_tokens_slow_an_address_down_but_the_right_token_gets_in,
+  r3_one_wrong_token_from_each_of_many_addresses_locks_nobody_out]
 - Tokens are never logged. MUST.
 
 ### D5. After authentication
@@ -1121,6 +1145,19 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
   signal N | reason</regina>` (rebuilt locally with the peer's name; anything
   else is `invalid_params`). `$/orphaned` reaches only children whose parent
   is one of that peer's own terminals (`<peer name>/tN`). MUST.
+- A 0.1.39 machine sends its own notes instead: one or more joined by `\n`,
+  each `<hc>name/tN[ label] exited (exit N | signal N | reason). [Last
+  lines:\n…\n]Read: rgn read name/tN</hc>`, or a blocked or error note
+  (`… See: rgn read …`). Each exit note becomes the sentence above, rebuilt
+  from its checked parts (`tN`, how it ended; at most 64 per call); its label
+  and the program's last lines are never typed, and blocked and error notes
+  are dropped. The same checks apply (parent with `afar`, `notes` on). MUST
+  [T: m4_a_previous_release_machine_tells_a_parent_here_its_child_finished,
+  with `REGINA_PREVIOUS_BIN`].
+- The dialer sends a local `caller` as `<its core id>/tN` (as 0.1.39 does: a
+  0.1.39 machine takes a bare `tN` for one of its own terminals); the far core
+  strips that prefix (a bare `tN` is accepted too) and names the parent
+  `<peer name>/tN`. MUST.
 
 ### M7. Relayed attach
 
@@ -1760,11 +1797,42 @@ The core itself never imports. When its registry is empty, no
 `imported.json` exists and exactly one previous state folder is found, it logs
 `a previous server's state is at <dir> …` once at start and `server.status`
 carries `previous_state` `{path, terminals, live, command: "rgn migrate
---auto"}` (absent otherwise; it goes once the core has a terminal).
+--auto"}` (absent otherwise; it goes once the core has a terminal). The scan
+runs before the core accepts its first client, so the first `server.status`
+already carries it (apps ask once per connection) [T: h9f].
 `server.import_previous {}` (additive) starts `rgn migrate --from <that dir>
 --force` beside the core and answers `{"importing": true, "from"}`: the core
 hands over to the one that starts on the imported state. It refuses
 `not_found` when nothing is offered and `refused` when the core has terminals.
+One import at a time: while one runs (this core's, or an `rgn migrate` holding
+`importing.pid`), another call answers the same `{"importing": true, "from"}`
+and starts nothing [T: h9g]. `importing.pid` is created only when absent
+(atomically, with its content: a hard link, which fails like `O_EXCL`); a
+second `rgn migrate` fails `busy` and records nothing.
+
+Failure (0.1.40, additive): every failure of an import once it started
+(after `importing.pid`; for `server.import_previous` also one before, such as
+a folder that changed since it was offered) is written to
+`<state>/import-error.json` `{kind, message, hint, from, ms}` and
+`server.status` carries it as `import_error` until an import starts again or
+one succeeds; `server.status.importing` `{from}` says one this core started
+still runs. The folder is read and checked before any core is asked to hand
+over, so a folder that would fail leaves the asking core up. The apps show
+the reason with a button that tries again, and ask `server.status` every 2 s
+while an import they started runs [T: h9h].
+
+Replacing this session's state (0.1.40): `rgn migrate` asks this session's
+core `server.restart {"for_import": true}` (additive): the core refuses
+`refused` when it has live terminals, else from that answer on starts no
+terminal (`terminal.run` answers `unavailable` "a previous server's state is
+being imported into this session", as it does while `importing.pid` names a
+live importer), checked and promised in one step [T: h9i]. On the first start
+on an imported state (`adopt.json` present), a program a holder runs that the
+imported registry does not list is logged (`… does not list: left running`)
+and left running, never killed or released [T: h9j]. Without `--force`,
+`--auto` replaces a session only when nothing can depend on its identity: no
+terminals, no earlier import, no `quic-cert.der` (paired devices pin it), no
+`peers.json` or `machines.json`; otherwise `usage` naming which [T: h9k].
 
 ## 18. Conformance suite map
 
@@ -1784,11 +1852,11 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 | `tests/api.rs` | A, E, S7 | 15 |
 | `tests/framed.rs` | W | 18 |
 | `tests/direct.rs` | D | 13 |
-| `tests/machines.rs` | M | 3 |
+| `tests/machines.rs` | M (the 0.1.39 notes test needs `REGINA_PREVIOUS_BIN`) | 4 |
 | `tests/state.rs` | S, H | 8 |
 | `tests/regress.rs` | review regressions: hostile input, handover, peers, sockets, files | 7 |
-| `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token bans | 2 |
-| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 5 |
+| `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token throttling, many-address floods | 3 |
+| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 11 |
 | `tests/perf.rs` | ARCH §2 (ignored by default; prints numbers) | 1 |
 
 Golden fixtures: `REGINA_CAPTURE=1 run.sh` rewrites them from the legacy binary
