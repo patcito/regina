@@ -109,7 +109,7 @@ Legend of names used below: `<state>` is the session state directory (P2),
   `blocked`, `status_mismatch`, `finished`, `cancelled`, `internal`, `refused`,
   `needs_framed`, `needs_login`, `needs_update`, `core_missing`, `incompatible`,
   `unsupported_generation`, `unreachable`, `forbidden`, `denied`, `conflict`,
-  `name_taken`, `already_added`, `taken`, `live`, `too_big`, `changed`, `io`,
+  `name_taken`, `already_added`, `taken`, `live`, `too_big`, `changed`, `edit_failed` (file.edit: an old text not found once), `io`,
   `spawn_failed`, `install_failed`, `invalid_template`, `unsupported`, `script`.
   Apps branch only on `conflict` (doc.set) and `unsupported_generation`; tools
   match a few message substrings (A3 notes).
@@ -1185,6 +1185,14 @@ regina-install.ps1 regina-install.zip [session]`. MUST (the remote must end up w
 | 130 | `cancelled` (picker) |
 
 [T: c3, c6, c7, c12]
+
+Observed on release 0.1.39 and kept: a waiting `run` prints no note on exit 0,
+`[rgn] tN exited (exit n)` on exit n, `[rgn] tN ended by signal N` (exit
+128+N), and on its timeout `[rgn] still running as tN: rgn wait tN, rgn read tN`
+(exit 124); `run --json` prints the short row plus `output` and `wait`, exit 0.
+With no terminal given and none to pick, `needs_target` says `which terminal?
+t2 t5` (the live ones) or `no terminal given, and none are live`, hint `pass an
+address like t7 or a name`.
 
 ### C3. Commands
 
