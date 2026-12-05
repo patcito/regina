@@ -106,6 +106,23 @@ fn handshake_error(transport: Transport, addr: &str, e: impl std::fmt::Display) 
     Error::new(kind, what)
 }
 
+/// The core refused the QUIC connection before the handshake
+/// (CONNECTION_REFUSED): it is busy, with too many connections still
+/// authenticating, or it throttles this network's address after wrong tokens
+/// from it (COMPAT D3). Another device behind the same address may be the one
+/// that failed, so this is retried with backoff, never taken as a refusal of
+/// this device's token (that is the `unauthorized` close after the token).
+pub(crate) fn refused_as_busy(e: &quinn::ConnectionError) -> bool {
+    matches!(e, quinn::ConnectionError::ConnectionClosed(c) if c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED)
+}
+
+fn quic_handshake_error(addr: &str, e: quinn::ConnectionError) -> Error {
+    if refused_as_busy(&e) {
+        return Error::new(ErrorKind::Unreachable, format!("the core at {addr} is busy (too many connection attempts from this network): retrying"));
+    }
+    handshake_error(Transport::Quic, addr, e)
+}
+
 pub(crate) fn transport_name(transport: Transport) -> &'static str {
     match transport {
         Transport::Quic => "QUIC",
@@ -294,7 +311,7 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
         Err(_) => {
             return Err(Error::new(ErrorKind::Timeout, format!("QUIC handshake with {addr} timed out")));
         }
-        Ok(Err(e)) => return Err(handshake_error(Transport::Quic, &addr, e)),
+        Ok(Err(e)) => return Err(quic_handshake_error(&addr, e)),
         Ok(Ok(c)) => c,
     };
     crate::logcat::info(&format!("QUIC handshake with {addr} done in {} ms", began.elapsed().as_millis()));

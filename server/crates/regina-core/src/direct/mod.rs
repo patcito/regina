@@ -190,20 +190,26 @@ async fn quic_accept(core: Arc<Core>, keys: Arc<Keys>, ep: quinn::Endpoint) {
             incoming.refuse();
             continue;
         }
-        match gate.admit(incoming.remote_address().ip()) {
-            // Too many handshakes in flight: refused before any crypto.
-            Admit::Full => incoming.refuse(),
-            Admit::Check(t) => {
-                tokio::spawn(quic_conn(core.clone(), keys.clone(), incoming, t, false));
+        // The source address counts once it is proven (D3): a Retry proves it.
+        match gate.admit(incoming.remote_address().ip(), incoming.remote_address_validated()) {
+            // Busy: refused before any crypto (CONNECTION_REFUSED); clients retry.
+            Admit::Busy => incoming.refuse(),
+            Admit::Validate => {
+                if incoming.may_retry() {
+                    let _ = incoming.retry().map_err(|e| e.into_incoming().refuse());
+                } else {
+                    // It carried a Retry token that did not prove its address.
+                    incoming.refuse();
+                }
             }
-            Admit::Banned(t) => {
-                tokio::spawn(quic_conn(core.clone(), keys.clone(), incoming, t, true));
+            Admit::Check(t) => {
+                tokio::spawn(quic_conn(core.clone(), keys.clone(), incoming, t));
             }
         }
     }
 }
 
-async fn quic_conn(core: Arc<Core>, keys: Arc<Keys>, incoming: quinn::Incoming, ticket: Ticket, banned: bool) {
+async fn quic_conn(core: Arc<Core>, keys: Arc<Keys>, incoming: quinn::Incoming, ticket: Ticket) {
     // The handshake counts against the same 10 s as the token.
     let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
     let qc = tokio::select! {
@@ -215,11 +221,6 @@ async fn quic_conn(core: Arc<Core>, keys: Arc<Keys>, incoming: quinn::Incoming, 
         _ = ticket.evicted() => return,
     };
     let peer = qc.remote_address();
-    if banned {
-        // D4's refusal, without looking at the token.
-        qc.close(1u32.into(), b"unauthorized");
-        return;
-    }
     // Err(true): a refusal that counts towards a ban; Err(false): the client left.
     let auth = async {
         let (send, mut recv) = qc.accept_bi().await.map_err(|_| false)?;
@@ -307,10 +308,10 @@ async fn tcp_accept(core: Arc<Core>, keys: Arc<Keys>, l: tokio::net::TcpListener
         if core.stopping() {
             continue;
         }
-        let (ticket, banned) = match gate.admit(peer.ip()) {
-            Admit::Full => continue, // dropped: the client sees the connection end
-            Admit::Check(t) => (t, false),
-            Admit::Banned(t) => (t, true),
+        let ticket = match gate.admit(peer.ip(), true) {
+            // Busy: dropped before TLS; the client sees the connection end and retries.
+            Admit::Busy | Admit::Validate => continue,
+            Admit::Check(t) => t,
         };
         let _ = s.set_nodelay(true);
         let (core, keys, acceptor) = (core.clone(), keys.clone(), acceptor.clone());
@@ -318,8 +319,7 @@ async fn tcp_accept(core: Arc<Core>, keys: Arc<Keys>, l: tokio::net::TcpListener
             let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
             let handshake = async {
                 let Ok(Ok(mut tls)) = tokio::time::timeout_at(deadline, acceptor.accept(s)).await else { return None };
-                // A banned address is refused without reading its token.
-                let who = if banned { Err(false) } else { tokio::time::timeout_at(deadline, read_preamble(&mut tls, &keys)).await.unwrap_or(Err(false)) };
+                let who = tokio::time::timeout_at(deadline, read_preamble(&mut tls, &keys)).await.unwrap_or(Err(false));
                 Some((tls, who))
             };
             let (mut tls, who) = tokio::select! {

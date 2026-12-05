@@ -222,6 +222,61 @@ fn a_wrong_token_or_pin_stops_for_good() {
     });
 }
 
+/// Another device behind this device's address keeps presenting a wrong
+/// token, so the core throttles that address (COMPAT D3): one token check a
+/// second, the other connections refused as busy before the handshake. This
+/// device, with the right token, must keep retrying with backoff and get in,
+/// never stop as if its own token were refused. Over QUIC and over TCP.
+#[test]
+fn a_device_behind_a_throttled_address_still_gets_in() {
+    let core = Core::start();
+    let failed = |c: &Client| c.history().iter().any(|e| matches!(e.event, Event::State(ConnectionState::Failed { .. })));
+    // A refusal as busy was seen, and retried as a reachability problem.
+    let busy = |c: &Client| {
+        c.history().iter().any(|e| {
+            matches!(&e.event, Event::State(ConnectionState::Backoff { error, .. })
+                if error.kind == ErrorKind::Unreachable && error.retryable())
+        })
+    };
+    // QUIC: one refusal per wrong-token client; ten start the throttle.
+    let mut bad = core.host();
+    bad.token = "not-the-token-0123456789".into();
+    bad.tcp_address = None;
+    for _ in 0..10 {
+        let c = Client::connect(bad.clone(), quick());
+        wait_for(&c, "a wrong token refused", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+        c.disconnect();
+    }
+    // This device, QUIC only, right away: refused as busy, retried, then in.
+    let mut quic = core.host();
+    quic.tcp_address = None;
+    let good = Client::connect(quic, quick());
+    connected(&good);
+    assert_eq!(transport(&good), Transport::Quic);
+    assert!(busy(&good), "the throttled address was refused as busy first: {:?}", good.history());
+    assert!(!failed(&good), "never stopped as refused: {:?}", good.history());
+    good.disconnect();
+
+    // TCP only (a QUIC address that fails at once, so TCP is dialled at once):
+    // a wrong token is two refusals in a row; five clients are ten.
+    bad.address = "127.0.0.1:0".into();
+    bad.tcp_address = core.host().tcp_address;
+    for _ in 0..5 {
+        let c = Client::connect(bad.clone(), quick());
+        wait_for(&c, "a wrong TCP token refused", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+        c.disconnect();
+    }
+    let mut tcp = core.host();
+    tcp.address = bad.address.clone();
+    let good = Client::connect(tcp, quick());
+    connected(&good);
+    assert_eq!(transport(&good), Transport::TcpTls);
+    assert!(busy(&good), "refused as busy first: {:?}", good.history());
+    assert!(!failed(&good), "never stopped as refused: {:?}", good.history());
+    let log = std::fs::read_to_string(core.root.join("state/regina-core").join(&core.session).join("core.log")).unwrap_or_default();
+    assert_eq!(log.matches("presented 10 wrong tokens").count(), 2, "both transports throttled the address: {log}");
+}
+
 /// A code edited to name another token, pin or core is refused by the
 /// connection (the code itself carries no signature to check), on QUIC and on
 /// the TCP fallback alike; one with neither address works over TCP alone.

@@ -970,7 +970,10 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
             Err(e) => {
                 // QUIC says "unauthorized" in its close. TCP cannot tell a
                 // refused token from a dropped line: refuse for good only
-                // when it happens twice in a row.
+                // when it happens twice in a row. A core that is busy or
+                // throttles this network's address (COMPAT D3) refuses before
+                // the handshake (QUIC CONNECTION_REFUSED, TCP closed before
+                // TLS): that is Unreachable, retried with backoff below.
                 let fatal = match e.kind {
                     ErrorKind::AuthRejected if failed_transport(&e) == Transport::TcpTls => {
                         auth_strikes += 1;

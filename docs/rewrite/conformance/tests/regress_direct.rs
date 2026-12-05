@@ -207,16 +207,48 @@ async fn r1_quic_flood_keeps_the_core_small_and_real_clients_in() {
     drop(held);
 }
 
+/// A QUIC refusal as busy (D3): the handshake refused before any crypto.
+fn is_busy(why: &Option<String>) -> bool {
+    why.as_deref().is_some_and(|w| w.starts_with("handshake:") && w.to_ascii_lowercase().contains("refused"))
+}
+
+/// Retries a client the way the apps do (backoff) until it is answered.
+async fn eventually_answered<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut wait = Duration::from_millis(100);
+    while !f().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}: never answered");
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_millis(800));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn r2_wrong_tokens_get_an_address_refused_for_a_while() {
+async fn r2_wrong_tokens_slow_an_address_down_but_the_right_token_gets_in() {
     let d = direct();
     // QUIC: every wrong token is refused as D4 says.
     for i in 0..10 {
         let why = quic_try("127.0.0.2", &d, WRONG).await;
         assert_eq!(why.as_deref(), Some("1:unauthorized"), "wrong token {i}");
     }
-    // Now even the right token from that address is refused the same way.
-    assert_eq!(quic_try("127.0.0.2", &d, TOKEN).await.as_deref(), Some("1:unauthorized"), "a banned address");
+    // Banned: one token a second is checked; the others that second are
+    // refused as busy, before any crypto (a refusal clients retry).
+    let why = quic_try("127.0.0.2", &d, TOKEN).await;
+    assert!(is_busy(&why), "a banned address, within the second of its last check: {why:?}");
+    // The right token from that address still gets in (another client
+    // behind the same address), once its check is due.
+    eventually_answered("the right token from a banned address", || async { quic_try("127.0.0.2", &d, TOKEN).await.is_none() }).await;
+    // A wrong one checked is still unauthorized, and is not a reason to let more through.
+    eventually_answered("a checked wrong token", || async {
+        let why = quic_try("127.0.0.2", &d, WRONG).await;
+        assert!(why.as_deref() == Some("1:unauthorized") || is_busy(&why), "{why:?}");
+        why.as_deref() == Some("1:unauthorized")
+    })
+    .await;
     // Another address is not affected.
     assert_eq!(quic_try("127.0.0.1", &d, TOKEN).await, None, "a good client elsewhere still gets in");
 
@@ -224,9 +256,59 @@ async fn r2_wrong_tokens_get_an_address_refused_for_a_while() {
     for i in 0..10 {
         assert!(tls_try("127.0.0.3", &d, WRONG).await.is_none(), "wrong token {i}");
     }
-    assert!(tls_try("127.0.0.3", &d, TOKEN).await.is_none(), "a banned address gets no reply");
+    assert!(tls_try("127.0.0.3", &d, TOKEN).await.is_none(), "busy: closed before TLS");
+    eventually_answered("the right TLS token from a banned address", || async {
+        tls_try("127.0.0.3", &d, TOKEN).await.is_some_and(|ok| ok["id"] == 1)
+    })
+    .await;
     let ok = tls_try("127.0.0.1", &d, TOKEN).await.expect("a good TLS client elsewhere still gets in");
     assert_eq!(ok["id"], 1, "{ok}");
     assert!(d.s.core_log().contains("presented 10 wrong tokens"), "the ban is logged");
     assert!(!d.s.core_log().contains(WRONG), "tokens are never logged");
+}
+
+/// Source addresses 127.1.0.1 and up: `i` gives a distinct one.
+fn flood_addr(i: usize) -> String {
+    format!("127.{}.{}.{}", 1 + i / (254 * 256), (i / 254) % 256, 1 + i % 254)
+}
+
+/// One wrong token from each of more addresses than the core remembers (P1-A):
+/// a new client must still get in afterwards, on both transports.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_one_wrong_token_from_each_of_many_addresses_locks_nobody_out() {
+    const ADDRS: usize = 16 * 1024 + 200;
+    let d = Arc::new(direct());
+    let t0 = std::time::Instant::now();
+    // Both transports at once, each with its own gate on the core.
+    let (tcp_sem, quic_sem) = (Arc::new(tokio::sync::Semaphore::new(64)), Arc::new(tokio::sync::Semaphore::new(64)));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..ADDRS {
+        let (d1, d2, ts, qs) = (d.clone(), d.clone(), tcp_sem.clone(), quic_sem.clone());
+        tasks.spawn(async move {
+            let _p = ts.acquire_owned().await.unwrap();
+            (Some(tls_try(&flood_addr(i), &d1, WRONG).await.is_none()), None)
+        });
+        tasks.spawn(async move {
+            let _p = qs.acquire_owned().await.unwrap();
+            (None, Some(quic_try(&flood_addr(i), &d2, WRONG).await.unwrap_or_else(|| "answered".into())))
+        });
+    }
+    let (mut tcp_refused, mut quic_why) = (0usize, std::collections::BTreeMap::<String, usize>::new());
+    while let Some(r) = tasks.join_next().await {
+        match r.unwrap() {
+            (Some(tcp), _) => tcp_refused += usize::from(tcp),
+            (_, Some(why)) => *quic_why.entry(why).or_default() += 1,
+            _ => {}
+        }
+    }
+    eprintln!("flood: {ADDRS} addresses in {} ms; TCP refused {tcp_refused}; QUIC {quic_why:?}", t0.elapsed().as_millis());
+    if t0.elapsed() > Duration::from_secs(55) {
+        eprintln!("flood: slower than one failure window (60 s): the oldest failures may have aged out");
+    }
+    // A client from an address the flood never used, with the right token.
+    let ok = tls_try("127.0.0.1", &d, TOKEN).await.expect("a real TLS client gets in after the flood");
+    assert_eq!(ok["id"], 1, "{ok}");
+    assert_eq!(quic_try("127.0.0.1", &d, TOKEN).await, None, "a real QUIC client gets in after the flood");
+    assert_eq!(tcp_refused, ADDRS, "every wrong TLS token refused");
+    assert_eq!(quic_why.get("1:unauthorized"), Some(&ADDRS), "every wrong QUIC token refused as unauthorized: {quic_why:?}");
 }
