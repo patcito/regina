@@ -1184,6 +1184,13 @@ component Regina
     after(60, revealTabNow)
   action revealTabNow
     scrollIntoView(`tabat-${activeTabKey}`, block="nearest")
+  // The phone's tab bar too. A tab picked there replaces the terminal route, and the route that leaves still holds
+  // its own bar for a moment, so a tab's id carries its route's (`ptabat-<route>-<tab>`) and the reveal waits for
+  // the new route.
+  task revealPhoneTab when not desktop and activeTabKey != "" and top(nav).name == "terminal" key=`${top(nav).id}|${activeTabKey}|${stripTabs.length}`
+    after(60, revealPhoneTabNow)
+  action revealPhoneTabNow
+    scrollIntoView(`ptabat-${top(nav).id}-${activeTabKey}`, block="nearest", inline="nearest")
   task revealGoto when desktop and switcherOpen and goRows.length > 0 key=`${goSelIdx}|${goKeys.length}`
     after(1, revealGotoNow)
   action revealGotoNow
@@ -3161,23 +3168,32 @@ component Regina
                   image "symbol:search" color="-exact-label"
                 button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
                   image "symbol:more" color="-exact-label"
-            // The tabs of the open terminal's space (the phone; the desktop's are the strip above): the document's,
-            // plus the terminals no tab holds.
+            // The tabs of the open terminal's space (the phone; the desktop's are the strip above): the desktop strip's
+            // tabs, sized for a finger. Each has its program's logo, its title (the name given it, else where it is),
+            // its status (spinner, amber dot, blue dot), the open one an outline and a close button. A tab shrinks to
+            // its logo and a few letters (the open one keeps more), then the row scrolls with the open tab kept in
+            // view; + stays at the right. A long press opens the tab's menu (rename, move, close).
             if term.space != "" and not desktop
-              row gap=6 align-items="center" padding="0 12px 6px" testId="tab-bar"
-                scroll display="flex" flex=1 min-width=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none"
-                  row role="tablist" aria-label="Tabs" gap=4 align-items="center"
-                    for t in term.tabs.filter(t => not t.settled) key=t.key
-                      button id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp hover=tabHover(t.key) pointermove=tabMove(t.key) draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" aria-label=`${t.label}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` appearance="none" display="flex" align-items="center" gap=6 padding="5px 12px" border-radius=8 flex-shrink=0 background-color=(t.active ? "-exact-tertiary-fill" : (t.status == "blocked" ? amberSoft : "transparent")) testId=`tab-${t.key}`
-                        text t.label line-clamp=1 max-width="12rem" font-weight=(t.active ? 600 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label")
-                        // The tab's status, the desktop strip's and the Agents list's: the spinner while it works, an
-                        // amber dot when it needs you, a blue dot when it finished (nothing when idle).
-                        if t.status != "idle"
-                          TabStatus(status=t.status, agent=t.agent, size=10, tid=`tab-status-${t.key}`)
-                button press=wsDo("tab.new", term.host, term.space, "", "") aria-label="New Tab" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
-                  image "symbol:add" color="-exact-secondary-label"
+              row gap=2 align-items="center" height=44 padding="0 2px 0 8px" box-sizing="border-box" flex-shrink=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color="light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.06))" testId="tab-bar"
+                scroll display="flex" flex=1 min-width=0 height=44 overflow-x="auto" overflow-y="hidden" scrollbar-width="none" testId="tab-scroll"
+                  row role="tablist" aria-label="Tabs" gap=4 align-items="center" height=44 width="100%" box-sizing="border-box"
+                    for t in stripTabs key=t.key
+                      row id=`ptabat-${e.id}-${t.key}` align-items="center" flex-grow=0 flex-shrink=(t.active ? 0 : 1) flex-basis=(t.active ? 184 : 148) min-width=(t.active ? 184 : 104) max-width=(t.active ? 184 : 180) height=36 box-sizing="border-box" overflow="hidden" border-radius=9 border-width=1 border-style="solid" border-color=(t.active ? tabEdge : "transparent") background-color=(t.active ? tabFill : "transparent") testId=`tabbox-${t.key}`
+                        row id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` display="flex" align-items="center" gap=6 flex=1 min-width=0 height=36 box-sizing="border-box" padding=(t.active ? "0 2px 0 10px" : "0 10px") border-radius=9 cursor="default" testId=`tab-${t.key}`
+                          view display="flex" flex-shrink=0 testId=`tab-logo-${t.key}-${t.logo == "" ? "program.svg" : t.logo}`
+                            AgentGlyph(logo=t.logo, tint=t.logoTint, size=16)
+                          text tabText(t) font-size=13 font-weight=(t.active ? 500 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label") flex=1 min-width=0 line-clamp=1 overflow="hidden" text-overflow="ellipsis" white-space="nowrap" text-align="left" testId=`tab-title-${t.key}`
+                          if t.status != "idle"
+                            TabStatus(status=t.status, agent=t.agent, size=12, tid=`tab-status-${t.key}`)
+                        // The open tab's close: a finger-sized target at its end (the others close from their menu).
+                        if t.active
+                          button press=closeTabItem(t.id, t.key, tabText(t)) aria-label=`Close ${tabText(t)}` appearance="none" width=34 height=36 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`tab-close-${t.key}`
+                            view width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center"
+                              image "symbol:close" color="-exact-secondary-label" width=11 height=11
+                button press=stripNewTab aria-label="New Tab" appearance="none" width=44 height=44 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
+                  image "symbol:add" color="-exact-secondary-label" width=18 height=18
                 if term.tabs.filter(t => t.settled).length > 0
-                  button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="2px 8px" height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
+                  button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="0 8px" height=44 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
                     image "symbol:icon.chevron-down" color="-exact-secondary-label"
                     text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color="-exact-secondary-label"
             // Find in the terminal: over the focused pane (on the phone, its one terminal), its matches drawn by the terminal itself.
