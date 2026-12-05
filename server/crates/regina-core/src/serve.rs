@@ -108,8 +108,23 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
     // Accept loop.
     let c2 = core.clone();
     tokio::spawn(async move {
+        let mut logged = false;
         loop {
-            let Ok((s, _)) = listener.accept().await else { continue };
+            let s = match listener.accept().await {
+                Ok((s, _)) => {
+                    logged = false;
+                    s
+                }
+                Err(e) => {
+                    // Out of descriptors (EMFILE) and the like: wait instead of spinning.
+                    if !logged {
+                        crate::log(&format!("accept failed on the local socket: {e} (retrying)"));
+                        logged = true;
+                    }
+                    tokio::time::sleep(crate::direct::ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
             if c2.stopping() {
                 continue;
             }

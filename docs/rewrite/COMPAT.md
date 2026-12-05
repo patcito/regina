@@ -629,6 +629,17 @@ use 3 s keep-alive and 12 s idle), datagram receive buffer 64 KiB. Stream
 priorities: control stream 10, focused channel 5, background 0. MUST (MTU 1200,
 datagrams on), SHOULD (timers).
 
+Server limits (SHOULD; clients never reach them): a client may open one
+bidirectional stream (stream 0) and no unidirectional stream; stream receive
+window 4 MiB; connection receive window 64 KiB until the token checks out,
+then 6 MiB. At most 128 connections per transport may be handshaking or
+authenticating at once (16 per source address); more are refused before any
+crypto (QUIC CONNECTION_REFUSED, TCP closed). A source address that presents
+10 wrong tokens (bad preamble, bad length, unknown token, datagram before
+auth) within 60 s is refused for 5 min: it still gets D4's refusal, and its
+token is not checked meanwhile. A failed `accept` (out of descriptors) is
+retried after 100 ms, not in a busy loop.
+
 ### D4. Authentication preamble
 
 - Client opens one bidirectional stream (QUIC) or completes TLS (TCP), then
@@ -693,8 +704,10 @@ datagrams on), SHOULD (timers).
 - Config array of tables `{name, token_sha256, read_only?}`; `token_sha256` is
   the SHA-256 of the raw token (64 hex, `sha256:` prefix and colons allowed,
   case-insensitive). Entries with an empty name, a repeated name, a bad digest
-  or a repeated digest are left out with core.log
-  `core: quic_clients[i] <why>: left out`. MUST.
+  or a repeated digest, and entries of the wrong shape (no `name` or
+  `token_sha256`, a value of the wrong type), are left out with core.log
+  `core: quic_clients[i] <why>: left out`; the other entries and the shared
+  token still work. MUST.
 - If config.toml is owned by another uid or is writable by group/others
   (`mode & 0o022`), all `quic_clients` are ignored (shared token unaffected):
   `core: ignoring quic_clients: config.toml is writable by others (mode 6xx)` /
@@ -1001,6 +1014,13 @@ wiped at start). MAY: any memory-saving scheme; must be invisible to clients.
   from its hello on first connect, never updated) and the local config has a
   valid `quic_auth_token`, the dialer tries QUIC (D2-D4, hello with `core`,
   stream-only) and falls back to ssh/via silently. MUST.
+  Accepted risk: the dialer presents its **own** `quic_auth_token` to the
+  address the remote advertised, so a remote core (or whoever holds that
+  address and the pinned certificate's key) learns the dialer's shared token.
+  The certificate pin limits this to the machine first reached over ssh/via;
+  setups that do not trust their machines that much use `quic_clients` named
+  keys on the dialer instead of a shared token, or leave the remote without
+  `quic_listen`.
 - The remote `core.id` must equal the saved `id` (else "a different core answers
   there (<id>)"). `version` is refreshed on change. MUST.
 
@@ -1283,7 +1303,7 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `machine_timeout` | seconds | 30 | call and line-silence timeout for machines | MUST |
 | `quic_listen`, `tcp_listen` | `"IP:port"` | none | D1; read at start | MUST |
 | `quic_auth_token` | string | none | D4; also the token this core presents when dialing a machine's QUIC address and the one `rgn pair` embeds | MUST |
-| `quic_clients` | array of `{name, token_sha256, read_only?}` | [] | D8; `name` and `token_sha256` required (missing one breaks the file) | MUST |
+| `quic_clients` | array of `{name, token_sha256, read_only?}` | [] | D8; `name` and `token_sha256` required: an entry missing one, or with a value of the wrong type, is left out on its own (D8 log line), the rest of the file stays valid; a `quic_clients` that is not an array breaks the file | MUST |
 | `login_records` | `remote`\|`all`\|`off` | `remote` | T4 | MUST |
 | `resume_rules` | array of `{program?, path?, cwd_prefix?, args_contains?, allow?, command?}` | [] | T5 | MUST |
 | `kitty_file_rewrite_roots` | string[] | [] | parsed, no effect in 0.1.39 | MAY |
