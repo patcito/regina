@@ -1,0 +1,26 @@
+{
+  "example": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "data": {
+        "name": "d1",
+        "version": 1
+      },
+      "seq": 3,
+      "type": "doc"
+    }
+  },
+  "shape": {
+    "jsonrpc": "string",
+    "method": "string",
+    "params": {
+      "data": {
+        "name": "string",
+        "version": "number"
+      },
+      "seq": "number",
+      "type": "string"
+    }
+  }
+}

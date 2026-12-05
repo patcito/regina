@@ -1,0 +1,22 @@
+{
+  "example": {
+    "children": [],
+    "ended": true,
+    "exit_code": 4,
+    "reason": "exit",
+    "signal": null,
+    "status": null,
+    "terminal": "t1",
+    "turn": 0
+  },
+  "shape": {
+    "children": [],
+    "ended": "bool",
+    "exit_code": "number",
+    "reason": "string",
+    "signal": null,
+    "status": null,
+    "terminal": "string",
+    "turn": "number"
+  }
+}

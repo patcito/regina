@@ -158,10 +158,12 @@ const HOME: &str = "/home/dev";
 /// The demo hosts' git: checkouts by folder, each repo's branches (with their last commit's
 /// time), and the counts against an upstream. `machine.exec` of `git` (the sidebar's look, the
 /// worktree dialogs) answers from it as git would, and `git worktree add` changes it.
+/// (folder, the repo's git folder, branch, ahead and behind its upstream when it has one).
+type Checkout = (String, String, String, Option<(u32, u32)>);
+
 #[derive(Clone, Debug, Default)]
 struct MockGit {
-    /// (folder, the repo's git folder, branch, ahead and behind its upstream when it has one).
-    checkouts: Vec<(String, String, String, Option<(u32, u32)>)>,
+    checkouts: Vec<Checkout>,
     /// The repo's git folder -> its branches and their last commit (unix seconds).
     branches: BTreeMap<String, Vec<(String, u64)>>,
 }
@@ -185,7 +187,7 @@ impl MockGit {
             common
         };
         let code = |p: &str| format!("{HOME}/code/{p}");
-        let wt = |repo: &str, b: &str| format!("{HOME}/.herdr/worktrees/{repo}/{b}");
+        let wt = |repo: &str, b: &str| format!("{HOME}/.regina/worktrees/{repo}/{b}");
         match host {
             "demostudio" => {
                 let sf = repo(&code("storefront"), &[("main", 7_200), ("checkout-v2", 600), ("apple-pay", 3_000), ("old-cart", 40 * 86_400)]);
@@ -209,7 +211,7 @@ impl MockGit {
     }
 
     /// The checkout a folder is in (the deepest).
-    fn at(&self, cwd: &str) -> Option<&(String, String, String, Option<(u32, u32)>)> {
+    fn at(&self, cwd: &str) -> Option<&Checkout> {
         let cwd = cwd.trim_end_matches('/');
         self.checkouts
             .iter()
@@ -553,7 +555,7 @@ impl MockBackend {
                     ("deploys", "deploys", format!("{HOME}/deploys")),
                     // A worktree of infra (the sidebar draws it under api), and one agent of every program
                     // 0.1.27's table lists (the Agents panel shows each logo).
-                    ("tls-rotation", "tls-rotation", format!("{HOME}/.herdr/worktrees/infra/tls-rotation")),
+                    ("tls-rotation", "tls-rotation", format!("{HOME}/.regina/worktrees/infra/tls-rotation")),
                     ("agents", "agents", format!("{HOME}/agents")),
                 ],
                 {
@@ -570,11 +572,11 @@ impl MockBackend {
                         ),
                     ),
                         ("deploys", term("2", "bash", "", &format!("{HOME}/deploys"), Script::fixed(Idle), 2_400_000.0)),
-                        ("tls-rotation", term("3", "bash", "", &format!("{HOME}/.herdr/worktrees/infra/tls-rotation"), Script::fixed(Idle), 1_200_000.0)),
+                        ("tls-rotation", term("3", "bash", "", &format!("{HOME}/.regina/worktrees/infra/tls-rotation"), Script::fixed(Idle), 1_200_000.0)),
                     ];
                     for (i, process) in ZOO.iter().enumerate() {
                         let shown = crate::programs::of(None, &[process.to_string()]);
-                        let mut t = term(&(4 + i).to_string(), *process, &shown.name, &format!("{HOME}/agents"), Script::fixed(Idle), 3_600_000.0 + i as f64 * 60_000.0);
+                        let mut t = term(&(4 + i).to_string(), process, &shown.name, &format!("{HOME}/agents"), Script::fixed(Idle), 3_600_000.0 + i as f64 * 60_000.0);
                         t.term.argv = vec![process.to_string()];
                         v.push(("agents", t));
                     }

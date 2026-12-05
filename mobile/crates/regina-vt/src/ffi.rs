@@ -1,5 +1,5 @@
 //! The slice of libghostty-vt's C ABI (include/ghostty/vt/{render,screen,
-//! style,grid_ref,paste}.h) that `ghostty-vt` (core/crates/ghostty-vt, the
+//! style,grid_ref,paste}.h) that `ghostty-vt` (shared/ghostty-vt, the
 //! one shared binding, which also links the library) does not wrap: the
 //! render state a viewer draws from, grid references for single cells, and
 //! the paste encoder. Declared by hand: handles are opaque pointers, enums are

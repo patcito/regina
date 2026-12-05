@@ -192,16 +192,13 @@ impl AppCore {
             }
             slot.checked = now.max(1.0);
             let call = git::look_call(&place.1, place.0.as_deref());
-            match self.backend_mut().exec(&host, call) {
-                Ok(token) => {
-                    self.git_calls.insert((host.clone(), token), GitCall::Look { slot: key.clone() });
-                    if let Some(s) = self.git_book.get_mut(&key) {
-                        s.busy = true;
-                    }
-                    *busy.entry(host.clone()).or_default() += 1;
+            // A host that cannot run commands (an old core) refuses: looked at again later.
+            if let Ok(token) = self.backend_mut().exec(&host, call) {
+                self.git_calls.insert((host.clone(), token), GitCall::Look { slot: key.clone() });
+                if let Some(s) = self.git_book.get_mut(&key) {
+                    s.busy = true;
                 }
-                // A host that cannot run commands (an old core): looked at again later.
-                Err(_) => {}
+                *busy.entry(host.clone()).or_default() += 1;
             }
         }
     }
@@ -645,7 +642,7 @@ mod tests {
         assert_eq!(v.title, "New Worktree of storefront");
         assert!(v.ready && !v.loading, "{v:?}");
         assert_eq!(v.first, "checkout-v2", "the space's branch is the first text");
-        assert!(v.detail.contains("~/.herdr/worktrees/storefront/"), "{}", v.detail);
+        assert!(v.detail.contains("~/.regina/worktrees/storefront/"), "{}", v.detail);
         // A branch another checkout has, and a folder that is taken: git's refusal, in the dialog.
         app.worktree_create(seq, "checkout-v2").unwrap();
         t = settle(&mut app, t);
@@ -666,7 +663,7 @@ mod tests {
         let ws = app.backend().workspaces("demostudio");
         assert_eq!(ws.len(), before + 1);
         let made = ws.last().unwrap();
-        assert_eq!(made.cwd, "/home/dev/.herdr/worktrees/storefront/fix-receipt-email");
+        assert_eq!(made.cwd, "/home/dev/.regina/worktrees/storefront/fix-receipt-email");
         assert_eq!(made.name, "fix-receipt-email");
         // The sidebar reads it as a worktree of storefront.
         visible_all(&mut app);
@@ -701,14 +698,14 @@ mod tests {
         assert_eq!(v.title, "Open Worktree of infra");
         assert_eq!(v.count, "2 checkouts");
         assert_eq!(v.rows[0].note, "main checkout");
-        assert_eq!(v.rows[1].shown, "~/.herdr/worktrees/infra/tls-rotation");
+        assert_eq!(v.rows[1].shown, "~/.regina/worktrees/infra/tls-rotation");
         assert!(v.rows[1].open, "the tls-rotation space shows it");
         let filtered = app.worktree_view("TLS");
         assert_eq!(filtered.rows.len(), 1);
         assert_eq!(filtered.count, "1/2 checkouts");
         // The space that shows it opens; nothing new is made.
         let before = app.backend().workspaces("demostaging").len();
-        app.worktree_open(seq, "/home/dev/.herdr/worktrees/infra/tls-rotation").unwrap();
+        app.worktree_open(seq, "/home/dev/.regina/worktrees/infra/tls-rotation").unwrap();
         let v = app.worktree_view("");
         assert!(v.finished);
         assert_eq!(v.open_key, "demostaging~3");

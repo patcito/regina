@@ -373,7 +373,8 @@ fn a_modifier_press_the_page_heard_latches_nothing() {
                 out(s)
             };
             // (code, key, mods, legacy, Kitty disambiguate, Kitty all-keys-as-escapes)
-            let after: &[(&str, &str, u16, &[u8], &[u8], &[u8])] = &[
+            type Case<'a> = (&'a str, &'a str, u16, &'a [u8], &'a [u8], &'a [u8]);
+            let after: &[Case] = &[
                 ("Backspace", "Backspace", 0, b"\x7f", b"\x7f", b"\x1b[127u"),
                 ("KeyK", "k", 0, b"k", b"k", b"\x1b[107;;107u"),
                 ("KeyC", "c", 0, b"c", b"c", b"\x1b[99;;99u"),

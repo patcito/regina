@@ -1,4 +1,4 @@
-//! Regina mobile's terminal: one attached terminal of a herdr-core, from the
+//! Regina mobile's terminal: one attached terminal of a regina-core, from the
 //! bytes its attach stream delivers to the [`Frame`](regina_frame::Frame)
 //! the canvas draws, and from the person's keys, taps and pastes back to the
 //! bytes the program asked for.

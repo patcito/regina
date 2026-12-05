@@ -1,5 +1,5 @@
 //! regina-client against what it meets in the field, built in front of a real
-//! herdr-core: an older core (no regina_echo, terminal_complete,
+//! regina-core: an older core (no regina_echo, terminal_complete,
 //! automatic_input, deferred history or key datagrams, and so no PTY_STATE),
 //! and a lossy, slow UDP path.
 
@@ -290,7 +290,7 @@ fn typing_over_a_lossy_slow_quic_path_arrives_whole_and_in_order() {
 #[test]
 fn a_released_older_core_works_with_what_it_has() {
     let Some(bin) = std::env::var_os("REGINA_OLD_CORE_BIN") else {
-        eprintln!("SKIP: set REGINA_OLD_CORE_BIN to an older herdr-core release");
+        eprintln!("SKIP: set REGINA_OLD_CORE_BIN to an older regina-core release");
         return;
     };
     let core = Core::start_bin(bin.into(), "");

@@ -1,6 +1,6 @@
 // Regina's screens, driven headless (`bun exact.mjs test linux` after
 // `bun exact.mjs linux`; mobile/tests/run.sh runs them). Demo Mode's mock
-// hosts stand in for herdr-core: Studio (healthy), MacBook Air (healthy),
+// hosts stand in for regina-core: Studio (healthy), MacBook Air (healthy),
 // staging-1 (drops every 45 s); a paired address picks a behaviour
 // (regina-app's mock.rs: `unreachable`, `udp-blocked`, `badpin`, ...).
 // The view ticks once a second; each `clock +1000` is one tick.
@@ -1042,7 +1042,7 @@ test "returning to a tab by mouse or keyboard, or after a late blur, keeps ordin
   clock data
   expect focused "terminal-input"
 
-// Spaces and tabs: the host's herdr-app document (the previous desktop app's), here the demo
+// Spaces and tabs: the host's regina-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"
   stored demoMode true
@@ -2271,7 +2271,7 @@ test "New Worktree makes the branch's checkout on the space's machine and opens 
   clock data
   expect tree has "wt-dialog"
   expect text "wt-title" == "New Worktree of storefront"
-  expect text "wt-detail" == "A new space on a checkout in ~/.herdr/worktrees/storefront/. A branch that exists is checked out; a new one starts from here."
+  expect text "wt-detail" == "A new space on a checkout in ~/.regina/worktrees/storefront/. A branch that exists is checked out; a new one starts from here."
   // The field starts as the space's branch, which another checkout has: git refuses it, in the dialog.
   expect state wtText == "checkout-v2"
   tap "wt-create"

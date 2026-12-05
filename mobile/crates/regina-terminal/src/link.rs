@@ -1,8 +1,8 @@
 //! The seam between a terminal and its connection.
 //!
-//! `regina-client` owns the connection: QUIC or TCP+TLS to a herdr-core, the
+//! `regina-client` owns the connection: QUIC or TCP+TLS to a regina-core, the
 //! hello, attaching to a terminal. An attachment delivers [`StreamEvent`]s,
-//! the frames of `core/crates/herdr-core/src/wire.rs` on the attach channel
+//! the frames of the attach channel (docs/rewrite/COMPAT.md, section W)
 //! decoded (regina-client's `TermEvent` maps onto them one for one, see
 //! [`StreamEvent::pty_state`]), and takes what the terminal sends back
 //! through [`Link`], which `regina_client::Attachment` covers: its
@@ -79,7 +79,7 @@ pub struct LinkDown;
 /// What an attachment takes from the terminal.
 pub trait Link {
     /// The core sends `PTY_STATE` and takes `INPUT_SEQ` (the `regina_echo`
-    /// hello feature, herdr-core 0.1.26 and later): echo prediction may run.
+    /// hello feature, regina-core 0.1.26 and later): echo prediction may run.
     fn supports_echo(&self) -> bool;
     /// Human input. Answers the sequence number it went with (`INPUT_SEQ`,
     /// counting from 1 on each attachment), or 0 when it went as plain `DATA`

@@ -1,0 +1,18 @@
+{
+  "example": {
+    "address": "t1",
+    "agent": "sh",
+    "cwd": "<root>",
+    "name": "w",
+    "state": "live",
+    "turn": 0
+  },
+  "shape": {
+    "address": "string",
+    "agent": "string",
+    "cwd": "string",
+    "name": "string",
+    "state": "string",
+    "turn": "number"
+  }
+}

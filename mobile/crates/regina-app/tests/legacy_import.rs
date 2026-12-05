@@ -77,7 +77,7 @@ impl Fixture {
                 // No core answers for this fixture: its config names a socket
                 // that is not there, which is what a machine that is not
                 // running leaves behind.
-                hc_socket: None,
+                env_socket: None,
                 socket_candidates: vec![],
             },
             dir,
@@ -419,7 +419,7 @@ fn an_app_that_ran_the_first_import_takes_only_the_new_routes() {
 fn a_local_core_without_a_listener_is_skipped_with_the_reason() {
     let mut app = app();
     let store = OldStore {
-        config_toml: Some(format!("socket = \"/run/user/1000/herdr-core.sock\"\nquic_auth_token = \"{TOKEN}\"\n")),
+        config_toml: Some(format!("socket = \"/run/user/1000/regina-core.sock\"\nquic_auth_token = \"{TOKEN}\"\n")),
         core_json: Some("{\"id\":\"0123456789abcdef\",\"name\":\"anns-laptop\"}".into()),
         cert_der: Some(vec![1u8; 100]),
         ..Default::default()
@@ -456,9 +456,9 @@ fn a_live_local_socket_becomes_this_computer() {
     let socket = path.to_string_lossy().into_owned();
 
     // The store reads the socket it finds: the config names a live one through
-    // HC_SOCKET (the old core's own first choice).
+    // REGINA_SOCKET (the old core's own first choice).
     let mut at = fixture.at.clone();
-    at.hc_socket = Some(socket.clone());
+    at.env_socket = Some(socket.clone());
     let store = OldStore::read(&at);
     assert_eq!(store.local_socket.as_deref(), Some(socket.as_str()), "a live socket is found: {store:?}");
     // A socket nobody answers on is not one.
@@ -521,36 +521,36 @@ fn a_local_core_without_a_live_socket_keeps_its_loopback_entry() {
 #[test]
 fn this_computer_is_added_once_and_stays_removed_once_removed() {
     let mut app = app();
-    assert!(app.ensure_local_core("/run/user/1000/herdr-core/default.sock", Some(LOCAL_CORE)));
+    assert!(app.ensure_local_core("/run/user/1000/regina-core/default.sock", Some(LOCAL_CORE)));
     assert!(app.hosts_dirty && app.secrets_dirty);
     let id = app.paired()[0].id.clone();
     assert_eq!(
         (app.paired()[0].name.as_str(), app.paired()[0].local_socket.as_str()),
-        ("This computer", "/run/user/1000/herdr-core/default.sock")
+        ("This computer", "/run/user/1000/regina-core/default.sock")
     );
     // Idempotent: the same socket, and the same core at another path, add nothing.
-    assert!(!app.ensure_local_core("/run/user/1000/herdr-core/default.sock", Some(LOCAL_CORE)), "the same socket");
+    assert!(!app.ensure_local_core("/run/user/1000/regina-core/default.sock", Some(LOCAL_CORE)), "the same socket");
     assert!(
-        !app.ensure_local_core("/run/user/1000/herdr-core/work.sock", Some(LOCAL_CORE)),
+        !app.ensure_local_core("/run/user/1000/regina-core/work.sock", Some(LOCAL_CORE)),
         "the same core, another path"
     );
-    assert!(app.ensure_local_core("/run/user/1000/herdr-core/main.sock", None), "another core is another host");
+    assert!(app.ensure_local_core("/run/user/1000/regina-core/main.sock", None), "another core is another host");
     assert_eq!(app.paired().len(), 2);
     // Removed by the person: never added back, and the removal survives the file.
     let main = app.paired()[1].id.clone();
     app.remove_host(&main).unwrap();
     assert!(app.local_removed());
-    assert!(!app.ensure_local_core("/run/user/1000/herdr-core/main.sock", None), "removed");
+    assert!(!app.ensure_local_core("/run/user/1000/regina-core/main.sock", None), "removed");
     let file = app.hosts_file();
     assert!(file.contains("\"local_removed\":true"), "{file}");
     let mut next = AppCore::default();
     next.load(Some(&file), Some(&app.secrets()));
     assert!(next.local_removed());
-    assert!(!next.ensure_local_core("/run/user/1000/herdr-core/main.sock", None), "the removal is kept with the hosts");
+    assert!(!next.ensure_local_core("/run/user/1000/regina-core/main.sock", None), "the removal is kept with the hosts");
     assert_eq!(next.paired().len(), 1);
     // The import over an empty host list does not bring it back either.
     let store = OldStore {
-        local_socket: Some("/run/user/1000/herdr-core/main.sock".into()),
+        local_socket: Some("/run/user/1000/regina-core/main.sock".into()),
         ..Default::default()
     };
     let report = next.import_old_store(&store);
@@ -581,7 +581,7 @@ fn no_old_store_is_not_found_and_marks_nothing_done() {
         state: dir.join("state"),
         config_file: dir.join("config").join("config.toml"),
         app_settings: dir.join("app").join("settings.json"),
-        hc_socket: None,
+        env_socket: None,
         socket_candidates: vec![],
     };
     let store = OldStore::read(&at);

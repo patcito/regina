@@ -1,0 +1,20 @@
+{
+  "example": {
+    "connections": 0,
+    "created": true,
+    "host": "127.0.0.1",
+    "local": 41527,
+    "machine": "loop",
+    "port": 36845,
+    "url": "http://127.0.0.1:41527"
+  },
+  "shape": {
+    "connections": "number",
+    "created": "bool",
+    "host": "string",
+    "local": "number",
+    "machine": "string",
+    "port": "number",
+    "url": "string"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "example": {
+    "exit_code": 9,
+    "finished_ms": 0,
+    "reason": "exited",
+    "signal": null
+  },
+  "shape": {
+    "exit_code": "number",
+    "finished_ms": "number",
+    "reason": "string",
+    "signal": null
+  }
+}

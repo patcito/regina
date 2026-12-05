@@ -59,7 +59,7 @@ pub struct ClientHost {
     pub core_id: Option<String>,
     /// `Host::local_socket`: a core on this machine, at its own socket.
     pub local_socket: Option<String>,
-    /// `Host::ssh`: a core reached over ssh (`herdr-core connect`'s stdio).
+    /// `Host::ssh`: a core reached over ssh (`regina-core connect`'s stdio).
     pub ssh_target: Option<String>,
     /// `ssh_target` is a command line, not an ssh target (`SshRoute::via`).
     pub ssh_via: bool,
@@ -270,7 +270,7 @@ pub trait ClientPort {
 }
 
 /// The core document that keeps the spaces and tabs (the old desktop app's).
-pub const LAYOUT_DOC: &str = "herdr-app";
+pub const LAYOUT_DOC: &str = "regina-app";
 
 pub const UNLINKED_REASON: &str = "This build has no network transport linked. Turn on Demo Mode in Settings › Developer to try the app.";
 
@@ -350,7 +350,7 @@ struct Link {
     fallback_reason: String,
     /// The host's workspace document and our edits to it.
     layout: LayoutSync,
-    /// Each machine's own document (`herdr-app` in that machine's core), reached
+    /// Each machine's own document (`regina-app` in that machine's core), reached
     /// with `on`: the machine's spaces and our edits to them.
     machines: BTreeMap<String, LayoutSync>,
     /// A failed edit, until it was shown.
@@ -439,7 +439,7 @@ impl<C: ClientPort> RealBackend<C> {
         for host in hosts {
             let Some(link) = self.links.get_mut(&host) else { continue };
             let (Some(conn), true) = (link.conn, link.state.is_connected()) else { continue };
-            if let Some(send) = link.layout.next() {
+            if let Some(send) = link.layout.next_request() {
                 let (request, op) = match send {
                     Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into(), on: None }, PendingOp::DocGet(None)),
                     Send::Set { version, value } => (
@@ -458,7 +458,7 @@ impl<C: ClientPort> RealBackend<C> {
                 }
             }
             for (machine, sync) in link.machines.iter_mut() {
-                let Some(send) = sync.next() else { continue };
+                let Some(send) = sync.next_request() else { continue };
                 let on = Some(machine.clone());
                 let (request, op) = match send {
                     Send::Get => (PortRequest::DocGet { name: LAYOUT_DOC.into(), on: on.clone() }, PendingOp::DocGet(on)),
@@ -547,12 +547,9 @@ impl<C: ClientPort> RealBackend<C> {
 impl<C: ClientPort> Backend for RealBackend<C> {
     fn connect(&mut self, host: &HostConfig, _now_ms: f64) {
         if let Some(l) = self.links.get_mut(&host.id) {
-            match l.conn {
-                Some(conn) => {
-                    self.client.reconnect(conn);
-                    return;
-                }
-                None => {}
+            if let Some(conn) = l.conn {
+                self.client.reconnect(conn);
+                return;
             }
         }
         let client_host = ClientHost {
@@ -1890,7 +1887,7 @@ mod tests {
         let local = HostConfig {
             id: "h1".into(),
             name: "This computer".into(),
-            local_socket: "/run/user/1000/herdr-core/default.sock".into(),
+            local_socket: "/run/user/1000/regina-core/default.sock".into(),
             ..Default::default()
         };
         b.connect(&local, 0.0);
@@ -1912,7 +1909,7 @@ mod tests {
         b.connect(&via, 0.0);
         let dialled = shared.borrow().dialled.clone();
         assert_eq!(dialled[0].address, "", "a socket path is not a host:port");
-        assert_eq!(dialled[0].local_socket.as_deref(), Some("/run/user/1000/herdr-core/default.sock"));
+        assert_eq!(dialled[0].local_socket.as_deref(), Some("/run/user/1000/regina-core/default.sock"));
         assert!(dialled[0].quic_candidates.is_empty() && dialled[0].tcp_candidates.is_empty());
         assert_eq!(dialled[1].address, "", "`ssh <target>` is display text, not an address");
         assert_eq!(dialled[1].ssh_target.as_deref(), Some("can@build-01.lan"));

@@ -14,6 +14,6 @@ description = "Regina mobile: libghostty-vt's render state over the shared ghost
 name = "regina_vt"
 
 [dependencies]
-# The one libghostty-vt binding (core/crates/ghostty-vt), linking the
+# The one libghostty-vt binding (shared/ghostty-vt), linking the
 # prebuilt mobile/libs/<target>/lib/libghostty-vt.a.
-ghostty-vt = { path = "../../../core/crates/ghostty-vt", features = ["prebuilt"] }
+ghostty-vt = { path = "../../../shared/ghostty-vt", features = ["prebuilt"] }

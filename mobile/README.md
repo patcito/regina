@@ -5,7 +5,7 @@ emulator and an iOS simulator).** Phase 0 laid the foundation
 (libghostty-vt for the phones, the Exact app scaffold, the release pipeline)
 and phase 1 built every screen of `DESIGN.md`, the terminal (model, GPU
 canvas, input, echo prediction shared with the desktop) and the client that
-pairs with a host and talks to herdr-core. Phase 2 binds the screens' backend
+pairs with a host and talks to regina-core. Phase 2 binds the screens' backend
 and the terminal canvas to that client ([The integration](#the-integration-phase-2)),
 keeps one host store, and was run on a real Android 14 emulator (QR-less deep
 link pairing, QUIC and the TCP+TLS fallback, a live shell, the grid re-fitting
@@ -34,7 +34,7 @@ mobile/
   crates/regina-frame/     the frame the canvas draws, its codec, canvas messages, themes, gestures (no libghostty)
   crates/regina-terminal/  one attached terminal: stream in, frame out, keys/touches/pastes back, echo prediction
   crates/regina-render/    a frame as quads over a glyph atlas, the WGSL shader, the same picture on the CPU
-  crates/regina-client/  the herdr-core client (QUIC, TCP fallback, pairing, the polled port)
+  crates/regina-client/  the regina-core client (QUIC, TCP fallback, pairing, the polled port)
   patches/           the patch that lets ghostty's build target iOS from Linux
   EXACT_SDK_PIN      the expo/exact commit every build uses
   DESIGN.md          the UI spec for phase 1 on
@@ -45,18 +45,17 @@ scripts/build-mobile-libs.sh   cross-compiles libghostty-vt per target
 scripts/mobile/                fetch-exact, preflight, build-native, sign-ios, upload
 ```
 
-Phase 0 changed nothing under `core/`. Phase 1's transport adds to
-core: the shared wire-format crate `core/crates/regina-wire` (herdr-core
-re-exports it, the protocol is unchanged), a stateless `pair` command that
-prints what is already configured, and a QUIC close when the core stops. No
-API method, auth path or state file is added.
+Phase 0 changed nothing in the core. Phase 1's transport added the
+wire-format crate `shared/regina-wire` (the protocol is unchanged), a
+stateless `pair` command that prints what is already configured, and a QUIC
+close when the core stops. No API method, auth path or state file is added.
 
-Phase 1's terminal lane shares more with the core, outside
-`mobile/`: `core/crates/ghostty-vt` (the one libghostty-vt binding; its
+Phase 1's terminal lane shares more, outside
+`mobile/`: `shared/ghostty-vt` (the one safe libghostty-vt binding; its
 `prebuilt` feature links `mobile/libs`), `shared/echo-predict` (crate
 `regina-echo`, the echo prediction) and the terminal fonts in
-`mobile/assets/fonts`. Without the `prebuilt` feature the daemon builds
-exactly as before (see [The terminal](#the-terminal), "Tests").
+`mobile/assets/fonts`. Without the `prebuilt` feature it builds the library
+with Zig (see [The terminal](#the-terminal), "Tests").
 
 ## Architecture
 
@@ -85,9 +84,9 @@ hardware-accelerated Material canvas on Android, from one source:
 ### How the terminal engine gets into the app
 
 libghostty-vt is ghostty's VT engine with a C ABI, the same one the core
-uses (`core/crates/ghostty-vt`). It is built by Zig from the
-`shared/vendor/ghostty` submodule (the `shared/ghostty-sys` bindings drive it
-in the echo tests).
+uses (the core through `shared/ghostty-sys`, the apps through
+`shared/ghostty-vt`). It is built by Zig from the `shared/vendor/ghostty`
+submodule.
 
 1. `scripts/build-mobile-libs.sh` cross-compiles it into a **static library**
    per target, `mobile/libs/<target>/lib/libghostty-vt.a`:
@@ -172,17 +171,16 @@ jniLibs hook" is true of `ExactModule` calls, but it is not the path: Android
 native code reaches the app as Rust (the data crate, a GPU module, a Rust
 hatch), all statically linked into the host library Exact builds.
 
-### Talking to herdr-core: regina-client
+### Talking to regina-core: regina-client
 
-`crates/regina-client` is the app's client for herdr-core. It speaks the
+`crates/regina-client` is the app's client for regina-core. It speaks the
 core's own wire format, which lives in one shared crate,
-`core/crates/regina-wire`: frames and their payloads, key and echo-sync
+`shared/regina-wire`: frames and their payloads, key and echo-sync
 datagrams, the `REGINA-AUTH` preamble, certificate pinning (SHA-256 of the
 core's Ed25519 certificate, no CA), the QUIC settings, the direct `hello`
-offer, key retransmission, and the pairing code. herdr-core re-exports each of
-these from where they were (`wire`, `quic::proto`, `quic::cert`,
-`quic::client`), so the core and the phone run the same code and the wire
-protocol did not change.
+offer, key retransmission, and the pairing code. The server has its own codec
+(`server/crates/regina-proto`); both are held to the same bytes by
+`docs/rewrite/COMPAT.md`, its fixtures and the conformance suite.
 
 What the client does:
 
@@ -236,13 +234,13 @@ What the client does:
   confirmed `automatic_input`; `terminal.complete` only with
   `terminal_complete`; deferred history with `deferred_history`. An older
   core gets plain DATA and works without the rest. Version lines are read
-  whatever the CLI calls itself (`0.1.26`, `hc 0.1.26`, `rgn 0.1.27`).
+  whatever the CLI calls itself (`0.1.26`, `rgn 0.1.27`).
 - **Flow control**: the core's 256 KiB window per stream; the app gives the
   bytes back as it takes each event (`recv_timeout`/`try_recv`), so a slow
   screen slows the stream rather than growing memory.
 - **Lists**: `events.subscribe` keeps the terminal records current (the
   desktop app's own event rules); workspaces are the desktop's spaces (the
-  `herdr-app` layout document, terminals labelled `herdr.space`), then one per
+  `regina-app` layout document, terminals labelled `regina.space`), then one per
   remaining start folder. Liveness comes from the events heartbeat (15 s):
   45 s of silence drops the line.
 - **API** (`regina_client::Remote`, implemented by `Client`): `connect(host)`,
@@ -260,7 +258,7 @@ regina-client link none). What attach and input need from the library is
 the terminal lane's one binding: phase 0's `regina-vt` wrapped only the
 render state, while snapshots and keys encoded the way the terminal's modes
 ask (Kitty keyboard, application cursor keys) need more of it.
-`core/crates/ghostty-vt` gained a `prebuilt` feature (link
+`shared/ghostty-vt` gained a `prebuilt` feature (link
 `mobile/libs/<target>/lib/libghostty-vt.a`, no Zig) and the calls a viewer
 needs, and `regina-vt` now wraps `ghostty_vt::Terminal`, declaring only the
 render-state calls that crate does not (no `links` of its own). The
@@ -269,7 +267,7 @@ well as against its own Zig build.
 
 ### Pairing: `rgn pair`
 
-`pair` (in the core's CLI, whatever it is called: `rgn pair`, `hc pair`)
+`pair` (in the core's CLI, whatever it is called: `rgn pair`)
 prints a QR code and a `regina://pair?...` link:
 
 ```text
@@ -284,7 +282,7 @@ regina://pair?v=1&n=<core name>&id=<core id>&q=<quic host:port>...&t=<tcp host:p
   for a listener bound to `0.0.0.0` or `::` the machine's own, tailnet
   first, then the LAN, at most three each; `--host` names them instead. The
   phone keeps **every** candidate and tries them all (see "Talking to
-  herdr-core: regina-client"): the rank is a hint about which to try first,
+  regina-core: regina-client"): the rank is a hint about which to try first,
   never a promise that the phone can route it.
 - `pin` is the SHA-256 of the listeners' certificate, `tok` is the core's
   own `quic_auth_token`, `id` its permanent id. The app connects with them
@@ -323,13 +321,13 @@ what this app can reach into its one host store and its settings:
 
 | Old app | Read from | Becomes |
 | --- | --- | --- |
-| every machine it reached over ssh (including `via` command machines, and a `session`) | `<state>/herdr-core/<session>/machines.json`: `target`, `via`, `session` | a host that connects through `ssh <target>` (or the `via` command line) running `herdr-core connect` there, with your ssh config, agent and known_hosts: no password is ever asked or stored by the app |
+| every machine it reached over ssh (including `via` command machines, and a `session`) | `<state>/regina-core/<session>/machines.json`: `target`, `via`, `session` | a host that connects through `ssh <target>` (or the `via` command line) running `regina-core connect` there, with your ssh config, agent and known_hosts: no password is ever asked or stored by the app |
 | machines it reached over QUIC | the same file, `quic_addr` + `quic_cert_sha256` | a pinned QUIC host (with the local core's `quic_auth_token`), tried first; its ssh route stays behind it as the fallback |
-| this computer's own core | its unix socket (Windows: named pipe): `HC_SOCKET`, `socket` in `<config>/herdr-core/config.toml`, the path in `<state>/core.lock`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` | the host "This computer", over the socket: no pairing, no token, no certificate. Looked for on **every** launch, so a core started later appears; started for you with `herdr-core server start` when it is not running, this computer has had a core, and `herdr-core` is installed. Removing the host keeps it removed. When no socket answers, its loopback QUIC listener is imported as before (`core.json`, `quic-cert.der`, `config.toml`) |
-| look and terminal | `<config>/herdr-app/settings.json` (or `$HERDR_APP_HOME`) | theme (its dark presets and the ones both apps ship), appearance, font, font size, echo prediction, prediction underline, Option-as-Alt |
+| this computer's own core | its unix socket (Windows: named pipe): `REGINA_SOCKET`, `socket` in `<config>/regina-core/config.toml`, the path in `<state>/core.lock`, else `$XDG_RUNTIME_DIR/regina-core/<session>.sock` | the host "This computer", over the socket: no pairing, no token, no certificate. Looked for on **every** launch, so a core started later appears; started for you with `regina-core server start` when it is not running, this computer has had a core, and `regina-core` is installed. Removing the host keeps it removed. When no socket answers, its loopback QUIC listener is imported as before (`core.json`, `quic-cert.der`, `config.toml`) |
+| look and terminal | `<config>/regina-app/settings.json` (or `$REGINA_APP_HOME`) | theme (its dark presets and the ones both apps ship), appearance, font, font size, echo prediction, prediction underline, Option-as-Alt |
 
 `<state>` is `$XDG_STATE_HOME` else `~/.local/state` (`%LOCALAPPDATA%` on
-Windows) plus `herdr-core/<session>`, where the session is `$HC_SESSION`
+Windows) plus `regina-core/<session>`, where the session is `$REGINA_SESSION`
 (trimmed) else `default`; `<config>` is `$XDG_CONFIG_HOME` else `~/.config`
 (`%APPDATA%` on Windows).
 
@@ -337,8 +335,8 @@ What is **not** carried, and why:
 
 - **temporary** machines (sandboxes), and anything the old app could not dial:
   a bad address or a pin that is not a SHA-256 fingerprint.
-- an ssh machine that needs a person to log in (a password, a code, a host key not accepted yet, no usable key): the app never asks for a password. The host row says so (run `ssh <target>` once in a terminal) and stops retrying. A Windows remote needs its `herdr-core` on PATH.
-- this computer's core when it is not running and cannot be started (no `herdr-core` installed): nothing is offered until a core answers.
+- an ssh machine that needs a person to log in (a password, a code, a host key not accepted yet, no usable key): the app never asks for a password. The host row says so (run `ssh <target>` once in a terminal) and stops retrying. A Windows remote needs its `regina-core` on PATH.
+- this computer's core when it is not running and cannot be started (no `regina-core` installed): nothing is offered until a core answers.
 - sounds (this app has haptics and notifications, a different thing), the app
   zoom, `ui_font`, font weights, ligatures, line height, cell width, scroll
   speed, keybindings (this app has no remappable keys), custom colours and
@@ -385,7 +383,7 @@ tick:
 
 
 Verified here (`mobile/tests/run.sh client`, `netem`): against a real
-herdr-core built from this checkout and started with scratch state, the
+regina-core built from this checkout and started with scratch state, the
 code `pair` prints (and that printing it changes nothing on the core), a shell
 over QUIC (sequenced input, ACKs, resize, lists,
 workspaces, completion, a 3 KB paste in order with keys), the TCP fallback
@@ -689,7 +687,7 @@ crates/regina-app AppCore (hosts, alerts, the screens' models)
   entry is skipped and logged, and the other hosts are kept.
 - **Pairing.** The connect sheet's two ways: "Set Up Manually" (address,
   port, name, token, fingerprint, each validated as typed; the fingerprint
-  is required, as herdr-core and regina-client have no trust on first
+  is required, as regina-core and regina-client have no trust on first
   use) and "Pair via QR Code" (the back camera through
   `@exact/media-capture` and the `exact-camera` view,
   `@exact/barcode-detection`'s live `detectedBarcodes`). A `regina://pair?…`
@@ -839,7 +837,7 @@ the grid and tell the core.
   link listed a tailnet and a LAN candidate before the one the phone could
   reach and the client dialled only the first. Now every candidate is kept
   and raced with short per-address, per-transport budgets (see "Talking to
-  herdr-core"), the address that worked last is remembered with the host, and
+  regina-core"), the address that worked last is remembered with the host, and
   Settings › Developer's connection log says which address was tried, how
   long it took, why it failed and which one won.
 - **A dial never stays "Connecting…".** Every attempt has a bound of its own
@@ -893,7 +891,7 @@ the few differences are decided at run time from `page.platform` (the view's
 |---|---|---|
 | Linux | **works, packaged** | `scripts/mobile/package-linux` builds Exact's Linux host and writes `regina-exact-linux-<sha8>.tar.gz` (+ `.sha256`, + a PKGBUILD with the real sum) to `~/apk-outbox` |
 | macOS | **cross-built here, packaged, not launched** | `scripts/mobile/package-macos` builds Exact's native AppKit host on Linux with the Apple cross SDK and writes `regina-exact-macos-<sha8>.tar.gz` (Apple silicon; `--arch x86_64` for Intel) to `~/apk-outbox`. Ad hoc signed, **not notarized**: see "The Mac app" below |
-| Windows | code paths in; **not built or run here** | `host.windows` in `app.json` (Cargo.lock has its crates). `bun exact.mjs windows` needs Windows with the MSVC toolchain and Zig (libghostty-vt is built from `core/vendor/ghostty` there, see `core/crates/ghostty-vt/build.rs`). From Linux only the pure crates type-check for `x86_64-pc-windows-msvc` (`regina-frame`, `-render`, `-terminal` against a Zig-built `ghostty-vt-static.lib`, `-app`); `regina-client` stops at `ring`'s C build (no MSVC CRT headers or `lib.exe`), which Exact itself reports for its own cross-builds |
+| Windows | code paths in; **not built or run here** | `host.windows` in `app.json` (Cargo.lock has its crates). `bun exact.mjs windows` needs Windows with the MSVC toolchain and Zig (libghostty-vt is built from `shared/vendor/ghostty` there, see `shared/ghostty-vt/build.rs`). From Linux only the pure crates type-check for `x86_64-pc-windows-msvc` (`regina-frame`, `-render`, `-terminal` against a Zig-built `ghostty-vt-static.lib`, `-app`); `regina-client` stops at `ring`'s C build (no MSVC CRT headers or `lib.exe`), which Exact itself reports for its own cross-builds |
 | Android phones, tablets, Chromebooks | existing build | the mouse, wheel, Ctrl+Shift+C/V, Ctrl+V and a Desktop layout (Settings › Interface) work the same; not run on a device here |
 
 The layout is chosen by `page.platform` (`desktop` in the view): Linux, Windows
@@ -966,11 +964,11 @@ What the desktop adds (all of it also harmless on a phone):
   `@exact/clipboard` read is data-code-only and this app has no `app.ts`),
   `terminal.download` through the share sheet, and receiving a share from another
   app (`share_target`). Checked on an Android 14 x86_64 emulator against a
-  scratch herdr-core: a gallery photo and a document landed byte for byte in the
+  scratch regina-core: a gallery photo and a document landed byte for byte in the
   terminal's folder on the host and their paths were typed in.
 - **Control socket and command line** (`regina-app::control`, `regina/data/src/ctl.rs`,
-  `bin/regina-app`), 0.1.27's `herdr-app do / ls / commands / status / check`. The
-  window serves `$HERDR_APP_HOME/herdr-app.sock` (0600; one JSON line each way, the
+  `bin/regina-app`), 0.1.27's `regina-app do / ls / commands / status / check`. The
+  window serves `$REGINA_APP_HOME/regina-app.sock` (0600; one JSON line each way, the
   old protocol: `{"do": name, "args": {...}}`, `{"ls": true}`, `{"commands": true}`,
   `{"status": true}`) and the `regina-app` binary beside the launcher is its client:
   `regina-app ls`, `regina-app do space.new --name api --folder /srv/api`,
@@ -1022,7 +1020,7 @@ What the desktop adds (all of it also harmless on a phone):
     the space's branch; Create runs `git show-ref --verify --quiet refs/heads/<branch>` in the main checkout, then
     `git worktree add <path> <branch>` (it exists) or `git worktree add -b <branch> <path> HEAD` in the space's
     checkout (600 s), at `<worktrees.directory>/<repo>/<slug(branch)>` (settings.json's `worktrees.directory`, default
-    `~/.herdr/worktrees`; `~` is that machine's `$HOME`, from its own `sh -c 'printf %s "$HOME"'`, or the host core's
+    `~/.regina/worktrees`; `~` is that machine's `$HOME`, from its own `sh -c 'printf %s "$HOME"'`, or the host core's
     home for its own spaces), then opens an unnamed space there on the same machine (`space.new`'s path). Open: `git
     worktree list --porcelain` and `git for-each-ref` (the branches' dates), the main checkout first then the newest,
     filtered by the field; a pick opens the space that already shows that checkout (the deepest), else a new space in
@@ -1045,7 +1043,7 @@ What the desktop adds (all of it also harmless on a phone):
     (`sidebarPx`, `agentsShare`). Exact has no resizable-split primitive (its `navigationSplit` takes a width, not a
     drag); on Linux the host ignores `cursor`, so the edges show no resize cursor there (macOS and the web do).
 - **Layout files** (`regina-app::layouts`, 0.1.27's): `layouts/<name>.json` in the app's folder
-  (`$HERDR_APP_HOME`) are the old app's files, byte for byte: `main`, `vertical`, `terminals` and
+  (`$REGINA_APP_HOME`) are the old app's files, byte for byte: `main`, `vertical`, `terminals` and
   `win98` are written on first use (never over a file that is there), the person's own are read
   as they are, and the clicks on a layout (hidden, size, a stack's shown child) stay apart in
   `layouts/.state/<name>.json`, the shown layout's name in `shared.json` (`"layout"`). All the
@@ -1131,7 +1129,7 @@ Checking it without a window: `bun exact.mjs agent linux` drives the host
 headless. A drive gets the text rows for the terminal; with
 `REGINA_NET_ON_HOST=1`, `EXACT_GPU_RENDER=1` and a Vulkan driver
 (`VK_DRIVER_FILES`) it draws the real canvas, which is how the desktop was
-screenshotted against a scratch herdr-core (`herdr-core pair --host 127.0.0.1`
+screenshotted against a scratch regina-core (`regina-core pair --host 127.0.0.1`
 for the link). The agent's `type` replaces the field's whole value, so only its
 first line of typing in a session lands whole.
 
@@ -1162,15 +1160,15 @@ The desktop derive only: the phone layout shows none of it.
   connected host, when `notificationStatus().badge` says the host has one (the Dock on a Mac). Linux and Windows
   have none, as the matrix says.
 - **This computer's core** (`regina-app::core_local`, `data/src/setup.rs`): a desktop with no host looks for
-  `herdr-core` (the `core` setting, PATH, the login shell's PATH, `/usr/bin` where the Arch `regina-core` package
-  puts it, `~/.local/bin`, Homebrew, mise, Nix, cargo), starts it with `herdr-core server start`, and lists it as
-  "This computer". With none installed the empty state offers **Install herdr-core** (the core's own installer),
-  and Settings > General shows its version, **Start**, and **Update** (`herdr-core update`, terminals kept; a core
+  `regina-core` (the `core` setting, PATH, the login shell's PATH, `/usr/bin` where the Arch `regina-core` package
+  puts it, `~/.local/bin`, Homebrew, mise, Nix, cargo), starts it with `regina-core server start`, and lists it as
+  "This computer". With none installed the empty state offers **Install regina-core** (the core's own installer),
+  and Settings > General shows its version, **Start**, and **Update** (`regina-core update`, terminals kept; a core
   a package manager owns says which command to run). Only one of these steps runs at a time, on a thread, and the
   screen follows its state.
 - **Machines** (Settings > Machines): the active host's `machine.list`, and add, rename and remove through the
   core's own calls (`Backend::rpc`, one generic request that regina-client's port passes through). On this computer
-  an add goes through `herdr-core machine add` instead, because only the CLI can copy `rgn` to the machine
+  an add goes through `regina-core machine add` instead, because only the CLI can copy `rgn` to the machine
   (`--install`). Logging in to a machine that asks for a password needs a terminal (`rgn machine login`).
 - **Updates**: GitHub's latest release is asked for at launch and every twelve hours; when it is newer than the
   running version a banner and Settings > General say so with the command to run (the AUR helper on Arch, brew

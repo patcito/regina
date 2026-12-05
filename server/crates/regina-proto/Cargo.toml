@@ -1,0 +1,13 @@
+[package]
+name = "regina-proto"
+description = "Regina's wire contract without I/O: frames, datagrams, the auth preamble, pairing links, JSON-RPC errors, terminal ids and names, key names, the holder protocol and the OpenRPC document"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

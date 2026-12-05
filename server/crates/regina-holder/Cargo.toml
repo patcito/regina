@@ -1,0 +1,15 @@
+[package]
+name = "regina-holder"
+description = "The holder: a small process that owns the PTYs and programs of a core's terminals, so they outlive the core (COMPAT H1, H2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+regina-proto.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+{
+  "example": {
+    "machines": [
+      {
+        "host": "<host>",
+        "id": "<id>",
+        "keeps_running_after_logout": null,
+        "logout_linger_user": null,
+        "name": "loop",
+        "session": "m2",
+        "state": "connecting",
+        "target": "sh -c",
+        "temporary": false,
+        "version": "0.1.39",
+        "via": true
+      }
+    ]
+  },
+  "shape": {
+    "machines": [
+      {
+        "host": "string",
+        "id": "string",
+        "keeps_running_after_logout": null,
+        "logout_linger_user": null,
+        "name": "string",
+        "session": "string",
+        "state": "string",
+        "target": "string",
+        "temporary": "bool",
+        "version": "string",
+        "via": "bool"
+      }
+    ]
+  }
+}

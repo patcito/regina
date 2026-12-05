@@ -143,6 +143,66 @@ struct MachineBook {
     asked_at: f64,
 }
 
+/// A host's core offering a previous server's state to import (COMPAT H9):
+/// asked once per connection (`server.status.previous_state`), and again
+/// every [`PREVIOUS_POLL_MS`] while an import it started runs (a failed one
+/// leaves the core up, with `server.status.import_error`).
+#[derive(Clone, Debug, Default)]
+struct PreviousBook {
+    /// Asked on this connection already.
+    asked: bool,
+    /// The `server.status` call in flight.
+    status: Option<u64>,
+    /// When `server.status` was last asked (ms).
+    asked_at: f64,
+    /// The previous state folder the core offers ("" when none).
+    path: String,
+    /// The `server.import_previous` call in flight.
+    importing: Option<u64>,
+    /// When the core said an import started (ms; 0: none running).
+    started_at: f64,
+    /// Why the last import failed, as the core says it ("" when it did not).
+    error: String,
+    /// What the last import said.
+    note: String,
+}
+
+/// How often a running import is asked after (ms), and how long at most.
+const PREVIOUS_POLL_MS: f64 = 2_000.0;
+const PREVIOUS_WAIT_MS: f64 = 120_000.0;
+
+/// The one-button import prompt for one host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviousView {
+    /// The host's core found a previous server's state and offers it.
+    pub offered: bool,
+    pub path: String,
+    pub busy: bool,
+    pub note: String,
+    /// The last import failed: why ("" when it did not). The button tries again.
+    pub error: String,
+}
+
+/// The previous state folder a `server.status` answer offers, if any.
+pub fn previous_path(status_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(status_json).ok()?;
+    v.get("previous_state")?.get("path")?.as_str().filter(|p| !p.is_empty()).map(str::to_owned)
+}
+
+/// What a `server.status` answer says about an import: one running, and the
+/// last one's failure ("" when it did not fail).
+pub fn import_status(status_json: &str) -> (bool, String) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(status_json) else { return (false, String::new()) };
+    let error = v.get("import_error").map_or(String::new(), |e| {
+        let msg = e["message"].as_str().unwrap_or("the import failed");
+        match e["hint"].as_str().filter(|h| !h.is_empty()) {
+            Some(h) => format!("{msg} ({h})"),
+            None => msg.to_string(),
+        }
+    });
+    (v.get("importing").is_some_and(|i| !i.is_null()), error)
+}
+
 /// What the Machines screen shows for one host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MachinesView {
@@ -634,6 +694,8 @@ pub struct AppCore {
     settled: BTreeSet<String>,
     /// What each host's core says about the machines it reaches, while the Machines screen is open.
     machine_books: BTreeMap<HostId, MachineBook>,
+    /// What each host's core offers to import from a previous server.
+    previous: BTreeMap<HostId, PreviousBook>,
     /// When the Machines screen last asked (ms), so the lists are only fetched while it is in use.
     machines_wanted: f64,
     now: f64,
@@ -712,6 +774,7 @@ impl AppCore {
             zoomed: BTreeSet::new(),
             settled: BTreeSet::new(),
             machine_books: BTreeMap::new(),
+            previous: BTreeMap::new(),
             machines_wanted: f64::NEG_INFINITY,
             now: 0.0,
             hosts_dirty: false,
@@ -1108,7 +1171,7 @@ impl AppCore {
         if info.address.trim().is_empty() || info.token.trim().is_empty() || info.port == 0 {
             return Err(PairError::Invalid("The pairing is incomplete.".into()));
         }
-        // herdr-core has no trust on first use and regina-client dials only a
+        // regina-core has no trust on first use and regina-client dials only a
         // pinned certificate: a host without a pin could never connect, and
         // its token would go to whoever answered first.
         if pairing::normalize_fingerprint(&info.cert_sha256).map_or(true, |f| f.is_empty() || f != info.cert_sha256) {
@@ -1313,6 +1376,15 @@ impl AppCore {
             match e {
                 BackendEvent::Log { host, line } => self.log(format!("{host}: {line}")),
                 BackendEvent::State { host, state } => {
+                    // A core that comes back (after an import, a new one) is asked again.
+                    if !state.is_connected() {
+                        if let Some(b) = self.previous.get_mut(&host) {
+                            b.asked = false;
+                            b.status = None;
+                            // A core that handed over for the import: the next one says how it went.
+                            b.started_at = 0.0;
+                        }
+                    }
                     if matches!(state, ConnectionState::Reconnecting { .. }) && !self.auto_reconnect {
                         // The client would retry on its own: hang up instead, as asked.
                         self.log(format!("{host}: connection lost; not reconnecting (Reconnect Automatically is off)"));
@@ -1385,6 +1457,7 @@ impl AppCore {
                         self.git_answer(&host, token, result);
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
+                    } else if self.previous_answer(&host, token, &result) {
                     } else {
                         self.machine_answer(&host, token, result);
                     }
@@ -1393,6 +1466,7 @@ impl AppCore {
             }
         }
         self.poll_machines(now);
+        self.poll_previous(now);
         self.poll_git(now);
         self.send_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
@@ -1474,6 +1548,103 @@ impl AppCore {
             },
             None => MachinesView { connected, ..Default::default() },
         }
+    }
+
+    // ---- a previous server's state (COMPAT H9) --------------------------------------
+
+    /// The import prompt for `host`: shown while its core offers a previous
+    /// server's state (a core with no terminals of its own yet).
+    pub fn previous_state(&self, host: &str) -> PreviousView {
+        match self.previous.get(host) {
+            Some(b) => PreviousView {
+                offered: !b.path.is_empty(),
+                path: b.path.clone(),
+                busy: b.importing.is_some() || b.started_at > 0.0,
+                note: b.note.clone(),
+                error: b.error.clone(),
+            },
+            None => PreviousView::default(),
+        }
+    }
+
+    /// The one button: `server.import_previous` on `host`'s core. Its core
+    /// hands over to one on the imported state; the connection comes back to
+    /// it. A failure leaves the core up: it is asked until it says.
+    pub fn import_previous(&mut self, host: &str) -> Result<(), String> {
+        if self.previous.get(host).is_none_or(|b| b.path.is_empty()) {
+            return Err("Nothing to import on this host.".into());
+        }
+        if self.previous.get(host).is_some_and(|b| b.importing.is_some() || b.started_at > 0.0) {
+            return Ok(());
+        }
+        let token = self.backend_mut().rpc(host, "server.import_previous", "{}".into()).map_err(|e| e.to_string())?;
+        let b = self.previous.entry(host.to_string()).or_default();
+        b.importing = Some(token);
+        b.note.clear();
+        b.error.clear();
+        Ok(())
+    }
+
+    /// Asks each newly connected host's core once whether it offers a
+    /// previous state, and a host whose import runs every few seconds.
+    fn poll_previous(&mut self, now: f64) {
+        for c in self.all_configs() {
+            if !self.backend().state(&c.id).is_connected() {
+                continue;
+            }
+            let b = self.previous.entry(c.id.clone()).or_default();
+            if b.started_at > 0.0 && now - b.started_at > PREVIOUS_WAIT_MS {
+                b.started_at = 0.0;
+                b.note = "The import has not finished yet; its core says more (rgn server status).".into();
+            }
+            let again = b.started_at > 0.0 && now - b.asked_at >= PREVIOUS_POLL_MS;
+            if b.status.is_some() || (b.asked && !again) {
+                continue;
+            }
+            b.asked = true;
+            b.asked_at = now;
+            if let Ok(token) = self.backend_mut().rpc(&c.id, "server.status", "{}".into()) {
+                if let Some(b) = self.previous.get_mut(&c.id) {
+                    b.status = Some(token);
+                }
+            }
+        }
+    }
+
+    /// A `server.status` or `server.import_previous` answer of this book (true when it was one).
+    fn previous_answer(&mut self, host: &str, token: u64, result: &Result<String, String>) -> bool {
+        let now = self.now;
+        let Some(b) = self.previous.get_mut(host) else { return false };
+        if b.status == Some(token) {
+            b.status = None;
+            // An older core (or an error) offers nothing.
+            let text = result.as_ref().ok();
+            b.path = text.and_then(|t| previous_path(t)).unwrap_or_default();
+            let (running, error) = text.map(|t| import_status(t)).unwrap_or_default();
+            b.error = error;
+            if b.started_at > 0.0 && !running && !b.error.is_empty() {
+                b.started_at = 0.0;
+                b.note = format!("Could not import: {}", b.error);
+                let note = b.note.clone();
+                self.log(format!("{host}: {note}"));
+            }
+            return true;
+        }
+        if b.importing == Some(token) {
+            b.importing = None;
+            match result {
+                Ok(_) => {
+                    b.note = "Importing your previous server's state. Its terminals keep running.".into();
+                    b.started_at = now.max(1.0);
+                    b.asked_at = now;
+                }
+                Err(e) => b.note = format!("Could not import: {e}"),
+            }
+            let note = b.note.clone();
+            self.log(format!("{host}: {note}"));
+            return true;
+        }
+        false
     }
 
     /// Asks every connected host for its machines now and then while the
@@ -2332,7 +2503,7 @@ impl AppCore {
     pub fn tab_picture(&self, key_text: &str) -> Option<OverviewTab> {
         let key = TerminalKey::decode(key_text)?;
         for space in self.spaces(&key.host) {
-            for tab in space.tabs.iter().filter(|t| t.terminals.iter().any(|k| k == key_text)) {
+            if let Some(tab) = space.tabs.iter().find(|t| t.terminals.iter().any(|k| k == key_text)) {
                 return Some(OverviewTab {
                     id: tab.id.clone(),
                     key: tab.key.clone(),
@@ -3328,6 +3499,72 @@ mod tests {
     }
 
     #[test]
+    fn a_core_that_offers_a_previous_state_gets_the_one_import_button() {
+        assert_eq!(previous_path(r#"{"live":0,"previous_state":{"path":"/s/prev-core/default","terminals":2}}"#).as_deref(), Some("/s/prev-core/default"));
+        assert_eq!(previous_path(r#"{"live":0}"#), None, "a core with nothing to offer (or 0.1.39)");
+        assert_eq!(previous_path("not json"), None);
+        let mut a = demo_app();
+        a.tick(1_000.0);
+        a.tick(2_000.0);
+        // The demo core is asked once and offers nothing.
+        assert!(a.previous.get("demostudio").is_some_and(|b| b.asked && b.status.is_none()));
+        assert!(!a.previous_state("demostudio").offered);
+        assert!(a.import_previous("demostudio").is_err(), "no button without an offer");
+        // A core that offers one: the button shows, a press calls the core, and its answer is the note.
+        a.previous.insert("demostudio".into(), PreviousBook { asked: true, status: Some(7), ..Default::default() });
+        assert!(a.previous_answer("demostudio", 7, &Ok(r#"{"previous_state":{"path":"/s/prev-core/default"}}"#.into())));
+        let v = a.previous_state("demostudio");
+        assert!(v.offered && v.path == "/s/prev-core/default" && !v.busy, "{v:?}");
+        a.import_previous("demostudio").unwrap();
+        assert!(a.previous_state("demostudio").busy);
+        a.tick(3_000.0);
+        let v = a.previous_state("demostudio");
+        assert!(!v.busy && v.note.starts_with("Could not import"), "the demo core has no import: {v:?}");
+        let token = 99;
+        a.previous.get_mut("demostudio").unwrap().importing = Some(token);
+        assert!(a.previous_answer("demostudio", token, &Ok(r#"{"importing":true}"#.into())));
+        let v = a.previous_state("demostudio");
+        assert!(v.busy && v.note.starts_with("Importing"), "{v:?}");
+        assert!(!a.previous_answer("demostudio", 12345, &Ok(String::new())), "another call's answer is not ours");
+    }
+
+    #[test]
+    fn a_failed_import_is_shown_with_a_retry_not_taken_for_success() {
+        assert_eq!(import_status(r#"{"live":0}"#), (false, String::new()));
+        assert_eq!(import_status(r#"{"importing":{"from":"/s/p"}}"#), (true, String::new()));
+        assert_eq!(
+            import_status(r#"{"import_error":{"kind":"io","message":"/s/p/terminals.json: writable by others","hint":"","from":"/s/p"}}"#),
+            (false, "/s/p/terminals.json: writable by others".to_string())
+        );
+        assert_eq!(import_status(r#"{"import_error":{"message":"no","hint":"look"}}"#).1, "no (look)");
+        let mut a = demo_app();
+        a.tick(1_000.0);
+        a.previous.insert("demostudio".into(), PreviousBook { asked: true, status: Some(7), ..Default::default() });
+        assert!(a.previous_answer("demostudio", 7, &Ok(r#"{"previous_state":{"path":"/s/p"}}"#.into())));
+        // The press: the core starts the import and answers at once.
+        a.previous.get_mut("demostudio").unwrap().importing = Some(8);
+        assert!(a.previous_answer("demostudio", 8, &Ok(r#"{"importing":true,"from":"/s/p"}"#.into())));
+        assert!(a.previous_state("demostudio").busy, "still importing until the core says otherwise");
+        // The core stays up (nothing handed over): it is asked again a few seconds on.
+        let asked = a.previous["demostudio"].asked_at;
+        a.tick(asked + PREVIOUS_POLL_MS + 10.0);
+        assert!(a.previous["demostudio"].asked_at > asked, "asked again while the import runs");
+        // It says the import failed: shown, with the button to try again.
+        a.previous.get_mut("demostudio").unwrap().status = Some(9);
+        let failed = r#"{"previous_state":{"path":"/s/p"},"import_error":{"message":"/s/p/terminals.json: writable by others","hint":""}}"#;
+        assert!(a.previous_answer("demostudio", 9, &Ok(failed.into())));
+        let v = a.previous_state("demostudio");
+        assert!(!v.busy && v.offered, "{v:?}");
+        assert_eq!(v.error, "/s/p/terminals.json: writable by others");
+        assert!(v.note.starts_with("Could not import"), "{v:?}");
+        // While it still runs, a status without a failure keeps it busy.
+        a.previous.get_mut("demostudio").unwrap().started_at = 5.0;
+        a.previous.get_mut("demostudio").unwrap().status = Some(10);
+        assert!(a.previous_answer("demostudio", 10, &Ok(r#"{"previous_state":{"path":"/s/p"},"importing":{"from":"/s/p"}}"#.into())));
+        assert!(a.previous_state("demostudio").busy);
+    }
+
+    #[test]
     fn the_tab_walk_skips_the_tabs_put_away_and_a_blocked_one_comes_back() {
         // Ticked past the demo Codex terminal's first prompt: it is running, so
         // its tab can be settled (a blocked one never is).
@@ -3338,7 +3575,7 @@ mod tests {
         assert!(first.tabs.len() > 2, "{first:?}");
         let second = first.tabs[1].id.clone();
         let second_key = first.tabs[1].key.clone();
-        a.set_settled(&[second.clone()]);
+        a.set_settled(std::slice::from_ref(&second));
         // Out of the Tab Next/Previous walk of the others: the first tab's next
         // is the third, the third's previous is the first, and the last tab's
         // next wraps to the first.

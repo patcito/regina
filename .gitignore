@@ -1,4 +1,4 @@
-# Mobile build output and scratch (see mobile/README.md). The core keeps its
+# Mobile build output and scratch (see mobile/README.md). server/ keeps its
 # own .gitignore file.
 /mobile/libs/
 /mobile/dist/
@@ -6,3 +6,7 @@
 /mobile/crates/*/target/
 /mobile/**/.vendor/
 /shared/target/
+/shared/ghostty-vt/target/
+/dist/
+/docs/rewrite/conformance/target
+/.p/

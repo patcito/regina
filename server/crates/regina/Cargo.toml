@@ -1,0 +1,19 @@
+[package]
+name = "regina"
+description = "The Regina server binary: the core, its holders and the rgn command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "regina-core"
+path = "src/main.rs"
+
+[dependencies]
+regina-core.workspace = true
+regina-cli.workspace = true
+regina-holder.workspace = true
+
+[lints]
+workspace = true

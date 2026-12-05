@@ -121,8 +121,7 @@ fn colours_and_attributes() {
 
 #[test]
 fn light_theme_with_a_bar_cursor() {
-    let mut set = Settings::default();
-    set.theme = regina_frame::theme::PAPER.clone();
+    let set = Settings { theme: regina_frame::theme::PAPER.clone(), ..Settings::default() };
     let mut s = session(30, 5, set);
     let now = Instant::now();
     s.ingest(StreamEvent::Data(b"\x1b[6 q\x1b[32m~/regina\x1b[0m on \x1b[35mmain\x1b[0m\r\n\x1b[31merror\x1b[0m: \x1b[1mbold red\x1b[0m\r\n$ git st".to_vec()), now);
@@ -235,8 +234,7 @@ fn find_screen(settings: Settings) -> TerminalSession<RecordingLink> {
 fn find_lights_every_match_and_the_current_one() {
     let mut s = find_screen(Settings::default());
     check("find-dark", &draw(&s.frame(), 0, 0.0));
-    let mut set = Settings::default();
-    set.theme = regina_frame::theme::PAPER.clone();
+    let set = Settings { theme: regina_frame::theme::PAPER.clone(), ..Settings::default() };
     let mut s = find_screen(set);
     check("find-light", &draw(&s.frame(), 0, 0.0));
 }

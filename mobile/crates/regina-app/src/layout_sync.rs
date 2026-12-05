@@ -1,11 +1,11 @@
-//! One host's copy of the workspace document (`herdr-app`) and how edits reach
+//! One host's copy of the workspace document (`regina-app`) and how edits reach
 //! the core. The core keeps the document with a `version`: a write names the
 //! version it was made against and is refused (a conflict) when someone else
 //! wrote first. Edits are therefore kept as [`Op`]s, not as a finished
 //! document: after a conflict the same ops are applied again to what the core
 //! now holds, so a rename on the phone and a new tab on the desktop both land.
 //!
-//! No I/O lives here: the backend asks [`Sync::next`] what to send, and
+//! No I/O lives here: the backend asks [`Sync::next_request`] what to send, and
 //! reports the answers with [`Sync::got`] and [`Sync::wrote`].
 
 use crate::layout::{Document, Op};
@@ -130,7 +130,7 @@ impl Sync {
     }
 
     /// The next request to send, if any. One is out at a time.
-    pub fn next(&mut self) -> Option<Send> {
+    pub fn next_request(&mut self) -> Option<Send> {
         if self.waiting != Waiting::Nothing {
             return None;
         }
@@ -247,7 +247,7 @@ mod tests {
 
     fn loaded(doc: Value, version: u64) -> Sync {
         let mut s = Sync::default();
-        assert_eq!(s.next(), Some(Send::Get));
+        assert_eq!(s.next_request(), Some(Send::Get));
         s.got(Ok((doc, version)));
         assert!(s.loaded());
         s
@@ -257,10 +257,10 @@ mod tests {
     fn nothing_is_written_before_the_document_is_read() {
         let mut s = Sync::default();
         s.push([Op::AddSpace { space: space("a", "t1") }]);
-        assert_eq!(s.next(), Some(Send::Get));
-        assert_eq!(s.next(), None, "one request at a time");
+        assert_eq!(s.next_request(), Some(Send::Get));
+        assert_eq!(s.next_request(), None, "one request at a time");
         s.got(Ok((json!({"spaces": []}), 4)));
-        let Some(Send::Set { version, value }) = s.next() else { panic!("the edit goes out") };
+        let Some(Send::Set { version, value }) = s.next_request() else { panic!("the edit goes out") };
         assert_eq!(version, 4);
         assert_eq!(value["spaces"][0]["id"], "a");
     }
@@ -270,7 +270,7 @@ mod tests {
         let mut s = loaded(json!({"spaces": []}), 1);
         s.push([Op::AddSpace { space: space("a", "t1") }]);
         assert_eq!(s.view().spaces.len(), 1);
-        s.next();
+        s.next_request();
         assert_eq!(s.view().spaces.len(), 1);
         s.wrote(SetOutcome::Written(2));
         assert_eq!(s.view().spaces.len(), 1);
@@ -281,12 +281,12 @@ mod tests {
     fn a_conflict_applies_the_same_edits_to_what_the_core_holds() {
         let mut s = loaded(json!({"spaces": [{"id": "x", "tabs": []}]}), 1);
         s.push([Op::AddSpace { space: space("mine", "t1") }]);
-        let Some(Send::Set { version, .. }) = s.next() else { panic!() };
+        let Some(Send::Set { version, .. }) = s.next_request() else { panic!() };
         assert_eq!(version, 1);
         // Another client wrote a space and a field we do not know first.
         let theirs = json!({"spaces": [{"id": "x", "tabs": []}, {"id": "theirs", "tabs": [], "color": "teal"}], "extra": 1});
         s.wrote(SetOutcome::Conflict { value: theirs, version: 2 });
-        let Some(Send::Set { version, value }) = s.next() else { panic!("sent again") };
+        let Some(Send::Set { version, value }) = s.next_request() else { panic!("sent again") };
         assert_eq!(version, 2);
         let ids: Vec<_> = value["spaces"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
         assert_eq!(ids, ["x", "theirs", "mine"]);
@@ -301,7 +301,7 @@ mod tests {
     fn an_edit_that_changes_nothing_sends_nothing() {
         let mut s = loaded(json!({"spaces": [{"id": "a", "name": "n", "tabs": []}]}), 1);
         s.push([Op::RenameSpace { id: "a".into(), name: "n".into() }, Op::CloseSpace { id: "gone".into() }]);
-        assert_eq!(s.next(), None);
+        assert_eq!(s.next_request(), None);
         assert!(!s.busy());
     }
 
@@ -309,9 +309,9 @@ mod tests {
     fn a_closed_space_edit_after_a_conflict_that_removed_it_is_dropped() {
         let mut s = loaded(json!({"spaces": [{"id": "a", "tabs": []}]}), 1);
         s.push([Op::RenameSpace { id: "a".into(), name: "new".into() }]);
-        s.next();
+        s.next_request();
         s.wrote(SetOutcome::Conflict { value: json!({"spaces": []}), version: 2 });
-        assert_eq!(s.next(), None, "nothing left to rename");
+        assert_eq!(s.next_request(), None, "nothing left to rename");
         assert!(s.view().spaces.is_empty());
     }
 
@@ -320,7 +320,7 @@ mod tests {
         let mut s = loaded(json!({"spaces": []}), 1);
         s.push([Op::AddSpace { space: space("a", "t1") }]);
         for v in 2..20u64 {
-            if s.next().is_none() {
+            if s.next_request().is_none() {
                 break;
             }
             s.wrote(SetOutcome::Conflict { value: json!({"spaces": []}), version: v });
@@ -333,36 +333,36 @@ mod tests {
     fn a_document_we_cannot_read_is_never_written_over() {
         let mut s = Sync::default();
         s.push([Op::AddSpace { space: space("a", "t1") }]);
-        assert_eq!(s.next(), Some(Send::Get));
+        assert_eq!(s.next_request(), Some(Send::Get));
         s.got(Ok((json!({"spaces": 5}), 7)));
         assert!(!s.loaded());
         assert!(s.error().contains("Cannot read"));
-        assert_eq!(s.next(), None);
+        assert_eq!(s.next_request(), None);
         s.changed();
-        assert_eq!(s.next(), Some(Send::Get));
+        assert_eq!(s.next_request(), Some(Send::Get));
     }
 
     #[test]
     fn a_failed_write_reports_and_reads_again() {
         let mut s = loaded(json!({"spaces": []}), 1);
         s.push([Op::AddSpace { space: space("a", "t1") }]);
-        s.next();
+        s.next_request();
         s.wrote(SetOutcome::Failed("read-only key".into()));
         assert_eq!(s.take_error(), "read-only key");
         assert!(s.view().spaces.is_empty());
-        assert_eq!(s.next(), Some(Send::Get));
+        assert_eq!(s.next_request(), Some(Send::Get));
     }
 
     #[test]
     fn a_reconnect_reads_again_and_keeps_unsent_edits() {
         let mut s = loaded(json!({"spaces": []}), 1);
         s.push([Op::AddSpace { space: space("a", "t1") }]);
-        s.next();
+        s.next_request();
         s.reconnected();
         assert!(!s.loaded());
-        assert_eq!(s.next(), Some(Send::Get));
+        assert_eq!(s.next_request(), Some(Send::Get));
         s.got(Ok((json!({"spaces": []}), 5)));
-        let Some(Send::Set { version, .. }) = s.next() else { panic!("edit survives") };
+        let Some(Send::Set { version, .. }) = s.next_request() else { panic!("edit survives") };
         assert_eq!(version, 5);
     }
 
@@ -370,7 +370,7 @@ mod tests {
     fn a_change_event_reads_again_only_when_idle() {
         let mut s = loaded(json!({"spaces": []}), 1);
         s.changed();
-        assert_eq!(s.next(), Some(Send::Get));
+        assert_eq!(s.next_request(), Some(Send::Get));
         s.got(Ok((json!({"spaces": [{"id": "n", "tabs": []}]}), 2)));
         assert_eq!(s.view().spaces[0].id, "n");
     }

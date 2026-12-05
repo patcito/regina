@@ -1,4 +1,4 @@
-//! regina-client against a real herdr-core: pairing, QUIC and the TCP
+//! regina-client against a real regina-core: pairing, QUIC and the TCP
 //! fallback, a shell's input and output, resize, lists, completion, restart,
 //! refusals. `mobile/tests/run.sh client` builds the core and runs these.
 
@@ -97,7 +97,7 @@ fn pair_then_run_a_shell_over_quic() {
 }
 
 fn regina_wire_version(v: &str) -> (u64, u64, u64) {
-    // The client reads `0.1.27`, `hc 0.1.27` and `rgn 0.1.27` alike.
+    // The client reads `0.1.27` and `rgn 0.1.27` alike.
     let words: Vec<&str> = v.split_whitespace().collect();
     let last = words.last().copied().unwrap_or_default();
     let mut p = last.split('.').map(|n| n.parse::<u64>().unwrap_or(0));
@@ -220,6 +220,61 @@ fn a_wrong_token_or_pin_stops_for_good() {
     wait_for(&client, "retry", LONG, |s| {
         matches!(s, ConnectionState::Connecting { .. } | ConnectionState::Failed { .. })
     });
+}
+
+/// Another device behind this device's address keeps presenting a wrong
+/// token, so the core throttles that address (COMPAT D3): one token check a
+/// second, the other connections refused as busy before the handshake. This
+/// device, with the right token, must keep retrying with backoff and get in,
+/// never stop as if its own token were refused. Over QUIC and over TCP.
+#[test]
+fn a_device_behind_a_throttled_address_still_gets_in() {
+    let core = Core::start();
+    let failed = |c: &Client| c.history().iter().any(|e| matches!(e.event, Event::State(ConnectionState::Failed { .. })));
+    // A refusal as busy was seen, and retried as a reachability problem.
+    let busy = |c: &Client| {
+        c.history().iter().any(|e| {
+            matches!(&e.event, Event::State(ConnectionState::Backoff { error, .. })
+                if error.kind == ErrorKind::Unreachable && error.retryable())
+        })
+    };
+    // QUIC: one refusal per wrong-token client; ten start the throttle.
+    let mut bad = core.host();
+    bad.token = "not-the-token-0123456789".into();
+    bad.tcp_address = None;
+    for _ in 0..10 {
+        let c = Client::connect(bad.clone(), quick());
+        wait_for(&c, "a wrong token refused", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+        c.disconnect();
+    }
+    // This device, QUIC only, right away: refused as busy, retried, then in.
+    let mut quic = core.host();
+    quic.tcp_address = None;
+    let good = Client::connect(quic, quick());
+    connected(&good);
+    assert_eq!(transport(&good), Transport::Quic);
+    assert!(busy(&good), "the throttled address was refused as busy first: {:?}", good.history());
+    assert!(!failed(&good), "never stopped as refused: {:?}", good.history());
+    good.disconnect();
+
+    // TCP only (a QUIC address that fails at once, so TCP is dialled at once):
+    // a wrong token is two refusals in a row; five clients are ten.
+    bad.address = "127.0.0.1:0".into();
+    bad.tcp_address = core.host().tcp_address;
+    for _ in 0..5 {
+        let c = Client::connect(bad.clone(), quick());
+        wait_for(&c, "a wrong TCP token refused", LONG, |s| matches!(s, ConnectionState::Failed { .. }));
+        c.disconnect();
+    }
+    let mut tcp = core.host();
+    tcp.address = bad.address.clone();
+    let good = Client::connect(tcp, quick());
+    connected(&good);
+    assert_eq!(transport(&good), Transport::TcpTls);
+    assert!(busy(&good), "refused as busy first: {:?}", good.history());
+    assert!(!failed(&good), "never stopped as refused: {:?}", good.history());
+    let log = std::fs::read_to_string(core.root.join("state/regina-core").join(&core.session).join("core.log")).unwrap_or_default();
+    assert_eq!(log.matches("presented 10 wrong tokens").count(), 2, "both transports throttled the address: {log}");
 }
 
 /// A code edited to name another token, pin or core is refused by the
@@ -517,7 +572,7 @@ fn dropping_a_client_mid_dial_returns_at_once() {
 
 /// The workspace document the port reads and writes with a version: a write against an old
 /// version comes back as the conflict with what the core holds, and a space's terminal carries
-/// the `herdr.space` and `herdr.tab` labels it was made with.
+/// the `regina.space` and `regina.tab` labels it was made with.
 #[test]
 fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
     use regina_client::port::{Network, PortEvent, Request};
@@ -540,7 +595,7 @@ fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
         };
         serde_json::from_str(&result.unwrap()).unwrap()
     };
-    let name = "herdr-app".to_string();
+    let name = "regina-app".to_string();
     let first = reply(Request::DocGet { name: name.clone(), on: None });
     assert!(first["value"].is_null());
     let v0 = first["version"].as_u64().unwrap();
@@ -565,7 +620,7 @@ fn the_port_reads_and_writes_the_workspace_document_with_a_version() {
     };
     let got = core.ok(&["get", &address, "--json"]);
     let labels = got.to_string();
-    assert!(labels.contains("herdr.space") && labels.contains("sp1") && labels.contains("herdr.tab") && labels.contains("tb1"), "{labels}");
+    assert!(labels.contains("regina.space") && labels.contains("sp1") && labels.contains("regina.tab") && labels.contains("tb1"), "{labels}");
 }
 
 /// A call the port has no typed request for (`machine.list`, `machine.add`, ...) goes to the core as

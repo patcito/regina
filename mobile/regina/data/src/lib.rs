@@ -61,13 +61,13 @@ mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    About, AppUpdate, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
 
 /// Pairing codes (scanned, or a `regina://pair` link) read by regina-client's own
-/// parser, `regina_client::pairing::parse`: herdr-core's format and limits
+/// parser, `regina_client::pairing::parse`: regina-core's format and limits
 /// exactly (`rgn pair`), the version, the pin, the addresses and the token checked.
 pub struct WireParser;
 
@@ -730,7 +730,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
             backend: "regina-client over QUIC, pinned TCP+TLS fallback".into(),
             licenses: [
                 ("Regina", "Apache-2.0"),
-                ("herdr", "Apache-2.0"),
+                ("regina", "Apache-2.0"),
                 ("ghostty (libghostty-vt)", "MIT"),
                 ("Expo Exact", "MIT"),
                 ("serde, serde_json", "MIT or Apache-2.0"),
@@ -826,6 +826,7 @@ fn placeholder(source: &str) -> Option<Value> {
         .to_value(),
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
+        "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new() }.to_value(),
         "controlInbox" => Value::list(vec![]),
         "controlAck" => reply(true, String::new(), "", String::new()),
         "coreStatus" => CoreStatus {
@@ -1007,6 +1008,20 @@ impl Regina {
                         .collect(),
                 }
                 .to_value()
+            }
+            // A previous server's state the host's core offers (H9), and its one button.
+            "previousState" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let v = core.previous_state(&text(args, 0));
+                PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note, error: v.error }.to_value()
+            }
+            "importPrevious" => {
+                core.set_demo(flag(args, 1));
+                match core.import_previous(&text(args, 0)) {
+                    Ok(()) => ok("Importing your previous server's state."),
+                    Err(e) => refused(e),
+                }
             }
             // Add, rename or remove a machine over the host's core (the answer is the list's note, later).
             "machineDo" => {
@@ -1514,9 +1529,9 @@ impl Regina {
 }
 
 /// Starts this computer's core the way the old app did when nothing answered
-/// on its socket: `herdr-core server start`, the core's own idempotent start
+/// on its socket: `regina-core server start`, the core's own idempotent start
 /// (it takes the core's lock, detaches, and returns once the core listens).
-/// Looks for `herdr-core` on PATH, then in `~/.local/bin` (where its installer
+/// Looks for `regina-core` on PATH, then in `~/.local/bin` (where its installer
 /// puts it). Never installs anything and never waits long: a launch must not
 /// hang on a core that will not start. `true` when the command succeeded.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2298,7 +2313,7 @@ impl Regina {
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
-        "machines" | "worktreeView" => Some(number(args, 1)),
+        "machines" | "worktreeView" | "previousState" => Some(number(args, 1)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
         _ => None,
     }
@@ -2471,8 +2486,8 @@ impl DataSource for Regina {
                 let mut old = regina_app::legacy::OldStore::read(&at);
                 // The old app started its core when none answered: so does this
                 // one, when this computer has had a core (its state is there), a
-                // `herdr-core` is installed, and the person did not remove the
-                // host. `herdr-core server start` is the core's own idempotent
+                // `regina-core` is installed, and the person did not remove the
+                // host. `regina-core server start` is the core's own idempotent
                 // start (it takes its own lock and detaches).
                 // A computer with no host at all and a core installed starts it too: it is
                 // how a desktop works with nothing set up (Settings > General offers the

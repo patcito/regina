@@ -1,4 +1,4 @@
-//! The workspace layout document (`herdr-app`) kept in the herdr core
+//! The workspace layout document (`regina-app`) kept in the regina core
 //! (`doc.get`/`doc.set`) and shared with the desktop app, which must be able to
 //! read it back unchanged. Spaces hold tabs, and a tab holds a pane tree this
 //! module treats as opaque (`root`): every key it does not know about is kept
