@@ -782,6 +782,9 @@ component Regina
   state replacing = false
   state scanTrack = ""
   state scanPayload = ""
+  // The pairing link's visit (`linkVisit`) that has paired already: a link pairs once
+  // as it opens (see `useLink`).
+  state linkTried = ""
   state pasteLink = ""
   state toast = ""
   // Find in the terminal (desktop and phone): the query is the terminal session's own (data/src/terminal.rs); these
@@ -1069,6 +1072,9 @@ component Regina
   derive waitingText = waitingRows.length == 1 ? (match waitingRows.at(0) { case some(r) => (r.blockedLabel != "" ? `${r.title}: ${r.blockedLabel}` : `${r.title} needs you`), case none => "" }) : `${waitingRows.length} sessions need you`
   derive onPage = match stack(nav).filter(e => e.name == "page").at(-1) { case some(e) => e.params.page, case none => "" }
   derive deepPayload = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => e.url, case none => "" }
+  // That link's visit: a navigation entry's id is never reused, so the same link opened
+  // again (a host removed and paired again) is a new visit and pairs again.
+  derive linkVisit = match stack(nav).filter(e => e.name == "pair").at(-1) { case some(e) => `${e.id}`, case none => "" }
   // A desktop window (Linux, Windows, macOS): a hardware keyboard and a mouse, no camera, no
   // soft keyboard to show or hide.
   derive desktop = layout == "desktop" or (layout == "auto" and (page.platform == "linux" or page.platform == "windows" or page.platform == "macos"))
@@ -1080,7 +1086,11 @@ component Regina
   // A desktop saves a download into its Downloads folder; a phone has none, so it reads the file and hands it to the share sheet.
   derive dlVerb = desktop ? "download" : "download-share"
   derive canScan = formats.tracks and formats.formats.includes("qr_code") and camera.available
-  derive scanned = match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }
+  // A code the camera that is on now sees. A resource keeps its last answer while its gate is
+  // shut and while it asks anew with other arguments: without `current` a code read once stayed
+  // here after the camera went off (and was paired again each time the last pairing settled,
+  // thousands of times a second in 0.1.39), and a new camera started on the old code.
+  derive scanned = scanTrack != "" and current(scan) ? (match first(scan.seen.filter(s => s.rawValue.startsWith("regina:"))) { case some(s) => s.rawValue, case none => "" }) : ""
   derive filtering = statusFilter.length > 0 or hostFilter != ""
   derive aimedHost = match first(hostList.filter(h => h.id == aimed)) { case some(h) => h.name, case none => "" }
   derive backCamera = MediaTrackConstraints(deviceId=none, groupId=none, facingMode=some("environment"), width=none, height=none, aspectRatio=none, frameRate=none, resizeMode=none, zoom=none, torch=none, sampleRate=none, sampleSize=none, channelCount=none, echoCancellation=none, autoGainControl=none, noiseSuppression=none, latency=none)
@@ -2287,18 +2297,24 @@ component Regina
     endTrack()
     scanPayload = ""
     nav = back(nav)
+  // A code read pairs once: taking it turns the camera off, and `scanned` reads only the camera
+  // that is on, so the gate stays shut when the pairing settles.
   task useScan when scanned != "" and scanPayload == "" key=scanned
     after(1, takeScan)
-  // A pairing link pairs as it opens; a new link is a new key, so one already
-  // tried does not run again.
-  task useLink when deepPayload != "" and not pending(paired) key=deepPayload
+  // A pairing link pairs once, as it opens. A gated task arms again on every commit
+  // that reopens its gate (Exact, contract-grammar "A gated task"), and `pending(paired)`
+  // reopens this one each time a pairing settles: so the visit it paired is kept in
+  // `linkTried` and shuts the gate, or a link whose pairing left it open (a refusal, a
+  // changed certificate, a route that stayed) paired again for ever.
+  task useLink when deepPayload != "" and linkVisit != linkTried and not pending(paired) key=linkVisit
     after(1, pairLinked)
   action takeScan
-    scanPayload = scanned
-    // The code is read: the camera goes off and the host pairs.
+    let code = scanned
+    scanPayload = code
+    // The code is read: the camera goes off (so `scanned` is empty) and the host pairs.
     endTrack()
     if not pending(paired)
-      send paired = pairPayload(scanned, false, demoMode)
+      send paired = pairPayload(code, false, demoMode)
     if haptics
       haptic("success")
   action rescan
@@ -2307,6 +2323,7 @@ component Regina
   action pairScanned
     send paired = pairPayload(scanPayload, false, demoMode)
   action pairLinked
+    linkTried = linkVisit
     send paired = pairPayload(deepPayload, false, demoMode)
 
   // ---- hosts ----

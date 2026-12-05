@@ -144,6 +144,43 @@ pub struct Regina {
     dl_ready: Vec<(String, Vec<u8>)>,
     /// The file being written for the share sheet (a piece at a time).
     dl_out: Option<DlOut>,
+    /// The last pairing asked for and its answer (see [`RecentPair`]).
+    recent_pair: Option<RecentPair>,
+}
+
+/// How long the same pairing asked for again is answered from [`RecentPair`].
+const PAIR_REPEAT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The last pairing and its answer: the very same pairing asked for again
+/// within [`PAIR_REPEAT`] gets that answer and is not run again (a loop that
+/// re-sends one code must not hang up the dial each pairing starts).
+/// Removing a host forgets it, so a host removed and paired again pairs.
+struct RecentPair {
+    key: String,
+    at: std::time::Instant,
+    answer: Value,
+}
+
+impl RecentPair {
+    /// The answer to give again, when `key` is this pairing asked for again in time.
+    fn repeat(&self, key: &str, now: std::time::Instant) -> Option<Value> {
+        (self.key == key && now.saturating_duration_since(self.at) < PAIR_REPEAT).then(|| self.answer.clone())
+    }
+}
+
+/// A pairing request's identity: its source and every argument (the code or
+/// the form, `replace`, Demo Mode), so a Replace after a refusal is a new one.
+fn pair_key(source: &str, args: &[Value]) -> String {
+    let mut key = source.to_string();
+    for a in args {
+        key.push('\u{1f}');
+        match (a.as_str(), a.as_bool()) {
+            (Some(s), _) => key.push_str(s),
+            (None, Some(b)) => key.push_str(if b { "true" } else { "false" }),
+            _ => {}
+        }
+    }
+    key
 }
 
 /// A downloaded file on its way to `app:/cache/dl/<name>`.
@@ -218,7 +255,7 @@ impl Default for Regina {
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, recent_pair: None }
     }
 }
 
@@ -1201,6 +1238,15 @@ impl Regina {
             }
             // ---- mutations ----
             "pairManual" | "pairPayload" => {
+                // The very same pairing asked for again at once is answered as the
+                // first one was and not run again: a screen that sends it in a loop
+                // (0.1.39 re-sent a scanned code thousands of times a second) must
+                // not hang up the dial each one starts.
+                let key = pair_key(source, args);
+                if let Some(answer) = self.recent_pair.as_ref().and_then(|r| r.repeat(&key, std::time::Instant::now())) {
+                    regina_client::logcat::info("pair: ignored duplicate payload");
+                    return Ok(Answer::Now(answer));
+                }
                 let (info, replace, demo) = if source == "pairManual" {
                     let form = ManualForm {
                         address: text(args, 0),
@@ -1226,10 +1272,18 @@ impl Regina {
                     info.quic.len(),
                     info.tcp.len()
                 ));
-                match core.pair(info, replace) {
+                let value = match core.pair(info, replace) {
                     Ok(PairOutcome::Added(id) | PairOutcome::Updated(id)) => {
                         regina_client::logcat::info(&format!("pair: host {id} stored, connecting"));
                         core.connect(&id);
+                        ok(id)
+                    }
+                    Ok(PairOutcome::Unchanged(id)) => {
+                        if core.connect_unless_live(&id) {
+                            regina_client::logcat::info(&format!("pair: host {id} already paired, connecting"));
+                        } else {
+                            regina_client::logcat::info(&format!("pair: host {id} already paired, its connection kept"));
+                        }
                         ok(id)
                     }
                     Err(PairError::PinChanged { host, name }) => {
@@ -1245,7 +1299,9 @@ impl Regina {
                         regina_client::logcat::warn(&format!("pair: refused: {e}"));
                         refused(e)
                     }
-                }
+                };
+                self.recent_pair = Some(RecentPair { key, at: std::time::Instant::now(), answer: value.clone() });
+                value
             }
             "renameHost" => match core.rename_host(&text(args, 0), &text(args, 1)) {
                 Ok(()) => ok(text(args, 0)),
@@ -1256,7 +1312,11 @@ impl Regina {
                 Err(e) => refused(e),
             },
             "removeHost" => match core.remove_host(&text(args, 0)) {
-                Ok(()) => ok(""),
+                Ok(()) => {
+                    // A host removed and paired again with the same code is a new pairing.
+                    self.recent_pair = None;
+                    ok("")
+                }
                 Err(e) => refused(e),
             },
             "connectHost" => {
@@ -2695,6 +2755,63 @@ mod tests {
         assert!(!format!("{shown:?}").contains(tok));
         // The dependency-free parser in regina-app agrees with it.
         assert_eq!(pairing::parse_payload(&code).unwrap(), p);
+    }
+
+    /// 0.1.39 sent one scanned code to pairPayload thousands of times a second
+    /// and each pairing hung up the dial the one before had started, so the
+    /// host never connected. The same pairing asked again at once is answered
+    /// as before and runs nothing; a removed host pairs again.
+    #[test]
+    fn the_same_pairing_asked_again_at_once_is_not_run_again() {
+        let mut r = Regina::default();
+        let mut store = Store::new(r.grants(), Vec::new());
+        r.core.load(None, None);
+        r.core.set_demo(true);
+        let mut ask = |r: &mut Regina, source: &str, args: &[Value]| {
+            let mut answer = r.answer(&mut store, source, args).unwrap();
+            for _ in 0..4 {
+                match answer {
+                    Answer::Now(v) => return v,
+                    // The hosts file is written, then the held reply lands.
+                    Answer::Later(_) => {
+                        answer = DataSource::parse(r, &mut store, source, args, Outcome::Storage(b"{}".to_vec())).unwrap()
+                    }
+                }
+            }
+            panic!("{source} kept answering later");
+        };
+        let fp = regina_app::mock::MOCK_CERT;
+        let code = format!("regina://pair?v=1&n=Lab&q=lab.local%3A4433&pin={fp}&tok=shared-test-token-0123456789");
+        let pair = [Value::str(&code), Value::Bool(false), Value::Bool(true)];
+        let first = Reply::from_value(&ask(&mut r, "pairPayload", &pair)).unwrap();
+        assert!(first.ok && first.id == "h1", "{first:?}");
+        let state = |r: &Regina| r.core.host_rows().into_iter().find(|h| h.id == "h1").unwrap().state_kind;
+        assert_eq!(state(&r), "connecting");
+        let logs = r.core.logs().len();
+        for _ in 0..50 {
+            let again = Reply::from_value(&ask(&mut r, "pairPayload", &pair)).unwrap();
+            assert_eq!((again.ok, again.id.as_str()), (true, "h1"));
+        }
+        // Nothing ran: no re-pair, no hang-up, the first dial goes on.
+        assert_eq!(r.core.logs().len(), logs, "{:?}", r.core.logs());
+        assert_eq!(state(&r), "connecting");
+        assert_eq!(r.core.paired().len(), 1);
+        // A Replace after a refusal is another request, and runs (the same pin: nothing to replace).
+        let replace = [Value::str(&code), Value::Bool(true), Value::Bool(true)];
+        assert!(Reply::from_value(&ask(&mut r, "pairPayload", &replace)).unwrap().ok);
+        assert_eq!(state(&r), "connecting", "the same code replaced keeps the dial too");
+        // Removed, then paired again with the same code: a new host.
+        assert!(Reply::from_value(&ask(&mut r, "removeHost", &[Value::str("h1")])).unwrap().ok);
+        let again = Reply::from_value(&ask(&mut r, "pairPayload", &pair)).unwrap();
+        assert!(again.ok && again.id == "h2", "{again:?}");
+        assert_eq!(r.core.paired().len(), 1);
+        // The window: the same key later than PAIR_REPEAT runs again.
+        let now = std::time::Instant::now();
+        let recent = RecentPair { key: "k".into(), at: now, answer: ok("h1") };
+        assert!(recent.repeat("k", now + PAIR_REPEAT / 2).is_some());
+        assert!(recent.repeat("k", now + PAIR_REPEAT).is_none());
+        assert!(recent.repeat("other", now).is_none());
+        assert_ne!(pair_key("pairPayload", &pair), pair_key("pairPayload", &replace));
     }
 
     fn deferred(r: Result<Value, DataError>) -> bool {

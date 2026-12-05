@@ -176,9 +176,11 @@ mkdir -p "$out_dir"
 export EXACT_FEEDBACK=0
 [ "$PLATFORM" = android ] && [ "$BUNDLE" = 0 ] && export EXACT_UPDATE_TRUST=production
 log="$out_dir/$name.log"
+# The device log's first line names the commit (lib.sh, regina_git_sha).
+REGINA_GIT_SHA="$(regina_git_sha)"; export REGINA_GIT_SHA
 note "bun regina/exact.mjs ${exact_args[*]} (log: $log)"
 set +e
-in_mobile EXACT_FEEDBACK EXACT_UPDATE_TRUST EXACT_VERSION EXACT_BUILD_NUMBER \
+in_mobile EXACT_FEEDBACK EXACT_UPDATE_TRUST EXACT_VERSION EXACT_BUILD_NUMBER REGINA_GIT_SHA \
   ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME JAVA_HOME \
   EXACT_KEYSTORE EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD \
   EXACT_APPLE_SDK EXACT_APPLE_CODESIGN -- \

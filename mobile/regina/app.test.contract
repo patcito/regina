@@ -2846,3 +2846,74 @@ test "the desktop keeps its own: the Agents panel and the Ctrl+K dialog, none of
   tap "terminal-more"
   clock settle
   expect tree missing "tmenu-find"
+
+// 0.1.39 paired one scanned code thousands of times a second: a gated task arms again on
+// every commit that reopens its gate, and the scan's and the link's gates reopened each time
+// a pairing settled. The camera cannot be driven here (no getUserMedia on this host); the
+// link, whose gate had the same shape, is sent once per visit whatever its answer. Each send
+// refreshes the host list: none may follow the first answer.
+test "a pairing link is sent once, even when its pairing is refused"
+  stored demoMode true
+  at "/pair?v=1&q=lab.local%3A4433&tok=first-token-0123456789"
+  clock +1000
+  clock data
+  clock settle
+  expect text "link-invalid" == "This pairing code is refused: no certificate pin."
+  expect tree has "route-pair"
+  perf
+    clock +5
+    clock data
+    clock +5
+    clock data
+    clock +5
+    clock data
+    clock +5
+    clock data
+  expect perf query hostList == 0
+  expect tree has "route-pair"
+
+// Removing a host and opening the same link again pairs it again: the link pairs once per
+// visit (a navigation entry's id is never reused), not once per code.
+test "a host removed and paired again by the same link pairs and connects"
+  stored demoMode true
+  at "/pair?v=1&n=Lab&q=lab.local%3A4433&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tok=first-token-0123456789"
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "route-home"
+  perf
+    clock +5
+    clock data
+    clock +5
+    clock data
+  expect perf query hostList == 0
+  tap "open-settings"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  clock +1000
+  clock data
+  tap "hostrow-h1"
+  clock settle
+  clock data
+  tap "hostdetail-remove"
+  tap "remove-host-confirm"
+  clock data
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "hostrow-h1"
+  tap "hosts-add"
+  clock settle
+  type "connect-link" "regina://pair?v=1&n=Lab&q=lab.local%3A4433&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tok=first-token-0123456789"
+  tap "connect-link-pair"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "route-home"
+  expect tree missing "route-pair"
+  clock +1000
+  clock +1000
+  clock data
+  expect text "host-title-h2" == "Lab"

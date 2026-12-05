@@ -116,7 +116,8 @@ else
   note "bun regina/exact.mjs linux --json (log: $log)"
   set +e
   REGINA_APP_VERSION="$(regina_version)"; export REGINA_APP_VERSION
-  in_mobile EXACT_FEEDBACK REGINA_APP_VERSION -- bun --no-env-file regina/exact.mjs linux --json >"$log.json" 2>"$log"
+  REGINA_GIT_SHA="$(regina_git_sha)"; export REGINA_GIT_SHA
+  in_mobile EXACT_FEEDBACK REGINA_APP_VERSION REGINA_GIT_SHA -- bun --no-env-file regina/exact.mjs linux --json >"$log.json" 2>"$log"
   status=$?
   set -e
   result="$(tail -n 1 "$log.json" 2>/dev/null || true)"
