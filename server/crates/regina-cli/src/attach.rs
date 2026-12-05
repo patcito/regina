@@ -3,56 +3,15 @@
 
 use crate::Ctx;
 use crate::args::{self, Kind::*, usage};
-use crate::client::{Framed, unavailable};
+use crate::client::{Framed, Stream, unavailable};
 use crate::terminal::no_extra;
+use crate::tty::{self, Raw};
 use regina_proto::frame::{self, Decoder};
 use regina_proto::{RpcError, RpcResult};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-static WINCH: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_winch(_: libc::c_int) {
-    WINCH.store(true, Ordering::SeqCst);
-}
-
-fn tty_size() -> (u16, u16) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-        (ws.ws_col, ws.ws_row)
-    } else {
-        (80, 24)
-    }
-}
-
-/// Restores the tty's settings when dropped.
-struct Raw(Option<libc::termios>);
-
-impl Raw {
-    fn on() -> Raw {
-        let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
-            return Raw(None);
-        }
-        let mut raw = t;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(0, libc::TCSANOW, &raw);
-        }
-        Raw(Some(t))
-    }
-}
-
-impl Drop for Raw {
-    fn drop(&mut self) {
-        if let Some(t) = &self.0 {
-            unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
-        }
-    }
-}
 
 const PATTERNS: [(&[u8], &[u8]); 3] = [(b"\x1b[?1004l", b"\x1b[?1004h"), (b"\x1b[?9001h", b""), (b"\x1b[?9001l", b"")];
 
@@ -113,9 +72,9 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     let paths = ctx.paths()?;
     let caller = ctx.caller();
     let f = Framed::open(&paths.socket, "cli")?;
-    let (cols, rows) = tty_size();
+    let (cols, rows) = tty::size();
     let w = Arc::new(Mutex::new(f.write));
-    let send = |w: &Arc<Mutex<std::os::unix::net::UnixStream>>, ch: u32, kind: u8, payload: &[u8]| -> bool {
+    let send = |w: &Arc<Mutex<Stream>>, ch: u32, kind: u8, payload: &[u8]| -> bool {
         w.lock().unwrap().write_all(&frame::encode(ch, kind, payload)).is_ok()
     };
     let req = regina_proto::rpc::request(
@@ -160,11 +119,7 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     let addr = t.clone();
     let raw = if tty { Some(Raw::on()) } else { None };
     if tty {
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_winch as *const () as usize;
-            libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
-        }
+        tty::watch_size();
     }
     let detached = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -172,14 +127,13 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         let (w, detached, done) = (w.clone(), detached.clone(), done.clone());
         std::thread::spawn(move || {
             let mut b = [0u8; 4096];
-            let fd = std::io::stdin().as_raw_fd();
             while !done.load(Ordering::SeqCst) {
-                if WINCH.swap(false, Ordering::SeqCst) && !observe {
-                    let (c, r) = tty_size();
+                if let Some((c, r)) = tty::resized()
+                    && !observe
+                {
                     send(&w, channel, frame::RESIZE, &frame::size_payload(c, r));
                 }
-                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                if unsafe { libc::poll(&mut pfd, 1, 100) } <= 0 {
+                if !tty::stdin_ready(100) {
                     continue;
                 }
                 let n = match std::io::stdin().read(&mut b) {
@@ -201,10 +155,10 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
             }
         });
     }
-    let mut out = std::io::stdout();
+    let mut out = tty::stdout();
     let mut filter = Filter::default();
     let mut ended: Option<String> = None;
-    let mut handle = |fr: frame::Frame, out: &mut std::io::Stdout, ended: &mut Option<String>| -> bool {
+    let mut handle = |fr: frame::Frame, out: &mut dyn Write, ended: &mut Option<String>| -> bool {
         if fr.channel == 0 {
             if fr.kind == frame::PING {
                 send(&w, 0, frame::PONG, &fr.payload);

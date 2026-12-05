@@ -153,6 +153,7 @@ pub fn run_end(w: &Value) -> (Option<String>, i32) {
 }
 
 /// The login name of `uid` (passwd), else $USER.
+#[cfg(unix)]
 pub fn user_name(uid: u32) -> String {
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 4096];
@@ -163,10 +164,16 @@ pub fn user_name(uid: u32) -> String {
     std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default()
 }
 
-/// `whoami`'s caller facts: the user and host rgn runs as, and the SSH line.
+/// `whoami`'s caller facts: the user and host rgn runs as, and the SSH line
+/// (Windows has no uid: null there).
 pub fn caller_facts() -> Value {
-    let uid = unsafe { libc::getuid() };
-    let name = user_name(uid);
+    #[cfg(unix)]
+    let (uid, name) = {
+        let uid = unsafe { libc::getuid() };
+        (Some(uid), user_name(uid))
+    };
+    #[cfg(windows)]
+    let (uid, name) = (None::<u32>, std::env::var("USERNAME").unwrap_or_default());
     let mut c = json!({"host": regina_core::store::hostname(), "user": {"name": name, "uid": uid}});
     if let Ok(s) = std::env::var("SSH_CONNECTION") {
         c["ssh"] = s.into();

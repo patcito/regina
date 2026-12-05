@@ -244,7 +244,7 @@ impl Config {
                 };
                 let command = match t.get("command") {
                     None => None,
-                    Some(Value::String(s)) => Some(vec!["sh".into(), "-c".into(), s.clone()]),
+                    Some(Value::String(s)) => Some(crate::platform::line_argv(s)),
                     Some(Value::Array(a)) => {
                         Some(a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>().ok_or_else(|| bad("[[resume_rules]]"))?)
                     }
@@ -278,12 +278,14 @@ impl Config {
         (self.history_mb * 1024.0 * 1024.0) as usize
     }
 
-    /// The shell new terminals get (config `shell`, else `$SHELL`, else `/bin/sh`).
+    /// The shell new terminals get (config `shell`, else `$SHELL`, else
+    /// `/bin/sh`; on Windows `%COMSPEC%`, else `cmd.exe`).
     pub fn shell_argv(&self) -> Vec<String> {
         if let Some(s) = &self.shell {
             return s.clone();
         }
-        let sh = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        let fallback = if cfg!(windows) { std::env::var("COMSPEC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "cmd.exe".into()) } else { "/bin/sh".into() };
+        let sh = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or(fallback);
         let mut v = vec![sh];
         if cfg!(target_os = "macos") {
             v.push("-l".into());

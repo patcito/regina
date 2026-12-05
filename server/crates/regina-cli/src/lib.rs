@@ -19,7 +19,10 @@ mod pair;
 mod resume;
 mod script;
 mod server;
+#[cfg(windows)]
+mod setup;
 mod terminal;
+mod tty;
 mod update;
 
 use client::Client;
@@ -69,7 +72,7 @@ impl Ctx {
         {
             return id;
         }
-        format!("ppid:{}", unsafe { libc::getppid() })
+        format!("ppid:{}", parent_pid())
     }
 
     /// Prints a result: compact JSON, or `human` for people.
@@ -127,6 +130,10 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             return 0;
         }
         Some("__resume") => return resume::main(&args[1..]),
+        #[cfg(windows)]
+        Some("__setup") => return setup::main(&args[1..]),
+        #[cfg(windows)]
+        None if setup::is_setup_exe() => return setup::main(&[]),
         #[cfg(target_os = "macos")]
         Some("--regina-launchd" | "--regina-install-bundle") => {
             // TODO(macos): the launchd handshake and bundle install (H4, PORTING.md).
@@ -200,6 +207,18 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
         other => Err(args::usage(format!("unrecognized subcommand '{other}'"))),
     }
 }
+/// This process's parent.
+fn parent_pid() -> i64 {
+    #[cfg(unix)]
+    {
+        i64::from(unsafe { libc::getppid() })
+    }
+    #[cfg(windows)]
+    {
+        regina_core::platform::parent_pid(std::process::id() as i32).map(i64::from).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

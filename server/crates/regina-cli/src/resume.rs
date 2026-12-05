@@ -4,17 +4,23 @@
 //! it, so it runs once. On any problem it just becomes the shell.
 
 use serde_json::Value;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX: u64 = 128 * 1024;
 
 fn claim(file: &Path) -> Option<Value> {
-    use std::os::unix::fs::MetadataExt;
     let md = std::fs::symlink_metadata(file).ok()?;
-    if !md.is_file() || md.len() > MAX || md.mode() & 0o077 != 0 || md.uid() != unsafe { libc::getuid() } {
+    if !md.is_file() || md.len() > MAX {
         return None;
+    }
+    // Windows: the file is in this user's private state folder (no modes).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.mode() & 0o077 != 0 || md.uid() != unsafe { libc::getuid() } {
+            return None;
+        }
     }
     let claimed: PathBuf = file.with_extension("claim");
     std::fs::rename(file, &claimed).ok()?;
@@ -28,15 +34,45 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 fn fallback_shell() -> Vec<String> {
-    vec![std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())]
+    let fallback = if cfg!(windows) { std::env::var("COMSPEC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "cmd.exe".into()) } else { "/bin/sh".into() };
+    vec![std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or(fallback)]
+}
+
+/// Becomes `c` (exec); returns only on failure. Windows has no exec: there
+/// `c` runs to its end and its exit code is returned.
+fn become_(c: &mut Command) -> Result<i32, std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(c.exec())
+    }
+    #[cfg(windows)]
+    {
+        c.status().map(|s| exit_code(&s))
+    }
+}
+
+fn exit_code(s: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        s.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(s).unwrap_or(0))
+    }
+    #[cfg(not(unix))]
+    {
+        s.code().unwrap_or(1)
+    }
 }
 
 pub fn main(args: &[String]) -> i32 {
     let Some(file) = args.first() else {
         let sh = fallback_shell();
-        let e = Command::new(&sh[0]).exec();
-        eprintln!("rgn: cannot start {}: {e}", sh[0]);
-        return 127;
+        return match become_(&mut Command::new(&sh[0])) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("rgn: cannot start {}: {e}", sh[0]);
+                127
+            }
+        };
     };
     let rec = claim(Path::new(file));
     let shell = rec.as_ref().map(|r| strings(&r["shell"])).filter(|s| !s.is_empty()).unwrap_or_else(fallback_shell);
@@ -50,7 +86,7 @@ pub fn main(args: &[String]) -> i32 {
                 c.current_dir(cwd);
             }
             code = match c.status() {
-                Ok(s) => s.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&s).unwrap_or(0)),
+                Ok(s) => exit_code(&s),
                 Err(e) => {
                     eprintln!("rgn: cannot resume {prog}: {e}");
                     127
@@ -61,7 +97,11 @@ pub fn main(args: &[String]) -> i32 {
             let _ = std::env::set_current_dir(cwd);
         }
     }
-    let e = Command::new(&shell[0]).args(&shell[1..]).exec();
-    eprintln!("rgn: cannot start {}: {e}", shell[0]);
-    code
+    match become_(Command::new(&shell[0]).args(&shell[1..])) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rgn: cannot start {}: {e}", shell[0]);
+            code
+        }
+    }
 }

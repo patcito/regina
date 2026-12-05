@@ -5,22 +5,43 @@
 //! terminal's output, so a core that starts later (after a restart or a
 //! crash) can rebuild the screens. The protocol is COMPAT H2.
 
+#[cfg(unix)]
 mod login;
+#[cfg(unix)]
 mod poller;
+#[cfg(unix)]
 pub mod pty;
+#[cfg(windows)]
+mod conpty;
+#[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::run;
 
-use regina_proto::holder::{self as h, Msg};
+use regina_proto::holder as h;
+#[cfg(unix)]
+use regina_proto::holder::Msg;
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// A core that stops reading this far behind makes the holder stop reading PTYs.
+#[cfg(unix)]
 const BACKLOG: usize = 4 << 20;
 
+#[cfg(unix)]
 struct Term {
     master: OwnedFd,
     pid: i32,
@@ -42,6 +63,7 @@ struct Term {
     hup: bool,
 }
 
+#[cfg(unix)]
 impl Term {
     fn push_output(&mut self, bytes: &[u8]) {
         self.total += bytes.len() as u64;
@@ -54,6 +76,7 @@ impl Term {
     }
 }
 
+#[cfg(unix)]
 struct Conn {
     sock: UnixStream,
     dec: h::Decoder,
@@ -62,6 +85,7 @@ struct Conn {
     dead: bool,
 }
 
+#[cfg(unix)]
 impl Conn {
     fn send(&mut self, kind: u8, terminal: u32, payload: &[u8]) {
         h::encode_into(&mut self.out, kind, terminal, payload);
@@ -87,6 +111,7 @@ impl Conn {
     }
 }
 
+#[cfg(unix)]
 struct Holder {
     socket: PathBuf,
     instance: String,
@@ -104,8 +129,10 @@ struct Holder {
     shutdown: bool,
 }
 
+#[cfg(unix)]
 static mut SIGCHLD_PIPE: RawFd = -1;
 
+#[cfg(unix)]
 extern "C" fn on_sigchld(_: libc::c_int) {
     unsafe {
         let b = 1u8;
@@ -122,6 +149,7 @@ fn now_ms_hex8() -> String {
 /// Whether the process at the other end of a Unix socket runs as this
 /// user. The socket's folder is private already; this holds even when a
 /// socket path is placed somewhere shared (`socket` in config.toml).
+#[cfg(unix)]
 pub fn peer_is_same_user(fd: RawFd) -> bool {
     let me = unsafe { libc::geteuid() };
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -138,6 +166,7 @@ pub fn peer_is_same_user(fd: RawFd) -> bool {
 }
 
 /// A listening socket only its owner may open (mode 0600).
+#[cfg(unix)]
 pub fn make_socket_private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -145,6 +174,14 @@ pub fn make_socket_private(path: &Path) {
 
 /// Random bytes from the OS, or the error why there are none.
 pub fn try_random(buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if windows::random(buf) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("BCryptGenRandom failed"))
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         let mut at = 0;
@@ -165,7 +202,10 @@ pub fn try_random(buf: &mut [u8]) -> std::io::Result<()> {
             return Ok(());
         }
     }
-    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+    #[cfg(unix)]
+    {
+        std::fs::File::open("/dev/urandom")?.read_exact(buf)
+    }
 }
 
 /// Random bytes from the OS. These become tokens, ids and nonces, so there
@@ -184,8 +224,16 @@ pub fn build_id() -> String {
     let md = exe.as_ref().and_then(|e| std::fs::metadata(e).ok());
     let (size, mtime) = md
         .map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            (m.size(), m.mtime_nsec() as u64 ^ (m.mtime() as u64).wrapping_mul(1_000_000_007))
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                (m.size(), m.mtime_nsec() as u64 ^ (m.mtime() as u64).wrapping_mul(1_000_000_007))
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                (m.file_size(), m.last_write_time())
+            }
         })
         .unwrap_or((0, 0));
     format!("regina:{}:{size:x}:{mtime:x}", regina_proto::VERSION)
@@ -196,10 +244,12 @@ pub fn new_socket_path(base: &Path) -> PathBuf {
     PathBuf::from(h::holder_socket(&base.to_string_lossy(), &now_ms_hex8()))
 }
 
+#[cfg(unix)]
 fn json_payload(m: &Msg) -> Value {
     serde_json::from_slice(&m.payload).unwrap_or(Value::Null)
 }
 
+#[cfg(unix)]
 impl Holder {
     fn welcome(&self) -> Vec<u8> {
         let terminals: Vec<Value> = self
@@ -499,6 +549,7 @@ impl Holder {
     }
 }
 
+#[cfg(unix)]
 fn write_input(t: &mut Term) {
     while !t.input.is_empty() {
         let (a, _) = t.input.as_slices();
@@ -518,6 +569,7 @@ fn write_input(t: &mut Term) {
     }
 }
 
+#[cfg(unix)]
 fn signal_groups(t: &Term, sig: i32) {
     unsafe { libc::kill(-t.pid, sig) };
     let fg = pty::foreground(t.master.as_raw_fd());
@@ -527,6 +579,7 @@ fn signal_groups(t: &Term, sig: i32) {
 }
 
 /// Runs the holder until it has nothing left to hold. Returns the exit code.
+#[cfg(unix)]
 pub fn run(socket: &Path) -> i32 {
     let _ = std::fs::remove_file(socket);
     let listener = match UnixListener::bind(socket) {
@@ -725,8 +778,10 @@ pub fn run(socket: &Path) -> i32 {
     0
 }
 
+#[cfg(unix)]
 static mut SIGCHLD_READ: RawFd = -1;
 
+#[cfg(unix)]
 fn read_conn(c: &mut Conn) {
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -746,6 +801,7 @@ fn read_conn(c: &mut Conn) {
     }
 }
 
+#[cfg(unix)]
 fn env_ms(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }

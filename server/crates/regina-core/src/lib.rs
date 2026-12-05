@@ -11,6 +11,7 @@ pub mod docs;
 pub mod events;
 pub mod holder;
 pub mod keep;
+pub mod local;
 pub mod machines;
 pub mod outbox;
 pub mod paths;

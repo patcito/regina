@@ -27,6 +27,13 @@ pub const BYE: u8 = 107;
 pub const FOREGROUND_IS: u8 = 108;
 pub const TERMIOS: u8 = 109;
 
+/// SIGNAL numbers are Unix's on every system (a Windows holder types Ctrl+C
+/// for SIGINT and ends the terminal's job for the others).
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+
 /// The protocol version in HELLO and WELCOME.
 pub const VERSION: u64 = 1;
 /// The raw output tail a holder keeps per terminal.
