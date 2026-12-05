@@ -57,7 +57,7 @@ check "it carries no quarantine flag" bash -c "! xattr -r '$T/Applications/Regin
 
 # The app looks for the core on its PATH, then ~/.local/bin and the like.
 "$T/bin/rgn" server stop >/dev/null 2>&1 </dev/null || true
-check "no core runs before the app opens" bash -c "! pgrep -f '$T/bin/regina-core serve' >/dev/null"
+check "no core runs before the app opens" bash -c "! pgrep -f 'regina-core serve' >/dev/null"
 app="$T/Applications/Regina.app"
 exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
 echo "==> opening $exe"
@@ -76,7 +76,7 @@ screencapture -x "$OUT/macos-app.png" 2>/dev/null || echo "     (no screenshot: 
 # Not `rgn server status`: on macOS that starts a core itself (C4).
 core=""
 for _ in $(seq 1 20); do
-  core="$(pgrep -f "$T/bin/regina-core serve" | head -1 || true)"
+  core="$(pgrep -f 'regina-core serve' | head -1 || true)"
   [ -n "$core" ] && break
   sleep 0.5
 done

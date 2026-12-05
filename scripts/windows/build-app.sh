@@ -77,7 +77,9 @@ exe="$(cygpath -u "$exe")"
 [ -f "$exe" ] || { echo "$0: $exe does not exist" >&2; exit 1; }
 [ "$(cd "$(dirname "$exe")" && pwd)" = "$pkg" ] || { echo "$0: the app was packaged into $(dirname "$exe"), not $pkg" >&2; exit 1; }
 [ "$(head -c 2 "$exe")" = MZ ] || { echo "$0: $exe is not a Windows executable" >&2; exit 1; }
-rm -f "$pkg/opened.json" "$pkg/opened.log"
+# Exact's run bookkeeping and its icon cache (the .res is linked into the exe)
+# are not part of the app.
+rm -rf "$pkg/opened.json" "$pkg/opened.log" "$pkg/windows-icons"
 basename "$exe" >"${OUT}/app-exe.txt"
 echo "==> ${exe} ($(wc -c <"$exe" | tr -d ' ') bytes); the folder:"
 (cd "$pkg" && find . -maxdepth 1 | sort)

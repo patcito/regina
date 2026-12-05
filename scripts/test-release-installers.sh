@@ -180,8 +180,11 @@ out="$(in_world "$w" REGINA_RELEASES_URL="$URL/good" "$rgn" update --json)" || t
 check "rgn update: up to date with the generated manifest" jqt --arg v "$VERSION" \
   '. == {release: $v, now: ("rgn " + $v), updated: false}' <<<"$out"
 out="$(in_world "$w" REGINA_RELEASES_URL="$URL/good" "$rgn" update --force --json)" || true
-check "rgn update --force: fetched by the manifest's url, checked by its sha256, swapped in" jqt --arg v "$VERSION" --arg p "$dir/regina-core" \
-  '.path == $p and .was == ("rgn " + $v) and .now == ("rgn " + $v) and .release == $v and .restarted == false' <<<"$out"
+# The path as the binary knows itself: on macOS /var is /private/var.
+real_dir="$(cd "$dir" && pwd -P)"
+check "rgn update --force: fetched by the manifest's url, checked by its sha256, swapped in" jqt --arg v "$VERSION" --arg p "$dir/regina-core" --arg q "$real_dir/regina-core" \
+  '(.path == $p or .path == $q) and .was == ("rgn " + $v) and .now == ("rgn " + $v) and .release == $v and .restarted == false' <<<"$out"
+jq -e '.path' >/dev/null 2>&1 <<<"$out" || echo "  rgn update said: $out" >&3
 check "the core still runs after the swap" test "$("$dir/regina-core" --version)" = "rgn $VERSION"
 if in_world "$w" REGINA_RELEASES_URL="$URL/bad" "$rgn" update --force --json >"$T/out7" 2>"$T/err7"; then
   fail "rgn update refuses a tampered archive"

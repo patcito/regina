@@ -297,6 +297,8 @@ llvm_tool() { # <name> -> path, honouring a versioned name
   return 1
 }
 
+# llvm-ar x restores each member's stored mode, which Zig writes as 0: every
+# extraction below makes its files readable again.
 AR_TOOL="$(llvm_tool llvm-ar || llvm_tool ar || true)"
 OBJDUMP_TOOL="$(llvm_tool llvm-objdump || true)"
 
@@ -317,7 +319,7 @@ verify_archive() { # <target> <archive>
     host) case "$(uname -m)" in aarch64|arm64) want_file="ELF 64-bit LSB relocatable, ARM aarch64" ;; *) want_file="ELF 64-bit LSB relocatable, x86-64" ;; esac ;;
   esac
   dir="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
+  (cd "$dir" && "$AR_TOOL" x "$archive" && chmod -R u+rw .) || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
   for f in "$dir"/*; do
     [ -f "$f" ] || continue
     n=$((n + 1))
@@ -363,7 +365,7 @@ weaken_darwin_compiler_rt() { # <archive>
   local archive="$1" dir shared sym args=() f
   [ -n "$NM_TOOL" ] && [ -n "$OBJCOPY_TOOL" ] || { echo "  FAIL: llvm-nm and llvm-objcopy are needed for the Darwin archives"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/weaken.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; return 1; }
+  (cd "$dir" && "$AR_TOOL" x "$archive" && chmod -R u+rw .) || { rm -rf -- "$dir"; return 1; }
   if [ ! -f "$dir/compiler_rt.o" ]; then rm -rf -- "$dir"; return 0; fi
   : >"$dir/others"
   for f in "$dir"/*.o; do
@@ -387,7 +389,7 @@ verify_no_duplicates() { # <archive>
   local archive="$1" dir dups f
   [ -n "$NM_TOOL" ] || { echo "  FAIL: llvm-nm not found, cannot check $archive for duplicate symbols"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/dups.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
+  (cd "$dir" && "$AR_TOOL" x "$archive" && chmod -R u+rw .) || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
   : >"$dir/defs"
   for f in "$dir"/*.o; do
     strong_defs "$f" >>"$dir/defs" || { rm -rf -- "$dir"; echo "  FAIL: llvm-nm cannot read $(basename "$f")"; return 1; }
