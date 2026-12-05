@@ -7,3 +7,4 @@
 /mobile/**/.vendor/
 /shared/target/
 /docs/rewrite/conformance/target
+/.p/
