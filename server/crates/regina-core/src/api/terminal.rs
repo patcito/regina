@@ -189,7 +189,7 @@ fn resolve_cwd(ctx: &Ctx, cwd: Option<&str>) -> String {
 /// The caller as a terminal address (A5 `caller`), if it is a local terminal.
 pub fn caller_term(ctx: &Ctx, p: &Value) -> Option<Arc<Term>> {
     let c = p.get("caller")?.as_str()?;
-    if c.starts_with("ppid:") {
+    if c.starts_with("ppid:") || ctx.peer().is_some() {
         return None;
     }
     ctx.core.find(c).ok()
@@ -278,15 +278,20 @@ pub async fn run(ctx: &Ctx, p: &Value) -> RpcResult {
     } else if let Some(par) = str_param(p, "parent")? {
         Some(core.find(par)?.addr.clone())
     } else {
-        caller.as_ref().map(|c| c.addr.clone())
+        match (ctx.peer(), str_param(p, "caller")?) {
+            // A terminal on the core that dialed in: `<peer>/tN` (M6).
+            (Some(peer), Some(c)) if !c.starts_with("ppid:") => Some(format!("{peer}/{c}")),
+            _ => caller.as_ref().map(|c| c.addr.clone()),
+        }
     };
     let keep = bool_param(p, "keep")?;
     let num = core.alloc_id()?;
     let addr = ids::address(u64::from(num));
     let peer = ctx.peer();
+    let peer_id = ctx.conn.info.lock().unwrap().core.clone().map(|c| c.0);
     let login = match core.config.login_records.as_str() {
         "all" => Some(peer.clone().unwrap_or_else(|| "local".into())),
-        "remote" => p.get("caller").and_then(Value::as_str).filter(|c| c.contains('/')).map(String::from).or(peer.clone()),
+        "remote" => peer_id.clone(),
         _ => None,
     };
     let mut rec = Record {

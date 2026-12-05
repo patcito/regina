@@ -538,7 +538,8 @@ pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
             Ok(json!({}))
         }
         _ => {
-            let parent = need_str(p, "parent")?;
+            let parent = crate::machines::peer_parent(&ctx.core, ctx.peer().as_deref(), need_str(p, "parent")?);
+            let parent = parent.as_str();
             for c in ctx.core.terms() {
                 let dies = {
                     let st = c.lock();
