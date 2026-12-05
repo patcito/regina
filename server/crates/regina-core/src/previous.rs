@@ -214,6 +214,7 @@ pub fn signature(dir: &Path) -> Option<(usize, usize)> {
 
 /// The places a previous state folder may be: this user's state homes.
 fn state_roots() -> Vec<PathBuf> {
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut v = vec![paths::state_home()];
     #[cfg(not(windows))]
     {

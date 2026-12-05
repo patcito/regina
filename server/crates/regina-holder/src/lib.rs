@@ -808,6 +808,7 @@ fn env_ms(name: &str, default: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     #[test]
     fn sockets_are_private_and_peers_are_checked() {
         use std::os::fd::AsRawFd;
