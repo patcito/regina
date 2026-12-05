@@ -1,0 +1,34 @@
+{
+  "example": {
+    "cwd": "<root>",
+    "dir": "",
+    "entries": [
+      {
+        "kind": "dir",
+        "name": "aldir"
+      },
+      {
+        "kind": "file",
+        "name": "alpha.txt"
+      },
+      {
+        "kind": "file",
+        "name": "alps"
+      }
+    ],
+    "shell": "sh",
+    "truncated": false
+  },
+  "shape": {
+    "cwd": "string",
+    "dir": "string",
+    "entries": [
+      {
+        "kind": "string",
+        "name": "string"
+      }
+    ],
+    "shell": "string",
+    "truncated": "bool"
+  }
+}

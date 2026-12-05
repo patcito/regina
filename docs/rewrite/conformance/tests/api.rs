@@ -1,0 +1,370 @@
+//! COMPAT.md section A: the JSON-RPC API in plain mode on the local socket
+//! (handshake, errors, terminals, documents, events, discovery).
+
+use regina_conformance::server::{Server, expected_version};
+use regina_conformance::{Plain, golden, hello_params};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const FEATURES: &[&str] = &[
+    "framed",
+    "attach",
+    "events",
+    "status",
+    "shell",
+    "resize_notifications",
+    "automatic_input",
+    "restart_environment",
+    "put_chunks",
+    "regina_echo",
+    "regina_seq_v2",
+    "deferred_history",
+    "terminal_complete",
+    "forward_loopback_host",
+];
+
+async fn plain() -> (Server, Plain) {
+    let s = Server::new();
+    s.start();
+    let p = Plain::unix(&s.socket()).await;
+    (s, p)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a1_hello_says_who_and_what() {
+    let (s, mut p) = plain().await;
+    let h = p.call("hello", hello_params()).await;
+    golden::check("api.hello", &h);
+    assert_eq!(h["generation"], 1);
+    assert_eq!(h["framed"], false);
+    assert_eq!(h["version"], expected_version());
+    let id = std::fs::read_to_string(s.state_dir().join("core.json")).unwrap();
+    let id: Value = serde_json::from_str(&id).unwrap();
+    assert_eq!(h["core"]["id"], id["id"], "hello names the core.json identity");
+    let feats: Vec<&str> = h["features"].as_array().unwrap().iter().filter_map(|f| f.as_str()).collect();
+    for f in FEATURES {
+        assert!(feats.contains(f), "feature {f} missing: {feats:?}");
+    }
+    let golden_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(golden::fixtures().join("openrpc.json")).unwrap()).unwrap();
+    let methods: Vec<&str> = h["methods"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    for m in golden_doc["methods"].as_array().unwrap() {
+        assert!(methods.contains(&m["name"].as_str().unwrap()), "method {} not listed", m["name"]);
+    }
+    // No hello is needed before other calls.
+    let mut q = Plain::unix(&s.socket()).await;
+    q.call("terminal.list", json!({})).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a2_errors_have_codes_and_stable_kinds() {
+    let (_s, mut p) = plain().await;
+    p.send_line("this is not json").await;
+    let e = p.next_line(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(e["id"], Value::Null);
+    assert_eq!(e["error"]["code"], -32700);
+    assert_eq!(e["error"]["data"]["kind"], "parse_error");
+    assert_eq!(e["jsonrpc"], "2.0");
+
+    let e = p.call_raw("no.such", json!({})).await;
+    assert_eq!(e["error"]["code"], -32601);
+    assert_eq!(e["error"]["data"]["kind"], "unknown_method");
+    golden::check("api.error", &e);
+
+    p.send_line(r#"{"jsonrpc":"2.0","id":77,"params":{}}"#).await;
+    let e = p.next_line(Duration::from_secs(5)).await.unwrap();
+    assert_eq!((e["id"].clone(), e["error"]["code"].clone()), (json!(77), json!(-32600)));
+    assert_eq!(e["error"]["data"]["kind"], "invalid_request");
+
+    let e = p.call_raw("terminal.get", json!({})).await;
+    assert_eq!(e["error"]["code"], -32602, "{e}");
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params");
+
+    let e = p.call_raw("terminal.get", json!({"terminal": "t999"})).await;
+    assert_eq!(e["error"]["code"], -32000);
+    assert_eq!(e["error"]["data"]["kind"], "not_found");
+    assert!(e["error"]["data"]["hint"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a3_ids_echo_and_notifications_get_no_reply() {
+    let (_s, mut p) = plain().await;
+    p.send_line(r#"{"jsonrpc":"2.0","method":"terminal.list","params":{}}"#).await;
+    p.send_line("").await;
+    p.send_line(r#"{"jsonrpc":"2.0","id":"s-1","method":"terminal.list","params":{}}"#).await;
+    let r = p.next_line(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(r["id"], "s-1", "the first reply is the call's: {r}");
+    p.send_line(r#"{"jsonrpc":"2.0","id":{"x":[1]},"method":"terminal.list"}"#).await;
+    let r = p.next_line(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(r["id"], json!({"x": [1]}), "any JSON id is echoed, params may be absent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_status_whoami_clients() {
+    let (s, mut p) = plain().await;
+    let st = p.call("server.status", json!({})).await;
+    golden::check("api.server_status", &st);
+    let who = p.call("server.whoami", json!({})).await;
+    golden::check("api.whoami", &who);
+    assert_eq!(who["session"], "c");
+    assert_eq!(who["route"][0]["kind"], "local");
+    assert_eq!(who["route"][0]["addr"], s.socket().to_str().unwrap());
+    p.call("hello", json!({"client": "app"})).await;
+    let cl = p.call("server.clients", json!({})).await;
+    golden::check("api.clients", &cl);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a5_terminal_lifecycle() {
+    let (s, mut p) = plain().await;
+    let r = p
+        .call(
+            "terminal.run",
+            json!({"argv": ["sh", "-c", "echo life-$((3*3)); exec sleep 600"], "name": "life",
+                   "labels": {"role": "x"}, "size": {"cols": 100, "rows": 30}, "cwd": s.work()}),
+        )
+        .await;
+    golden::check("api.terminal_run", &r);
+    assert_eq!(r["address"], "t1", "the first terminal is t1");
+    assert_eq!((r["cols"].clone(), r["rows"].clone()), (json!(100), json!(30)));
+    assert_eq!(r["state"], "live");
+    assert_eq!(r["labels"], json!({"role": "x"}));
+    let list = p.call("terminal.list", json!({})).await;
+    golden::check("api.terminal_list", &list);
+    let filtered = p.call("terminal.list", json!({"labels": {"role": "y"}})).await;
+    assert_eq!(filtered["terminals"], json!([]));
+    let mut text = String::new();
+    for _ in 0..100 {
+        let read = p.call("terminal.read", json!({"terminal": "life"})).await;
+        text = read["text"].as_str().unwrap_or_default().to_string();
+        if text.contains("life-9") {
+            golden::check("api.terminal_read", &read);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(text.contains("life-9"), "{text}");
+    let get = p.call("terminal.get", json!({"terminal": "t1"})).await;
+    golden::check("api.terminal_get", &get);
+    let k = p.call("terminal.kill", json!({"terminal": "life"})).await;
+    golden::check("api.terminal_kill", &k);
+    assert_eq!(k["state"], "finished");
+    assert_eq!(k["reason"], "killed");
+    let e = p.call_raw("terminal.run", json!({"argv": ["true"], "name": "T1"})).await;
+    assert!(e.get("error").is_some(), "names are lowercase: {e}");
+    let rm = p.call("terminal.rm", json!({"terminal": "t1"})).await;
+    assert_eq!(rm["removed"], "t1");
+    // Ids are not reused while the core lives.
+    let r2 = p.call("terminal.run", json!({"argv": ["sleep", "600"]})).await;
+    assert_eq!(r2["address"], "t2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a6_exit_code_and_wait() {
+    let (_s, mut p) = plain().await;
+    p.call("terminal.run", json!({"argv": ["sh", "-c", "sleep 0.3; exit 4"], "name": "ex"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "ex", "timeout": 20})).await;
+    golden::check("api.terminal_wait", &w);
+    assert_eq!(w["reason"], "exit", "{w}");
+    assert_eq!(w["exit_code"], 4);
+    let g = p.call("terminal.get", json!({"terminal": "ex"})).await;
+    assert_eq!(g["state"], "finished");
+    assert_eq!(g["reason"], "exited");
+    assert_eq!(g["exit_code"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a7_documents_are_versioned() {
+    let (s, mut p) = plain().await;
+    let g = p.call("doc.get", json!({"name": "herdr-app"})).await;
+    assert_eq!(g, json!({"value": null, "version": 0}));
+    let w = p.call("doc.set", json!({"name": "herdr-app", "value": {"a": 1}, "version": 0})).await;
+    assert_eq!(w["version"], 1);
+    golden::check("api.doc_set", &w);
+    let e = p.call_raw("doc.set", json!({"name": "herdr-app", "value": {"a": 2}, "version": 0})).await;
+    assert_eq!(e["error"]["data"]["kind"], "conflict", "{e}");
+    let w = p.call("doc.set", json!({"name": "herdr-app", "value": null, "version": 1})).await;
+    assert_eq!(w["version"], 2);
+    assert_eq!(p.call("doc.get", json!({"name": "herdr-app"})).await, json!({"value": null, "version": 2}));
+    let big = "x".repeat(1024 * 1024 + 10);
+    let e = p.call_raw("doc.set", json!({"name": "big", "value": big, "version": 0})).await;
+    assert!(e.get("error").is_some(), "values over 1 MiB are refused");
+    p.call("doc.set", json!({"name": "keep.me", "value": [1, 2], "version": 0})).await;
+    // Persisted in docs.json across a restart.
+    s.stop();
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    assert_eq!(p.call("doc.get", json!({"name": "keep.me"})).await, json!({"value": [1, 2], "version": 1}));
+    assert_eq!(p.call("doc.get", json!({"name": "herdr-app"})).await["version"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a8_events_snapshot_then_changes_in_order() {
+    let (s, mut p) = plain().await;
+    p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "pre"})).await;
+    let mut sub = Plain::unix(&s.socket()).await;
+    let snap = sub.call("events.subscribe", json!({})).await;
+    golden::check("api.events_subscribe", &snap);
+    let seq0 = snap["seq"].as_u64().unwrap();
+    assert_eq!(snap["terminals"].as_array().unwrap().len(), 1);
+    p.call("terminal.run", json!({"argv": ["sh", "-c", "sleep 0.2; exit 2"], "name": "ev"})).await;
+    p.call("doc.set", json!({"name": "d1", "value": 1, "version": 0})).await;
+    let mut seen = Vec::new();
+    let mut last = seq0;
+    while !seen.iter().any(|(t, _): &(String, Value)| t == "finished") {
+        let n = sub.next_line(Duration::from_secs(10)).await.expect("event stream open");
+        assert_eq!(n["jsonrpc"], "2.0");
+        assert!(n.get("id").is_none(), "notifications carry no id");
+        if n["method"] == "event" {
+            let seq = n["params"]["seq"].as_u64().unwrap();
+            assert_eq!(seq, last + 1, "seq rises by one per event");
+            last = seq;
+            let ty = n["params"]["type"].as_str().unwrap().to_string();
+            if ["created", "doc", "finished"].contains(&ty.as_str()) {
+                golden::check(&format!("api.event_{ty}"), &n);
+            }
+            seen.push((ty, n["params"].clone()));
+        }
+    }
+    let types: Vec<&str> = seen.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(types.first(), Some(&"created"), "{types:?}");
+    let created = &seen[0].1;
+    assert_eq!(created["terminal"], "t2");
+    assert_eq!(created["data"]["name"], "ev");
+    assert!(types.contains(&"doc"), "{types:?}");
+    let doc = &seen.iter().find(|(t, _)| t == "doc").unwrap().1;
+    assert_eq!(doc["data"], json!({"name": "d1", "version": 1}));
+    let fin = &seen.iter().find(|(t, _)| t == "finished").unwrap().1;
+    assert_eq!(fin["data"]["exit_code"], 2);
+    assert_eq!(fin["data"]["reason"], "exited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a9_events_filter_by_terminal() {
+    let (s, mut p) = plain().await;
+    p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "a"})).await;
+    let mut sub = Plain::unix(&s.socket()).await;
+    let snap = sub.call("events.subscribe", json!({"terminal": "a"})).await;
+    assert_eq!(snap["terminals"].as_array().unwrap().len(), 1);
+    p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "b"})).await;
+    p.call("terminal.label", json!({"terminal": "a", "labels": {"k": "v"}})).await;
+    let n = sub.next_line(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(n["params"]["terminal"], "t1", "b's creation is filtered out: {n}");
+    assert_eq!(n["params"]["type"], "labels");
+    assert_eq!(n["params"]["data"]["labels"], json!({"k": "v"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a10_events_heartbeat_every_15s() {
+    let (_s, mut p) = plain().await;
+    let snap = p.call("events.subscribe", json!({})).await;
+    let n = p.next_line(Duration::from_secs(20)).await.unwrap();
+    assert_eq!(n["method"], "heartbeat", "{n}");
+    assert_eq!(n["params"]["seq"], snap["seq"]);
+    golden::check("api.heartbeat", &n);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a11_rpc_discover_only_grows() {
+    let (_s, mut p) = plain().await;
+    let doc = p.call("rpc.discover", json!({})).await;
+    let golden_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(golden::fixtures().join("openrpc.json")).unwrap()).unwrap();
+    let breaks = regina_conformance::openrpc::breaks(&golden_doc, &doc);
+    assert!(breaks.is_empty(), "the API shrank:\n  {}", breaks.join("\n  "));
+    assert_eq!(doc["info"]["version"], expected_version());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a12_templates_and_describe() {
+    let s = Server::new();
+    std::fs::create_dir_all(s.config_dir().join("templates")).unwrap();
+    std::fs::write(
+        s.config_dir().join("templates/echoer.md"),
+        "---\ncommand: cat\ndescription: echoes its task\nready: quiet\n---\nYou echo.\n",
+    )
+    .unwrap();
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    let t = p.call("templates.list", json!({})).await;
+    golden::check("api.templates_list", &t);
+    assert_eq!(t["templates"][0]["name"], "echoer");
+    assert_eq!(t["templates"][0]["description"], "echoes its task");
+    p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "e"})).await;
+    let d = p.call("terminal.describe", json!({"terminal": "e"})).await;
+    golden::check("api.terminal_describe", &d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a13_exec_and_files_without_a_terminal() {
+    let (s, mut p) = plain().await;
+    let x = p.call("machine.exec", json!({"argv": ["sh", "-c", "cat; printf e >&2; exit 6"], "input": "aGk="})).await;
+    assert_eq!(x["code"], 6);
+    assert_eq!(x["stdout"], "aGk=");
+    assert_eq!(x["stderr"], "ZQ==");
+    let path = s.work().join("f.txt");
+    let w = p.call("file.write", json!({"path": path, "data": "YQpiCmMK"})).await;
+    golden::check("api.file_write", &w);
+    let r = p.call("file.read", json!({"path": path, "offset": 2, "limit": 1})).await;
+    golden::check("api.file_read", &r);
+    assert_eq!(r["text"], "b\n");
+    let e = p.call("file.edit", json!({"path": path, "edits": [{"old": "c", "new": "C"}]})).await;
+    golden::check("api.file_edit", &e);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\nC\n");
+    let b = p.call("file.read_bytes", json!({"path": path, "offset": 0})).await;
+    golden::check("api.file_read_bytes", &b);
+    assert_eq!(b["eof"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a14_put_lands_beside_the_terminal() {
+    let (s, mut p) = plain().await;
+    p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "pt"})).await;
+    // 8 MiB exactly is accepted (the apps send 8 << 20 raw bytes at most).
+    let r = p.call("terminal.put", json!({"terminal": "pt", "name": "../we ird/.na me.txt", "data": "aGVsbG8="})).await;
+    golden::check("api.terminal_put", &r);
+    let path = r["path"].as_str().unwrap().to_string();
+    assert!(path.starts_with(s.state_dir().join("files/t1/").to_str().unwrap()), "{path}");
+    assert!(path.ends_with("/na_me.txt"), "basename, unsafe characters to _, leading dots stripped: {path}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+    let r2 = p.call("terminal.put", json!({"terminal": "pt", "name": "na_me.txt", "data": "eA=="})).await;
+    assert!(r2["path"].as_str().unwrap().ends_with("/na_me-2.txt"), "never replaces: {r2}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a15_complete_lists_for_a_shell_in_the_foreground() {
+    let (s, mut p) = plain().await;
+    for f in ["alpha.txt", "alps", ".hidden"] {
+        std::fs::write(s.work().join(f), "").unwrap();
+    }
+    std::fs::create_dir(s.work().join("aldir")).unwrap();
+    p.call("terminal.run", json!({"argv": ["sh"], "name": "sh", "cwd": s.work()})).await;
+    let mut r = Value::Null;
+    for _ in 0..60 {
+        r = p.call_raw("terminal.complete", json!({"terminal": "sh", "word": "al"})).await;
+        if r.get("result").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = r["result"].clone();
+    golden::check("api.terminal_complete", &r);
+    assert_eq!(r["shell"], "sh");
+    let names: Vec<(String, String)> = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["name"].as_str().unwrap().into(), e["kind"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(
+        names,
+        [("aldir".into(), "dir".into()), ("alpha.txt".into(), "file".into()), ("alps".into(), "file".into())]
+    );
+    let hidden = p.call("terminal.complete", json!({"terminal": "sh", "word": "."})).await;
+    assert!(hidden["entries"].as_array().unwrap().iter().any(|e| e["name"] == ".hidden"));
+    let e = p.call_raw("terminal.complete", json!({"terminal": "sh", "word": "~/x"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "unavailable");
+    p.call("terminal.run", json!({"argv": ["sleep", "600"], "name": "notashell"})).await;
+    let e = p.call_raw("terminal.complete", json!({"terminal": "notashell", "word": "a"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "unavailable", "only while a shell is in the foreground");
+}

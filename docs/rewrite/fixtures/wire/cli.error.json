@@ -1,0 +1,16 @@
+{
+  "example": {
+    "error": {
+      "hint": "see `rgn ls --all`",
+      "kind": "not_found",
+      "message": "no terminal \"t999\""
+    }
+  },
+  "shape": {
+    "error": {
+      "hint": "string",
+      "kind": "string",
+      "message": "string"
+    }
+  }
+}

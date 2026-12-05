@@ -1,0 +1,18 @@
+{
+  "example": {
+    "bytes": 6,
+    "data": "YQpiCkMK",
+    "eof": true,
+    "modified_ms": 0,
+    "offset": 0,
+    "size": 6
+  },
+  "shape": {
+    "bytes": "number",
+    "data": "string",
+    "eof": "bool",
+    "modified_ms": "number",
+    "offset": "number",
+    "size": "number"
+  }
+}

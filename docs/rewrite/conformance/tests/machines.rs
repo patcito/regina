@@ -1,0 +1,137 @@
+//! COMPAT.md section M: core to core. A second core (session `m2` in the same
+//! scratch world) is added as a machine through a `--via` line, so this core
+//! dials `herdr-core connect` exactly as it would over ssh.
+
+use regina_conformance::client::contains;
+use regina_conformance::wire::*;
+use regina_conformance::{Plain, T, framed_unix, golden};
+use regina_conformance::server::Server;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+async fn two_cores() -> (Server, Plain) {
+    let s = Server::new();
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    let r = p
+        .call_raw("machine.add", json!({"via": "sh -c", "name": "loop", "session": "m2"}))
+        .await;
+    assert!(r.get("error").is_none(), "machine.add over a via line: {r}");
+    golden::check("machines.add", &r["result"]);
+    (s, p)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m1_run_list_read_exec_doc_on_a_machine() {
+    let (s, mut p) = two_cores().await;
+    let ml = p.call("machine.list", json!({})).await;
+    golden::check("machines.list", &ml);
+    let m = &ml["machines"][0];
+    assert_eq!(m["name"], "loop");
+    let far = s.session("m2");
+    let far_id: Value = serde_json::from_str(&std::fs::read_to_string(far.state_dir().join("core.json")).unwrap()).unwrap();
+    assert_eq!(m["id"], far_id["id"], "the machine is known by its core id");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(s.state_dir().join("machines.json")).unwrap()).unwrap();
+    assert_eq!(saved[0]["name"], "loop");
+    assert_eq!(saved[0]["via"], true);
+
+    let r = p.call("terminal.run", json!({"on": "loop", "argv": ["sh", "-c", "echo far-$((7*6)); exec sleep 600"], "name": "far"})).await;
+    assert_eq!(r["address"], "loop/t1", "addresses on a machine are machine/tN");
+    let list = p.call("terminal.list", json!({})).await;
+    assert!(list["terminals"].as_array().unwrap().iter().any(|t| t["address"] == "loop/t1"), "{list}");
+    let mut seen = false;
+    for _ in 0..100 {
+        let rd = p.call("terminal.read", json!({"terminal": "loop/far"})).await;
+        if rd["text"].as_str().unwrap_or_default().contains("far-42") {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen, "read through the machine");
+    let x = p.call("machine.exec", json!({"on": "loop", "line": "printf %s \"$HC_SESSION\""})).await;
+    assert_eq!(x["code"], 0);
+    let w = p.call("doc.set", json!({"on": "loop", "name": "herdr-app", "value": {"spaces": []}, "version": 0})).await;
+    assert_eq!(w["version"], 1);
+    let g = p.call("doc.get", json!({"on": "loop", "name": "herdr-app"})).await;
+    assert_eq!(g["version"], 1);
+    let mut fp = Plain::unix(&far.socket()).await;
+    assert_eq!(fp.call("doc.get", json!({"name": "herdr-app"})).await["version"], 1, "the document lives there");
+    let cl = fp.call("server.clients", json!({})).await;
+    assert!(cl.to_string().contains("\"core\""), "the dialing core shows as a core client: {cl}");
+
+    let e = p.call_raw("terminal.get", json!({"terminal": "nowhere/t1"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "machine_unknown");
+    let e = p.call_raw("terminal.run", json!({"on": "nowhere", "argv": ["true"]})).await;
+    assert_eq!(e["error"]["data"]["kind"], "machine_unknown");
+
+    // Forgetting the machine leaves its terminals running there.
+    p.call("machine.rm", json!({"machine": "loop"})).await;
+    let there = fp.call("terminal.get", json!({"terminal": "t1"})).await;
+    assert_eq!(there["state"], "live");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m2_relayed_attach_and_events() {
+    let (s, mut p) = two_cores().await;
+    let mut sub = Plain::unix(&s.socket()).await;
+    sub.call("events.subscribe", json!({})).await;
+    p.call("terminal.run", json!({"on": "loop", "argv": ["sh"], "name": "rel", "env": {"PS1": "$ "}})).await;
+    let mut created = None;
+    while created.is_none() {
+        let n = sub.next_line(T).await.expect("events");
+        if n["params"]["type"] == "created" && n["params"]["terminal"] == "loop/t1" {
+            created = Some(n);
+        }
+    }
+    let f = framed_unix(&s.socket(), json!({"framed": true, "client": "conformance"})).await;
+    let a = f.call("terminal.attach", json!({"terminal": "loop/rel", "cols": 80, "rows": 24, "deferred_history": true})).await;
+    golden::check("machines.attach_reply", &a);
+    assert_eq!(a["terminal"]["address"], "loop/t1");
+    let ch = a["channel"].as_u64().unwrap() as u32;
+    f.data_until(ch, b"$ ", T).await.expect("prompt through the relay");
+    f.send(ch, INPUT_SEQ, &input_seq(1, b"echo relay-$((9+9))\r"));
+    let got = f.data_until(ch, b"relay-18", T).await.expect("relayed round trip");
+    assert!(contains(&got, b"relay-18"));
+    f.frame_where(T, |fr| fr.channel == ch && fr.kind == PTY_STATE && regina_conformance::wire::pty_state(&fr.payload).is_some_and(|(_, a)| a >= 1))
+        .await
+        .expect("acks are translated back to the client's numbers");
+    f.send(ch, RESIZE, &resize(90, 30));
+    f.send(ch, INPUT_SEQ, &input_seq(2, b"stty size\r"));
+    f.data_until(ch, b"30 90", T).await.expect("resize through the relay");
+    f.send(ch, INPUT_SEQ, &input_seq(3, b"exit 4\r"));
+    let c = f.frame(ch, CLOSE, T).await.expect("CLOSE through the relay");
+    let reason: Value = serde_json::from_slice(&c.payload).unwrap();
+    assert_eq!(reason["reason"], "exited");
+    assert_eq!(reason["exit_code"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_forward_reaches_a_port_on_the_machine() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_s, mut p) = two_cores().await;
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let fw = p.call("forward.add", json!({"on": "loop", "port": port, "host": "127.0.0.1"})).await;
+    golden::check("machines.forward_add", &fw);
+    let local = fw["local"].as_u64().unwrap() as u16;
+    assert_ne!(local, port, "the same number is taken here, so another port");
+    assert_eq!(fw["url"], format!("http://127.0.0.1:{local}"));
+    let accept = tokio::spawn(async move {
+        let (mut c, _) = target.accept().await.unwrap();
+        let mut buf = [0u8; 5];
+        c.read_exact(&mut buf).await.unwrap();
+        c.write_all(b"pong!").await.unwrap();
+        buf
+    });
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    c.write_all(b"ping!").await.unwrap();
+    let mut back = [0u8; 5];
+    tokio::time::timeout(T, c.read_exact(&mut back)).await.unwrap().unwrap();
+    assert_eq!(&back, b"pong!");
+    assert_eq!(&accept.await.unwrap(), b"ping!");
+    let list = p.call("forward.list", json!({})).await;
+    assert_eq!(list["forwards"][0]["local"], local);
+    p.call("forward.rm", json!({"local": local})).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err(), "stopped listening");
+}

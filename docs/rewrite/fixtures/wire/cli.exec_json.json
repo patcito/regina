@@ -1,0 +1,20 @@
+{
+  "example": {
+    "code": 3,
+    "ms": 0,
+    "signal": null,
+    "stderr": "",
+    "stdout": "eA==",
+    "timed_out": false,
+    "truncated": false
+  },
+  "shape": {
+    "code": "number",
+    "ms": "number",
+    "signal": null,
+    "stderr": "string",
+    "stdout": "string",
+    "timed_out": "bool",
+    "truncated": "bool"
+  }
+}

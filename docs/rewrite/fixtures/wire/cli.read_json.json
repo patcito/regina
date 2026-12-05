@@ -1,0 +1,14 @@
+{
+  "example": {
+    "complete": true,
+    "format": "text",
+    "how": "screen",
+    "text": "mark-42"
+  },
+  "shape": {
+    "complete": "bool",
+    "format": "string",
+    "how": "string",
+    "text": "string"
+  }
+}

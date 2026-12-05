@@ -1,0 +1,30 @@
+{
+  "example": {
+    "core": {
+      "id": "<id>",
+      "name": "<host>"
+    },
+    "quic": [
+      "127.0.0.1:35869"
+    ],
+    "tcp": [
+      "127.0.0.1:41485"
+    ],
+    "uri": "regina://pair?v=1&n=<host>&id=cd31aa66288ad9cbd8da316faf548441&q=127.0.0.1%3A35869&t=127.0.0.1%3A41485&pin=3778f21dc5f1d251ec1b9aae5871402f638d423c886d0a0fefff969be6896043&tok=pair-token-0123456789abcdef",
+    "warning": "This code holds the core's quic_auth_token: whoever has it (a photo of the QR code, the link in a chat or a log) can do anything on this machine that the token allows, until the token is changed. Treat it like a password. If it was seen, set a new quic_auth_token in config.toml, restart the core (rgn server restart) and pair again."
+  },
+  "shape": {
+    "core": {
+      "id": "string",
+      "name": "string"
+    },
+    "quic": [
+      "string"
+    ],
+    "tcp": [
+      "string"
+    ],
+    "uri": "string",
+    "warning": "string"
+  }
+}
