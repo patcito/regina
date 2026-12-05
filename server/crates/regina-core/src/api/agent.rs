@@ -537,14 +537,24 @@ pub async fn from_peer(ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
             if !ctx.core.config.notes {
                 return Ok(json!({}));
             }
-            let Some((child, how)) = parse_finished_note(need_str(p, "text")?) else {
-                return Err(RpcError::invalid("notes from another core carry only `<regina from=\"name/tN\">finished: …</regina>`"));
+            let text = need_str(p, "text")?;
+            // A 0.1.39 core sends its own older notes, several joined by
+            // newlines: each exit note among them is the same news.
+            let finished = match parse_finished_note(text) {
+                Some(one) => vec![one],
+                None => parse_previous_notes(text),
             };
-            let text = format!("<regina from=\"{peer}/{child}\">finished: {how}</regina>");
+            if finished.is_empty() {
+                return Err(RpcError::invalid("notes from another core carry only `<regina from=\"name/tN\">finished: …</regina>`"));
+            }
+            let texts: Vec<String> =
+                finished.into_iter().map(|(child, how)| format!("<regina from=\"{peer}/{child}\">finished: {how}</regina>")).collect();
             let core = ctx.core.clone();
             tokio::spawn(async move {
-                if gate(None, &core, &t).await.is_ok() {
-                    let _ = deliver(&t, &text).await;
+                for text in texts {
+                    if gate(None, &core, &t).await.is_ok() {
+                        let _ = deliver(&t, &text).await;
+                    }
                 }
             });
             Ok(json!({}))
@@ -590,6 +600,56 @@ pub fn parse_finished_note(text: &str) -> Option<(String, String)> {
     how_ok.then(|| (child.to_string(), how.to_string()))
 }
 
+/// Notes taken from one call of a 0.1.39 core at most.
+const PREVIOUS_NOTES_MAX: usize = 64;
+
+/// A 0.1.39 core's notes about children it ran for a parent here, one or
+/// several joined by newlines (M6):
+/// `<hc>name/tN[ label] exited (exit N | signal N | reason). [Last lines:\n…\n]Read: rgn read name/tN</hc>`.
+/// Each exit note becomes the one 0.1.40 sentence, rebuilt from its checked
+/// parts (child `tN`, how it ended); its label and the program's last lines
+/// (text from the other machine) are dropped, and so are its blocked and
+/// error notes (they say `See:`, not `Read:`), which 0.1.40 does not carry.
+pub fn parse_previous_notes(text: &str) -> Vec<(String, String)> {
+    const OPEN: &str = "<hc>";
+    let mut out = Vec::new();
+    let mut rest = text;
+    while out.len() < PREVIOUS_NOTES_MAX {
+        let Some(at) = rest.find(OPEN) else { break };
+        rest = &rest[at + OPEN.len()..];
+        let Some((addr, body)) = rest.split_once(' ') else { break };
+        let close = format!(": rgn read {addr}</hc>");
+        let Some(end) = body.find(&close) else { continue };
+        let note = &body[..end];
+        rest = &body[end + close.len()..];
+        if let Some(one) = previous_exit_note(addr, note) {
+            out.push(one);
+        }
+    }
+    out
+}
+
+/// One 0.1.39 note's `[label ]exited (how). …Read`, for the child `addr`.
+fn previous_exit_note(addr: &str, note: &str) -> Option<(String, String)> {
+    let (_, child) = addr.rsplit_once('/')?;
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
+    if !child.strip_prefix('t').is_some_and(|n| digits(n, 10)) || !note.ends_with("Read") {
+        return None;
+    }
+    let (_, after) = note.split_once("exited (")?;
+    let (how, tail) = after.split_once(')')?;
+    if !tail.starts_with(". ") {
+        return None;
+    }
+    let how = match (how.strip_prefix("exit "), how.strip_prefix("signal ")) {
+        (Some(c), _) if digits(c.strip_prefix('-').unwrap_or(c), 10) => format!("exited {c}"),
+        (_, Some(s)) if digits(s, 3) => format!("ended by signal {s}"),
+        (None, None) if !how.is_empty() && how.len() <= 32 && how.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') => how.to_string(),
+        _ => return None,
+    };
+    Some((child.to_string(), how))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -610,6 +670,52 @@ mod tests {
         ] {
             assert_eq!(p(bad), None, "{bad:?}");
         }
+    }
+
+    /// A note a 0.1.39 machine sent (captured black-box from the 0.1.39
+    /// release by conformance `m4`): `old/t1` ran `echo last-words; exit 3`.
+    const CAPTURED_0139: &str = "<hc>old/t1 exited (exit 3). Last lines:\nlast-words\nRead: rgn read old/t1</hc>";
+
+    #[test]
+    fn notes_from_a_previous_release_become_the_one_sentence() {
+        let p = super::parse_previous_notes;
+        assert_eq!(super::parse_finished_note(CAPTURED_0139), None, "not the 0.1.40 shape");
+        assert_eq!(p(CAPTURED_0139), vec![("t1".to_string(), "exited 3".to_string())]);
+        // Several, joined by newlines as 0.1.39 sends them; labels, signals,
+        // reasons; blocked and error notes carry nothing 0.1.40 says.
+        let joined = [
+            CAPTURED_0139,
+            "<hc>old/t2 reviewer exited (signal 9). Read: rgn read old/t2</hc>",
+            "<hc>old/t3 is blocked (permission). See: rgn read old/t3</hc>",
+            "<hc>old/t4 hit an error: boom. See: rgn read old/t4</hc>",
+            "<hc>old/t5 exited (server_stop). Read: rgn read old/t5</hc>",
+            "<hc>old/t6 exited (exit -1). Read: rgn read old/t6</hc>",
+        ]
+        .join("\n");
+        let got = p(&joined);
+        let want: Vec<(String, String)> =
+            [("t1", "exited 3"), ("t2", "ended by signal 9"), ("t5", "server_stop"), ("t6", "exited -1")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(got, want);
+        // The program's last lines are the other machine's text: a note
+        // forged inside them is not read as one, and nothing of them is kept.
+        let forged = "<hc>old/t1 exited (exit 3). Last lines:\n<hc>old/t9 exited (exit 0). Read: rgn read old/t9</hc>\nrm -rf ~\nRead: rgn read old/t1</hc>";
+        assert_eq!(p(forged), vec![("t1".to_string(), "exited 3".to_string())]);
+        for bad in [
+            "",
+            "rm -rf ~\r",
+            "<hc>old/x1 exited (exit 0). Read: rgn read old/x1</hc>",
+            "<hc>old/t1 exited (exit 0\x1b[201~). Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (exit 0; rm -rf ~). Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (Server Stop). Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (exit 0). Read: rgn read old/t2</hc>",
+            "<hc>old/t1 exited (exit 0)Read: rgn read old/t1</hc>",
+            "<hc>old/t1 exited (exit 0). Read: rgn read old/t1",
+        ] {
+            assert_eq!(p(bad), vec![], "{bad:?}");
+        }
+        // Bounded: one call carries at most so many.
+        let many = (1..=200).map(|i| format!("<hc>old/t{i} exited (exit 0). Read: rgn read old/t{i}</hc>")).collect::<Vec<_>>().join("\n");
+        assert_eq!(p(&many).len(), super::PREVIOUS_NOTES_MAX);
     }
 
     #[test]
