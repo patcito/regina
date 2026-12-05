@@ -52,7 +52,7 @@ target() {
   case "$os" in
     Linux) os=linux ;;
     Darwin) os=macos ;;
-    MINGW* | MSYS* | CYGWIN* | Windows*) die "Windows is not supported yet" ;;
+    MINGW* | MSYS* | CYGWIN* | Windows*) die "on Windows, run install.ps1 in PowerShell: irm ${REGINA_RELEASES_URL:-https://github.com/patcito/regina/releases}/latest/download/install.ps1 | iex" ;;
     *) die "$os is not supported" ;;
   esac
   case "$arch" in
