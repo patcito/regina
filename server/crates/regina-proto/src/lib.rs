@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn openrpc_lists_the_51_methods_and_the_added_ones() {
         let m = super::methods();
-        // 0.1.39's 51, server.import_previous (0.1.40) and terminal.notify.
+        // 0.1.39's 51, server.import_previous (0.1.40) and terminal.notify (0.1.41).
         assert_eq!(m.len(), 53);
         assert!(m.contains(&"server.import_previous".to_string()));
         assert!(m.contains(&"terminal.notify".to_string()));

@@ -183,7 +183,7 @@ The 51 methods of 0.1.39 (full params/results in `fixtures/openrpc.json`):
 `forward.add`, `forward.list`, `forward.rm`, `tunnel.open`, `rpc.discover`.
 MUST [T: a1, a11, c9]. 0.1.40 adds one: `server.import_previous` (H9).
 
-Added in 0.1.40, additive (0.1.39 clients never call it): `terminal.notify`,
+Added in 0.1.41, additive (older clients never call it): `terminal.notify`,
 an agent's hook saying what its program does, finished or waits for (the
 record's `activity`, T8; `rgn agent notify`, `docs/agent-notify.md`).
 
@@ -831,7 +831,7 @@ Then notifications (no `id`) [T: a8, a9, a10, w14]:
 | `status` | `{status, records, reported}` | replace all three |
 | `turn` | `{turn, state}` | set `turn` |
 | `title` | `{title}` (at most four a second per terminal, T7) | set |
-| `activity` | `{activity}` (0.1.40, at most four a second per terminal, T8) | set `activity` |
+| `activity` | `{activity}` (0.1.41, at most four a second per terminal, T8) | set `activity` |
 | `labels` | `{labels}` (+ `record` when it newly matches a label filter) | replace labels; add record |
 | `name` | `{name}` | set |
 | `size` | `{cols, rows}` | set |
@@ -1012,7 +1012,7 @@ program gets two answers). Answers:
   Resume Protocol other terminals and the shell hook speak, a token-suffixed
   SHA-256 is not open to length extension, and the record is also bound to
   a live descendant process of the same user within 60 s. Accepted.
-- **activity** (0.1.40, additive): the record's optional `activity`
+- **activity** (0.1.41, additive): the record's optional `activity`
   (`doing`, `doing_from`, `summary`, `waiting`, `notice`, `progress`; schema
   `Activity` in openrpc.json) is what the program says it does, finished or
   waits for, read only from structured signals: titles (spinner glyphs

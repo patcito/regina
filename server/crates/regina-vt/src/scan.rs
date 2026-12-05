@@ -441,6 +441,34 @@ mod tests {
         }
     }
 
+    /// Both bounds in one stream, agent signals on: a lone ESC with endless
+    /// intermediates is never held past HOLD_CSI, the agent signals after it
+    /// are still collected, a flood of them keeps at most MAX_AGENT, and
+    /// every byte goes out in order.
+    #[test]
+    fn esc_hold_bound_and_agent_flood_bound_together() {
+        let mut s = Scanner::default();
+        let mut seen = Seen::default();
+        let mut input = b"a\x1b".to_vec();
+        input.extend(std::iter::repeat_n(b' ', 1 << 16));
+        input.extend_from_slice(b"x\x1b]9;first\x07");
+        input.extend(b"\x1b]99;;flood\x07".repeat(1000));
+        let mut got = Vec::new();
+        for c in input.chunks(4093) {
+            for p in s.feed(c, &mut seen) {
+                let (Piece::Plain(b) | Piece::Query(b) | Piece::Kitty(b)) = p;
+                got.extend_from_slice(&b);
+            }
+            assert!(s.seq.len() <= HOLD_CSI + 1, "held {} bytes", s.seq.len());
+            assert!(s.agent.len() <= MAX_AGENT);
+        }
+        got.extend_from_slice(&s.seq);
+        assert_eq!(got, input);
+        assert_eq!(s.agent.len(), MAX_AGENT);
+        assert_eq!(s.agent[0], b"9;first");
+        assert!(s.agent[1..].iter().all(|b| b == b"99;;flood"));
+    }
+
     /// Whatever the split, the bytes come back complete and in order.
     #[test]
     fn fuzz_never_loses_bytes() {

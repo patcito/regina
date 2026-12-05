@@ -369,7 +369,7 @@ async fn a15_complete_lists_for_a_shell_in_the_foreground() {
     assert_eq!(e["error"]["data"]["kind"], "unavailable", "only while a shell is in the foreground");
 }
 
-/// T8 activity (0.1.40, additive): what a program says it does, finished or waits
+/// T8 activity (0.1.41, additive): what a program says it does, finished or waits
 /// for, from structured signals only (titles, OSC 777 / 99 / 9, OSC 9;4), and from
 /// an agent's hook through `terminal.notify`. A spinner in the title is paced.
 #[tokio::test(flavor = "multi_thread")]
