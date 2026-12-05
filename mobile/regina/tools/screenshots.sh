@@ -63,6 +63,12 @@ drive agents "tap view-agents" "clock settle" "clock +1000" "clock data"
 drive goto-phone "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-goto" "clock settle" "clock +1000" "clock data"
 drive goto-phone-filtered "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-goto" "clock settle" "clock data" "type switcher-input finished" "clock settle" "clock data"
 drive terminal-tabs "tap row-demostudio~2" "clock settle" "clock +1000" "clock data"
+# The phone's tab bar as the desktop strip (logo, title, status, the open tab's outline and close, + at the right):
+# a space of two tabs (one finished, one working), and six tabs that overflow and scroll to the open one.
+drive tabs-phone-two "tap row-demostudio~6" "clock settle" "clock +1000" "clock data"
+drive tabs-phone-working "tap row-demostudio~1" "clock settle" "clock +1000" "clock data"
+drive tabs-phone-many "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" \
+  "tap tab-new" "clock settle" "clock +1000" "clock data" "tap tab-new" "clock settle" "clock +1000" "clock data" "clock +1000" "clock settle"
 drive find-phone "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-more" "tap tmenu-find" "clock settle" "type find-input payment" "clock settle" "clock +1000" "clock data"
 # The desktop's command palette and keys dialog (Ctrl+Shift+P, Ctrl+Shift+/), in a desktop window.
 drive_desktop palette 1100x720 "type app key Control+Shift+P" "clock settle" "clock data"

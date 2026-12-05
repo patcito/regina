@@ -2794,6 +2794,123 @@ test "the phone's tab bar shows each tab's status, as the desktop strip does"
   expect tree missing "tab-status-demostudio~3-idle"
   expect tree missing "tab-strip"
 
+test "the phone's tab bar is the desktop strip for a finger: logo, title, status, the open tab's close, a tap switches and + adds"
+  size 390x844
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  // The header stays (Back, the title, Go to... and the menu); the desktop strip does not come.
+  expect tree has "tab-bar"
+  expect tree missing "tab-strip"
+  expect tree has "terminal-back"
+  expect tree has "terminal-goto"
+  expect tree has "terminal-more"
+  // Each tab has its program's logo and the desktop's title (the name given it, else where it is), not a number.
+  expect tree has "tab-logo-demostudio~1-claude.svg"
+  expect tree has "tab-logo-demostudio~2-codex.svg"
+  expect text "tab-title-demostudio~1" == "~/code/storefront"
+  // The status: Claude works (the spinner), Codex needs the person (the amber dot), an idle shell shows nothing.
+  expect tree has "tab-status-demostudio~1-running"
+  expect tree has "tab-status-demostudio~2-blocked"
+  expect tree missing "tab-status-demostudio~3-idle"
+  // The open tab is wider and has its close; the others close from their menu (a long press).
+  expect tree has "tab-close-demostudio~1"
+  expect tree missing "tab-close-demostudio~2"
+  expect layout "tabbox-demostudio~1" width == 184
+  expect layout "tabbox-demostudio~2" width >= 104
+  expect layout "tabbox-demostudio~1" width >= layout "tabbox-demostudio~2" width
+  // Finger-sized: the tabs are 36 points tall in a 44-point row, + is 44 square, the close 34 by 36.
+  expect layout "tab-bar" height == 44
+  expect layout "tab-demostudio~2" height == 36
+  expect layout "tab-new" width == 44
+  expect layout "tab-new" height == 44
+  expect layout "tab-close-demostudio~1" width == 34
+  // + stays at the right edge of the screen, past the tabs.
+  expect layout "tab-new" right <= 390
+  expect layout "tab-new" left >= layout "tab-scroll" right within 1
+  // A tap on a tab switches to it, which takes the close.
+  tap "tab-demostudio~3"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~3"
+  expect tree has "tab-close-demostudio~3"
+  expect tree missing "tab-close-demostudio~1"
+  // Its close removes it.
+  tap "tab-close-demostudio~3"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-demostudio~3"
+  // + makes a tab that opens at once.
+  tap "tab-new"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  expect state termKey == "demostudio~100"
+  expect tree has "tab-demostudio~100"
+  expect tree has "tab-close-demostudio~100"
+
+test "the phone's tab bar shrinks its tabs to a minimum, then scrolls with the open tab in view, and a long press keeps the tab menu"
+  size 390x844
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "row-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-new"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-new"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-new"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  clock +1000
+  clock settle
+  expect state termKey == "demostudio~102"
+  // More tabs than fit: none goes under its minimum, and the open (last) one is scrolled into the row.
+  expect layout "tabbox-demostudio~2" width >= 104
+  expect layout "tabbox-demostudio~102" width == 184
+  expect layout "tabbox-demostudio~102" right <= layout "tab-scroll" right within 1
+  expect layout "tabbox-demostudio~102" left >= layout "tab-scroll" left within 1
+  expect layout "tabbox-demostudio~1" right <= layout "tab-scroll" left
+  // + is still on the screen.
+  expect layout "tab-new" right <= 390
+  // Going back to the first tab (scrolled to by a finger, then tapped) keeps it in view.
+  tap "tab-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  clock settle
+  clock +1000
+  clock settle
+  expect state termKey == "demostudio~1"
+  expect layout "tabbox-demostudio~1" left >= layout "tab-scroll" left within 1
+  // A long press on a tab still opens its menu (rename, move, close).
+  tap "tab-demostudio~102" contextmenu
+  clock settle
+  expect tree has "tmenu-tab-rename"
+  expect tree has "tmenu-tab-close"
+
 test "the phone finds in the terminal from its menu: the bar counts, steps and closes"
   stored layout "phone"
   stored demoMode true
