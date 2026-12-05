@@ -113,8 +113,9 @@ jobs:
           path: dist/macos/*.tar.gz
           if-no-files-found: error
 
-      # --- the app
+      # --- the app (runs even when a core step failed: one run reports both)
       - name: LLVM tools for the libghostty-vt archive check
+        if: ${{ !cancelled() }}
         run: |
           for f in llvm llvm@20 llvm@19 llvm@18; do
             p="$(brew --prefix "$f" 2>/dev/null)/bin"
@@ -123,6 +124,7 @@ jobs:
           brew install llvm
           echo "LLVM_BIN=$(brew --prefix llvm)/bin" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v4
+        if: ${{ !cancelled() }}
         with:
           path: |
             mobile/regina/target
@@ -134,6 +136,7 @@ jobs:
             exact-macos-
       - name: Build Regina.app (Exact's macOS host)
         id: app
+        if: ${{ !cancelled() }}
         run: scripts/macos/build-app.sh --out dist/macos-app
       - uses: actions/cache/save@v4
         if: always() && steps.app.outcome != 'skipped'
@@ -144,8 +147,11 @@ jobs:
             ~/.bun/install/cache
           key: exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
       - name: App smoke test (install.sh --app, open, the app starts the core)
+        id: appsmoke
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         run: scripts/macos/smoke-app.sh dist/macos/regina-core-macos-aarch64.tar.gz dist/macos-app/regina-app-macos-aarch64.zip "$RUNNER_TEMP/shots"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.appsmoke.outcome == 'success' }}
         with:
           name: macos-app
           path: dist/macos-app/regina-app-macos-*.zip
@@ -292,20 +298,26 @@ jobs:
           unzip -q dist/windows/regina-core-windows-x86_64.zip -d "$RUNNER_TEMP/core"
           scripts/smoke-core.sh "$RUNNER_TEMP/core"
       - name: Inno Setup
+        if: ${{ !cancelled() }}
         run: |
           if [ ! -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] && ! command -v iscc >/dev/null; then
             choco install innosetup -y --no-progress
           fi
       - name: The app installer (regina-app-windows-x86_64-setup.exe, with regina-core.exe)
+        id: setup
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p "$RUNNER_TEMP/app"
           unzip -q dist/windows-app/regina-app-windows-x86_64.zip -d "$RUNNER_TEMP/app"
           scripts/windows/package-app.sh "$RUNNER_TEMP/app/Regina" "$(tr -d '\r\n' < dist/windows-app/app-exe.txt)" dist/windows-app "$RUNNER_TEMP/core/regina-core.exe"
       - name: install.ps1, both setup exes, the installed app (opens, owns a window, starts the core)
+        id: installs
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           scripts/windows/smoke-install.sh dist/windows/regina-core-windows-x86_64.zip dist/windows/regina-core-windows-x86_64-setup.exe \
             dist/windows-app/regina-app-windows-x86_64.zip dist/windows-app/regina-app-windows-x86_64-setup.exe "$RUNNER_TEMP/shots"
       - uses: actions/upload-artifact@v4
+        if: ${{ success() }}
         with:
           name: windows-app
           path: |
