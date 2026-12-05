@@ -135,9 +135,12 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
         #[cfg(windows)]
         None if setup::is_setup_exe() => return setup::main(&[]),
         #[cfg(target_os = "macos")]
-        Some("--regina-launchd" | "--regina-install-bundle") => {
-            // TODO(macos): the launchd handshake and bundle install (H4, PORTING.md).
-            eprintln!("rgn: not implemented on this build yet");
+        Some("--regina-launchd") => return autostart::launchd::job_main(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("--regina-install-bundle") => {
+            // The `Regina Core.app` bundle needs a signing identity (H4, PORTING.md):
+            // the plain binary from install.sh runs instead.
+            eprintln!("rgn: --regina-install-bundle is not part of this build: install with install.sh");
             return 1;
         }
         _ => {}

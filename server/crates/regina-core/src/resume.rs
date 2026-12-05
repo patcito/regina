@@ -87,9 +87,26 @@ pub(crate) fn owned_descendant(pid: i32, root: i64) -> bool {
         }
         false
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
     {
-        // TODO(macos): sysctl KERN_PROC parent walk (PORTING.md).
+        let me = unsafe { libc::getuid() };
+        if !crate::platform::parent_and_uid(pid).is_some_and(|(_, uid)| uid == me) {
+            return false;
+        }
+        let mut p = pid;
+        for _ in 0..64 {
+            if i64::from(p) == root {
+                return true;
+            }
+            match crate::platform::parent_and_uid(p) {
+                Some((pp, _)) if pp > 1 && pp != p => p = pp,
+                _ => return false,
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
         let _ = (pid, root);
         false
     }

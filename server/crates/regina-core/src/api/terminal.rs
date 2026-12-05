@@ -64,7 +64,15 @@ fn boot_centis() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() / 10 }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// macOS: CLOCK_MONOTONIC counts from boot and, unlike Linux's, through sleep.
+#[cfg(target_os = "macos")]
+fn boot_centis() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 100 + ts.tv_nsec as u64 / 10_000_000
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn boot_centis() -> u64 {
     0
 }

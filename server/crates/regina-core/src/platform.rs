@@ -1,7 +1,7 @@
 //! Operating-system glue: detached processes (systemd user units, H3),
-//! process inspection (/proc; Windows: the Tool Help snapshot), sweeps,
-//! linger. Linux first; macOS keeps compiling with reduced behaviour and
-//! Windows does what docs/rewrite/PORTING.md lists.
+//! process inspection (/proc; macOS: libproc, sysctl and lsof; Windows: the
+//! Tool Help snapshot), sweeps, linger. docs/rewrite/PORTING.md lists what
+//! macOS and Windows do differently.
 
 use crate::core::Core;
 use serde_json::{Value, json};
@@ -150,22 +150,44 @@ pub fn installed_by() -> Option<String> {
 
 // ------------------------------------------------------------- /proc
 
+/// A process's environment, `KEY=value` entries each ended by a NUL.
 #[cfg(target_os = "linux")]
 fn read_environ(pid: i32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
+/// A process's environment, `KEY=value` entries each ended by a NUL (only a
+/// process of this user's can be read).
+#[cfg(target_os = "macos")]
+fn read_environ(pid: i32) -> Option<Vec<u8>> {
+    let args = mac::procargs(pid)?;
+    Some(args.env.into_iter().flat_map(|mut e| {
+        e.push(0);
+        e
+    }).collect())
+}
+
+/// Every process id.
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<i32> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok()).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<i32> {
+    mac::all_pids()
+}
+
 /// Ends the processes that carry one of these `REGINA_SCOPE` tokens (H6): HUP,
 /// TERM, KILL; never the core or holders (`REGINA_RUNTIME=1`).
 pub fn sweep_scopes(scopes: &[String]) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let me = std::process::id() as i32;
         let find = || -> Vec<i32> {
             let mut out = Vec::new();
-            for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-                let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
-                if pid == me {
+            for pid in all_pids() {
+                if pid == me || pid <= 1 {
                     continue;
                 }
                 let Some(env) = read_environ(pid) else { continue };
@@ -190,7 +212,7 @@ pub fn sweep_scopes(scopes: &[String]) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = scopes;
 }
 
@@ -238,9 +260,20 @@ pub fn process_facts(pid: i32) -> Option<Value> {
         let p = win::processes().into_iter().find(|p| p.pid == pid as u32)?;
         Some(json!({"pid": pid, "name": p.name, "argv": [p.name], "cwd": ""}))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
     {
-        // TODO(macos): proc_pidinfo / libproc (PORTING.md).
+        let info = mac::bsdinfo(pid)?;
+        let name = mac::name(pid).unwrap_or_else(|| info.name());
+        // argv of a process of another user is not readable: its name stands in.
+        let argv: Vec<String> = mac::procargs(pid)
+            .map(|a| a.argv.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec![name.clone()]);
+        let cwd = mac::cwd(pid).unwrap_or_default();
+        Some(json!({"pid": pid, "name": name, "argv": argv, "cwd": cwd}))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
         let _ = pid;
         None
     }
@@ -262,17 +295,27 @@ pub fn children(pid: i32) -> Vec<i32> {
     {
         win::processes().into_iter().filter(|p| p.parent == pid as u32 && p.pid != p.parent).map(|p| p.pid as i32).collect()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::children(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = pid;
         Vec::new()
     }
 }
 
-/// A process's parent (Windows; the Tool Help snapshot).
+/// A process's parent (Windows: the Tool Help snapshot; macOS: libproc).
 #[cfg(windows)]
 pub fn parent_pid(pid: i32) -> Option<i32> {
     win::processes().into_iter().find(|p| p.pid == pid as u32).map(|p| p.parent as i32)
+}
+
+/// A process's parent and owner (macOS: libproc's BSD info).
+#[cfg(target_os = "macos")]
+pub fn parent_and_uid(pid: i32) -> Option<(i32, u32)> {
+    mac::bsdinfo(pid).map(|i| (i.pbi_ppid as i32, i.pbi_uid))
 }
 
 /// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (S2).
@@ -343,7 +386,14 @@ pub fn ports(pids: &[i32], udp: bool) -> Vec<Value> {
         out.dedup();
         out
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = mac::ports(pids, udp);
+        out.sort_by_key(|v| (v["port"].as_u64(), v["proto"].as_str().map(String::from)));
+        out.dedup();
+        out
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (pids, udp);
         Vec::new()
@@ -372,18 +422,15 @@ fn parse_addr(s: &str, v6: bool) -> Option<(String, u16)> {
 
 /// Every process whose environment carries `REGINA_SCOPE=scope`.
 pub fn scope_pids(scope: &str) -> Vec<i32> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let want = format!("REGINA_SCOPE={scope}");
-        std::fs::read_dir("/proc")
+        all_pids()
             .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
-            .filter(|pid| read_environ(*pid).is_some_and(|env| env.split(|b| *b == 0).any(|v| v == want.as_bytes())))
+            .filter(|pid| *pid > 1 && read_environ(*pid).is_some_and(|env| env.split(|b| *b == 0).any(|v| v == want.as_bytes())))
             .collect()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = scope;
         Vec::new()
@@ -501,5 +548,284 @@ mod win {
         let ok = std::fs::File::create(&probe).is_ok();
         let _ = std::fs::remove_file(&probe);
         ok
+    }
+}
+
+/// macOS process inspection: libproc (`proc_pidinfo`, `proc_listallpids`,
+/// `proc_listchildpids`, `proc_name`), `sysctl(KERN_PROCARGS2)` for argv and
+/// environment, and `lsof` for listening sockets. Structures are declared
+/// here by their documented layouts (sys/proc_info.h) so nothing depends on
+/// which of them the libc crate carries.
+#[cfg(target_os = "macos")]
+pub(crate) mod mac {
+    use serde_json::{Value, json};
+    use std::ffi::{c_int, c_void};
+    use std::process::{Command, Stdio};
+
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_listchildpids(ppid: c_int, buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const PROC_PIDVNODEPATHINFO: c_int = 9;
+    /// `struct proc_vnodepathinfo`: two `vnode_info_path` (152 bytes of
+    /// `vnode_info`, then a MAXPATHLEN path), the current directory first.
+    const VNODEPATHINFO_SIZE: usize = 2 * (152 + 1024);
+    const CWD_PATH_AT: usize = 152;
+    const CTL_KERN: c_int = 1;
+    const KERN_ARGMAX: c_int = 8;
+    const KERN_PROCARGS2: c_int = 49;
+
+    /// `struct proc_bsdinfo` (136 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct BsdInfo {
+        pub pbi_flags: u32,
+        pub pbi_status: u32,
+        pub pbi_xstatus: u32,
+        pub pbi_pid: u32,
+        pub pbi_ppid: u32,
+        pub pbi_uid: u32,
+        pub pbi_gid: u32,
+        pub pbi_ruid: u32,
+        pub pbi_rgid: u32,
+        pub pbi_svuid: u32,
+        pub pbi_svgid: u32,
+        pub rfu_1: u32,
+        pub pbi_comm: [u8; 16],
+        pub pbi_name: [u8; 32],
+        pub pbi_nfiles: u32,
+        pub pbi_pgid: u32,
+        pub pbi_pjobc: u32,
+        pub e_tdev: u32,
+        pub e_tpgid: u32,
+        pub pbi_nice: i32,
+        pub pbi_start_tvsec: u64,
+        pub pbi_start_tvusec: u64,
+    }
+
+    const _: () = assert!(std::mem::size_of::<BsdInfo>() == 136);
+
+    fn c_str(b: &[u8]) -> String {
+        let n = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+        String::from_utf8_lossy(&b[..n]).into_owned()
+    }
+
+    impl BsdInfo {
+        /// The long name, else the 16-byte command name.
+        pub fn name(&self) -> String {
+            let long = c_str(&self.pbi_name);
+            if long.is_empty() { c_str(&self.pbi_comm) } else { long }
+        }
+    }
+
+    /// The process's BSD info, None when there is no such process.
+    pub fn bsdinfo(pid: i32) -> Option<BsdInfo> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<BsdInfo>::zeroed();
+        let size = std::mem::size_of::<BsdInfo>() as c_int;
+        let n = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+        (n == size).then(|| unsafe { info.assume_init() })
+    }
+
+    pub fn name(pid: i32) -> Option<String> {
+        let mut buf = [0u8; 256];
+        let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        (n > 0).then(|| c_str(&buf[..n as usize]))
+    }
+
+    /// The current directory (only a process of this user's).
+    pub fn cwd(pid: i32) -> Option<String> {
+        let mut buf = vec![0u8; VNODEPATHINFO_SIZE];
+        let n = unsafe { proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, buf.as_mut_ptr().cast(), buf.len() as c_int) };
+        if n as usize != VNODEPATHINFO_SIZE {
+            return None;
+        }
+        let path = c_str(&buf[CWD_PATH_AT..CWD_PATH_AT + 1024]);
+        (!path.is_empty()).then_some(path)
+    }
+
+    fn list(call: impl Fn(*mut c_void, c_int) -> c_int) -> Vec<i32> {
+        let mut cap = 1024usize;
+        loop {
+            let mut buf = vec![0i32; cap];
+            let n = call(buf.as_mut_ptr().cast(), (cap * std::mem::size_of::<i32>()) as c_int);
+            if n < 0 {
+                return Vec::new();
+            }
+            let n = n as usize;
+            if n < cap || cap >= 1 << 20 {
+                buf.truncate(n.min(cap));
+                buf.retain(|p| *p > 0);
+                return buf;
+            }
+            cap *= 4;
+        }
+    }
+
+    pub fn all_pids() -> Vec<i32> {
+        list(|b, s| unsafe { proc_listallpids(b, s) })
+    }
+
+    pub fn children(pid: i32) -> Vec<i32> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        list(|b, s| unsafe { proc_listchildpids(pid, b, s) })
+    }
+
+    /// argv and environment of a process (KERN_PROCARGS2).
+    pub struct ProcArgs {
+        pub argv: Vec<Vec<u8>>,
+        pub env: Vec<Vec<u8>>,
+    }
+
+    pub fn procargs(pid: i32) -> Option<ProcArgs> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut argmax: c_int = 0;
+        let mut len = std::mem::size_of::<c_int>();
+        let mut mib = [CTL_KERN, KERN_ARGMAX];
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&mut argmax as *mut c_int).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 || argmax <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; argmax as usize];
+        let mut len = buf.len();
+        let mut mib = [CTL_KERN, KERN_PROCARGS2, pid];
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+            return None;
+        }
+        parse_procargs(&buf[..len.min(buf.len())])
+    }
+
+    /// `int argc`, the executable path, NUL padding, argc strings, then the
+    /// environment up to an empty string.
+    pub fn parse_procargs(b: &[u8]) -> Option<ProcArgs> {
+        let argc = i32::from_ne_bytes(b.get(..4)?.try_into().ok()?);
+        if argc < 0 {
+            return None;
+        }
+        let mut at = 4;
+        // The executable path.
+        while at < b.len() && b[at] != 0 {
+            at += 1;
+        }
+        while at < b.len() && b[at] == 0 {
+            at += 1;
+        }
+        let mut next = || -> Option<Vec<u8>> {
+            if at >= b.len() {
+                return None;
+            }
+            let end = b[at..].iter().position(|c| *c == 0).map(|n| at + n).unwrap_or(b.len());
+            let s = b[at..end].to_vec();
+            at = end + 1;
+            Some(s)
+        };
+        let mut argv = Vec::new();
+        for _ in 0..argc {
+            argv.push(next()?);
+        }
+        let mut env = Vec::new();
+        while let Some(s) = next() {
+            if s.is_empty() {
+                break;
+            }
+            env.push(s);
+        }
+        Some(ProcArgs { argv, env })
+    }
+
+    /// Listening sockets of these processes, from `lsof` (TCP in LISTEN, and
+    /// with `udp` unconnected UDP sockets).
+    pub fn ports(pids: &[i32], udp: bool) -> Vec<Value> {
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        let list = pids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+        let lsof = ["/usr/sbin/lsof", "lsof"].into_iter().find(|p| !p.starts_with('/') || std::path::Path::new(p).exists()).unwrap_or("lsof");
+        let mut runs: Vec<(&str, &[&str])> = vec![("tcp", &["-iTCP", "-sTCP:LISTEN"])];
+        if udp {
+            runs.push(("udp", &["-iUDP"]));
+        }
+        let mut out = Vec::new();
+        for (proto, select) in runs {
+            let Ok(o) = Command::new(lsof)
+                .args(["-nP", "-w", "-a", "-p", &list])
+                .args(select)
+                .arg("-Fptn")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            out.extend(parse_lsof(proto, &String::from_utf8_lossy(&o.stdout)));
+        }
+        out
+    }
+
+    /// `lsof -F ptn` output: `p<pid>`, then per file `t<IPv4|IPv6>` and `n<addr:port>`.
+    pub fn parse_lsof(proto: &str, text: &str) -> Vec<Value> {
+        let (mut pid, mut v6) = (0i32, false);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let Some((tag, v)) = line.split_at_checked(1) else { continue };
+            match tag {
+                "p" => pid = v.parse().unwrap_or(0),
+                "t" => v6 = v == "IPv6",
+                "n" if !v.contains("->") => {
+                    let Some((addr, port)) = v.rsplit_once(':') else { continue };
+                    let Ok(port) = port.parse::<u16>() else { continue };
+                    let addr = match addr.trim_start_matches('[').trim_end_matches(']') {
+                        "*" if v6 => "::".to_string(),
+                        "*" => "0.0.0.0".to_string(),
+                        a => a.to_string(),
+                    };
+                    let process = super::process_facts(pid).and_then(|f| f["name"].as_str().map(String::from)).unwrap_or_default();
+                    out.push(json!({"proto": proto, "address": addr, "port": port, "pid": pid, "process": process}));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn this_process_is_described() {
+            let me = std::process::id() as i32;
+            let info = super::bsdinfo(me).expect("bsdinfo of this process");
+            assert_eq!(info.pbi_pid as i32, me);
+            assert_eq!(info.pbi_uid, unsafe { libc::getuid() });
+            assert!(super::all_pids().contains(&me));
+            assert!(super::children(info.pbi_ppid as i32).contains(&me));
+            let args = super::procargs(me).expect("procargs of this process");
+            assert!(!args.argv.is_empty());
+            assert!(args.env.iter().any(|e| e.starts_with(b"PATH=") || e.starts_with(b"HOME=")));
+            let cwd = super::cwd(me).expect("cwd of this process");
+            assert_eq!(std::path::Path::new(&cwd).canonicalize().ok(), std::env::current_dir().ok().and_then(|d| d.canonicalize().ok()));
+        }
+
+        #[test]
+        fn procargs_and_lsof_parse() {
+            let mut b = 2i32.to_ne_bytes().to_vec();
+            b.extend_from_slice(b"/bin/sleep\0\0\0sleep\x0010\0A=1\0B=2\0\0junk");
+            let a = super::parse_procargs(&b).unwrap();
+            assert_eq!(a.argv, vec![b"sleep".to_vec(), b"10".to_vec()]);
+            assert_eq!(a.env, vec![b"A=1".to_vec(), b"B=2".to_vec()]);
+            let v = super::parse_lsof("tcp", "p1\nf3\ntIPv4\nn*:8080\nf4\ntIPv6\nn[::1]:9090\nf5\ntIPv4\nn10.0.0.1:1->10.0.0.2:2\n");
+            assert_eq!(v.len(), 2);
+            assert_eq!(v[0]["address"], "0.0.0.0");
+            assert_eq!(v[0]["port"], 8080);
+            assert_eq!(v[1]["address"], "::1");
+        }
     }
 }
