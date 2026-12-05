@@ -193,8 +193,9 @@ async fn run_counting(s: &Server, script: &str) -> (u128, u64, u64, u64, u64) {
 async fn perf_agent_signals() {
     let mb: u64 = std::env::var("REGINA_PERF_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let bulk = format!("head -c {} /dev/zero | tr '\\0' 'x' | fold -w 159", mb * 1_000_000);
-    let spinner = r#"perl -e '@s=("\xe2\xa0\x8b","\xe2\xa0\x99","\xe2\xa0\xb9","\xe2\xa0\xb8"); $|=0; for $i (1..200000) { print "\e]0;$s[$i%4] Fix the login bug\a" }'"#;
-    let flood = r#"perl -e 'for $i (1..100000) { print "\e]99;i=n$i;flood $i\e\\" } for $i (1..100000) { print "\e]9;4;1;".($i%100)."\a" }'"#;
+    // A spinner as agents draw it, 100 frames a second for 10 s (the rate events reach clients), then one at full speed.
+    let spinner = r#"perl -e '$|=1; @s=("\xe2\xa0\x8b","\xe2\xa0\x99","\xe2\xa0\xb9","\xe2\xa0\xb8"); for $i (1..1000) { print "\e]0;$s[$i%4] Fix the login bug\a"; select(undef,undef,undef,0.01) } $|=0; for $i (1..1000000) { print "\e]0;$s[$i%4] Fix the login bug\a" }'"#;
+    let flood = r#"perl -e 'for $i (1..1000000) { print "\e]99;i=n$i;flood $i\e\\" } for $i (1..1000000) { print "\e]9;4;1;".($i%100)."\a" }'"#;
     for on in [true, false, true, false] {
         let s = Server::new();
         s.write_config(if on { "agent_signals = true\n" } else { "agent_signals = false\n" });

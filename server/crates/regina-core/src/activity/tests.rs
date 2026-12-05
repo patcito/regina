@@ -48,6 +48,7 @@ fn osc_777_9_and_progress() {
     assert!(osc(&mut a, &mut t, "777;notify;Claude Code;Claude needs your permission"));
     let n = a.notice.clone().unwrap();
     assert_eq!((n.title.as_str(), n.body.as_str(), n.source.as_str(), n.seq), ("Claude Code", "Claude needs your permission", "osc777", 1));
+    assert!(n.focus, "a click opens the terminal unless the sender said otherwise");
     // The same words again within 2 s: not a new notice.
     assert!(!on_osc(&mut a, &mut t, b"777;notify;Claude Code;Claude needs your permission", None, 2_500));
     assert!(on_osc(&mut a, &mut t, b"777;notify;Claude Code;Claude needs your permission", None, 3_500));
@@ -220,6 +221,8 @@ fn hook_pushes() {
     assert!(a.waiting.is_empty());
     let n = a.notice.clone().unwrap();
     assert_eq!((n.kind.as_str(), n.source.as_str(), n.seq), ("done", "hook", 2));
+    assert!(n.focus);
+    assert!(serde_json::to_value(&n).unwrap().get("focus").is_none(), "the default is left out of the record");
     // Quiet updates raise nothing; ids are checked.
     assert!(on_push(&mut a, &mut t, &Push { event: "done".into(), summary: Some("Shipped".into()), quiet: true, ..Push::default() }, 4));
     assert_eq!((a.summary.as_str(), a.notice.as_ref().unwrap().seq), ("Shipped", 2));

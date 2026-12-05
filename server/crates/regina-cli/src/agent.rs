@@ -161,6 +161,9 @@ fn notify(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     if p.has("quiet") {
         params["quiet"] = true.into();
     }
+    // The core checks that this process runs inside the terminal REGINA_TERMINAL_ID names
+    // (an agent's shared daemon can carry another terminal's environment).
+    params["pid"] = std::process::id().into();
     let id = std::env::var("REGINA_TERMINAL_ID").unwrap_or_default();
     let sock = std::env::var("REGINA_TERMINAL_SOCKET").unwrap_or_default();
     match p.value("terminal") {

@@ -315,10 +315,22 @@ pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
         id: text("id")?.unwrap_or_default(),
         quiet: bool_param(p, "quiet")?,
     };
+    // A hook names its own process: it must run inside the terminal it names by
+    // `caller`. A shared agent daemon (Codex's app server) can carry another
+    // terminal's REGINA_TERMINAL_ID in its environment; its pushes are refused.
+    let by_caller = str_param(p, "terminal")?.is_none();
+    let pid = super::u64_param(p, "pid")?;
     let (changed, activity) = {
         let mut st = t.lock();
         if !st.rec.live() {
             return Err(lost_or_finished(&t, &st.rec));
+        }
+        if by_caller
+            && cfg!(target_os = "linux")
+            && let Some(pid) = pid
+            && !st.rec.pid.is_some_and(|root| crate::resume::owned_descendant(pid as i32, root))
+        {
+            return Err(RpcError::new("not_inside", format!("process {pid} does not run in {}", t.addr)).hint("name the terminal with --terminal"));
         }
         let st = &mut *st;
         let changed = crate::activity::on_push(&mut st.rec.activity, &mut st.tracker, &push, crate::store::now_ms());

@@ -42,7 +42,7 @@ fn is_true(b: &bool) -> bool {
 }
 
 /// A desktop notification the program (or its hook) asked for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     /// Kitty's `i=` (or the hook's id): the same id updates, never repeats.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -79,6 +79,26 @@ pub struct Notice {
     /// Kitty's `o=`: `unfocused` or `invisible` (empty: always).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub when: String,
+}
+
+impl Default for Notice {
+    fn default() -> Notice {
+        Notice {
+            id: String::new(),
+            title: String::new(),
+            body: String::new(),
+            source: String::new(),
+            kind: String::new(),
+            urgency: None,
+            exit: None,
+            secs: None,
+            seq: 0,
+            ms: 0,
+            // Kitty's default action: a click opens the terminal.
+            focus: true,
+            when: String::new(),
+        }
+    }
 }
 
 /// ConEmu progress (OSC 9;4).

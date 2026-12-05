@@ -66,7 +66,8 @@ Nothing needs them: the signals above already fill the sidebar. They add
 the agent's own last message as the summary and the prompt as what it works
 on. `rgn agent notify --from …` reads the hook's JSON, never starts a core,
 waits at most two seconds, prints nothing and always exits 0. Outside a
-Regina terminal it does nothing.
+Regina terminal it does nothing, and a push from a process that does not run
+inside the terminal it names is refused.
 
 **Claude Code** (`~/.claude/settings.json`, or a project's `.claude/settings.json`):
 
@@ -87,22 +88,28 @@ prompt's first line as what it works on (no notification). Leave out the ones
 you do not want. Merge these into the `hooks` you already have (for example
 `scripts/agent-resume`'s).
 
-**Codex** (`~/.codex/config.toml`): its `notify` program gets the turn's JSON
-as its last argument.
+**Codex** (`~/.codex/config.toml`): the reliable way is Codex's own OSC 9
+notification, which carries its last message when a turn ends:
 
 ```toml
-notify = ["rgn", "agent", "notify", "--from", "codex"]
-
 [tui]
-# Optional: Codex's own OSC 9 notification at the end of a turn, also while focused.
 notifications = true
 notification_condition = "always"
 ```
 
-`agent-turn-complete` gives `last-assistant-message` (the summary, a finish)
-and the last of `input-messages` (what it worked on); `approval-requested`
-is "waiting". Codex's hooks (`~/.codex/hooks.json`, `[features] hooks = true`)
-send Claude Code's JSON shape and take the same `--from claude` command.
+Regina reads that as the turn's notice (the sidebar shows it, and the done
+notification uses it as its body). Codex's `notify` program
+(`notify = ["rgn", "agent", "notify", "--from", "codex"]`, the turn's JSON as
+its last argument: `last-assistant-message`, `input-messages`) works only
+when it runs inside the terminal: Codex 0.166 runs turns in a shared
+app-server daemon, which starts with the environment of whichever terminal
+started it first, so its `notify` program runs outside the terminal it is
+about. Every hook push names its own process, and the core refuses a push
+from a process that does not run inside the terminal it names
+(`not_inside`), so a daemon never writes into the wrong row; such a push is
+simply dropped. Codex's hooks (`~/.codex/hooks.json`, `[features] hooks =
+true`) send Claude Code's JSON shape and take the same `--from claude`
+command, with the same rule.
 
 **Anything else**: `rgn agent notify --event done|waiting|error|working|info
 [--title T] [--body B] [--doing D] [--summary S] [--id I] [--quiet]` in the

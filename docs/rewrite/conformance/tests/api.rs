@@ -420,6 +420,10 @@ async fn a13_activity_from_structured_signals_and_hooks() {
     assert_eq!(r["activity"]["notice"]["seq"], 2);
     let e = p.call_raw("terminal.notify", json!({"terminal": addr, "event": "shout"})).await;
     assert_eq!(e["error"]["data"]["kind"], "invalid_params");
+    // A process that names a terminal as its caller but does not run in it (an agent's shared
+    // daemon carrying another terminal's environment) is refused.
+    let e = p.call_raw("terminal.notify", json!({"caller": addr, "pid": 1, "event": "done", "body": "not mine"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "not_inside", "{e}");
     // From inside the terminal, the CLI names its own terminal (the hook path never starts a core).
     let hook = r#"echo '{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}' | rgn agent notify --from claude; echo rc=$?; sleep 600"#;
     let h = p.call("terminal.run", json!({"argv": ["sh", "-c", hook], "name": "hk"})).await;

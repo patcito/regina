@@ -4887,6 +4887,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_inside"
+          },
+          "message": "not_inside"
         }
       ],
       "name": "terminal.notify",
@@ -4991,6 +4998,20 @@
             "description": "Update the activity only, raise no notice.",
             "type": [
               "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The calling process (`rgn agent notify` sends its own): with `caller`, it must run inside that terminal, else not_inside.",
+          "name": "pid",
+          "required": false,
+          "schema": {
+            "description": "The calling process (`rgn agent notify` sends its own): with `caller`, it must run inside that terminal, else not_inside.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
