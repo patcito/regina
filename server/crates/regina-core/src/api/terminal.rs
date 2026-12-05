@@ -66,8 +66,8 @@ fn cli_dir(core: &Core) -> Option<PathBuf> {
     let bin = core.paths.state.join("bin");
     let _ = crate::paths::mkdir_private(&bin);
     #[cfg(unix)]
-    for n in ["rgn"] {
-        let l = bin.join(n);
+    {
+        let l = bin.join("rgn");
         if std::fs::read_link(&l).ok().as_deref() != Some(exe.as_path()) {
             let _ = std::fs::remove_file(&l);
             let _ = std::os::unix::fs::symlink(&exe, &l);
@@ -650,8 +650,8 @@ pub async fn read(ctx: &Ctx, p: &Value) -> RpcResult {
             (Some(_), f) => return Err(RpcError::invalid(format!("format must be text, ansi or html, not {f:?}"))),
         }
     };
-    let how = if lines == 0 { "screen" } else if alt { "screen" } else { "history" };
-    let complete = !(alt && lines > 0) && (lines == 0 || have >= lines || true);
+    let how = if lines == 0 || alt { "screen" } else { "history" };
+    let complete = !(alt && lines > 0) && (lines == 0 || have > 0 || live);
     let mut r = json!({"text": text, "format": format, "how": how, "complete": complete});
     if alt && lines > 0 {
         r["complete"] = json!(false);

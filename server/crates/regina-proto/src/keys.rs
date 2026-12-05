@@ -125,11 +125,9 @@ fn code(key: &Key) -> Option<u32> {
 /// The bytes a key sends; Err when the program cannot get this event.
 pub fn encode(k: &KeyPress, m: Modes) -> Result<Vec<u8>, String> {
     let kitty_events = m.kitty & 2 != 0;
-    if k.action != Action::Press && !kitty_events {
-        if k.action == Action::Release {
-            return Err("this program did not ask for key release events (kitty keyboard flag 2)".into());
-        }
-        // A repeat without event reporting is a press.
+    // A repeat without event reporting is a press; a release cannot be sent.
+    if k.action == Action::Release && !kitty_events {
+        return Err("this program did not ask for key release events (kitty keyboard flag 2)".into());
     }
     let mods = k.mods;
     if m.kitty != 0 && (k.action != Action::Press || mods & (CTRL | ALT | SUPER) != 0 || k.key == Key::Escape)
