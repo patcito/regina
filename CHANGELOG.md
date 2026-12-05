@@ -2,7 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-05
+
+### Read this first (one time)
+- **New names and folders.** The core is now one program, `regina-core`, with the `rgn` command beside it. It keeps its state in `~/.local/state/regina-core` and its config in `~/.config/regina-core`, and reads `REGINA_*` environment variables. Your previous server's state directory is left where it was, and the programs running in it keep running.
+- **Bring your old state over once.** A fresh 0.1.40 starts empty. Run `rgn migrate --auto` (or `rgn migrate --auto --check` to see what it would do first), or press **Import previous server state** in the app. Your terminals, spaces and tabs, machines, identity and certificate come along, so paired phones keep working without pairing again. See "Upgrading from 0.1.39 or earlier" in the README.
+
 ### New
+- **A new server, written from scratch.** The core, its holders and the `rgn` command line are a clean rewrite that speaks the same protocol as 0.1.39, so the apps, phones and other machines keep working with it. It starts faster and uses less memory with many terminals open.
+- **Install the core with one command, and `rgn update`.** Each release now publishes `install.sh` (`curl -fsSL https://github.com/patcito/regina/releases/latest/download/install.sh | sh`, installs `regina-core` and `rgn` into `~/.local/bin` without sudo, checked against the release's checksums), `install.ps1` and `regina-core.json`, the manifest `rgn update` and the app's "a newer core exists" notice read. Windows and macOS builds of the core are not in this release yet: `install.ps1` says so and changes nothing.
+- **Phone: agents by status, Go to..., a real tab bar, find.** Home can list your agents as Blocked, Working, Done and Idle, with what a blocked one waits for, and an amber row names the session that needs you. The terminal gets the desktop's Go to... sheet and the desktop's tab strip (logo, title, status, close), sized for a finger (#111, #114).
 - **Import your previous server's state in one step.** 0.1.40 keeps its state in new folders and starts empty. `rgn migrate --auto` finds your previous server's state directory and imports it: its running programs are handed over and keep running with their screens, and its terminals, the apps' spaces and tabs, machines, identity, certificate and config come along, so paired phones keep working. The apps show an **Import previous server state** button when the core finds one, and `rgn server status` mentions it. `rgn migrate --from <dir>` still names a directory. Machines added with `--via` and the saved restart environment are not imported, and every file must be yours and not writable by others.
 - **Machines still on 0.1.39 stay reachable.** When a machine has no `regina-core`, the core and the apps fall back to its `rgn`.
 - **An import that fails says so.** If importing the previous server's state fails, `rgn server status` shows why (`import_error`) and the apps show the reason with a **Try the import again** button, instead of looking as if it worked. Pressing the button twice starts one import, and a folder that would fail is checked before any core is stopped. While an import replaces a session's state no terminal starts there, and a program the imported state does not know about is left running, never killed. `rgn migrate --auto` asks for `--force` when the session's own identity may already be in use (paired devices pin its certificate, or other cores know it).
@@ -11,6 +20,11 @@
 ### Changed
 - **Wrong tokens from one network no longer lock out the right one.** A source that presents 10 wrong tokens within a minute (an IPv4 address, or an IPv6 /64) gets one token check a second for 5 minutes instead of being refused: a device with the right token behind the same address still gets in, and its other connections are refused as busy before the handshake, which the apps retry with backoff (they no longer stop as if their own token were refused). Wrong tokens from any number of addresses can no longer fill the core's memory of them and keep new clients out. Under load, a QUIC client first proves its address (a Retry) before it counts against it.
 - **Third-party notices ship with the core.** The `regina-core` tarball and the Arch packages carry `THIRD-PARTY-NOTICES` beside `LICENSE`: libghostty-vt and the libraries inside it, musl, Lua, the Rust standard library and every Rust crate built into `regina-core`.
+- **Hardened against floods and hostile input.** Connections that have not shown a valid token are capped per address and in total, and a flood of idle handshakes can no longer keep a real client out or fill the core's memory. Oversized or malformed input (huge terminal sizes, endless lines, odd colours, a FIFO or device opened as a file) is bounded or refused instead of stalling or stopping the core. The core's and holders' sockets are private to your user, another machine can only reach the work it started here, and `rgn update` downloads over https only.
+
+### Fixed
+- **A restart no longer loses the last output.** On `rgn server restart` the core takes each terminal's last output before it saves the screens, so nothing printed in that moment is lost.
+- **Phone: a host no longer sits in "Connecting..." for ever.** Every dial is bounded and retried with its reason shown, a dial that does not move for 60 s starts again, and pairing the same code or host twice pairs once and keeps its connection (#112, #113).
 
 ## [0.1.39] - 2026-12-04
 
