@@ -1921,7 +1921,7 @@ test "a space is made on one of the host's machines, and its terminal says where
   clock data
   clock settle
   // The desktop has no header: where the terminal runs is on its tab's hover card.
-  tap "tabbox-demostudio~106" hover
+  tap "tabbox-demostudio~100" hover
   clock +600
   clock data
   expect text "terminal-workspace" == "Space · studio · Studio"

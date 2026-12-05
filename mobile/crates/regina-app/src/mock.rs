@@ -140,7 +140,11 @@ pub struct MockBackend {
     hosts: BTreeMap<HostId, MockHost>,
     events: Vec<BackendEvent>,
     now: f64,
+    /// The next terminal's number.
     next_id: u64,
+    /// `rpc` tokens: their own count, so a call (the app's `server.status`
+    /// to each connected host) never moves the numbers new terminals get.
+    rpc_seq: u64,
     /// The machines the demo core "reaches": (name, target), changed by `rpc`.
     machines: Vec<(String, String)>,
     /// `exec` tokens.
@@ -414,6 +418,7 @@ impl MockBackend {
             events: Vec::new(),
             now: 0.0,
             next_id: 100,
+            rpc_seq: 0,
             machines: vec![("studio".into(), "can@10.0.0.7".into()), ("build-box".into(), "ci@build.example.com".into())],
             exec_seq: 0,
         }
@@ -1143,8 +1148,8 @@ impl Backend for MockBackend {
         }
         let p: serde_json::Value = serde_json::from_str(&params).unwrap_or_default();
         let text = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        self.next_id += 1;
-        let token = self.next_id;
+        self.rpc_seq += 1;
+        let token = self.rpc_seq;
         let result = match method {
             "machine.list" => Ok(serde_json::json!({
                 "machines": self.machines.iter().enumerate().map(|(i, (name, target))| serde_json::json!({
