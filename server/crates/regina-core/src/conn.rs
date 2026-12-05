@@ -31,6 +31,11 @@ pub trait Chan: Send + Sync {
     fn focused(&self) -> bool {
         false
     }
+    /// A key datagram for this channel (D6): the (ack, flags) to echo back,
+    /// or None when the channel takes none.
+    fn key_datagram(&self, _seq: u64, _bytes: &[u8]) -> Option<(u64, u8)> {
+        None
+    }
 }
 
 /// Facts from `hello` and the transport.
