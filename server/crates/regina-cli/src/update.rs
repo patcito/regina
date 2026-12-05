@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn releases_url() -> String {
-    std::env::var("HERDR_RELEASES_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "https://releases.herdr.dev".into()).trim_end_matches('/').to_string()
+    std::env::var("REGINA_RELEASES_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "https://github.com/patcito/regina/releases".into()).trim_end_matches('/').to_string()
 }
 
 /// `linux-x86_64`, `macos-aarch64`, ... for an OS and CPU as `uname -sm` or Rust names them.
@@ -61,13 +61,13 @@ fn curl(url: &str, out: Option<&Path>) -> RpcResult<Vec<u8>> {
 /// The manifest: `latest.json`, or a version's own.
 pub fn manifest(version: Option<&str>) -> RpcResult<Value> {
     let url = match version {
-        Some(v) => format!("{}/core/{}/manifest.json", releases_url(), v.trim_start_matches('v')),
-        None => format!("{}/core/latest.json", releases_url()),
+        Some(v) => format!("{}/download/v{}/regina-core.json", releases_url(), v.trim_start_matches('v')),
+        None => format!("{}/latest/download/regina-core.json", releases_url()),
     };
     serde_json::from_slice(&curl(&url, None)?).map_err(|e| RpcError::unavailable(format!("{url}: not a release manifest: {e}")))
 }
 
-/// Downloads and checks a release archive for `target`, returns the herdr-core binary inside.
+/// Downloads and checks a release archive for `target`, returns the regina-core binary inside.
 pub fn fetch_binary(m: &Value, target: &str, dir: &Path) -> RpcResult<PathBuf> {
     let t = &m["targets"][target];
     let (Some(url), Some(sum)) = (t["url"].as_str(), t["sha256"].as_str()) else {
@@ -83,9 +83,9 @@ pub fn fetch_binary(m: &Value, target: &str, dir: &Path) -> RpcResult<PathBuf> {
     if !st.success() {
         return Err(RpcError::new("install_failed", format!("cannot unpack {url}")));
     }
-    let bin = dir.join(if target.starts_with("windows") { "herdr-core.exe" } else { "herdr-core" });
+    let bin = dir.join(if target.starts_with("windows") { "regina-core.exe" } else { "regina-core" });
     if !bin.exists() {
-        return Err(RpcError::new("install_failed", format!("{url} holds no herdr-core")));
+        return Err(RpcError::new("install_failed", format!("{url} holds no regina-core")));
     }
     Ok(bin)
 }
@@ -172,7 +172,7 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         cleanup();
         return Err(RpcError::refused(format!("{new_version} is older than this {was}")).hint("--force to go back anyway"));
     }
-    let staged = exe.with_file_name(format!(".herdr-core.new.{}", std::process::id()));
+    let staged = exe.with_file_name(format!(".regina-core.new.{}", std::process::id()));
     std::fs::copy(&new_bin, &staged).map_err(io)?;
     {
         use std::os::unix::fs::PermissionsExt;
@@ -213,6 +213,6 @@ mod tests {
         assert_eq!(target_name("Darwin", "arm64"), "macos-aarch64");
         assert_eq!(version_cmp("0.1.40", "0.1.9"), std::cmp::Ordering::Greater);
         assert_eq!(version_cmp("v0.2.0", "0.2.0"), std::cmp::Ordering::Equal);
-        assert_eq!(installed_by(Path::new("/opt/homebrew/Cellar/x/bin/herdr-core")).as_deref(), Some("homebrew"));
+        assert_eq!(installed_by(Path::new("/opt/homebrew/Cellar/x/bin/regina-core")).as_deref(), Some("homebrew"));
     }
 }

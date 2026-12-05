@@ -41,10 +41,12 @@ More
   machine add|ls|login|update|rename|rm
   pair                       a QR code and link for the apps
   connect                    the API on stdin/stdout
+  migrate --from <dir>       move a previous server's session (its state folder) here,
+                             keeping its programs running
 
 A terminal <t> is an address (t7, box/t7) or a name.
 Output is one JSON line when piped or with --json.
-Config: ~/.config/herdr-core/config.toml. Agents: {prog} --skill
+Config: ~/.config/regina-core/config.toml. Agents: {prog} --skill
 "
     )
 }
@@ -84,6 +86,7 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("machine", _) => "machine add|ls|login|update|rename|rm ...",
         ("pair", _) => "pair [--host H]... [--no-qr] [--light]",
         ("connect", _) => "connect [--session S]",
+        ("migrate", _) => "migrate --from <STATE DIR> [--force]\n\nThe previous core hands over; its state and running programs move to this session.",
         _ => return main_help(prog),
     };
     format!("Usage: {prog} {body}\n\nOptions: --json (JSON output even in a terminal), -h, --help\n")
@@ -113,7 +116,7 @@ stderr with a stable `kind` and an exit code (3 not_found, 5 unavailable,
 ";
 
 pub const LICENSES: &str = "\
-herdr-core (rgn, hc) is licensed under the Apache License 2.0.
+regina-core (rgn) is licensed under the Apache License 2.0.
 
 It includes:
 - libghostty-vt (Ghostty's terminal emulator library), MIT License,

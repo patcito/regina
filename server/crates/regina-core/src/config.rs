@@ -57,8 +57,8 @@ impl Default for Config {
             detach_key: "ctrl+\\".into(),
             wait_timeout_ms: 180_000,
             notes: true,
-            notes_quiet_ms: env_ms("HC_QUIET_MS", 3000),
-            draft_wait_ms: env_ms("HC_DRAFT_MS", 60_000),
+            notes_quiet_ms: env_ms("REGINA_QUIET_MS", 3000),
+            draft_wait_ms: env_ms("REGINA_DRAFT_MS", 60_000),
             headless: (200, 120),
             history_mb: 5.0,
             park_after_ms: 60_000,
@@ -78,7 +78,7 @@ impl Default for Config {
 /// A broken file, as every command reports it (kind `config`).
 pub fn config_error(path: &Path, line: usize, col: usize) -> RpcError {
     RpcError::new("config", format!("{}: invalid configuration at line {line}, column {col}", path.display()))
-        .hint("fix ~/.config/herdr-core/config.toml")
+        .hint("fix ~/.config/regina-core/config.toml")
 }
 
 fn line_col(text: &str, at: usize) -> (usize, usize) {
@@ -120,7 +120,7 @@ impl Config {
             Ok(text) => Config::parse(&text, path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(config_error(path, 1, 1)),
-            Err(e) => Err(RpcError::new("config", format!("{}: {e}", path.display())).hint("fix ~/.config/herdr-core/config.toml")),
+            Err(e) => Err(RpcError::new("config", format!("{}: {e}", path.display())).hint("fix ~/.config/regina-core/config.toml")),
         }
     }
 

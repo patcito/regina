@@ -1,4 +1,4 @@
-//! The command line (COMPAT C): `rgn` / `hc` (any other argv[0] reads as `hc`).
+//! The command line (COMPAT C): `rgn`.
 //!
 //! Every command is a thin client of the API: it resolves the session's
 //! paths, connects (starting a core when none answers, C4), calls, and prints
@@ -12,6 +12,7 @@ mod connect;
 mod files;
 mod help;
 mod machine;
+mod migrate;
 pub mod out;
 mod pair;
 mod resume;
@@ -31,7 +32,7 @@ use std::io::IsTerminal;
 pub struct Ctx {
     /// One JSON line on stdout (piped, or `--json` without `--table`).
     pub json: bool,
-    /// `rgn` or `hc`, from argv[0].
+    /// The program name people type: `rgn`.
     pub prog: &'static str,
     pub config: Config,
     pub config_err: Option<RpcError>,
@@ -59,8 +60,8 @@ impl Ctx {
 
     /// The `caller` to name in calls (A5): this terminal when its socket is ours.
     pub fn caller(&mut self) -> String {
-        let id = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
-        let sock = std::env::var("HC_TERMINAL_SOCKET").unwrap_or_default();
+        let id = std::env::var("REGINA_TERMINAL_ID").unwrap_or_default();
+        let sock = std::env::var("REGINA_TERMINAL_SOCKET").unwrap_or_default();
         if !id.is_empty()
             && let Ok(p) = self.paths()
             && std::path::Path::new(&sock) == p.socket
@@ -83,15 +84,6 @@ impl Ctx {
     }
 }
 
-fn prog_name(argv0: Option<&std::ffi::OsString>) -> &'static str {
-    let stem = argv0
-        .map(std::path::Path::new)
-        .and_then(|p| p.file_stem())
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if stem == "rgn" { "rgn" } else { "hc" }
-}
-
 /// Prints an error the way the mode asks and returns its exit code (C1, C2).
 pub fn fail(json: bool, e: &RpcError) -> i32 {
     if e.kind == "cancelled" {
@@ -111,10 +103,10 @@ pub fn fail(json: bool, e: &RpcError) -> i32 {
 
 /// Runs the CLI for `argv` (argv[0] included); returns the exit code.
 pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
-    let prog = prog_name(argv.first());
+    let prog = "rgn";
     let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let piped = !std::io::stdout().is_terminal();
-    let json_word = args.iter().any(|a| a == "--json");
+    let json_word = json_errors(false, &args);
     // Words that never start a core.
     match args.first().map(String::as_str) {
         Some("-V" | "--version") => {
@@ -135,7 +127,7 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
         }
         Some("__resume") => return resume::main(&args[1..]),
         #[cfg(target_os = "macos")]
-        Some("--hc-launchd" | "--hc-install-bundle") => {
+        Some("--regina-launchd" | "--regina-install-bundle") => {
             // TODO(macos): the launchd handshake and bundle install (H4, PORTING.md).
             eprintln!("rgn: not implemented on this build yet");
             return 1;
@@ -161,8 +153,14 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
+/// Whether errors (argument mistakes included, quirk 3) are one JSON line:
+/// stdout is piped, or the word `--json` appears anywhere.
+pub fn json_errors(piped: bool, args: &[String]) -> bool {
+    piped || args.iter().any(|a| a == "--json")
+}
+
 fn config_path() -> std::path::PathBuf {
-    regina_core::paths::config_home().join("herdr-core").join("config.toml")
+    regina_core::paths::config_home().join("regina-core").join("config.toml")
 }
 
 fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
@@ -188,6 +186,7 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
         "exec" | "file" | "cp" | "forward" => files::main(ctx, &cmd, rest),
         "server" => server::main(ctx, rest),
         "machine" => machine::main(ctx, rest),
+        "migrate" => migrate::main(ctx, rest),
         "pair" => pair::main(ctx, rest),
         "update" => update::main(ctx, rest),
         "connect" => connect::main(ctx, rest),
@@ -199,3 +198,14 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
         other => Err(args::usage(format!("unrecognized subcommand '{other}'"))),
     }
 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn json_error_switch() {
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(super::json_errors(true, &w(&["ls"])));
+        assert!(super::json_errors(false, &w(&["run", "--", "x", "--json"])));
+        assert!(!super::json_errors(false, &w(&["ls", "--table"])));
+    }
+}
+

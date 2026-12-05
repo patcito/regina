@@ -35,7 +35,7 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     no_extra(&p.pos, 0)?;
     if let Some(s) = p.value("session") {
         // SAFETY: single-threaded at this point.
-        unsafe { std::env::set_var("HC_SESSION", s) };
+        unsafe { std::env::set_var("REGINA_SESSION", s) };
     }
     let client = match ctx.client() {
         Ok(c) => c,

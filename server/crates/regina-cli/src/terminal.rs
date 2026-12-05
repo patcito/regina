@@ -443,7 +443,7 @@ fn run(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     // A template's trailing flags after its task are run's own.
     if let Some(first) = p.pos.first().cloned()
         && p.value("on").is_none()
-        && regina_core::paths::config_home().join("herdr-core/templates").join(format!("{first}.md")).is_file()
+        && regina_core::paths::config_home().join("regina-core/templates").join(format!("{first}.md")).is_file()
     {
         while p.pos.len() > 1 {
             let last = p.pos.len() - 1;

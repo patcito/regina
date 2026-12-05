@@ -1,6 +1,6 @@
 [package]
 name = "regina-cli"
-description = "The rgn / hc command line: argument parsing, autostart, output, attach, connect"
+description = "The rgn command line: argument parsing, autostart, output, attach, connect"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

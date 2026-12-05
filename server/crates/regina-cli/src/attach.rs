@@ -100,7 +100,7 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         return Err(usage("attach needs a terminal here (or --observe to just watch)"));
     }
     let detach = regina_core::config::detach_byte(&ctx.config.detach_key).ok_or_else(|| {
-        RpcError::new("config", format!("bad detach_key {:?}: use ctrl+<a-z@[\\]^_>", ctx.config.detach_key)).hint("fix ~/.config/herdr-core/config.toml")
+        RpcError::new("config", format!("bad detach_key {:?}: use ctrl+<a-z@[\\]^_>", ctx.config.detach_key)).hint("fix ~/.config/regina-core/config.toml")
     })?;
     let history = p.num::<u64>("history")?.unwrap_or(0);
     let t = match p.pos(0) {

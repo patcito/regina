@@ -9,7 +9,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn ssh_bin() -> String {
-    std::env::var("HC_SSH").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "ssh".into())
+    std::env::var("REGINA_SSH").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "ssh".into())
 }
 
 /// `user@host:PORT` as ssh takes it.
@@ -66,7 +66,7 @@ fn run_remote(m: &Value, line: &str, input: &[u8], ctl: Option<&std::path::Path>
 }
 
 /// Puts this rgn (or this version's release for its OS and CPU) at
-/// `~/.local/bin/herdr-core` there and restarts its core (M9).
+/// `~/.local/bin/regina-core` there and restarts its core (M9).
 fn install(m: &Value, ctl: Option<&std::path::Path>) -> RpcResult<String> {
     let fail = |msg: String| RpcError::new("install_failed", msg);
     let (code, out, err) = run_remote(m, "uname -sm", b"", ctl)?;
@@ -91,19 +91,19 @@ fn install(m: &Value, ctl: Option<&std::path::Path>) -> RpcResult<String> {
     let bytes = std::fs::read(&bin).map_err(|e| fail(e.to_string()))?;
     let _ = std::fs::remove_dir_all(&tmp);
     let n = bytes.len();
-    let session = m["session"].as_str().map(|s| format!("HC_SESSION={} ", sh_quote(s))).unwrap_or_default();
+    let session = m["session"].as_str().map(|s| format!("REGINA_SESSION={} ", sh_quote(s))).unwrap_or_default();
     let line = format!(
-        "d=\"$HOME/.local/bin\"; mkdir -p \"$d\" || exit 2; f=\"$d/.herdr-core.new.$$\"; head -c {n} > \"$f\"; \
+        "d=\"$HOME/.local/bin\"; mkdir -p \"$d\" || exit 2; f=\"$d/.regina-core.new.$$\"; head -c {n} > \"$f\"; \
          [ \"$(wc -c < \"$f\" | tr -d ' ')\" = {n} ] || {{ rm -f \"$f\"; exit 3; }}; chmod 755 \"$f\"; \
-         \"$f\" --version >/dev/null 2>&1 || {{ rm -f \"$f\"; exit 4; }}; mv -f \"$f\" \"$d/herdr-core\" || exit 5; \
-         for l in rgn hc; do command -v \"$l\" >/dev/null 2>&1 || ln -sf herdr-core \"$d/$l\"; done; \
-         {session}\"$d/herdr-core\" server restart >/dev/null 2>&1; \"$d/herdr-core\" --version"
+         \"$f\" --version >/dev/null 2>&1 || {{ rm -f \"$f\"; exit 4; }}; mv -f \"$f\" \"$d/regina-core\" || exit 5; \
+         for l in rgn; do command -v \"$l\" >/dev/null 2>&1 || ln -sf regina-core \"$d/$l\"; done; \
+         {session}\"$d/regina-core\" server restart >/dev/null 2>&1; \"$d/regina-core\" --version"
     );
     let (code, out, err) = run_remote(m, &format!("sh -c {}", sh_quote(&line)), &bytes, ctl)?;
     match code {
         0 => Ok(out.trim().to_string()),
         3 => Err(fail("the upload arrived incomplete".into())),
-        4 => Err(fail(format!("the copied herdr-core does not run there ({os} {arch})"))),
+        4 => Err(fail(format!("the copied regina-core does not run there ({os} {arch})"))),
         _ => Err(fail(format!("installing failed: {}", err.trim()))),
     }
 }
@@ -166,7 +166,7 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
                 }
             }
             let r = match ctx.call("machine.add", params.clone()) {
-                Err(e) if (e.kind == "hc_missing" || e.kind == "needs_update") && p.has("install") => {
+                Err(e) if (e.kind == "needs_update" || e.kind == "not_installed" || e.kind.ends_with("_missing")) && p.has("install") => {
                     let m = json!({"target": params["via"].as_str().or(params["target"].as_str()), "via": params.get("via").is_some(), "session": params["session"]});
                     let paths = ctx.paths()?;
                     let ctl = paths.ssh_control(m["target"].as_str().unwrap_or(""));

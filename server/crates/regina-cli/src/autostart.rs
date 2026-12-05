@@ -29,7 +29,7 @@ pub fn connect(paths: &Paths) -> RpcResult<Client> {
     if let Ok(c) = Client::connect(&paths.socket) {
         return Ok(c);
     }
-    // Another core of this session may listen elsewhere (another HC_SOCKET).
+    // Another core of this session may listen elsewhere (another REGINA_SOCKET).
     if let Ok(named) = std::fs::read_to_string(paths.lock()) {
         let named = PathBuf::from(named.trim());
         if !named.as_os_str().is_empty() && named != paths.socket && Client::connect(&named).is_ok() {
@@ -66,17 +66,17 @@ pub fn connect_existing(paths: &Paths) -> Option<Client> {
 }
 
 fn exe() -> PathBuf {
-    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-core"));
+    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("regina-core"));
     let s = p.to_string_lossy();
     PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_string())
 }
 
 /// The environment a new core gets: ours (or the SSH login's), minus the
-/// per-program variables, plus HC_RUNTIME=1.
+/// per-program variables, plus REGINA_RUNTIME=1.
 fn core_env() -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = if ssh_login() { login_env().unwrap_or_else(own_env) } else { own_env() };
-    env.retain(|(k, _)| k != "HC_SCOPE" && k != "OSC7577_TOKEN" && k != "HC_RUNTIME" && k != "HC_TERMINAL_ID" && k != "HC_TERMINAL_SOCKET");
-    env.push(("HC_RUNTIME".into(), "1".into()));
+    env.retain(|(k, _)| k != "REGINA_SCOPE" && k != "OSC7577_TOKEN" && k != "REGINA_RUNTIME" && k != "REGINA_TERMINAL_ID" && k != "REGINA_TERMINAL_SOCKET");
+    env.push(("REGINA_RUNTIME".into(), "1".into()));
     env
 }
 
@@ -127,7 +127,7 @@ fn login_env() -> Option<Vec<(String, String)>> {
     if env.is_empty() {
         return None;
     }
-    let local = |k: &str| k == "HOME" || k.starts_with("XDG_") || k == "HC_SESSION" || k == "HC_SOCKET" || k.starts_with("SSH_");
+    let local = |k: &str| k == "HOME" || k.starts_with("XDG_") || k == "REGINA_SESSION" || k == "REGINA_SOCKET" || k.starts_with("SSH_");
     env.retain(|(k, _)| !local(k));
     env.extend(own_env().into_iter().filter(|(k, _)| local(k)));
     Some(env)
@@ -188,7 +188,7 @@ fn systemd_version() -> u32 {
 }
 
 fn spawn_systemd(run: &Path, paths: &Paths, env: &[(String, String)]) -> bool {
-    let unit = format!("hc-serve-{}", hex8());
+    let unit = format!("regina-serve-{}", hex8());
     let dir = run.join(&unit);
     if mkdir_private(&dir).is_err() {
         return false;
@@ -198,7 +198,7 @@ fn spawn_systemd(run: &Path, paths: &Paths, env: &[(String, String)]) -> bool {
     if regina_core::store::write_atomic(&file, text.as_bytes()).is_err() {
         return false;
     }
-    let guard = format!("hc-shutdown-{:016x}", fnv1a64(paths.state.as_os_str().as_encoded_bytes()));
+    let guard = format!("regina-shutdown-{:016x}", fnv1a64(paths.state.as_os_str().as_encoded_bytes()));
     let _ = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--unit", &guard, "-p", "RemainAfterExit=yes", "--service-type=oneshot", "/bin/true"])
         .stdin(Stdio::null())
