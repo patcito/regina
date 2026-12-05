@@ -48,19 +48,37 @@ fn dead_display(k: &str, v: &str) -> bool {
 
 /// The scope token for a new program (sweeps find its processes by it).
 pub fn new_scope() -> String {
-    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts)
-    };
-    format!("{}-{}", ts.tv_sec as u64 * 100 + ts.tv_nsec as u64 / 10_000_000, crate::store::random_hex(16))
+    format!("{}-{}", boot_centis(), crate::store::random_hex(16))
 }
+
+/// Hundredths of a second since boot (0 where not known).
+#[cfg(target_os = "linux")]
+fn boot_centis() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec as u64 * 100 + ts.tv_nsec as u64 / 10_000_000
+}
+
+#[cfg(windows)]
+fn boot_centis() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() / 10 }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn boot_centis() -> u64 {
+    0
+}
+
+/// `rgn.cmd` on Windows (T4).
+#[cfg(windows)]
+const CLI_SHIM: &str = "@setlocal DisableDelayedExpansion\r\n@\"%REGINA_CLI_EXE%\" %*\r\n";
 
 /// The folder with `rgn` for PATH (T4).
 fn cli_dir(core: &Core) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
-    if dir.join("rgn").exists() {
+    let names: &[&str] = if cfg!(windows) { &["rgn.exe", "rgn.cmd"] } else { &["rgn"] };
+    if names.iter().any(|n| dir.join(n).exists()) {
         return Some(dir);
     }
     let bin = core.paths.state.join("bin");
@@ -71,6 +89,14 @@ fn cli_dir(core: &Core) -> Option<PathBuf> {
         if std::fs::read_link(&l).ok().as_deref() != Some(exe.as_path()) {
             let _ = std::fs::remove_file(&l);
             let _ = std::os::unix::fs::symlink(&exe, &l);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The shim runs whatever REGINA_CLI_EXE names (program_env sets it).
+        let shim = bin.join("rgn.cmd");
+        if std::fs::read(&shim).ok().as_deref() != Some(CLI_SHIM.as_bytes()) {
+            let _ = std::fs::write(&shim, CLI_SHIM);
         }
     }
     Some(bin)
@@ -112,11 +138,18 @@ pub fn program_env(core: &Core, addr: &str, cwd: &str, extra: Option<&Map<String
     env.insert("REGINA_SCOPE".into(), json!(scope));
     env.insert("PWD".into(), json!(cwd));
     env.insert("OSC7577_TOKEN".into(), json!(token));
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        env.insert("REGINA_CLI_EXE".into(), json!(exe.to_string_lossy()));
+    }
     if let Some(dir) = cli_dir(core) {
-        let path = env.get("PATH").and_then(Value::as_str).unwrap_or("/usr/local/bin:/usr/bin:/bin").to_string();
+        // Windows spells it Path, and any case is the same variable there.
+        let key = if cfg!(windows) { env.keys().find(|k| k.eq_ignore_ascii_case("PATH")).cloned() } else { None }.unwrap_or_else(|| "PATH".into());
+        let (sep, fallback) = if cfg!(windows) { (';', "") } else { (':', "/usr/local/bin:/usr/bin:/bin") };
+        let path = env.get(&key).and_then(Value::as_str).unwrap_or(fallback).to_string();
         let d = dir.to_string_lossy();
-        if !path.split(':').any(|p| p == d) {
-            env.insert("PATH".into(), json!(format!("{d}:{path}")));
+        if !path.split(sep).any(|p| p == d) {
+            env.insert(key, json!(format!("{d}{sep}{path}")));
         }
     }
     env
@@ -494,7 +527,7 @@ pub async fn kill_term(t: &Arc<Term>) {
         }
         st.killing = true;
     }
-    for (sig, wait) in [(libc::SIGHUP, 500), (libc::SIGTERM, 500), (libc::SIGKILL, 2000)] {
+    for (sig, wait) in [(hp::SIGHUP, 500), (hp::SIGTERM, 500), (hp::SIGKILL, 2000)] {
         let h = t.lock().holder.clone();
         if let Some(h) = h {
             h.send(hp::SIGNAL, t.num, &serde_json::to_vec(&json!({"signal": sig})).unwrap());

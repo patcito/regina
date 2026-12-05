@@ -2,6 +2,7 @@
 
 use super::{Ctx, need_str, secs_param, str_param, strings_param, target, u64_param};
 use base64::Engine;
+use regina_proto::holder as hp;
 use regina_proto::{RpcError, RpcResult};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -48,7 +49,7 @@ pub async fn exec(ctx: &Ctx, p: &Value) -> RpcResult {
     let argv = match (argv, line) {
         (Some(_), Some(_)) => return Err(RpcError::invalid("give argv or line, not both")),
         (Some(a), None) if !a.is_empty() => a,
-        (None, Some(l)) => vec!["sh".into(), "-c".into(), l.into()],
+        (None, Some(l)) => crate::platform::line_argv(l),
         _ => return Err(RpcError::invalid("give argv or line")),
     };
     let timeout = secs_param(p, "timeout")?.unwrap_or(60_000);
@@ -110,11 +111,11 @@ pub async fn exec(ctx: &Ctx, p: &Value) -> RpcResult {
         _ = tokio::time::sleep(Duration::from_millis(timeout)) => {
             timed_out = true;
             if let Some(pid) = pid {
-                unsafe { libc::kill(-pid, libc::SIGTERM) };
+                crate::platform::signal_group(pid, hp::SIGTERM);
             }
             let s = tokio::time::timeout(Duration::from_secs(2), child.wait()).await.ok().and_then(|s| s.ok());
             if let Some(pid) = pid {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                crate::platform::signal_group(pid, hp::SIGKILL);
             }
             let sc = scope.clone();
             tokio::task::spawn_blocking(move || crate::platform::sweep_scopes(&[sc]));
@@ -122,16 +123,15 @@ pub async fn exec(ctx: &Ctx, p: &Value) -> RpcResult {
         }
         _ = ctx.cancelled() => {
             if let Some(pid) = pid {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                crate::platform::signal_group(pid, hp::SIGKILL);
             }
             return Err(RpcError::new("cancelled", "exec cancelled"));
         }
     };
     let stdout = so.await.unwrap_or_default();
     let stderr = se.await.unwrap_or_default();
-    use std::os::unix::process::ExitStatusExt;
     let (code, signal) = match status {
-        Some(s) => (s.code(), s.signal()),
+        Some(s) => (s.code(), exit_signal(&s)),
         None => (None, None),
     };
     Ok(json!({
@@ -194,6 +194,7 @@ async fn write_whole(path: &Path, data: Vec<u8>) -> Result<(), RpcError> {
         tokio::fs::create_dir_all(dir).await.map_err(|e| io_err("make", dir, e))?;
     }
     let p = path.to_path_buf();
+    #[cfg(unix)]
     let mode = tokio::fs::metadata(path).await.ok().map(|m| {
         use std::os::unix::fs::PermissionsExt;
         m.permissions().mode()
@@ -201,6 +202,7 @@ async fn write_whole(path: &Path, data: Vec<u8>) -> Result<(), RpcError> {
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let tmp = p.with_file_name(format!(".{}.rgn-write-{}", p.file_name().unwrap_or_default().to_string_lossy(), crate::store::random_hex(4)));
         std::fs::write(&tmp, &data)?;
+        #[cfg(unix)]
         if let Some(m) = mode {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
@@ -439,4 +441,18 @@ pub async fn put_abort(ctx: &Ctx, p: &Value) -> RpcResult {
         let _ = tokio::fs::remove_file(&t.part).await;
     }
     Ok(json!({}))
+}
+
+/// The signal that ended a program (Windows has none).
+fn exit_signal(s: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        s.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = s;
+        None
+    }
 }

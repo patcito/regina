@@ -60,9 +60,12 @@ pub fn os_machine_id() -> Option<String> {
         let line = s.lines().find(|l| l.contains("IOPlatformUUID"))?;
         line.split('"').nth(3).map(String::from)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     {
-        // TODO(windows): HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid (PORTING.md).
+        crate::platform::machine_guid()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
         None
     }
 }

@@ -2,6 +2,7 @@
 //! talking to them, and adopting the ones a previous core left.
 
 use crate::core::Core;
+use crate::local::{ReadHalf, WriteHalf};
 use regina_proto::holder::{self as hp, Msg};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -10,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Notify, oneshot};
 
 pub struct HolderLink {
@@ -22,7 +21,7 @@ pub struct HolderLink {
     pub current: AtomicBool,
     pub draining: AtomicBool,
     pub alive: AtomicBool,
-    write: OwnedWriteHalf,
+    write: WriteHalf,
     /// Bytes waiting for the socket, and whether the flusher owns the order now.
     out: Mutex<(Vec<u8>, bool)>,
     out_wake: Notify,
@@ -37,7 +36,7 @@ pub struct Welcome {
     pub previous: String,
     /// id -> (WELCOME entry, tail bytes)
     pub terminals: Vec<(Value, Vec<u8>)>,
-    pub read: OwnedReadHalf,
+    pub read: ReadHalf,
     pub dec: hp::Decoder,
 }
 
@@ -151,7 +150,7 @@ impl HolderLink {
     }
 }
 
-async fn read_msg(r: &mut OwnedReadHalf, dec: &mut hp::Decoder, buf: &mut [u8]) -> Option<Msg> {
+async fn read_msg(r: &mut ReadHalf, dec: &mut hp::Decoder, buf: &mut [u8]) -> Option<Msg> {
     loop {
         match dec.next_msg() {
             Ok(Some(m)) => return Some(m),
@@ -167,8 +166,7 @@ async fn read_msg(r: &mut OwnedReadHalf, dec: &mut hp::Decoder, buf: &mut [u8]) 
 
 /// Connects to a holder socket and says HELLO; reads WELCOME and the tails.
 pub async fn hello(socket: &Path) -> Option<Welcome> {
-    let s = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(socket)).await.ok()?.ok()?;
-    let (mut read, mut write) = s.into_split();
+    let (mut read, mut write) = tokio::time::timeout(Duration::from_secs(2), crate::local::connect(socket)).await.ok()?.ok()?;
     write.write_all(&hp::encode(hp::HELLO, 0, br#"{"version":1,"tail_offsets":true}"#)).await.ok()?;
     let mut dec = hp::Decoder::default();
     let mut buf = vec![0u8; 256 * 1024];
@@ -203,7 +201,7 @@ pub async fn hello(socket: &Path) -> Option<Welcome> {
 }
 
 /// Reads holder messages until the link ends, then reports the loss.
-pub fn run_reader(core: &Arc<Core>, link: Arc<HolderLink>, mut read: OwnedReadHalf, mut dec: hp::Decoder) {
+pub fn run_reader(core: &Arc<Core>, link: Arc<HolderLink>, mut read: ReadHalf, mut dec: hp::Decoder) {
     let core = Arc::downgrade(core);
     tokio::spawn(async move {
         let mut buf = vec![0u8; 256 * 1024];
@@ -270,10 +268,11 @@ pub async fn start(core: &Arc<Core>) -> Result<Welcome, String> {
     let log = std::fs::OpenOptions::new().create(true).append(true).open(core.paths.holder_log()).map_err(|e| e.to_string())?;
     crate::platform::spawn_detached(&exe, &["hold", "--socket", &socket.to_string_lossy()], log, "regina-hold", core).map_err(|e| e.to_string())?;
     for _ in 0..500 {
-        if socket.exists()
+        if crate::local::may_listen(&socket)
             && let Some(w) = hello(&socket).await
         {
-
+            #[cfg(windows)]
+            record(&core.paths, &socket);
             return Ok(w);
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -281,8 +280,63 @@ pub async fn start(core: &Arc<Core>) -> Result<Welcome, String> {
     Err("the holder did not start".into())
 }
 
+/// `<state>/holder-pipes`: the holder pipes this session's cores started,
+/// one per line. Windows can list `\\.\pipe\`, but not every system that
+/// runs Windows programs can, and adoption must not depend on it.
+#[cfg(windows)]
+fn recorded_file(paths: &crate::paths::Paths) -> PathBuf {
+    paths.file("holder-pipes")
+}
+
+/// The recorded holder pipes that still answer to a pipe name (stale ones
+/// are dropped from the file).
+#[cfg(windows)]
+pub fn recorded(paths: &crate::paths::Paths) -> Vec<PathBuf> {
+    let base_name = paths.holder_base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let text = std::fs::read_to_string(recorded_file(paths)).unwrap_or_default();
+    let mut live: Vec<PathBuf> = text
+        .lines()
+        .map(PathBuf::from)
+        .filter(|p| p.file_name().is_some_and(|n| hp::is_holder_socket(&base_name, &n.to_string_lossy())))
+        .filter(|p| regina_holder::pipe::exists(p))
+        .collect();
+    live.dedup();
+    let _ = rewrite_recorded(paths, &live);
+    live
+}
+
+#[cfg(windows)]
+fn record(paths: &crate::paths::Paths, socket: &Path) {
+    let text = std::fs::read_to_string(recorded_file(paths)).unwrap_or_default();
+    let mut all: Vec<PathBuf> = text.lines().map(PathBuf::from).collect();
+    if !all.iter().any(|p| p == socket) {
+        all.push(socket.to_path_buf());
+        let _ = rewrite_recorded(paths, &all);
+    }
+}
+
+#[cfg(windows)]
+fn rewrite_recorded(paths: &crate::paths::Paths, all: &[PathBuf]) -> std::io::Result<()> {
+    let text: String = all.iter().map(|p| format!("{}\n", p.display())).collect();
+    crate::store::write_atomic(&recorded_file(paths), text.as_bytes())
+}
+
 /// Every holder socket beside the base (P5).
 pub fn list_sockets(base: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base_name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        regina_holder::pipe::list("")
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|n| hp::is_holder_socket(&base_name, &n.to_string_lossy())))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    list_socket_files(base)
+}
+
+#[cfg(not(windows))]
+fn list_socket_files(base: &Path) -> Vec<PathBuf> {
     let Some(dir) = base.parent() else { return Vec::new() };
     let base_name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)

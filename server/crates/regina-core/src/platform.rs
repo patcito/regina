@@ -1,6 +1,7 @@
 //! Operating-system glue: detached processes (systemd user units, H3),
-//! process inspection (/proc), sweeps, linger. Linux first; other systems
-//! keep compiling with reduced behaviour (see docs/rewrite/PORTING.md).
+//! process inspection (/proc; Windows: the Tool Help snapshot), sweeps,
+//! linger. Linux first; macOS keeps compiling with reduced behaviour and
+//! Windows does what docs/rewrite/PORTING.md lists.
 
 use crate::core::Core;
 use serde_json::{Value, json};
@@ -47,6 +48,18 @@ pub fn spawn_detached(exe: &Path, args: &[&str], log: std::fs::File, prefix: &st
     for k in DROP_ENV {
         cmd.env_remove(k);
     }
+    let mut child = spawn_new_session(&mut cmd)?;
+    // Reap it if it ends while we live.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Starts `cmd` apart from this process: in a new session (Unix), or with
+/// no console window, in its own process group and, when the job this
+/// process runs in allows it, outside that job (Windows, H4).
+pub fn spawn_new_session(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -55,12 +68,14 @@ pub fn spawn_detached(exe: &Path, args: &[&str], log: std::fs::File, prefix: &st
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
-    // Reap it if it ends while we live.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    #[cfg(windows)]
+    {
+        win::spawn_detached(cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
+    }
 }
 
 fn systemd_run(exe: &Path, args: &[&str], prefix: &str, rt: &str, state: &Path, log: &str) -> std::io::Result<()> {
@@ -126,6 +141,10 @@ pub fn installed_by() -> Option<String> {
             return Some("package manager".into());
         }
     }
+    #[cfg(windows)]
+    if !win::writable_dir(dir) {
+        return Some("package manager".into());
+    }
     None
 }
 
@@ -175,6 +194,30 @@ pub fn sweep_scopes(scopes: &[String]) {
     let _ = scopes;
 }
 
+/// Ends a program's process group (Unix), or its process tree (Windows,
+/// which has neither groups nor signals: every signal terminates).
+pub fn signal_group(pid: i32, sig: i32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pid, sig);
+    }
+    #[cfg(windows)]
+    {
+        let _ = sig;
+        win::terminate_tree(pid as u32);
+    }
+}
+
+/// The program line runner: `sh -c <line>`, on Windows `%COMSPEC% /d /s /c <line>`.
+pub fn line_argv(line: &str) -> Vec<String> {
+    if cfg!(windows) {
+        let comspec = std::env::var("COMSPEC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "cmd.exe".into());
+        vec![comspec, "/d".into(), "/s".into(), "/c".into(), line.into()]
+    } else {
+        vec!["sh".into(), "-c".into(), line.into()]
+    }
+}
+
 /// A process's name, argv and cwd.
 pub fn process_facts(pid: i32) -> Option<Value> {
     #[cfg(target_os = "linux")]
@@ -189,7 +232,13 @@ pub fn process_facts(pid: i32) -> Option<Value> {
         let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         Some(json!({"pid": pid, "name": comm, "argv": argv, "cwd": cwd}))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // The image name only: another process's argv and cwd live in its PEB.
+        let p = win::processes().into_iter().find(|p| p.pid == pid as u32)?;
+        Some(json!({"pid": pid, "name": p.name, "argv": [p.name], "cwd": ""}))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         // TODO(macos): proc_pidinfo / libproc (PORTING.md).
         let _ = pid;
@@ -209,11 +258,33 @@ pub fn children(pid: i32) -> Vec<i32> {
         }
         out
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        win::processes().into_iter().filter(|p| p.parent == pid as u32 && p.pid != p.parent).map(|p| p.pid as i32).collect()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         Vec::new()
     }
+}
+
+/// A process's parent (Windows; the Tool Help snapshot).
+#[cfg(windows)]
+pub fn parent_pid(pid: i32) -> Option<i32> {
+    win::processes().into_iter().find(|p| p.pid == pid as u32).map(|p| p.parent as i32)
+}
+
+/// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (S2).
+#[cfg(windows)]
+pub fn machine_guid() -> Option<String> {
+    win::machine_guid()
+}
+
+/// An exclusive, non-blocking lock on a whole file (P8's flock on Windows).
+#[cfg(windows)]
+pub fn lock_exclusive(f: &std::fs::File) -> bool {
+    win::lock_exclusive(f)
 }
 
 /// The process tree under `pid` as nested `{pid, name, argv, children}`.
@@ -332,4 +403,103 @@ pub fn linger() -> (Option<bool>, Option<String>) {
     }
     #[cfg(not(target_os = "linux"))]
     (None, None)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    /// Starts a process with no console window, in its own process group and,
+    /// when the job this one runs in allows it, outside that job (H4).
+    pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+        cmd.spawn().or_else(|_| {
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+            cmd.spawn()
+        })
+    }
+
+    pub struct Proc {
+        pub pid: u32,
+        pub parent: u32,
+        pub name: String,
+    }
+
+    /// Every process now.
+    pub fn processes() -> Vec<Proc> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let _snap = unsafe { OwnedHandle::from_raw_handle(snap) };
+        let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut out = Vec::new();
+        let mut ok = unsafe { Process32FirstW(snap, &mut e) } != 0;
+        while ok {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            out.push(Proc { pid: e.th32ProcessID, parent: e.th32ParentProcessID, name: String::from_utf16_lossy(&e.szExeFile[..n]) });
+            ok = unsafe { Process32NextW(snap, &mut e) } != 0;
+        }
+        out
+    }
+
+    /// Terminates `pid` and every process under it, leaves first.
+    pub fn terminate_tree(pid: u32) {
+        let all = processes();
+        let mut tree = vec![pid];
+        let mut i = 0;
+        while i < tree.len() {
+            let p = tree[i];
+            let kids: Vec<u32> = all.iter().filter(|c| c.parent == p && c.pid != p && !tree.contains(&c.pid)).map(|c| c.pid).collect();
+            tree.extend(kids);
+            i += 1;
+        }
+        for p in tree.into_iter().rev() {
+            let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, p) };
+            if !h.is_null() {
+                let h = unsafe { OwnedHandle::from_raw_handle(h) };
+                unsafe { TerminateProcess(h.as_raw_handle(), 1) };
+            }
+        }
+    }
+
+    pub fn machine_guid() -> Option<String> {
+        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Cryptography\0".encode_utf16().collect();
+        let name: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
+        let mut buf = [0u16; 128];
+        let mut len = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len)
+        };
+        if r != ERROR_SUCCESS {
+            return None;
+        }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]).trim().to_lowercase()).filter(|s| !s.is_empty())
+    }
+
+    pub fn lock_exclusive(f: &std::fs::File) -> bool {
+        let mut ov = unsafe { std::mem::zeroed() };
+        unsafe { LockFileEx(f.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, u32::MAX, u32::MAX, &mut ov) != 0 }
+    }
+
+    /// Whether this user may create files in `dir`.
+    pub fn writable_dir(dir: &Path) -> bool {
+        let probe = dir.join(format!(".regina-core.probe.{}", std::process::id()));
+        let ok = std::fs::File::create(&probe).is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    }
 }

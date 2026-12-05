@@ -4,7 +4,6 @@
 use crate::client::{Client, unavailable};
 use regina_core::paths::{Paths, mkdir_private};
 use regina_proto::RpcResult;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -21,12 +20,21 @@ fn pause(n: &mut u32) {
 /// Whether some process holds the session's core.lock.
 pub fn lock_held(lock: &Path) -> bool {
     let Ok(f) = std::fs::File::open(lock) else { return false };
-    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if r == 0 {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
-        false
-    } else {
-        true
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if r == 0 {
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+            false
+        } else {
+            true
+        }
+    }
+    // Closing the file releases a lock taken here.
+    #[cfg(windows)]
+    {
+        !regina_core::platform::lock_exclusive(&f)
     }
 }
 
@@ -46,7 +54,8 @@ pub fn connect(paths: &Paths) -> RpcResult<Client> {
             )));
         }
     }
-    for dir in [Some(paths.state.as_path()), paths.socket.parent()].into_iter().flatten() {
+    // A Windows socket is a pipe: `\\.\pipe\` is no folder to create.
+    for dir in [Some(paths.state.as_path()), paths.socket.parent().filter(|_| cfg!(unix))].into_iter().flatten() {
         mkdir_private(dir).map_err(|e| unavailable(format!("cannot create {}: {e}", dir.display())))?;
     }
     let deadline = Instant::now() + START_LIMIT;
@@ -141,6 +150,13 @@ fn login_env() -> Option<Vec<(String, String)>> {
 }
 
 /// `/run/user/<uid>` when it is the runtime dir and a user manager listens.
+#[cfg(windows)]
+fn user_manager() -> Option<PathBuf> {
+    None
+}
+
+/// `/run/user/<uid>` when it is the runtime dir and a user manager listens.
+#[cfg(unix)]
 fn user_manager() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let run = PathBuf::from(format!("/run/user/{uid}"));
@@ -258,14 +274,7 @@ fn spawn_core(paths: &Paths) -> RpcResult<()> {
     if let Ok(cwd) = std::env::current_dir() {
         c.current_dir(cwd);
     }
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    c.spawn().map(drop).map_err(|e| unavailable(format!("cannot start the core: {e}")))
+    regina_core::platform::spawn_new_session(&mut c).map(drop).map_err(|e| unavailable(format!("cannot start the core: {e}")))
 }
 
 /// Waits until no core answers on the socket and none holds the lock.

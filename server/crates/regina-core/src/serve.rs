@@ -29,7 +29,7 @@ pub fn main() -> i32 {
     if paths::mkdir_private(&paths.state).is_err() {
         return 1;
     }
-    if let Some(dir) = paths.socket.parent() {
+    if let Some(dir) = paths.socket.parent().filter(|_| cfg!(unix)) {
         let _ = paths::mkdir_private(dir);
     }
     redirect_stderr(&paths.core_log());
@@ -38,8 +38,7 @@ pub fn main() -> i32 {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let Some(lock) = take_lock(&paths) else { return 0 };
-    #[cfg(unix)]
-    if std::os::unix::net::UnixStream::connect(&paths.socket).is_ok() {
+    if crate::local::answers(&paths.socket) {
         crate::log(&format!("another core already listens at {}", paths.socket.display()));
         return 1;
     }
@@ -72,6 +71,13 @@ fn redirect_stderr(log: &std::path::Path) {
         use std::os::fd::AsRawFd;
         unsafe { libc::dup2(f.as_raw_fd(), 2) };
     }
+    #[cfg(windows)]
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+        // The handle stays open for the process's life, as fd 2 does.
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle()) };
+    }
 }
 
 /// `core.lock`: an exclusive flock for the core's life (P8). None: another core has it.
@@ -84,12 +90,15 @@ fn take_lock(p: &Paths) -> Option<std::fs::File> {
             return None;
         }
     }
+    #[cfg(windows)]
+    if !crate::platform::lock_exclusive(&f) {
+        return None;
+    }
     Some(f)
 }
 
 async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>, ident: store::Identity, mut lock: std::fs::File) -> i32 {
-    let _ = std::fs::remove_file(&paths.socket);
-    let listener = match tokio::net::UnixListener::bind(&paths.socket) {
+    let mut listener = match crate::local::Listener::bind(&paths.socket) {
         Ok(l) => l,
         Err(e) => {
             crate::log(&format!("cannot listen at {}: {e}", paths.socket.display()));
@@ -109,13 +118,15 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
     let c2 = core.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((s, _)) = listener.accept().await else { continue };
+            let Ok((r, w)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
             if c2.stopping() {
                 continue;
             }
-            let (r, w) = s.into_split();
             let conn = Conn::new("local", None, false, None, None);
-            tokio::spawn(conn::serve(c2.clone(), conn, Box::new(r), Box::new(w), None));
+            tokio::spawn(conn::serve(c2.clone(), conn, r, w, None));
         }
     });
     #[cfg(unix)]
@@ -138,6 +149,12 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
 /// Adopts the holders a previous core left (H2) and settles the registry.
 async fn adopt(core: &Arc<Core>, terms: Vec<Arc<Term>>) {
     let mut sockets = crate::holder::list_sockets(&core.paths.holder_base);
+    #[cfg(windows)]
+    for s in crate::holder::recorded(&core.paths) {
+        if !sockets.contains(&s) {
+            sockets.push(s);
+        }
+    }
     // Holders of a previous server handed over by `rgn migrate`.
     let adopt_file = core.paths.state.join("adopt.json");
     if let Ok(b) = std::fs::read(&adopt_file) {
@@ -274,7 +291,7 @@ pub async fn stop(core: &Arc<Core>) {
     for t in live {
         tasks.push(tokio::spawn(async move {
             let mut rx = t.changed.subscribe();
-            for (sig, wait) in [(libc::SIGHUP, 500), (libc::SIGTERM, 500), (libc::SIGKILL, 2000)] {
+            for (sig, wait) in [(hp::SIGHUP, 500), (hp::SIGTERM, 500), (hp::SIGKILL, 2000)] {
                 let h = t.lock().holder.clone();
                 if let Some(h) = h {
                     h.send(hp::SIGNAL, t.num, &serde_json::to_vec(&json!({"signal": sig})).unwrap());
