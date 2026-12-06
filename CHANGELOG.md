@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-06
+
+### New
+- **Notifications that say what happened.** A finished agent's notification now says who finished what (`regina finished: Fix README typo`, `Claude Code in regina needs you`) with the agent's own words as the body, instead of "<session> is done". The core reads them only from standard signals programs already send: kitty notifications (OSC 99), OSC 9, OSC 777, window titles, progress (OSC 9;4), shell command marks (OSC 133), program status (OSC 7501) and optional agent hooks (`rgn agent notify`, see `docs/agent-notify.md` for Claude Code and Codex). It never reads the screen (#119).
+- **Only when it matters, never a flood.** Notifications go out for a finished turn, a question (permission or input), an error and a shell command that ran 30 s or more, plus anything the sender marks critical. Titles, spinners and progress never notify, nor does the terminal you are looking at. Each terminal gets one notification per 5 s (a burst merges into the most important), at most six a minute in all and three for one terminal, so a noisy program cannot hide another agent's question (#119).
+- **Turn a kind off for one agent.** Clicking a notification opens its terminal and offers, once, to stop that kind of notification from that agent only. Settings › General has a switch per kind, Show Message Text, and the agents you turned off, each with **Re-enable** (#119).
+- **The sidebar shows what each terminal is doing.** An agent row's second line is what it works on, what it waits for or what it finished, with the space and host under it (#119).
+
+### Changed
+- **Less CPU for spinning titles.** Title and activity updates of one terminal go out at most four times a second (the newest always follows): a spinner that sent thousands of title events a second now sends about four (#119).
+
+### Fixed
+- **A removed port forward stops listening.** After `rgn forward rm` (or `forward.rm`) a forward could keep accepting connections. It now stops listening before the command returns (#119).
+
 ## [0.1.40] - 2026-12-05
 
 ### Read this first (one time)
