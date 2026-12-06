@@ -325,8 +325,10 @@ pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
         if !st.rec.live() {
             return Err(lost_or_finished(&t, &st.rec));
         }
+        // Linux and macOS walk the process's parents (resume::owned_descendant);
+        // Windows does not check yet.
         if by_caller
-            && cfg!(target_os = "linux")
+            && cfg!(any(target_os = "linux", target_os = "macos"))
             && let Some(pid) = pid
             && !st.rec.pid.is_some_and(|root| crate::resume::owned_descendant(pid as i32, root))
         {

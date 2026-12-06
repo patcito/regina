@@ -128,6 +128,10 @@ Start-Sleep -Seconds 10
 \$p.Refresh()
 \"exited=\$(\$p.HasExited) window=\$(\$p.MainWindowHandle -ne 0) title=\$(\$p.MainWindowTitle) pid=\$(\$p.Id)\"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace Regina -Name Win -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr w, int c);'
+[void][Regina.Win]::ShowWindow(\$p.MainWindowHandle, 3)
+[void][Regina.Win]::SetForegroundWindow(\$p.MainWindowHandle)
+Start-Sleep -Milliseconds 1500
 \$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
 \$bmp = New-Object System.Drawing.Bitmap \$b.Width, \$b.Height
 \$g = [System.Drawing.Graphics]::FromImage(\$bmp)

@@ -106,12 +106,18 @@ the zip and runs `scripts/windows/smoke-wine.sh` under a pinned Wine.
   autostart over the pipe, a `cmd.exe` program's output and exit code, typed
   input, a planned restart and a crashed core both adopting the held terminal,
   kill, stop, `server status`, the setup into `%LOCALAPPDATA%` and the user
-  PATH. **Not yet run on a real Windows**: the P9 security descriptor and the
-  mandatory label (Wine does not enforce them), the `\\.\pipe\` listing (Wine
-  cannot list pipes, so adoption there used `holder-pipes`), ConPTY's own
-  conhost (Wine has its own), `rgn attach` in a real console, job objects
-  breaking away from a parent job, `install.ps1` end to end (pwsh on Linux
-  runs it up to the Windows binary), and SmartScreen on the unsigned exe.
+  PATH.
+- On a real Windows (GitHub's `windows-latest`, Windows Server 2025,
+  `scripts/smoke-core.sh` in `desktop-builds.yml`): the same walk on ConPTY's
+  own conhost, the session's and its holder's pipes listed under
+  `\\.\pipe\`, the pipe's DACL naming only `NT AUTHORITY\SYSTEM` and the
+  user (P9), a planned restart and a killed core both adopting the held
+  terminal, and `server status` not starting a core (C4). `install.ps1`, the
+  core's setup exe and the app's installer run end to end there too
+  (`scripts/windows/smoke-install.sh`). **Still untested**: the mandatory
+  label, `rgn attach` in an interactive console (the runner has none), job
+  objects breaking away from a parent job, and SmartScreen on the unsigned
+  exes.
 
 The desktop app is built on GitHub's `windows-latest`
 (`scripts/windows/build-app.sh`): Exact's Windows host

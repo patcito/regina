@@ -349,7 +349,13 @@ async fn a15_complete_lists_for_a_shell_in_the_foreground() {
     }
     let r = r["result"].clone();
     golden::check("api.terminal_complete", &r);
-    assert_eq!(r["shell"], "sh");
+    // macOS's /bin/sh is a trampoline that execs bash (or the shell
+    // /private/var/select/sh names): the shell in the foreground is that one.
+    if cfg!(target_os = "macos") {
+        assert!(r["shell"] == "sh" || r["shell"] == "bash", "{r}");
+    } else {
+        assert_eq!(r["shell"], "sh");
+    }
     let names: Vec<(String, String)> = r["entries"]
         .as_array()
         .unwrap()

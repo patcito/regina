@@ -57,7 +57,9 @@ jobs:
   macos:
     name: macOS core and app
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    # Xcode 27 (Swift 6.4): the Exact pin's Swift host needs Swift 6.4 or later,
+    # and macos-latest's default Xcode 26.6 has 6.3.
+    runs-on: xcode-27
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -114,7 +116,7 @@ jobs:
         continue-on-error: true
         run: |
           cargo build --manifest-path server/Cargo.toml -p regina --locked
-          docs/rewrite/conformance/run.sh server/target/debug/regina-core -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/conformance.log"
+          docs/rewrite/conformance/run.sh server/target/debug/regina-core --no-fail-fast -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/conformance.log"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-core
