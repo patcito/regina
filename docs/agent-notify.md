@@ -22,7 +22,7 @@ still reach viewers unchanged.
 | OSC 9 (iTerm2) | a notice (its text is the body). `OSC 9;<n>;…` is ConEmu's, not a notice |
 | OSC 777;notify;title;body | a notice |
 | OSC 9;4;state;percent | `progress` (set, error, indeterminate, pause; 0 removes it). Turning to error is a failure notice |
-| OSC 133 C and D | a shell command's start and end: one that ran 30 s or more is a `command` notice (with its exit code) |
+| OSC 133 C and D | a shell command's start and end: one that ran 30 s or more is a `command` notice (with its exit code). The same marks let an agent wait for a command (below) |
 | OSC 21337 tab status (`status`, `detail`) | `doing` when it says more than "Working" |
 | `rgn agent notify` (hooks) | `doing`, `summary`, `waiting` and a notice of kind done, waiting, error or info |
 
@@ -217,3 +217,44 @@ other kinds still notify). The agent is its program and its session's name
 (or project): `claude@regina`. The toast goes away after 8 s and comes back
 on a later click until answered; closing it answers "keep them". Settings ›
 General › Turned Off for One Agent lists these, each with **Re-enable**.
+
+## Waiting for a command in another pane
+
+An agent that types `make test` into a shell in another terminal (a pane
+that stays open) can wait for that command, not for the shell, and get its
+exit code without reading the screen:
+
+```sh
+rgn run --in t3 -- make test          # types it, waits, exits with its $?
+rgn run --in t3 --bg -- make test     # prints the run id: t3#4 started
+rgn wait t3#4 --exit-code             # waits for it; exits with its $?
+rgn wait t3 --command                 # whatever runs in t3 now (else the next one)
+```
+
+The result is the usual `rgn wait` JSON with `reason: "command"`,
+`finished`, `command` (the id), `exit_code` (`$?`: 128+n after signal n,
+130 after Ctrl+C), `duration_ms` and `cmdline` when the shell sends it. A
+command that already ended answers at once (the last 16 are remembered),
+any number of agents can wait for the same one, and they survive a core
+restart. When the shell itself ends first (`exit 3` typed there, the
+terminal closed or killed), the wait ends with `reason: "exit"`,
+`finished: false` and the shell's own code. At the timeout it says
+`reason: "timeout"` with `running` (in flight or not started yet): wait
+again. `rgn wait` exits 0 unless `--exit-code` is given (then 124 at the
+timeout). Waiting is reading, so a read-only key may wait; `rgn run --in`
+types, so it may not.
+
+This needs the shell's OSC 133 marks: C when a command starts, `D;<exit>`
+when it ends. Shells do not send them by themselves (fish 4 does), so load
+Regina's shell integration in the shell's rc file and open a new shell:
+
+```sh
+eval "$(rgn shell-integration bash)"    # ~/.bashrc, bash 4.4 or newer
+eval "$(rgn shell-integration zsh)"     # ~/.zshrc
+rgn shell-integration fish | source     # ~/.config/fish/config.fish, before fish 4
+```
+
+The snippets are in `scripts/shell-integration/`. Other terminals ignore the
+marks or use them the same way. Without them `rgn wait --command` and
+`rgn run --in` stop at once with `no_shell_integration` and this hint; there
+is no guessing from the prompt, which would report commands that did not end.

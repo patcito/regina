@@ -23,7 +23,8 @@ Talk to programs
   keys <t> <keys...>         press keys: enter, esc, up, ctrl+c, alt+x, f5
   mouse <t> <action> --at r,c
   interrupt [t]              press its stop key and report
-  wait [t]                   wait for it (--children any|all, --output X)
+  wait [t]                   wait for it (--children any|all, --output X,
+                             --command: the command typed in its shell; t3#2)
   agent notify               say what this terminal's agent does or finished (hooks)
   telegram                   link a tab to a Telegram chat (docs/telegram-bridge.md)
   put <t> <file>             send a file beside it
@@ -41,6 +42,7 @@ More
   server start|stop|status|restart
   update                     install the latest release
   machine add|ls|login|update|rename|rm
+  shell-integration bash|zsh|fish   OSC 133 marks for wait --command (eval in your rc)
   pair                       a QR code and link for the apps (offers to set up the listener)
   connect                    the API on stdin/stdout
   migrate --auto|--from dir  move a previous server's session (its state folder) here,
@@ -55,7 +57,7 @@ Config: ~/.config/regina-core/config.toml. Agents: {prog} --skill
 
 pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
     let body = match (cmd, sub) {
-        ("run", _) => "run [--name N] [--auto-name] [--cwd D] [--on M] [--label K=V]... [--parent T] [--no-parent]\n    [--no-notify] [--outlive-parent] [--rm] [--keep] [--bg] [--timeout S] [--] [ARGV]...\n\nStarts a program (or a template and its task) and waits like a shell:\nits output, then a [rgn] note; exits with its code (124 at the timeout).",
+        ("run", _) => "run [--name N] [--auto-name] [--cwd D] [--on M] [--label K=V]... [--parent T] [--no-parent]\n    [--no-notify] [--outlive-parent] [--rm] [--keep] [--bg] [--timeout S] [--] [ARGV]...\nrun --in TERMINAL [--bg] [--timeout S] [--] <COMMAND>...\n\nStarts a program (or a template and its task) and waits like a shell:\nits output, then a [rgn] note; exits with its code (124 at the timeout).\n\nWith --in it types the command into that terminal's interactive shell instead (the shell must\nsend OSC 133 marks: rgn shell-integration bash|zsh|fish) and waits for that command, not the\nshell: exits with its $? (128+n after signal n). --bg prints its run id (t3#2) for rgn wait.",
         ("ls", _) => "ls [--all] [--label K=V]... [--table]",
         ("get", _) => "get [TERMINAL] [--methods | --process]",
         ("attach", _) => "attach [TERMINAL] [--observe] [--history N]\n\nThe detach key is config `detach_key` (default ctrl+\\).",
@@ -70,7 +72,8 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("interrupt", _) => "interrupt [TERMINAL] [--timeout S]",
         ("agent", _) => "agent notify [--from claude|codex|auto] [--event done|waiting|working|info] [--title T] [--body B]\n    [--doing D] [--summary S] [--id I] [--quiet] [--terminal T]\n\nTells Regina what this terminal's agent does, finished or waits for: the record's activity, and a\nnotification when there is a title or body. With --from it reads an agent hook's JSON (Claude Code:\nstdin; Codex notify: the last argument), never starts a core, prints nothing and always exits 0.\nSee docs/agent-notify.md for the hook settings.",
         ("telegram", _) => "telegram [status] [--on M]\ntelegram token [--clear] [--on M]      (the general bot's token, read from stdin)\ntelegram link <TAB> [--chat ID] [--own-token | --general-token] [--output on|off] [--screen on|off]\n    [--input on|off] [--allow ID,ID] [--confirm on|off] [--hear-agents on|off] [--unaddressed one|all|none]\ntelegram unlink|test <TAB>\ntelegram mute <TAB> <KIND> [--off]     (done, waiting, error, urgent, command, message, ended, output)\ntelegram allow <TAB> <USER-ID> [--refuse]\ntelegram on|off [--input] [--on M]\n\nLinks a tab to a Telegram chat: its agent's words (and screen text) go there, and allowed people's\nmessages are typed into it. --own-token reads the tab's own bot token from stdin. No command prints a\ntoken. See docs/telegram-bridge.md, and read its security section before turning input on.",
-        ("wait", _) => "wait [TERMINAL] [--children any|all] [--output TEXT] [--timeout S]\n\nAlways exits 0; the reason tells how it ended.",
+        ("wait", _) => "wait [TERMINAL] [--children any|all] [--output TEXT] [--timeout S] [--exit-code]\nwait (TERMINAL --command | RUN_ID) [--timeout S] [--exit-code]\n\nExits 0; the reason tells how it ended. --exit-code: exit with the program's (or the command's) code\ninstead, 124 at the timeout.\n\n--command waits for a command typed in that terminal's interactive shell (the one running, else the\nnext one) instead of the shell itself; RUN_ID (t3#2, from rgn run --in --bg) names one, and one that\nalready ended answers at once. The result has finished, exit_code ($?, 128+n after signal n),\nduration_ms and cmdline. It needs the shell's OSC 133 marks: rgn shell-integration bash|zsh|fish.",
+        ("shell-integration", _) => "shell-integration bash|zsh|fish\n\nPrints Regina's shell integration (OSC 133 command marks) for your shell's rc file:\n  bash, ~/.bashrc:  eval \"$(rgn shell-integration bash)\"   (bash 4.4 or newer)\n  zsh, ~/.zshrc:    eval \"$(rgn shell-integration zsh)\"\n  fish:             rgn shell-integration fish | source   (fish 4 sends the marks itself)\nThen rgn wait --command and rgn run --in know when a command typed in that shell ends.",
         ("put", _) => "put <TERMINAL> <FILE>",
         ("ports", _) => "ports [TERMINAL] [--udp]",
         ("exec", _) => "exec [--on M] [--cwd D] [--env K=V]... [--timeout S] [-i] [--] <ARGV>...",
@@ -106,6 +109,11 @@ stderr with a stable `kind` and an exit code (3 not_found, 5 unavailable,
 
 - Start work: `rgn run --bg --name build -- make test`; wait with
   `rgn wait build` (never sleep), then `rgn read build --lines 200`.
+- A command in a shell that stays open (another pane): `rgn run --in <t> --bg
+  -- make test` prints a run id (`t3#2`); `rgn wait t3#2 --exit-code` waits
+  for that command and exits with its code (needs the shell's OSC 133 marks:
+  `rgn shell-integration bash`). `rgn wait <t> --command`: the command
+  running there now.
 - Short commands: `rgn run -- cargo check` waits and exits with its code.
 - Talk to an agent in a terminal: `rgn send <t> \"text\"` (it waits for a
   person's unfinished draft and for quiet), `rgn keys <t> esc`,

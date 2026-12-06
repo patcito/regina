@@ -191,6 +191,9 @@ pub struct Record {
     /// signals only: titles, OSC 7501 messages, notifications, hooks).
     #[serde(default, skip_serializing_if = "crate::activity::Activity::is_empty")]
     pub activity: crate::activity::Activity,
+    /// Its shell's commands, from OSC 133 marks (`terminal.wait {until: "command"}`).
+    #[serde(default, skip_serializing_if = "crate::commands::Commands::is_empty")]
+    pub commands: crate::commands::Commands,
     /// Fields of other versions, kept as they were.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -237,6 +240,7 @@ impl Record {
         if !self.activity.is_empty() {
             o.insert("activity".into(), self.activity.api());
         }
+        self.commands.api_into(o);
         v
     }
 

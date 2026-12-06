@@ -25,6 +25,7 @@ const RUN: &[Opt] = &[
     ("rm", None, Flag),
     ("keep", None, Flag),
     ("bg", None, Flag),
+    ("in", None, Value),
     ("timeout", None, Value),
 ];
 
@@ -64,6 +65,13 @@ fn needs_target(ctx: &mut Ctx) -> RpcError {
 }
 
 /// The terminal a command acts on: given, else picked by a person (tty).
+/// A run id `t3#5` (`box/t3#5`, `build#2`): the terminal and the command id.
+fn split_run_id(s: &str) -> Option<(&str, u64)> {
+    let (t, n) = s.rsplit_once('#')?;
+    let n = n.parse::<u64>().ok().filter(|n| *n > 0)?;
+    (!t.is_empty()).then_some((t, n))
+}
+
 fn target(ctx: &mut Ctx, given: Option<&str>) -> RpcResult<String> {
     if let Some(t) = given {
         return Ok(t.to_string());
@@ -302,10 +310,30 @@ pub fn run_command(ctx: &mut Ctx, cmd: &str, rest: &[String]) -> RpcResult<i32> 
             Ok(0)
         }
         "wait" => {
-            let p = args::parse(rest, &[("children", None, Value), ("output", None, Value), ("timeout", None, Value)], false)?;
+            let p = args::parse(
+                rest,
+                &[("children", None, Value), ("output", None, Value), ("timeout", None, Value), ("command", None, Flag), ("exit-code", None, Flag)],
+                false,
+            )?;
             no_extra(&p.pos, 1)?;
             let mut params = json!({"caller": ctx.caller()});
-            if let Some(c) = p.value("children") {
+            // `t3#5`: command 5 of t3's shell (what `rgn run --in` prints).
+            let run_id = p.pos(0).and_then(split_run_id);
+            let command = p.has("command") || run_id.is_some();
+            if command && (p.value("children").is_some() || p.value("output").is_some()) {
+                return Err(usage("--command cannot be used with --children or --output"));
+            }
+            if command {
+                params["until"] = "command".into();
+                match (run_id, p.pos(0)) {
+                    (Some((t, n)), _) => {
+                        params["terminal"] = t.into();
+                        params["command"] = n.into();
+                    }
+                    (None, Some(t)) => params["terminal"] = t.into(),
+                    (None, None) => return Err(usage("--command needs the shell's terminal (or a run id like t3#2)")),
+                }
+            } else if let Some(c) = p.value("children") {
                 if !["any", "all"].contains(&c) {
                     return Err(usage(format!("invalid value '{c}' for '--children <CHILDREN>' [possible values: any, all]")));
                 }
@@ -331,7 +359,7 @@ pub fn run_command(ctx: &mut Ctx, cmd: &str, rest: &[String]) -> RpcResult<i32> 
             }
             let v = ctx.call("terminal.wait", params)?;
             ctx.print(&v, out::wait_line);
-            Ok(0)
+            Ok(if p.has("exit-code") { out::wait_exit_code(&v) } else { 0 })
         }
         "put" => {
             let p = args::parse(rest, &[], false)?;
@@ -440,6 +468,9 @@ fn simple(ctx: &mut Ctx, rest: &[String], method: &str, human: fn(&Value) -> Str
 
 fn run(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     let mut p = args::parse(rest, RUN, true)?;
+    if let Some(t) = p.value("in").map(String::from) {
+        return run_in(ctx, &p, &t);
+    }
     // A template's trailing flags after its task are run's own.
     if let Some(first) = p.pos.first().cloned()
         && p.value("on").is_none()
@@ -547,6 +578,69 @@ fn run(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     Ok(code)
 }
 
+/// One shell word: as is when plain, else in single quotes (sh, bash, zsh, fish).
+fn shell_word(w: &str) -> String {
+    if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./=:,+@%-".contains(&b)) {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
+/// `rgn run --in T -- cmd...`: types the command into T's interactive shell
+/// (it must send OSC 133 marks: `rgn shell-integration`) and waits for that
+/// command, not the shell, to end; exits with its `$?`. With --bg it prints
+/// the run id (`t3#5`) for `rgn wait`.
+fn run_in(ctx: &mut Ctx, p: &args::Parsed, t: &str) -> RpcResult<i32> {
+    for k in ["name", "cwd", "on", "label", "parent"] {
+        if p.value(k).is_some() {
+            return Err(usage(format!("--in cannot be used with --{k}")));
+        }
+    }
+    for k in ["auto-name", "no-parent", "no-notify", "outlive-parent", "rm", "keep"] {
+        if p.has(k) {
+            return Err(usage(format!("--in cannot be used with --{k}")));
+        }
+    }
+    let line = match p.pos.len() {
+        0 => return Err(usage("--in needs the command to type into the shell")),
+        1 => p.pos[0].clone(),
+        _ => p.pos.iter().map(|w| shell_word(w)).collect::<Vec<_>>().join(" "),
+    };
+    let caller = ctx.caller();
+    let v = ctx.call("terminal.command", json!({"terminal": t, "command": line, "caller": caller}))?;
+    let addr = v["terminal"].as_str().unwrap_or(t).to_string();
+    let n = v["command"].as_u64().unwrap_or(0);
+    let id = format!("{addr}#{n}");
+    let bg = p.has("bg");
+    let json_out = p.has("json") || (bg && ctx.json);
+    if bg {
+        if json_out {
+            println!("{}", json!({"run": id, "terminal": addr, "command": n}));
+        } else {
+            println!("{id} started: rgn wait {id}");
+        }
+        return Ok(0);
+    }
+    let mut params = json!({"terminal": addr, "until": "command", "command": n, "caller": ctx.caller()});
+    if let Some(s) = p.num::<f64>("timeout")? {
+        params["timeout"] = s.into();
+    }
+    let w = ctx.call("terminal.wait", params)?;
+    if json_out {
+        println!("{}", json!({"run": id, "wait": w}));
+        return Ok(0);
+    }
+    let code = out::wait_exit_code(&w);
+    match w["reason"].as_str().unwrap_or("") {
+        "command" if code == 0 => {}
+        "command" => println!("[rgn] {}", out::wait_line(&w)),
+        "timeout" => println!("[rgn] still running as {id}: rgn wait {id}, rgn read {addr}"),
+        _ => println!("[rgn] the shell in {addr} ended before the command did: {}", out::wait_line(&w)),
+    }
+    Ok(code)
+}
+
 fn events(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     let p = args::parse(rest, &[("terminal", None, Value), ("children-of", None, Value), ("label", None, Value), ("doc", None, Value)], false)?;
     no_extra(&p.pos, 0)?;
@@ -601,5 +695,18 @@ mod tests {
         assert!(!super::shell_line("claude"));
         assert!(!super::shell_line("./build.sh"));
         assert_eq!(super::absolute("/x"), "/x");
+    }
+
+    #[test]
+    fn run_ids_and_quoted_words() {
+        assert_eq!(super::split_run_id("t3#5"), Some(("t3", 5)));
+        assert_eq!(super::split_run_id("box/build#12"), Some(("box/build", 12)));
+        assert_eq!(super::split_run_id("t3"), None);
+        assert_eq!(super::split_run_id("t3#0"), None);
+        assert_eq!(super::split_run_id("#4"), None);
+        assert_eq!(super::shell_word("make"), "make");
+        assert_eq!(super::shell_word("a b"), "'a b'");
+        assert_eq!(super::shell_word("it's"), "'it'\\''s'");
+        assert_eq!(super::shell_word(""), "''");
     }
 }

@@ -56,7 +56,8 @@ pub struct Fed {
     pub title_changed: bool,
     /// OSC 7577 bodies (resume records), unverified.
     pub resume: Vec<Vec<u8>>,
-    /// Agent signal OSC bodies (9, 99, 777, 21337), unparsed (`scan::AGENT_OSCS`).
+    /// Agent signal OSC bodies (9, 99, 133, 777, 21337), unparsed (`scan::AGENT_OSCS`;
+    /// 133 also while agent signals are off).
     pub agent: Vec<Vec<u8>>,
 }
 

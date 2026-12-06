@@ -74,7 +74,7 @@ pub const CALLBACKS: &[&str] = &["terminal.send", "terminal.get", "terminal.read
 pub fn deadline_ms(method: &str, p: &Value, machine_timeout: u64) -> Option<u64> {
     let secs = |k: &str| p.get(k).and_then(Value::as_f64).map(|s| (s * 1000.0) as u64);
     match method {
-        "terminal.send" => None,
+        "terminal.send" | "terminal.command" => None,
         "machine.exec" => Some(secs("timeout").unwrap_or(60_000) + 5000 + machine_timeout),
         "terminal.wait" => Some(machine_timeout + secs("timeout").unwrap_or(180_000)),
         "terminal.run" if p["wait"] == true => Some(machine_timeout + secs("timeout").unwrap_or(180_000)),

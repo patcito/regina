@@ -207,6 +207,7 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
         "update" => update::main(ctx, rest),
         "connect" => connect::main(ctx, rest),
         "script" => script::main(ctx, rest),
+        "shell-integration" => shell_integration(rest),
         "help" => {
             print!("{}", help::command_help(ctx.prog, rest.first().map(String::as_str).unwrap_or(""), rest.get(1).map(String::as_str)));
             Ok(0)
@@ -214,6 +215,19 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
         other => Err(args::usage(format!("unrecognized subcommand '{other}'"))),
     }
 }
+/// Regina's OSC 133 shell integration (scripts/shell-integration), for a
+/// shell's rc file: `eval "$(rgn shell-integration bash)"`.
+fn shell_integration(rest: &[String]) -> RpcResult<i32> {
+    let text = match rest.first().map(String::as_str) {
+        Some("bash") if rest.len() == 1 => include_str!("../../../../scripts/shell-integration/regina.bash"),
+        Some("zsh") if rest.len() == 1 => include_str!("../../../../scripts/shell-integration/regina.zsh"),
+        Some("fish") if rest.len() == 1 => include_str!("../../../../scripts/shell-integration/regina.fish"),
+        _ => return Err(args::usage("shell-integration bash|zsh|fish")),
+    };
+    print!("{text}");
+    Ok(0)
+}
+
 /// This process's parent.
 fn parent_pid() -> i64 {
     #[cfg(unix)]

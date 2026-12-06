@@ -655,3 +655,159 @@ async fn a19_agent_theme_changes_one_key_per_agent_and_back() {
         assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{bad}: {e}");
     }
 }
+
+/// The bash integration this repo ships (scripts/shell-integration/regina.bash).
+fn bash_integration() -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../scripts/shell-integration/regina.bash")
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Starts an interactive bash with the integration loaded and waits for its first prompt's marks.
+async fn integrated_bash(p: &mut Plain, name: &str) {
+    let rc = bash_integration();
+    p.call("terminal.run", json!({"argv": ["bash", "--noprofile", "--rcfile", rc, "-i"], "name": name})).await;
+    for _ in 0..100 {
+        if p.call("terminal.get", json!({"terminal": name})).await["shell_marks"] == true {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{name}: no OSC 133 marks from bash with {rc}");
+}
+
+/// terminal.command and terminal.wait {until: "command"} (feature `wait_command`): a command typed
+/// into an interactive shell that stays open is waited for by its OSC 133 marks, with its exit code
+/// and duration; several waiters, an id that already ended, signals (128+n), timeouts, a busy shell,
+/// unknown ids, no integration, and the shell itself ending first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a20_wait_for_a_command_in_a_shell_that_stays_open() {
+    let (s, mut p) = plain().await;
+    let h = p.call("hello", hello_params()).await;
+    assert!(h["features"].as_array().unwrap().iter().any(|f| f == "wait_command"), "{h}");
+
+    // Without the integration: a clear error and how to turn it on.
+    p.call("terminal.run", json!({"argv": ["bash", "--norc", "--noprofile", "-i"], "name": "bare"})).await;
+    for (m, params) in [
+        ("terminal.wait", json!({"terminal": "bare", "until": "command", "timeout": 1})),
+        ("terminal.command", json!({"terminal": "bare", "command": "true"})),
+    ] {
+        let e = p.call_raw(m, params).await;
+        assert_eq!(e["error"]["data"]["kind"], "no_shell_integration", "{m}: {e}");
+        assert!(e["error"]["data"]["hint"].as_str().unwrap().contains("rgn shell-integration bash"), "{e}");
+    }
+
+    integrated_bash(&mut p, "sh").await;
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "sleep 0.5; (exit 3)"})).await;
+    assert_eq!(c, json!({"terminal": "t2", "command": 1}));
+    // Two waiters, one by id, one on "the command in flight", both see it end.
+    let mut p2 = Plain::unix(&s.socket()).await;
+    let (w1, w2) = tokio::join!(
+        p.call("terminal.wait", json!({"terminal": "sh", "command": 1, "timeout": 20})),
+        p2.call("terminal.wait", json!({"terminal": "sh", "until": "command", "timeout": 20})),
+    );
+    for w in [&w1, &w2] {
+        golden::check("api.terminal_wait", w);
+        assert_eq!((w["reason"].clone(), w["finished"].clone(), w["command"].clone(), w["exit_code"].clone()), (json!("command"), json!(true), json!(1), json!(3)), "{w}");
+        assert!(w["duration_ms"].as_u64().unwrap() >= 400, "{w}");
+        assert_eq!(w["end"], "exit");
+    }
+    // Already ended: answered at once, as often as asked.
+    let again = p.call("terminal.wait", json!({"terminal": "sh", "command": 1, "timeout": 0})).await;
+    assert_eq!((again["finished"].clone(), again["exit_code"].clone()), (json!(true), json!(3)), "{again}");
+    let g = p.call("terminal.get", json!({"terminal": "sh"})).await;
+    assert_eq!(g["last_command"]["id"], 1, "{g}");
+    assert_eq!(g["last_command"]["exit_code"], 3);
+    assert!(g.get("running_command").is_none(), "{g}");
+
+    // A command killed by a signal: 128 + n, as the shell reports it.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "sh -c 'kill -TERM $$'"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
+    assert_eq!(w["exit_code"], 143, "{w}");
+
+    // A long one: the timeout checks in, a second command is refused while it runs, Ctrl+C ends it.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "sleep 60"})).await;
+    let n = c["command"].as_u64().unwrap();
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": n, "timeout": 0.5})).await;
+    assert_eq!((w["reason"].clone(), w["ended"].clone(), w["finished"].clone()), (json!("timeout"), json!(false), json!(false)), "{w}");
+    for _ in 0..50 {
+        if p.call("terminal.get", json!({"terminal": "sh"})).await["running_command"]["id"] == n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let e = p.call_raw("terminal.command", json!({"terminal": "sh", "command": "true"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "busy", "{e}");
+    assert!(e["error"]["data"]["hint"].as_str().unwrap().contains(&format!("rgn wait t2#{n}")), "{e}");
+    p.call("terminal.keys", json!({"terminal": "sh", "keys": ["ctrl+c"]})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": n, "timeout": 20})).await;
+    assert_eq!((w["reason"].clone(), w["exit_code"].clone()), (json!("command"), json!(130)), "{w}");
+
+    // Ids it never gave or no longer remembers; bad params.
+    for (params, kind) in [
+        (json!({"terminal": "sh", "command": 99}), "not_found"),
+        (json!({"terminal": "sh", "command": 0}), "invalid_params"),
+        (json!({"terminal": "sh", "until": "later"}), "invalid_params"),
+        (json!({"terminal": "sh", "until": "command", "output": "x"}), "invalid_params"),
+    ] {
+        let e = p.call_raw("terminal.wait", params.clone()).await;
+        assert_eq!(e["error"]["data"]["kind"], kind, "{params}: {e}");
+    }
+    let e = p.call_raw("terminal.command", json!({"terminal": "sh", "command": "echo a\necho b"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+
+    // The shell itself ends first: reason exit, with the shell's own code.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "exit 7"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
+    assert_eq!((w["reason"].clone(), w["finished"].clone(), w["exit_code"].clone()), (json!("exit"), json!(false), json!(7)), "{w}");
+
+    // The CLI: rgn run --in waits for the command and exits with its code; --bg prints a run id
+    // rgn wait takes.
+    integrated_bash(&mut p, "cli").await;
+    let o = s.cli(&["run", "--in", "cli", "--", "sh", "-c", "exit 5"]);
+    assert_eq!(o.status.code(), Some(5), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = s.cli(&["run", "--in", "cli", "--bg", "--", "sleep", "0.3"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let started: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = started["run"].as_str().unwrap().to_string();
+    assert!(id.ends_with("#2"), "{started}");
+    let o = s.cli(&["wait", &id, "--exit-code", "--timeout", "20"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stdout));
+    let w: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((w["reason"].clone(), w["finished"].clone(), w["command"].clone()), (json!("command"), json!(true), json!(2)), "{w}");
+    p.call("terminal.command", json!({"terminal": "cli", "command": "sleep 0.5; false"})).await;
+    let o = s.cli(&["wait", "cli", "--command", "--exit-code", "--timeout", "20"]);
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stdout));
+}
+
+/// Command marks are read with agent signals off too (they are not an agent signal), and a command
+/// in flight is still waited for after a core restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a21_command_marks_without_agent_signals_and_across_a_restart() {
+    let s = Server::new();
+    s.write_config("agent_signals = false\n");
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    integrated_bash(&mut p, "sh").await;
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "(exit 4)"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
+    assert_eq!((w["reason"].clone(), w["exit_code"].clone()), (json!("command"), json!(4)), "{w}");
+    // A command in flight across a core restart: the new core still knows its id and sees it end.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "sleep 2; (exit 6)"})).await;
+    for _ in 0..50 {
+        if p.call("terminal.get", json!({"terminal": "sh"})).await["running_command"]["id"] == c["command"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(p);
+    let out = s.cli(&["server", "restart"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    s.remember(&serde_json::from_slice(&out.stdout).unwrap());
+    let mut p = Plain::unix(&s.socket()).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
+    assert_eq!((w["reason"].clone(), w["exit_code"].clone(), w["command"].clone()), (json!("command"), json!(6), json!(2)), "{w}");
+}

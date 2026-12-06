@@ -162,6 +162,7 @@ named key, D7). MUST.
 | `project_icon` | `project.icon` (added after 0.1.41; apps never call it without the feature) |
 | `agent_theme` | `agent.theme` (added after 0.1.43; apps never call it without the feature) |
 | `telegram_bridge` | `telegram.*` (added after 0.1.43; apps never call them without the feature) |
+| `wait_command` | `terminal.command` and `terminal.wait {until: "command", command}` (added after 0.1.43; clients never send them without the feature) |
 
 - On a **direct QUIC** connection whose framed hello has no `core` and offers
   `ordered_key_datagrams` (without `stream_input_only`) the reply's `features`
@@ -206,6 +207,10 @@ Added after 0.1.43, additive (feature `telegram_bridge`, the same rules):
 `telegram.link.approve`, `telegram.link.test`: a tab linked to a Telegram chat,
 its agent's words sent there and allowed people's messages typed into it
 (A5, `docs/telegram-bridge.md`).
+Added after 0.1.43, additive (feature `wait_command`, the same rules):
+`terminal.command`, which types one command line into an interactive shell
+and returns the id `terminal.wait {command}` waits on (A5). `terminal.wait`
+gains the optional params `until` and `command`; without them it is unchanged.
 
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
@@ -296,6 +301,41 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   caller), `timeout` (`ended:false`), `not_started`. Default timeout config
   `wait_timeout`, else 180 s. Ends on `lost` as on `finished`. MUST
   [T: a6_exit_code_and_wait, w1].
+  - `until: "command"` and/or `command: N` (feature `wait_command`): waits for
+    one command of an interactive shell, from its OSC 133 marks (C starts a
+    command, `D;<exit>` ends it, a prompt `A` without a D ends it with no
+    code; marks are read even with `agent_signals` off), not for the
+    terminal. Without `command`: the command in flight, else the next one
+    started. Ids are 1, 2, ... per terminal in the order the shell started
+    them and survive a core restart; the last 16 ended ones are remembered.
+    Result: the WaitResult fields plus `finished`, `command`, `exit_code`
+    (`$?` as the shell reported it: 128+n after signal n; null when it ended
+    with a prompt and no D), `duration_ms` (C to D, the core's clock),
+    `cmdline` (from `133;C;cmdline=` or `cmdline_url=`, else null; never
+    written to disk, so null after a core restart) and `end`
+    (`exit`|`prompt`); reason `command`. An id that already ended answers at
+    once, to any number of waiters. The shell itself ending first (`exit`,
+    killed, closed, lost): reason `exit`, `finished:false`, `exit_code` and
+    `signal` the shell's. Timeout: reason `timeout`, `ended:false`,
+    `finished:false`, `running` (the command is in flight). Errors:
+    `no_shell_integration` when the shell has sent no marks since it started
+    (hint: `rgn shell-integration`), `not_found` for an id not started yet
+    (beyond the next) or no longer remembered, `invalid_params` for `until`
+    other than `exit`|`command`, `command: 0`, `output` or `children` with
+    it, or the caller's own terminal. Allowed for read-only keys (D8).
+    [T: a20, a21, d8]
+- **terminal.command** `{terminal, command, caller?}` → `{terminal, command}`
+  (feature `wait_command`): types `command` (one line, no control characters
+  but tab) and Enter into an interactive shell that sends OSC 133 marks,
+  through the same typing gates as `terminal.send` (T9), and returns the id it
+  will have (the shell's next command; a command someone else starts at the
+  same instant takes it). Refused: `no_shell_integration` (no marks since it
+  started), `busy` (a command runs there; hint names its id), `finished`,
+  `forbidden` for read-only keys. Routed to machines like every terminal
+  method. Records gain `shell_marks: true` once marks were seen,
+  `running_command` and `last_command` (`ShellCommand`: `id`, `cmdline`,
+  `started_ms`, `finished_ms`, `exit_code`, `duration_ms`, `end`), each
+  absent until it applies. MUST. [T: a20, d8]
 - **terminal.keep / label / rename**: emit `keep` / `labels` / `name` events;
   rename only live terminals, same-name rename is a no-op. Label keys non-empty
   without `=`; empty value deletes. MUST.
@@ -937,6 +977,7 @@ Then notifications (no `id`) [T: a8, a9, a10, w14]:
 | `name` | `{name}` | set |
 | `size` | `{cols, rows}` | set |
 | `foreground` | `{pid, name, argv, cwd}` or null (polled ~every 500 ms) | set |
+| `command` | `{state: started\|finished, command}` (`ShellCommand`, from OSC 133 marks; added with `wait_command`) | set `running_command` / `last_command` |
 | `ports` | `{ports, added, removed}` (polled ~2 s, only while someone subscribes) | nothing |
 | `attached` / `detached` | `{viewer}` (ViewerView) | nothing |
 | `forward` | `{change: added|removed|connections, local, url, machine, port, connections}`, no `terminal`; only for unfiltered subscribers | keep a forward list |
@@ -1092,7 +1133,9 @@ program gets two answers). Answers:
   terminal: a change inside 250 ms of the last event is sent when the 250 ms
   are over, with the newest title; the record always has the newest). OSC 7
   and 52 are not interpreted (cwd comes from process inspection); OSC 9, 99,
-  777, 9;4, 133 and 21337 feed `activity` only (T8). MUST.
+  777, 9;4, 133 and 21337 feed `activity` (T8); OSC 133 also feeds the
+  shell's commands (`terminal.wait {until: "command"}`, A5), with
+  `agent_signals` on or off. MUST.
 
 ### T8. OSC 7501 status and OSC 7577 resume
 
@@ -1422,6 +1465,7 @@ address like t7 or a name`.
 | command | API | notes (all MUST unless said) |
 |---|---|---|
 | bare `rgn` | `terminal.list` | piped: the list plus `"commands":[…]`; tty: picker, then attach (MAY) |
+| `run --in <t> [--bg] [--timeout S] [--] cmd…` | `terminal.command` + `terminal.wait {command}` | types the command (argv words shell-quoted, one word as is) into that shell; waits for it and exits with its `$?` (124 at the timeout); `--bg` prints the run id `t#N` (piped: `{"run","terminal","command"}`); the other run flags are usage errors |
 | `run [opts] [--] argv…` | `terminal.run` | `--name --auto-name --cwd --on --label K=V --parent --no-parent --no-notify --outlive-parent --rm --keep --bg --timeout S`; one argv word with spaces or shell signs is sent as `line`; relative `--cwd` made absolute (logical `$PWD`); `caller` = `$REGINA_TERMINAL_ID` (when `REGINA_TERMINAL_SOCKET` matches) else `ppid:<pid>`. Waiting (default): prints the output, then `[rgn] <note>` lines; exit per C2. Template trailing `--flags` after the task are lifted out. [T: c5, c6] |
 | `ls [--all] [--label] [--table]` | `terminal.list` | [T: c5] |
 | `get [t] [--methods\|--process]` | `terminal.get` / `describe` / `process` | |
@@ -1430,7 +1474,9 @@ address like t7 or a name`.
 | `kill`, `rm`, `label`, `rename`, `keep [--off]` | same-named methods | |
 | `send <t> <text> [--force] [--if] [--wait]` | `terminal.send` | [T: c11] |
 | `keys <t> <keys…>`, `mouse`, `interrupt` | same | [T: c11] |
-| `wait [t] [--children any\|all] [--output X] [--timeout S]` | `terminal.wait` | always exit 0 |
+| `wait [t] [--children any\|all] [--output X] [--timeout S] [--exit-code]` | `terminal.wait` | exit 0; `--exit-code`: the program's code as `run` (C2), 124 at the timeout |
+| `wait (<t> --command \| <t#N>) [--timeout S] [--exit-code]` | `terminal.wait {until: "command", command?}` | `--exit-code`: the command's `$?` (1 when it ended with no code), the shell's own code when the shell ended first, 124 at the timeout |
+| `shell-integration bash\|zsh\|fish` | local | prints `scripts/shell-integration/regina.<shell>` (OSC 133 marks) for the shell's rc file |
 | `put <t> <file>` | `terminal.put` | prints the landing path |
 | `ports [t] [--udp]` | `terminal.ports` | |
 | `exec [--on] [--cwd] [--env] [--timeout] [-i] argv…` | `machine.exec` | prints stdout/stderr exactly, exits with the code; `-i` sends stdin (≤ 8 MiB) [T: c7] |

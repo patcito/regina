@@ -385,7 +385,145 @@ pub async fn wait(ctx: &Ctx, p: &Value) -> RpcResult {
         None => super::terminal::caller_term(ctx, p)
             .ok_or_else(|| RpcError::new("needs_target", "no terminal given and none can be picked").hint("name one: rgn wait <t>"))?,
     };
+    if str_param(p, "until")?.is_some() || p.get("command").is_some_and(|v| !v.is_null()) {
+        return wait_command(ctx, &t, p).await;
+    }
     wait_for(ctx, &t, p).await
+}
+
+// ------------------------------------------------------ shell commands
+
+/// How to turn on the marks `until: "command"` and `terminal.command` need.
+const INTEGRATION_HINT: &str = "load Regina's shell integration in that shell (OSC 133 marks): eval \"$(rgn shell-integration bash)\" in ~/.bashrc (also zsh, fish), then open a new shell";
+
+fn no_integration(t: &Term) -> RpcError {
+    RpcError::new("no_shell_integration", format!("{} has not sent shell command marks (OSC 133)", t.addr)).hint(INTEGRATION_HINT)
+}
+
+/// `terminal.wait {until: "command", command?}`: waits for one command of an
+/// interactive shell to end (A5, feature `wait_command`). Without `command`:
+/// the one in flight, else the next one started. An id that already ended
+/// answers at once.
+async fn wait_command(ctx: &Ctx, t: &Arc<Term>, p: &Value) -> RpcResult {
+    match str_param(p, "until")? {
+        None | Some("command") => {}
+        Some("exit") if p.get("command").is_none_or(Value::is_null) => return wait_for(ctx, t, p).await,
+        Some("exit") => return Err(RpcError::invalid("command waits for a command: give until command, or no until")),
+        Some(u) => return Err(RpcError::invalid(format!("until must be exit or command, not {u:?}"))),
+    }
+    if p.get("output").is_some_and(|v| !v.is_null()) || p.get("children").is_some_and(|v| !v.is_null()) {
+        return Err(RpcError::invalid("until command does not take output or children"));
+    }
+    if super::terminal::caller_term(ctx, p).is_some_and(|c| Arc::ptr_eq(&c, t)) {
+        return Err(RpcError::invalid(format!("{} is the terminal this wait runs in: its command is this wait", t.addr)).hint("run it from another terminal"));
+    }
+    let timeout = Duration::from_millis(secs_param(p, "timeout")?.unwrap_or(ctx.core.config.wait_timeout_ms));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let id = {
+        let st = t.lock();
+        let c = &st.rec.commands;
+        match super::u64_param(p, "command")? {
+            Some(0) => return Err(RpcError::invalid("command ids start at 1")),
+            Some(n) => {
+                if n > c.count + 1 {
+                    return Err(RpcError::new("not_found", format!("{} has not started command {n} yet (the next is {})", t.addr, c.count + 1)));
+                }
+                if n < c.current() && c.find(n).is_none() {
+                    return Err(RpcError::new("not_found", format!("{} no longer remembers command {n} (it keeps the last {})", t.addr, crate::commands::KEEP)));
+                }
+                n
+            }
+            None => {
+                if !c.marks && st.rec.live() {
+                    return Err(no_integration(t));
+                }
+                c.current()
+            }
+        }
+    };
+    let mut rx = t.changed.subscribe();
+    loop {
+        let out = {
+            let st = t.lock();
+            let c = &st.rec.commands;
+            let base = |ended: bool, reason: &str, finished: bool| {
+                json!({
+                    "terminal": t.addr, "ended": ended, "reason": reason, "finished": finished, "command": id,
+                    "status": st.rec.status_word(), "turn": st.rec.turn, "children": [],
+                })
+            };
+            if let Some(done) = c.find(id) {
+                let mut r = base(true, "command", true);
+                r["exit_code"] = json!(done.exit_code);
+                r["signal"] = Value::Null;
+                r["duration_ms"] = json!(done.duration_ms());
+                r["cmdline"] = json!((!done.cmdline.is_empty()).then_some(&done.cmdline));
+                r["end"] = json!(done.end);
+                Some(r)
+            } else if !st.rec.live() || st.lost {
+                // The shell itself ended (`exit`, killed, closed): its own code.
+                let mut r = base(true, "exit", false);
+                r["exit_code"] = json!(st.rec.exit_code);
+                r["signal"] = json!(st.rec.signal);
+                Some(r)
+            } else if tokio::time::Instant::now() >= deadline {
+                let mut r = base(false, "timeout", false);
+                r["exit_code"] = Value::Null;
+                r["signal"] = Value::Null;
+                r["running"] = json!(c.running.as_ref().is_some_and(|r| r.id == id));
+                Some(r)
+            } else {
+                None
+            }
+        };
+        if let Some(r) = out {
+            return Ok(r);
+        }
+        let now = tokio::time::Instant::now();
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(500))) => {}
+            _ = ctx.cancelled() => return Err(RpcError::new("cancelled", "wait cancelled")),
+        }
+    }
+}
+
+/// `terminal.command {terminal, command}`: types one command line into an
+/// interactive shell that sends OSC 133 marks and returns the id
+/// `terminal.wait {command}` takes (`rgn run --in`). Feature `wait_command`.
+pub async fn command(ctx: &Ctx, p: &Value) -> RpcResult {
+    let t = target(ctx, p)?;
+    let line = need_str(p, "command")?;
+    if line.trim().is_empty() {
+        return Err(RpcError::invalid("command is empty"));
+    }
+    if line.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(RpcError::invalid("command must be one line without control characters"));
+    }
+    {
+        let st = t.lock();
+        if !st.rec.live() || st.rec.pid.is_none() {
+            return Err(lost_or_finished(&t, &st.rec));
+        }
+        if !st.rec.commands.marks {
+            return Err(no_integration(&t));
+        }
+        if let Some(r) = &st.rec.commands.running {
+            return Err(RpcError::new("busy", format!("{} is running command {} still", t.addr, r.id))
+                .hint(format!("wait for it: rgn wait {}#{}", t.addr, r.id)));
+        }
+    }
+    gate(Some(ctx), &ctx.core, &t).await?;
+    let id = {
+        let mut st = t.lock();
+        if let Some(r) = &st.rec.commands.running {
+            return Err(RpcError::new("busy", format!("{} started command {} meanwhile", t.addr, r.id)).hint(format!("wait for it: rgn wait {}#{}", t.addr, r.id)));
+        }
+        st.rec.touch();
+        st.rec.commands.count + 1
+    };
+    deliver(&t, line).await?;
+    Ok(json!({"terminal": t.addr, "command": id}))
 }
 
 fn wait_result(t: &Term, ended: bool, reason: &str, children: Vec<Value>) -> Value {
