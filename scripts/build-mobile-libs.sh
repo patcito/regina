@@ -693,6 +693,12 @@ for t in "${REQUESTED[@]}"; do
   esac
 
   zig_cmd=("$ZIG" build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast)
+  # The staged copy has no .git, so without an explicit version ghostty asks
+  # git, finds Regina's checkout and, on a release tag (vX.Y.Z), panics because
+  # the tag is not ghostty's version. Give it ghostty's own (build.zig.zon of the sources).
+  ghostty_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' "$GHOSTTY_SRC/build.zig.zon" | head -1)"
+  [ -n "$ghostty_version" ] || die "no .version in $GHOSTTY_SRC/build.zig.zon"
+  zig_cmd+=("-Dversion-string=$ghostty_version")
   # macOS: baseline CPU, so the archive runs on every Mac of that architecture
   # (this is the cross-compile invocation verified for these targets).
   [ "$kind" = macos ] && zig_cmd+=("-Dcpu=baseline")

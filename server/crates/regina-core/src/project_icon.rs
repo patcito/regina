@@ -83,8 +83,12 @@ const QUICK_DIRS: &[&str] = &[
     "assets/images", "static", "icons", "img", "images", "logo", "logos",
 ];
 
-/// Folders that are nobody's project.
-const NOT_PROJECTS: &[&str] = &["/", "/tmp", "/var/tmp", "/etc", "/usr", "/var", "/opt", "/dev", "/mnt", "/media", "/srv", "/home"];
+/// Folders that are nobody's project. Compared after canonicalize, so macOS's
+/// real paths are listed too: `/tmp`, `/var` and `/etc` are links into `/private`.
+const NOT_PROJECTS: &[&str] = &[
+    "/", "/tmp", "/var/tmp", "/etc", "/usr", "/var", "/opt", "/dev", "/mnt", "/media", "/srv", "/home",
+    "/private", "/private/tmp", "/private/var", "/private/var/tmp", "/private/etc", "/Users", "/Volumes",
+];
 
 /// An icon as sent: its media type and bytes, and the file it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
