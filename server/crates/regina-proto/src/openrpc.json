@@ -1625,6 +1625,62 @@
         ],
         "type": "object"
       },
+      "ProjectIcon": {
+        "properties": {
+          "mime": {
+            "description": "`image/png`, `image/webp` or `image/svg+xml`.",
+            "type": "string"
+          },
+          "data": {
+            "description": "The picture, base64 (at most 64 KiB before encoding).",
+            "type": "string"
+          },
+          "name": {
+            "description": "The file it came from (its name only).",
+            "type": "string"
+          },
+          "bytes": {
+            "description": "Its size in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mime",
+          "data",
+          "name",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "ProjectIconResult": {
+        "properties": {
+          "root": {
+            "description": "The project's folder; null when the folder is nobody's project (the home folder, `/`, a system folder) or does not exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectIcon"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the project has no icon that can be sent."
+          }
+        },
+        "required": [
+          "root",
+          "icon"
+        ],
+        "type": "object"
+      },
       "PutBeginResult": {
         "properties": {
           "transfer": {
@@ -6333,6 +6389,70 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/FileResult"
+        }
+      }
+    },
+    {
+      "description": "The icon of the project a folder is in (0.1.42, feature `project_icon`), for the apps' sidebar: the project's root (the nearest folder with a marker such as `.git`, `package.json` or `Cargo.toml`) and its favicon or logo, found as prettymux finds it. Nothing outside the root is read; the icon is a PNG, WebP or SVG of at most 64 KiB (an `.ico` is sent as its best entry, as PNG). Here or on a machine (`on`).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "project.icon",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The folder (absolute, or `~/...`).",
+          "name": "cwd",
+          "required": true,
+          "schema": {
+            "description": "The folder (absolute, or `~/...`).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `rgn machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `rgn machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProjectIconResult"
         }
       }
     },

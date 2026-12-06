@@ -1913,6 +1913,19 @@ mod tests {
         );
     }
 
+    /// A core lists features this client does not know (`project_icon`, anything later): they are
+    /// kept for the app to read and change nothing else.
+    #[test]
+    fn features_this_client_does_not_know_are_kept_and_ignored() {
+        let hello = json!({"version": "0.1.42", "core": {"id": "c1", "name": "box"}, "later_field": {"x": 1},
+            "features": ["regina_echo", "terminal_complete", "project_icon", "something_from_2030"]});
+        let f = features_of(&hello, false, false);
+        assert!(f.regina_echo && f.terminal_complete);
+        assert!(f.all.iter().any(|x| x == "project_icon") && f.all.iter().any(|x| x == "something_from_2030"));
+        let old = json!({"version": "0.1.41", "core": {"id": "c1", "name": "box"}, "features": ["regina_echo"]});
+        assert!(!features_of(&old, false, false).all.iter().any(|x| x == "project_icon"));
+    }
+
     fn ssh_route(target: &str) -> SshRoute {
         SshRoute { target: target.into(), ..SshRoute::default() }
     }

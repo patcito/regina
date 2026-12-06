@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod files;
+pub mod project;
 pub mod server;
 pub mod terminal;
 
@@ -134,6 +135,7 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "terminal.put_finish" => files::put_finish(ctx, p).await,
         "terminal.put_abort" => files::put_abort(ctx, p).await,
         "machine.exec" => files::exec(ctx, p).await,
+        "project.icon" => project::icon(ctx, p).await,
         "file.read" => files::read(ctx, p).await,
         "file.read_bytes" => files::read_bytes(ctx, p).await,
         "file.write" => files::write(ctx, p).await,

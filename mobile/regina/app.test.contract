@@ -2241,6 +2241,25 @@ test "a machine folds, and its space has a right-click menu with Rename, the wor
   expect enabled "smenu-open-worktree"
   expect tree has "smenu-close"
 
+// The sidebar's project icons (project.icon on each visible space's core, found where its files are; the demo core
+// answers for storefront and design-system): the icon instead of the letter, the letter where there is none.
+test "the desktop sidebar shows a space's project icon instead of its letter, and the letter when there is none"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "section-icon-demostudio~storefront"
+  expect tree missing "section-letter-demostudio~storefront"
+  expect tree has "section-icon-demostudio~design-system"
+  expect tree has "section-letter-demostaging~deploys"
+  expect tree missing "section-icon-demostaging~deploys"
+  expect text "section-name-demostudio~storefront" == "storefront"
+
 // The sidebar's git (machine.exec of git on each visible space's machine; the demo core answers from its own repos):
 // the branch when the name does not say it, ahead/behind, and a worktree drawn under its main checkout.
 test "the desktop sidebar shows each space's branch, its ahead and behind, and nests a worktree under its repo"

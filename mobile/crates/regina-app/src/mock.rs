@@ -149,6 +149,10 @@ pub struct MockBackend {
     machines: Vec<(String, String)>,
     /// `exec` tokens.
     exec_seq: u64,
+    /// Stand in for a core older than `project.icon` (no `project_icon` feature, no method), and
+    /// how many `project.icon` calls were made.
+    pub old_core: bool,
+    pub icon_calls: u64,
 }
 
 impl Default for MockBackend {
@@ -158,6 +162,15 @@ impl Default for MockBackend {
 }
 
 const HOME: &str = "/home/dev";
+
+/// A demo project's favicon: a rounded square in its colour with a mark.
+fn demo_icon(project: &str) -> String {
+    let (fill, mark) = match project {
+        "storefront" => ("#f0592a", r##"<path d="M9 12h14l-1.5 11h-11z" fill="#fff"/><path d="M12.5 12a3.5 3.5 0 0 1 7 0" stroke="#fff" stroke-width="2" fill="none"/>"##),
+        _ => ("#6d5ce8", r##"<circle cx="12" cy="13" r="4" fill="#fff"/><rect x="16" y="16" width="8" height="8" rx="1.5" fill="#fff" opacity=".85"/>"##),
+    };
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="{fill}"/>{mark}</svg>"##)
+}
 
 /// The demo hosts' git: checkouts by folder, each repo's branches (with their last commit's
 /// time), and the counts against an upstream. `machine.exec` of `git` (the sidebar's look, the
@@ -421,6 +434,8 @@ impl MockBackend {
             rpc_seq: 0,
             machines: vec![("studio".into(), "can@10.0.0.7".into()), ("build-box".into(), "ci@build.example.com".into())],
             exec_seq: 0,
+            old_core: false,
+            icon_calls: 0,
         }
     }
 
@@ -824,7 +839,11 @@ impl Backend for MockBackend {
         let h = self.hosts.get(host)?;
         h.state.is_connected().then(|| ServerInfo {
             version: "rgn 0.1.26".into(),
-            features: vec!["regina_echo".into(), "pty_state".into(), "input_ack".into()],
+            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE]
+                .into_iter()
+                .filter(|f| !self.old_core || *f != crate::project_icons::FEATURE)
+                .map(String::from)
+                .collect(),
             machine: h.config.name.clone(),
             core_id: "c0ffee".into(),
             home: HOME.into(),
@@ -1196,6 +1215,25 @@ impl Backend for MockBackend {
                 } else {
                     Ok(serde_json::json!({"data": crate::transfer::b64_encode(&bytes), "eof": end >= size, "size": size}).to_string())
                 }
+            }
+            // The demo projects' icons (the core searches the folder; these stand in): storefront and
+            // design-system have one, every other folder none.
+            "project.icon" if self.old_core => Err("unknown method project.icon".to_string()),
+            "project.icon" => {
+                self.icon_calls += 1;
+                let cwd = text("cwd");
+                let project = ["storefront", "design-system"].into_iter().find(|p| cwd.starts_with(&format!("{HOME}/code/{p}")));
+                Ok(match project {
+                    Some(p) => {
+                        let svg = demo_icon(p);
+                        serde_json::json!({
+                            "root": format!("{HOME}/code/{p}"),
+                            "icon": {"mime": "image/svg+xml", "data": crate::transfer::b64_encode(svg.as_bytes()), "name": "favicon.svg", "bytes": svg.len()},
+                        })
+                    }
+                    None => serde_json::json!({"root": if cwd.is_empty() { serde_json::Value::Null } else { cwd.into() }, "icon": null}),
+                }
+                .to_string())
             }
             other => Err(format!("the demo core has no {other}")),
         };

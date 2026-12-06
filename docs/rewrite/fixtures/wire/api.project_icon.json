@@ -1,0 +1,20 @@
+{
+  "example": {
+    "icon": {
+      "bytes": 92,
+      "data": "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4IDgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiLz48L3N2Zz4=",
+      "mime": "image/svg+xml",
+      "name": "logo.svg"
+    },
+    "root": "<root>"
+  },
+  "shape": {
+    "icon": {
+      "bytes": "number",
+      "data": "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4IDgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiLz48L3N2Zz4=",
+      "mime": "string",
+      "name": "string"
+    },
+    "root": "string"
+  }
+}

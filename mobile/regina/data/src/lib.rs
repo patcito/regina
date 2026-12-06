@@ -359,6 +359,20 @@ fn git_visible(hosts: &[regina_app::core::HostBlock], collapsed: &[String]) -> V
         .collect()
 }
 
+/// The workspaces whose project icons the desktop sidebar reads: every space and folder group of every machine that is not folded.
+fn icon_visible(hosts: &[regina_app::core::HostBlock], collapsed: &[String]) -> Vec<(String, String)> {
+    hosts
+        .iter()
+        .filter(|h| !collapsed.iter().any(|c| *c == format!("host-{}", h.id)))
+        .flat_map(|h| {
+            h.workspaces.iter().filter_map(|w| {
+                let id = w.key.split_once(regina_app::model::KEY_SEP).map(|(_, id)| id.to_string())?;
+                Some((h.id.clone(), id))
+            })
+        })
+        .collect()
+}
+
 /// A host's sections as the screens list them. On the desktop a worktree is drawn under its repo's
 /// main checkout (0.1.27's sidebar), without moving anything in the document; the phone keeps the core's order.
 fn sections(ws: Vec<WorkspaceSection>, desktop: bool) -> Vec<Section> {
@@ -380,6 +394,7 @@ fn section(w: WorkspaceSection, tree: &str) -> Section {
     Section {
         letter: space_letter(&w.name),
         tint: space_tint(&w.key).into(),
+        icon: w.icon,
         note,
         ahead: w.git.as_ref().map_or(0.0, |g| f64::from(g.ahead)),
         behind: w.git.as_ref().map_or(0.0, |g| f64::from(g.behind)),
@@ -417,6 +432,7 @@ fn section(w: WorkspaceSection, tree: &str) -> Section {
                 logo: r.program.icon,
                 logo_tint: r.program.tint,
                 agent: r.agent,
+                project_icon: r.project_icon,
             })
             .collect(),
     }
@@ -947,6 +963,7 @@ impl Regina {
                 // the phone's list shows none, and asks nothing.
                 let desktop = flag(args, 8);
                 core.set_git_visible(if desktop { git_visible(&v.hosts, &q.collapsed) } else { Vec::new() });
+                core.set_icon_visible(if desktop { icon_visible(&v.hosts, &q.collapsed) } else { Vec::new() });
                 let alert = v.alert.clone();
                 Home {
                     ready: true,
@@ -2629,6 +2646,7 @@ mod tests {
         // The desktop asks for the visible spaces' git; the answers land on the next ticks.
         let v = core.home(&q);
         core.set_git_visible(super::git_visible(&v.hosts, &q.collapsed));
+        core.set_icon_visible(super::icon_visible(&v.hosts, &q.collapsed));
         for i in 2..8 {
             core.tick(t0 + 1_000.0 * f64::from(i));
         }
@@ -2661,6 +2679,12 @@ mod tests {
         // A folded machine's spaces are not read.
         let folded = super::git_visible(&v.hosts, &["host-demostudio".to_string()]);
         assert!(folded.iter().all(|(h, _)| h != "demostudio") && !folded.is_empty());
+        // The project icons: storefront's in place of its letter, none for deploys (its letter stays);
+        // a folded machine's are not read either.
+        assert!(sf.icon.starts_with("data:image/svg+xml;base64,"), "{}", sf.icon);
+        assert_eq!(deploys.icon, "");
+        let folded = super::icon_visible(&v.hosts, &["host-demostudio".to_string()]);
+        assert!(folded.iter().all(|(h, _)| h != "demostudio") && folded.iter().any(|(h, w)| h == "demostaging" && w == "deploys"));
     }
 
     #[test]
