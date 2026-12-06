@@ -353,9 +353,10 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   `-daltonized`/`-ansi` theme to its light or dark form; opencode `theme.mode`
   `dark`/`light` → `system`; Antigravity `colorScheme` → `adaptive`; Grok `theme`
   → its light or dark theme; Codex is never written), only in the user's own
-  files of an agent that is installed (its folder exists), inside the home folder,
-  owned by the user, every other byte kept; a write keeps the file's mode and is
-  renamed into place. A value Regina does not know, or one the user changed after
+  files of an agent that is installed (its folder exists): regular files inside the
+  home folder (or the folder its variable names) with links resolved, owned by the
+  user, every other byte kept; a write keeps the file's mode and is renamed into
+  place only if the file still holds what was read. A value Regina does not know, or one the user changed after
   Regina wrote it, is left alone (`kept`). What was replaced is kept in
   `agent-theme.json` in the state folder; `restore` puts back every value still as
   Regina left it and removes a file Regina made. `status`: `set`, `already`,

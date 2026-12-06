@@ -75,10 +75,17 @@ Rules the writer keeps:
   commas for opencode, TOML for Grok). Each edit is read back before it is
   written; when the file cannot be read or the edit cannot be made without
   touching anything else, nothing is written and the answer says `error`.
-- **Only the user's own files.** The file (or what its link points to) must
-  be inside the home folder and belong to the user running the core. The new
-  content goes to a temporary file in the same folder, with the file's mode,
-  and is renamed over it.
+- **Only the user's own files.** The file, with every link resolved (its own
+  or a linked folder on its path), must be inside the home folder or the
+  folder a variable below names, be a regular file of at most 16 MiB and
+  belong to the user running the core; anything else (a FIFO, a device, a link
+  out of the home folder) is not opened. The new content goes to a temporary
+  file in the same folder, with the file's mode, and is renamed over it only
+  if the file still holds what was read: an agent that rewrote its own file
+  meanwhile wins, and the answer says `error` (the next call starts again).
+- **A damaged record is kept.** An `agent-theme.json` that cannot be read is
+  moved to `agent-theme.json.bad` rather than overwritten, and a restore that
+  fails keeps its record so the next restore tries again.
 - **The user's choices win.** A value Regina does not know (a custom theme,
   Grok's `tokyonight`, a named agy scheme, a pinned Codex theme) is `kept`.
   A value the user changed after Regina wrote it is `kept` too, and left

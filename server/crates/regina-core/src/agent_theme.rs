@@ -16,9 +16,10 @@
 //! | Grok | `$GROK_HOME/config.toml`, else `~/.grok/config.toml` | `theme` (and `[ui] theme`) | the light or dark theme (`auto_light_theme` / `auto_dark_theme`, else `grokday` / `groknight`), read when Grok starts |
 //!
 //! A value Regina does not know (a custom theme) is the user's choice and is left alone, and so is a value
-//! the user changed after Regina wrote it. Files are only written when they belong to this user, inside
-//! the home folder; a write goes to a temporary file in the same folder, keeps the file's mode and is
-//! renamed over it.
+//! the user changed after Regina wrote it. Files are only written when they are regular files that belong
+//! to this user, inside the home folder (or a folder the environment names for the agent) with every link
+//! resolved; a write goes to a temporary file in the same folder, keeps the file's mode and is renamed
+//! over it only when the file still holds what was read.
 
 pub mod edit;
 
@@ -136,7 +137,17 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// remembers what was written (the core's state folder).
 pub fn apply(env: &Env, want: Want, state: &Path) -> Vec<Outcome> {
     let _one = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut kept: State = std::fs::read(state).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut kept: State = match std::fs::read(state) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
+            // A damaged file still holds the values to put back: kept aside for the user, never overwritten.
+            let mut bad = state.as_os_str().to_owned();
+            bad.push(".bad");
+            let _ = std::fs::rename(state, &bad);
+            crate::log(&format!("agent.theme: {} cannot be read: moved to {}", state.display(), Path::new(&bad).display()));
+            State::new()
+        }),
+        Err(_) => State::new(),
+    };
     let before = kept.clone();
     let out = vec![
         claude(env, want, &mut kept),
@@ -261,20 +272,30 @@ fn run(env: &Env, a: Agent, want: Want, kept: &mut State, live: bool, rule: impl
             let (Some(target), Some(text)) = (target, text) else {
                 return outcome(name, Some(file), "unchanged", None, live, "the file is gone");
             };
+            // A restore that fails keeps the record: the next restore tries again.
             if k.created && text == new_file(&a, &k.wrote) {
                 return match std::fs::remove_file(&target) {
                     Ok(()) => outcome(name, Some(file), "restored", None, live, "removed the file Regina made"),
-                    Err(e) => outcome(name, Some(file), "error", now, live, e.to_string()),
+                    Err(e) => {
+                        kept.insert(name.to_string(), k);
+                        outcome(name, Some(file), "error", now, live, e.to_string())
+                    }
                 };
             }
             let edited = match &k.previous {
                 Some(p) => set_value(&a, &text, p),
                 None => remove_value(&a, &text),
             };
-            match edited.map(|t| write_keeping_mode(&target, &t)) {
+            match edited.map(|t| write_keeping_mode(&target, Some(&text), &t)) {
                 Some(Ok(())) => outcome(name, Some(file), "restored", k.previous, live, ""),
-                Some(Err(e)) => outcome(name, Some(file), "error", now, live, e),
-                None => outcome(name, Some(file), "error", now, live, "could not put the previous value back"),
+                Some(Err(e)) => {
+                    kept.insert(name.to_string(), k);
+                    outcome(name, Some(file), "error", now, live, e)
+                }
+                None => {
+                    kept.insert(name.to_string(), k);
+                    outcome(name, Some(file), "error", now, live, "could not put the previous value back")
+                }
             }
         }
         Want::Scheme(s) => {
@@ -295,18 +316,19 @@ fn run(env: &Env, a: Agent, want: Want, kept: &mut State, live: bool, rule: impl
             if now.as_deref() == Some(v.as_str()) {
                 return outcome(name, Some(file), "already", now, live, "");
             }
-            let (target, created, edited) = match (target, text) {
-                (Some(t), Some(text)) => (t, false, set_value(&a, &text, &v)),
-                _ if a.create => match own_folder(env, &a.dir) {
-                    Ok(()) => (file.to_path_buf(), true, Some(new_file(&a, &v))),
-                    Err(e) => return outcome(name, Some(file), "kept", None, live, e),
+            let (target, created, edited) = match (target, text.as_deref()) {
+                (Some(t), Some(text)) => (t, false, set_value(&a, text, &v)),
+                _ if a.create => match (own_folder(env, &a.dir), file.file_name()) {
+                    (Ok(d), Some(n)) => (d.join(n), true, Some(new_file(&a, &v))),
+                    (Err(e), _) => return outcome(name, Some(file), "kept", None, live, e),
+                    (_, None) => return outcome(name, Some(file), "error", None, live, "no file name"),
                 },
                 _ => return outcome(name, Some(file), "unchanged", None, live, "no configuration file yet: nothing changed"),
             };
             let Some(edited) = edited else {
                 return outcome(name, Some(file), "error", now, live, "could not change it without changing anything else");
             };
-            if let Err(e) = write_keeping_mode(&target, &edited) {
+            if let Err(e) = write_keeping_mode(&target, if created { None } else { text.as_deref() }, &edited) {
                 return outcome(name, Some(file), "error", now, live, e);
             }
             let k = kept.entry(name.to_string()).or_insert_with(|| Kept {
@@ -329,7 +351,7 @@ fn claude(env: &Env, want: Want, kept: &mut State) -> Outcome {
     };
     // Claude Code's "auto" re-reads the terminal's background on every mode 2031 report: live. Its
     // colour-blind and ANSI themes have no auto form: they are switched in the file (new sessions).
-    let now = std::fs::read_to_string(&file).ok().and_then(|t| Json::new(&t, false).string_at(&["theme"]).ok().flatten());
+    let now = peek(&file).and_then(|t| Json::new(&t, false).string_at(&["theme"]).ok().flatten());
     let variant = now.as_deref().is_some_and(|v| v.ends_with("-daltonized") || v.ends_with("-ansi"));
     let a = Agent { name: "claude", dir, file, format: Format::Json, path: &["theme"], create: false };
     run(env, a, want, kept, !variant, |now, s| match now {
@@ -347,8 +369,7 @@ fn codex(env: &Env) -> Outcome {
         return outcome("codex", None, "absent", None, false, "not installed here");
     }
     let file = dir.join("config.toml");
-    let pinned = std::fs::read_to_string(&file)
-        .ok()
+    let pinned = peek(&file)
         .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
         .and_then(|d| d.get("tui").and_then(|t| t.get("theme")).and_then(|v| v.as_str()).map(String::from));
     match pinned {
@@ -389,7 +410,7 @@ fn grok(env: &Env, want: Want, kept: &mut State) -> Outcome {
     let file = dir.join("config.toml");
     // Grok's own light and dark pick (theme = auto follows the desktop, not the terminal, on a machine
     // with a desktop): auto_light_theme / auto_dark_theme, top level or in [ui].
-    let doc = std::fs::read_to_string(&file).ok().and_then(|t| toml::from_str::<toml::Table>(&t).ok()).unwrap_or_default();
+    let doc = peek(&file).and_then(|t| toml::from_str::<toml::Table>(&t).ok()).unwrap_or_default();
     let pick = |k: &str| {
         doc.get("ui").and_then(|u| u.get(k)).or_else(|| doc.get(k)).and_then(|v| v.as_str()).map(String::from)
     };
@@ -411,24 +432,30 @@ fn grok(env: &Env, want: Want, kept: &mut State) -> Outcome {
 
 // ------------------------------------------------------------------ files
 
-/// The file to read and write for `file`: itself, or what its link points to when that is inside the
-/// home folder. Ok(None): no file. Err: not the user's to change.
+/// The folders a configuration file may be in, links resolved: the home folder and the folders the
+/// core's environment names for the agents (`XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+/// `GROK_HOME`). A file or a folder that is a link to somewhere else is not written through.
+fn allowed_roots(env: &Env) -> Vec<PathBuf> {
+    [Some(&env.home), env.xdg_config.as_ref(), env.claude_dir.as_ref(), env.codex_home.as_ref(), env.grok_home.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect()
+}
+
+/// The file to read and write for `file`: itself, or what it resolves to (its own link or a linked
+/// folder on its path) when that is still inside [`allowed_roots`]. Ok(None): no file. Err: not the
+/// user's to change.
 fn writable_target(env: &Env, file: &Path) -> Result<Option<PathBuf>, String> {
-    let meta = match std::fs::symlink_metadata(file) {
-        Ok(m) => m,
+    match std::fs::symlink_metadata(file) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
-    };
-    let target = if meta.file_type().is_symlink() {
-        let t = std::fs::canonicalize(file).map_err(|_| "a link to nothing: left as it is".to_string())?;
-        let home = std::fs::canonicalize(&env.home).unwrap_or_else(|_| env.home.clone());
-        if !t.starts_with(&home) {
-            return Err("a link out of the home folder: left as it is".into());
-        }
-        t
-    } else {
-        file.to_path_buf()
-    };
+    }
+    let target = std::fs::canonicalize(file).map_err(|_| "a link to nothing: left as it is".to_string())?;
+    if !allowed_roots(env).iter().any(|r| target.starts_with(r)) {
+        return Err("a link out of the home folder: left as it is".into());
+    }
     let m = std::fs::metadata(&target).map_err(|e| e.to_string())?;
     if !m.is_file() {
         return Err("not a regular file: left as it is".into());
@@ -444,11 +471,10 @@ fn writable_target(env: &Env, file: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(target))
 }
 
-/// A folder a new file may be made in: the user's own, inside the home folder (links resolved).
-fn own_folder(env: &Env, dir: &Path) -> Result<(), String> {
+/// A folder a new file may be made in: the user's own, inside [`allowed_roots`] (links resolved).
+fn own_folder(env: &Env, dir: &Path) -> Result<PathBuf, String> {
     let d = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
-    let home = std::fs::canonicalize(&env.home).unwrap_or_else(|_| env.home.clone());
-    if !d.starts_with(&home) {
+    if !allowed_roots(env).iter().any(|r| d.starts_with(r)) {
         return Err("the folder is outside the home folder: nothing made".into());
     }
     #[cfg(unix)]
@@ -459,20 +485,38 @@ fn own_folder(env: &Env, dir: &Path) -> Result<(), String> {
             return Err("the folder belongs to another user: nothing made".into());
         }
     }
-    Ok(())
+    Ok(d)
 }
 
+/// A regular file of at most [`MAX_FILE`] bytes, read; anything else (a FIFO, a device, a huge file)
+/// is not opened at all, so a call never blocks on it or reads without end.
 fn read_small(path: &Path) -> Result<String, String> {
     let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !m.is_file() {
+        return Err("not a regular file: left as it is".into());
+    }
     if m.len() > MAX_FILE {
         return Err("larger than 16 MiB: left as it is".into());
     }
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read it: {e}"))
+    let mut b = Vec::new();
+    use std::io::Read;
+    std::fs::File::open(path).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut b)).map_err(|e| format!("cannot read it: {e}"))?;
+    if b.len() as u64 > MAX_FILE {
+        return Err("larger than 16 MiB: left as it is".into());
+    }
+    String::from_utf8(b).map_err(|_| "cannot read it: not UTF-8".into())
+}
+
+/// [`read_small`] for a look before deciding: None when it cannot be read.
+fn peek(path: &Path) -> Option<String> {
+    read_small(path).ok()
 }
 
 /// Writes `text` to a temporary file beside `path` with the file's mode (0600 for a new file), then renames
-/// it over `path`.
-fn write_keeping_mode(path: &Path, text: &str) -> Result<(), String> {
+/// it over `path`, but only when `path` still holds `was` (None: there is no file yet). An agent that
+/// rewrote its configuration meanwhile wins: nothing is written and the next call starts again from its
+/// file.
+fn write_keeping_mode(path: &Path, was: Option<&str>, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().ok_or("no folder")?;
     let name = path.file_name().ok_or("no name")?.to_string_lossy();
@@ -486,6 +530,12 @@ fn write_keeping_mode(path: &Path, text: &str) -> Result<(), String> {
         let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o600);
         o.mode(mode).custom_flags(libc::O_NOFOLLOW);
     }
+    let changed = || -> bool {
+        match was {
+            Some(w) => read_small(path).ok().as_deref() != Some(w),
+            None => std::fs::symlink_metadata(path).is_ok(),
+        }
+    };
     let r = (|| {
         let mut f = o.open(&tmp)?;
         #[cfg(unix)]
@@ -497,6 +547,10 @@ fn write_keeping_mode(path: &Path, text: &str) -> Result<(), String> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);
+        // The window for an agent's own write is now this check to the rename, not the whole call.
+        if changed() {
+            return Err(std::io::Error::other("it changed while Regina was editing it: left as it is"));
+        }
         std::fs::rename(&tmp, path)
     })();
     if r.is_err() {

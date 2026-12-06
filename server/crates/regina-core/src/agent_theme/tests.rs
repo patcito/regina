@@ -304,3 +304,87 @@ fn toml_edits_keep_everything_else() {
     assert_eq!(toml_set("", "groknight").unwrap(), "theme = \"groknight\"\n");
     assert_eq!(toml_remove_top("x = 1\ntheme = \"a\"\ny = 2\n").unwrap(), "x = 1\ny = 2\n");
 }
+
+#[test]
+#[cfg(unix)]
+fn a_folder_linked_out_of_home_is_not_written_through() {
+    let h = Home::new();
+    let outside = Home::new();
+    outside.put("opencode/cli.json", "{\"theme\":{\"mode\":\"dark\"}}");
+    std::fs::create_dir_all(h.0.join(".config")).unwrap();
+    std::os::unix::fs::symlink(outside.0.join("opencode"), h.0.join(".config/opencode")).unwrap();
+    assert_eq!(of(&h.apply(LIGHT), "opencode").status, "kept");
+    assert_eq!(outside.read("opencode/cli.json"), "{\"theme\":{\"mode\":\"dark\"}}");
+    // The folder the environment names for the agent counts as its own, wherever it is.
+    let mut env = h.env();
+    env.xdg_config = Some(outside.0.clone());
+    assert_eq!(of(&apply(&env, LIGHT, &h.state()), "opencode").status, "set");
+    assert_eq!(outside.read("opencode/cli.json"), "{\"theme\":{\"mode\":\"system\"}}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_fifo_or_device_in_place_of_a_file_is_never_opened() {
+    let h = Home::new();
+    h.dir(".claude");
+    h.dir(".codex");
+    h.dir(".grok");
+    for f in [".claude.json", ".codex/config.toml", ".grok/config.toml"] {
+        let c = std::ffi::CString::new(h.0.join(f).to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    let env = h.env();
+    let state = h.state();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(apply(&env, LIGHT, &state)).unwrap());
+    let out = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a FIFO blocked the call");
+    assert_eq!(of(&out, "claude").status, "kept");
+    assert_eq!(of(&out, "grok").status, "kept");
+}
+
+#[test]
+fn a_file_the_agent_rewrote_meanwhile_is_not_overwritten() {
+    let h = Home::new();
+    let p = h.put("cfg.json", "{\"theme\":\"dark\",\"n\":2}");
+    let e = write_keeping_mode(&p, Some("{\"theme\":\"dark\",\"n\":1}"), "{\"theme\":\"auto\",\"n\":1}").unwrap_err();
+    assert!(e.contains("changed while"), "{e}");
+    assert_eq!(h.read("cfg.json"), "{\"theme\":\"dark\",\"n\":2}", "the agent's write wins");
+    assert_eq!(std::fs::read_dir(&h.0).unwrap().count(), 1, "no temporary file left");
+    // A file made meanwhile where Regina would make one wins too.
+    let e = write_keeping_mode(&p, None, "{}").unwrap_err();
+    assert!(e.contains("changed while"), "{e}");
+    write_keeping_mode(&p, Some("{\"theme\":\"dark\",\"n\":2}"), "{\"theme\":\"auto\",\"n\":2}").unwrap();
+    assert_eq!(h.read("cfg.json"), "{\"theme\":\"auto\",\"n\":2}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_damaged_state_file_is_kept_aside_not_overwritten() {
+    let h = Home::new();
+    h.dir(".claude");
+    h.put(".claude.json", "{\"theme\":\"dark\"}");
+    std::fs::write(h.state(), "{\"claude\": {\"file\": ").unwrap();
+    h.apply(LIGHT);
+    let mut bad = h.state().into_os_string();
+    bad.push(".bad");
+    assert_eq!(std::fs::read_to_string(bad).unwrap(), "{\"claude\": {\"file\": ");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(h.state()).unwrap().permissions().mode() & 0o777, 0o600, "the new state is the user's only");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_restore_that_fails_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new();
+    h.put(".config/opencode/cli.json", OPENCODE);
+    h.apply(LIGHT);
+    let dir = h.0.join(".config/opencode");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let o = h.apply(Want::Restore);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(of(&o, "opencode").status, "error", "{o:?}");
+    assert_eq!(of(&h.apply(Want::Restore), "opencode").status, "restored");
+    assert_eq!(h.read(".config/opencode/cli.json"), OPENCODE);
+}

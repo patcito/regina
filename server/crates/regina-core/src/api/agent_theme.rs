@@ -7,6 +7,10 @@ use crate::agent_theme::{Env, Scheme, Want, apply};
 use regina_proto::{RpcError, RpcResult};
 use serde_json::{Value, json};
 
+/// One call at a time, waited for here rather than on a blocking thread: many calls at once queue
+/// without holding the blocking pool other requests need.
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `agent.theme {scheme: "light"|"dark"}` or `{restore: true}` → `{agents: [{agent, file, status, value,
 /// live, note}]}`, one entry per agent Regina knows, in a fixed order.
 pub async fn theme(ctx: &Ctx, p: &Value) -> RpcResult {
@@ -18,6 +22,7 @@ pub async fn theme(ctx: &Ctx, p: &Value) -> RpcResult {
     };
     let state = ctx.core.paths.file("agent-theme.json");
     let env = Env::from_process();
+    let _one = ONE.lock().await;
     let agents = tokio::task::spawn_blocking(move || apply(&env, want, &state))
         .await
         .map_err(|_| RpcError::internal("the agents' theme change failed"))?;
