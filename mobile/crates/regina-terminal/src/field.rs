@@ -74,6 +74,25 @@ pub enum Edit {
     Text(String),
     /// Enter (a newline in the field).
     Enter,
+    /// Text the keyboard put in at once that is a paste ([`is_paste`]): its
+    /// clipboard panel, its suggestion strip's clip, the field's own Paste.
+    Paste(String),
+}
+
+/// From this many characters, text one edit adds in one piece is a paste.
+/// Typing adds a character an edit; autocorrect and a swiped word add a word;
+/// Android names neither a paste (Exact's field reports every insertion as
+/// `insertText`), so the size and the line breaks tell it.
+pub const PASTE_MIN_CHARS: usize = 32;
+
+/// Whether text one edit added (not while it composes) is a paste: it holds
+/// a line break or a tab (a person's Enter is its own edit, and a keyboard
+/// never types a tab), or it is longer than any word a keyboard commits.
+/// Typed as keys, a pasted line break pressed Enter and ran each line, and a
+/// bracketed paste never reached the program.
+pub fn is_paste(added: &str) -> bool {
+    // One character is a key, a line break included (Enter).
+    added.chars().nth(1).is_some() && (added.contains(['\n', '\r', '\t']) || added.chars().count() >= PASTE_MIN_CHARS)
 }
 
 /// The field's tracker.
@@ -139,6 +158,9 @@ impl Field {
     /// `isComposing`. Returns the edits to send, in order. The view then
     /// writes [`Field::reset`] back into the field.
     pub fn input(&mut self, value: &str, composing: bool) -> Vec<Edit> {
+        // A held composition (a CJK word) this edit commits is the input
+        // method's text, however long: never a paste.
+        let ends_held = !self.preedit.is_empty();
         self.ime = composing;
         let other = if self.target == A { B } else { A };
         let grown_from = if value.contains(self.target) {
@@ -204,6 +226,10 @@ impl Field {
         let mut out = Vec::new();
         if backspaces > 0 {
             out.push(Edit::Backspace(backspaces));
+        }
+        if !composing && !ends_held && is_paste(&added) {
+            out.push(Edit::Paste(added));
+            return out;
         }
         let mut text = String::new();
         for ch in added.chars() {
@@ -339,7 +365,6 @@ mod tests {
         // A caret moved before the sentinels still types.
         let r = f.reset().unwrap();
         assert_eq!(f.input(&format!("x{r}"), false), vec![Edit::Text("x".into())]);
-        assert_eq!(slow(&mut f, "ls\n", false), vec![Edit::Text("ls".into()), Edit::Enter]);
         assert_eq!(slow(&mut f, "\n", false), vec![Edit::Enter]);
         let r = f.reset().unwrap();
         assert_eq!(f.input(&r, false), vec![], "the view's reset is no edit");
@@ -399,6 +424,7 @@ mod tests {
                         }
                     }
                     Edit::Enter => sent.push('\n'),
+                    Edit::Paste(t) => sent.push_str(&t),
                 }
             }
         };
@@ -561,6 +587,64 @@ mod tests {
         let r = f.reset().unwrap();
         f.input(&format!("{r}abc"), false);
         assert_eq!(f.input(&r, false), vec![Edit::Backspace(3)]);
+    }
+
+    /// The owner: "pasting by pressing the clipboard icon on the Android
+    /// keyboard does not do anything". Gboard's clipboard panel, its
+    /// suggestion strip's clip and the field's own Paste all commit the
+    /// clip into the field in one edit (recorded on the emulator with
+    /// Gboard: the clip arrived whole, as `insertText`). Typed as keys, each
+    /// line break pressed Enter and ran half a command. It is a paste.
+    #[test]
+    fn text_the_keyboard_commits_in_one_piece_with_a_line_break_is_a_paste() {
+        let mut f = Field::new();
+        let mut p = Phone::new(&f);
+        let clip = "Last login: Sat Nov 29 09:12 on ttys002\n\n~/deploys \u{276f} abc";
+        assert_eq!(p.type_text(&mut f, clip, false), vec![Edit::Paste(clip.into())]);
+        // Typing goes on as keys after it, against what the field now holds.
+        assert_eq!(p.type_text(&mut f, "x", false), vec![Edit::Text("x".into())]);
+        // A field whose resets never land holds the clip and more: only what
+        // the next edit adds is sent.
+        p.lands = false;
+        assert_eq!(p.type_text(&mut f, "echo a\necho b", false), vec![Edit::Paste("echo a\necho b".into())]);
+        assert_eq!(p.type_text(&mut f, "y", false), vec![Edit::Text("y".into())]);
+        assert_eq!(p.backspace(&mut f), vec![Edit::Backspace(1)]);
+    }
+
+    /// One line, long enough that no keyboard commits it as a word, is a
+    /// paste too; a word, a corrected word, Enter and a tab key are not.
+    #[test]
+    fn a_long_single_line_is_a_paste_and_a_word_is_not() {
+        let mut f = Field::new();
+        let mut p = Phone::new(&f);
+        let line = "git log --oneline --graph --decorate --all";
+        assert!(line.chars().count() >= PASTE_MIN_CHARS);
+        assert_eq!(p.type_text(&mut f, line, false), vec![Edit::Paste(line.into())]);
+        assert_eq!(p.type_text(&mut f, "hello ", false), vec![Edit::Text("hello ".into())], "a swiped word");
+        assert_eq!(p.type_text(&mut f, "\n", false), vec![Edit::Enter], "Enter alone is a key");
+        assert_eq!(p.type_text(&mut f, "a\tb", false), vec![Edit::Paste("a\tb".into())], "a keyboard types no tab");
+        assert!(!is_paste(""));
+        assert!(!is_paste("\t"));
+        assert!(!is_paste(&"x".repeat(PASTE_MIN_CHARS - 1)));
+        assert!(is_paste(&"x".repeat(PASTE_MIN_CHARS)));
+    }
+
+    /// What composes is the input method's text, never a paste: a live ASCII
+    /// word as it is typed, and a held CJK sentence when it commits, however
+    /// long.
+    #[test]
+    fn a_composition_and_its_commit_are_never_a_paste() {
+        let mut f = Field::new();
+        let z = f.reset().unwrap();
+        let long = "a".repeat(PASTE_MIN_CHARS + 4);
+        assert_eq!(f.input(&format!("{z}{long}"), true), vec![Edit::Text(long.clone())]);
+        let mut f = Field::new();
+        let z = f.reset().unwrap();
+        let sentence = "きょうはいいてんきですね、さんぽにいきましょう。あしたもはれるといいですね";
+        assert!(f.input(&format!("{z}{sentence}"), true).is_empty());
+        let committed = "今日はいい天気ですね、散歩に行きましょう。明日も晴れるといいですね。本当に";
+        assert!(committed.chars().count() >= PASTE_MIN_CHARS);
+        assert_eq!(f.input(&format!("{z}{committed}"), false), vec![Edit::Text(committed.into())]);
     }
 
     /// A new session behind a field that holds the other sentinel follows it.

@@ -204,6 +204,10 @@ pub mod modes {
     /// canvas draws it fitted to its own area, at most at its font size,
     /// instead of telling the terminal a size of its own to reflow to.
     pub const FITTED: u32 = 1 << 12;
+    /// Shift is latched (the accessory bar's sticky Shift).
+    pub const SHIFT: u32 = 1 << 13;
+    /// Shift is locked until pressed again.
+    pub const SHIFT_LOCKED: u32 = 1 << 14;
 }
 
 /// The viewport, ready to draw.

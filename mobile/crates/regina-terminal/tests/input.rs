@@ -256,6 +256,93 @@ fn sticky_ctrl_and_alt_from_the_accessory_bar() {
     }
 }
 
+/// The owner: "in mobile key shortcuts there is no Shift key". The bar's
+/// Shift: a tap latches it for the next key, a second tap locks it, a third
+/// lets it go, and it combines with the bar's Ctrl and Alt and with every key
+/// the bar and the soft keyboard send, encoded as a held Shift would be.
+#[test]
+fn sticky_shift_from_the_accessory_bar_in_legacy_mode() {
+    use regina_frame::frame::modes;
+    let mut s = session(true);
+    let now = Instant::now();
+    s.accessory("shift", now);
+    assert!(s.frame().mode(modes::SHIFT) && !s.frame().mode(modes::SHIFT_LOCKED));
+    s.accessory("tab", now);
+    assert_eq!(out(&mut s), b"\x1b[Z", "Shift+Tab is the back tab");
+    assert!(!s.frame().mode(modes::SHIFT), "one tap is one key");
+    s.accessory("tab", now);
+    assert_eq!(out(&mut s), b"\t");
+    for (name, want) in [("up", &b"\x1b[1;2A"[..]), ("left", b"\x1b[1;2D"), ("home", b"\x1b[1;2H"), ("end", b"\x1b[1;2F"), ("pgup", b"\x1b[5;2~"), ("f5", b"\x1b[15;2~")] {
+        s.accessory("shift", now);
+        s.accessory(name, now);
+        assert_eq!(out(&mut s), want, "Shift+{name}");
+    }
+    // The soft keyboard's next character is the one Shift types.
+    for (typed, want) in [("a", "A"), ("1", "!"), ("/", "?"), ("-", "_"), ("é", "É"), ("A", "A")] {
+        s.accessory("shift", now);
+        s.text(typed, now);
+        assert_eq!(out(&mut s), want.as_bytes(), "Shift then {typed:?}");
+    }
+    // Locked: every key until it is tapped again.
+    s.accessory("shift", now);
+    s.accessory("shift", now);
+    assert!(s.frame().mode(modes::SHIFT_LOCKED));
+    s.text("ls", now);
+    s.accessory("down", now);
+    assert_eq!(out(&mut s), b"LS\x1b[1;2B");
+    s.accessory("shift", now);
+    assert!(!s.frame().mode(modes::SHIFT));
+    s.text("ls", now);
+    assert_eq!(out(&mut s), b"ls");
+    // With the bar's Ctrl and Alt.
+    s.accessory("ctrl", now);
+    s.accessory("shift", now);
+    s.accessory("right", now);
+    assert_eq!(out(&mut s), b"\x1b[1;6C", "Ctrl+Shift+Right");
+    s.accessory("alt", now);
+    s.accessory("shift", now);
+    s.text("b", now);
+    assert_eq!(out(&mut s), b"\x1bB", "Alt+Shift+b is Esc B");
+    s.accessory("ctrl", now);
+    s.accessory("shift", now);
+    s.text("c", now);
+    assert_eq!(out(&mut s), b"\x03", "Ctrl+Shift+C in legacy mode is Ctrl+C");
+    assert_eq!(s.frame().modes & (modes::CTRL | modes::SHIFT), 0, "both let go");
+    // Shift+Enter in legacy mode is what Ghostty itself sends (xterm's
+    // modifyOtherKeys form), so a program can tell it from Enter.
+    s.accessory("shift", now);
+    s.key("Enter", "Enter", 0, KeyAction::Down, now);
+    assert_eq!(out(&mut s), b"\x1b[27;2;13~");
+}
+
+#[test]
+fn sticky_shift_from_the_accessory_bar_in_the_kitty_protocol() {
+    let mut s = session(true);
+    let now = Instant::now();
+    program(&mut s, b"\x1b[>1u");
+    s.accessory("shift", now);
+    s.key("Enter", "Enter", 0, KeyAction::Down, now);
+    assert_eq!(out(&mut s), b"\x1b[13;2u", "Shift+Enter is told apart");
+    s.accessory("shift", now);
+    s.accessory("tab", now);
+    assert_eq!(out(&mut s), b"\x1b[9;2u");
+    s.accessory("ctrl", now);
+    s.accessory("shift", now);
+    s.text("c", now);
+    assert_eq!(out(&mut s), b"\x1b[99;6u", "Ctrl+Shift+C");
+    s.accessory("shift", now);
+    s.text("a", now);
+    assert_eq!(out(&mut s), b"A", "a shifted letter is still text in disambiguate mode");
+    // Every key as an escape code, with the alternate keys: the key, its shifted character and Shift.
+    program(&mut s, b"\x1b[=31u");
+    s.accessory("shift", now);
+    s.text("a", now);
+    assert_eq!(out(&mut s), b"\x1b[97:65;2;65u");
+    s.accessory("shift", now);
+    s.text("/", now);
+    assert_eq!(out(&mut s), b"\x1b[47:63;2;63u");
+}
+
 #[test]
 fn bracketed_paste_wraps_and_cleans_a_paste() {
     let mut s = session(true);

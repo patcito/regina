@@ -139,8 +139,9 @@ pub struct Regina {
     drop_job: Option<DropJob>,
     /// Files a phone's picker chose, read from the app's temporary folder one at a time and sent to the terminal's machine.
     upload_job: Option<UploadJob>,
-    /// A clipboard image being pasted: the terminal whose machine gets it, until the clipboard's answer.
-    clip_job: Option<String>,
+    /// A clipboard being pasted, until the clipboard's answer: the terminal it goes to, and whether its text
+    /// comes first (Paste: text, else its image) or its image (Paste Image: the image, else its text).
+    clip_job: Option<(String, bool)>,
     /// Files downloaded into memory for the share sheet, waiting to be written under `app:/cache/dl`.
     dl_ready: Vec<(String, Vec<u8>)>,
     /// The file being written for the share sheet (a piece at a time).
@@ -1978,6 +1979,8 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         ended: v.ended,
         ctrl: v.ctrl,
         alt: v.alt,
+        shift: v.shift,
+        shift_lock: v.shift_lock,
         predicting: v.predicting,
         preview: v.preview,
         generation: v.generation,
@@ -2568,18 +2571,30 @@ impl Regina {
     /// The clipboard answered a paste of an image: its PNG (a sanitized copy under `app:/tmp/`) is read and sent like a
     /// picked photo; a clipboard with text only is pasted as text.
     fn clipboard_read(&mut self, outcome: &Outcome) -> Result<Answer, DataError> {
-        let key = self.clip_job.take().unwrap_or_default();
+        let (key, text_first) = self.clip_job.take().unwrap_or_default();
         let frame = || terminal::frame(&key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable);
         match modules::clipboard::read_reply(outcome) {
             Ok(items) => {
+                let text = items.iter().find_map(|i| i.text_plain.clone().filter(|t| !t.is_empty()));
+                match text.as_deref() {
+                    Some(text) if text_first => {
+                        if text.len() > regina_terminal::MAX_KEYBOARD_PASTE {
+                            terminal::set_notice("The pasted text was too long and was not sent.");
+                        } else {
+                            _ = terminal::paste(&key, text);
+                        }
+                        return frame();
+                    }
+                    _ => {}
+                }
                 if let Some(path) = items.iter().find_map(|i| i.image_png.clone()) {
                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
                     self.upload_job = Some(UploadJob { key: key.clone(), todo: vec![(format!("paste-{stamp}.png"), path)] });
                     return self.upload_next();
                 }
-                match items.iter().find_map(|i| i.text_plain.clone().filter(|t| !t.is_empty())) {
+                match text {
                     Some(text) => _ = terminal::paste(&key, &text),
-                    None => terminal::set_notice("The clipboard has no image"),
+                    None => terminal::set_notice(if text_first { "The clipboard is empty" } else { "The clipboard has no image" }),
                 }
             }
             Err(e) => terminal::set_notice(&regina_app::transfer::clipboard_refusal(&e.code, &e.message)),
@@ -2628,7 +2643,10 @@ impl Regina {
             return self.upload_next();
         }
         if source == "terminalClipImage" {
-            self.clip_job = Some(key);
+            // `text`: the Paste of a host whose clipboard is Exact's (a phone, Windows, macOS): the data crate reads
+            // none there, and Paste did nothing (the long-press menu's Paste on Android).
+            let text_first = args.get(1).and_then(Value::as_str) == Some("text");
+            self.clip_job = Some((key, text_first));
             return Ok(Answer::Later(modules::clipboard::read()));
         }
         if source == "terminalDrop" {

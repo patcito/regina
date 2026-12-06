@@ -284,6 +284,30 @@ pub fn key_for_char(c: char) -> Option<(i32, bool)> {
     Some((key_for_code(&code)?, shift))
 }
 
+/// What `c` types with Shift held on a US layout (`a` → `A`, `1` → `!`,
+/// `/` → `?`): the bar's latched Shift on a character the soft keyboard
+/// typed. A character already shifted, or one with no key, stays itself
+/// (a letter of another script takes its own uppercase).
+pub fn shifted(c: char) -> char {
+    match key_for_char(c) {
+        Some((_, true)) => c,
+        Some((key, false)) => {
+            if c.is_ascii_lowercase() {
+                return c.to_ascii_uppercase();
+            }
+            // The other character on the same key, the one typed with Shift.
+            (' '..='~').find(|&o| key_for_char(o) == Some((key, true))).unwrap_or(c)
+        }
+        None => {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        }
+    }
+}
+
 /// The character a key types without Shift on a US layout (the Kitty
 /// protocol's "unshifted" code point), 0 for none.
 pub fn unshifted(key: i32) -> u32 {
@@ -355,25 +379,30 @@ impl Latch {
     }
 }
 
-/// The accessory bar's sticky Ctrl and Alt.
+/// The accessory bar's sticky Ctrl, Alt and Shift.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sticky {
     /// Ctrl.
     pub ctrl: Latch,
     /// Alt.
     pub alt: Latch,
+    /// Shift.
+    pub shift: Latch,
 }
 
 impl Sticky {
     /// The modifier bits the next key gets.
     pub fn mods(self) -> u16 {
-        (if self.ctrl.held() { mods::CTRL } else { 0 }) | (if self.alt.held() { mods::ALT } else { 0 })
+        (if self.ctrl.held() { mods::CTRL } else { 0 })
+            | (if self.alt.held() { mods::ALT } else { 0 })
+            | (if self.shift.held() { mods::SHIFT } else { 0 })
     }
 
     /// After a key used them: a one-shot latch lets go.
     pub fn used(&mut self) {
         self.ctrl = self.ctrl.used();
         self.alt = self.alt.used();
+        self.shift = self.shift.used();
     }
 }
 
@@ -389,6 +418,9 @@ pub enum Accessory {
     Ctrl,
     /// The sticky Alt.
     Alt,
+    /// The sticky Shift: one tap for the next key, a second to lock it, a
+    /// third lets it go.
+    Shift,
     /// Paste the clipboard.
     Paste,
 }
@@ -397,6 +429,7 @@ pub enum Accessory {
 pub const BAR: &[(&str, Accessory)] = &[
     ("esc", Accessory::Key("Escape")),
     ("tab", Accessory::Key("Tab")),
+    ("shift", Accessory::Shift),
     ("ctrl", Accessory::Ctrl),
     ("alt", Accessory::Alt),
     ("left", Accessory::Key("ArrowLeft")),
@@ -536,6 +569,37 @@ mod tests {
         assert_eq!(s, Sticky::default());
     }
 
+    /// The owner: "in mobile key shortcuts there is no Shift key". The bar's
+    /// Shift latches as Ctrl and Alt do: once, locked, off, and it combines.
+    #[test]
+    fn sticky_shift_latches_locks_and_combines() {
+        let mut s = Sticky::default();
+        s.shift = s.shift.tap();
+        assert_eq!(s.mods(), mods::SHIFT);
+        s.used();
+        assert_eq!(s.mods(), 0, "one tap is one key");
+        s.shift = s.shift.tap().tap();
+        s.ctrl = s.ctrl.tap();
+        assert_eq!(s.mods(), mods::SHIFT | mods::CTRL);
+        s.used();
+        assert_eq!(s.mods(), mods::SHIFT, "a locked Shift stays, a latched Ctrl goes");
+        s.shift = s.shift.tap();
+        assert_eq!(s, Sticky::default(), "a third tap lets it go");
+        assert_eq!(accessory("shift"), Some(Accessory::Shift));
+    }
+
+    #[test]
+    fn shift_types_the_other_character_of_a_key() {
+        for (plain, shifted_) in [('a', 'A'), ('z', 'Z'), ('1', '!'), ('2', '@'), ('0', ')'), ('-', '_'), ('=', '+'), ('[', '{'), ('\\', '|'), (';', ':'), ('\'', '"'), (',', '<'), ('.', '>'), ('/', '?'), ('`', '~')] {
+            assert_eq!(shifted(plain), shifted_, "{plain}");
+            assert_eq!(shifted(shifted_), shifted_, "{shifted_} is already shifted");
+        }
+        assert_eq!(shifted(' '), ' ');
+        assert_eq!(shifted('é'), 'É', "another script's letter takes its own uppercase");
+        assert_eq!(shifted('ß'), 'ß', "no one-character uppercase: as it is");
+        assert_eq!(shifted('日'), '日');
+    }
+
     #[test]
     fn the_accessory_bar_names_every_key_once() {
         let mut names: Vec<&str> = BAR.iter().chain(MORE).map(|(n, _)| *n).collect();
@@ -552,7 +616,7 @@ mod tests {
         assert_eq!(accessory("paste"), Some(Accessory::Paste));
         assert_eq!(accessory("nope"), None);
         // mobile/DESIGN.md: Esc, Tab, Ctrl, the four arrows, then a `+` for more.
-        for need in ["esc", "tab", "ctrl", "left", "up", "down", "right"] {
+        for need in ["esc", "tab", "shift", "ctrl", "left", "up", "down", "right"] {
             assert!(BAR.iter().any(|(n, _)| *n == need), "{need}");
         }
     }

@@ -733,7 +733,7 @@ fn navPage(p: string): string = p == "licenses" ? "about" : p == "logs" ? "devel
 // The routes a desktop window leaves with Escape: a dialog or a settings page. (The palette, the overview and a terminal hear Escape themselves.)
 fn isDialogRoute(n: string): bool = isSettingsRoute(n) or n == "connect" or n == "manual" or n == "pair" or n == "keys" or n == "switcher"
 fn appearanceLabel(a: string): string = a == "light" ? "Light" : a == "dark" ? "Dark" : "Auto"
-fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
+fn keyLabel(k: string): string = k == "esc" ? "Esc" : k == "tab" ? "Tab" : k == "shift" ? "Shift" : k == "ctrl" ? "Ctrl" : k == "alt" ? "Alt" : k == "left" ? "Left" : k == "right" ? "Right" : k == "up" ? "Up" : k == "down" ? "Down" : k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k == "home" ? "Home" : k == "end" ? "End" : k == "pgup" ? "PgUp" : k == "pgdn" ? "PgDn" : k
 fn keySymbol(k: string): string = k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : k == "down" ? "symbol:icon.key-down" : ""
 // The accessory bar's names for regina-terminal's keys (regina-terminal/src/keys.rs `BAR`, `MORE`).
 fn accName(k: string): string = k == "pipe" ? "|" : k == "tilde" ? "~" : k == "slash" ? "/" : k == "dash" ? "-" : k
@@ -821,10 +821,12 @@ component Regina
   state bellHaptic = true persist
   state echoPrediction = true persist
   state predictionUnderline = false persist
-  state accessoryKeys: string[] = ["esc", "tab", "ctrl", "left", "up", "down", "right"] persist
+  state accessoryKeys: string[] = ["esc", "tab", "shift", "ctrl", "left", "up", "down", "right"] persist
   // The terminals shown, newest first (at most 200): a space opens on the tab it showed last (spaceOpenKey).
   state recentTerms: string[] = [] persist
   state ctrlSticky = true persist
+  // The bar's Shift came after these keys were saved: it is put into a saved bar once, before Ctrl (seedShift).
+  state shiftSeeded = false persist
   state optionAsAlt = true persist
   state keyHaptics = true persist
   state haptics = true persist
@@ -908,6 +910,7 @@ component Regina
   // ---- screen state ----
   state now = 0
   state pasteImageWant = 0
+  state pasteTextWant = 0
   state query = ""
   state searching = false
   state statusFilter: string[] = []
@@ -1075,7 +1078,7 @@ component Regina
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
   resource term = terminal(termKey, now, demoMode, themeNow, settledTabs, themeScopes, themeBgs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
-  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", notice="", mouse=false) transient
+  resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, shift=false, shiftLock=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", notice="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
   // the keyboard also comes from `tframe`, which a keystroke refreshes at once.
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
@@ -1257,6 +1260,11 @@ component Regina
   derive tf = tframe.frame != "" ? tframe : (match termSent { case some(r) => r, case none => tframe })
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
   derive altOn = tframe.frame != "" ? tframe.alt : match termSent { case some(r) => r.alt, case none => false }
+  // The bar's Shift: latched for the next key (one tap), locked until tapped again (a second tap).
+  derive shiftOn = tframe.frame != "" ? tframe.shift : match termSent { case some(r) => r.shift, case none => false }
+  derive shiftLocked = tframe.frame != "" ? tframe.shiftLock : match termSent { case some(r) => r.shiftLock, case none => false }
+  // A modifier key of the bar that is latched now (Ctrl, Alt, Shift).
+  derive latchedKeys = [ctrlOn ? "ctrl" : "", altOn ? "alt" : "", shiftOn ? "shift" : ""].filter(k => k != "")
   // How many settings routes are open on top (a page, a sub-page and a host: up to three).
   derive wideSettings = pageW == 0 or pageW >= 560
   derive settingsDepth = stack(nav).length - stack(nav).filter(e => not isSettingsRoute(e.name)).length
@@ -1356,6 +1364,14 @@ component Regina
     every(1000, tick)
   task first mount
     after(1, tick)
+  // A bar saved before Shift existed gets it once, before Ctrl (or at its end); removed later, it stays removed.
+  task seedShift when not shiftSeeded key="shift"
+    after(1, seedShiftNow)
+  action seedShiftNow
+    if not accessoryKeys.includes("shift")
+      let at = accessoryKeys.indexOf("ctrl")
+      accessoryKeys = at < 0 ? accessoryKeys.concat(["shift"]) : accessoryKeys.slice(0, at).concat(["shift"]).concat(accessoryKeys.slice(at))
+    shiftSeeded = true
   action tick
     now = time.epochAtZero + performanceNow()
 
@@ -1770,7 +1786,7 @@ component Regina
     else if name == "terminal.copy" and termKey != ""
       copySelection()
     else if name == "terminal.paste" and termKey != ""
-      send termSent = terminalMessage(termKey, "paste")
+      pasteClipboard()
     else if name == "terminal.paste_image" and termKey != ""
       send termSent = terminalMessage(termKey, "paste-image")
     else if name == "terminal.download" and termKey != ""
@@ -3073,8 +3089,20 @@ component Regina
   action copyContextLink
     send termSent = terminalMessage(termKey, "copy-link")
     toast = "Copied"
+  // Paste (the terminal's menu, a long press's on a phone, keys.json's terminal.paste). Linux has no Exact clipboard:
+  // the data crate reads it there. Elsewhere Exact's clipboard is read, its text first (else its image): the data
+  // crate reads none on a phone, and the long-press menu's Paste did nothing on Android. As for Paste Image, the
+  // read waits for the menu to close (Android reads the clipboard only while the window has focus).
   action pasteClipboard
-    send termSent = terminalMessage(termKey, "paste")
+    if page.platform == "linux"
+      send termSent = terminalMessage(termKey, "paste")
+    else
+      pasteTextWant = pasteTextWant + 1
+  task pasteTextLater when pasteTextWant > 0 key=pasteTextWant
+    after(350, pasteTextNow)
+  action pasteTextNow
+    if termKey != ""
+      send termSent = terminalClipImage(termKey, "text")
   action afterPaneMsg
     let link = match paneSent { case some(r) => r.open, case none => "" }
     if link != ""
@@ -3260,7 +3288,7 @@ component Regina
   action moveKey(k: string, d: number)
     accessoryKeys = moved(accessoryKeys, k, d)
   action resetKeys
-    accessoryKeys = ["esc", "tab", "ctrl", "left", "up", "down", "right"]
+    accessoryKeys = ["esc", "tab", "shift", "ctrl", "left", "up", "down", "right"]
   action setCtrlSticky(on: bool)
     ctrlSticky = on
   action setOptionAsAlt(on: bool)
@@ -3946,8 +3974,9 @@ component Regina
                           button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
                             image keySymbol(k) color=ui.fg
                         else
-                          button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
-                            text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : ui.fg) font="-exact-footnote" font-weight=600
+                          // A latched modifier is filled; Shift locked (a second tap) is also underlined and says so.
+                          button press=key(k) retainFocus=true aria-label=(k == "shift" and shiftLocked ? "Shift (Locked)" : keyLabel(k)) aria-pressed=latchedKeys.includes(k) appearance="none" padding="6px 10px" border-radius=12 background-color=(latchedKeys.includes(k) ? "AccentColor" : "transparent") testId=`key-${k}`
+                            text keyLabel(k) color=(latchedKeys.includes(k) ? "ink.on-tile" : ui.fg) font="-exact-footnote" font-weight=600 text-decoration=(k == "shift" and shiftLocked ? "underline" : "none")
                       button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
                         image "symbol:add" color=ui.fg
             if desktop and previewKey != "" and previewKey == hoverKey and tabPic.tiles.length > 0
@@ -4680,7 +4709,7 @@ component Regina
                 section
                   header
                     text "Accessory Bar"
-                  for k in ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash"] key=k
+                  for k in ["esc", "tab", "shift", "ctrl", "alt", "left", "up", "down", "right", "home", "end", "pgup", "pgdn", "pipe", "tilde", "slash", "dash"] key=k
                     row
                       text keyLabel(k) flex=1
                       if accessoryKeys.includes(k)

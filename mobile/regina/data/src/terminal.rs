@@ -548,6 +548,10 @@ pub struct View {
     pub ctrl: bool,
     /// Alt.
     pub alt: bool,
+    /// The bar's Shift is latched, and whether it is locked (a second tap).
+    pub shift: bool,
+    /// Shift is locked until tapped again.
+    pub shift_lock: bool,
     /// Echo prediction is drawing keys ahead.
     pub predicting: bool,
     /// The local preview, not a host's terminal.
@@ -620,6 +624,10 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     }
     entry.session.tick(now);
     let s = &mut entry.session;
+    // What the session wants said (a paste refused as too long, input lost offline): the view's toast.
+    if let Some(n) = s.take_notice() {
+        set_notice(&n);
+    }
     let fs = s.find_state();
     let copy_pending = std::mem::take(&mut entry.pending_copy).unwrap_or_default();
     let frame = s.frame();
@@ -635,6 +643,8 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         },
         ctrl: frame.mode(modes::CTRL),
         alt: frame.mode(modes::ALT),
+        shift: frame.mode(modes::SHIFT),
+        shift_lock: frame.mode(modes::SHIFT_LOCKED),
         predicting: frame.mode(modes::PREDICTING),
         preview: matches!(entry.conn, Conn::Preview),
         generation: s.generation() as f64,

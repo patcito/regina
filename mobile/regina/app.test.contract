@@ -325,6 +325,84 @@ test "a terminal opens from its row, takes typing and keys, and closes"
   clock data
   expect tree missing "row-demoair~2"
 
+// The owner: "in mobile key shortcuts there is no Shift key". The bar's Shift: one tap for the next key, a second
+// locks it until a third; it shifts the next letter the keyboard types.
+test "the keys bar has a Shift that latches for one key, locks on a second tap and lets go on the third"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "key-shift"
+  expect state shiftOn == false
+  tap "key-shift"
+  clock data
+  expect state shiftOn == true
+  expect state shiftLocked == false
+  type "terminal-input" "echo hi" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-3" == "zsh: command not found: Echo"
+  expect state shiftOn == false
+  tap "key-shift"
+  clock data
+  tap "key-shift"
+  clock data
+  expect state shiftOn == true
+  expect state shiftLocked == true
+  tap "key-shift"
+  clock data
+  expect state shiftOn == false
+  expect state shiftLocked == false
+
+// The owner: "on mobile pasting by pressing the clipboard icon on the Android keyboard does not do anything". Gboard
+// puts the clip into the field in one edit; typed as keys, a line break ran half a command and a control character
+// in it reached the program raw. It is pasted as Paste does: Ctrl+C in a clip is a space, not an interrupt.
+test "text the keyboard puts in the field at once is pasted, line breaks and all"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "echo one\u{3}two\necho three" append
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-3" == "one two"
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-5" == "three"
+
+// A bar saved before Shift existed gets it once, before Ctrl; one the person took it out of stays without it.
+test "a keys bar saved before Shift existed gets Shift once"
+  stored layout "phone"
+  stored accessoryKeys ["esc", "tab", "ctrl", "up"]
+  clock +1000
+  clock data
+  expect state accessoryKeys == ["esc", "tab", "shift", "ctrl", "up"]
+  expect state shiftSeeded == true
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  expect tree has "key-on-shift"
+  tap "key-on-shift"
+  reload
+  clock +1000
+  expect state accessoryKeys == ["esc", "tab", "ctrl", "up"]
+
 test "the desktop layout pairs by a pasted link and a terminal there has no keys bar"
   // The Linux host this runs on is a desktop window: "auto" is the desktop layout.
   expect state desktop == true
@@ -496,7 +574,7 @@ test "interface, theme, terminal and keyboard settings are kept"
   expect state cursorShape == "bar"
   expect state scrollback == 100000
   expect state echoPrediction == false
-  expect state accessoryKeys == ["tab", "esc", "ctrl", "left", "up", "down", "right", "alt"]
+  expect state accessoryKeys == ["tab", "esc", "shift", "ctrl", "left", "up", "down", "right", "alt"]
 
 test "paired hosts are kept across launches and managed in settings"
   stored demoMode true
