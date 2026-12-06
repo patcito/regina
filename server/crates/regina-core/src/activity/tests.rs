@@ -363,21 +363,21 @@ fn recorded_codex() {
 fn a_turn_nobody_typed_for_is_marked_unasked() {
     let mut a = Activity::default();
     // A new terminal: its first turn is the person's.
-    let mut untouched = false;
-    assert!(!on_turn_end(&mut a, &mut untouched, 1, "done"));
+    let (mut untouched, mut busy) = (false, false);
+    assert!(!on_turn_end(&mut a, &mut untouched, &mut busy, 1, "done"));
     assert_eq!(a.unasked_turn, 0);
     // Then the agent wakes on its own (a monitor) and finishes again: marked, not told.
-    assert!(on_turn_end(&mut a, &mut untouched, 2, "done"));
+    assert!(on_turn_end(&mut a, &mut untouched, &mut busy, 2, "done"));
     assert_eq!(a.unasked_turn, 2);
-    assert!(on_turn_end(&mut a, &mut untouched, 3, "error"));
+    assert!(on_turn_end(&mut a, &mut untouched, &mut busy, 3, "error"));
     assert_eq!(a.unasked_turn, 3);
     // A person types (then leaves for minutes, a long turn, a pause on a permission prompt in
     // between): the finish is theirs.
     untouched = false;
-    assert!(!on_turn_end(&mut a, &mut untouched, 4, "blocked"));
+    assert!(!on_turn_end(&mut a, &mut untouched, &mut busy, 4, "blocked"));
     assert!(!untouched, "a pause is not a finish");
-    assert!(!on_turn_end(&mut a, &mut untouched, 5, "idle"));
-    assert!(!on_turn_end(&mut a, &mut untouched, 6, "done"));
+    assert!(!on_turn_end(&mut a, &mut untouched, &mut busy, 5, "idle"));
+    assert!(!on_turn_end(&mut a, &mut untouched, &mut busy, 6, "done"));
     assert_eq!(a.unasked_turn, 3, "turn 6 was asked for");
     assert!(untouched, "the next turn needs new typing");
     assert_eq!(a.api()["unasked_turn"], 3);

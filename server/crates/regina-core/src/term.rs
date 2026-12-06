@@ -258,7 +258,7 @@ impl Term {
                     if signals {
                         // Nobody typed since the last finish: the program started this turn on its own.
                         let rec = &mut st.rec;
-                        activity |= crate::activity::on_turn_end(&mut rec.activity, &mut rec.untouched, rec.turn, &word);
+                        activity |= crate::activity::on_turn_end(&mut rec.activity, &mut rec.untouched, &mut rec.typed_busy, rec.turn, &word);
                     }
                     events.push(("turn", json!({"turn": st.rec.turn, "state": word})));
                 }
@@ -414,7 +414,7 @@ impl Term {
             self.claim_size(&mut st, v);
             // A person typed: the turn this starts (or the one running) is theirs, its finish is told.
             if crate::activity::typed(bytes) {
-                st.rec.untouched = false;
+                st.rec.touch();
             }
         }
         if st.typing {

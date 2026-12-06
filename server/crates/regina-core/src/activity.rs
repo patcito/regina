@@ -650,12 +650,21 @@ pub struct Push {
 /// finish) is of a turn the program started on its own (a monitor's wake, a
 /// timer): it is marked in `unasked_turn`, and `untouched` is set again for
 /// the next turn. Returns whether `a` changed.
-pub fn on_turn_end(a: &mut Activity, untouched: &mut bool, turn: u64, word: &str) -> bool {
-    if !matches!(word, "done" | "error") || !std::mem::replace(untouched, true) {
+pub fn on_turn_end(a: &mut Activity, untouched: &mut bool, typed_busy: &mut bool, turn: u64, word: &str) -> bool {
+    if !matches!(word, "done" | "error") || !finish(untouched, typed_busy) {
         return false;
     }
     a.unasked_turn = turn;
     true
+}
+
+/// A finish: whether nobody typed since the previous one (the turn was the
+/// program's own). Input typed while the turn ran (`typed_busy`) may be
+/// queued behind it and start the next turn (a prompt sent while the agent
+/// was busy, an Enter that raced the finish), so the next finish is the
+/// person's as well; otherwise it needs new typing.
+pub fn finish(untouched: &mut bool, typed_busy: &mut bool) -> bool {
+    std::mem::replace(untouched, !std::mem::take(typed_busy))
 }
 
 /// Whether input a person's viewer sent is typing: anything but focus

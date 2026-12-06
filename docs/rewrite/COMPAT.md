@@ -1055,8 +1055,9 @@ program gets two answers). Answers:
   `agent_signals = false` turns it off. Matrix and hooks:
   `docs/agent-notify.md`. SHOULD. Additive since: `activity.unasked_turn` (the
   last turn that finished with nobody typing into the terminal since the
-  finish before: viewer keys, `terminal.send` and `terminal.keys` count;
-  focus and mouse reports do not) and `notice.unasked` (the same for a
+  finish before: viewer keys, `terminal.send` and `terminal.keys` count,
+  and input while a turn runs counts for the next turn too; focus and mouse
+  reports and notes between agents do not) and `notice.unasked` (the same for a
   hook's `done` where no status is reported). A client does not tell such a
   finish; absent means asked. MAY.
 

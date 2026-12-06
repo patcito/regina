@@ -185,6 +185,14 @@ restart does not lose it):
   and `terminal.keys` (`rgn send`, the app's task for a new agent). Focus
   reports (clicking a notification), mouse reports, the terminal's own
   answers to queries and notes between agents do not.
+- **Typed while a turn runs** (the agent was busy, perhaps with a wake of its
+  own): what was typed may be queued behind that turn and start the next one,
+  so both finishes are told. "Runs" is the status `working`, or, without a
+  status, between a hook's `working` (Claude Code's `UserPromptSubmit`) and
+  its finish.
+- **Not typing**: a timer or a loop inside the agent (Claude Code's `/loop`,
+  a monitor's wake), a resumed agent (`scripts/agent-resume`) carrying on by
+  itself. Only the turn the person typed is told.
 - **A new terminal** counts as asked: its first turn is the person's.
 - **A finish** is the status leaving `working` on `done` or `error` (or a
   hook's `--event done` where no status is reported). A pause on `blocked`

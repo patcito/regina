@@ -165,14 +165,19 @@ pub async fn send(ctx: &Ctx, p: &Value) -> RpcResult {
         return Err(RpcError::new("blocked", format!("{} is blocked: it waits for a person", t.addr)).hint("answer it, or send with --force"));
     }
     gate(Some(ctx), &ctx.core, &t).await?;
-    let text = match sender_tag(ctx, p, &t) {
+    let from = sender_tag(ctx, p, &t);
+    let note = from.is_some();
+    let text = match from {
         Some(from) => format!("<regina from=\"{from}\">{text}</regina>"),
         None => text.to_string(),
     };
     let turn0 = {
         // Asked for by name (a person's `rgn send`, the app's task): the turn it starts is told.
+        // A note from another agent is not a person asking.
         let mut st = t.lock();
-        st.rec.untouched = false;
+        if !note {
+            st.rec.touch();
+        }
         st.rec.turn
     };
     deliver(&t, &text).await?;
@@ -191,7 +196,7 @@ pub async fn keys(ctx: &Ctx, p: &Value) -> RpcResult {
         steps.push((key_bytes(&t, k)?, Duration::from_millis(30)));
     }
     gate(Some(ctx), &ctx.core, &t).await?;
-    t.lock().rec.untouched = false;
+    t.lock().rec.touch();
     type_steps(&t, steps).await?;
     let st = t.lock();
     Ok(json!({"status": st.rec.status_word(), "turn": st.rec.turn}))
@@ -343,8 +348,17 @@ pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
         }
         let st = &mut *st;
         // A hook's finish stands for the turn only where no status reports it (OSC 7501 does).
-        if push.event == "done" && !st.rec.reported {
-            push.unasked = std::mem::replace(&mut st.rec.untouched, true);
+        if !st.rec.reported {
+            match push.event.as_str() {
+                "working" => st.rec.hook_busy = true,
+                "done" => {
+                    st.rec.hook_busy = false;
+                    let rec = &mut st.rec;
+                    push.unasked = crate::activity::finish(&mut rec.untouched, &mut rec.typed_busy);
+                }
+                "error" => st.rec.hook_busy = false,
+                _ => {}
+            }
         }
         let changed = crate::activity::on_push(&mut st.rec.activity, &mut st.tracker, &push, crate::store::now_ms());
         (changed, st.rec.activity.api())

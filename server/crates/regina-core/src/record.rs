@@ -117,6 +117,14 @@ pub struct Record {
     /// False for a new terminal (its first turn is the person's). Not in the API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untouched: bool,
+    /// Someone typed while a turn ran: what they typed may be queued behind
+    /// it and start the next turn, so the finish after this one is theirs too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed_busy: bool,
+    /// A hook said a turn started (`working`, Claude Code's UserPromptSubmit)
+    /// and no finish came yet: the busy state of a program without a status.
+    #[serde(skip)]
+    pub hook_busy: bool,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -235,6 +243,15 @@ impl Record {
     /// The status word (`working`, ...), or None.
     pub fn status_word(&self) -> Option<&str> {
         self.status.as_ref().map(|s| s.state.as_str())
+    }
+
+    /// A person typed into it (or asked it by name): the next finish is theirs.
+    /// While a turn runs, also the one after (see `typed_busy`).
+    pub fn touch(&mut self) {
+        self.untouched = false;
+        if self.status_word() == Some("working") || (!self.reported && self.hook_busy) {
+            self.typed_busy = true;
+        }
     }
 
     /// The `exit` facts of `finished` events and CLOSE reasons.
@@ -379,5 +396,45 @@ mod tests {
         apply_status(&mut rec, &rep("clear", "a"), 4);
         assert!(rec.records.is_empty());
         assert_eq!(rec.status.as_ref().unwrap().osc(""), b"\x1b]7501;state=idle:title=aGk=\x1b\\");
+    }
+
+    /// A person types while the agent runs a turn of its own (a monitor's wake): what they typed
+    /// is queued and starts the next turn. Both finishes are told, then the agent's own again not.
+    #[test]
+    fn typing_during_a_turn_asks_for_the_next_one_too() {
+        let mut rec = Record { state: "live".into(), untouched: true, ..Default::default() };
+        let rep = |state: &'static str| regina_vt::StatusReport {
+            state,
+            kind: None,
+            progress: None,
+            id: String::new(),
+            app: String::new(),
+            title: String::new(),
+            message: String::new(),
+        };
+        let mut a = crate::activity::Activity::default();
+        let mut end = |rec: &mut Record, word: &'static str| {
+            let c = apply_status(rec, &rep(word), 1);
+            let word = c.turn_ended.unwrap();
+            crate::activity::on_turn_end(&mut a, &mut rec.untouched, &mut rec.typed_busy, rec.turn, &word)
+        };
+        apply_status(&mut rec, &rep("working"), 1);
+        rec.touch(); // the prompt, typed while the wake runs
+        assert!(!end(&mut rec, "done"), "the running turn: typed for");
+        apply_status(&mut rec, &rep("working"), 1);
+        assert!(!end(&mut rec, "done"), "the queued prompt's turn is the person's");
+        apply_status(&mut rec, &rep("working"), 1);
+        assert!(end(&mut rec, "done"), "then a wake of its own again");
+        // Typed while idle (or answering a question while blocked): only the next finish.
+        rec.touch();
+        assert!(!rec.typed_busy);
+        apply_status(&mut rec, &rep("working"), 1);
+        assert!(!end(&mut rec, "done"));
+        apply_status(&mut rec, &rep("working"), 1);
+        assert!(end(&mut rec, "done"));
+        // Without a status, a hook's `working` (UserPromptSubmit) marks the turn as running.
+        let mut hook = Record { state: "live".into(), untouched: true, hook_busy: true, ..Default::default() };
+        hook.touch();
+        assert!(hook.typed_busy && !hook.untouched);
     }
 }
