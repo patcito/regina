@@ -3059,6 +3059,73 @@ test "Go to... names each tab as the sidebar does, finds it by what it is doing,
   clock data
   expect text "sc-key-tab.select:2-global|ctrl-2" == "Ctrl+2"
 
+// A key without Ctrl, Alt or Cmd that keys.json gives tab.select (here a plain letter) stays the search field's:
+// typing it in Go to... does not pick a row and close the dialog.
+test "Go to... keeps a plain key keys.json gives tab.select for its search field"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  tap "sc-tab.select:2"
+  clock settle
+  type "sc-capture" key "x"
+  clock settle
+  clock data
+  // The editor asks first: a plain key types into the terminal too.
+  tap "sc-anyway"
+  clock settle
+  clock data
+  tap "sc-save"
+  clock settle
+  clock data
+  expect tree has "sc-key-tab.select:2-global|x"
+  clock +1000
+  clock data
+  back
+  clock settle
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  type "terminal-input" key "Control+k"
+  clock settle
+  clock data
+  expect state switcherOpen == true
+  type "switcher-input" key "x"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == true
+  expect state termKey == "demostudio~1"
+  type "switcher-input" key "Escape"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  tap "sc-tab.select:2"
+  clock settle
+  tap "sc-reset"
+  clock settle
+  clock data
+  expect text "sc-key-tab.select:2-global|ctrl-2" == "Ctrl+2"
+
 // ---- the phone's parity with the desktop: the agents by status, Go to..., a tab's status, find ----
 test "the phone Home shows the agents by status: a blocked one with what it waits for and its prompt, a working one with its activity"
   stored layout "phone"
