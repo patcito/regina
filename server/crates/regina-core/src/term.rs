@@ -218,6 +218,8 @@ impl Term {
         // When a gate held an event back: send the newest after this long.
         let mut later: Option<Duration> = None;
         let mut resumed = false;
+        // Shell command marks changed the record (saved, waiters woken by the bump).
+        let mut commands = false;
         {
             let mut st = self.lock();
             let st = &mut *st;
@@ -283,8 +285,22 @@ impl Term {
                     }
                 }
             }
-            if !fed.agent.is_empty() {
-                for body in &fed.agent {
+            for body in &fed.agent {
+                if let Some(rest) = body.strip_prefix(regina_vt::scan::SHELL_MARKS) {
+                    match st.rec.commands.on_mark(rest, now) {
+                        crate::commands::Change::None => {}
+                        crate::commands::Change::Marks => commands = true,
+                        crate::commands::Change::Started(c) => {
+                            commands = true;
+                            events.push(("command", json!({"state": "started", "command": c.api()})));
+                        }
+                        crate::commands::Change::Finished(c) => {
+                            commands = true;
+                            events.push(("command", json!({"state": "finished", "command": c.api()})));
+                        }
+                    }
+                }
+                if signals {
                     let state = st.rec.status.as_ref().map(|s| s.state.as_str());
                     activity |= crate::activity::on_osc(&mut st.rec.activity, &mut st.tracker, body, state, now);
                 }
@@ -328,7 +344,7 @@ impl Term {
                 }
             }
         }
-        let persist = !events.is_empty() || later.is_some() || resumed;
+        let persist = !events.is_empty() || later.is_some() || resumed || commands;
         for (ty, d) in events {
             self.emit(ty, d);
         }

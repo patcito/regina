@@ -124,11 +124,30 @@ pub fn wait_line(w: &Value) -> String {
             _ => format!("{t} ended (turn {turn})"),
         },
         "status" => format!("{t} is {} (turn {turn})", w["status"].as_str().unwrap_or("idle")),
+        "command" => {
+            let n = &w["command"];
+            let secs = w["duration_ms"].as_u64().map(|ms| format!(", {:.1} s", ms as f64 / 1000.0)).unwrap_or_default();
+            match w["exit_code"].as_i64() {
+                Some(c) if w["end"] == "not_run" => format!("{t}#{n} did not run: the shell gave the prompt back without starting it (exit {c})"),
+                Some(c) => format!("{t}#{n} ended (exit {c}{secs})"),
+                None => format!("{t}#{n} ended, no exit code (the prompt came back{secs})"),
+            }
+        }
         "output" => format!("{t} printed what you waited for (turn {turn})"),
         "message" => format!("a message for you from {}", w["from"].as_str().unwrap_or("someone")),
         "timeout" => format!("{t} still {} at the timeout: wait again or read it", w["status"].as_str().unwrap_or("running")),
         "not_started" => format!("{t} has not started its work yet"),
         r => format!("{t}: {r}"),
+    }
+}
+
+/// `rgn wait --exit-code`: a command's own code (`$?`), else what a waiting
+/// `run` would exit with (C2): the program's code, 128+n for a signal, 124 at
+/// the timeout; 1 when it ended with no code known.
+pub fn wait_exit_code(w: &Value) -> i32 {
+    match w["reason"].as_str().unwrap_or("") {
+        "command" => w["exit_code"].as_i64().map_or(1, |c| c.clamp(0, 255) as i32),
+        _ => run_end(w).1,
     }
 }
 
@@ -218,6 +237,24 @@ mod tests {
         assert_eq!(run_end(&w("timeout", Value::Null, Value::Null)).1, 124);
         assert_eq!(run_end(&w("status", Value::Null, Value::Null)).1, 0);
         assert_eq!(wait_line(&w("exit", json!(5), Value::Null)), "t1 exited (exit 5, turn 0)");
+    }
+
+    #[test]
+    fn command_wait_exit_codes() {
+        let c = |code: Value| json!({"terminal":"t1","reason":"command","command":3,"exit_code":code,"duration_ms":1500,"turn":0});
+        assert_eq!(wait_exit_code(&c(json!(0))), 0);
+        assert_eq!(wait_exit_code(&c(json!(2))), 2);
+        assert_eq!(wait_exit_code(&c(json!(143))), 143);
+        assert_eq!(wait_exit_code(&c(Value::Null)), 1);
+        assert_eq!(wait_line(&c(json!(2))), "t1#3 ended (exit 2, 1.5 s)");
+        let mut nr = c(json!(2));
+        nr["end"] = json!("not_run");
+        assert_eq!(wait_line(&nr), "t1#3 did not run: the shell gave the prompt back without starting it (exit 2)");
+        assert_eq!(wait_exit_code(&nr), 2);
+        // The shell ended first: its own code; a timeout: 124.
+        let w = |reason: &str, code: Value| json!({"terminal":"t1","reason":reason,"exit_code":code,"signal":null,"turn":0});
+        assert_eq!(wait_exit_code(&w("exit", json!(3))), 3);
+        assert_eq!(wait_exit_code(&w("timeout", Value::Null)), 124);
     }
 
     #[test]

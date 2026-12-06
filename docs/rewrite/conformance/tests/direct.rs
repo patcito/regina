@@ -220,6 +220,11 @@ async fn d8_named_and_read_only_keys() {
         let e = r.call_raw(m, params).await;
         assert_eq!(e["error"]["data"]["kind"], "forbidden", "{m}: {e}");
     }
+    let e = r.call_raw("terminal.command", json!({"terminal": t, "command": "true"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "forbidden", "typing a command is input: {e}");
+    // Waiting is reading: allowed (this sh sends no command marks, so it says that).
+    let e = r.call_raw("terminal.wait", json!({"terminal": t, "until": "command", "timeout": 0.2})).await;
+    assert_eq!(e["error"]["data"]["kind"], "no_shell_integration", "{e}");
     r.call("terminal.list", json!({})).await;
     let a = r.call("terminal.attach", json!({"terminal": t, "cols": 20, "rows": 5})).await;
     let ch = a["channel"].as_u64().unwrap() as u32;

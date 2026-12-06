@@ -2564,6 +2564,26 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "running_command": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShellCommand"
+              }
+            ],
+            "description": "The shell command in flight (OSC 133 C seen, no D yet); absent otherwise."
+          },
+          "last_command": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShellCommand"
+              }
+            ],
+            "description": "The last shell command that ended; absent before the first."
+          },
+          "shell_marks": {
+            "description": "Its shell sends OSC 133 command marks (Regina's shell integration): `terminal.command` and `terminal.wait {until: \"command\"}` work; absent otherwise.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -2964,7 +2984,7 @@
             ]
           },
           "reason": {
-            "description": "status, exit (including program loss in a kept terminal), output, timeout,\nor not_started (after a send: it did not start working; a plain wait\nstill follows that send's turn); with\n`children`: children; message (someone messaged the waiter, any\nwait); for each child in `children`: status, exit, or running (still\nworking).",
+            "description": "status, exit (including program loss in a kept terminal), output, timeout,\nor not_started (after a send: it did not start working; a plain wait\nstill follows that send's turn); with\n`children`: children; message (someone messaged the waiter, any\nwait); for each child in `children`: status, exit, or running (still\nworking).\nWith `until: \"command\"`: command (it ended), exit (the shell ended first) or timeout.",
             "type": "string"
           },
           "signal": {
@@ -2988,6 +3008,40 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "finished": {
+            "description": "With `until: \"command\"`: the command ended (false: timeout, or the shell itself ended first).",
+            "type": "boolean"
+          },
+          "command": {
+            "description": "With `until: \"command\"`: the command id waited for.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "description": "With `until: \"command\"`: how long it ran (OSC 133 C to D, measured by the core).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cmdline": {
+            "description": "With `until: \"command\"`: its command line when the shell sent one (`133;C;cmdline=` or `cmdline_url=`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end": {
+            "description": "With `until: \"command\"`: `exit` (a D mark with its code), `prompt` (the prompt came back without one: no code) or `not_run` (a line terminal.command typed that the shell did not start, e.g. a syntax error: the shell's $?).",
+            "type": "string"
+          },
+          "running": {
+            "description": "With `until: \"command\"` at the timeout: the command is in flight (false: not started yet).",
+            "type": "boolean"
           }
         },
         "required": [
@@ -3354,6 +3408,82 @@
         },
         "required": [
           "sent"
+        ],
+        "type": "object"
+      },
+      "ShellCommand": {
+        "description": "One command of an interactive shell, from its OSC 133 marks (feature `wait_command`).",
+        "properties": {
+          "id": {
+            "description": "1, 2, ... per terminal, in the order the shell started them.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "cmdline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finished_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exit_code": {
+            "description": "`$?` as the shell reported it (128+n for signal n); null when unknown.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "end": {
+            "description": "`exit`, `prompt` or `not_run`; null while it runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "started_ms"
+        ],
+        "type": "object"
+      },
+      "CommandResult": {
+        "properties": {
+          "terminal": {
+            "type": "string"
+          },
+          "command": {
+            "description": "The id the shell will give it: pass it to `terminal.wait {command}`.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "terminal",
+          "command"
         ],
         "type": "object"
       }
@@ -4867,6 +4997,20 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "no_shell_integration"
+          },
+          "message": "no_shell_integration"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
         }
       ],
       "name": "terminal.wait",
@@ -4933,6 +5077,32 @@
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "`exit` (default: as before) or `command` (feature `wait_command`): wait for one command of an interactive shell that sends OSC 133 marks to end. Without `command`, the one in flight, else the next one started; the result then has `finished`, `command`, `exit_code` (`$?`, 128+n for a signal), `duration_ms`, `cmdline` and `end`. The shell exiting first ends it with reason `exit` and the shell's own code.",
+          "name": "until",
+          "required": false,
+          "schema": {
+            "description": "`exit` (default: as before) or `command` (feature `wait_command`): wait for one command of an interactive shell that sends OSC 133 marks to end. Without `command`, the one in flight, else the next one started; the result then has `finished`, `command`, `exit_code` (`$?`, 128+n for a signal), `duration_ms`, `cmdline` and `end`. The shell exiting first ends it with reason `exit` and the shell's own code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A command id (from `terminal.command`, `running_command` or `last_command`); implies `until: \"command\"`. An id that already ended answers at once; one no longer remembered (the last 16 are) is `not_found`.",
+          "name": "command",
+          "required": false,
+          "schema": {
+            "description": "A command id (from `terminal.command`, `running_command` or `last_command`); implies `until: \"command\"`. An id that already ended answers at once; one no longer remembered (the last 16 are) is `not_found`.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -8431,6 +8601,107 @@
         "name": "result",
         "schema": {
           "$ref": "https://meta.open-rpc.org/"
+        }
+      }
+    },
+    {
+      "description": "Types one command line into an interactive shell that sends OSC 133 marks (Regina's shell integration: `rgn shell-integration bash|zsh|fish`) and returns the id `terminal.wait {command}` waits on (feature `wait_command`, `rgn run --in`). Refused while a command runs there (`busy`), without marks (`no_shell_integration`), and for read-only keys. Waits for the typing gates like `terminal.send`.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "no_shell_integration"
+          },
+          "message": "no_shell_integration"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
+        }
+      ],
+      "name": "terminal.command",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The shell's terminal.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The shell's terminal.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "One line (no control characters, tab included), typed then submitted with Enter.",
+          "name": "command",
+          "required": true,
+          "schema": {
+            "description": "One line (no control characters, tab included), typed then submitted with Enter.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "See `terminal.send`.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "See `terminal.send`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CommandResult"
         }
       }
     }

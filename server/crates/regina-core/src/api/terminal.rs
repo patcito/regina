@@ -198,6 +198,7 @@ pub async fn spawn_program(core: &Arc<Core>, t: &Arc<Term>, l: Launch) -> Result
             let mut st = t.lock();
             st.rec.pid = Some(pid);
             st.rec.program_started_ms = now_ms();
+            st.rec.commands.reset();
             st.born = std::time::Instant::now();
             if v.get("login").is_some() {
                 st.rec.login = v.get("login").cloned();

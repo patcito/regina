@@ -45,7 +45,8 @@ pub struct Scanner {
     /// OSC 7577 bodies seen.
     pub resume: Vec<Vec<u8>>,
     /// Agent signal bodies seen (number included, e.g. `99;i=1;hi`), at most
-    /// [`MAX_AGENT`] between two drains; only while `agent_signals` is on.
+    /// [`MAX_AGENT`] between two drains; only while `agent_signals` is on,
+    /// except OSC 133 shell marks ([`SHELL_MARKS`]), always.
     pub agent: Vec<Vec<u8>>,
     /// Watch the agent signals (config `agent_signals`, on by default).
     pub agent_signals: bool,
@@ -56,6 +57,9 @@ pub struct Scanner {
 /// ConEmu progress (OSC 9;4), shell command marks (OSC 133) and the tab
 /// status line (OSC 21337).
 pub const AGENT_OSCS: &[&[u8]] = &[b"9;", b"99;", b"133;", b"777;", b"21337;"];
+/// Shell command marks (OSC 133) are collected even with agent signals off:
+/// `terminal.wait {until: "command"}` reads them.
+pub const SHELL_MARKS: &[u8] = b"133;";
 /// Bodies kept between two drains; more are dropped (a flood costs nothing).
 pub const MAX_AGENT: usize = 32;
 
@@ -111,7 +115,7 @@ fn str_interest(kind: u8, body: &[u8], agent: bool) -> (bool, Option<Piece>) {
         b']' => {
             let cands: &[&[u8]] = &[b"10;?", b"11;?", b"12;?", b"7501;?", b"4;", b"7577;"];
             let hit = |c: &&[u8]| c.starts_with(body) || body.starts_with(c);
-            let maybe = cands.iter().any(hit) || (agent && AGENT_OSCS.iter().any(hit));
+            let maybe = cands.iter().any(hit) || hit(&SHELL_MARKS) || (agent && AGENT_OSCS.iter().any(hit));
             (maybe, None)
         }
         b'P' => {
@@ -266,7 +270,7 @@ impl Scanner {
                 self.resume.push(body[5..].to_vec());
                 push_plain(out, &s);
             }
-            b']' if self.agent_signals && AGENT_OSCS.iter().any(|p| body.starts_with(p)) => {
+            b']' if (self.agent_signals && AGENT_OSCS.iter().any(|p| body.starts_with(p))) || body.starts_with(SHELL_MARKS) => {
                 // A progress value right after another replaces it (a bar that moves fast is one
                 // value per drain and never crowds a notification out), unless that one was an error.
                 let progress = |b: &[u8]| b.starts_with(b"9;4;") || b == b"9;4";
@@ -445,13 +449,16 @@ mod tests {
             let bodies: Vec<&[u8]> = s.agent.iter().map(Vec::as_slice).collect();
             assert_eq!(bodies, vec![&b"99;i=1:d=0;Claude Code"[..], b"9;4;3;", b"777;notify;T;B", b"21337;status=x", b"9;done"]);
         }
-        // Off: nothing is collected, nothing is held.
+        // Off: no agent signal is collected or held.
         let mut s = Scanner { agent_signals: false, ..Scanner::default() };
         let mut seen = Seen::default();
         let p = s.feed(b"\x1b]99;", &mut seen);
         assert_eq!(p, vec![Piece::Plain(b"\x1b]99;".to_vec())]);
         s.feed(b"x\x07\x1b]9;y\x07", &mut seen);
         assert!(s.agent.is_empty());
+        // Shell command marks are read either way (terminal.wait until command).
+        s.feed(b"\x1b]133;D;3\x07", &mut seen);
+        assert_eq!(s.agent, vec![b"133;D;3".to_vec()]);
         // A flood keeps a bounded list until the next drain.
         let mut s = Scanner::default();
         let flood = b"\x1b]99;;x\x07".repeat(1000);
