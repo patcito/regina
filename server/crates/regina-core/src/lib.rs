@@ -2,6 +2,7 @@
 //! shape and docs/rewrite/COMPAT.md for the contract.
 
 pub mod activity;
+pub mod agent_theme;
 pub mod api;
 pub mod config;
 pub mod conn;

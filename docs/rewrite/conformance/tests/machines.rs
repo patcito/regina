@@ -177,3 +177,24 @@ async fn m4_a_previous_release_machine_tells_a_parent_here_its_child_finished() 
     assert!(text.contains(&want), "the parent never heard: {text:?}\n{}", s.core_log());
     assert!(!text.contains("last-words"), "nothing of the other machine's own text is typed: {text:?}");
 }
+
+/// agent.theme with `on` runs on that machine's core, which edits the files there and remembers them in
+/// its own state (docs/agent-theme.md): the app never edits a far machine's files itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn m5_agent_theme_runs_on_the_machine() {
+    let (s, mut p) = two_cores().await;
+    let env: std::collections::HashMap<_, _> = s.env().into_iter().collect();
+    let home = std::path::PathBuf::from(&env["HOME"]);
+    std::fs::create_dir_all(home.join(".grok")).unwrap();
+    std::fs::write(home.join(".grok/config.toml"), "theme = \"auto\"\n").unwrap();
+    let r = p.call("agent.theme", json!({"on": "loop", "scheme": "light"})).await;
+    let grok = r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "grok").cloned().unwrap();
+    assert_eq!((grok["status"].as_str(), grok["value"].as_str()), (Some("set"), Some("grokday")), "{r}");
+    let far = s.session("m2");
+    assert!(far.state_dir().join("agent-theme.json").is_file(), "the far core remembers what it wrote");
+    assert!(!s.state_dir().join("agent-theme.json").exists(), "this core wrote nothing");
+    p.call("agent.theme", json!({"on": "loop", "restore": true})).await;
+    assert_eq!(std::fs::read_to_string(home.join(".grok/config.toml")).unwrap(), "theme = \"auto\"\n");
+    let e = p.call_raw("agent.theme", json!({"on": "nowhere", "scheme": "dark"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "machine_unknown");
+}

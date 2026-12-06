@@ -607,3 +607,51 @@ async fn a18_a_prompt_sent_mid_turn_and_notes_between_agents() {
     p.call("terminal.kill", json!({"terminal": addr})).await;
     p.call("terminal.kill", json!({"terminal": boss})).await;
 }
+
+/// agent.theme (additive, feature `agent_theme`, docs/agent-theme.md): one theme key per installed agent,
+/// in the user's own files of the core's machine, every other byte kept; nothing for an agent that is
+/// not installed; `restore` puts every value back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a19_agent_theme_changes_one_key_per_agent_and_back() {
+    let (s, mut p) = plain().await;
+    let h = p.call("hello", hello_params()).await;
+    assert!(h["features"].as_array().unwrap().iter().any(|f| f == "agent_theme"), "{h}");
+    let env: std::collections::HashMap<_, _> = s.env().into_iter().collect();
+    let home = std::path::PathBuf::from(&env["HOME"]);
+    let xdg = std::path::PathBuf::from(&env["XDG_CONFIG_HOME"]);
+    let claude = "{\n  \"numStartups\": 2,\n  \"theme\": \"light\"\n}\n";
+    let opencode = "{\n  // mine\n  \"theme\": { \"mode\": \"dark\", },\n}\n";
+    let grok = "model = \"x\"\n";
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".claude.json"), claude).unwrap();
+    std::fs::create_dir_all(xdg.join("opencode")).unwrap();
+    std::fs::write(xdg.join("opencode/cli.json"), opencode).unwrap();
+    std::fs::create_dir_all(home.join(".grok")).unwrap();
+    std::fs::write(home.join(".grok/config.toml"), grok).unwrap();
+
+    let r = p.call("agent.theme", json!({"scheme": "dark"})).await;
+    golden::check("api.agent_theme", &r);
+    let st: Vec<(&str, &str)> =
+        r["agents"].as_array().unwrap().iter().map(|a| (a["agent"].as_str().unwrap(), a["status"].as_str().unwrap())).collect();
+    assert_eq!(st, [("claude", "set"), ("codex", "absent"), ("opencode", "set"), ("agy", "absent"), ("grok", "set")], "{r}");
+    assert_eq!(std::fs::read_to_string(home.join(".claude.json")).unwrap(), claude.replace("\"light\"", "\"auto\""));
+    assert_eq!(std::fs::read_to_string(xdg.join("opencode/cli.json")).unwrap(), opencode.replace("\"dark\"", "\"system\""));
+    assert_eq!(std::fs::read_to_string(home.join(".grok/config.toml")).unwrap(), "theme = \"groknight\"\nmodel = \"x\"\n");
+    assert!(!home.join(".codex").exists() && !home.join(".gemini").exists(), "nothing made for agents that are not installed");
+    assert!(s.state_dir().join("agent-theme.json").is_file(), "what was replaced is remembered");
+
+    let r = p.call("agent.theme", json!({"scheme": "light"})).await;
+    assert_eq!(r["agents"][0]["status"], "already", "Claude Code's auto follows the terminal: {r}");
+    assert_eq!(r["agents"][4]["value"], "grokday");
+
+    let r = p.call("agent.theme", json!({"restore": true})).await;
+    assert_eq!(r["agents"][0]["status"], "restored", "{r}");
+    assert_eq!(std::fs::read_to_string(home.join(".claude.json")).unwrap(), claude);
+    assert_eq!(std::fs::read_to_string(xdg.join("opencode/cli.json")).unwrap(), opencode);
+    assert_eq!(std::fs::read_to_string(home.join(".grok/config.toml")).unwrap(), grok);
+
+    for bad in [json!({}), json!({"scheme": "blue"}), json!({"scheme": "dark", "restore": true})] {
+        let e = p.call_raw("agent.theme", bad.clone()).await;
+        assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{bad}: {e}");
+    }
+}

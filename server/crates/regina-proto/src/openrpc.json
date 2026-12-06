@@ -3048,6 +3048,64 @@
           "route"
         ],
         "type": "object"
+      },
+      "AgentThemeOutcome": {
+        "properties": {
+          "agent": {
+            "description": "`claude`, `codex`, `opencode`, `agy` or `grok`.",
+            "type": "string"
+          },
+          "file": {
+            "description": "The configuration file looked at; null when the agent is not installed here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`set` (written now), `already` (the wanted value is in place), `follows` (the agent follows the terminal with no change), `kept` (the user's own choice, left alone), `restored`, `unchanged`, `absent` (not installed) or `error`.",
+            "type": "string"
+          },
+          "value": {
+            "description": "The value in the file now; null when the key is not set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live": {
+            "description": "Running sessions of the agent switch too; false: only sessions started from now on.",
+            "type": "boolean"
+          },
+          "note": {
+            "description": "Why, in a few words (may be empty).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "file",
+          "status",
+          "value",
+          "live",
+          "note"
+        ],
+        "type": "object"
+      },
+      "AgentThemeResult": {
+        "properties": {
+          "agents": {
+            "description": "One entry per agent Regina knows, in a fixed order.",
+            "items": {
+              "$ref": "#/components/schemas/AgentThemeOutcome"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agents"
+        ],
+        "type": "object"
       }
     }
   },
@@ -6463,6 +6521,90 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ProjectIconResult"
+        }
+      }
+    },
+    {
+      "description": "Lets the coding agents installed on this machine (Claude Code, Codex, opencode, Antigravity, Grok) follow a light or dark terminal theme (feature `agent_theme`, docs/agent-theme.md): changes at most one theme key per agent in the user's own configuration, remembers the value it replaced, and `restore` puts back every value still as Regina left it. A value the user chose or changed is left alone; nothing is made for an agent that is not installed. Here or on a machine (`on`).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "agent.theme",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "`light` or `dark`; omitted with `restore`.",
+          "name": "scheme",
+          "required": false,
+          "schema": {
+            "description": "`light` or `dark`; omitted with `restore`.",
+            "enum": [
+              "light",
+              "dark",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Put back what Regina wrote (the feature is turned off).",
+          "name": "restore",
+          "required": false,
+          "schema": {
+            "description": "Put back what Regina wrote (the feature is turned off).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "On another machine (see `rgn machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `rgn machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentThemeResult"
         }
       }
     },
