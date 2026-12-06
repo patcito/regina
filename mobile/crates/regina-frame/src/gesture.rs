@@ -28,8 +28,11 @@ use crate::msg::{Button, MouseAction, Msg, SelectUnit, mods as modbits};
 
 /// How far a finger may wander and still tap or long-press, in points.
 pub const SLOP: f32 = 8.0;
-/// How long a still finger takes to start a selection.
-pub const LONG_PRESS_MS: f64 = 450.0;
+/// How long a still finger takes to start a selection: under Android's own long
+/// press (400 ms, when Exact opens the terminal's menu and takes the touch), so
+/// the word is selected first and the menu that opens offers to copy it. At
+/// 450 ms the menu always won, and a long press never selected anything.
+pub const LONG_PRESS_MS: f64 = 350.0;
 /// Taps closer than this in time count as a double or triple tap.
 pub const MULTI_TAP_MS: f64 = 320.0;
 /// A handle is grabbed within this distance of its point, in points.
@@ -163,7 +166,10 @@ impl Gesture {
 
     /// A fling is still moving: the canvas should keep calling [`Gesture::tick`].
     pub fn animating(&self) -> bool {
-        self.fling.is_some()
+        // A finger held still is waiting for its long press: the canvas ticks
+        // at its full rate so the press starts on time (an idle canvas draws a
+        // few frames a second, which put the selection after Android's menu).
+        self.fling.is_some() || matches!(self.state, State::Pressed { .. })
     }
 
     /// The canvas went away or lost the pointer: forget everything in flight.
@@ -750,7 +756,12 @@ mod tests {
         g.pointer(&v, 1, Phase::Up, 100.0, 290.0, 5030.0);
         assert!(g.animating());
         g.pointer(&v, 2, Phase::Down, 100.0, 600.0, 5040.0);
+        assert!(g.tick(&v, 5100.0).is_empty(), "the fling stopped where the finger caught it");
+        // The finger held still keeps the canvas ticking until its long press starts, on time.
+        assert!(g.animating(), "waiting for the long press");
+        assert_eq!(g.tick(&v, 5040.0 + LONG_PRESS_MS), vec![Msg::SelectStart { col: 10, row: 30, unit: SelectUnit::Word }]);
         assert!(!g.animating());
+        assert!(LONG_PRESS_MS < 400.0, "under Android's long press, when Exact opens the menu");
     }
 
     #[test]
