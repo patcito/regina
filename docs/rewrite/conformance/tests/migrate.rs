@@ -452,3 +452,69 @@ async fn h9k_a_fresh_core_with_an_identity_in_use_needs_force() {
     let fixture = read_json(&golden::fixtures().join("previous/core.json"));
     assert_eq!(out["core"]["id"], fixture["id"]);
 }
+
+/// The app's host list (Exact's app storage for the Regina app, under HOME).
+fn app_hosts(s: &Server) -> PathBuf {
+    s.root.join("home/.local/share/exact/com.patcito.regina/data/hosts.json")
+}
+
+/// The app's host list as the laptop migration left it: "This computer" on
+/// the previous core's socket (a folder named like the previous state's),
+/// and a paired remote host.
+fn write_app_hosts(s: &Server) -> String {
+    let stale = s.root.join("run/prev-core").join(format!("{}.sock", s.session)).to_string_lossy().into_owned();
+    let file = app_hosts(s);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let v = json!({
+        "version": 1, "next_id": 3, "old_import_version": 2,
+        "hosts": [
+            {"id": "h1", "name": "This computer", "address": "", "port": 0, "local_socket": stale, "core_id": read_json(&golden::fixtures().join("previous/core.json"))["id"]},
+            {"id": "h2", "name": "the remote host", "address": "100.64.0.3", "port": 7300, "quic_candidates": ["100.64.0.3:7300"], "tcp_address": "100.64.0.3:7301", "local_socket": "", "core_id": "fedcba9876543210fedcba9876543210"},
+        ]
+    });
+    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    set_mode(&file, 0o600);
+    stale
+}
+
+/// `rgn migrate` removes the app's stale "This computer" (the previous
+/// core's old socket) and leaves the remote host exactly as it was; run again
+/// after the import, it removes one an app wrote back in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9m_the_apps_stale_local_host_is_removed() {
+    let s = Server::new();
+    previous_world(&s);
+    let stale = write_app_hosts(&s);
+    let before = read_json(&app_hosts(&s));
+    let out = s.cli_json(&["migrate", "--auto"]);
+    s.remember(&out);
+    assert_eq!(out["migrated"]["stale_hosts_removed"], json!([format!("This computer ({stale})")]), "{out}");
+    let after = read_json(&app_hosts(&s));
+    assert_eq!(after["hosts"], json!([before["hosts"][1]]), "only the stale host goes: {after}");
+    for k in ["version", "next_id", "old_import_version"] {
+        assert_eq!(after[k], before[k]);
+    }
+    // The stale host is back (an app that was running wrote its list): a
+    // second run still refuses to import again, and removes it.
+    write_app_hosts(&s);
+    let again = s.cli(&["migrate", "--auto"]);
+    assert!(!again.status.success(), "already imported: {}", String::from_utf8_lossy(&again.stderr));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("removed the app's host for the previous core"), "{}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(read_json(&app_hosts(&s))["hosts"], json!([before["hosts"][1]]));
+}
+
+/// A host list with no stale host is not rewritten, and one this user does
+/// not own alone (writable by others) is not touched at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9n_other_app_hosts_are_left_alone() {
+    let s = Server::new();
+    previous_world(&s);
+    write_app_hosts(&s);
+    set_mode(&app_hosts(&s), 0o666);
+    let before = std::fs::read(app_hosts(&s)).unwrap();
+    let out = s.cli_json(&["migrate", "--auto"]);
+    s.remember(&out);
+    assert_eq!(out["migrated"]["stale_hosts_removed"], json!([]), "{out}");
+    assert!(out["migrated"]["left_out"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("hosts.json")), "{out}");
+    assert_eq!(std::fs::read(app_hosts(&s)).unwrap(), before, "untouched");
+}
