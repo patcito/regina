@@ -1145,10 +1145,15 @@ What the desktop adds (all of it also harmless on a phone):
   `backgrounds/` in the app's folder; the setting (`themeBgs`, a persisted view state: `theme|path|opacity|fit|copy`)
   keeps the path as given and that copy. A typed path is read again when the file changes (its size or time); a
   picked file is Exact's temporary copy, so its copy in `backgrounds/` is what is drawn, and a file removed since
-  keeps showing that copy. Every terminal drawn in that theme (the app's, or a tab's, space's or host's) gets
+  keeps showing that copy. A kept copy is drawn only when it is the module's own (`backgrounds/<16 hex>.rgba`: no other
+  folder, no `..`), and each change of `themeBgs` deletes the copies the list no longer draws (`themeBackgroundPrune`,
+  a picture removed or replaced; the first list after launch deletes nothing). A path with `|` (the entry's
+  separator) is refused. Every terminal drawn in that theme (the app's, or a tab's, space's or host's) gets
   the copy (`Term.bgImage`, `bgOpacity`, `bgFit`, also per pane), and the GPU canvas (`gpu/src/lib.rs`, inputs
   `bg`, `bg_opacity`, `bg_fit`) reads it once into a texture and draws it as one quad over the theme's background
-  and under the cells' own backgrounds and the text (its own small pipeline, `BACKGROUND_SHADER`): nothing is
+  and under the cells' own backgrounds and the text (the scene's first quad, the whole canvas in the theme's background, is
+  left out then: the pass's clear is that colour, and drawn it hid the picture), lets the texture go when the picture
+  is taken away (its own small pipeline, `BACKGROUND_SHADER`): nothing is
   decoded while text is drawn. The text rows the headless host and the theme preview draw show no picture. The
   phone has the same section; there the picker is the only way in.
 - **Opening a terminal is a view swap** (0.1.27 kept every tab's terminals attached; `regina/data/src/lib.rs`

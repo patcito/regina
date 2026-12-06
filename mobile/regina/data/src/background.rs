@@ -44,6 +44,10 @@ pub fn resolve(path: &str) -> Result<PathBuf, String> {
     if p.is_empty() {
         return Err("No file given.".into());
     }
+    // The setting keeps the path in a `theme|path|opacity|fit|copy` entry: a `|` in it would cut the entry.
+    if p.contains('|') {
+        return Err("A path with | in it cannot be kept: rename the file or its folder.".into());
+    }
     let p = match p.strip_prefix("~/") {
         Some(rest) => PathBuf::from(std::env::var_os("HOME").ok_or("No home folder to find ~ in.")?).join(rest),
         None => PathBuf::from(p),
@@ -83,6 +87,48 @@ pub fn cached(path: &str, dir: &Path) -> Option<PathBuf> {
             memo().get(&p).and_then(|(_, r)| r.clone().ok()).filter(|c| c.exists())
         }
     }
+}
+
+/// Whether `copy` is a copy this module wrote: `<dir>/<16 hex digits>.rgba` and nothing else (no other folder, no
+/// `..`). Only such a file is drawn from a kept setting, and only such a file is ever deleted.
+pub fn is_own_copy(copy: &Path, dir: &Path) -> bool {
+    copy.parent() == Some(dir)
+        && copy
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.len() == 21 && n.ends_with(".rgba") && n[..16].bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The copies a kept entry (`theme|path|opacity|fit|copy`) draws: the one made when it was picked, and the one made
+/// since of its file (when that changed). Only the module's own copies.
+fn copies_of(entry: &str, dir: &Path) -> Vec<PathBuf> {
+    let mut parts = entry.split('|').skip(1);
+    let path = parts.next().unwrap_or_default();
+    let copy = parts.nth(2).unwrap_or_default();
+    let mut out: Vec<PathBuf> = Vec::new();
+    if !copy.is_empty() {
+        out.push(PathBuf::from(copy));
+    }
+    if let Ok(p) = resolve(path) {
+        if let Some((_, Ok(c))) = memo().get(&p) {
+            out.push(c.clone());
+        }
+    }
+    out.retain(|c| is_own_copy(c, dir));
+    out
+}
+
+/// Deletes the copies `old` drew that `new` draws no more (a picture removed, or replaced by another): each is up to
+/// 3840 x 3840 RGBA, about 59 MB, and they were kept for ever. Returns how many went.
+pub fn forget(old: &[String], new: &[String], dir: &Path) -> usize {
+    let keep: Vec<PathBuf> = new.iter().flat_map(|e| copies_of(e, dir)).collect();
+    let mut gone = 0;
+    for c in old.iter().flat_map(|e| copies_of(e, dir)) {
+        if !keep.contains(&c) && std::fs::remove_file(&c).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
 }
 
 fn plain(e: &std::io::Error) -> String {
@@ -320,6 +366,53 @@ mod tests {
         let (w, h, px) = fit(4, 2, &rgba, 2);
         assert_eq!((w, h), (2, 1));
         assert!(px.chunks(4).all(|c| (120..=135).contains(&c[0])), "{px:?}");
+    }
+
+    #[test]
+    fn only_the_modules_own_copies_are_drawn_from_a_setting_or_deleted() {
+        let dir = Path::new("/home/u/.config/regina/backgrounds");
+        assert!(is_own_copy(&dir.join("0123456789abcdef.rgba"), dir));
+        // A kept setting naming a path that merely starts with the folder was drawn (and is now never deleted).
+        assert!(!is_own_copy(&dir.join("../../../../etc/passwd"), dir));
+        assert!(!is_own_copy(&dir.join("../backgrounds/0123456789abcdef.rgba"), dir));
+        assert!(!is_own_copy(&dir.join("sub/0123456789abcdef.rgba"), dir));
+        assert!(!is_own_copy(&dir.join("notes.rgba"), dir));
+        assert!(!is_own_copy(&dir.join("0123456789abcdef.png"), dir));
+        assert!(!is_own_copy(Path::new("/tmp/0123456789abcdef.rgba"), dir));
+    }
+
+    #[test]
+    fn a_removed_or_replaced_picture_has_its_copy_deleted_and_nothing_else() {
+        let d = scratch("forget");
+        let dir = d.join("backgrounds");
+        let (a, b) = (d.join("a.png"), d.join("b.png"));
+        std::fs::write(&a, png_bytes(3, 2)).unwrap();
+        std::fs::write(&b, png_bytes(2, 3)).unwrap();
+        let ca = prepare(a.to_str().unwrap(), &dir).unwrap();
+        let cb = prepare_bytes(&png_bytes(5, 5), &dir).unwrap();
+        let outside = d.join("0123456789abcdef.rgba");
+        std::fs::write(&outside, b"RGBA").unwrap();
+        let e = |theme: &str, path: &Path, copy: &Path| format!("{theme}|{}|0.3|cover|{}", path.display(), copy.display());
+        let old = vec![e("nord", &a, &ca), e("paper", &b, &cb), e("x", &d.join("gone.png"), &outside)];
+        // Nothing changed: nothing goes.
+        assert_eq!(forget(&old, &old, &dir), 0);
+        assert!(ca.exists() && cb.exists());
+        // nord's picture removed, paper's kept, x's "copy" outside the folder never touched.
+        let new = vec![old[1].clone()];
+        assert_eq!(forget(&old, &new, &dir), 1);
+        assert!(!ca.exists(), "the removed picture's copy is deleted");
+        assert!(cb.exists(), "a picture still set keeps its copy");
+        assert!(outside.exists(), "a file that is not the module's copy is never deleted");
+        // Replaced: paper's copy goes when paper points at another picture.
+        let cc = prepare_bytes(&png_bytes(6, 6), &dir).unwrap();
+        assert_eq!(forget(&new, &[e("paper", &b, &cc)], &dir), 1);
+        assert!(!cb.exists() && cc.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_path_with_the_settings_separator_is_refused() {
+        assert!(resolve("/home/u/a|b.png").unwrap_err().contains("|"));
     }
 
     fn png_crc(b: &[u8]) -> u32 {

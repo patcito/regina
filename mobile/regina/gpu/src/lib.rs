@@ -718,6 +718,11 @@ impl Surface for Terminal {
         queue.write_buffer(&gpu.uniform, 0, &uniform);
         // The background image: read once per file (the data crate's RGBA copy), kept on the GPU, placed each frame.
         let background = if self.bg_path.is_empty() || self.bg_opacity <= 0.0 {
+            // No picture (Remove, or a theme switch to one without): the last one's texture is let go, not kept for
+            // the canvas's life.
+            if let Some(b) = self.background.as_mut() {
+                b.unload();
+            }
             None
         } else {
             let bgr = match self.background.take() {
@@ -753,11 +758,12 @@ impl Surface for Terminal {
             if let (Some(()), Some(b)) = (background, self.background.as_ref()) {
                 b.draw(&mut pass);
             }
-            if count > 0 {
+            let cells = cell_instances(count, background.is_some());
+            if !cells.is_empty() {
                 pass.set_pipeline(&gpu.pipeline);
                 pass.set_bind_group(0, &gpu.bind, &[]);
                 pass.set_vertex_buffer(0, gpu.vertices.slice(..bytes.len() as u64));
-                pass.draw(0..4, 0..count);
+                pass.draw(0..4, cells);
             }
         }
         self.gpu = Some(gpu);
@@ -783,6 +789,13 @@ impl Surface for Terminal {
             || blinking
             || !self.out.is_empty()
     }
+}
+
+/// The quads drawn over the picture: all of them, or, with a picture, all but the first. The scene's first quad
+/// paints the whole canvas in the terminal's background, opaque (regina-render's `scene::build`): drawn over the
+/// picture it hid it entirely. The pass's clear is that same colour, so without the quad nothing else changes.
+fn cell_instances(count: u32, picture: bool) -> std::ops::Range<u32> {
+    (if picture { 1.min(count) } else { 0 })..count
 }
 
 /// How a background image fills the canvas.
@@ -907,6 +920,12 @@ impl Background {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("terminal background"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Background { format, pipeline, layout, sampler, uniform, loaded: String::new(), texture: None }
+    }
+
+    /// Lets the texture go (the pipeline is kept): the next picture is read again.
+    fn unload(&mut self) {
+        self.loaded.clear();
+        self.texture = None;
     }
 
     /// Reads `path` into a texture when it is not the file read last.
@@ -1462,6 +1481,58 @@ mod tests {
         let inputs = [Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(good.to_str().unwrap()), Value::Number(0.4), Value::str("contain")];
         t.bind(&inputs, None).unwrap();
         assert_eq!((t.bg_path.as_str(), t.bg_opacity, t.bg_fit), (good.to_str().unwrap(), 0.4, Fit::Contain));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The scene's first quad is the whole canvas in the terminal's background, opaque: drawn over a background
+    /// image it hid the picture entirely (every real frame has it). With a picture the cells' pass starts after it.
+    #[test]
+    fn a_background_image_is_not_painted_over_by_the_canvas_ground() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let layout = t.layout.unwrap();
+        let bg = Rgb::hex24(0x17191d);
+        bind_frame(&mut t, &Frame::blank(layout.cols, layout.rows, Rgb::hex24(0xd2d4d9), bg));
+        let frame = t.frame.clone();
+        let view = View { hover_link: 0, scrollbar: false, width: 400, height: 300, origin: (0, 0), shift: 0, now_ms: 0.0, focused: true, indicator: 0.0, scale: 1.0 };
+        let quads = t.renderer.as_mut().unwrap().build(&frame, &view).to_vec();
+        let ground = quads[0];
+        assert_eq!(ground.rect, [0.0, 0.0, 400.0, 300.0], "the first quad covers the canvas");
+        assert_eq!(ground.color[3], 1.0, "opaque");
+        let count = quads.len() as u32;
+        assert_eq!(cell_instances(count, true), 1..count, "with a picture the ground quad is not drawn over it");
+        assert_eq!(cell_instances(count, false), 0..count, "without one every quad is drawn, as before");
+        assert_eq!(cell_instances(0, true), 0..0);
+    }
+
+    /// A canvas whose picture is taken away (Remove, or its tab switched to a theme without one) lets the texture go.
+    #[test]
+    fn a_removed_background_image_lets_its_texture_go() {
+        let Some(gpu) = exact_gpu::fixture::device_or_skip(exact_gpu::fixture::device()) else {
+            eprintln!("skipped: no GPU adapter on this machine");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("regina-gpu-bg-unload-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let copy = d.join("a.rgba");
+        let mut data = b"RGBA".to_vec();
+        data.extend(2u32.to_le_bytes());
+        data.extend(2u32.to_le_bytes());
+        data.extend([255u8, 0, 0, 255].repeat(4));
+        std::fs::write(&copy, &data).unwrap();
+        let mut t = Terminal::default();
+        let bind = |t: &mut Terminal, path: &str| {
+            t.bind(&[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(path), Value::Number(0.5), Value::str("cover")], None).unwrap();
+        };
+        t.size(100.0, 80.0);
+        let f = exact_gpu::Frame { width: 100.0, height: 80.0, scale: 1.0, now_ms: 100.0, seekable: true, period_ms: 0.0, children_generation: 0, shader_generation: 0, headroom: 1.0 };
+        bind(&mut t, copy.to_str().unwrap());
+        exact_gpu::fixture::render(&gpu, &mut t, &f).expect("render");
+        assert!(t.background.as_ref().is_some_and(|b| b.texture.is_some()), "the picture is on the GPU");
+        bind(&mut t, "");
+        exact_gpu::fixture::render(&gpu, &mut t, &f).expect("render");
+        assert!(t.background.as_ref().is_none_or(|b| b.texture.is_none()), "and let go once removed");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

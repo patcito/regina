@@ -1073,6 +1073,7 @@ component Regina
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
   mutation bgChecked as shape Reply then afterBg
+  mutation bgPruned as shape Reply
   mutation windowSaved as shape Reply
   mutation layoutSent as shape Reply refreshes lay, layList then afterLayout
   mutation ctlDone as shape Reply refreshes ctl
@@ -2098,7 +2099,7 @@ component Regina
     match files.at(0)
       case some(f)
         // The picker's copy is temporary: the setting keeps the file's name, the data crate's own copy draws it.
-        bgTry(f.path, f.name)
+        bgTry(f.path, f.name.split("|").join("_"))
       case none
         bgError = ""
   action editBgDraft(v: string)
@@ -2131,6 +2132,11 @@ component Regina
   action removeBg
     themeBgs = bgSet(themeBgs, themeNow, "", 0, "", "")
     bgError = ""
+  // Each change of the list deletes the copies it no longer draws (a picture removed or replaced: up to 59 MB each).
+  task pruneBgs key=themeBgs.join("\n")
+    after(1, pruneBgsNow)
+  action pruneBgsNow
+    send bgPruned = themeBackgroundPrune(themeBgs)
 
   // ---- the palette ----
   action paletteEdit(v: string)

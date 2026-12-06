@@ -195,6 +195,7 @@ fn the_background_shader_validates() {
 
 /// A theme's background image is drawn behind the text: half opaque over the terminal's background it lands
 /// between the two, and with none the background is the theme's alone.
+/// A real frame: the scene's first quad, the whole canvas in its background, must not hide the picture.
 #[test]
 fn a_background_image_shows_behind_the_terminal_at_its_opacity() {
     let Some(gpu) = exact_gpu::fixture::device_or_skip(exact_gpu::fixture::device()) else {
@@ -209,9 +210,10 @@ fn a_background_image_shows_behind_the_terminal_at_its_opacity() {
     data.extend(4u32.to_le_bytes());
     data.extend([255u8, 0, 0, 255].repeat(16));
     std::fs::write(&copy, &data).unwrap();
+    let coded = frame_string();
     let centre = |opacity: f64| {
         let mut t = Terminal::default();
-        t.bind(&[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(copy.to_str().unwrap()), Value::Number(opacity), Value::str("cover")], None).unwrap();
+        t.bind(&[Value::str(&coded), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(copy.to_str().unwrap()), Value::Number(opacity), Value::str("cover")], None).unwrap();
         let (w, h, scale) = (100.0, 80.0, 1.0);
         t.size(w, h);
         let (pixels, _) = exact_gpu::fixture::render(&gpu, &mut t, &gpu_frame(w, h, scale)).expect("render");

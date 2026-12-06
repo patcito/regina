@@ -589,10 +589,21 @@ fn theme_bg(id: &str, bgs: &[String]) -> (String, f64, String) {
     let dir = regina_app::settings_file::app_dir().join("backgrounds");
     match background::cached(path, &dir) {
         Some(p) => (p.to_string_lossy().into_owned(), opacity, fit),
-        // Only a copy this app made (in its own backgrounds folder) is used as is.
-        None if !copy.is_empty() && std::path::Path::new(copy).starts_with(&dir) && std::path::Path::new(copy).is_file() => (copy.to_string(), opacity, fit),
+        // Only a copy this app made (`backgrounds/<hex>.rgba`, not a path that merely starts there: `..` passed) is used as is.
+        None if background::is_own_copy(std::path::Path::new(copy), &dir) && std::path::Path::new(copy).is_file() => (copy.to_string(), opacity, fit),
         None => (String::new(), 0.0, String::new()),
     }
+}
+
+/// `themeBackgroundPrune(themeBgs)`, sent each time the list changes: the copies the previous list drew and this one
+/// does not are deleted from `backgrounds/` (background.rs `forget`). The first list seen (at launch) deletes nothing.
+fn background_prune(bgs: &[String]) -> Value {
+    static PREV: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+    let dir = regina_app::settings_file::app_dir().join("backgrounds");
+    let mut prev = PREV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gone = prev.as_deref().map_or(0, |old| background::forget(old, bgs, &dir));
+    *prev = Some(bgs.to_vec());
+    ok(gone.to_string())
 }
 
 /// `themeBackgroundCheck(path)`: whether the file can be a background image (read, checked and its copy
@@ -2509,6 +2520,9 @@ impl DataSource for Regina {
         }
         if source == "downloadReady" {
             return self.download_ready();
+        }
+        if source == "themeBackgroundPrune" {
+            return Ok(Answer::Now(background_prune(&texts(args, 0))));
         }
         if source == "themeBackgroundCheck" {
             // A picked file is Exact's copy under app:/tmp, read through Exact's storage (`parse` checks its bytes).
