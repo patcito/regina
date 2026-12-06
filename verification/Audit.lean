@@ -34,3 +34,9 @@ run_cmd do
 #print axioms ReginaVerify.Model.scanner_buffer
 #print axioms ReginaVerify.Model.notification_window
 #print axioms ReginaVerify.Model.notification_spacing
+#print axioms ReginaVerify.read_frame_refines
+#print axioms ReginaVerify.read_frame_progress
+#print axioms ReginaVerify.framed_payload_and_remainder
+#print axioms ReginaVerify.framed_strict_prefix
+#print axioms ReginaVerify.Model.decoder_chunks
+#print axioms ReginaVerify.integer_millis_exact

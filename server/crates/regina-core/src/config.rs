@@ -5,6 +5,8 @@ use regina_proto::RpcError;
 use std::path::Path;
 use toml::Value;
 
+mod duration;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuicClient {
     pub name: String,
@@ -98,7 +100,7 @@ fn line_col(text: &str, at: usize) -> (usize, usize) {
 /// Seconds as an integer or a float, in ms.
 fn seconds(v: &Value) -> Option<u64> {
     match v {
-        Value::Integer(i) if *i >= 0 => Some(*i as u64 * 1000),
+        Value::Integer(i) => duration::integer_millis(*i),
         Value::Float(f) if *f >= 0.0 && f.is_finite() => Some((f * 1000.0) as u64),
         _ => None,
     }
@@ -348,6 +350,16 @@ mod tests {
         );
         assert!(Config::parse("quic_clients = 3\n", p).is_err(), "a quic_clients that is not an array still breaks the file");
         assert!(Config::parse("unknown_key = [1, 2]\n", p).is_ok());
+    }
+
+    #[test]
+    fn integer_timeouts_must_fit_in_milliseconds() {
+        let path = Path::new("/c/config.toml");
+        let max_seconds = u64::MAX / 1000;
+        let config = Config::parse(&format!("wait_timeout = {max_seconds}"), path).unwrap();
+        assert_eq!(config.wait_timeout_ms, max_seconds * 1000);
+        let err = Config::parse(&format!("wait_timeout = {}", max_seconds + 1), path).unwrap_err();
+        assert_eq!(err.kind, "config");
     }
 
     #[test]

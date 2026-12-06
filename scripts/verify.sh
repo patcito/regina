@@ -40,10 +40,11 @@ expect "$(rustc --version | head -n 1)" 'rustc 1.100.0-nightly (923c95cdf 2026-0
 
 mkdir "$run/extracted" "$run/lib" "$run/lib/ReginaVerify"
 roots=(
-    wire_header::encode_header wire_header::header_fields wire_header::payload_end
+    wire_header::encode_header wire_header::header_fields wire_header::payload_end wire_header::read_frame
     frame_bounds::field_end frame_bounds::history_rows_per_chunk ids::in_block
     scanner::escape_byte scanner::string_ends scanner::hold_string
     admission::decide budget::global_room budget::terminal_room settings::clamp_scrollback
+    duration::integer_millis
 )
 starts=()
 for root in "${roots[@]}"; do

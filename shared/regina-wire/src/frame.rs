@@ -4,7 +4,7 @@
 #[path = "../../frame_header.rs"]
 mod wire_header;
 
-use wire_header::{encode_header, header_fields, payload_end};
+use wire_header::{FrameRead, encode_header, header_fields, read_frame};
 pub use wire_header::{HEADER, MAX_PAYLOAD};
 
 /// Payload bytes: JSON-RPC on channel 0, terminal bytes on streams.
@@ -176,20 +176,17 @@ impl Decoder {
     /// The next whole frame, `Ok(None)` when more bytes are needed, `Err` when
     /// the stream is not this protocol (an oversized frame).
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
-        let avail = &self.buf[self.start..];
-        if avail.len() < HEADER {
-            self.compact();
-            return Ok(None);
+        match read_frame(&self.buf, self.start) {
+            FrameRead::Incomplete => {
+                self.compact();
+                Ok(None)
+            }
+            FrameRead::Oversized(len) => Err(format!("frame of {len} bytes exceeds {MAX_PAYLOAD}")),
+            FrameRead::Complete { channel, kind, payload, next } => {
+                self.start = next;
+                Ok(Some(Frame { channel, kind, payload: payload.to_vec() }))
+            }
         }
-        let header: &[u8; HEADER] = avail[..HEADER].try_into().unwrap();
-        let (channel, kind, len) = decode_header(header)?;
-        let Some(end) = payload_end(avail.len(), len) else {
-            self.compact();
-            return Ok(None);
-        };
-        let payload = avail[HEADER..end].to_vec();
-        self.start += end;
-        Ok(Some(Frame { channel, kind, payload }))
     }
 
     /// Bytes held that are not a whole frame yet.
