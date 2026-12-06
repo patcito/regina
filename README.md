@@ -33,7 +33,7 @@
   - Programs live in a small holder process (one `poll` loop over every PTY and the core's socket, a 1 MiB output tail per terminal), so they survive core restarts, updates and crashes.
 - **Opt-in OSC 7577 resume ruleset (`server/crates/regina-core/src/{config.rs,keep.rs,resume.rs}`)**:
   - Configurable `[[resume_rules]]` in `config.toml` matching `program`, `path`, `cwd_prefix`, and `args_contains` (preserving the last foreground argv on terminal loss). First matching rule wins; unmatched authenticated OSC 7577 records retain legacy allow behavior unless you append a final `{ allow = false }` catch-all rule.
-  - Claude Code and Codex resume on their session after a lost terminal through `scripts/agent-resume` (a SessionStart and UserPromptSubmit hook that sends OSC 7577 with `claude --resume <id>` or `codex resume <id>`, keeping only known flags). See [scripts/agent-resume/README.md](scripts/agent-resume/README.md).
+  - Claude Code and Codex resume on their session after a lost terminal through `scripts/agent-resume` (a SessionStart and UserPromptSubmit hook that sends OSC 7577 with `claude --resume <id>` or `codex resume <id>`, keeping only known flags). The record and the terminal's token are saved in `terminals.json`, so they survive a core restart and a reboot. See [scripts/agent-resume/README.md](scripts/agent-resume/README.md).
 
 ## Repository Layout
 
