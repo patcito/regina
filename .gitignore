@@ -6,6 +6,8 @@
 /mobile/crates/*/target/
 /mobile/**/.vendor/
 /shared/target/
+# scripts/check-mobile.sh (the mobile crates, checked on vm-ft)
+/target-mobile/
 /shared/ghostty-vt/target/
 /dist/
 /docs/rewrite/conformance/target

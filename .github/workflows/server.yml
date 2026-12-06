@@ -6,10 +6,8 @@ on:
       - 'server/**'
       - 'docs/rewrite/**'
       - 'shared/**'
-      - 'mobile/crates/**'
       - 'packaging/install/**'
       - 'scripts/server-notices.sh'
-      - 'scripts/build-mobile-libs.sh'
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
       - 'scripts/windows/**'
@@ -23,10 +21,8 @@ on:
       - 'server/**'
       - 'docs/rewrite/**'
       - 'shared/**'
-      - 'mobile/crates/**'
       - 'packaging/install/**'
       - 'scripts/server-notices.sh'
-      - 'scripts/build-mobile-libs.sh'
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
       - 'scripts/windows/**'
@@ -59,7 +55,7 @@ jobs:
             docs/rewrite/conformance
       # Every crate of every workspace is linted with -D warnings: server,
       # shared (+ its own ghostty-vt workspace), the conformance suite here,
-      # and the mobile crates in the mobile job below.
+      # and the mobile crates by scripts/check-mobile.sh on vm-ft.
       - name: Clippy
         run: |
           cargo clippy --manifest-path server/Cargo.toml --workspace --all-targets --locked -- -D warnings
@@ -81,52 +77,8 @@ jobs:
       - name: Release installers (install.sh, install.ps1, regina-core.json) against a local release
         run: scripts/test-release-installers.sh server/target/debug/regina-core
 
-  mobile:
-    # The app's crates (mobile/crates/*): each is its own workspace. regina-vt
-    # links the host libghostty-vt that scripts/build-mobile-libs.sh builds, and
-    # regina-client's tests run a real regina-core. mobile/regina/{data,gpu}
-    # live in the Exact toolchain's generated workspaces and build with the app.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target-mobile
-    steps:
-      - uses: actions/checkout@v4
-      - name: Ghostty sources (libghostty-vt)
-        run: git submodule update --init --depth 1 shared/vendor/ghostty
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            mobile/crates/regina-app -> ../../../target-mobile
-      - name: Host libghostty-vt (mobile/libs/host)
-        run: scripts/build-mobile-libs.sh --target host
-      - name: regina-core for regina-client's tests
-        run: cargo build --manifest-path server/Cargo.toml -p regina --locked
-      - name: Clippy and tests, every mobile crate
-        env:
-          REGINA_CORE_BIN: ${{ github.workspace }}/target-mobile/debug/regina-core
-        run: |
-          set -euo pipefail
-          for c in regina-frame regina-vt regina-terminal regina-render regina-client regina-app regina-tray; do
-            echo "::group::$c"
-            cargo clippy --manifest-path "mobile/crates/$c/Cargo.toml" --all-targets --locked -- -D warnings
-            cargo test --manifest-path "mobile/crates/$c/Cargo.toml" --locked
-            echo "::endgroup::"
-          done
-          # A crate added later is linted too, or this fails.
-          for m in mobile/crates/*/Cargo.toml; do
-            c=$(basename "$(dirname "$m")")
-            case " regina-frame regina-vt regina-terminal regina-render regina-client regina-app regina-tray " in
-              *" $c "*) ;;
-              *) echo "mobile/crates/$c is not in the clippy list of .github/workflows/server.yml" >&2; exit 1 ;;
-            esac
-          done
+  # The app's crates (mobile/crates/*) are linted and tested on vm-ft with
+  # scripts/check-mobile.sh, not here.
 
   macos-check:
     # The server type-checked for both Apple targets on Linux (Zig compiles
