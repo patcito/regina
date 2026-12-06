@@ -205,6 +205,35 @@ fn recorded_claude_code_and_codex_prompts_predict_after_their_first_echoes() {
 }
 
 #[test]
+fn a_hidden_cursor_program_gets_a_predicted_caret_only_where_it_draws_one() {
+    // Keys at "> " on row 10 of a program that hides the cursor; `caret` draws its own
+    // inverse cell after the text (as Claude Code), or none at all.
+    let typed = |caret: bool| {
+        let mut s = session(80, 24);
+        let now = Instant::now();
+        let after = |col: u16| if caret { format!("\x1b[7m \x1b[27m\x1b[10;{col}H") } else { String::new() };
+        data(&mut s, format!("\x1b[?1049h\x1b[?25l\x1b[10;1H> {}", after(3)).as_bytes(), now);
+        pty(&mut s, RAW, 0, now);
+        for (seq, k) in [(1u64, "a"), (2, "b")] {
+            press(&mut s, k.as_bytes(), now);
+            pty(&mut s, RAW, seq, now);
+            data(&mut s, format!("{k}{}", after(seq as u16 + 3)).as_bytes(), now);
+        }
+        press(&mut s, b"c", now);
+        pty(&mut s, RAW, 3, now);
+        s.link_mut().take();
+        s.frame()
+    };
+    let f = typed(true);
+    assert_eq!(predicted(&f).iter().map(|p| p.2.as_str()).collect::<String>(), "c");
+    assert_ne!(f.cell(5, 9).unwrap().bg, f.bg, "the caret moved after the c");
+    // No caret of the program's to move: nothing drawn early, no caret it would never draw.
+    let f = typed(false);
+    assert!(predicted(&f).is_empty(), "{:?}", predicted(&f));
+    assert!((0..80).all(|c| f.cell(c, 9).unwrap().bg == f.bg), "no caret invented");
+}
+
+#[test]
 fn a_recorded_bash_session_predicts_as_on_the_desktop() {
     let shown = replay(BASH_START, BASH, no_listing);
     let line1 = 8; // "echo hi" + Enter

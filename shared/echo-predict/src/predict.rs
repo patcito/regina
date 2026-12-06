@@ -644,7 +644,13 @@ impl Tui {
         if states.is_empty() {
             return Err(());
         }
-        Ok(states.into_iter().rev().find(|&k| ctx.cursor == (self.start + self.texts[k].len() as u16, row)))
+        let at = |k: usize| ctx.cursor == (self.start + self.texts[k].len() as u16, row);
+        if states.first() == Some(&self.matched) && at(self.matched) {
+            // The screen as it already was is no echo of a later state that looks the same (a
+            // key and its erase, or keys a password prompt never draws): nothing advanced.
+            return Ok(Some(self.matched));
+        }
+        Ok(states.into_iter().rev().find(|&k| at(k)))
     }
 }
 
@@ -1306,7 +1312,13 @@ impl Predictor {
             }
             let Some(t) = Tui::start(ctx, cell_at) else { return false };
             self.tui = Some(t);
+        } else if !backspace && self.tui.as_ref().is_some_and(|t| t.last().is_empty()) {
+            // Erased back to where the run began, maybe an empty input, where programs bind
+            // keys to commands (`?` in Claude Code and Codex): the key waits for its echo.
+            return false;
         }
+        // The row left of the caret is the program's, not a shell prompt to remember.
+        self.line_prompt = None;
         let t = self.tui.as_mut().expect("tui run");
         let mut next = t.last().clone();
         if backspace {
@@ -3847,5 +3859,70 @@ mod tests {
         p.on_output(b"x", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
         assert!(!p.is_showing(), "the finished frame confirmed it");
         assert!(p.tui.is_some(), "and the run goes on");
+    }
+
+    #[test]
+    fn a_full_screen_row_that_never_changed_proves_nothing() {
+        use crate::vt::Vt;
+        let now = Instant::now();
+        let key = |p: &mut Predictor, vt: &Vt, seq: u64, k: &[u8]| {
+            p.on_input(seq, k, &tui_ctx(vt), now, |c, r| vt.prediction_char(c, r));
+        };
+        let out = |p: &mut Predictor, vt: &mut Vt, bytes: &[u8]| {
+            vt.write(bytes);
+            p.on_output(bytes, &tui_ctx(vt), now, |c, r| vt.prediction_char(c, r));
+        };
+        // A password prompt in a full-screen program (sudo in a tmux pane): raw mode, nothing
+        // echoed. A key and its Backspace leave the row as it was, and a frame drawn elsewhere
+        // (a status line clock) must not count as their echo.
+        let mut vt = Vt::new(80, 24);
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"\x1b[?1049h\x1b[10;1HPassword: ");
+        p.on_pty_state(RAW, 0, now);
+        key(&mut p, &vt, 1, b"x");
+        p.on_pty_state(RAW, 1, now);
+        key(&mut p, &vt, 2, b"a");
+        key(&mut p, &vt, 3, b"\x7f");
+        p.on_pty_state(RAW, 3, now);
+        out(&mut p, &mut vt, b"\x1b7\x1b[24;70H12:00\x1b8");
+        assert!(!p.confirmed, "nothing was echoed");
+        key(&mut p, &vt, 4, b"s");
+        p.on_pty_state(RAW, 4, now);
+        assert!(p.overlay(&tui_ctx(&vt)).is_none(), "a password key drawn");
+
+        // A proven run erased back to its start: the next key may be a command to the program
+        // (`?` at an empty prompt shows Claude Code's shortcuts) and waits for its echo.
+        let mut vt = Vt::new(80, 24);
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"\x1b[?1049h\x1b[10;1H> ");
+        p.on_pty_state(RAW, 0, now);
+        for (seq, k) in [(1, b"a"), (2, b"b")] {
+            key(&mut p, &vt, seq, k);
+            p.on_pty_state(RAW, seq, now);
+            out(&mut p, &mut vt, k);
+        }
+        assert!(p.confirmed);
+        key(&mut p, &vt, 3, b"\x7f");
+        p.on_pty_state(RAW, 3, now);
+        out(&mut p, &mut vt, b"\x08 \x08");
+        key(&mut p, &vt, 4, b"?");
+        assert!(p.overlay(&tui_ctx(&vt)).is_none(), "? drawn on an emptied run");
+        // And the program's row is never remembered as a shell prompt.
+        let enter = |p: &mut Predictor, vt: &Vt, seq: u64| key(p, vt, seq, b"\r");
+        let mut vt = Vt::new(80, 24);
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"\x1b[?1049h\x1b[10;1H> ");
+        p.on_pty_state(RAW, 0, now);
+        for (seq, k) in [(1, b"a"), (2, b"b")] {
+            key(&mut p, &vt, seq, k);
+            p.on_pty_state(RAW, seq, now);
+            out(&mut p, &mut vt, k);
+        }
+        assert!(p.line_proven);
+        enter(&mut p, &vt, 3);
+        assert!(p.trusted.is_empty(), "{:?}", p.trusted);
     }
 }

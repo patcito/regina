@@ -1325,7 +1325,13 @@ impl<L: Link> TerminalSession<L> {
             });
         }
         // Predicted keys, drawn over the remote's cells until its echo replaces them.
-        if let Some(overlay) = self.prediction(predictions, frame.cursor.is_some()) {
+        // A program that hides the cursor gets the predicted caret only when its own caret
+        // (an inverse cell, Claude Code's) is under the overlay: one with no caret, or a caret
+        // drawn otherwise, would show one the program never draws.
+        let own_caret = |o: &Overlay| o.cells.iter().any(|p| grid.cell(p.col, p.row).is_some_and(|c| c.inverse));
+        if let Some(overlay) =
+            self.prediction(predictions, frame.cursor.is_some()).filter(|o| !o.caret || frame.cursor.is_some() || own_caret(o))
+        {
             if overlay.scroll && rows > 0 {
                 let w = cols as usize;
                 frame.cells.drain(..w);
