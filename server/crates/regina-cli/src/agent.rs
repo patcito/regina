@@ -90,9 +90,24 @@ pub fn from_hook(v: &Value) -> Option<Value> {
         "Notification" => {
             let kind = v["notification_type"].as_str().unwrap_or("");
             let msg = text(&v["message"]).unwrap_or_default();
-            let waiting = matches!(kind, "permission_prompt" | "idle_prompt" | "elicitation_dialog")
-                || msg.to_lowercase().contains("permission")
-                || msg.to_lowercase().contains("waiting for your input");
+            let lower = msg.to_lowercase();
+            // Only a real question is "waiting": a permission prompt or an
+            // elicitation dialog. Claude Code also fires `idle_prompt` ("Claude
+            // is waiting for your input") after about a minute of idleness when
+            // nothing is asked; the Stop hook already told the finish, so that
+            // says nothing new.
+            if kind == "idle_prompt" {
+                return None;
+            }
+            // Claude Code's other questions are real too: an MCP server's link dialog, a
+            // background agent that needs input, a worker's permission (also network access).
+            let waiting = matches!(
+                kind,
+                "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" | "worker_permission_prompt"
+            ) || lower.contains("permission");
+            if !waiting && lower.contains("waiting for your input") {
+                return None;
+            }
             let mut p = json!({"event": if waiting { "waiting" } else { "info" }, "body": msg});
             if let Some(t) = text(&v["title"]) {
                 p["title"] = t.into();
@@ -225,6 +240,20 @@ mod tests {
         let n = json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash",
             "title": "Claude Code", "notification_type": "permission_prompt"});
         assert_eq!(from_hook(&n).unwrap(), json!({"event": "waiting", "body": "Claude needs your permission to use Bash", "title": "Claude Code"}));
+        let elicit = json!({"hook_event_name": "Notification", "message": "Claude Code needs your input",
+            "notification_type": "elicitation_dialog"});
+        assert_eq!(from_hook(&elicit).unwrap()["event"], "waiting");
+        // Questions whose words do not say "permission": still waiting.
+        for (kind, msg) in [
+            ("elicitation_url_dialog", "An MCP server needs your input"),
+            ("agent_needs_input", "reviewer needs your input"),
+            ("worker_permission_prompt", "worker needs network access to example.com"),
+        ] {
+            let q = json!({"hook_event_name": "Notification", "message": msg, "notification_type": kind});
+            assert_eq!(from_hook(&q).unwrap()["event"], "waiting", "{kind}");
+        }
+        let old_permission = json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash"});
+        assert_eq!(from_hook(&old_permission).unwrap()["event"], "waiting");
         let info = json!({"hook_event_name": "Notification", "message": "Compacted", "notification_type": "other"});
         assert_eq!(from_hook(&info).unwrap()["event"], "info");
         let ask = json!({"hook_event_name": "UserPromptSubmit", "prompt": "\n  fix the login bug\nand add a test"});
@@ -232,6 +261,22 @@ mod tests {
         assert!(from_hook(&json!({"hook_event_name": "SessionStart"})).is_none());
         assert!(from_hook(&json!({"hook_event_name": "SubagentStop"})).is_none());
         assert!(from_hook(&json!({"nothing": 1})).is_none());
+    }
+
+    /// Claude Code's idle reminder fires after about a minute without input,
+    /// even when nothing is asked (a finished turn, a ghost-text suggestion in
+    /// the prompt). It is not a question: no push at all, so no "needs you".
+    #[test]
+    fn claude_idle_prompt_is_not_a_question() {
+        let idle = json!({"hook_event_name": "Notification", "message": "Claude is waiting for your input",
+            "title": "Claude Code", "notification_type": "idle_prompt"});
+        assert!(from_hook(&idle).is_none());
+        // Builds that send no notification_type: the same words say the same thing.
+        let untyped = json!({"hook_event_name": "Notification", "message": "Claude is waiting for your input"});
+        assert!(from_hook(&untyped).is_none());
+        // idle_prompt wins over its words.
+        let odd = json!({"hook_event_name": "Notification", "message": "Claude needs your permission", "notification_type": "idle_prompt"});
+        assert!(from_hook(&odd).is_none());
     }
 
     #[test]
