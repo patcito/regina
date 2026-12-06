@@ -85,6 +85,8 @@ if [ "$PLATFORM" = android ]; then
   LOCAL_KEY=0
   if [ "$set_keys" = 0 ] && [ "$BUNDLE" = 0 ] && [ "$DRY_RUN" = 0 ]; then
     local_android_key
+    # The sandbox's copy of the key lives only as long as this build.
+    [ -z "$LOCAL_KEY_STAGED" ] || trap 'rm -f -- "$LOCAL_KEY_STAGED"' EXIT
     LOCAL_KEY=1
     set_keys=4
   fi
@@ -220,16 +222,8 @@ dest="$out_dir/$name.$ext"
 # An APK signed with any other key than the one asked for would not install
 # over the last build (see LOCAL_KEY above): refuse it rather than ship it.
 if [ "$PLATFORM" = android ] && [ "$BUNDLE" = 0 ]; then
-  want="$(keystore_cert_sha256)"
-  got="$(apk_cert_sha256 "$dest")"
-  if [ -z "$got" ]; then
-    note "apksigner not found: the APK's signing certificate was not checked"
-  elif [ -z "$want" ] || [ "$got" != "$want" ]; then
-    rm -f -- "$dest"
-    die "the APK is signed with certificate ${got:0:16}…, not the key asked for (${want:0:16}…); removed $dest"
-  else
-    note "signed with $([ "$LOCAL_KEY" = 1 ] && echo "this machine's local key" || echo "the given key") (certificate sha256 ${got:0:16}…)"
-  fi
+  got="$(check_apk_cert "$dest")" || exit 1
+  [ -z "$got" ] || note "signed with $([ "$LOCAL_KEY" = 1 ] && echo "this machine's local key" || echo "the given key") (certificate sha256 ${got:0:16}…)"
 fi
 receipt="${artifact%.ipa}.receipt.json"
 [ "$PLATFORM" = ios ] && [ -f "$receipt" ] && [ "$receipt" != "$out_dir/$name.receipt.json" ] && cp -f "$receipt" "$out_dir/$name.receipt.json"

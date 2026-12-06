@@ -222,6 +222,36 @@ if group scripts; then
     expect "the local key is made once, 0600, and read back with the same certificate" 0 "^same [0-9a-f]{64} 600$" -- \
       env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k2/android-local.keystore" bash -c \
       ". '$S/lib.sh' && local_android_key && a=\$(keystore_cert_sha256) && unset EXACT_KEYSTORE_PASSWORD && local_android_key && b=\$(keystore_cert_sha256) && [ \"\$a\" = \"\$b\" ] && echo same \$a \$(stat -c %a \"\$EXACT_KEYSTORE\")"
+    # Two first builds at once: without the lock each made a key and the last
+    # overwrote the first, so the first build's APK had a certificate of its own.
+    expect "builds that start at once on a machine with no key make one key, not one each" 0 "^one [0-9a-f]{64}$" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k3/android-local.keystore" bash -c \
+      ". '$S/lib.sh' && for i in 1 2 3 4; do (local_android_key && keystore_cert_sha256) >'$T/k3.cert.'\$i & done; wait; local_android_key && keystore_cert_sha256 >'$T/k3.cert.final' && for f in '$T'/k3.cert.*; do [ -s \"\$f\" ] || exit 1; done && [ \"\$(sort -u '$T'/k3.cert.* | wc -l)\" = 1 ] && ! ls '$T/k3' | grep -q tmp && echo one \$(cat '$T/k3.cert.final')"
+    mkdir -p "$T/k4" "$T/k5"
+    echo damaged >"$T/k4/android-local.keystore"; echo pw >"$T/k4/android-local.keystore.pass"
+    expect "a local key that cannot be read is refused and left as it is, never replaced" 1 "cannot be read with the password" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k4/android-local.keystore" bash -c \
+      ". '$S/lib.sh'; (local_android_key); s=\$?; grep -qx damaged '$T/k4/android-local.keystore' || s=0; exit \$s"
+    cp "$T/k2/android-local.keystore" "$T/k5/"
+    expect "a local key without its password file is refused" 1 "has no password file" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k5/android-local.keystore" bash -c ". '$S/lib.sh' && local_android_key"
+    # The certificate check after a build, against a stand-in apksigner.
+    mkdir -p "$T/sdk/build-tools/99.0.0"
+    cat >"$T/sdk/build-tools/99.0.0/apksigner" <<'FAKE'
+#!/bin/sh
+[ "$FAKE_DIGEST" = fail ] && { echo "DOES NOT VERIFY" >&2; exit 1; }
+echo "Signer #1 certificate SHA-256 digest: $FAKE_DIGEST"
+FAKE
+    chmod +x "$T/sdk/build-tools/99.0.0/apksigner"
+    check=(env -u BASH_ENV REGINA_NO_SAFEWRAP=1 ANDROID_HOME="$T/sdk" REGINA_ANDROID_LOCAL_KEY="$T/k2/android-local.keystore" bash -c)
+    expect "an APK signed with the key asked for passes the certificate check and is kept" 0 "^kept [0-9a-f]{64}$" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/a.apk' && d=\$(FAKE_DIGEST=\$(keystore_cert_sha256) check_apk_cert '$T/a.apk') && [ -f '$T/a.apk' ] && echo kept \$d"
+    expect "an APK signed with another key is refused and removed" 1 "removed $T/b.apk" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/b.apk' && (FAKE_DIGEST=$(printf '0%.0s' {1..64}) check_apk_cert '$T/b.apk'); s=\$?; [ -f '$T/b.apk' ] && s=0; exit \$s"
+    expect "an APK apksigner cannot verify is refused and removed, not passed as unchecked" 1 "none apksigner could verify.*removed $T/c.apk" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/c.apk' && (FAKE_DIGEST=fail check_apk_cert '$T/c.apk'); s=\$?; [ -f '$T/c.apk' ] && s=0; exit \$s"
+    expect "an APK is refused when the key asked for cannot be read" 1 "unreadable keystore.*removed $T/d.apk" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/d.apk' && d=\$(keystore_cert_sha256) && (EXACT_KEYSTORE_PASSWORD=wrong FAKE_DIGEST=\$d check_apk_cert '$T/d.apk'); s=\$?; [ -f '$T/d.apk' ] && s=0; exit \$s"
   fi
   expect "the default build number grows with time and is never 1" 0 "^ok$" -- \
     env -u EXACT_BUILD_NUMBER bash -c ". '$S/lib.sh' && n=\$(build_number) && [ \"\$n\" -gt 400000 ] && [ \"\$n\" -lt 2100000000 ] && echo ok"
