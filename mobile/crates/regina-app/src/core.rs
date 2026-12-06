@@ -23,6 +23,7 @@ use crate::screen::Screen;
 mod pane_ops;
 pub use pane_ops::{FloatView, PaneDivider, PaneLayoutView, PanePlace};
 mod worktrees;
+mod icons;
 pub use worktrees::{WorktreeRow, WorktreeView};
 
 /// A task goes to a new program this long after it started (it needs a moment to listen).
@@ -101,6 +102,9 @@ pub struct WorkspaceSection {
     pub can_down: bool,
     /// Its git as the desktop sidebar last read it (`None`: not a repo, not read yet, or not a space).
     pub git: Option<crate::git::GitInfo>,
+    /// Its project's icon as the desktop sidebar last read it, a `data:` URL ("": none, not read
+    /// yet, or not a space): drawn instead of the letter ([`crate::project_icons`]).
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +127,9 @@ pub struct SessionRow {
     /// What it runs as 0.1.27 showed it (its logo), and whether the Agents panel lists it.
     pub program: crate::programs::Program,
     pub agent: bool,
+    /// The icon of the project its folder is in, a `data:` URL ("": none, or not read): the
+    /// desktop sidebar's folder groups draw it unless an agent runs there ([`crate::project_icons`]).
+    pub project_icon: String,
 }
 
 /// One host's machines, as its core last listed them, and the calls in flight.
@@ -723,6 +730,11 @@ pub struct AppCore {
     git_book: BTreeMap<String, worktrees::GitSlot>,
     git_calls: BTreeMap<(HostId, u64), worktrees::GitCall>,
     git_visible: Vec<(HostId, String)>,
+    /// Each sidebar place's project icon, the `project.icon` calls in flight, and the workspaces
+    /// the sidebar shows ([`icons`]).
+    icon_book: BTreeMap<icons::IconPlace, icons::IconSlot>,
+    icon_calls: BTreeMap<(HostId, u64), icons::IconPlace>,
+    icon_visible: Vec<(HostId, String)>,
     worktree: Option<worktrees::WorktreeJob>,
     worktree_seq: u64,
 }
@@ -795,6 +807,9 @@ impl AppCore {
             git_book: BTreeMap::new(),
             git_calls: BTreeMap::new(),
             git_visible: Vec::new(),
+            icon_book: BTreeMap::new(),
+            icon_calls: BTreeMap::new(),
+            icon_visible: Vec::new(),
             worktree: None,
             worktree_seq: 0,
         }
@@ -1471,6 +1486,7 @@ impl AppCore {
                         self.transfer_answer(&host, token, result);
                     } else if self.git_calls.contains_key(&(host.clone(), token)) {
                         self.git_answer(&host, token, result);
+                    } else if self.icon_answer(&host, token, &result) {
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
                     } else if self.previous_answer(&host, token, &result) {
@@ -1484,6 +1500,7 @@ impl AppCore {
         self.poll_machines(now);
         self.poll_previous(now);
         self.poll_git(now);
+        self.poll_icons(now);
         self.send_due(now);
         self.tell_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a
@@ -2106,6 +2123,7 @@ impl AppCore {
             host_name: h.name.clone(),
             program: t.shown(),
             agent: t.is_agent(),
+            project_icon: String::new(),
         }
     }
 
@@ -2193,7 +2211,18 @@ impl AppCore {
                     continue;
                 }
                 let wkey = format!("{}{}{}", h.id, crate::model::KEY_SEP, w.id);
-                let all_rows: Vec<SessionRow> = w.terminals.iter().map(|t| self.row(&h, &w.name, t, clock)).collect();
+                let on = Some(on).filter(|m| !m.is_empty());
+                let all_rows: Vec<SessionRow> = w
+                    .terminals
+                    .iter()
+                    .map(|t| {
+                        let mut r = self.row(&h, &w.name, t, clock);
+                        if let Some((m, cwd)) = Self::terminal_place(on, t) {
+                            r.project_icon = self.icon_at(&h.id, m.as_deref(), &cwd);
+                        }
+                        r
+                    })
+                    .collect();
                 view.total += all_rows.len();
                 let rows: Vec<SessionRow> = all_rows
                     .into_iter()
@@ -2219,6 +2248,7 @@ impl AppCore {
                 let at = group.iter().position(|d| *d == w.id);
                 let cwd = w.terminals.iter().map(|t| t.cwd.trim()).find(|c| !c.is_empty()).unwrap_or(&w.cwd);
                 let git = self.git_at(&h.id, &w.id, Some(machine.as_str()).filter(|m| !m.is_empty()), cwd);
+                let icon = self.icon_at(&h.id, Some(machine.as_str()), cwd);
                 block.workspaces.push(WorkspaceSection {
                     collapsed: !filtering && q.collapsed.contains(&wkey),
                     key: wkey,
@@ -2232,6 +2262,7 @@ impl AppCore {
                     can_up: at.is_some_and(|i| i > 0),
                     can_down: at.is_some_and(|i| i + 1 < group.len()),
                     git,
+                    icon,
                 });
             }
             let filtering = !needle.is_empty() || !statuses.is_empty();

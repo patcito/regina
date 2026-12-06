@@ -1017,6 +1017,14 @@ What the desktop adds (all of it also harmless on a phone):
     (red), ahead and behind. A linked worktree whose main checkout has a space on the same machine is drawn under that
     space with 0.1.27's `├─`/`└─`. That is a grouping of the sidebar's rows only: 0.1.27 moved the spaces in the
     document (`space.move`), this app does not, and the phone's list keeps the core's order.
+  - **A space's project icon** (prettymux's rule, `regina_app::project_icons`). Every space the sidebar shows, and every
+    terminal of a host's folder groups, asks `project.icon {cwd, on}` of its core when the core lists the
+    `project_icon` feature: the core finds the project's root and its favicon or logo where the files are (on the
+    space's own machine through `on`) and sends a PNG, WebP or SVG of at most 64 KiB (see COMPAT A5). When first shown,
+    when its folder changes and every 5 min after (`REFRESH_MS`), at most four per host at a time, never waited for.
+    The app checks the bytes against the type, makes it a `data:` URL (`Section.icon`, `Row.projectIcon`) and draws it
+    in place of the letter (`SpaceAvatar`); a terminal row draws it in place of its program glyph unless an agent runs
+    there, whose logo stays. No icon, an older core or a failed call: the letter, as before.
   - **New Worktree / Open Worktree** (0.1.27's `worktree` mod), from the space menu, in a dialog. New: the field starts as
     the space's branch; Create runs `git show-ref --verify --quiet refs/heads/<branch>` in the main checkout, then
     `git worktree add <path> <branch>` (it exists) or `git worktree add -b <branch> <path> HEAD` in the space's

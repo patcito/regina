@@ -662,6 +662,52 @@ fn the_port_passes_a_machine_call_to_the_core_and_returns_its_answer_or_its_refu
     assert!(call("machine.nope", serde_json::json!({})).is_err());
 }
 
+/// project.icon over the polled port, the way the app's sidebar asks it: the core lists the
+/// feature, finds the icon where the files are and sends it base64; the ALPN, the hello and every
+/// other call are as before (an app that does not know the feature ignores it).
+#[test]
+fn the_port_asks_a_projects_icon_of_a_core_that_lists_project_icon() {
+    use regina_client::port::{Network, PortEvent, Request};
+    let core = Core::start();
+    let proj = core.root.join("proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(proj.join("public")).unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4"/></svg>"#;
+    std::fs::write(proj.join("public/favicon.svg"), svg).unwrap();
+    let net = Network::new(quick());
+    let conn = net.dial(core.host());
+    let mut seen = Vec::new();
+    let mut wait = |what: &str, pred: &dyn Fn(&PortEvent) -> bool| -> PortEvent {
+        until(what, LONG, || {
+            seen.extend(net.drain().into_iter().map(|(_, e)| e));
+            let at = seen.iter().position(pred)?;
+            Some(seen.remove(at))
+        })
+    };
+    let PortEvent::State(ConnectionState::Connected { features, .. }) =
+        wait("connected", &|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })))
+    else {
+        unreachable!()
+    };
+    assert!(features.all.iter().any(|f| f == "project_icon"), "{features:?}");
+    let mut call = |params: serde_json::Value| -> std::result::Result<serde_json::Value, String> {
+        let n = net.request(conn, Request::Rpc { method: "project.icon".into(), params: params.to_string() }).unwrap();
+        let PortEvent::Reply { result, .. } = wait("reply", &|e| matches!(e, PortEvent::Reply { request, .. } if *request == n)) else {
+            unreachable!()
+        };
+        result.map(|text| serde_json::from_str(&text).unwrap()).map_err(|e| e.message)
+    };
+    let r = call(serde_json::json!({"cwd": proj.join("src")})).unwrap();
+    assert_eq!(r["root"], serde_json::json!(std::fs::canonicalize(&proj).unwrap()));
+    assert_eq!(r["icon"]["mime"], "image/svg+xml");
+    assert_eq!(r["icon"]["name"], "favicon.svg");
+    assert_eq!(r["icon"]["bytes"], svg.len());
+    let none = call(serde_json::json!({"cwd": core.root.join("state")})).unwrap();
+    assert_eq!(none["icon"], serde_json::Value::Null);
+    assert!(call(serde_json::json!({})).is_err(), "cwd is required");
+}
+
 #[test]
 fn the_port_runs_a_typed_exec_on_the_core_and_answers_its_output_decoded() {
     use regina_client::exec::ExecCall;

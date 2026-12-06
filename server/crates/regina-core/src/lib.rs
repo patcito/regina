@@ -17,6 +17,7 @@ pub mod outbox;
 pub mod paths;
 pub mod platform;
 pub mod previous;
+pub mod project_icon;
 pub mod record;
 pub mod resume;
 pub mod serve;
