@@ -55,7 +55,7 @@ fn lost_or_finished(t: &Term, rec: &crate::record::Record) -> RpcError {
 }
 
 /// Waits until an agent may type (T9). Errors when cancelled.
-async fn gate(ctx: Option<&Ctx>, core: &Core, t: &Arc<Term>) -> Result<(), RpcError> {
+pub(crate) async fn gate(ctx: Option<&Ctx>, core: &Core, t: &Arc<Term>) -> Result<(), RpcError> {
     let quiet = Duration::from_millis(core.config.notes_quiet_ms);
     let draft_wait = Duration::from_millis(core.config.draft_wait_ms);
     let settle = Duration::from_millis(env_ms("REGINA_SETTLE_MS", 800));
@@ -131,6 +131,11 @@ fn sender_tag(ctx: &Ctx, p: &Value, target: &Term) -> Option<String> {
 
 /// Types `text` then the submit key (paste mode when the program asked).
 pub async fn deliver(t: &Arc<Term>, text: &str) -> Result<(), RpcError> {
+    deliver_with(t, text, true).await
+}
+
+/// [`deliver`], with or without the submit key after the text.
+pub async fn deliver_with(t: &Arc<Term>, text: &str, submit_key: bool) -> Result<(), RpcError> {
     let (paste, gap, submit) = {
         let st = t.lock();
         (
@@ -148,6 +153,9 @@ pub async fn deliver(t: &Arc<Term>, text: &str) -> Result<(), RpcError> {
         Some(k) => key_bytes(t, &k)?,
         None => b"\r".to_vec(),
     };
+    if !submit_key {
+        return type_steps(t, vec![(body.into_bytes(), Duration::ZERO)]).await;
+    }
     type_steps(t, vec![(body.into_bytes(), Duration::from_millis(gap)), (submit, Duration::ZERO)]).await
 }
 

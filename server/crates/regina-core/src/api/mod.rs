@@ -5,6 +5,7 @@ pub mod agent_theme;
 pub mod files;
 pub mod project;
 pub mod server;
+pub mod telegram;
 pub mod terminal;
 
 use crate::conn::Conn;
@@ -138,6 +139,14 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "machine.exec" => files::exec(ctx, p).await,
         "project.icon" => project::icon(ctx, p).await,
         "agent.theme" => agent_theme::theme(ctx, p).await,
+        "telegram.status" => telegram::status(ctx).await,
+        "telegram.general.set" => telegram::general_set(ctx, p).await,
+        "telegram.link.get" => telegram::link_get(ctx, p).await,
+        "telegram.link.set" => telegram::link_set(ctx, p).await,
+        "telegram.link.clear" => telegram::link_clear(ctx, p).await,
+        "telegram.link.mute" => telegram::link_mute(ctx, p).await,
+        "telegram.link.approve" => telegram::link_approve(ctx, p).await,
+        "telegram.link.test" => telegram::link_test(ctx, p).await,
         "file.read" => files::read(ctx, p).await,
         "file.read_bytes" => files::read_bytes(ctx, p).await,
         "file.write" => files::write(ctx, p).await,

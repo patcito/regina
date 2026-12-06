@@ -23,6 +23,7 @@ mod script;
 mod server;
 #[cfg(windows)]
 mod setup;
+mod telegram;
 mod terminal;
 mod tty;
 mod update;
@@ -197,6 +198,7 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
         }
         "attach" => attach::main(ctx, rest),
         "agent" => agent::main(ctx, rest),
+        "telegram" => telegram::main(ctx, rest),
         "exec" | "file" | "cp" | "forward" => files::main(ctx, &cmd, rest),
         "server" => server::main(ctx, rest),
         "machine" => machine::main(ctx, rest),

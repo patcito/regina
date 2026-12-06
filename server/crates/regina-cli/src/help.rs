@@ -25,6 +25,7 @@ Talk to programs
   interrupt [t]              press its stop key and report
   wait [t]                   wait for it (--children any|all, --output X)
   agent notify               say what this terminal's agent does or finished (hooks)
+  telegram                   link a tab to a Telegram chat (docs/telegram-bridge.md)
   put <t> <file>             send a file beside it
   ports [t]                  ports its programs listen on (--udp)
 
@@ -68,6 +69,7 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("mouse", _) => "mouse <TERMINAL> <move|down|up|drag|scroll> --at ROW,COL [--button B] [--mods shift,ctrl,alt]",
         ("interrupt", _) => "interrupt [TERMINAL] [--timeout S]",
         ("agent", _) => "agent notify [--from claude|codex|auto] [--event done|waiting|working|info] [--title T] [--body B]\n    [--doing D] [--summary S] [--id I] [--quiet] [--terminal T]\n\nTells Regina what this terminal's agent does, finished or waits for: the record's activity, and a\nnotification when there is a title or body. With --from it reads an agent hook's JSON (Claude Code:\nstdin; Codex notify: the last argument), never starts a core, prints nothing and always exits 0.\nSee docs/agent-notify.md for the hook settings.",
+        ("telegram", _) => "telegram [status] [--on M]\ntelegram token [--clear] [--on M]      (the general bot's token, read from stdin)\ntelegram link <TAB> [--chat ID] [--own-token | --general-token] [--output on|off] [--screen on|off]\n    [--input on|off] [--allow ID,ID] [--confirm on|off] [--hear-agents on|off] [--unaddressed one|all|none]\ntelegram unlink|test <TAB>\ntelegram mute <TAB> <KIND> [--off]     (done, waiting, error, urgent, command, message, ended, output)\ntelegram allow <TAB> <USER-ID> [--refuse]\ntelegram on|off [--input] [--on M]\n\nLinks a tab to a Telegram chat: its agent's words (and screen text) go there, and allowed people's\nmessages are typed into it. --own-token reads the tab's own bot token from stdin. No command prints a\ntoken. See docs/telegram-bridge.md, and read its security section before turning input on.",
         ("wait", _) => "wait [TERMINAL] [--children any|all] [--output TEXT] [--timeout S]\n\nAlways exits 0; the reason tells how it ended.",
         ("put", _) => "put <TERMINAL> <FILE>",
         ("ports", _) => "ports [TERMINAL] [--udp]",

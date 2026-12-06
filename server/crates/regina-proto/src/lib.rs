@@ -35,6 +35,7 @@ pub const FEATURES: &[&str] = &[
     "forward_loopback_host",
     "project_icon",
     "agent_theme",
+    "telegram_bridge",
 ];
 
 /// The OpenRPC document `rpc.discover` serves (the API baseline of 0.1.39,
@@ -75,8 +76,12 @@ mod tests {
     #[test]
     fn openrpc_lists_the_51_methods_and_the_added_ones() {
         let m = super::methods();
-        // 0.1.39's 51, server.import_previous (0.1.40), terminal.notify (0.1.41), project.icon and agent.theme.
-        assert_eq!(m.len(), 55);
+        // 0.1.39's 51, server.import_previous (0.1.40), terminal.notify (0.1.41), project.icon, agent.theme
+        // and the eight telegram.* methods.
+        assert_eq!(m.len(), 63);
+        for t in ["status", "general.set", "link.get", "link.set", "link.clear", "link.mute", "link.approve", "link.test"] {
+            assert!(m.contains(&format!("telegram.{t}")), "telegram.{t}");
+        }
         assert!(m.contains(&"server.import_previous".to_string()));
         assert!(m.contains(&"terminal.notify".to_string()));
         assert!(m.contains(&"project.icon".to_string()));
@@ -91,14 +96,21 @@ mod tests {
     #[test]
     fn project_icon_is_a_feature_added_at_the_end() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 2));
-        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 3));
+        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 3));
+        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 4));
     }
 
     /// agent.theme is announced by `agent_theme`, after project_icon (the same rules).
     #[test]
-    fn agent_theme_is_the_newest_feature() {
-        assert_eq!(super::FEATURES.last(), Some(&"agent_theme"));
+    fn agent_theme_comes_after_project_icon() {
+        let f = super::FEATURES;
+        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 2));
+    }
+
+    /// The telegram.* methods are announced by `telegram_bridge`, after agent_theme (the same rules).
+    #[test]
+    fn telegram_bridge_is_the_newest_feature() {
+        assert_eq!(super::FEATURES.last(), Some(&"telegram_bridge"));
     }
 
     /// Every parser of client- or peer-supplied bytes, fed noise (raw bytes,

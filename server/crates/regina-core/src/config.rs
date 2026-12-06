@@ -52,6 +52,9 @@ pub struct Config {
     /// Read agent signals (notifications, progress, tab status) from the
     /// output into the record's `activity` (on by default).
     pub agent_signals: bool,
+    /// The Telegram bridge (docs/telegram-bridge.md). `telegram = false`
+    /// turns it off for good on this machine: no app can turn it back on.
+    pub telegram: bool,
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {
@@ -80,6 +83,7 @@ impl Default for Config {
             login_records: "remote".into(),
             resume_rules: Vec::new(),
             agent_signals: true,
+            telegram: true,
         }
     }
 }
@@ -188,6 +192,9 @@ impl Config {
         }
         if let Some(v) = bool_of("agent_signals")? {
             c.agent_signals = v;
+        }
+        if let Some(v) = bool_of("telegram")? {
+            c.telegram = v;
         }
         if let Some(v) = secs_of("notes_quiet")? {
             c.notes_quiet_ms = v;

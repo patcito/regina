@@ -3106,6 +3106,256 @@
           "agents"
         ],
         "type": "object"
+      },
+      "TelegramBot": {
+        "description": "A bot: its numeric id and @username (without @).",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username"
+        ],
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "TelegramLink": {
+        "description": "A tab's link (docs/telegram-bridge.md). `token` says where its token comes from, never the token. `live_input`: a message could be typed now (the app's badge).",
+        "properties": {
+          "terminal": {
+            "type": "string"
+          },
+          "linked": {
+            "type": "boolean"
+          },
+          "token": {
+            "enum": [
+              "own",
+              "general",
+              "none"
+            ],
+            "type": "string"
+          },
+          "bot": {
+            "$ref": "#/components/schemas/TelegramBot"
+          },
+          "chat": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output": {
+            "type": "boolean"
+          },
+          "screen": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": "boolean"
+          },
+          "allow": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "hear_agents": {
+            "type": "boolean"
+          },
+          "unaddressed": {
+            "enum": [
+              "one",
+              "all",
+              "none",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "muted": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pending": {
+            "items": {
+              "properties": {
+                "user": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "ms": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "`starting`, `ok`, `conflict`, `unauthorized`, `error`, `no_token` or `off`.",
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ignored": {
+            "description": "The last reason an update was not typed, and how many were not.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "live_input": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "terminal",
+          "linked",
+          "token",
+          "live_input"
+        ],
+        "type": "object"
+      },
+      "TelegramStatus": {
+        "description": "The bridge of one core.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": "boolean"
+          },
+          "redact_defaults": {
+            "type": "boolean"
+          },
+          "redact": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "general": {
+            "properties": {
+              "token": {
+                "description": "Whether a general token is set.",
+                "type": "boolean"
+              },
+              "bot": {
+                "$ref": "#/components/schemas/TelegramBot"
+              }
+            },
+            "type": "object"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/TelegramLink"
+            },
+            "type": "array"
+          },
+          "bots": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "username": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "chats_seen": {
+                  "items": {
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "type": "string"
+                      },
+                      "ms": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled",
+          "input",
+          "general",
+          "links",
+          "bots"
+        ],
+        "type": "object"
+      },
+      "TelegramCleared": {
+        "properties": {
+          "cleared": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cleared"
+        ],
+        "type": "object"
+      },
+      "TelegramSent": {
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sent"
+        ],
+        "type": "object"
       }
     }
   },
@@ -6605,6 +6855,842 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/AgentThemeResult"
+        }
+      }
+    },
+    {
+      "description": "The Telegram bridge of this core (feature `telegram_bridge`, docs/telegram-bridge.md): its switches, the general bot, every linked tab, every bot it polls and the chats each saw. Never a token. Here or on a machine (`on`).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "telegram.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "On another machine (see `rgn machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `rgn machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramStatus"
+        }
+      }
+    },
+    {
+      "description": "Sets the bridge's switches, redaction patterns and general bot token (checked with Telegram's getMe before it is kept; `null` clears it). The token is never given back. Here or on a machine (`on`).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "telegram.general.set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The general bot token, or null to clear it.",
+          "name": "token",
+          "required": false,
+          "schema": {
+            "description": "The general bot token, or null to clear it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The whole bridge.",
+          "name": "enabled",
+          "required": false,
+          "schema": {
+            "description": "The whole bridge.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Input from Telegram, for every tab.",
+          "name": "input",
+          "required": false,
+          "schema": {
+            "description": "Input from Telegram, for every tab.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The built-in secret patterns.",
+          "name": "redact_defaults",
+          "required": false,
+          "schema": {
+            "description": "The built-in secret patterns.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Extra redaction patterns (regular expressions; at most 32 of at most 200 characters).",
+          "name": "redact",
+          "required": {
+            "items": {
+              "type": "string"
+            }
+          },
+          "schema": {
+            "description": "Extra redaction patterns (regular expressions; at most 32 of at most 200 characters).",
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "On another machine (see `rgn machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `rgn machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramStatus"
+        }
+      }
+    },
+    {
+      "description": "A tab's link to a Telegram chat (never its token).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "telegram.link.get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramLink"
+        }
+      }
+    },
+    {
+      "description": "Links a tab to a chat, or changes its link (only the fields given). A token is checked with getMe before it is kept and never given back; `token: null` makes the tab use the general bot. Input is typed only from the allowed user ids, in the linked chat.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "telegram.link.set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The tab's own bot token; null: use the general one.",
+          "name": "token",
+          "required": false,
+          "schema": {
+            "description": "The tab's own bot token; null: use the general one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The chat (group) id; a group's is negative.",
+          "name": "chat",
+          "required": false,
+          "schema": {
+            "description": "The chat (group) id; a group's is negative.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Send the agent's words.",
+          "name": "output",
+          "required": false,
+          "schema": {
+            "description": "Send the agent's words.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Send screen text (kind `output`).",
+          "name": "screen",
+          "required": false,
+          "schema": {
+            "description": "Send screen text (kind `output`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Type allowed people's messages.",
+          "name": "input",
+          "required": false,
+          "schema": {
+            "description": "Type allowed people's messages.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Telegram user ids whose messages are typed.",
+          "name": "allow",
+          "required": {
+            "items": {
+              "type": "integer"
+            }
+          },
+          "schema": {
+            "description": "Telegram user ids whose messages are typed.",
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Hold a new sender's message until allowed.",
+          "name": "confirm",
+          "required": false,
+          "schema": {
+            "description": "Hold a new sender's message until allowed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Take the other agents' words in this chat as input (local relay).",
+          "name": "hear_agents",
+          "required": false,
+          "schema": {
+            "description": "Take the other agents' words in this chat as input (local relay).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "For the chat: a message that mentions no bot and replies to none goes to `one` tab (only when one takes input), `all`, or `none`.",
+          "name": "unaddressed",
+          "required": {
+            "enum": [
+              "one",
+              "all",
+              "none",
+              null
+            ]
+          },
+          "schema": {
+            "description": "For the chat: a message that mentions no bot and replies to none goes to `one` tab (only when one takes input), `all`, or `none`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramLink"
+        }
+      }
+    },
+    {
+      "description": "Unlinks a tab (its link and its own token are forgotten).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "telegram.link.clear",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramCleared"
+        }
+      }
+    },
+    {
+      "description": "Turns one kind of message off (or on again) for a tab: what ⛔ on Telegram does.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "telegram.link.mute",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "`done`, `waiting`, `error`, `urgent`, `command`, `message`, `ended` or `output`.",
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "description": "`done`, `waiting`, `error`, `urgent`, `command`, `message`, `ended` or `output`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "True: off (default); false: send it again.",
+          "name": "muted",
+          "required": false,
+          "schema": {
+            "description": "True: off (default); false: send it again.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramLink"
+        }
+      }
+    },
+    {
+      "description": "Allows a sender (and types their held message when it is under 10 minutes old), or refuses them.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "telegram.link.approve",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The Telegram user id.",
+          "name": "user",
+          "required": true,
+          "schema": {
+            "description": "The Telegram user id.",
+            "type": "integer"
+          }
+        },
+        {
+          "description": "True: allow (default); false: refuse.",
+          "name": "allow",
+          "required": false,
+          "schema": {
+            "description": "True: allow (default); false: refuse.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramLink"
+        }
+      }
+    },
+    {
+      "description": "Sends one test message to the tab's chat, now.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "disabled"
+          },
+          "message": "disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "forbidden"
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_token"
+          },
+          "message": "needs_token"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_chat"
+          },
+          "message": "needs_chat"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "telegram"
+          },
+          "message": "telegram"
+        }
+      ],
+      "name": "telegram.link.test",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The tab's terminal: `t7`, a name, or `machine/t7` (the call goes to that machine's core).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TelegramSent"
         }
       }
     },

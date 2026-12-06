@@ -23,6 +23,7 @@ pub mod record;
 pub mod resume;
 pub mod serve;
 pub mod store;
+pub mod telegram;
 pub mod term;
 pub mod viewer;
 
