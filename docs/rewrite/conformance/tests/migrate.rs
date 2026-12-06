@@ -521,3 +521,171 @@ async fn h9n_other_app_hosts_are_left_alone() {
     assert!(out["migrated"]["left_out"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("hosts.json")), "{out}");
     assert_eq!(std::fs::read(app_hosts(&s)).unwrap(), before, "untouched");
 }
+
+/// The previous config's quic_listen (previous_world picks a free port).
+fn previous_listen(s: &Server) -> String {
+    let text = std::fs::read_to_string(s.root.join("config/prev-core/config.toml")).unwrap();
+    let line = text.lines().find(|l| l.starts_with("quic_listen = ")).unwrap();
+    line.trim_start_matches("quic_listen = \"").trim_end_matches('"').to_string()
+}
+
+fn write_previous_config(s: &Server, text: &str) {
+    let f = s.root.join("config/prev-core/config.toml");
+    std::fs::write(&f, text).unwrap();
+    set_mode(&f, 0o600);
+}
+
+fn file_mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+fn no_token(what: &str, bytes: &[u8]) {
+    assert!(!String::from_utf8_lossy(bytes).contains(TOKEN), "{what} shows the token: {}", String::from_utf8_lossy(bytes));
+}
+
+/// This computer already has a config.toml without a listener (the case
+/// that left `rgn pair` with "no direct listener is bound"): the previous
+/// config's quic_listen and quic_auth_token are added to it, its own lines
+/// kept, mode 0600; the new core binds the listener and `rgn pair` works. The
+/// token is never printed (`--check`, the report, errors, core.log).
+#[tokio::test(flavor = "multi_thread")]
+async fn h9o_the_direct_listener_is_carried_into_an_existing_config() {
+    let s = Server::new();
+    previous_world(&s);
+    let listen = previous_listen(&s);
+    let mine = "# this computer's own settings\nhistory_mb = 9\n\n[[resume_rules]]\nprogram = \"x\"\nallow = false\n";
+    s.write_config(mine);
+    set_mode(&s.config_path(), 0o644);
+    let check = s.cli(&["migrate", "--auto", "--check"]);
+    assert!(check.status.success());
+    no_token("--check", &check.stdout);
+    let c: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(c["listener"], json!({"quic_listen": "would be carried", "quic_auth_token": "would be carried (redacted)"}), "{c}");
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), mine, "--check writes nothing");
+    let out = s.cli(&["migrate", "--auto"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    no_token("the report", &out.stdout);
+    no_token("stderr", &out.stderr);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    s.remember(&v);
+    assert_eq!(v["migrated"]["config"], "kept");
+    assert_eq!(v["migrated"]["listener"], json!({"quic_listen": "carried", "quic_auth_token": "carried (redacted)"}), "{v}");
+    let text = std::fs::read_to_string(s.config_path()).unwrap();
+    assert!(text.starts_with("# this computer's own settings\nhistory_mb = 9\n"), "{text}");
+    assert!(text.contains("[[resume_rules]]\nprogram = \"x\"\nallow = false\n"), "{text}");
+    assert!(text.contains(TOKEN) && text.contains(&listen), "{text}");
+    assert_eq!(file_mode(&s.config_path()), 0o600, "it holds the token");
+    // The new core bound the listener: rgn pair works.
+    eventually(10, "the listener bound", || (status(&s)["quic_addr"] == listen.as_str()).then_some(()));
+    let p = s.cli_json(&["pair", "--json"]);
+    assert!(p["uri"].as_str().unwrap().contains(&format!("tok={TOKEN}")));
+    no_token("core.log", s.core_log().as_bytes());
+    // Run again: refused (already imported), nothing more added or printed.
+    let again = s.cli(&["migrate", "--auto"]);
+    assert!(!again.status.success());
+    no_token("a second run", &again.stderr);
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("added from the previous config.toml"));
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), text, "idempotent");
+}
+
+/// A key this computer's config already has is kept (never overwritten); a
+/// previous token the core would refuse (under 16 characters) is never
+/// written, neither added nor copied.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9p_existing_keys_are_kept_and_a_short_token_is_left_out() {
+    let s = Server::new();
+    previous_world(&s);
+    let own = format!("quic_listen = \"127.0.0.1:{}\"\nquic_auth_token = \"this-computers-token-0123456789\"\n", free_port());
+    s.write_config(&own);
+    let v = s.cli_json(&["migrate", "--auto"]);
+    s.remember(&v);
+    assert_eq!(v["migrated"]["listener"], json!({"quic_listen": "kept existing", "quic_auth_token": "kept existing"}), "{v}");
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), own, "untouched");
+    drop(s);
+
+    for existing in [true, false] {
+        let s = Server::new();
+        previous_world(&s);
+        let listen = previous_listen(&s);
+        write_previous_config(&s, &format!("shell = [\"/bin/sh\"]\nquic_listen = \"{listen}\"\nquic_auth_token = \"short-token-1\"\n"));
+        if existing {
+            s.write_config("history_mb = 9\n");
+        }
+        let v = s.cli_json(&["migrate", "--auto"]);
+        s.remember(&v);
+        assert_eq!(v["migrated"]["config"], if existing { "kept" } else { "copied" });
+        assert_eq!(v["migrated"]["listener"]["quic_listen"], "carried", "{v}");
+        assert!(v["migrated"]["listener"]["quic_auth_token"].as_str().unwrap().starts_with("left out: shorter than 16"), "{v}");
+        let text = std::fs::read_to_string(s.config_path()).unwrap();
+        assert!(!text.contains("short-token-1"), "existing={existing}: {text}");
+        assert!(text.contains(&listen));
+        assert!(v["quic_addr"].is_null(), "no token, no listener: {v}");
+    }
+}
+
+/// A config.toml another tool manages is not written: the report says where
+/// it is and the lines to add (no token). Once it can be written, running
+/// `rgn migrate` again adds the keys (a machine imported before this fix is
+/// repaired the same way); a third run changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9q_a_managed_config_is_left_alone_and_a_rerun_carries_the_keys() {
+    let s = Server::new();
+    previous_world(&s);
+    let listen = previous_listen(&s);
+    let managed = "# managed by agent-infra\nhistory_mb = 9\n";
+    s.write_config(managed);
+    let out = s.cli(&["migrate", "--auto"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    no_token("the report", &out.stdout);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    s.remember(&v);
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), managed, "untouched");
+    assert_eq!(v["migrated"]["listener"]["quic_auth_token"], "not carried (see left_out)", "{v}");
+    let said = v["migrated"]["left_out"].to_string();
+    for w in [s.config_path().to_str().unwrap(), "managed", "agent-infra", &format!("quic_listen = \\\"{listen}\\\"")] {
+        assert!(said.contains(w), "{w}: {said}");
+    }
+    // The owner frees the file; a second run (already imported) adds the keys.
+    s.write_config("history_mb = 9\n");
+    let again = s.cli(&["migrate", "--auto"]);
+    assert!(!again.status.success(), "already imported");
+    no_token("a rerun", &again.stderr);
+    let e: Value = serde_json::from_slice(again.stderr.trim_ascii()).unwrap();
+    let hint = e["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("added from the previous config.toml") && hint.contains("quic_auth_token (redacted)") && hint.contains("rgn server restart"), "{hint}");
+    assert!(std::fs::read_to_string(s.config_path()).unwrap().contains(TOKEN));
+    assert_eq!(file_mode(&s.config_path()), 0o600);
+    let st = s.cli_json(&["server", "restart"]);
+    s.remember(&st);
+    assert_eq!(st["quic_addr"], listen.as_str(), "{st}");
+    assert!(s.cli_json(&["pair", "--json"])["uri"].as_str().unwrap().contains(TOKEN));
+    let text = std::fs::read_to_string(s.config_path()).unwrap();
+    let third = s.cli(&["migrate", "--auto"]);
+    assert!(!String::from_utf8_lossy(&third.stderr).contains("added from the previous config.toml"));
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), text);
+}
+
+/// The app's button (`server.import_previous`, which runs `rgn migrate` with
+/// its output into core.log) carries the listener the same way, and core.log
+/// never shows the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9r_the_apps_import_carries_the_listener_too() {
+    let s = Server::new();
+    previous_world(&s);
+    let listen = previous_listen(&s);
+    s.write_config("history_mb = 9\n");
+    s.start();
+    eventually(10, "previous_state", || status(&s).get("previous_state").cloned());
+    let mut p = Plain::unix(&s.socket()).await;
+    assert_eq!(p.call("server.import_previous", json!({})).await["importing"], true);
+    drop(p);
+    let st = eventually(30, "a core on the imported state with the listener", || {
+        let out = s.cli(&["server", "status"]);
+        serde_json::from_slice::<Value>(&out.stdout).ok().filter(|v| v["quic_addr"] == listen.as_str())
+    });
+    s.remember(&st);
+    assert!(s.core_log().contains("\"migrated\""), "the report went to core.log");
+    no_token("core.log", s.core_log().as_bytes());
+    assert!(std::fs::read_to_string(s.config_path()).unwrap().contains(TOKEN));
+}

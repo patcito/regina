@@ -823,7 +823,10 @@ busy loop.
   [T: c12_pair_prints_the_link].
 - `rgn pair [--host H]... [--no-qr] [--light] [--json]`: calls `server.status`
   (autostarts); needs a bound QUIC listener (`quic_cert_sha256` present) else
-  `unavailable` "no direct listener is bound"; reads `quic_auth_token` and
+  `unavailable` "no direct listener is bound" (exit 5; the hint names the
+  resolved config.toml path, says a managed setup may own that file, and the
+  keys `quic_listen`, `quic_auth_token`, `tcp_listen`, then `rgn server
+  restart` or `rgn pair --setup`) [T: c13]; reads `quic_auth_token` and
   `tcp_listen` from config.toml itself. Candidates: with `--host`, each host
   with the listener's port (IPv6 in brackets); a specific bound IP: that; a
   wildcard bind: interface addresses minus loopback/link-local, ranked tailnet
@@ -831,7 +834,31 @@ busy loop.
   most 3. JSON output `{uri, quic[], tcp[], core, warning}` (the warning says
   to treat it like a password). Human output: a QR code (EC level L, dense
   half blocks, inverted unless `--light`), the link, the dial list, the
-  warning, and a loopback-only note. Writes nothing. MUST.
+  warning, and a loopback-only note. With a listener bound it writes
+  nothing. MUST.
+- No listener bound: `rgn pair` offers to set one up, only after an
+  explicit yes: a `y/N` question when stdin and stdout are terminals (and not
+  `--json`), or `--setup` / `--yes`; otherwise it stays the error above. The
+  question says it writes config.toml, restarts the core and binds a UDP port.
+  The setup never overwrites a value config.toml has: `quic_listen` is added
+  when absent (`--listen IP[:port]`, else this computer's Tailscale address,
+  100.64.0.0/10, the `tailscale*` interface first, a choice asked when there
+  are several; port 4433 or the next free of 4433-4442; anything outside
+  100.64.0.0/10 must be named with `--listen`, an IP literal), and
+  `quic_auth_token` (32 bytes from the OS CSPRNG, hex) when absent; an
+  existing token under 16 characters or a `quic_listen` that is not an
+  IP:port is an error to fix by hand. The keys go in before the first table
+  (every other line and comment kept, the result checked to parse to the same
+  settings plus the new keys), the file is replaced atomically, mode 0600,
+  its folder created 0700. Then the core restarts (`server.restart`, programs
+  keep running), `rgn pair` waits up to 15 s for the listener and prints as
+  usual. A config.toml that is a symlink (or in a symlinked folder), carries a
+  `managed by` / `do not edit` comment, is read-only, another user's, or in a
+  folder that is not writable is never written: the error's hint gives the
+  lines to add (the token as a placeholder). `--dry-run` prints what would
+  change (`{dry_run, config, changes, restart, quic_addr, note}`, the token
+  `(redacted)`). The token is never printed except inside the link, where
+  `rgn pair` always put it. SHOULD [T: c14, c15, c16, c17].
 - After connecting, apps compare `hello.core.id` with the pairing `id`; a
   different id is a permanent "wrong core" error. MUST (stable core id, S2).
 
@@ -1386,7 +1413,7 @@ address like t7 or a name`.
 | `server start\|stop\|status\|restart [--fresh]` | `server.*` | start idempotent; stop never autostarts and with no core prints `{"stopped":false}`; restart waits up to 30 s then status (autostarts); `--fresh` sends the caller's environment (needs `restart_environment`) [T: c2] |
 | `update [--version X] [--from F] [--force]` | local | the app runs `update --json [--version X]` and reads `now` (H8) |
 | `machine add\|ls\|login\|update\|rename\|rm` | `machine.*` | the app runs `machine add --json [--install] [--name N] (--via CMD \| -- TARGET)` and reads `name` [T: m1] |
-| `pair [--host H] [--no-qr] [--light]` | R | [T: c12] |
+| `pair [--host H] [--no-qr] [--light] [--setup\|--yes] [--listen IP:PORT] [--dry-run]` | R | [T: c12-c17] |
 | `connect [--session S]` | stdio | (C5) [T: c8] |
 | `whoami [--on m]` | `server.whoami` | adds the caller's user/host/ssh facts |
 
@@ -1427,6 +1454,10 @@ and SHOULD write files 0.1.39 can read back (keep every field 0.1.39
 requires), so a downgrade keeps working [Q-2].
 
 ### S1. config.toml (TOML 1.1; never written by the server)
+
+The core never writes it. Two commands may add keys it lacks, never changing
+a value it has: `rgn pair --setup` (R) and `rgn migrate` (H9), mode 0600.
+
 
 Unknown keys are ignored; any type or syntax error makes the whole file invalid
 (kind `config`, message `<path>: invalid configuration at line L, column C`,
@@ -1886,9 +1917,23 @@ The import:
    without `-core`, else the one `*-app` document that is not `regina-app`,
    else the one label prefix seen.
 5. The previous core's `config.toml` (`<config home>/<folder>/config.toml`,
-   same checks, and it must parse) is copied when this computer has none, so
-   the direct listener, `quic_auth_token` and `quic_clients` keep paired
-   phones working; an existing one is kept and the report says so. The
+   else `~/.config/<folder>/config.toml`; same checks, and it must parse) is
+   copied when this computer has none, so the direct listener,
+   `quic_auth_token` and `quic_clients` keep paired phones working (a
+   `quic_listen`/`tcp_listen` that is not an IP:port or a token under 16
+   characters is left out of the copy). When this computer has one
+   (`config: "kept"`), the direct-listener keys it lacks are added to it
+   (`quic_listen`, `quic_auth_token`, `tcp_listen`, and `[[quic_clients]]`
+   when it has none), as `rgn pair --setup` adds them (R: before the first
+   table, everything else kept, mode 0600, never over a value it has, never
+   into a managed file: then `left_out` gives the lines with the token as a
+   placeholder). `migrated.listener` says per key `carried` (`carried
+   (redacted)` for the token, `carried (N)` for clients), `kept existing`,
+   `left out: <why>` or `not carried (see left_out)`; `--check` adds
+   `{config, listener, left_out}` with `would be carried`. No output, error or
+   log line ever holds the token. Run again after an import from the same
+   folder, the refusal adds the keys still missing and its hint says so
+   (`rgn server restart` binds them). [T: h9o, h9p, h9q, h9r] The
    previous app's folder (`<config home>/<prefix>-app`) gives its files to
    `<config home>/regina-app` where that has none yet (not with
    `REGINA_APP_HOME`).
@@ -1973,7 +2018,7 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 
 | file | sections | tests |
 |---|---|---|
-| `tests/cli.rs` | B, C, P, R | 14 |
+| `tests/cli.rs` | B, C, P, R | 19 |
 | `tests/api.rs` | A, E, S7 | 15 |
 | `tests/framed.rs` | W | 18 |
 | `tests/direct.rs` | D | 13 |
@@ -1981,7 +2026,7 @@ docs/rewrite/conformance/run.sh [/path/to/server] [cargo test args]
 | `tests/state.rs` | S, H | 8 |
 | `tests/regress.rs` | review regressions: hostile input, handover, peers, sockets, files | 7 |
 | `tests/regress_direct.rs` | review regressions: unauthenticated floods, wrong-token throttling, many-address floods | 3 |
-| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 12 |
+| `tests/migrate.rs` | H9 (the live upgrade test needs `REGINA_PREVIOUS_BIN`) | 18 |
 | `tests/perf.rs` | ARCH §2 (ignored by default; prints numbers) | 1 |
 
 Golden fixtures: `REGINA_CAPTURE=1 run.sh` rewrites them from the legacy binary

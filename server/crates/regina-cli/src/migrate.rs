@@ -16,7 +16,9 @@
 use crate::Ctx;
 use crate::args::{self, Kind::*, usage};
 use crate::client::{Client, unavailable};
+use crate::listener::{self, Additions};
 use crate::terminal::no_extra;
+use regina_core::config::Config;
 use regina_core::paths::{self, Paths, mkdir_private};
 use regina_core::previous::{self as prev, CAP_SMALL, CAP_STATE, Found};
 use regina_proto::{RpcError, RpcResult};
@@ -202,6 +204,20 @@ struct Report {
     screens: usize,
     /// The app's hosts for the previous core's old socket, removed.
     stale_hosts: Vec<String>,
+    /// What happened to each direct-listener key of the previous config.toml
+    /// (never its value).
+    listener: Vec<(&'static str, String)>,
+}
+
+impl Report {
+    fn listener_json(&self) -> Value {
+        Value::Object(self.listener.iter().map(|(k, s)| (k.to_string(), Value::String(s.clone()))).collect())
+    }
+
+    /// The keys that were carried, for a sentence ("quic_listen, quic_auth_token (redacted)").
+    fn carried(&self) -> Vec<String> {
+        self.listener.iter().filter(|(_, s)| s.starts_with(CARRIED)).map(|(k, s)| format!("{k}{}", &s[CARRIED.len()..])).collect()
+    }
 }
 
 /// What is read from the previous state folder, before anything is written.
@@ -300,16 +316,78 @@ fn import_state(found: &Found, read: Read, to: &Path, r: &mut Report) -> RpcResu
     Ok(())
 }
 
-/// The previous core's config.toml, when this session has none: direct
-/// listeners and the pairing token come along, so paired phones keep working.
-fn import_config(found: &Found, paths: &Paths, r: &mut Report) {
+/// The direct-listener keys of the previous config (`old`) that this
+/// computer's config (`new`, None when it has none) lacks, and what happens to
+/// each key the previous config has: carried, kept existing (this computer's
+/// own value wins), or left out (a value the core would refuse). A status
+/// names the key, never its value.
+fn plan_carry(old: &Config, new: Option<&Config>) -> (Additions, Vec<(&'static str, String)>) {
+    let mut add = Additions::default();
+    let mut status = Vec::new();
+    for (key, value, has) in [
+        ("quic_listen", &old.quic_listen, new.is_some_and(|n| n.quic_listen.is_some())),
+        ("tcp_listen", &old.tcp_listen, new.is_some_and(|n| n.tcp_listen.is_some())),
+    ] {
+        let Some(v) = value else { continue };
+        let s = if !listener::is_listen_addr(v) {
+            "left out: not an IP address and port".to_string()
+        } else if has {
+            KEPT.to_string()
+        } else {
+            if key == "quic_listen" {
+                add.quic_listen = Some(v.clone());
+            } else {
+                add.tcp_listen = Some(v.clone());
+            }
+            CARRIED.to_string()
+        };
+        status.push((key, s));
+    }
+    if let Some(t) = &old.quic_auth_token {
+        let s = if !listener::token_ok(t) {
+            format!("left out: shorter than {} characters (the core refuses it)", listener::MIN_TOKEN)
+        } else if new.is_some_and(|n| n.quic_auth_token.is_some()) {
+            KEPT.to_string()
+        } else {
+            add.quic_auth_token = Some(t.clone());
+            format!("{CARRIED} {}", listener::REDACTED)
+        };
+        status.push(("quic_auth_token", s));
+    }
+    if !old.quic_clients.is_empty() {
+        let valid: Vec<listener::Client> = old.quic_clients.iter().filter_map(|c| c.as_ref().ok().cloned()).collect();
+        let s = if valid.is_empty() {
+            "left out: no entry has a name and a token_sha256".to_string()
+        } else if new.is_some_and(|n| !n.quic_clients.is_empty()) {
+            KEPT.to_string()
+        } else {
+            let n = valid.len();
+            add.quic_clients = valid;
+            format!("{CARRIED} ({n})")
+        };
+        status.push(("quic_clients", s));
+    }
+    (add, status)
+}
+
+const CARRIED: &str = "carried";
+const KEPT: &str = "kept existing";
+
+/// The comment above the keys `rgn migrate` adds to an existing config.toml.
+const MIGRATE_HEADER: &str = "Direct listener, carried over from the previous server's config.toml by rgn migrate.";
+
+/// The previous core's config.toml (H9): copied when this computer has none
+/// (the direct listener and the pairing token come along, so paired phones
+/// keep working); when it has one, only the direct-listener keys it lacks are
+/// added (`quic_listen`, `quic_auth_token`, `tcp_listen`, `quic_clients`).
+/// `write`: false says what would happen and changes nothing (`--check`).
+fn import_config(found: &Found, paths: &Paths, r: &mut Report, write: bool) {
     let Some(old) = &found.config else {
         r.config = "none";
         return;
     };
-    if paths.config.exists() {
-        r.config = "kept";
-        r.dropped.push(format!("{}: this computer already has {}; the previous config was not merged", old.display(), paths.config.display()));
+    if std::fs::canonicalize(old).ok().is_some_and(|o| std::fs::canonicalize(&paths.config).ok() == Some(o)) {
+        r.config = "same";
         return;
     }
     let text = match prev::read_trusted(old, CAP_SMALL).map(|b| String::from_utf8(b).map_err(|_| ())) {
@@ -320,17 +398,83 @@ fn import_config(found: &Found, paths: &Paths, r: &mut Report) {
             return;
         }
     };
-    if regina_core::config::Config::parse(&text, &paths.config).is_err() {
+    let Ok(old_cfg) = Config::parse(&text, &paths.config) else {
         r.config = "skipped";
         r.dropped.push(format!("{}: not a valid config.toml", old.display()));
         return;
-    }
-    if mkdir_private(&paths.config_dir).is_err() || regina_core::store::write_atomic(&paths.config, text.as_bytes()).is_err() {
-        r.config = "skipped";
-        r.dropped.push(format!("{}: could not be written", paths.config.display()));
+    };
+    let exists = std::fs::symlink_metadata(&paths.config).is_ok();
+    if !exists {
+        // Copied whole, less any listener value the core would refuse.
+        let (add, mut status) = plan_carry(&old_cfg, None);
+        if let Some(why) = listener::managed(&paths.config) {
+            r.config = "skipped";
+            not_carried(old, &paths.config, &add, &mut status, &format!("{} is managed elsewhere: {why}", paths.config.display()), r);
+            r.listener = status;
+            return;
+        }
+        let mut copy = text;
+        for (key, s) in &status {
+            if s.starts_with("left out") && *key != "quic_clients" {
+                match listener::remove_key(&copy, key, &format!("{key} from the previous config was left out: the core would refuse it")) {
+                    Some(t) => copy = t,
+                    None => {
+                        r.config = "skipped";
+                        r.dropped.push(format!("{}: its {key} is not usable and could not be left out on its own; nothing was copied", old.display()));
+                        return;
+                    }
+                }
+            }
+        }
+        if write && listener::write(&paths.config, &copy).is_err() {
+            r.config = "skipped";
+            r.dropped.push(format!("{}: could not be written", paths.config.display()));
+            return;
+        }
+        r.config = "copied";
+        r.listener = status;
         return;
     }
-    r.config = "copied";
+    r.config = "kept";
+    let new_text = std::fs::read_to_string(&paths.config);
+    let new_cfg = new_text.as_ref().ok().and_then(|t| Config::parse(t, &paths.config).ok());
+    let Some(new_cfg) = new_cfg else {
+        let (_, status) = plan_carry(&old_cfg, None);
+        let why = format!("not carried: {} is not a valid config.toml", paths.config.display());
+        r.listener = status.into_iter().map(|(k, s)| (k, if s.starts_with(CARRIED) { why.clone() } else { s })).collect();
+        r.dropped.push(format!("{}: this computer already has {}, which does not parse; fix it and run rgn migrate again", old.display(), paths.config.display()));
+        return;
+    };
+    let (add, mut status) = plan_carry(&old_cfg, Some(&new_cfg));
+    if !add.is_empty() {
+        let blocked = listener::managed(&paths.config).map(|why| format!("{} is managed elsewhere: {why}", paths.config.display()));
+        let edited = if blocked.is_none() { listener::add(new_text.as_deref().unwrap_or(""), &add, MIGRATE_HEADER) } else { None };
+        let failed = match (&blocked, edited) {
+            (Some(b), _) => Some(b.clone()),
+            (None, None) => Some(format!("the keys could not be added to {} without changing anything else", paths.config.display())),
+            (None, Some(t)) if write => listener::write(&paths.config, &t).err().map(|e| format!("{}: {e}", paths.config.display())),
+            (None, Some(_)) => None,
+        };
+        if let Some(why) = failed {
+            not_carried(old, &paths.config, &add, &mut status, &why, r);
+        }
+    }
+    r.listener = status;
+}
+
+/// Says that the keys in `add` were not carried into `new`, and the lines to
+/// add by hand (the token as a placeholder naming where it is).
+fn not_carried(old: &Path, new: &Path, add: &Additions, status: &mut [(&'static str, String)], why: &str, r: &mut Report) {
+    for (_, s) in status.iter_mut().filter(|(_, s)| s.starts_with(CARRIED)) {
+        *s = "not carried (see left_out)".into();
+    }
+    let lines = add.redacted_lines(&format!("<the quic_auth_token in {}>", old.display()));
+    r.dropped.push(format!(
+        "{}: the previous direct listener was not carried into {}: {why}; if a managed setup (e.g. agent-infra) owns that file, add these lines there: {}",
+        old.display(),
+        new.display(),
+        lines.join("; ")
+    ));
 }
 
 /// The previous app's own files (settings), where the current app has none yet.
@@ -508,7 +652,7 @@ fn import(paths: &Paths, found: &Found, force: bool) -> RpcResult<(Vec<String>, 
     let mut report = Report::default();
     let read = read_state(found)?;
     import_state(found, read, &paths.state, &mut report)?;
-    import_config(found, paths, &mut report);
+    import_config(found, paths, &mut report, true);
     import_app_home(found, &mut report);
     let holders: Vec<String> = found
         .socket
@@ -560,8 +704,26 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     if p.has("check") {
         // What the core offers: nothing once something was imported or this session has terminals.
         let offered = !paths.state.join(prev::IMPORTED).exists() && own_terminals(&paths).0 == 0;
-        let v = json!({"previous_state": if offered { found.api() } else { Value::Null }});
-        ctx.print(&v, |v| if v["previous_state"].is_null() { "nothing to import here".into() } else { format!("previous server state: {}", found.dir.display()) });
+        // What would happen to the previous config's direct listener (never a value).
+        let mut r = Report::default();
+        import_config(&found, &paths, &mut r, false);
+        let preview: Map<String, Value> = r
+            .listener
+            .iter()
+            .map(|(k, s)| (k.to_string(), Value::String(if s.starts_with(CARRIED) { format!("would be {s}") } else { s.clone() })))
+            .collect();
+        let config = if r.config == "copied" { "would be copied" } else { r.config };
+        let v = json!({"previous_state": if offered { found.api() } else { Value::Null }, "config": config, "listener": preview, "left_out": r.dropped});
+        ctx.print(&v, |v| {
+            let mut s = if v["previous_state"].is_null() { "nothing to import here".to_string() } else { format!("previous server state: {}", found.dir.display()) };
+            for (k, st) in v["listener"].as_object().into_iter().flatten() {
+                s.push_str(&format!("\nconfig.toml {k}: {}", st.as_str().unwrap_or_default()));
+            }
+            for d in v["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                s.push_str(&format!("\nwould leave out: {d}"));
+            }
+            s
+        });
         return Ok(0);
     }
     if std::fs::canonicalize(&found.dir).ok() == std::fs::canonicalize(&paths.state).ok() {
@@ -595,9 +757,24 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         let mut r = Report::default();
         if imported_from.is_some_and(same_folder) {
             drop_stale_app_hosts(&paths, &found, &mut r);
+            // An import made before the listener keys were carried (or while
+            // config.toml could not take them): they are added now, never over
+            // a value this computer's config already has.
+            import_config(&found, &paths, &mut r, true);
         }
         // Said in the error itself: with --json, stderr stays one JSON line.
-        let removed: String = r.stale_hosts.iter().map(|h| format!("; removed the app's host for the previous core: {h}")).collect();
+        let mut removed: String = r.stale_hosts.iter().map(|h| format!("; removed the app's host for the previous core: {h}")).collect();
+        let carried = r.carried();
+        if !carried.is_empty() {
+            removed.push_str(&format!(
+                "; added from the previous config.toml to {}: {} (rgn server restart binds the direct listener)",
+                paths.config.display(),
+                carried.join(", ")
+            ));
+        }
+        for d in r.dropped.iter().filter(|d| d.contains("direct listener")) {
+            removed.push_str(&format!("; {d}"));
+        }
         return Err(usage(format!(
             "{} already has a core's state of its own ({}): importing would replace its identity",
             paths.state.display(),
@@ -627,13 +804,16 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         "from": found.dir.to_string_lossy(), "holders": holders.len(), "screens": report.screens,
         "layout_renamed": report.renamed_docs, "labels_renamed": report.renamed_labels,
         "config": report.config, "app_files": report.app_files, "left_out": report.dropped,
-        "stale_hosts_removed": report.stale_hosts,
+        "stale_hosts_removed": report.stale_hosts, "listener": report.listener_json(),
     });
     ctx.print(&v, |v| {
         let mut s = crate::server::human_status(v);
         s.push_str(&format!("\nimported {}", found.dir.display()));
         for h in v["migrated"]["stale_hosts_removed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             s.push_str(&format!("\nremoved the app's host for the previous core: {h}"));
+        }
+        for (k, st) in v["migrated"]["listener"].as_object().into_iter().flatten() {
+            s.push_str(&format!("\nconfig.toml {k}: {}", st.as_str().unwrap_or_default()));
         }
         for d in v["migrated"]["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             s.push_str(&format!("\nleft out: {d}"));
@@ -791,6 +971,107 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(ids(&v), ["h1", "h2", "h3"]);
+    }
+
+    const OLD_TOKEN: &str = "previous-token-0123456789";
+
+    fn parse(t: &str) -> regina_core::config::Config {
+        regina_core::config::Config::parse(t, Path::new("/c/config.toml")).unwrap()
+    }
+
+    /// Each listener key of the previous config: carried when this computer's
+    /// config lacks it, kept when it has one, left out when the core would
+    /// refuse it. No status ever holds a value.
+    #[test]
+    fn plans_which_listener_keys_to_carry() {
+        let old = parse(&format!(
+            "quic_listen = \"100.64.0.5:4433\"\ntcp_listen = \"box:4434\"\nquic_auth_token = \"{OLD_TOKEN}\"\n[[quic_clients]]\nname = \"p\"\ntoken_sha256 = \"{}\"\n",
+            "ab".repeat(32)
+        ));
+        let (add, status) = super::plan_carry(&old, Some(&parse("notes = true\n")));
+        assert_eq!(add.quic_listen.as_deref(), Some("100.64.0.5:4433"));
+        assert_eq!(add.tcp_listen, None, "a host name is not an IP literal");
+        assert_eq!(add.quic_auth_token.as_deref(), Some(OLD_TOKEN));
+        assert_eq!(add.quic_clients.len(), 1);
+        let st: std::collections::HashMap<_, _> = status.into_iter().collect();
+        assert_eq!(st["quic_listen"], "carried");
+        assert_eq!(st["tcp_listen"], "left out: not an IP address and port");
+        assert_eq!(st["quic_auth_token"], "carried (redacted)");
+        assert_eq!(st["quic_clients"], "carried (1)");
+        assert!(!format!("{st:?}").contains(OLD_TOKEN));
+        // This computer's own values win.
+        let mine = parse("quic_listen = \"127.0.0.1:9\"\nquic_auth_token = \"this-computers-token-0123\"\n[[quic_clients]]\nname = \"q\"\ntoken_sha256 = \"x\"\n");
+        let (add, status) = super::plan_carry(&old, Some(&mine));
+        assert!(add.quic_listen.is_none() && add.quic_auth_token.is_none() && add.quic_clients.is_empty());
+        assert!(status.iter().filter(|(k, _)| *k != "tcp_listen").all(|(_, s)| s == "kept existing"), "{status:?}");
+        // A token the core refuses is never carried.
+        let (add, status) = super::plan_carry(&parse("quic_auth_token = \"short-1\"\n"), None);
+        assert!(add.quic_auth_token.is_none());
+        assert_eq!(status, vec![("quic_auth_token", "left out: shorter than 16 characters (the core refuses it)".to_string())]);
+    }
+
+    /// The import adds the keys to an existing config.toml, keeping its own
+    /// lines, mode 0600; again, it changes nothing; a managed file is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn carries_the_keys_into_an_existing_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("rgn-mig-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("prev-core")).unwrap();
+        std::fs::create_dir_all(d.join("regina-core")).unwrap();
+        let old = d.join("prev-core/config.toml");
+        std::fs::write(&old, format!("shell = [\"/bin/old\"]\nquic_listen = \"127.0.0.1:4433\"\nquic_auth_token = \"{OLD_TOKEN}\"\n")).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut f = found(Some("prev"), None);
+        f.config = Some(old.clone());
+        let paths = super::Paths {
+            session: "c".into(),
+            state: d.join("state"),
+            config_dir: d.join("regina-core"),
+            config: d.join("regina-core/config.toml"),
+            socket: d.join("c.sock"),
+            holder_base: d.join("c.holder.sock"),
+        };
+        let mine = "# mine\nhistory_mb = 3\n\n[[resume_rules]]\nprogram = \"x\"\n";
+        std::fs::write(&paths.config, mine).unwrap();
+        std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // --check: says so, writes nothing.
+        let mut r = super::Report::default();
+        super::import_config(&f, &paths, &mut r, false);
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), mine);
+        let mut r = super::Report::default();
+        super::import_config(&f, &paths, &mut r, true);
+        assert_eq!(r.config, "kept");
+        assert_eq!(r.carried(), vec!["quic_listen".to_string(), "quic_auth_token (redacted)".to_string()]);
+        let text = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(text.starts_with("# mine\nhistory_mb = 3\n") && text.contains("[[resume_rules]]") && text.contains(OLD_TOKEN), "{text}");
+        assert!(!text.contains("/bin/old"), "only the listener keys");
+        assert_eq!(std::fs::metadata(&paths.config).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!format!("{:?}{}", r.dropped, r.listener_json()).contains(OLD_TOKEN));
+        // Again: everything is kept, nothing written.
+        let mut r = super::Report::default();
+        super::import_config(&f, &paths, &mut r, true);
+        assert!(r.carried().is_empty() && r.listener.iter().all(|(_, s)| s == "kept existing"), "{:?}", r.listener);
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), text);
+        // A managed file: not written, the lines to add said without the token.
+        let managed = "# managed by agent-infra\nhistory_mb = 3\n";
+        std::fs::write(&paths.config, managed).unwrap();
+        let mut r = super::Report::default();
+        super::import_config(&f, &paths, &mut r, true);
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), managed);
+        assert!(r.carried().is_empty());
+        let said = r.dropped.join("\n");
+        assert!(said.contains("managed") && said.contains("quic_listen = \"127.0.0.1:4433\"") && !said.contains(OLD_TOKEN), "{said}");
+        // No config here yet: copied whole, a short token left out.
+        std::fs::remove_file(&paths.config).unwrap();
+        std::fs::write(&old, "shell = [\"/bin/old\"]\nquic_auth_token = \"short-1\"\n").unwrap();
+        let mut r = super::Report::default();
+        super::import_config(&f, &paths, &mut r, true);
+        assert_eq!(r.config, "copied");
+        let text = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(text.contains("/bin/old") && !text.contains("short-1"), "{text}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Only a missing socket or one nothing listens on is "not answering".

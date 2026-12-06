@@ -270,3 +270,180 @@ fn c12_pair_prints_the_link() {
     assert_eq!(p["quic"], json!([format!("127.0.0.1:{q}")]));
     assert_eq!(p["tcp"], json!([format!("127.0.0.1:{t}")]));
 }
+
+/// The token `rgn pair --setup` wrote into config.toml.
+fn written_token(s: &Server) -> String {
+    let text = std::fs::read_to_string(s.config_path()).unwrap();
+    let line = text.lines().find(|l| l.starts_with("quic_auth_token = \"")).unwrap_or_else(|| panic!("no token written: {text}"));
+    line.trim_start_matches("quic_auth_token = \"").trim_end_matches('"').to_string()
+}
+
+fn mode(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+fn pid_of(s: &Server, name: &str) -> i64 {
+    server::eventually(10, "a pid", || {
+        let v = s.cli_json(&["get", name]);
+        v["pid"].as_i64().or(v["terminal"]["pid"].as_i64())
+    })
+}
+
+/// R: with no listener and no terminal, `rgn pair` stays the `unavailable`
+/// error; its hint says where config.toml is (XDG_CONFIG_HOME honoured), that
+/// a managed setup may own it, the keys to set and `rgn pair --setup`.
+/// Nothing is written.
+#[test]
+fn c13_pair_without_a_listener_says_where_the_config_is() {
+    let s = Server::new();
+    s.start();
+    for args in [&["pair"][..], &["pair", "--listen", "127.0.0.1:4433"][..]] {
+        let out = s.cli(args);
+        assert_eq!(out.status.code(), Some(5), "{args:?}: unavailable");
+        let e = stderr_json(&out);
+        assert_eq!(e["error"]["kind"], "unavailable");
+        assert_eq!(e["error"]["message"], "no direct listener is bound");
+        let hint = e["error"]["hint"].as_str().unwrap();
+        let path = s.config_path();
+        for w in [path.to_str().unwrap(), "quic_listen", "quic_auth_token", "tcp_listen", "managed setup", "rgn server restart", "rgn pair --setup"] {
+            assert!(hint.contains(w), "{w}: {hint}");
+        }
+    }
+    assert!(!s.config_path().exists(), "nothing written");
+}
+
+/// R: `rgn pair --setup` adds quic_listen and a new random quic_auth_token to
+/// config.toml (mode 0600, every other line kept), restarts the core (its
+/// programs keep running), waits for the listener and pairs. The token shows
+/// only in the link. `--dry-run` writes nothing. Run again, it only pairs.
+#[test]
+fn c14_pair_setup_writes_the_config_restarts_and_pairs() {
+    let s = Server::new();
+    let mine = "# my own settings\nhistory_mb = 7\n\n# resume rules\n[[resume_rules]]\nprogram = \"x\"\nallow = false\n";
+    s.write_config(mine);
+    server::set_mode(&s.config_path(), 0o644);
+    let st0 = s.start();
+    s.cli_json(&["run", "--bg", "--name", "kept", "--", "sleep", "600"]);
+    let pid = pid_of(&s, "kept");
+    let listen = format!("127.0.0.1:{}", server::free_port());
+    let dry = s.cli_json(&["pair", "--dry-run", "--listen", &listen]);
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["changes"]["quic_listen"], listen.as_str());
+    assert!(dry["changes"]["quic_auth_token"].as_str().unwrap().contains("redacted"), "{dry}");
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), mine, "a dry run writes nothing");
+    let out = s.cli(&["pair", "--setup", "--listen", &listen, "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = std::fs::read_to_string(s.config_path()).unwrap();
+    assert!(text.starts_with("# my own settings\nhistory_mb = 7\n"), "{text}");
+    assert!(text.contains("# resume rules\n[[resume_rules]]\nprogram = \"x\"\nallow = false\n"), "{text}");
+    assert!(text.contains(&format!("quic_listen = \"{listen}\"")), "{text}");
+    assert_eq!(mode(&s.config_path()), 0o600, "it holds the token");
+    let token = written_token(&s);
+    assert!(token.len() >= 32, "a long random token");
+    assert!(v["uri"].as_str().unwrap().contains(&format!("tok={token}")), "{v}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&token), "never on stderr");
+    assert!(!s.core_log().contains(&token), "never in the log");
+    let st = s.cli_json(&["server", "status"]);
+    s.remember(&st);
+    assert_eq!(st["quic_addr"], listen.as_str());
+    assert_ne!(st["pid"], st0["pid"], "the core restarted");
+    assert_eq!(pid_of(&s, "kept"), pid, "its program kept running");
+    // Bound now: it only pairs, the file stays as it is.
+    let again = s.cli_json(&["pair", "--setup", "--json"]);
+    assert_eq!(again["uri"], v["uri"]);
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), text);
+}
+
+/// R: a world with no config folder gets one (0700) and a private file
+/// (0600); a quic_auth_token the file already has is kept (never replaced).
+#[test]
+fn c15_pair_setup_creates_a_private_config_and_keeps_a_token() {
+    let s = Server::new();
+    s.start();
+    let listen = format!("127.0.0.1:{}", server::free_port());
+    let out = s.cli(&["pair", "--yes", "--listen", &listen, "--no-qr", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(mode(&s.config_dir()), 0o700);
+    assert_eq!(mode(&s.config_path()), 0o600);
+    s.refresh_pids();
+    drop(s);
+
+    let s = Server::new();
+    let mine = "quic_auth_token = \"this-computers-own-token-0123\"\n";
+    s.write_config(mine);
+    s.start();
+    let listen = format!("127.0.0.1:{}", server::free_port());
+    let dry = s.cli(&["pair", "--dry-run", "--listen", &listen]);
+    assert!(dry.status.success());
+    assert!(!String::from_utf8_lossy(&dry.stdout).contains("this-computers-own-token"), "redacted in a dry run");
+    let out = s.cli(&["pair", "--setup", "--listen", &listen, "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["uri"].as_str().unwrap().contains("tok=this-computers-own-token-0123"), "{v}");
+    assert_eq!(std::fs::read_to_string(s.config_path()).unwrap().lines().filter(|l| l.starts_with("quic_auth_token")).count(), 1, "kept, not added again");
+    s.refresh_pids();
+}
+
+/// R: a config.toml another tool manages (a "managed by" comment, read-only,
+/// a symlink) is never written: the hint names the file, says a managed
+/// setup may own it and gives the lines to add (the token as a placeholder).
+#[test]
+fn c16_pair_setup_never_writes_a_managed_config() {
+    let s = Server::new();
+    s.start();
+    let listen = format!("127.0.0.1:{}", server::free_port());
+    let real = s.root.join("work/real.toml");
+    for (case, why) in [("marker", "managed by"), ("read-only", "read-only"), ("symlink", "symlink")] {
+        let _ = std::fs::remove_file(s.config_path());
+        match case {
+            "marker" => s.write_config("# Managed by agent-infra: edits are overwritten\nhistory_mb = 7\n"),
+            "read-only" => {
+                s.write_config("history_mb = 7\n");
+                server::set_mode(&s.config_path(), 0o400);
+            }
+            _ => {
+                std::fs::write(&real, "history_mb = 7\n").unwrap();
+                std::os::unix::fs::symlink(&real, s.config_path()).unwrap();
+            }
+        }
+        let before = std::fs::read(s.config_path()).unwrap();
+        let out = s.cli(&["pair", "--setup", "--listen", &listen]);
+        assert_eq!(out.status.code(), Some(5), "{case}");
+        let e = stderr_json(&out);
+        assert_eq!(e["error"]["message"], "no direct listener is bound");
+        let hint = e["error"]["hint"].as_str().unwrap();
+        for w in [s.config_path().to_str().unwrap(), why, "agent-infra", &format!("quic_listen = \"{listen}\""), "quic_auth_token = \"<a random secret"] {
+            assert!(hint.to_lowercase().contains(&w.to_lowercase()), "{case}: {w}: {hint}");
+        }
+        assert_eq!(std::fs::read(s.config_path()).unwrap(), before, "{case}: untouched");
+        server::set_mode(&s.config_path(), 0o600);
+    }
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "history_mb = 7\n");
+}
+
+/// R: at a terminal, `rgn pair` asks before it sets anything up, saying it
+/// writes config.toml, restarts the core and binds a port: "n" changes
+/// nothing (still the error), "y" sets it up and prints the link, the only
+/// place the token shows.
+#[test]
+fn c17_pair_at_a_terminal_asks_first() {
+    let s = Server::new();
+    s.start();
+    let listen = format!("127.0.0.1:{}", server::free_port());
+    let (code, text) = s.cli_tty(&["pair", "--listen", &listen], "[y/N]", "n\n");
+    assert_eq!(code, Some(5), "{text}");
+    for w in [&format!("write to {}", s.config_path().display())[..], "restart the core", "programs keep running", "bind UDP port"] {
+        assert!(text.contains(w), "{w}: {text}");
+    }
+    assert!(!s.config_path().exists(), "no means nothing written: {text}");
+    let (code, text) = s.cli_tty(&["pair", "--listen", &listen, "--no-qr"], "[y/N]", "y\n");
+    assert_eq!(code, Some(0), "{text}");
+    let token = written_token(&s);
+    assert_eq!(mode(&s.config_path()), 0o600);
+    assert_eq!(text.matches(&token).count(), 1, "the token only in the link: {text}");
+    let link = text.lines().find(|l| l.contains(&token)).unwrap();
+    assert!(link.trim_start().starts_with("regina://pair?"), "{link}");
+    s.refresh_pids();
+}

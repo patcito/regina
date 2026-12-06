@@ -64,7 +64,19 @@ rgn migrate --auto          # finds your previous server's state directory and i
 rgn migrate --auto --check  # only says what it would import
 rgn migrate --from <dir>    # or name the directory yourself
 ```
-The previous core hands its programs over (they keep running, with their screens), and its terminals, the apps' spaces and tabs, its machines, its identity, its certificate and its `config.toml` (when this computer has none yet) move to the new core, so paired phones keep working without pairing again. Machines added with `--via` are not imported (their command line would run here): add them again with `rgn machine add --via`. The apps also offer it: when the core finds your previous server's state, the home screen shows **Import previous server state**, and `rgn server status` says so too. Every file is checked first: it must be yours, not writable by others, and not a symlink.
+The previous core hands its programs over (they keep running, with their screens), and its terminals, the apps' spaces and tabs, its machines, its identity, its certificate and its `config.toml` move to the new core, so paired phones keep working without pairing again. The previous `config.toml` (in `~/.config/<previous folder>/`, or under `$XDG_CONFIG_HOME`) is copied when this computer has none yet; when it has one, only the direct listener's keys it lacks are added to it (`quic_listen`, `quic_auth_token`, `tcp_listen`, `quic_clients`): its own lines, comments and values are kept, and the file is made private (`0600`). The token is never printed (`quic_auth_token: carried (redacted)`), a token shorter than 16 characters is left out, and a `config.toml` another tool manages (a symlink, a `# managed by` comment, read-only) is left alone: the report gives the lines to add there. Imported before this was done? Run `rgn migrate --auto` again: it adds the missing keys, then `rgn server restart`. Machines added with `--via` are not imported (their command line would run here): add them again with `rgn machine add --via`. The apps also offer it: when the core finds your previous server's state, the home screen shows **Import previous server state**, and `rgn server status` says so too. Every file is checked first: it must be yours, not writable by others, and not a symlink.
+
+### Pairing a phone
+On the server, run `rgn pair`: it prints a QR code and a `regina://pair` link for the app to scan. The link holds the core's `quic_auth_token`, so treat it like a password.
+
+`rgn pair` needs a direct listener (`quic_listen` and `quic_auth_token` in `config.toml`, see above). When none is bound it offers to set one up, and asks first:
+```bash
+rgn pair                                   # at a terminal: explains what it will do, then asks y/N
+rgn pair --setup                           # scripts: no question (--yes does the same)
+rgn pair --setup --listen 100.64.1.2:4433  # a given address (required for anything not on Tailscale)
+rgn pair --dry-run                         # only says what it would change
+```
+The setup picks this computer's Tailscale address (`100.64.0.0/10`, the `tailscale0` interface; with several it asks which) and port 4433 (or the next free one), adds `quic_listen` and a new random 32-byte `quic_auth_token` to `config.toml` (`$XDG_CONFIG_HOME/regina-core/config.toml`, else `~/.config/regina-core/config.toml`) with mode `0600`, keeping every other line, restarts the core (programs keep running), waits for the listener and prints the link. It never binds `0.0.0.0` or a public address unless you name it with `--listen`, never overwrites a value the file has, and never shows the token outside the link. If another tool manages `config.toml` (agent-infra, a symlink, a `# managed by` comment, a read-only file), it writes nothing and prints the lines to add there. Without a terminal and without `--setup`, a missing listener stays an error (exit 5) whose hint says where `config.toml` is.
 
 ### 2. Building from source
 Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:

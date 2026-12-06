@@ -3335,7 +3335,7 @@
       }
     },
     {
-      "description": "Imports the previous server's state that server.status.previous_state offers (rgn migrate runs beside this core): its terminals, documents, machines, identity and pairing move here and its programs keep running. This core hands over to the one that starts on the imported state.",
+      "description": "Imports the previous server's state that server.status.previous_state offers (rgn migrate runs beside this core): its terminals, documents, machines, identity and pairing move here and its programs keep running. Its config.toml is copied when this computer has none; otherwise the direct listener's keys this computer's config.toml lacks (quic_listen, quic_auth_token, tcp_listen, quic_clients) are added to it, so the new core binds the listener and paired phones keep working; the token is never written to any output or log. This core hands over to the one that starts on the imported state.",
       "errors": [
         {
           "code": -32000,
