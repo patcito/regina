@@ -38,6 +38,9 @@
   - The core answers a program's colour questions (OSC 10/11/12, `CSI ?996n`) from the colours the app draws that terminal in (its tab's, space's or host's theme, else the app's), and tells programs that turned on mode 2031 when they change (`CSI ?997;1n` dark, `;2n` light). With several viewers, the most recently active one's colours count.
   - `agent.theme` (feature `agent_theme`) sets one theme key per installed agent on the core's machine and can put it back: Claude Code `theme: auto`, opencode `theme.mode: system`, Antigravity `colorScheme: adaptive`, Grok's light or dark theme; Codex needs nothing. Only the user's own files, only that key, values the user chose are left alone. The apps ask each host's core from Settings > Themes > Agents (on unless turned off; off puts the values back).
 
+- **Telegram bridge ([docs/telegram-bridge.md](docs/telegram-bridge.md))**:
+  - A tab linked to a Telegram chat sends its agent's words (and, optionally, its screen's new lines) there, and types the messages of the Telegram users you allowed into it. The core of the machine where the agent runs does the Telegram traffic (Bot API over HTTPS) and keeps the bot tokens in a 0600 file that no answer shows; secrets are redacted before anything is sent. `telegram = false` in `config.toml` turns it off for good.
+
 ## Repository Layout
 
 - `server/` — the Regina server: `regina-core` (the core, its holders and the `rgn` command line), see [docs/rewrite/ARCH.md](docs/rewrite/ARCH.md).

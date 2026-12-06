@@ -69,6 +69,8 @@ pub struct Core {
     /// Set by `server.restart {for_import}` once this core agreed to hand
     /// over for an import: from then on no terminal starts here (H9).
     pub importing: AtomicBool,
+    /// The Telegram bridge (docs/telegram-bridge.md).
+    pub telegram: crate::telegram::Bridge,
 }
 
 impl Core {
@@ -105,6 +107,7 @@ impl Core {
             previous: Mutex::new(None),
             import_running: Mutex::new(None),
             importing: AtomicBool::new(false),
+            telegram: crate::telegram::Bridge::default(),
         })
     }
 

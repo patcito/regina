@@ -161,6 +161,7 @@ named key, D7). MUST.
 | `forward_loopback_host` | `forward.add` / `tunnel.open` accept `host` |
 | `project_icon` | `project.icon` (added after 0.1.41; apps never call it without the feature) |
 | `agent_theme` | `agent.theme` (added after 0.1.43; apps never call it without the feature) |
+| `telegram_bridge` | `telegram.*` (added after 0.1.43; apps never call them without the feature) |
 
 - On a **direct QUIC** connection whose framed hello has no `core` and offers
   `ordered_key_datagrams` (without `stream_input_only`) the reply's `features`
@@ -199,10 +200,18 @@ Added after 0.1.43, additive (feature `agent_theme`, the same rules): `agent.the
 which lets the coding agents installed on the core's machine follow a light or
 dark terminal theme (A5, `docs/agent-theme.md`).
 
+Added after 0.1.43, additive (feature `telegram_bridge`, the same rules):
+`telegram.status`, `telegram.general.set`, `telegram.link.get`,
+`telegram.link.set`, `telegram.link.clear`, `telegram.link.mute`,
+`telegram.link.approve`, `telegram.link.test`: a tab linked to a Telegram chat,
+its agent's words sent there and allowed people's messages typed into it
+(A5, `docs/telegram-bridge.md`).
+
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `project.icon` (also with `on`, only when the
-core lists `project_icon`), `agent.theme` (only when the core lists `agent_theme`), `terminal.attach`, `terminal.run`,
+core lists `project_icon`), `agent.theme` (only when the core lists `agent_theme`), `telegram.*` (only when the core
+lists `telegram_bridge`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
 `machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from
@@ -363,6 +372,22 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   `follows`, `kept`, `restored`, `unchanged`, `absent`, `error`; `live`: running
   sessions switch too. Runs on the core where the agents are (`on`). Not callable
   with a read-only key. SHOULD [T: a19, m5].
+- **telegram.\*** (feature `telegram_bridge`, `docs/telegram-bridge.md`): the
+  core of the machine a tab runs on does all of its Telegram traffic (Bot API
+  over HTTPS, `getUpdates` long polls, one per bot token); the app only sets it
+  up. `telegram.status {on?}` and `telegram.general.set {token?, enabled?,
+  input?, redact_defaults?, redact?, on?}` route by `on`; the `telegram.link.*`
+  methods name a `terminal` and route by its prefix (M5). A token given to
+  `telegram.general.set` or `telegram.link.set` is checked with Telegram's
+  `getMe` first (`refused` when Telegram does not accept it, `unavailable` when
+  it cannot be reached; the message names the bot by its id, never the token),
+  kept in `telegram-tokens.json` (S6) and never given back: answers say
+  `token: "own"|"general"|"none"` and the bot's `@username`. A link's input is
+  typed (as `terminal.send` types, T9) only from a new `message` in the linked
+  chat, sent by a user id in its `allow` list (not forwarded, not via a bot, not
+  on behalf of a chat), text only, at most 20 a minute; edits are ignored. Not
+  callable with a read-only key (`forbidden`); `telegram = false` in
+  config.toml makes every one answer `disabled`. SHOULD [T: tg1, tg2, tg3, d8].
 - **server.status** → `{core, version, pid, uptime_ms, live, finished, holder,
   holders[{current, instance, pid, terminals}], installed_by,
   keeps_running_after_logout, logout_linger_user, quic_addr?,
@@ -1221,7 +1246,7 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
 
 - Methods with `on` (`terminal.run`, `machine.exec`, `file.read`, `file.write`,
   `file.edit`, `file.read_bytes`, `file.write_bytes`, `doc.get`, `doc.set`,
-  `project.icon`, `agent.theme`)
+  `project.icon`, `agent.theme`, `telegram.status`, `telegram.general.set`)
   route by `on` (removed before forwarding). Terminal methods route by the
   prefix before the first `/` of `terminal`: this core's id or name → local; a
   machine's name or id → that machine (the rest is forwarded, so `b/c/t1`
@@ -1476,6 +1501,7 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `notes` | bool | true | notes to parents and `<regina from>` tags | MUST |
 | `notes_quiet` | seconds | 3 (`REGINA_QUIET_MS`) | quiet before typing | MUST |
 | `agent_signals` | bool | true | read agent signals (OSC 9, 99, 777, 9;4, 133, 21337) into `activity` (T8); titles and statuses are read either way | SHOULD |
+| `telegram` | bool | true | the Telegram bridge (`docs/telegram-bridge.md`); `false`: no bot is polled and every `telegram.*` method answers `disabled` | SHOULD |
 | `draft_wait` | seconds | 60 (`REGINA_DRAFT_MS`) | draft hold; 0 off | MUST |
 | `headless` | `"COLSxROWS"` | `200x120` | size with no viewer | MUST |
 | `history_mb` | float | 5 | scrollback per terminal (MiB) | MUST |
@@ -1560,6 +1586,7 @@ decodable only by the same Ghostty version; undecodable means "no screen".
 | `machines.json` | pretty JSON array of machine records (M1); read by the desktop app (`name, target, via, temporary, session, id, quic_addr, quic_cert_sha256`) | MUST [T: m1, s7] |
 | `peers.json` | `{<core id>: {name, calls_me, outbox[]}}` | MUST |
 | `quic-cert.der`, `quic-key.der` | D2 | MUST |
+| `telegram.json`, `telegram-tokens.json` | the Telegram bridge (A5): its switches, links by terminal address, each bot's update offset, sent message ids, held messages; and the bot tokens, apart. Both mode 0600, written atomically, read only when owned by the user | SHOULD |
 | `restart-env.json` | H5 | MUST for cross-version restart [Q-1] |
 | `resume-<id>-<32hex>.json` / `.claim` | `{argv, cwd, shell}` ≤ 128 KiB, mode 0600, for `__resume` | MUST if kept terminals must resume across a swap |
 | `files/tN/` | uploads (A5 `terminal.put`); part files `.rgn-put-<hex>` swept at start | MUST (paths returned to clients) |

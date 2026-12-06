@@ -297,3 +297,25 @@ fn measure() {
     let h = s.history_vt(0, 409);
     println!("MEASURE history_chunk_409 {:?} {} bytes", t.elapsed(), h.len());
 }
+
+/// The Telegram bridge's screen text: the last rows of history and the screen, plain, oldest first.
+#[test]
+fn tail_text_is_the_end_of_history_and_the_screen() {
+    let mut s = screen(20, 4);
+    for i in 0..30 {
+        s.feed(format!("\x1b[1mline {i}\x1b[0m\r\n").as_bytes());
+    }
+    s.feed(b"$ ");
+    let t = s.tail_text(5);
+    assert_eq!(t.first().map(String::as_str), Some("line 22"), "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("$"), "{t:?}");
+    assert!(t.iter().all(|l| !l.contains('\x1b')), "plain text");
+    assert_eq!(s.tail_text(0).len(), 4, "the screen alone");
+    // A long line soft-wrapped on the screen is one line.
+    let mut w = screen(10, 4);
+    w.feed(b"abcdefghijklmnop\r\n");
+    assert_eq!(w.tail_text(10)[0], "abcdefghijklmnop");
+    // A full-screen program: its screen only.
+    s.feed(b"\x1b[?1049h\x1b[Hfull screen");
+    assert_eq!(s.tail_text(100), vec!["full screen".to_string()]);
+}

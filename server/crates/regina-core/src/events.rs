@@ -94,9 +94,14 @@ struct SubQ {
     closed: bool,
 }
 
+/// An in-process observer of every event (the Telegram bridge): called
+/// before the event goes out, must not block or take a terminal's lock.
+pub type Tap = Box<dyn Fn(&str, Option<&str>, &Value) + Send + Sync>;
+
 #[derive(Default)]
 pub struct Events {
     inner: Mutex<(u64, Vec<Weak<Sub>>)>,
+    tap: std::sync::OnceLock<Tap>,
 }
 
 pub fn event_line(seq: u64, ty: &str, terminal: Option<&str>, data: &Value) -> Value {
@@ -112,8 +117,16 @@ impl Events {
         self.inner.lock().unwrap().0
     }
 
+    /// Sets the in-process observer (once).
+    pub fn set_tap(&self, tap: Tap) {
+        let _ = self.tap.set(tap);
+    }
+
     /// Emits one event to every subscriber it concerns.
     pub fn emit(&self, ty: &str, terminal: Option<&str>, subject: Subject, data: Value, record: Option<&Value>) {
+        if let Some(tap) = self.tap.get() {
+            tap(ty, terminal, &data);
+        }
         let mut g = self.inner.lock().unwrap();
         g.0 += 1;
         let seq = g.0;

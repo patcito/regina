@@ -210,6 +210,16 @@ async fn d8_named_and_read_only_keys() {
     assert_eq!(e["error"]["data"]["kind"], "forbidden");
     let e = r.call_raw("file.read", json!({"path": "/etc/hostname"})).await;
     assert_eq!(e["error"]["data"]["kind"], "forbidden", "files can hold secrets");
+    // The Telegram bridge types into terminals and holds bot tokens: none of it for a read-only key.
+    for (m, params) in [
+        ("telegram.status", json!({})),
+        ("telegram.general.set", json!({"input": true})),
+        ("telegram.link.set", json!({"terminal": t, "chat": -1, "input": true, "allow": [1]})),
+        ("telegram.link.approve", json!({"terminal": t, "user": 1})),
+    ] {
+        let e = r.call_raw(m, params).await;
+        assert_eq!(e["error"]["data"]["kind"], "forbidden", "{m}: {e}");
+    }
     r.call("terminal.list", json!({})).await;
     let a = r.call("terminal.attach", json!({"terminal": t, "cols": 20, "rows": 5})).await;
     let ch = a["channel"].as_u64().unwrap() as u32;

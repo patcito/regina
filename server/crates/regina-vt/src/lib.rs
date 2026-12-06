@@ -357,6 +357,38 @@ impl Screen {
         s.split('\n').map(|l| l.trim_end_matches(['\r', ' ']).to_string()).collect()
     }
 
+    /// The last `history` scrollback rows and the visible rows as plain text
+    /// lines (soft wraps joined, trailing blanks trimmed), oldest first. A
+    /// full-screen program's screen alone (its primary's history is not what
+    /// it shows). Cheaper than [`Screen::text_lines`] on a long history: only
+    /// the rows asked for are formatted (the Telegram bridge's screen text).
+    pub fn tail_text(&self, history: u32) -> Vec<String> {
+        let plain = |b: Vec<u8>, out: &mut Vec<String>| {
+            let s = String::from_utf8_lossy(&b);
+            let s = s.strip_suffix('\n').unwrap_or(&s);
+            out.extend(s.split('\n').map(|l| l.trim_end_matches(['\r', ' ']).to_string()));
+        };
+        let mut out = Vec::new();
+        if !self.vt.alt_screen() && history > 0 {
+            let n = self.vt.scrollback_rows();
+            if n > 0
+                && let Some(sel) = self.vt.rows_selection(g::GHOSTTY_POINT_TAG_HISTORY, n.saturating_sub(history), n - 1)
+            {
+                plain(self.vt.format(g::GHOSTTY_FORMATTER_FORMAT_PLAIN, true, true, false, Some(&sel)), &mut out);
+            }
+        }
+        let rows = u32::from(self.vt.size().1);
+        if rows > 0
+            && let Some(sel) = self.vt.rows_selection(g::GHOSTTY_POINT_TAG_ACTIVE, 0, rows - 1)
+        {
+            plain(self.vt.format(g::GHOSTTY_FORMATTER_FORMAT_PLAIN, true, true, false, Some(&sel)), &mut out);
+        }
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
     /// The same lines with SGR styling: each starts `\x1b[0m` and carries
     /// its own styles (never into the next line).
     pub fn styled_lines(&self) -> Vec<String> {
