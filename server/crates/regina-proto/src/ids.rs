@@ -1,5 +1,7 @@
 //! Terminal ids (COMPAT T1) and names (T2).
 
+mod block;
+
 /// The symbols after an id's leading digit.
 pub const ALPHABET: &[u8; 30] = b"0123456789bcdfghjkmnpqrstvwxyz";
 
@@ -8,7 +10,8 @@ pub fn address(n: u64) -> String {
     assert!(n >= 1, "terminal numbers start at 1");
     let (mut start, mut width, mut k) = (1u64, 1u64, 0u32);
     // Block k holds 9 * 30^k numbers.
-    while n >= start + 9 * width {
+    // Compare the quotient so the last (partial) block never overflows.
+    while !block::in_block(n, start, width) {
         start += 9 * width;
         width *= 30;
         k += 1;
@@ -30,7 +33,7 @@ pub fn number(addr: &str) -> Option<u64> {
         return None;
     }
     let b = &addr.as_bytes()[1..];
-    let k = (b.len() - 1) as u32;
+    let k = b.len() - 1;
     let (mut start, mut width) = (1u64, 1u64);
     for _ in 0..k {
         start = start.checked_add(9u64.checked_mul(width)?)?;
@@ -108,6 +111,13 @@ pub fn auto_name(seed: u64, taken: impl Fn(&str) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn largest_terminal_numbers_round_trip() {
+        for n in u64::MAX - 100..=u64::MAX {
+            assert_eq!(number(&address(n)), Some(n));
+        }
+    }
+
     use super::*;
 
     #[test]

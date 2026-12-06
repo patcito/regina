@@ -1,8 +1,11 @@
 //! Framed mode: `[channel u32 LE][kind u8][len u32 LE][payload]`.
 //! Channel 0 carries JSON-RPC messages; attach streams get their own channels.
 
-pub const HEADER: usize = 9;
-pub const MAX_PAYLOAD: usize = 16 << 20;
+#[path = "../../frame_header.rs"]
+mod wire_header;
+
+use wire_header::{encode_header, header_fields, payload_end};
+pub use wire_header::{HEADER, MAX_PAYLOAD};
 
 /// Payload bytes: JSON-RPC on channel 0, terminal bytes on streams.
 pub const DATA: u8 = 0;
@@ -131,20 +134,18 @@ pub fn decode_ping(payload: &[u8]) -> Option<u64> {
 
 pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
-    out.extend_from_slice(&channel.to_le_bytes());
-    out.push(kind);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&encode_header(channel, kind, payload.len() as u32));
     out.extend_from_slice(payload);
     out
 }
 
 pub fn decode_header(h: &[u8; HEADER]) -> Result<(u32, u8, usize), String> {
-    let channel = u32::from_le_bytes(h[0..4].try_into().unwrap());
-    let len = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+    let (channel, kind, len) = header_fields(*h);
+    let len = len as usize;
     if len > MAX_PAYLOAD {
         return Err(format!("frame of {len} bytes exceeds {MAX_PAYLOAD}"));
     }
-    Ok((channel, h[4], len))
+    Ok((channel, kind, len))
 }
 
 /// One decoded frame.
@@ -182,12 +183,12 @@ impl Decoder {
         }
         let header: &[u8; HEADER] = avail[..HEADER].try_into().unwrap();
         let (channel, kind, len) = decode_header(header)?;
-        if avail.len() < HEADER + len {
+        let Some(end) = payload_end(avail.len(), len) else {
             self.compact();
             return Ok(None);
-        }
-        let payload = avail[HEADER..HEADER + len].to_vec();
-        self.start += HEADER + len;
+        };
+        let payload = avail[HEADER..end].to_vec();
+        self.start += end;
         Ok(Some(Frame { channel, kind, payload }))
     }
 

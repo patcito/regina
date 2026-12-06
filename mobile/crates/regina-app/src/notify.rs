@@ -29,6 +29,10 @@
 //! here too (no control, bidi or invisible format characters, one line,
 //! capped): a terminal's title reaches them unfiltered from older cores.
 
+mod budget;
+
+use budget::{global_room, terminal_room};
+pub use budget::{PER_MINUTE, PER_TERMINAL_MINUTE};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::{Status, Terminal, title_task};
@@ -47,9 +51,6 @@ pub const SETTLE_WAITING_MS: f64 = 700.0;
 pub const COOLDOWN_MS: f64 = 5000.0;
 /// Between any two notifications.
 pub const GAP_MS: f64 = 1000.0;
-pub const PER_MINUTE: usize = 6;
-/// At most this many of [`PER_MINUTE`] for one terminal: the rest is left for the others.
-pub const PER_TERMINAL_MINUTE: usize = 3;
 /// Longest title and body a notification gets (bytes of UTF-8, cut at a character).
 pub const TITLE_MAX: usize = 200;
 pub const BODY_MAX: usize = 1000;
@@ -339,7 +340,7 @@ impl Notifier {
             self.pending.remove(&k);
             self.dropped += 1;
         }
-        if self.sent.back().is_some_and(|(at, _)| now - at < GAP_MS) || self.sent.len() >= PER_MINUTE {
+        if self.sent.back().is_some_and(|(at, _)| now - at < GAP_MS) || !global_room(self.sent.len()) {
             return None;
         }
         let told_lately = |k: &str| self.sent.iter().filter(|(_, s)| s == k).count();
@@ -347,7 +348,7 @@ impl Notifier {
         let ready = self
             .pending
             .iter()
-            .filter(|(k, c)| c.due <= now && self.last_for.get(*k).is_none_or(|&at| now - at >= COOLDOWN_MS) && told_lately(k) < PER_TERMINAL_MINUTE)
+            .filter(|(k, c)| c.due <= now && self.last_for.get(*k).is_none_or(|&at| now - at >= COOLDOWN_MS) && terminal_room(told_lately(k)))
             .min_by(|a, b| {
                 told_lately(a.0).cmp(&told_lately(b.0)).then(rank(&a.1.kind).cmp(&rank(&b.1.kind))).then(a.1.since.total_cmp(&b.1.since))
             })

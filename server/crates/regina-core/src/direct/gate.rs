@@ -25,6 +25,9 @@
 //! and under pressure, or when it claims a banned source, it is asked to
 //! prove its address first with a stateless Retry.
 
+mod policy;
+
+use policy::{Decision, decide};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -210,31 +213,33 @@ impl Gate {
     fn admit_at(&self, ip: IpAddr, validated: bool, now: Instant) -> Admit {
         let src = Source::of(ip);
         let mut g = self.inner.lock().unwrap();
-        let banned = g.banned(src, now);
-        if !validated && (banned || g.slots.len() >= self.pressure) {
-            return Admit::Validate;
-        }
+        let active_ban = g.bans.get(&src).filter(|b| b.until > now);
+        let banned = active_ban.is_some();
         let key = validated.then_some(src);
-        if key.is_some() && g.pending_of(&key) >= self.max_per_ip {
-            return Admit::Busy;
-        }
-        if banned && g.bans.get(&src).is_some_and(|b| now.duration_since(b.checked) < BANNED_CHECK_EVERY) {
-            return Admit::Busy;
-        }
-        if g.slots.len() >= self.max_pending {
-            // Evict a pending connection that had its chance: the oldest one
-            // of the source holding the most slots, so a flood from a few
-            // sources gives way before a lone client in the middle of its
-            // handshake (a phone on a slow link can take longer than 250 ms).
-            let victim = g
-                .slots
-                .iter()
-                .filter(|(_, s)| now.duration_since(s.since) >= EVICT_AFTER)
-                .max_by(|(ka, a), (kb, b)| g.pending_of(&a.key).cmp(&g.pending_of(&b.key)).then(kb.cmp(ka)))
-                .map(|(k, _)| *k);
-            match victim.and_then(|k| g.free(k)) {
-                Some(slot) => slot.evict.notify_one(),
-                None => return Admit::Busy,
+        let cooling_down = active_ban.is_some_and(|b| now.duration_since(b.checked) < BANNED_CHECK_EVERY);
+        let decision = decide(
+            validated, banned, cooling_down, g.slots.len(), self.pressure,
+            g.pending_of(&key), self.max_per_ip, self.max_pending,
+        );
+        match decision {
+            Decision::Validate => return Admit::Validate,
+            Decision::Busy => return Admit::Busy,
+            Decision::Check => {}
+            Decision::Evict => {
+                // Evict a pending connection that had its chance: the oldest one
+                // of the source holding the most slots, so a flood from a few
+                // sources gives way before a lone client in the middle of its
+                // handshake (a phone on a slow link can take longer than 250 ms).
+                let victim = g
+                    .slots
+                    .iter()
+                    .filter(|(_, s)| now.duration_since(s.since) >= EVICT_AFTER)
+                    .max_by(|(ka, a), (kb, b)| g.pending_of(&a.key).cmp(&g.pending_of(&b.key)).then(kb.cmp(ka)))
+                    .map(|(k, _)| *k);
+                match victim.and_then(|k| g.free(k)) {
+                    Some(slot) => slot.evict.notify_one(),
+                    None => return Admit::Busy,
+                }
             }
         }
         if banned && let Some(b) = g.bans.get_mut(&src) {
