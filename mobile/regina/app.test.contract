@@ -1048,6 +1048,44 @@ test "returning to a tab by mouse or keyboard, or after a late blur, keeps ordin
   clock data
   expect focused "terminal-input"
 
+// Pat's report: with the keyboard on a space row (a click leaves it there), typed letters reached the
+// program, but Backspace did nothing and Enter followed the row's link to the space's first tab.
+test "with the keyboard on a space row, Backspace and Enter reach the terminal like the letters"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~2"
+  type "space-demoair~marketing-site" key "a"
+  type "space-demoair~marketing-site" key "b"
+  type "space-demoair~marketing-site" key "x"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-2" == "~/code/marketing ❯ abx"
+  type "space-demoair~marketing-site" key "Backspace"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-2" == "~/code/marketing ❯ ab"
+  type "space-demoair~marketing-site" key "Enter"
+  clock settle
+  clock data
+  clock +1000
+  clock data
+  expect state termKey == "demoair~2"
+  expect focused "terminal-input"
+
 // Spaces and tabs: the host's regina-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"
