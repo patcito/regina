@@ -34,6 +34,9 @@ use serde_json::{Value, json};
 pub const MAX_BYTES: u64 = 8 << 20;
 /// The longest a trace runs before it stops itself.
 pub const MAX_DURATION: Duration = Duration::from_secs(600);
+/// The most trace files (logs and reports) kept in the folder: older ones are deleted when a
+/// trace starts.
+pub const MAX_FILES: usize = 40;
 
 /// The marker phrase that starts a trace when one is armed: `typing from agent <name>` then
 /// Enter; `typing from agent stop` stops it.
@@ -108,16 +111,26 @@ pub struct Trace {
 
 impl Trace {
     /// Starts a trace in `dir` (created `0700` if needed), as `typing-<unix ms>-<label>.jsonl`.
-    pub fn start(dir: &Path, opts: TraceOptions, cols: u16, rows: u16, now: Instant) -> io::Result<Trace> {
+    /// The label keeps only `A-Z a-z 0-9 - _` (at most 32): it can never name another folder.
+    /// A `dir` that is a symbolic link, or that is not ours to make private, is refused; files
+    /// are only ever created new (never through a link left in the folder), and only the newest
+    /// [`MAX_FILES`] trace files are kept.
+    pub fn start(dir: &Path, mut opts: TraceOptions, cols: u16, rows: u16, now: Instant) -> io::Result<Trace> {
         std::fs::create_dir_all(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::other("the traces folder is not a plain folder"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Fails unless the folder is ours.
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        let label: String = opts.label.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(32).collect();
+        opts.label = sanitize_label(&opts.label);
+        prune(dir, MAX_FILES.saturating_sub(2));
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        let path = dir.join(format!("typing-{wall}-{}.jsonl", if label.is_empty() { "trace" } else { &label }));
+        let name = if opts.label.is_empty() { "trace" } else { &opts.label };
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -125,7 +138,18 @@ impl Trace {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        let file = o.open(&path)?;
+        // Two terminals starting in the same millisecond each get their own file.
+        let (file, path) = (1..=64)
+            .find_map(|n| {
+                let file = if n == 1 { format!("typing-{wall}-{name}.jsonl") } else { format!("typing-{wall}-{name}-{n}.jsonl") };
+                let path = dir.join(file);
+                match o.open(&path) {
+                    Ok(f) => Some(Ok((f, path))),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .unwrap_or_else(|| Err(io::Error::other("no free trace file name")))?;
         let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0 };
         let (label, text) = (t.opts.label.clone(), t.opts.text);
         t.write(now, "start", json!({"label": label, "keeps_text": text, "cols": cols, "rows": rows}));
@@ -180,8 +204,14 @@ impl Trace {
     /// The core's input watermark.
     pub fn ack(&mut self, at: Instant, seq: u64, echo: bool, icanon: bool) {
         self.write(at, "ack", json!({"seq": seq, "echo": echo, "icanon": icanon}));
-        for k in self.keys.iter_mut().filter(|k| k.seq > 0 && k.seq <= seq && k.acked.is_none()) {
-            k.acked = Some(at);
+        // From the newest key back to the newest one already acknowledged: O(keys since) per ACK.
+        for k in self.keys.iter_mut().rev() {
+            if k.acked.is_some() {
+                break;
+            }
+            if k.seq > 0 && k.seq <= seq {
+                k.acked = Some(at);
+            }
         }
     }
 
@@ -200,8 +230,13 @@ impl Trace {
             f["text"] = json!(String::from_utf8_lossy(bytes));
         }
         self.write(at, "output", f);
-        for k in self.keys.iter_mut().filter(|k| k.acked.is_some() && k.answered.is_none()) {
-            k.answered = Some(at);
+        for k in self.keys.iter_mut().rev() {
+            if k.answered.is_some() {
+                break;
+            }
+            if k.acked.is_some() {
+                k.answered = Some(at);
+            }
         }
     }
 
@@ -226,7 +261,7 @@ impl Trace {
         let report = self.report();
         let path = self.path.with_extension("report.txt");
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
+        o.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -273,6 +308,34 @@ impl Trace {
     }
 }
 
+/// A label as it may appear in a file name: `A-Z a-z 0-9 - _`, at most 32.
+pub fn sanitize_label(label: &str) -> String {
+    label.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(32).collect()
+}
+
+/// Deletes the oldest trace files in `dir` beyond the newest `keep` (plain files named
+/// `typing-...` only; links and anything else are left alone).
+fn prune(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(u128, String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let ms: u128 = name.strip_prefix("typing-")?.split('-').next()?.parse().ok()?;
+            Some((ms, name, e.path()))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    let extra = files.len() - keep;
+    for (_, _, path) in files.into_iter().take(extra) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Watches typed keys for the marker phrase while a trace is armed: `typing from agent <name>`
 /// then Enter starts one labelled `<name>`, `typing from agent stop` then Enter stops it. The
 /// phrase itself reaches the program (it is typed text); the trace's first line says so.
@@ -309,7 +372,8 @@ impl Marker {
                 match rest {
                     "" => None,
                     "stop" => Some(MarkerAction::Stop),
-                    name if !name.contains(' ') => Some(MarkerAction::Start(name.to_string())),
+                    // Only a name a file may carry: `typing from agent ../x` is not the phrase.
+                    name if !name.is_empty() && sanitize_label(name) == name => Some(MarkerAction::Start(name.to_string())),
                     _ => None,
                 }
             }
@@ -403,6 +467,72 @@ mod tests {
         }
         m.key(b"\x1b[D");
         assert_eq!(m.key(b"\r"), None, "an arrow in the middle is not the phrase");
+    }
+
+    #[test]
+    fn pasted_text_and_odd_names_are_not_the_marker_phrase() {
+        let mut m = Marker::default();
+        assert_eq!(m.key(b"\x1b[200~typing from agent claude\x1b[201~"), None);
+        assert_eq!(m.key(b"\r"), None, "a bracketed paste of the phrase");
+        assert_eq!(m.key(b"typing from agent claude"), None);
+        assert_eq!(m.key(b"\r"), None, "a paste without brackets (one chunk)");
+        let mut typed = |s: &str| s.bytes().map(|b| m.key(&[b])).last().flatten();
+        assert_eq!(typed("typing from agent ../../x\r"), None, "not a name a file may carry");
+        assert_eq!(typed("typing from agent a/b\r"), None);
+        assert_eq!(typed("typing from agent claude-2\r"), Some(MarkerAction::Start("claude-2".into())));
+    }
+
+    #[test]
+    fn the_label_never_leaves_the_folder_and_links_are_refused() {
+        let d = dir("paths");
+        let t0 = Instant::now();
+        let t = Trace::start(&d, TraceOptions { label: "../../x/..".into(), text: false }, 80, 24, t0).unwrap();
+        assert_eq!(t.path().parent(), Some(d.as_path()));
+        assert!(t.path().file_name().unwrap().to_str().unwrap().ends_with("-x.jsonl"), "{:?}", t.path());
+        assert_eq!(t.label(), "x");
+        // Two traces in the same millisecond each get a file.
+        let u = Trace::start(&d, TraceOptions { label: "x".into(), text: false }, 80, 24, t0).unwrap();
+        assert_ne!(t.path(), u.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+            // A link planted where the report goes is never written through.
+            let target = d.with_extension("target");
+            std::fs::write(&target, "untouched").unwrap();
+            std::os::unix::fs::symlink(&target, t.path().with_extension("report.txt")).unwrap();
+            assert!(t.stop(t0, "test").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+            let _ = std::fs::remove_file(&target);
+            // A traces folder that is a link is refused.
+            let real = dir("paths-real");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = dir("paths-link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(Trace::start(&link, TraceOptions::default(), 80, 24, t0).is_err());
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&real);
+        }
+        drop(u);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_newest_trace_files_are_kept() {
+        let d = dir("prune");
+        std::fs::create_dir_all(&d).unwrap();
+        for ms in 0..(MAX_FILES as u64 + 10) {
+            std::fs::write(d.join(format!("typing-{}-old.jsonl", 1_000_000_000_000 + ms)), "").unwrap();
+        }
+        std::fs::write(d.join("notes.txt"), "kept").unwrap();
+        let t = Trace::start(&d, TraceOptions::default(), 80, 24, Instant::now()).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names.iter().filter(|n| n.starts_with("typing-")).count(), MAX_FILES - 1, "the newest, and the new log");
+        assert!(names.contains(&"notes.txt".to_string()), "other files are left alone");
+        assert!(!names.contains(&"typing-1000000000000-old.jsonl".to_string()), "the oldest went");
+        drop(t);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

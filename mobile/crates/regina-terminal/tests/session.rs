@@ -1102,3 +1102,16 @@ fn a_trace_keeping_text_keeps_none_at_a_password_prompt_and_the_marker_is_not_re
     assert!(!raw.contains("\"s\"") && !raw.contains("\"3\""), "{raw}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_trace_that_ran_out_is_not_started_again_until_turned_off() {
+    let d = trace_dir("limit");
+    let mut s = session(80, 24);
+    let t0 = Instant::now();
+    s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "x".into(), text: false }, t0).unwrap();
+    s.tick(t0 + regina_terminal::trace::MAX_DURATION);
+    assert!(!s.tracing() && s.trace_spent(), "stopped at its limit, and remembered");
+    s.trace_off(t0);
+    assert!(!s.trace_spent(), "turned off: the next \"on\" starts a new trace");
+    let _ = std::fs::remove_dir_all(&d);
+}

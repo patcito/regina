@@ -187,6 +187,9 @@ pub struct TerminalSession<L: Link> {
     trace_armed: Option<(std::path::PathBuf, bool, Marker)>,
     /// The last trace's report, once it stopped.
     trace_report: Option<std::path::PathBuf>,
+    /// The last trace stopped at its size or time limit: `"typing_trace": "on"` does not start
+    /// another one until it is turned off and on again.
+    trace_spent: bool,
 }
 
 impl<L: Link> TerminalSession<L> {
@@ -219,6 +222,7 @@ impl<L: Link> TerminalSession<L> {
             trace: None,
             trace_armed: None,
             trace_report: None,
+            trace_spent: false,
         };
         s.start_attachment();
         Ok(s)
@@ -352,7 +356,9 @@ impl<L: Link> TerminalSession<L> {
 
     /// Stops the typing trace; returns its report's path.
     pub fn stop_trace(&mut self, now: Instant, why: &str) -> Option<std::path::PathBuf> {
-        let report = self.trace.take()?.stop(now, why).ok()?;
+        let trace = self.trace.take()?;
+        self.trace_spent = why == "limit";
+        let report = trace.stop(now, why).ok()?;
         self.trace_report = Some(report.clone());
         Some(report)
     }
@@ -363,7 +369,19 @@ impl<L: Link> TerminalSession<L> {
         self.trace_armed = dir.map(|(d, text)| (d, text, Marker::default()));
     }
 
-    /// A trace is being written (the view shows a red dot).
+    /// The last trace stopped at its limit (a setting that keeps a trace on does not restart it).
+    pub fn trace_spent(&self) -> bool {
+        self.trace_spent
+    }
+
+    /// Tracing turned off: stops a trace, and a later "on" starts a new one.
+    pub fn trace_off(&mut self, now: Instant) {
+        self.arm_trace(None);
+        self.stop_trace(now, "turned off");
+        self.trace_spent = false;
+    }
+
+    /// A trace is being written (for a view to mark the tab; none does yet).
     pub fn tracing(&self) -> bool {
         self.trace.is_some()
     }
@@ -383,7 +401,9 @@ impl<L: Link> TerminalSession<L> {
         let (col, row) = vt.cursor_xy();
         let (cols, _) = vt.size();
         let text = |r: u16, to: u16| (0..to).map(|c| self.term.prediction_char(c, r).unwrap_or(' ')).collect::<String>();
-        regina_echo::looks_secret(&text(row, col)) || (1..=2).filter_map(|d| row.checked_sub(d)).any(|r| regina_echo::looks_secret(&text(r, cols)))
+        regina_echo::looks_secret(&text(row, col))
+            || (1..=2).filter_map(|d| row.checked_sub(d)).any(|r| regina_echo::looks_secret(&text(r, cols)))
+            || row.checked_sub(1).is_some_and(|r| regina_echo::names_secret(&text(r, cols)))
     }
 
     /// The marker phrase, while armed (never read at a secret).

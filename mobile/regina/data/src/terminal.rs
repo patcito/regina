@@ -265,16 +265,13 @@ fn apply_trace(session: &mut TerminalSession<BoxedLink>, (mode, label, text): &(
     let dir = regina_app::settings_file::app_dir().join("traces");
     let now = Instant::now();
     match mode.as_str() {
-        "on" if !session.tracing() => {
+        "on" if !session.tracing() && !session.trace_spent() => {
             session.arm_trace(None);
             let _ = session.start_trace(&dir, regina_terminal::trace::TraceOptions { label: label.clone(), text: *text }, now);
         }
         "marker" => session.arm_trace(Some((dir, *text))),
         "on" => {}
-        _ => {
-            session.arm_trace(None);
-            session.stop_trace(now, "turned off");
-        }
+        _ => session.trace_off(now),
     }
 }
 

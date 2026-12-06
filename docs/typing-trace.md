@@ -14,7 +14,9 @@ In the app's `settings.json` (read within a second):
 ```
 
 records every open terminal (and every terminal attached while it is on) until
-`"typing_trace"` is set back to `"off"` (or removed), for at most 10 minutes or 8 MiB.
+`"typing_trace"` is set back to `"off"` (or removed), for at most 10 minutes or 8 MiB per
+terminal. A trace that reached that limit is not started again until the setting is turned
+off and on again.
 
 ```json
 { "typing_trace": "marker" }
@@ -22,13 +24,19 @@ records every open terminal (and every terminal attached while it is on) until
 
 arms the marker phrase instead: typing `typing from agent <name>` then Enter in a terminal
 starts its trace labelled `<name>` (for example `typing from agent claude`), and
-`typing from agent stop` then Enter stops it. The phrase is typed text: the program
-receives it too (the trace notes that). It is never read at a secret prompt.
+`typing from agent stop` then Enter stops it. The name may only hold `A-Z a-z 0-9 - _`
+(anything else is not the phrase). The phrase is typed text: the program receives it too
+(the trace notes that). It only counts when typed key by key: never in a paste, never in
+the program's output, never at a secret prompt. A soft keyboard that commits whole words at
+once does not type it key by key.
 
 The files go to the app's settings folder, `traces/` (`~/.config/regina-app/traces` on
-Linux), created `0700`, each file `0600`, and are never sent anywhere:
+Linux), created `0700` (a `traces` that is a symbolic link is refused), each file created
+new with `0600` (never through a link left in the folder), and are never sent anywhere.
+Only the newest 40 trace files are kept: older ones are deleted when a trace starts.
 
-- `typing-<unix ms>-<label>.jsonl`: the log;
+- `typing-<unix ms>-<label>.jsonl`: the log (the label keeps only `A-Z a-z 0-9 - _`, so it
+  never names another folder);
 - `typing-<unix ms>-<label>.report.txt`: the summary, written when the trace stops.
 
 ## What is in it
@@ -56,6 +64,9 @@ longest wait for a key: 0 ms
 ```
 
 ## Privacy
+
+The key events keep each key's class and length, also at a secret prompt (a password's
+length and typing rhythm are in the log, never its text).
 
 - Typed text and the program's output are **not** recorded: keys are recorded by kind
   (`printable`, `backspace`, `enter`, ...) and length, output by length, a hash and a few
