@@ -3333,12 +3333,17 @@ component Regina
                   button press=wsDo("space.new", home.activeHost, "", "", "") aria-label="New Space" disabled=(home.hosts.length == 0) appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="space-new"
                     image "symbol:add" color=ui.muted width=14 height=14
                 scroll id="sessions" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px" testId="sessions"
+                  // Four kinds of rows, told apart by their shape, not by colour alone (DESIGN.md, "The desktop sidebar"):
+                  // a HOST is a band (raised ground, a line round it) with its machine's icon and its name in bold small
+                  // capitals; a SPACE a row of its own with its avatar and its name in bold; a FOLDER GROUP an indented
+                  // folder icon and its folder in monospace, with a thin rule down its left that its terminals hang from;
+                  // a TERMINAL of a folder group a lighter row, indented under that rule, with its program's glyph.
                   for h in home.hosts key=h.id
-                    column flex-shrink=0
+                    column flex-shrink=0 padding-top=8
                       column flex-shrink=0
-                        row gap=6 align-items="center" height=26 padding="0 4px 0 8px" opacity=(h.stateKind == "online" ? 1 : 0.7) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`
-                          image h.symbol aria-hidden=true color=ui.muted width=13 height=13
-                          text h.name font-size=11.5 font-weight=400 color=ui.muted flex=1 min-width=0 line-clamp=1 testId=`host-title-${h.id}`
+                        row gap=7 align-items="center" height=28 padding="0 4px 0 8px" border-radius=7 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border opacity=(h.stateKind == "online" ? 1 : 0.7) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`
+                          image h.symbol aria-hidden=true color=ui.fg width=14 height=14 testId=`host-icon-${h.id}`
+                          text h.name font-size=11 font-weight=700 letter-spacing=0.6 text-transform="uppercase" color=ui.fg flex=1 min-width=0 line-clamp=1 testId=`host-title-${h.id}`
                           if h.stateKind != "online"
                             text h.stateLabel font-size=10.5 color=ui.faint line-clamp=1 max-width=90 flex-shrink=1 testId=`host-state-${h.id}`
                           if sideHover == `host-${h.id}`
@@ -3355,14 +3360,14 @@ component Regina
                       if not collapsed.includes(`host-${h.id}`)
                         for s in h.sections key=s.key
                           if s.space != ""
-                            row align-items="center" gap=2 height=30 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
+                            row align-items="center" gap=2 height=30 margin-top=2 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
                               if s.rows.length > 0
                                 link id="row" href=path("terminal", spaceOpenKey(recentTerms, s.rows.map(r => r.key))) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
                                   // A worktree under its repo's main checkout (0.1.27's ├─ └─).
                                   if s.tree != ""
                                     text s.tree font-size=12 color=ui.faint flex-shrink=0 margin-right=-4 aria-hidden=true testId=`section-tree-${s.key}`
                                   SpaceAvatar(icon=s.icon, letter=s.letter, tint=s.tint, tid=s.key)
-                                  text s.name font-size=13 color=ui.fg line-clamp=1 flex-shrink=0 max-width="62%" testId=`section-name-${s.key}`
+                                  text s.name font-size=13 font-weight=600 color=ui.fg line-clamp=1 flex-shrink=0 max-width="62%" testId=`section-name-${s.key}`
                                   text s.note font-size=11.5 color=ui.faint line-clamp=1 flex=1 min-width=0 text-align="right" testId=`section-note-${s.key}`
                                   // Ahead of and behind its upstream, as 0.1.27 drew them after the branch.
                                   if s.ahead > 0
@@ -3372,7 +3377,7 @@ component Regina
                               else
                                 button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" padding=0 testId=`new-${s.key}`
                                   SpaceAvatar(icon=s.icon, letter=s.letter, tint=s.tint, tid=s.key)
-                                  text s.name font-size=13 color=ui.muted line-clamp=1 flex-shrink=0 max-width="62%"
+                                  text s.name font-size=13 font-weight=600 color=ui.muted line-clamp=1 flex-shrink=0 max-width="62%"
                               if sideHover == s.key
                                 button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`space-more-${s.key}`
                                   image "symbol:more" color=ui.muted width=14 height=14
@@ -3385,21 +3390,25 @@ component Regina
                               else if s.rows.length > 1
                                 text `${s.rows.length}` font-size=11.5 color=ui.faint flex-shrink=0 padding="0 4px" font-variant-numeric="tabular-nums"
                           else
-                            // A folder group of a host with no spaces: its terminals are the rows.
-                            row align-items="center" gap=6 height=26 padding="0 4px 0 12px" testId=`section-${s.key}`
-                              text s.name flex=1 min-width=0 line-clamp=1 font-size=11.5 color=ui.muted testId=`section-name-${s.key}`
-                              button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`new-${s.key}`
-                                image "symbol:add" color=ui.muted width=12 height=12
-                            for r in s.rows key=r.key
-                              link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px 0 12px" border-radius=8 background-color=(r.key == termKey ? ui.fill : "transparent") testId=`row-${r.key}`
-                                // The project's icon, unless an agent runs there: then its logo, as before.
-                                if not r.agent and r.projectIcon != ""
-                                  image r.projectIcon alt="" aria-hidden=true width=15 height=15 border-radius=3 object-fit="contain" flex-shrink=0 testId=`row-icon-${r.key}`
-                                else
-                                  AgentGlyph(logo=r.logo, tint=r.logoTint, size=15)
-                                text r.title font-size=13 color=ui.fg line-clamp=1 flex-shrink=0 max-width="60%" testId=`title-${r.key}`
-                                text r.cwd font-size=11.5 color=ui.faint line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
-                                text r.ago font-size=11 color=ui.faint font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
+                            // A folder group (terminals no space holds, listed by their folder): indented under its host, a
+                            // folder icon and the folder in monospace, and a thin rule down its left that its terminals hang from.
+                            column flex-shrink=0 margin="4px 0 2px 12px" padding-left=2 border-left-width=1 border-left-style="solid" border-left-color=ui.border testId=`group-${s.key}`
+                              row align-items="center" gap=6 height=24 padding="0 4px 0 6px" testId=`section-${s.key}`
+                                image "symbol:icon.folder" aria-hidden=true color=ui.faint width=12 height=12 flex-shrink=0 testId=`section-folder-${s.key}`
+                                text s.name flex=1 min-width=0 line-clamp=1 font-family="ui-monospace, monospace" font-size=11 color=ui.muted testId=`section-name-${s.key}`
+                                button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`new-${s.key}`
+                                  image "symbol:add" color=ui.muted width=12 height=12
+                              for r in s.rows key=r.key
+                                // A terminal: lighter than a space (regular weight, a smaller glyph, no avatar), under the rule.
+                                link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=7 height=26 padding="0 8px 0 16px" border-radius=7 background-color=(r.key == termKey ? ui.fill : "transparent") testId=`row-${r.key}`
+                                  // The project's icon, unless an agent runs there: then its logo, as before.
+                                  if not r.agent and r.projectIcon != ""
+                                    image r.projectIcon alt="" aria-hidden=true width=13 height=13 border-radius=3 object-fit="contain" flex-shrink=0 testId=`row-icon-${r.key}`
+                                  else
+                                    AgentGlyph(logo=r.logo, tint=r.logoTint, size=13)
+                                  text r.title font-size=12.5 font-weight=400 color=ui.fg line-clamp=1 flex-shrink=0 max-width="55%" testId=`title-${r.key}`
+                                  text r.cwd font-size=11 color=ui.faint line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
+                                  text r.ago font-size=10.5 color=ui.faint font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
                 if agentRows.length > 0
                   column flex-shrink=0 height=`${floor(agentsShareNow * 1000) / 10}%` min-height=90 position="relative" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="agents-panel"
                     // Its top edge moves the border between the lists (written to the layout on release).
