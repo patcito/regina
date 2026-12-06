@@ -1343,6 +1343,31 @@ test "Next Space and Previous Space pass over a host with no spaces"
   clock settle
   expect state termKey == "demoair~1"
 
+// A search that hides the open terminal's space: Next Space walks that host's spaces as the core lists them, and the
+// keyboard goes to the terminal it opens.
+test "Next Space from a space the search hides goes on in its own host"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  tap "toggle-search"
+  type "search" "pricing"
+  clock data
+  expect tree missing "row-demostudio~1"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~5"
+  expect focused "terminal-input"
+
 // Spaces and tabs: the host's regina-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"
