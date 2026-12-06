@@ -61,6 +61,15 @@ def settings.clamp_scrollback (lines : Std.U32) : Result Std.U32 := do
     then ok settings.MAX_SCROLLBACK
     else ok lines
 
+/-- [regina_verify::duration::integer_millis]:
+    Source: 'verification/../server/crates/regina-core/src/config/duration.rs', lines 2:0-7:1 -/
+def duration.integer_millis (seconds : Std.I64) : Result (Option Std.U64) := do
+  if seconds < 0#i64
+  then ok none
+  else
+    let i ← lift (IScalar.hcast .U64 seconds)
+    ok (U64.checked_mul i 1000#u64)
+
 /-- [regina_verify::admission::decide]:
     Source: 'verification/../server/crates/regina-core/src/direct/gate/policy.rs', lines 10:0-29:1 -/
 def admission.decide
@@ -375,5 +384,48 @@ def wire_header.payload_end
     if «end» > available
     then ok none
     else ok (some «end»)
+
+/-- [regina_verify::wire_header::read_frame]:
+    Source: 'verification/../shared/frame_header.rs', lines 37:0-56:1
+    Visibility: public -/
+def wire_header.read_frame
+  (buf : Slice Std.U8) («at» : Std.Usize) :
+  Result wire_header.FrameRead
+  := do
+  let b ←
+    core.slice.index.Slice.index
+      (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) buf
+      { start := «at» }
+  let i := Slice.len b
+  if i < wire_header.HEADER
+  then ok wire_header.FrameRead.Incomplete
+  else
+    let i1 ← Slice.index_usize b 0#usize
+    let i2 ← Slice.index_usize b 1#usize
+    let i3 ← Slice.index_usize b 2#usize
+    let i4 ← Slice.index_usize b 3#usize
+    let i5 ← Slice.index_usize b 4#usize
+    let i6 ← Slice.index_usize b 5#usize
+    let i7 ← Slice.index_usize b 6#usize
+    let i8 ← Slice.index_usize b 7#usize
+    let i9 ← Slice.index_usize b 8#usize
+    let (channel, kind, len) ←
+      wire_header.header_fields
+        (Array.make 9#usize [ i1, i2, i3, i4, i5, i6, i7, i8, i9 ])
+    let len1 ← lift (UScalar.cast .Usize len)
+    if len1 > wire_header.MAX_PAYLOAD
+    then ok (wire_header.FrameRead.Oversized len1)
+    else
+      let i10 := Slice.len b
+      let o ← wire_header.payload_end i10 len1
+      match o with
+      | none => ok wire_header.FrameRead.Incomplete
+      | some «end» =>
+        let s ←
+          core.slice.index.Slice.index
+            (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) b
+            { start := wire_header.HEADER, «end» }
+        let i11 ← «at» + «end»
+        ok (wire_header.FrameRead.Complete channel kind s i11)
 
 end regina_verify

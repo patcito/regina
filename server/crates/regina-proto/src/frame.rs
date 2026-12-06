@@ -9,7 +9,7 @@ mod wire_header;
 
 use bounds::field_end;
 pub use bounds::history_rows_per_chunk;
-use wire_header::{encode_header, header_fields, payload_end};
+use wire_header::{FrameRead, encode_header, read_frame};
 pub use wire_header::{HEADER, MAX_PAYLOAD};
 /// Output credit every stream starts with (W11).
 pub const WINDOW: u32 = 256 * 1024;
@@ -94,23 +94,14 @@ impl Decoder {
 
     /// The next complete frame; an oversized length is a protocol error.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, TooBig> {
-        let b = &self.buf[self.at..];
-        if b.len() < HEADER {
-            return Ok(None);
+        match read_frame(&self.buf, self.at) {
+            FrameRead::Incomplete => Ok(None),
+            FrameRead::Oversized(len) => Err(TooBig(len)),
+            FrameRead::Complete { channel, kind, payload, next } => {
+                self.at = next;
+                Ok(Some(Frame { channel, kind, payload: payload.to_vec() }))
+            }
         }
-        let (channel, kind, len) = header_fields(b[..HEADER].try_into().expect("header length checked"));
-        let len = len as usize;
-        if len > MAX_PAYLOAD {
-            return Err(TooBig(len));
-        }
-        let Some(end) = payload_end(b.len(), len) else { return Ok(None) };
-        let frame = Frame {
-            channel,
-            kind,
-            payload: b[HEADER..end].to_vec(),
-        };
-        self.at += end;
-        Ok(Some(frame))
     }
 }
 

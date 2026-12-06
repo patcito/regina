@@ -13,3 +13,5 @@ mod settings;
 mod wire_header;
 #[path = "../server/crates/regina-proto/src/ids/block.rs"]
 mod ids;
+#[path = "../server/crates/regina-core/src/config/duration.rs"]
+mod duration;

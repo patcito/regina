@@ -39,4 +39,18 @@ inductive scanner.Escape where
 | Hold : scanner.Escape
 | Flush : scanner.Escape
 
+/-- [regina_verify::wire_header::FrameRead]
+    Source: 'verification/../shared/frame_header.rs', lines 25:0-34:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wire_header.FrameRead where
+| Incomplete : wire_header.FrameRead
+| Oversized : Std.Usize → wire_header.FrameRead
+| Complete :
+  Std.U32 →
+  Std.U8 →
+  Slice Std.U8 →
+  Std.Usize →
+  wire_header.FrameRead
+
 end regina_verify

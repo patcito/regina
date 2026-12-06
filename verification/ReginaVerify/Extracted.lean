@@ -203,4 +203,214 @@ theorem header_roundtrip (channel : U32) (kind : U8) (len : U32) :
   · simp [hch, hlen]
   · simp [wire_header.header_fields, Array.index_usize, chArray, lenArray, le32_roundtrip, lift]
 
+/-- Byte-list specification of one read, with an absolute cursor on success. -/
+inductive ByteRead where
+  | incomplete
+  | oversized (len : Nat)
+  | complete (channel : U32) (kind : U8) (payload : List U8) (next : Nat)
+  deriving DecidableEq
+
+def readBytes (cursor : Nat) (unread : List U8) : ByteRead :=
+  match unread with
+  | a :: b :: c :: d :: kind :: w :: x :: y :: z :: tail =>
+    let len := (core.num.U32.from_le_bytes (Array.make 4#usize [w, x, y, z])).val
+    if 16777216 < len then .oversized len
+    else if tail.length < len then .incomplete
+    else .complete (core.num.U32.from_le_bytes (Array.make 4#usize [a, b, c, d]))
+      kind (tail.take len) (cursor + 9 + len)
+  | _ => .incomplete
+
+def FrameRead.bytes : wire_header.FrameRead → ByteRead
+  | .Incomplete => .incomplete
+  | .Oversized len => .oversized len.val
+  | .Complete channel kind payload next => .complete channel kind payload.val next.val
+
+private theorem result_of_spec {α : Type} {m : Result α} {p : α → Prop}
+    (h : WP.spec m p) : ∃ value, m = .ok value ∧ p value := by
+  cases m using Result.cases <;> simp_all
+
+private theorem index_from (buf : Slice U8) (cursor : Usize) (valid : cursor.val ≤ buf.length) :
+    ∃ b, core.slice.index.SliceIndexRangeFromUsizeSlice.index {start := cursor} buf = .ok b ∧
+      b.val = buf.val.drop cursor.val ∧ b.length = buf.length - cursor.val := by
+  have h := core.slice.index.SliceIndexRangeFromUsizeSlice.index.step_spec
+    {start := cursor} buf (by exact valid)
+  exact result_of_spec h
+
+private theorem index_range (buf : Slice U8) (lo hi : Usize)
+    (ordered : lo.val ≤ hi.val) (fits : hi.val ≤ buf.length) :
+    ∃ b, core.slice.index.SliceIndexRangeUsizeSlice.index {start := lo, «end» := hi} buf = .ok b ∧
+      b.val = (buf.val.drop lo.val).take (hi.val - lo.val) := by
+  have h := core.slice.index.SliceIndexRangeUsizeSlice.index.step_spec
+    {start := lo, «end» := hi} buf (by exact ordered) fits
+  obtain ⟨b, hb, hv, _⟩ := result_of_spec h
+  exact ⟨b, hb, hv⟩
+
+private theorem readBytes_short (cursor : Nat) (xs : List U8) (short : xs.length < 9) :
+    readBytes cursor xs = .incomplete := by
+  unfold readBytes
+  split
+  · simp at short; omega
+  · rfl
+
+theorem read_frame_refines (buf : Slice U8) (cursor : Usize) (valid : cursor.val ≤ buf.length) :
+    ∃ result, wire_header.read_frame buf cursor = .ok result ∧
+      FrameRead.bytes result = readBytes cursor.val (buf.val.drop cursor.val) := by
+  obtain ⟨unread, hu, bytes, remaining⟩ := index_from buf cursor valid
+  rw [← bytes]
+  unfold wire_header.read_frame
+  simp only [Slice.index_SliceIndexRangeFromUsizeSliceInst, hu,
+    UScalar.lt_equiv, Slice.len_val, wire_header.HEADER]
+  by_cases short : unread.length < 9
+  · simp [short, FrameRead.bytes, readBytes_short cursor.val unread.val short]
+  · simp [short]
+    rcases h : unread.val with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨kind,
+      _ | ⟨w, _ | ⟨x, _ | ⟨y, _ | ⟨z, tail⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+      try solve | exfalso; apply short; simp [Slice.length, h]
+    have length_eq : unread.length = 9 + tail.length := by simp [Slice.length, h]; omega
+    let declared := core.num.U32.from_le_bytes (Array.make 4#usize [w, x, y, z])
+    let len : Usize := UScalar.cast .Usize declared
+    have len_eq : len.val = declared.val := by simp [len]
+    simp [readBytes, Slice.index_usize, h, wire_header.header_fields,
+      Array.index_usize, lift, wire_header.MAX_PAYLOAD]
+    rw [show core.num.U32.from_le_bytes (Array.make 4#usize [w, x, y, z]) = declared from rfl]
+    rw [show UScalar.cast .Usize declared = len from rfl]
+    by_cases large : 16777216 < declared.val
+    · simp [large, FrameRead.bytes, len_eq]
+    · have bounded : declared.val ≤ 16777216 := by omega
+      obtain ⟨endPos, he, hv⟩ := payload_end_exact (Slice.len unread) len
+      simp only [Slice.len_val, len_eq, length_eq] at hv
+      by_cases truncated : tail.length < declared.val
+      · have tooShort : ¬9 + declared.val ≤ 9 + tail.length := by omega
+        simp [bounded, tooShort] at hv
+        cases endPos with
+        | none => simp [he, large, truncated, FrameRead.bytes]
+        | some endPos => simp at hv
+      · have fits : 9 + declared.val ≤ 9 + tail.length := by omega
+        simp [bounded, fits] at hv
+        cases endPos with
+        | none => simp at hv
+        | some endPos =>
+          simp at hv
+          obtain ⟨payload, hp, hpbytes⟩ := index_range unread 9#usize endPos
+            (by simp; omega) (by omega)
+          have max := buf.len.hBounds
+          simp only [Slice.len_val] at max
+          obtain ⟨next, hn, hnval⟩ := checked_add cursor endPos (by omega)
+          simp [large, truncated, he, hp, hn, FrameRead.bytes, hpbytes, h, hv, hnval]
+          omega
+
+/-- The on-wire header bytes, as established for the encoder by header_roundtrip. -/
+def wireBytes (channel : U32) (kind : U8) (len : U32) : List U8 :=
+  (core.num.U32.to_le_bytes channel).val ++ kind :: (core.num.U32.to_le_bytes len).val
+
+private theorem wireBytes_length (channel : U32) (kind : U8) (len : U32) :
+    (wireBytes channel kind len).length = 9 := by
+  simp [wireBytes, Array.property]
+
+private theorem readBytes_header (cursor : Nat) (channel : U32) (kind : U8) (len : U32)
+    (tail : List U8) :
+    readBytes cursor (wireBytes channel kind len ++ tail) =
+      if 16777216 < len.val then .oversized len.val
+      else if tail.length < len.val then .incomplete
+      else .complete channel kind (tail.take len.val) (cursor + 9 + len.val) := by
+  obtain ⟨a, b, c, d, hch⟩ :=
+    list_four (core.num.U32.to_le_bytes channel).val (by simp [Array.property])
+  obtain ⟨w, x, y, z, hlen⟩ :=
+    list_four (core.num.U32.to_le_bytes len).val (by simp [Array.property])
+  have chArray : Array.make 4#usize [a, b, c, d] = core.num.U32.to_le_bytes channel := by
+    apply Aeneas.Std.Array.ext
+    simp [hch]
+  have lenArray : Array.make 4#usize [w, x, y, z] = core.num.U32.to_le_bytes len := by
+    apply Aeneas.Std.Array.ext
+    simp [hlen]
+  simp [wireBytes, hch, hlen, readBytes, chArray, lenArray, le32_roundtrip]
+
+theorem framed_payload_and_remainder (cursor : Nat) (channel : U32) (kind : U8) (len : U32)
+    (payload following : List U8) (declared : len.val = payload.length)
+    (bounded : len.val ≤ 16777216) :
+    let bytes := wireBytes channel kind len ++ payload ++ following
+    readBytes cursor bytes = .complete channel kind payload (cursor + 9 + payload.length) ∧
+      bytes.drop (9 + payload.length) = following := by
+  simp only [List.append_assoc, readBytes_header, declared, Nat.not_lt.mpr (declared ▸ bounded),
+    ite_false]
+  constructor
+  · simp
+  · have hsize : (wireBytes channel kind len ++ payload).length = 9 + payload.length := by
+      simp [wireBytes_length]
+    rw [← List.append_assoc, ← hsize, List.drop_append_length]
+
+theorem framed_strict_prefix (cursor : Nat) (channel : U32) (kind : U8) (len : U32)
+    (payload : List U8) (declared : len.val = payload.length) (bounded : len.val ≤ 16777216)
+    (received : Nat) (partialFrame : received < 9 + payload.length) :
+    readBytes cursor ((wireBytes channel kind len ++ payload).take received) = .incomplete := by
+  by_cases short : received < 9
+  · apply readBytes_short
+    simp [List.length_take]
+    omega
+  · have fullHeader : (wireBytes channel kind len).length ≤ received := by
+      rw [wireBytes_length]; omega
+    rw [List.take_append, List.take_of_length_le fullHeader, wireBytes_length, readBytes_header]
+    have truncated : (payload.take (received - 9)).length < len.val := by
+      simp [List.length_take, declared]
+      omega
+    simp only [Nat.not_lt.mpr bounded, ite_false, truncated, ite_true]
+
+
+theorem read_frame_progress (buf : Slice U8) (cursor : Usize) (valid : cursor.val ≤ buf.length)
+    (channel : U32) (kind : U8) (payload : Slice U8) (next : Usize)
+    (read : wire_header.read_frame buf cursor = .ok (.Complete channel kind payload next)) :
+    next.val = cursor.val + 9 + payload.length ∧ next.val ≤ buf.length := by
+  obtain ⟨result, ran, spec⟩ := read_frame_refines buf cursor valid
+  rw [read, Result.ok.injEq] at ran
+  subst result
+  have length_eq : (buf.val.drop cursor.val).length = buf.length - cursor.val :=
+    List.length_drop
+  unfold readBytes at spec
+  split at spec
+  · rename_i a b c d k w x y z tail bytes
+    rw [bytes] at length_eq
+    simp only [FrameRead.bytes] at spec
+    split at spec
+    · contradiction
+    · split at spec
+      · contradiction
+      · obtain ⟨_, _, payload_eq, next_eq⟩ := ByteRead.complete.inj spec
+        have fits : (core.num.U32.from_le_bytes (Array.make 4#usize [w, x, y, z])).val ≤ tail.length := by
+          omega
+        have payload_size := congrArg List.length payload_eq
+        simp [List.length_take, Nat.min_eq_left fits] at payload_size length_eq
+        change payload.val.length = _ at payload_size
+        simp only [Slice.length] at valid ⊢
+        omega
+  · cases spec
+theorem integer_millis_exact (seconds : I64) :
+    ∃ ms : Option U64, duration.integer_millis seconds = .ok ms ∧
+      ms.map (·.val) =
+        if 0 ≤ seconds.val ∧ seconds.val.toNat * 1000 ≤ 18446744073709551615
+        then some (seconds.val.toNat * 1000) else none := by
+  by_cases negative : seconds.val < 0
+  · simp [duration.integer_millis, negative, Int.not_le.mpr negative]
+  · have nonneg : 0 ≤ seconds.val := by omega
+    let count := IScalar.hcast .U64 seconds
+    have count_eq : count.val = seconds.val.toNat := by
+      have bounds := seconds.hBounds
+      change -(2 ^ 63) ≤ seconds.val ∧ seconds.val < 2 ^ 63 at bounds
+      have below : seconds.val < 2 ^ 64 := by omega
+      rw [show count.val = (seconds.val % (2 ^ 64)).toNat from IScalar.hcast_val_eq _ _]
+      rw [Int.emod_eq_of_lt nonneg below]
+    have out := U64.checked_mul_bv_spec count 1000#u64
+    simp only [count_eq] at out
+    have convert : duration.integer_millis seconds = .ok (U64.checked_mul count 1000#u64) := by
+      simp [duration.integer_millis, negative, count, lift]
+    rw [convert]
+    cases h : U64.checked_mul count 1000#u64 with
+    | none =>
+      rw [h] at out
+      have large : 18446744073709551615 < seconds.val.toNat * 1000 := by simpa [U64.max_eq] using out
+      simp [Nat.not_le.mpr large]
+    | some ms =>
+      rw [h] at out
+      have fits : seconds.val.toNat * 1000 ≤ 18446744073709551615 := by simpa [U64.max_eq] using out.1
+      have value : ms.val = seconds.val.toNat * 1000 := by simpa using out.2.1
+      simp [nonneg, fits, value]
 end ReginaVerify

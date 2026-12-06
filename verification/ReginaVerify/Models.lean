@@ -1,5 +1,7 @@
 import ReginaVerify.Extracted
 
+open Aeneas.Std
+
 namespace ReginaVerify.Model
 
 /- The decoder's byte buffer is represented by its length and cursor.
@@ -102,4 +104,32 @@ theorem notification_spacing (now : Nat) (globalLast terminalLast : Option Nat)
       (∀ last ∈ terminalLast, last + 5000 ≤ now) := by
   cases globalLast <;> cases terminalLast <;> simp_all [maySend, Option.all] <;> omega
 
+
+/- A decoder may discard the already-consumed prefix before appending each
+   chunk. Each flag describes that wrapper decision, which differs by codec. -/
+def appendChunk (state : List U8 × Nat) (chunk : Bool × List U8) : List U8 × Nat :=
+  if chunk.1 then (state.1.drop state.2 ++ chunk.2, 0)
+  else (state.1 ++ chunk.2, state.2)
+
+private theorem appendChunk_unread (state : List U8 × Nat) (chunk : Bool × List U8)
+    (valid : state.2 ≤ state.1.length) :
+    let next := appendChunk state chunk
+    next.2 ≤ next.1.length ∧ next.1.drop next.2 = state.1.drop state.2 ++ chunk.2 := by
+  cases chunk with
+  | mk compact bytes =>
+    cases compact <;> simp [appendChunk, List.drop_append_of_le_length valid]
+    omega
+
+theorem decoder_chunks (chunks : List (Bool × List U8)) (state : List U8 × Nat)
+    (valid : state.2 ≤ state.1.length) :
+    let result := chunks.foldl appendChunk state
+    result.2 ≤ result.1.length ∧
+      result.1.drop result.2 = state.1.drop state.2 ++ chunks.flatMap Prod.snd := by
+  induction chunks generalizing state with
+  | nil => simpa
+  | cons chunk chunks ih =>
+    obtain ⟨stepValid, stepBytes⟩ := appendChunk_unread state chunk valid
+    obtain ⟨endValid, endBytes⟩ := ih (appendChunk state chunk) stepValid
+    exact ⟨endValid, by simpa [List.foldl_cons, List.flatMap_cons, stepBytes, List.append_assoc]
+      using endBytes⟩
 end ReginaVerify.Model

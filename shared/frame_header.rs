@@ -21,3 +21,36 @@ pub fn payload_end(available: usize, len: usize) -> Option<usize> {
     let end = HEADER + len;
     if end > available { None } else { Some(end) }
 }
+
+pub enum FrameRead<'a> {
+    Incomplete,
+    Oversized(usize),
+    Complete {
+        channel: u32,
+        kind: u8,
+        payload: &'a [u8],
+        next: usize,
+    },
+}
+
+/// Reads at the decoder cursor, which must be within the buffer.
+pub fn read_frame(buf: &[u8], at: usize) -> FrameRead<'_> {
+    let b = &buf[at..];
+    if b.len() < HEADER {
+        return FrameRead::Incomplete;
+    }
+    let (channel, kind, len) = header_fields([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]]);
+    let len = len as usize;
+    if len > MAX_PAYLOAD {
+        return FrameRead::Oversized(len);
+    }
+    match payload_end(b.len(), len) {
+        Some(end) => FrameRead::Complete {
+            channel,
+            kind,
+            payload: &b[HEADER..end],
+            next: at + end,
+        },
+        None => FrameRead::Incomplete,
+    }
+}
