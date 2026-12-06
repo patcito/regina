@@ -97,8 +97,10 @@ pub struct TermState {
     pub recent_base: u64,
     strip: Strip,
     pub ever_viewed: bool,
-    /// W7a: bumped by every VIEW change; a pending settle runs only if no newer one came.
-    pub settle_gen: u64,
+    /// W7a: when the size follows the last VIEW change ([`VIEW_SETTLE`] after
+    /// it); Some while a settle is pending. One task per terminal waits for it,
+    /// however many VIEW frames arrive.
+    pub settle_due: Option<Instant>,
     /// W7a: the size-policy viewer whose display facts answer queries now
     /// (connection, channel), so they are applied once per owner change.
     pub display_owner: Option<(u64, u32)>,
@@ -151,7 +153,7 @@ impl Term {
                 recent_base: 0,
                 strip: Strip::default(),
                 ever_viewed: false,
-                settle_gen: 0,
+                settle_due: None,
                 display_owner: None,
                 base_size: size,
                 resume_gone: None,
@@ -505,8 +507,10 @@ impl Term {
         }
         // W7a: a viewer's size is only remembered, unless it is the one in
         // use: then the PTY follows it at once (a window drag, the phone's
-        // keyboard), as a local terminal would.
-        if self.owner(&st).is_some_and(|o| Arc::ptr_eq(&o, v)) {
+        // keyboard), as a local terminal would. While a VIEW change settles
+        // it waits for the settle, which takes the owner's latest size: a
+        // phone woken for a moment that reports its canvas never reflows.
+        if st.settle_due.is_none() && self.owner(&st).is_some_and(|o| Arc::ptr_eq(&o, v)) {
             self.resize_to(&mut st, cols, rows);
         }
     }
@@ -525,20 +529,36 @@ impl Term {
             let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
             v.set_active(next);
         }
-        st.settle_gen += 1;
-        let gen_now = st.settle_gen;
         if tokio::runtime::Handle::try_current().is_err() {
+            st.settle_due = None;
             self.settle_size(&mut st);
+            return;
+        }
+        // A newer VIEW moves the settle later; a task already waiting picks
+        // that up, so a viewer flooding VIEW never spawns more than one.
+        if st.settle_due.replace(Instant::now() + VIEW_SETTLE).is_some() {
             return;
         }
         drop(st);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(VIEW_SETTLE).await;
-            let Some(t) = weak.upgrade() else { return };
-            let mut st = t.lock();
-            if st.settle_gen == gen_now && st.rec.live() {
-                t.settle_size(&mut st);
+            loop {
+                let due = {
+                    let Some(t) = weak.upgrade() else { return };
+                    let mut st = t.lock();
+                    match st.settle_due {
+                        None => return,
+                        Some(due) if due <= Instant::now() => {
+                            st.settle_due = None;
+                            if st.rec.live() {
+                                t.settle_size(&mut st);
+                            }
+                            return;
+                        }
+                        Some(due) => due,
+                    }
+                };
+                tokio::time::sleep(due.saturating_duration_since(Instant::now())).await;
             }
         });
     }

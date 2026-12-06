@@ -644,13 +644,15 @@ legacy attach keeps W7 exactly, and both kinds can view one terminal.
   [T: w7a_a_viewer_that_only_looks_never_sets_the_size,
   w7a_the_phone_in_front_takes_the_size_and_gives_it_back].
 - When it applies: input and a focused attach at once; the owner's own RESIZE
-  at once (a window drag, a phone keyboard); a detach at once (the next owner,
-  W7); a VIEW change after **200 ms** without a newer VIEW for that terminal, so
-  focus bouncing between windows or a phone woken and locked again never
-  reflows the program. Two viewers in front at once: the newest use wins and
+  at once (a window drag, a phone keyboard), except while a VIEW change is
+  settling, when the settle takes the owner's latest size; a detach at once
+  (the next owner, W7); a VIEW change after **200 ms** without a newer VIEW for
+  that terminal, so focus bouncing between windows or a phone woken and locked
+  again (even one that reported its size meanwhile) never reflows the program. Two viewers in front at once: the newest use wins and
   nothing changes while both only display (no ping-pong). MUST (the rules),
   SHOULD (200 ms) [T: w7a_two_viewers_in_front_never_ping_pong,
-  w7a_typing_takes_the_size_and_a_detach_falls_back].
+  w7a_typing_takes_the_size_and_a_detach_falls_back,
+  w7a_a_resize_during_the_settle_waits_for_it].
 - **Told the grid**: a size-policy viewer gets RESIZE with the grid before its
   first paint (W4), and on every later grid change RESIZE then an
   authoritative repaint, as a confirmed observer (W8): the owner too, which

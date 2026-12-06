@@ -209,6 +209,33 @@ async fn w7a_two_viewers_in_front_never_ping_pong() {
     holds_size(&f, &t, DESK, SETTLE, "a visible viewer under a focused one").await;
 }
 
+/// A phone woken for a moment reports its canvas as it comes to the front
+/// (VIEW focused, its RESIZE) and is locked again within the settle: the
+/// program never reflows, the RESIZE waits for the settle like the VIEW. A
+/// flood of VIEW frames settles once, on the last one.
+#[tokio::test(flavor = "multi_thread")]
+async fn w7a_a_resize_during_the_settle_waits_for_it() {
+    let (s, f) = framed_server().await;
+    let t = spawn_sh(&f, "wake").await;
+    let d = desk(&f, &t).await;
+    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let (p, _) = attach(&phone, policy(&t, PHONE, "visible")).await;
+    holds_size(&f, &t, DESK, SETTLE, "opened in the background").await;
+    let _ = told(&f, d).await;
+    phone.send(p, VIEW, &[FOCUSED]);
+    phone.send(p, RESIZE, &resize(55, 22));
+    phone.send(p, VIEW, &[HIDDEN]);
+    holds_size(&f, &t, DESK, SETTLE, "woken and locked within the settle").await;
+    assert!(told(&f, d).await.is_empty(), "the desktop is told no grid at all");
+    // Kept in front this time: the settle takes the size it reported last.
+    for _ in 0..200 {
+        phone.send(p, VIEW, &[VISIBLE]);
+        phone.send(p, VIEW, &[FOCUSED]);
+    }
+    phone.send(p, RESIZE, &resize(56, 21));
+    wait_size(&f, &t, (56, 21), T, "the phone in front, at its latest size").await;
+}
+
 /// A legacy viewer next to size-policy ones keeps W7 exactly: it claims on
 /// attach, RESIZE, FOCUS and input.
 #[tokio::test(flavor = "multi_thread")]

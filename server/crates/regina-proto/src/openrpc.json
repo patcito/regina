@@ -81,6 +81,10 @@
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
           },
+          "size_policy": {
+            "description": "Only when the attach asked for `size_policy`: true when the entire path\nfollows COMPAT W7a for this viewer, false for an observer or across a hop without it.",
+            "type": "boolean"
+          },
           "terminal": {
             "$ref": "#/components/schemas/Terminal"
           }
@@ -2969,8 +2973,16 @@
             "minItems": 2,
             "type": "array"
           },
+          "size_policy": {
+            "description": "Present (true) only for a viewer under the size policy (COMPAT W7a).",
+            "type": "boolean"
+          },
           "terminal": {
             "description": "The terminal it views.",
+            "type": "string"
+          },
+          "view": {
+            "description": "A size-policy viewer only: how it shows the terminal (`hidden`, `visible`, `focused`).",
             "type": "string"
           }
         },
@@ -4810,11 +4822,36 @@
           }
         },
         {
+          "description": "With the `size_policy` feature (COMPAT W7a): the size follows the viewer in use, this one says how it shows the terminal (`view`, frame VIEW) and is told every grid (RESIZE). Ignored for an observer.",
+          "name": "size_policy",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "With the `size_policy` feature (COMPAT W7a): the size follows the viewer in use, this one says how it shows the terminal (`view`, frame VIEW) and is told every grid (RESIZE). Ignored for an observer.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "The terminal: `t7`, a name, or `machine/t7`.",
           "name": "terminal",
           "required": true,
           "schema": {
             "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "With `size_policy`: how the viewer shows the terminal at attach (COMPAT W7a). `focused` is use and takes the size at once (not when `resumed`).",
+          "name": "view",
+          "required": false,
+          "schema": {
+            "default": "visible",
+            "description": "With `size_policy`: how the viewer shows the terminal at attach (COMPAT W7a). `focused` is use and takes the size at once (not when `resumed`).",
+            "enum": [
+              "hidden",
+              "visible",
+              "focused"
+            ],
             "type": "string"
           }
         }
