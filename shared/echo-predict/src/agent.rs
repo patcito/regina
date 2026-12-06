@@ -650,6 +650,31 @@ impl Predictor {
         self.agent_hint || self.agent_seen
     }
 
+    /// Why the last key was or was not drawn early, in words (the typing trace's `why`).
+    pub fn decision(&self) -> &'static str {
+        if self.is_enabled() { self.decision } else { "prediction off" }
+    }
+
+    /// Why the last drawn keys were dropped, in words.
+    pub fn last_drop(&self) -> &'static str {
+        self.last_drop
+    }
+
+    /// How many times drawn keys were dropped (not confirmed) since the predictor was made.
+    pub fn drop_count(&self) -> u64 {
+        self.drops
+    }
+
+    /// What is typed here may be a secret: the PTY reads without echo, the caret is at a row
+    /// that reads like a secret prompt, the program masked a key, or it asked for no prediction.
+    /// A recorder must not keep typed text then.
+    pub fn secret_here(&self) -> bool {
+        matches!(self.mode, EchoMode::NoEcho | EchoMode::Unknown)
+            || self.opt_out
+            || self.masked_row.is_some()
+            || self.snap.as_ref().is_some_and(|s| s.secret())
+    }
+
     /// The program asked for no prediction (`CSI ? 7578 h`).
     pub fn opted_out(&self) -> bool {
         self.opt_out
@@ -701,9 +726,13 @@ impl Predictor {
         self.run = None;
         self.tui = None;
         let op = match agent_key(bytes) {
-            AgentKey::Ignore => return,
+            AgentKey::Ignore => {
+                self.decision = "ignored: a key release";
+                return;
+            }
             AgentKey::Edit(op) => op,
             AgentKey::Other => {
+                self.decision = "not drawn: a key that can change the input (Enter, Escape, arrows, control, paste)";
                 self.end_fast(seq, now, bytes);
                 return;
             }
@@ -715,6 +744,7 @@ impl Predictor {
         if self.fast.is_none() {
             let Op::Char(c) = op else {
                 // Editing keys only edit a run's own text; the program's answer is awaited.
+                self.decision = "not drawn: an editing key outside a run";
                 self.end_fast(seq, now, bytes);
                 return;
             };
@@ -728,21 +758,41 @@ impl Predictor {
                 }
             };
             let fresh = self.gate.is_some_and(|g| g.empties);
-            let Some(snap) = self.snap.as_ref().filter(|s| s.cols == ctx.cols && s.rows == ctx.rows) else { return self.miss(seq, now) };
-            if !gate_open || matches!(c, '?' | '!') || snap.secret() || self.masked_row == Some(snap.caret.1) {
+            let Some(snap) = self.snap.as_ref().filter(|s| s.cols == ctx.cols && s.rows == ctx.rows) else {
+                self.decision = "not drawn: no caret on the last finished frame";
+                return self.miss(seq, now);
+            };
+            let why = if !gate_open {
+                Some("not drawn: waiting for the program to answer an earlier key")
+            } else if matches!(c, '?' | '!') {
+                Some("not drawn: ? or ! as a first key")
+            } else if snap.secret() {
+                Some("not drawn: a secret prompt")
+            } else if self.masked_row == Some(snap.caret.1) {
+                Some("not drawn: a masked row")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                self.decision = why;
                 return self.miss(seq, now);
             }
-            let Some(run) = Fast::start(snap, fresh) else { return self.miss(seq, now) };
+            let Some(run) = Fast::start(snap, fresh) else {
+                self.decision = "not drawn: text right of the caret, a mask or no room";
+                return self.miss(seq, now);
+            };
             self.gate = None;
             self.fast = Some(run);
         }
         let f = self.fast.as_mut().expect("run");
         let Some(next) = f.apply(op) else {
+            self.decision = "not drawn: an edit the model cannot follow here";
             self.end_fast(seq, now, bytes);
             return;
         };
         f.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
         f.lines.push(next);
+        self.decision = "drawn at once";
         self.line_typed = true;
         self.line_prompt = None;
         self.lose_history_track();
@@ -760,7 +810,10 @@ impl Predictor {
 
     /// A key the model does not know: the run goes, and the next waits for the program.
     pub(super) fn end_fast(&mut self, seq: u64, now: Instant, bytes: &[u8]) {
-        self.fast = None;
+        if self.drop_fast() {
+            self.last_drop = "a key that can change the input";
+            self.drops += 1;
+        }
         let before = self.snap.as_ref().map(|s| s.key);
         let empties = bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x03)) || bytes == b"\x1b[99;5u" || bytes == b"\x1b[13u";
         self.gate = Some(Gate { seq, at: now, before, empties });
@@ -807,6 +860,11 @@ impl Predictor {
                 true
             }
             Verdict::Contradict { masked } => {
+                if showing {
+                    // Only keys still drawn early are taken back; a run already confirmed just ends.
+                    self.last_drop = if masked { "the program masked a key" } else { "the program drew something else" };
+                    self.drops += 1;
+                }
                 if masked {
                     self.masked_row = Some(f.row);
                 }
@@ -833,6 +891,8 @@ impl Predictor {
 
     pub(super) fn fast_expire(&mut self, now: Instant) -> bool {
         if self.fast_deadline().is_some_and(|d| now >= d) {
+            self.last_drop = "unconfirmed for 1.5 s";
+            self.drops += 1;
             return self.drop_fast();
         }
         false

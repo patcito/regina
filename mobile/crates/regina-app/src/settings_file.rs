@@ -256,6 +256,19 @@ pub fn prediction_mode(dir: &Path) -> Option<String> {
     matches!(mode, "off" | "conservative" | "agents" | "everywhere").then(|| mode.to_string())
 }
 
+/// `typing_trace` of settings.json (docs/typing-trace.md): `"on"` records a typing trace of every
+/// open terminal, `"marker"` arms the marker phrase, anything else (and absent) records nothing;
+/// with `typing_trace_label` and `typing_trace_text` (keep typed text, never at a secret).
+pub fn typing_trace(dir: &Path) -> (String, String, bool) {
+    let object = std::fs::read_to_string(path(dir)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    let mode = match object.get("typing_trace").and_then(Value::as_str) {
+        Some(m @ ("on" | "marker")) => m.to_string(),
+        _ => "off".to_string(),
+    };
+    let label = object.get("typing_trace_label").and_then(Value::as_str).unwrap_or("").to_string();
+    (mode, label, object.get("typing_trace_text").and_then(Value::as_bool).unwrap_or(false))
+}
+
 /// Writes `prefs` into settings.json in `dir`, changing only what differs from
 /// what the file already means, and leaving every other key as it was. Returns
 /// whether it wrote. A file that exists but is not a JSON object is never
@@ -622,6 +635,18 @@ mod tests {
         fn json(&self) -> Value {
             serde_json::from_str(&self.text()).unwrap()
         }
+    }
+
+    #[test]
+    fn the_typing_trace_setting() {
+        let d = TempDir::new("typing-trace");
+        assert_eq!(typing_trace(&d.0), ("off".into(), String::new(), false));
+        d.write(r#"{"typing_trace": "marker", "typing_trace_text": true}"#);
+        assert_eq!(typing_trace(&d.0), ("marker".into(), String::new(), true));
+        d.write(r#"{"typing_trace": "on", "typing_trace_label": "agy"}"#);
+        assert_eq!(typing_trace(&d.0), ("on".into(), "agy".into(), false));
+        d.write(r#"{"typing_trace": "yes"}"#);
+        assert_eq!(typing_trace(&d.0).0, "off");
     }
 
     #[test]

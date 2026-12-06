@@ -23,6 +23,7 @@ use crate::keys::{self, Accessory, Sticky};
 use crate::link::{Link, LinkDown, StreamEvent};
 use crate::search::{self, Match, Query};
 use crate::selection::{Point, Selection};
+use crate::trace::{Marker, MarkerAction, Trace, TraceOptions};
 use crate::urls;
 
 /// The most selected text a frame carries for the Copy button.
@@ -180,6 +181,15 @@ pub struct TerminalSession<L: Link> {
     context_link: String,
     /// What a program last asked to put on the clipboard (OSC 52), until the app takes it.
     clipboard_write: Option<String>,
+    /// The typing trace being written (docs/typing-trace.md).
+    trace: Option<Trace>,
+    /// Armed: the marker phrase starts a trace in this folder, keeping text or not.
+    trace_armed: Option<(std::path::PathBuf, bool, Marker)>,
+    /// The last trace's report, once it stopped.
+    trace_report: Option<std::path::PathBuf>,
+    /// The last trace stopped at its size or time limit: `"typing_trace": "on"` does not start
+    /// another one until it is turned off and on again.
+    trace_spent: bool,
 }
 
 impl<L: Link> TerminalSession<L> {
@@ -209,6 +219,10 @@ impl<L: Link> TerminalSession<L> {
             find: Find::default(),
             context_link: String::new(),
             clipboard_write: None,
+            trace: None,
+            trace_armed: None,
+            trace_report: None,
+            trace_spent: false,
         };
         s.start_attachment();
         Ok(s)
@@ -328,6 +342,103 @@ impl<L: Link> TerminalSession<L> {
         self.predictor.set_agent(agent);
     }
 
+    /// Starts a typing trace of this terminal in `dir` (the app's data folder's `traces`). Replaces
+    /// one running. Returns the log's path.
+    pub fn start_trace(&mut self, dir: &std::path::Path, opts: TraceOptions, now: Instant) -> std::io::Result<std::path::PathBuf> {
+        self.stop_trace(now, "replaced");
+        let (cols, rows) = self.term.size();
+        let mut t = Trace::start(dir, opts, cols, rows, now)?;
+        t.note(now, "mode", serde_json::json!({"prediction": self.predictor.mode().as_str(), "agent": self.predictor.is_agent(), "title": self.title.clone()}));
+        let path = t.path().to_path_buf();
+        self.trace = Some(t);
+        Ok(path)
+    }
+
+    /// Stops the typing trace; returns its report's path.
+    pub fn stop_trace(&mut self, now: Instant, why: &str) -> Option<std::path::PathBuf> {
+        let trace = self.trace.take()?;
+        self.trace_spent = why == "limit";
+        let report = trace.stop(now, why).ok()?;
+        self.trace_report = Some(report.clone());
+        Some(report)
+    }
+
+    /// Arms the marker phrase: `typing from agent <name>` then Enter starts a trace labelled
+    /// `<name>` in `dir`, `typing from agent stop` then Enter stops it. `None` disarms.
+    pub fn arm_trace(&mut self, dir: Option<(std::path::PathBuf, bool)>) {
+        self.trace_armed = dir.map(|(d, text)| (d, text, Marker::default()));
+    }
+
+    /// The last trace stopped at its limit (a setting that keeps a trace on does not restart it).
+    pub fn trace_spent(&self) -> bool {
+        self.trace_spent
+    }
+
+    /// Tracing turned off: stops a trace, and a later "on" starts a new one.
+    pub fn trace_off(&mut self, now: Instant) {
+        self.arm_trace(None);
+        self.stop_trace(now, "turned off");
+        self.trace_spent = false;
+    }
+
+    /// A trace is being written (for a view to mark the tab; none does yet).
+    pub fn tracing(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    /// The running trace's log, else the last report.
+    pub fn trace_path(&self) -> Option<std::path::PathBuf> {
+        self.trace.as_ref().map(|t| t.path().to_path_buf()).or_else(|| self.trace_report.clone())
+    }
+
+    /// What is typed now may be a secret: the predictor says so (no echo, a secret prompt, a
+    /// mask, the program's opt-out), or the cursor's row or the two above read like a secret prompt.
+    fn secret_here(&self) -> bool {
+        if self.predictor.secret_here() {
+            return true;
+        }
+        let vt = self.term.vt();
+        let (col, row) = vt.cursor_xy();
+        let (cols, _) = vt.size();
+        let text = |r: u16, to: u16| (0..to).map(|c| self.term.prediction_char(c, r).unwrap_or(' ')).collect::<String>();
+        regina_echo::looks_secret(&text(row, col))
+            || (1..=2).filter_map(|d| row.checked_sub(d)).any(|r| regina_echo::looks_secret(&text(r, cols)))
+            || row.checked_sub(1).is_some_and(|r| regina_echo::names_secret(&text(r, cols)))
+    }
+
+    /// The marker phrase, while armed (never read at a secret).
+    fn watch_marker(&mut self, bytes: &[u8], secret: bool, now: Instant) {
+        let Some((dir, text, marker)) = self.trace_armed.as_mut() else { return };
+        if secret {
+            *marker = Marker::default();
+            return;
+        }
+        match marker.key(bytes) {
+            Some(MarkerAction::Start(label)) => {
+                let (dir, text) = (dir.clone(), *text);
+                if let Ok(path) = self.start_trace(&dir, TraceOptions { label, text }, now)
+                    && let Some(t) = self.trace.as_mut()
+                {
+                    t.note(now, "marker", serde_json::json!({"note": "started by the marker phrase, which the program also received"}));
+                    let _ = path;
+                }
+            }
+            Some(MarkerAction::Stop) => {
+                self.stop_trace(now, "marker");
+            }
+            None => {}
+        }
+    }
+
+    /// Records predicted keys taken off the screen since `drops` (the predictor's count before).
+    fn trace_drops(&mut self, drops: u64, now: Instant) {
+        if self.predictor.drop_count() != drops
+            && let Some(t) = self.trace.as_mut()
+        {
+            t.dropped(now, self.predictor.last_drop());
+        }
+    }
+
     /// The caret a program draws while it hides the cursor: the inverse cell under the cursor, or
     /// the only inverse cell on the screen (an Ink program parks its hidden cursor below its
     /// output). Only looked for where instant typing may use it.
@@ -403,17 +514,33 @@ impl<L: Link> TerminalSession<L> {
             StreamEvent::PtyState { flags, ack_seq } => {
                 let showing = self.predictor.is_showing();
                 self.predictor.on_pty_state(flags, ack_seq, now);
+                if let Some(t) = self.trace.as_mut() {
+                    t.ack(now, ack_seq, flags & regina_echo::FLAG_ECHO != 0, flags & regina_echo::FLAG_ICANON != 0);
+                }
                 if showing != self.predictor.is_showing() {
                     changed = self.bump();
                 }
             }
             StreamEvent::Data(bytes) => {
+                let (drops, agent) = (self.predictor.drop_count(), self.predictor.is_agent());
                 self.write_output(&bytes, now);
                 self.find.dirty = true;
                 if self.predictor.is_enabled() {
                     let ctx = self.predict_context();
                     let TerminalSession { predictor, term, .. } = self;
                     predictor.on_output(&bytes, &ctx, now, |col, row| term.prediction_char(col, row));
+                }
+                if self.trace.is_some() {
+                    let (showing, secret) = (self.predictor.is_showing(), self.secret_here());
+                    let became_agent = !agent && self.predictor.is_agent();
+                    let title = self.title.clone();
+                    if let Some(t) = self.trace.as_mut() {
+                        t.output(now, &bytes, showing, secret);
+                        if became_agent {
+                            t.note(now, "agent", serde_json::json!({"title": title}));
+                        }
+                    }
+                    self.trace_drops(drops, now);
                 }
                 self.link.credit(bytes.len());
                 // What the core leaves to viewers to answer.
@@ -612,6 +739,8 @@ impl<L: Link> TerminalSession<L> {
             }
         };
         // A sequenced key (a core with regina_echo) is what prediction reconciles.
+        let drops = self.predictor.drop_count();
+        let secret = (self.trace.is_some() || self.trace_armed.is_some()) && self.secret_here();
         if seq > 0 {
             if predict && self.predictor.is_enabled() {
                 let ctx = self.predict_context();
@@ -621,6 +750,15 @@ impl<L: Link> TerminalSession<L> {
                 self.predictor.on_unpredicted_input(seq, bytes);
             }
         }
+        if self.trace.is_some() {
+            let why = if !predict { "not predicted: a binding, a paste or input sent as it is" } else { self.predictor.decision() };
+            let drawn = predict && self.predictor.is_showing() && matches!(why, "drawn at once" | "conservative rules");
+            if let Some(t) = self.trace.as_mut() {
+                t.key(now, bytes, seq, drawn, why, secret);
+            }
+            self.trace_drops(drops, now);
+        }
+        self.watch_marker(bytes, secret, now);
         if let Some((dir, generation)) = self.predictor.listing_wanted() {
             self.link.request_listing(&dir, generation);
         }
@@ -944,6 +1082,9 @@ impl<L: Link> TerminalSession<L> {
         }
         self.cell_px = cell_px;
         self.term.vt_mut().resize_cells(cols, rows, cell_px);
+        if let Some(t) = self.trace.as_mut() {
+            t.note(Instant::now(), "resize", serde_json::json!({"cols": cols, "rows": rows}));
+        }
         self.find.dirty = true;
         self.predictor.invalidate();
         self.selection = None;
@@ -960,6 +1101,10 @@ impl<L: Link> TerminalSession<L> {
     /// synchronized redraw that never ended is drawn anyway.
     pub fn tick(&mut self, now: Instant) -> Changed {
         let mut changed = Changed::default();
+        if self.trace.as_ref().is_some_and(|t| t.spent(now)) {
+            self.stop_trace(now, "limit");
+        }
+        let drops = self.predictor.drop_count();
         if self.held_since.is_some_and(|since| now.saturating_duration_since(since) >= MAX_HOLD) {
             // The desktop turns the mode off in its own terminal.
             self.term.write(b"\x1b[?2026l");
@@ -968,6 +1113,7 @@ impl<L: Link> TerminalSession<L> {
         }
         if self.predictor.expire(now) {
             changed = changed.or(self.bump());
+            self.trace_drops(drops, now);
         }
         if self.find.open && self.find.dirty && self.find.scanned.is_none_or(|t| now.saturating_duration_since(t) >= FIND_REFRESH) {
             self.find_rescan(now);
@@ -999,6 +1145,9 @@ impl<L: Link> TerminalSession<L> {
             return Changed::default();
         }
         self.focused = on;
+        if let Some(t) = self.trace.as_mut() {
+            t.note(Instant::now(), "focus", serde_json::json!({"focused": on}));
+        }
         if !on {
             self.held = 0;
             self.field.cancel();

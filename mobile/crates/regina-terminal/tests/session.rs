@@ -1033,3 +1033,85 @@ fn an_agents_keys_wait_in_the_conservative_mode_and_never_when_off() {
         assert_eq!(!predicted(&s.frame()).is_empty(), first, "{mode:?} on={on}");
     }
 }
+
+fn trace_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("regina-session-trace-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+#[test]
+fn a_typing_trace_records_keys_drawn_at_once_and_its_report_says_so() {
+    let mut s = agent_prompt();
+    let d = trace_dir("report");
+    let t0 = Instant::now();
+    let log = s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "claude".into(), text: false }, t0).unwrap();
+    assert!(s.tracing());
+    for (i, k) in ["h", "i"].iter().enumerate() {
+        let at = t0 + Duration::from_millis(10 * i as u64);
+        press(&mut s, k.as_bytes(), at);
+        pty(&mut s, RAW, 2 + i as u64, at + Duration::from_millis(80));
+        let text = if i == 0 { "h" } else { "hi" };
+        data(&mut s, format!("\x1b[?2026h\x1b[21;3H{text}\x1b[7m \x1b[27m\x1b[21;{}H\x1b[?2026l", 3 + text.len()).as_bytes(), at + Duration::from_millis(95));
+    }
+    let report = s.stop_trace(t0 + Duration::from_millis(200), "test").unwrap();
+    assert!(!s.tracing());
+    let raw = std::fs::read_to_string(&log).unwrap();
+    let keys: Vec<serde_json::Value> =
+        raw.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|e| e["ev"] == "key").collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|k| k["predicted"] == true && k["why"] == "drawn at once" && k.get("text").is_none()), "{keys:?}");
+    let r = std::fs::read_to_string(&report).unwrap();
+    eprintln!("{r}");
+    assert!(r.contains("keys: 2 (2 drawn at once)"), "{r}");
+    assert!(r.contains("keystroke to visible         p50      0 ms"), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_trace_keeping_text_keeps_none_at_a_password_prompt_and_the_marker_is_not_read_there() {
+    let d = trace_dir("secret");
+    let mut s = session(80, 24);
+    let now = Instant::now();
+    data(&mut s, b"$ ", now);
+    pty(&mut s, FLAG_ECHO | FLAG_ICANON, 0, now);
+    s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "sh".into(), text: true }, now).unwrap();
+    press(&mut s, b"l", now);
+    // sudo's prompt: canonical, no echo.
+    data(&mut s, b"\r\n[sudo] password for pat: ", now);
+    pty(&mut s, FLAG_ICANON, 1, now);
+    press(&mut s, b"s", now);
+    press(&mut s, b"3", now);
+    // The marker armed at a prompt that reads like a secret one is not read either.
+    s.arm_trace(Some((d.clone(), true)));
+    s.stop_trace(now, "test");
+    for b in b"typing from agent x\r" {
+        press(&mut s, &[*b], now);
+    }
+    assert!(!s.tracing(), "no trace started from a secret prompt");
+    let log = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "jsonl")).unwrap();
+    let keys: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["ev"] == "key")
+        .collect();
+    assert_eq!(keys[0]["text"], "l", "kept when asked, at a shell prompt");
+    assert!(keys[1..].iter().all(|k| k.get("text").is_none() && k["secret"] == true), "{keys:?}");
+    let raw = std::fs::read_to_string(&log).unwrap();
+    assert!(!raw.contains("\"s\"") && !raw.contains("\"3\""), "{raw}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_trace_that_ran_out_is_not_started_again_until_turned_off() {
+    let d = trace_dir("limit");
+    let mut s = session(80, 24);
+    let t0 = Instant::now();
+    s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "x".into(), text: false }, t0).unwrap();
+    s.tick(t0 + regina_terminal::trace::MAX_DURATION);
+    assert!(!s.tracing() && s.trace_spent(), "stopped at its limit, and remembered");
+    s.trace_off(t0);
+    assert!(!s.trace_spent(), "turned off: the next \"on\" starts a new trace");
+    let _ = std::fs::remove_dir_all(&d);
+}
