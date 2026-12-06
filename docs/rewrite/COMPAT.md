@@ -163,6 +163,7 @@ named key, D7). MUST.
 | `agent_theme` | `agent.theme` (added after 0.1.43; apps never call it without the feature) |
 | `telegram_bridge` | `telegram.*` (added after 0.1.43; apps never call them without the feature) |
 | `wait_command` | `terminal.command` and `terminal.wait {until: "command", command}` (added after 0.1.43; clients never send them without the feature) |
+| `forward_persist` | `forward.add {persist}`, saved forwards made again at start, and the `persist`, `state`, `reason` fields of forwards (added after 0.1.43) |
 
 - On a **direct QUIC** connection whose framed hello has no `core` and offers
   `ordered_key_datagrams` (without `stream_input_only`) the reply's `features`
@@ -989,7 +990,7 @@ Then notifications (no `id`) [T: a8, a9, a10, w14]:
 | `command` | `{state: started\|finished, command}` (`ShellCommand`, from OSC 133 marks; added with `wait_command`) | set `running_command` / `last_command` |
 | `ports` | `{ports, added, removed}` (polled ~2 s, only while someone subscribes) | nothing |
 | `attached` / `detached` | `{viewer}` (ViewerView) | nothing |
-| `forward` | `{change: added|removed|connections, local, url, machine, port, connections}`, no `terminal`; only for unfiltered subscribers | keep a forward list |
+| `forward` | `{change: added|removed|connections|state, local, url, machine, port, connections}` (+ `persist`, `state`, `reason` with `forward_persist`), no `terminal`; only for unfiltered subscribers | keep a forward list |
 | `doc` | `{name, version}`, no `terminal`; `machine` when it comes from an added machine | re-read with `doc.get` |
 
 All MUST (apps apply created, restarted, labels, removed, finished, lost,
@@ -1401,7 +1402,39 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
   127.0.0.1 (or [::1]; `localhost` both) at the same port number when free and
   the machine is not this host, else an OS port; URL `http://127.0.0.1:L` /
   `http://[::1]:L` / `http://localhost:L`; refuses a forward onto itself
-  (same `host_id`). Not persisted. `forward` events on change. MUST.
+  (same `host_id`). `forward` events on change. MUST.
+- Saved forwards (feature `forward_persist`, additive): `forward.add` takes
+  `persist` (bool, default true; anything else is `invalid_params`). A saved
+  forward is kept in `<state>/forwards.json` (S6) and made again when the core
+  starts, on the same local address and port, before the machine's line is
+  up. `persist:false`, and every forward to a `temporary` machine, lives only
+  until the core stops. Asking again for an existing forward with `persist`
+  true saves it. At most 64 forwards per core (`too_many`).
+  - Each forward view gains `persist`, `state` and `reason`: `active`
+    (listening, the line is up), `waiting` (listening, the line is down:
+    `reason` "link down"; a new connection waits for the redial up to
+    `machine_timeout`) or `failed` (its local port cannot be listened on, for
+    example "port P is in use here"; retried 1 s, 2 s, ... up to 30 s apart
+    until it binds or is removed; a `forward` event with change `state` when
+    that changes).
+  - The listener is not tied to the line: a line that drops (a network
+    change) and redials (M4) leaves it bound, and new connections work again
+    after the redial with no action. A connection open when the line drops is
+    closed (EOF or reset); it does not survive (no resumable stream).
+  - Loading: the file must be a regular file (not a link), owned by the
+    core's user and writable by no one else, else it is ignored with a
+    `core.log` warning. A file that does not parse is set aside as
+    `forwards.json.bad`. Entries whose local address is not `127.0.0.1`,
+    `::1` or `localhost`, whose `host` is not loopback, whose machine is gone
+    (found by its id; by name only for an entry written without an id, so a
+    machine added later under a removed one's name does not inherit its
+    forwards), past the first 64, or that repeat one are dropped with a log
+    line. Removing a machine drops its saved forwards; renaming it keeps
+    them. A new forward does not take a local port a saved one still waits
+    to bind again. Loopback is shared by every local user: any of them can
+    connect to a forward's port, and one can bind a saved forward's port
+    first while the core is down (the forward then shows `failed`). That is
+    no different from a forward made by hand. MUST [T: m6].
 
 ### M9. Install and update over the line
 
@@ -1490,7 +1523,7 @@ address like t7 or a name`.
 | `ports [t] [--udp]` | `terminal.ports` | |
 | `exec [--on] [--cwd] [--env] [--timeout] [-i] argv…` | `machine.exec` | prints stdout/stderr exactly, exits with the code; `-i` sends stdin (≤ 8 MiB) [T: c7] |
 | `file read\|write\|edit`, `cp a b` | `file.*` | `--bytes` streams `file.read_bytes`; `m:path` sides [T: c10] |
-| `forward add\|ls\|rm` | `forward.*` | |
+| `forward add\|ls\|rm` | `forward.*` | `add --on M <port> [--host H] [--local 127.0.0.1\|::1\|localhost] [--no-persist]`; `ls` shows each forward's state and reason |
 | `templates`, `events`, `clients`, `whoami`, `schema`, `call <m> [json]` | the API | `events` piped: first line the subscribe result, then each notification line verbatim (NDJSON) [T: c9] |
 | `script <file.lua> [args]` | client-side Lua 5.4 over the API | MAY [Q-8] |
 | `server start\|stop\|status\|restart [--fresh]` | `server.*` | start idempotent; stop never autostarts and with no core prints `{"stopped":false}`; restart waits up to 30 s then status (autostarts); `--fresh` sends the caller's environment (needs `restart_environment`) [T: c2] |
@@ -1640,6 +1673,7 @@ decodable only by the same Ghostty version; undecodable means "no screen".
 | `core.log`, `holder.log` | stderr of core and holders, appended, no rotation, no timestamps | MUST (location), S9 |
 | `machines.json` | pretty JSON array of machine records (M1); read by the desktop app (`name, target, via, temporary, session, id, quic_addr, quic_cert_sha256`) | MUST [T: m1, s7] |
 | `peers.json` | `{<core id>: {name, calls_me, outbox[]}}` | MUST |
+| `forwards.json` | `{version: 1, forwards: [{machine, machine_id, port, host, local_addr, local, created_ms}]}`, mode 0600, written atomically: the saved forwards (M8) | MUST with `forward_persist` [T: m6] |
 | `quic-cert.der`, `quic-key.der` | D2 | MUST |
 | `telegram.json`, `telegram-tokens.json` | the Telegram bridge (A5): its switches, links by terminal address, each bot's update offset, sent message ids, held messages; and the bot tokens, apart. Both mode 0600, written atomically, read only when owned by the user | SHOULD |
 | `restart-env.json` | H5 | MUST for cross-version restart [Q-1] |

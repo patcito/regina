@@ -721,6 +721,21 @@
           "url": {
             "description": "The URL of the local listener.",
             "type": "string"
+          },
+          "persist": {
+            "description": "Saved in forwards.json (made again when the core starts).",
+            "type": "boolean"
+          },
+          "state": {
+            "description": "`active` (listening, the machine's link is up), `waiting` (listening, the link is down: new connections wait for the redial) or `failed` (the local port cannot be listened on, retried with a back-off). Feature `forward_persist`.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is `waiting` or `failed`; null when active.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -784,6 +799,21 @@
           "url": {
             "description": "The URL of the local listener.",
             "type": "string"
+          },
+          "persist": {
+            "description": "Saved in forwards.json (made again when the core starts).",
+            "type": "boolean"
+          },
+          "state": {
+            "description": "`active` (listening, the machine's link is up), `waiting` (listening, the link is down: new connections wait for the redial) or `failed` (the local port cannot be listened on, retried with a back-off). Feature `forward_persist`.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is `waiting` or `failed`; null when active.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -8405,6 +8435,13 @@
             "kind": "internal"
           },
           "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "too_many"
+          },
+          "message": "too_many"
         }
       ],
       "name": "forward.add",
@@ -8456,6 +8493,18 @@
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Keep it in forwards.json and listen again on the same local port after a core restart or a reboot (default true; feature `forward_persist`). False: only until the core stops. Forwards to a temporary machine are never saved.",
+          "name": "persist",
+          "required": false,
+          "schema": {
+            "description": "Keep it in forwards.json and listen again on the same local port after a core restart or a reboot (default true; feature `forward_persist`). False: only until the core stops. Forwards to a temporary machine are never saved.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       ],

@@ -34,7 +34,7 @@ No terminal needed
   exec [--on m] [-i] -- <cmd...>     run it, print its output, exit with its code
   file read|write|edit [--on m] <path>
   cp <from> <to>             copy files between machines (m:/path)
-  forward add|ls|rm          reach a port on a machine from here
+  forward add|ls|rm          reach a port on a machine from here (saved: comes back)
 
 More
   templates, events, clients, whoami, schema, call <method> [json]
@@ -82,7 +82,7 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("file", Some("edit")) => "file edit [--on M] [--cwd D] --old X --new Y [--old X --new Y]... <PATH>",
         ("file", _) => "file read|write|edit ...",
         ("cp", _) => "cp <FROM> <TO>   (machine:path or a local path; TO ending in / is a folder)",
-        ("forward", _) => "forward add --on M <PORT> [--host H] [--local P]\nforward ls\nforward rm <LOCAL>",
+        ("forward", _) => "forward add --on M <PORT> [--host H] [--local 127.0.0.1|::1|localhost] [--no-persist]\nforward ls\nforward rm <LOCAL>\n\nA forward is saved and listens again on the same local port after a core restart or a reboot\n(--no-persist: only until the core stops). It keeps listening while the machine's link is down;\nnew connections wait for the redial, open ones end. ls shows each one's state: active, waiting\n(link down) or failed (its port is taken here; retried).",
         ("events", _) => "events [--terminal T] [--children-of T] [--label K=V]... [--doc NAME]...",
         ("whoami", _) => "whoami [--on M]",
         ("call", _) => "call <METHOD> [PARAMS-JSON]",

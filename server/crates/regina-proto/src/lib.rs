@@ -37,6 +37,7 @@ pub const FEATURES: &[&str] = &[
     "agent_theme",
     "telegram_bridge",
     "wait_command",
+    "forward_persist",
 ];
 
 /// The OpenRPC document `rpc.discover` serves (the API baseline of 0.1.39,
@@ -98,29 +99,37 @@ mod tests {
     #[test]
     fn project_icon_is_a_feature_added_at_the_end() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 4));
-        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 5));
+        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 5));
+        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 6));
     }
 
     /// agent.theme is announced by `agent_theme`, after project_icon (the same rules).
     #[test]
     fn agent_theme_comes_after_project_icon() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 3));
+        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 4));
     }
 
     /// The telegram.* methods are announced by `telegram_bridge`, after agent_theme (the same rules).
     #[test]
     fn telegram_bridge_follows_agent_theme() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "telegram_bridge"), Some(f.len() - 2));
+        assert_eq!(f.iter().position(|x| *x == "telegram_bridge"), Some(f.len() - 3));
     }
 
     /// terminal.command and `terminal.wait {until: "command"}` are announced by
-    /// `wait_command`, the newest (the same rules).
+    /// `wait_command`, after telegram_bridge (the same rules).
     #[test]
-    fn wait_command_is_the_newest_feature() {
-        assert_eq!(super::FEATURES.last(), Some(&"wait_command"));
+    fn wait_command_follows_telegram_bridge() {
+        let f = super::FEATURES;
+        assert_eq!(f.iter().position(|x| *x == "wait_command"), Some(f.len() - 2));
+    }
+
+    /// Saved forwards (`forward.add {persist}`, forward states) are announced by
+    /// `forward_persist`, the newest (the same rules).
+    #[test]
+    fn forward_persist_is_the_newest_feature() {
+        assert_eq!(super::FEATURES.last(), Some(&"forward_persist"));
     }
 
     /// Every parser of client- or peer-supplied bytes, fed noise (raw bytes,
