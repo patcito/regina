@@ -38,6 +38,9 @@ struct St {
     size: Option<(u16, u16)>,
     facts: Option<Vec<u8>>,
     focused: bool,
+    /// W7a: the far core took `size_policy` for this attach; the viewer's VIEW state.
+    size_policy: bool,
+    view: Option<u8>,
     /// Input typed while the line is down: whole frames, kind and payload.
     offline: Vec<(u8, Vec<u8>)>,
     offline_bytes: usize,
@@ -124,6 +127,10 @@ impl Relay {
         p["resumed"] = json!(true);
         p["deferred_history"] = json!(false);
         p["focused"] = json!(self.st.lock().unwrap().focused);
+        // The viewer's VIEW now, not the one it attached with (W7a).
+        if let Some(v) = self.st.lock().unwrap().view {
+            p["view"] = json!(frame::view_name(v));
+        }
         let mut wait = Duration::from_millis(50);
         let mut last = None;
         for _ in 0..13 {
@@ -314,6 +321,18 @@ impl Chan for Relay {
                 self.st.lock().unwrap().focused = payload.first() == Some(&1);
                 self.up(kind, payload);
             }
+            frame::VIEW => {
+                let Some(v) = frame::parse_view(payload) else { return };
+                let on = {
+                    let mut st = self.st.lock().unwrap();
+                    st.view = Some(v);
+                    st.size_policy
+                };
+                // A far core without W7a never hears it (the attach fell back to W7).
+                if on {
+                    self.up(kind, payload);
+                }
+            }
             frame::DATA | frame::INPUT_SEQ | frame::AUTOMATIC_INPUT => self.input(kind, payload),
             _ => {}
         }
@@ -356,6 +375,14 @@ pub async fn attach(ctx: &Ctx, m: &Arc<Machine>, mut p: Value) -> RpcResult {
     let want_deferred = p["deferred_history"] == true && l.has("deferred_history");
     p["deferred_history"] = json!(want_deferred);
     p["resize_notifications"] = json!(p["resize_notifications"] == true && l.has("resize_notifications"));
+    let asked_policy = p["size_policy"] == true;
+    if asked_policy && !l.has("size_policy") {
+        // M3: the opt-in forced off; the far core keeps W7 for this viewer.
+        p["size_policy"] = json!(false);
+        if let Some(o) = p.as_object_mut() {
+            o.remove("view");
+        }
+    }
     let r = l.call("terminal.attach", p.clone(), Some(Duration::from_millis(core.config.machine_timeout_ms)), true, Some(ctx.cancel.clone())).await?;
     let rch = r["channel"].as_u64().unwrap_or(0) as u32;
     let ch = ctx.conn.new_channel();
@@ -378,6 +405,8 @@ pub async fn attach(ctx: &Ctx, m: &Arc<Machine>, mut p: Value) -> RpcResult {
             size: None,
             facts: None,
             focused: p["focused"] == true,
+            size_policy: r["size_policy"] == true,
+            view: p["view"].as_str().and_then(frame::view_state),
             offline: Vec::new(),
             offline_bytes: 0,
             closed: false,
@@ -395,12 +424,16 @@ pub async fn attach(ctx: &Ctx, m: &Arc<Machine>, mut p: Value) -> RpcResult {
         rr.out.lock().unwrap().paused = false;
         rr.wake();
     });
-    Ok(json!({
+    let mut reply = json!({
         "channel": ch, "terminal": terminal,
         "resize_notifications": r["resize_notifications"] == true,
         "automatic_input": r["automatic_input"] == true && l.has("automatic_input"),
         "deferred_history": r["deferred_history"] == true,
-    }))
+    });
+    if asked_policy {
+        reply["size_policy"] = json!(r["size_policy"] == true);
+    }
+    Ok(reply)
 }
 
 /// A machine's line is back: its relayed viewers attach again.

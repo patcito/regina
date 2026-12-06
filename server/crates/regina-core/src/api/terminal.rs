@@ -441,7 +441,7 @@ pub async fn get(ctx: &Ctx, p: &Value) -> RpcResult {
     refresh_foreground(&t).await;
     let st = t.lock();
     let mut v = st.rec.api();
-    let owner = st.viewers.iter().filter(|v| !v.observe && v.active() > 0).max_by_key(|v| v.active()).cloned();
+    let owner = t.owner(&st);
     v["viewers"] = Value::Array(
         st.viewers
             .iter()
@@ -736,6 +736,13 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
     let observe = bool_param(p, "observe")? || ctx.conn.read_only;
     let deferred = bool_param(p, "deferred_history")?;
     let resumed = bool_param(p, "resumed")?;
+    // W7a: the viewer size policy, opted into per attach (old clients keep W7).
+    let size_policy = bool_param(p, "size_policy")?;
+    let view = match str_param(p, "view")? {
+        None => regina_proto::frame::VIEW_VISIBLE,
+        Some(name) => regina_proto::frame::view_state(name)
+            .ok_or_else(|| RpcError::invalid("view must be hidden, visible or focused"))?,
+    };
     let history = u64_param(p, "history")?.unwrap_or(0).min(crate::term::MAX_HISTORY as u64) as usize;
     let (cols, rows) = crate::term::clamp_size(cols as u16, rows as u16);
     let mixed = ctx.conn.info.lock().unwrap().mixed_input;
@@ -757,6 +764,8 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
         deferred,
         mixed,
         relay: None,
+        size_policy: size_policy && !observe,
+        view,
     };
     let v = Viewer::new(&ctx.conn, ch, &t, (cols, rows), opts);
     if let Some(d) = p.get("display").filter(|d| d.is_object()) {
@@ -774,10 +783,15 @@ pub async fn attach(ctx: &Ctx, p: &Value) -> RpcResult {
         let wanted = deferred.then_some(history as u32);
         v.begin(st.screen.as_ref(), paint, st.flags, wanted, grid);
         ctx.conn.add_chan(ch, v.clone());
-        reply = json!({
+        let mut r = json!({
             "channel": ch, "terminal": st.rec.api(), "resize_notifications": v.resize_notifications,
             "automatic_input": true, "deferred_history": deferred,
         });
+        // Answered only when asked, so the legacy reply keeps its shape.
+        if size_policy {
+            r["size_policy"] = v.size_policy.into();
+        }
+        reply = r;
     }
     t.emit("attached", json!({"viewer": v.view(&t.addr, Some(!observe))}));
     let vv = v.clone();

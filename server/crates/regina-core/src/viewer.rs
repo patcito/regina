@@ -26,6 +26,11 @@ pub struct Opts {
     /// Mixed input contract (ordered key datagrams on direct QUIC).
     pub mixed: bool,
     pub relay: Option<String>,
+    /// The viewer size policy (W7a): the size follows the viewer in use; this
+    /// one reports how it shows the terminal (VIEW) and is told every grid.
+    pub size_policy: bool,
+    /// Its VIEW state at attach (`frame::VIEW_*`).
+    pub view: u8,
 }
 
 struct History {
@@ -48,6 +53,10 @@ struct State {
     pending: BTreeMap<u64, Vec<u8>>,
     pending_bytes: usize,
     history: Option<History>,
+    /// W7a: how the viewer shows the terminal (`frame::VIEW_*`).
+    view: u8,
+    /// W7a: the grid this viewer was last told (RESIZE), from its first frames on.
+    told: Option<(u16, u16)>,
 }
 
 pub struct Viewer {
@@ -61,6 +70,7 @@ pub struct Viewer {
     pub automatic_input: bool,
     pub mixed: bool,
     pub relay: Option<String>,
+    pub size_policy: bool,
     pub since_ms: u64,
     st: Mutex<State>,
     out: Mutex<Outbox>,
@@ -83,6 +93,7 @@ impl Viewer {
             automatic_input: o.automatic_input,
             mixed: o.mixed,
             relay: o.relay,
+            size_policy: o.size_policy && !o.observe,
             since_ms: crate::store::now_ms(),
             st: Mutex::new(State {
                 size: crate::term::clamp_size(size.0, size.1),
@@ -94,6 +105,8 @@ impl Viewer {
                 pending: BTreeMap::new(),
                 pending_bytes: 0,
                 history: None,
+                view: if o.size_policy { o.view } else { frame::VIEW_VISIBLE },
+                told: None,
             }),
             out: Mutex::new(Outbox { paused: true, ..Default::default() }),
             input: Mutex::new(()),
@@ -121,6 +134,49 @@ impl Viewer {
     pub fn set_focused(&self, on: bool) {
         self.st.lock().unwrap().focused = on;
     }
+    /// W7a: how it shows the terminal (`frame::VIEW_*`).
+    pub fn view_state(&self) -> u8 {
+        self.st.lock().unwrap().view
+    }
+    pub fn set_view_state(&self, s: u8) {
+        self.st.lock().unwrap().view = s;
+    }
+    /// W7a: whether this viewer may set the size, and in which tier: 2 for one
+    /// in use now (a focused size-policy viewer, or any legacy attach once
+    /// active), 1 for one only on screen, 0 never (observers, hidden viewers,
+    /// and viewers that were never used).
+    pub fn size_tier(&self) -> u8 {
+        if self.observe {
+            return 0;
+        }
+        let st = self.st.lock().unwrap();
+        if st.active == 0 {
+            return 0;
+        }
+        if !self.size_policy {
+            return 2;
+        }
+        match st.view {
+            frame::VIEW_FOCUSED => 2,
+            frame::VIEW_VISIBLE => 1,
+            _ => 0,
+        }
+    }
+    /// W7a: tells a size-policy viewer the grid when it has not heard it yet:
+    /// RESIZE, then an authoritative repaint (as for observers, W8).
+    pub fn tell_grid(&self, cols: u16, rows: u16, paint: impl FnOnce() -> Vec<u8>) {
+        if !self.size_policy {
+            return;
+        }
+        {
+            let mut st = self.st.lock().unwrap();
+            if st.told.is_none_or(|t| t == (cols, rows)) {
+                return;
+            }
+            st.told = Some((cols, rows));
+        }
+        self.push_resize_repaint(cols, rows, paint());
+    }
     pub fn ack(&self) -> u64 {
         self.st.lock().unwrap().ack
     }
@@ -142,16 +198,22 @@ impl Viewer {
 
     /// ViewerView (A5 terminal.get).
     pub fn view(&self, addr: &str, owns: Option<bool>) -> Value {
-        let (size, focused) = {
+        let (size, focused, view) = {
             let st = self.st.lock().unwrap();
-            (st.size, st.focused)
+            (st.size, st.focused, st.view)
         };
-        json!({
+        let mut v = json!({
             "terminal": addr, "client": self.conn_id, "channel": self.channel, "kind": self.kind,
             "mode": if self.observe { "observe" } else { "attach" }, "relay": self.relay,
             "size": [size.0, size.1], "owns_size": owns, "input": !self.observe,
             "focused": focused, "since_ms": crate::store::now_ms().saturating_sub(self.since_ms),
-        })
+        });
+        // Only for size-policy viewers: the legacy ViewerView keeps its shape.
+        if self.size_policy {
+            v["size_policy"] = true.into();
+            v["view"] = frame::view_name(view).into();
+        }
+        v
     }
 
     // ------------------------------------------------------------ output
@@ -166,8 +228,9 @@ impl Viewer {
     /// PTY_STATE if known, READY with deferred history.
     pub fn begin(&self, screen: Option<&Screen>, paint: Vec<u8>, flags: Option<u8>, deferred: Option<u32>, grid: (u16, u16)) {
         let mut o = self.out.lock().unwrap();
-        if self.resize_notifications {
+        if self.resize_notifications || self.size_policy {
             o.push_frame(frame::RESIZE, frame::size_payload(grid.0, grid.1).to_vec());
+            self.st.lock().unwrap().told = Some(grid);
         }
         o.push_data(Bytes::from(paint));
         if let Some(f) = flags {
@@ -427,6 +490,11 @@ impl Chan for Viewer {
                 }
             }
             frame::FOCUS => term.focus(&me, payload.first() == Some(&1)),
+            frame::VIEW => {
+                if let Some(s) = frame::parse_view(payload) {
+                    term.view(&me, s);
+                }
+            }
             frame::SCHED_FOCUS => self.set_focused(payload.first() == Some(&1)),
             frame::FACTS => {
                 if let Ok(d) = serde_json::from_slice::<Value>(payload) {

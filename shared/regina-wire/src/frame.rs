@@ -39,6 +39,25 @@ pub const HISTORY_END: u8 = 12;
 pub const PING: u8 = 13;
 /// Channel 0: `[nonce u64 LE]`, reply to `PING` echoing the same nonce.
 pub const PONG: u8 = 14;
+/// Viewer → core (`size_policy` attaches, COMPAT W7a): one byte, how the viewer
+/// shows the terminal now: [`VIEW_HIDDEN`], [`VIEW_VISIBLE`] or [`VIEW_FOCUSED`].
+pub const VIEW: u8 = 15;
+
+/// Not on any screen (the app in the background, another terminal shown): never sets the size.
+pub const VIEW_HIDDEN: u8 = 0;
+/// On screen, not where the person works (an unfocused pane or window).
+pub const VIEW_VISIBLE: u8 = 1;
+/// On screen in the focused window or app; sent again on a press in it (use).
+pub const VIEW_FOCUSED: u8 = 2;
+
+/// A VIEW state's name in `terminal.attach`'s `view`.
+pub fn view_name(state: u8) -> &'static str {
+    match state {
+        VIEW_FOCUSED => "focused",
+        VIEW_VISIBLE => "visible",
+        _ => "hidden",
+    }
+}
 
 /// `PTY_STATE` flag bits.
 pub const PTY_ECHO: u8 = 1;
