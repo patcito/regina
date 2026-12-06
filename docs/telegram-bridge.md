@@ -80,7 +80,8 @@ never pattern-matches the output to decide a kind):
 - A turn nobody typed into (a monitor's wake, a timer: `activity.unasked_turn`)
   is not sent as `done`, exactly like the notifications. Input typed from
   Telegram counts as typing.
-- `<tab>` is the tab's name, else its program and folder (`claude@regina`).
+- `<tab>` is the tab's name, else its program and folder, then its terminal
+  (`claude@regina (t3)`).
 - **Screen text** (`output`) is the visible text of the screen and the last
   300 lines of history, compared with what was there the previous time:
   only lines that are new are sent, not lines that moved or that a program
