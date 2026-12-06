@@ -183,6 +183,12 @@ pub enum PortRequest {
         terminal: String,
         focused: bool,
     },
+    /// How the app shows the terminal (`VIEW_*` of the wire, COMPAT W7a): the
+    /// core sizes the PTY for the viewer in use only.
+    View {
+        terminal: String,
+        state: u8,
+    },
     Create {
         cwd: Option<String>,
         space: Option<String>,
@@ -1303,7 +1309,7 @@ mod tests {
                     s.inputs.push(bytes);
                     Ok(s.inputs.len() as u64)
                 }
-                PortRequest::Resize { .. } | PortRequest::Focus { .. } | PortRequest::Detach { .. } => Ok(0),
+                PortRequest::Resize { .. } | PortRequest::Focus { .. } | PortRequest::View { .. } | PortRequest::Detach { .. } => Ok(0),
                 _ => {
                     s.next_request += 1;
                     let n = s.next_request;

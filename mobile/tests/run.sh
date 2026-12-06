@@ -71,6 +71,8 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
+  expect "regina-terminal: a core-sized grid is drawn, never resized ahead of the core; VIEW (COMPAT W7a)" 0 "test result: ok. 4 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test viewer_size
 fi
 
 if group tray; then
@@ -372,6 +374,8 @@ if group client; then
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
   expect "regina-client vs regina-core: an attach never waits behind slow requests, the latest attach of a terminal wins" 0 "test result: ok. 2 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test lanes
+  expect "regina-client vs regina-core: the phone never narrows the desktop, takes the size only in front (COMPAT W7a)" 0 "test result: ok. 1 passed" -- \
+    wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test viewer_size
   expect "regina-client over a REAL scratch sshd and the real ssh: shell on the core behind it (scratch keys, never the user's)" 0 "test result: ok. 1 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test ssh_real
   # A real older release too (no terminal_complete), when REGINA_OLD_CORE_BIN names one.

@@ -19,10 +19,10 @@
 use std::collections::VecDeque;
 
 use exact_gpu::wgpu;
-use exact_gpu::{Frame as GpuFrame, InputEvent, PointerKind, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
+use exact_gpu::{Frame as GpuFrame, InputEvent, Lifecycle, PointerKind, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
 use regina_frame::gesture::{Gesture, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
-use regina_frame::msg::{KeyAction, Msg, mods};
+use regina_frame::msg::{KeyAction, Msg, mods, view};
 use regina_frame::{Frame, Rgb, perf};
 use regina_render::{Quad, Renderer, View};
 use regina_render::fonts::Fonts;
@@ -37,6 +37,13 @@ struct Instance {
     kind: u32,
     param: f32,
 }
+
+/// The smallest font a fitted grid is drawn at, in points (COMPAT W7a): a
+/// desktop-wide grid on a phone that is not in use is a thumbnail, still legible
+/// enough to follow what runs.
+const MIN_FIT_FONT: f32 = 3.0;
+/// A press posts "focused" again at most this often (it is use, W7a).
+const ENGAGE_EVERY_MS: f64 = 1000.0;
 
 /// The strip at the canvas's right edge that takes a press as a grab of the scroll thumb, in points.
 const SCROLL_STRIP: f32 = 14.0;
@@ -120,6 +127,18 @@ pub struct Terminal {
     waker: Option<SurfaceWaker>,
     published: Option<String>,
     error: Option<SurfaceError>,
+    /// COMPAT W7a: the host shows the canvas (Exact's `Lifecycle` Hidden/Visible:
+    /// the app in the background, the window minimised or covered).
+    shown: bool,
+    /// The window has the system's focus (Exact's Interrupted/Resumed on the
+    /// desktop; a press says so too).
+    window_focus: bool,
+    /// The view state last posted (`Msg::View`) and when a press last re-posted it.
+    view_sent: Option<u8>,
+    engaged_at: f64,
+    /// The session of the last frame ([`Frame::session`]): another one means
+    /// this canvas shows another terminal now, which hears the view state.
+    session: u32,
 }
 
 impl Default for Terminal {
@@ -158,6 +177,11 @@ impl Default for Terminal {
             waker: None,
             published: None,
             error: None,
+            shown: true,
+            window_focus: true,
+            view_sent: None,
+            engaged_at: f64::NEG_INFINITY,
+            session: 0,
         }
     }
 }
@@ -213,6 +237,7 @@ impl Terminal {
                 self.post(Msg::Size { cols: layout.cols, rows: layout.rows, cell_w: m.cell_w, cell_h: m.cell_h });
             }
         }
+        self.fit(w, h, layout);
         self.published = Some(format!(
             r#"{{"cols":{},"rows":{},"font":{},"cellWidth":{},"cellHeight":{}}}"#,
             layout.cols,
@@ -221,6 +246,74 @@ impl Terminal {
             m.cell_w as f32 / self.scale,
             m.cell_h as f32 / self.scale
         ));
+    }
+
+    /// COMPAT W7a: a grid the core sized for another viewer (the frame says
+    /// [`FITTED`](regina_frame::frame::modes::FITTED)) is drawn whole, scaled
+    /// down to this canvas (never above its font size), instead of the canvas
+    /// telling the terminal a size to reflow to. The grid keeps its own
+    /// columns and rows; touches map into it.
+    fn fit(&mut self, w: u32, h: u32, natural: Layout) {
+        let f = &self.frame;
+        let grid = (f.cols, f.rows);
+        if !f.mode(regina_frame::frame::modes::FITTED) || grid == (natural.cols, natural.rows) || grid.0 == 0 || grid.1 == 0 {
+            return;
+        }
+        let base = self.font_now();
+        let (scale, padding, padding_y) = (self.scale, self.padding, self.padding_y);
+        let Some(r) = self.renderer.as_mut() else { return };
+        let m = r.glyphs.metrics();
+        let s = scale.max(0.1);
+        let avail_w = (w as f32 / s - 2.0 * padding).max(1.0);
+        let avail_h = (h as f32 / s - 2.0 * padding_y).max(1.0);
+        let (cw, ch) = (m.cell_w as f32 / s, m.cell_h as f32 / s);
+        let k = (avail_w / (grid.0 as f32 * cw)).min(avail_h / (grid.1 as f32 * ch)).min(1.0);
+        let floor = MIN_FIT_FONT.min(base);
+        let mut font = (base * k).max(floor);
+        r.glyphs.set_size(font * scale);
+        // Cells are whole pixels: a size can round up past the area. Smaller
+        // until the whole grid fits (or the floor is reached).
+        for _ in 0..12 {
+            let m = r.glyphs.metrics();
+            let fits = grid.0 as f32 * m.cell_w as f32 / s <= avail_w + 0.01 && grid.1 as f32 * m.cell_h as f32 / s <= avail_h + 0.01;
+            if fits || font <= floor {
+                break;
+            }
+            font = (font * 0.95).max(floor);
+            r.glyphs.set_size(font * scale);
+        }
+        let m = r.glyphs.metrics();
+        self.layout = Some(Layout { cols: grid.0, rows: grid.1, cell_w: m.cell_w as f32 / s, cell_h: m.cell_h as f32 / s, origin: natural.origin });
+    }
+
+    /// How the canvas shows its terminal now (COMPAT W7a).
+    fn view_now(&self) -> u8 {
+        if !self.shown {
+            view::HIDDEN
+        } else if self.focused && self.window_focus {
+            view::FOCUSED
+        } else {
+            view::VISIBLE
+        }
+    }
+
+    /// Posts the view state when it changed, or again when `again` (a press, another terminal).
+    fn post_view(&mut self, again: bool) {
+        let v = self.view_now();
+        if again || self.view_sent != Some(v) {
+            self.view_sent = Some(v);
+            self.post(Msg::View(v));
+        }
+    }
+
+    /// A press or a wheel in the canvas: the person uses this terminal here.
+    fn engage(&mut self, at: f64) {
+        self.window_focus = true;
+        let again = at - self.engaged_at >= ENGAGE_EVERY_MS;
+        if again {
+            self.engaged_at = at;
+        }
+        self.post_view(again && self.view_now() == view::FOCUSED);
     }
 
     fn post(&mut self, m: Msg) {
@@ -398,6 +491,21 @@ impl Surface for Terminal {
         self.waker = Some(waker);
     }
 
+    /// COMPAT W7a: the host says when the canvas is shown (the app in front,
+    /// the window not minimised or covered) and when its window has the focus
+    /// (Interrupted/Resumed on the desktops that report it). The terminal hears
+    /// how it is shown, and the core sizes it for the viewer in use.
+    fn lifecycle(&mut self, event: Lifecycle) {
+        match event {
+            Lifecycle::Hidden => self.shown = false,
+            Lifecycle::Visible => self.shown = true,
+            Lifecycle::Interrupted => self.window_focus = false,
+            Lifecycle::Resumed => self.window_focus = true,
+            _ => return,
+        }
+        self.post_view(false);
+    }
+
     fn arguments(&self) -> Vec<(&'static str, Value)> {
         vec![
             ("frame", Value::str("")),
@@ -453,6 +561,8 @@ impl Surface for Terminal {
             });
         }
         let mut misfit = false;
+        let mut refit = false;
+        let mut announce = false;
         if let Some(f) = decoded {
             // A scroll moves the view over the same rows in the same grid. Another screen (a terminal
             // opened in this canvas, its history arriving, a resize) is not one: it would show the
@@ -471,7 +581,25 @@ impl Surface for Terminal {
             if f != self.frame {
                 self.fresh = true;
             }
+            let fitted_changed = f.mode(regina_frame::frame::modes::FITTED) != self.frame.mode(regina_frame::frame::modes::FITTED);
+            let regrid = grid != (self.frame.cols, self.frame.rows);
+            let new_session = f.session != 0 && f.session != self.session;
+            if new_session {
+                self.session = f.session;
+            }
+            // A fitted grid that changed (the core resized for another
+            // viewer) is drawn again at its scale; it is never a misfit.
+            if f.mode(regina_frame::frame::modes::FITTED) {
+                misfit = false;
+                refit = regrid || fitted_changed;
+            } else {
+                refit = fitted_changed;
+            }
             self.frame = f;
+            if new_session {
+                // Another terminal in this canvas: it hears how it is shown.
+                announce = true;
+            }
             if scrolled {
                 self.scrolled_at = self.now_ms;
             }
@@ -479,7 +607,7 @@ impl Surface for Terminal {
         if misfit {
             self.told = None;
         }
-        let relayout = misfit || font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
+        let relayout = misfit || refit || font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
         self.ligatures = ligatures;
         self.family = family;
         self.padding_y = padding_y;
@@ -489,6 +617,10 @@ impl Surface for Terminal {
         if focused != self.focused {
             self.focused = focused;
             self.post(Msg::Focus(focused));
+            self.post_view(false);
+        }
+        if announce {
+            self.post_view(true);
         }
         if relayout {
             self.relayout();
@@ -538,6 +670,9 @@ impl Surface for Terminal {
             InputEvent::Pointer { kind: PointerKind::Mouse, phase, x, y, at_ms, buttons, shift_key, ctrl_key, alt_key, meta_key, .. } => {
                 // A desktop mouse: selects, clicks, reports to a program that asked for it.
                 self.now_ms = self.now_ms.max(*at_ms);
+                if *phase == PointerPhase::Down {
+                    self.engage(*at_ms);
+                }
                 let held = (*shift_key as u16 * mods::SHIFT)
                     | (*ctrl_key as u16 * mods::CTRL)
                     | (*alt_key as u16 * mods::ALT)
@@ -546,9 +681,13 @@ impl Surface for Terminal {
             }
             InputEvent::Pointer { id, phase, x, y, at_ms, .. } => {
                 self.now_ms = self.now_ms.max(*at_ms);
+                if *phase == PointerPhase::Down {
+                    self.engage(*at_ms);
+                }
                 self.pointer(*id, *phase, *x, *y, *at_ms);
             }
-            InputEvent::Wheel { dy, x, y, ctrl_key, .. } => {
+            InputEvent::Wheel { dy, x, y, ctrl_key, at_ms, .. } => {
+                self.engage(*at_ms);
                 if *ctrl_key {
                     // A trackpad pinch (or Ctrl+wheel): the font.
                     self.post(Msg::Font(clamp_font(self.font * (1.0 - dy / 200.0))));
@@ -1311,7 +1450,8 @@ mod tests {
         let l = t.layout.unwrap();
         // A press on the strip at the top of the track scrolls to the oldest row, at once.
         t.input(&mouse_event(PointerPhase::Down, 395.0, l.origin.1, 1));
-        let sent = t.messages();
+        // (A press is also use, W7a: "view 2" goes with it.)
+        let sent: Vec<String> = t.messages().into_iter().filter(|m| !m.starts_with("view ")).collect();
         assert_eq!(sent, vec![format!("scroll {}", -800)], "to the top from row 800");
         // A drag to the bottom scrolls to the newest.
         t.input(&mouse_event(PointerPhase::Move, 395.0, 299.0, 1));
@@ -1347,7 +1487,8 @@ mod tests {
         t.scroll_speed = 3.0;
         let _ = t.messages();
         t.input(&InputEvent::Wheel { dx: 0.0, dy: cell_h, x: 100.0, y: 100.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: 0.0 });
-        assert_eq!(t.messages(), vec!["scroll 3".to_string()]);
+        // A wheel is use too (W7a): "view 2" goes with it.
+        assert_eq!(t.messages(), vec!["view 2".to_string(), "scroll 3".to_string()]);
     }
 
     /// A frame bound with `frame` as its only change from the defaults.
@@ -1549,5 +1690,210 @@ mod tests {
         exact_gpu::fixture::render(&gpu, &mut t, &f).expect("render");
         assert!(t.background.as_ref().is_none_or(|b| b.texture.is_none()), "and let go once removed");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn bind_focused(t: &mut Terminal, frame: &Frame, focused: bool) {
+        t.bind(
+            &[Value::str(&frame.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(focused), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
+            None,
+        )
+        .unwrap();
+    }
+
+    fn fitted(cols: u16, rows: u16, session: u32) -> Frame {
+        let mut f = Frame::blank(cols, rows, Rgb::hex24(0xd2d4d9), Rgb::hex24(0x17191d));
+        f.modes = regina_frame::frame::modes::FITTED;
+        f.session = session;
+        f
+    }
+
+    /// COMPAT W7a, the screenshots' bug from the phone's side: the desktop's
+    /// 190x48 grid opened on a phone is drawn whole, scaled to the phone's
+    /// width, and the canvas never answers it with a size of its own (which
+    /// made the core reflow the desktop to the phone's 55 columns).
+    #[test]
+    fn a_fitted_grid_is_drawn_whole_and_never_answered_with_a_size() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(390.0, 700.0);
+        let natural = t.layout.unwrap();
+        let _ = t.messages();
+        bind_frame(&mut t, &fitted(190, 48, 7));
+        let l = t.layout.unwrap();
+        assert_eq!((l.cols, l.rows), (190, 48), "the core's grid, whole");
+        assert!(l.cols as f32 * l.cell_w <= 390.0 - 8.0 + 0.5, "fits the width: {l:?}");
+        assert!(l.cell_w < natural.cell_w, "drawn smaller than the phone's own font");
+        assert!(!t.messages().iter().any(|m| m.starts_with("size ")), "no size answers a fitted grid");
+        // Without the policy (an old core) the canvas still asks for its own grid.
+        let mut legacy = Frame::blank(80, 24, Rgb::hex24(0xd2d4d9), Rgb::hex24(0x17191d));
+        legacy.session = 7;
+        bind_frame(&mut t, &legacy);
+        assert!(t.messages().iter().any(|m| m.starts_with("size ")), "the old behaviour for an old core");
+    }
+
+    /// The other way round: the phone's 55x22 grid on the desktop is drawn at
+    /// the desktop's own font, never blown up to the window, and the window's
+    /// own grid is still what the canvas tells the core (it is used when the
+    /// desktop is in use again).
+    #[test]
+    fn a_small_fitted_grid_keeps_the_font_size() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(1600.0, 900.0);
+        let natural = t.layout.unwrap();
+        bind_frame(&mut t, &fitted(55, 22, 9));
+        let l = t.layout.unwrap();
+        assert_eq!((l.cols, l.rows), (55, 22));
+        assert_eq!(l.cell_w, natural.cell_w, "never above the font size");
+        assert_eq!(l.origin, natural.origin);
+        let published = t.published().unwrap();
+        assert!(published.contains(&format!(r#""cols":{}"#, natural.cols)), "its own grid: {published}");
+    }
+
+    /// COMPAT W7a: how the canvas shows the terminal, from Exact's lifecycle
+    /// (shown or not: the app in the background, the window minimised; the
+    /// window's focus) and the view's `focused`, goes to the terminal; a press
+    /// says "focused" again (use); another terminal in the canvas hears it.
+    #[test]
+    fn the_canvas_says_how_it_shows_its_terminal() {
+        let views = |t: &mut Terminal| t.messages().into_iter().filter(|m| m.starts_with("view ")).collect::<Vec<_>>();
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        bind_frame(&mut t, &fitted(80, 24, 3));
+        assert_eq!(views(&mut t), vec!["view 2"], "shown and focused: in use");
+        t.lifecycle(Lifecycle::Hidden);
+        assert_eq!(views(&mut t), vec!["view 0"], "the app went to the background");
+        t.lifecycle(Lifecycle::Visible);
+        assert_eq!(views(&mut t), vec!["view 2"], "back in front");
+        t.lifecycle(Lifecycle::Interrupted);
+        assert_eq!(views(&mut t), vec!["view 1"], "the window lost the focus");
+        t.lifecycle(Lifecycle::Resumed);
+        assert_eq!(views(&mut t), vec!["view 2"]);
+        bind_focused(&mut t, &fitted(80, 24, 3), false);
+        assert_eq!(views(&mut t), vec!["view 1"], "another pane has the focus");
+        bind_focused(&mut t, &fitted(80, 24, 3), true);
+        assert_eq!(views(&mut t), vec!["view 2"]);
+        // Nothing changed: nothing said, whatever the grid does (no ping-pong).
+        bind_frame(&mut t, &fitted(120, 30, 3));
+        assert!(views(&mut t).is_empty());
+        // A press is use: "focused" again, at most once a second.
+        t.input(&mouse_event(PointerPhase::Down, 50.0, 50.0, 1));
+        t.input(&mouse_event(PointerPhase::Up, 50.0, 50.0, 1));
+        assert_eq!(views(&mut t), vec!["view 2"]);
+        // Another terminal opened in this canvas: it hears how it is shown.
+        bind_frame(&mut t, &fitted(80, 24, 4));
+        assert_eq!(views(&mut t), vec!["view 2"]);
+    }
+
+    /// An agent's TUI laid out for `cols` x `rows`, as it draws itself after
+    /// SIGWINCH: a box across the whole width, text wrapped inside, a prompt.
+    fn agent_screen(cols: u16, rows: u16) -> Vec<u8> {
+        let cols = cols as usize;
+        let inner = cols.saturating_sub(4).max(8);
+        let text = "Deploy Prod (47699633918) succeeded for ft-api f3c41d18 + migration 0279, and the adapter is deployed and verified on Ethereum, Sonic and BNB with all three proposals queued. Reported both in HQ, sent the PR to an independent reviewer, and restarted the event watcher.";
+        let mut lines = vec![String::new()];
+        for word in text.split(' ') {
+            let last = lines.last_mut().unwrap();
+            if !last.is_empty() && last.chars().count() + 1 + word.chars().count() > inner {
+                lines.push(String::new());
+            }
+            let last = lines.last_mut().unwrap();
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(word);
+        }
+        let mut out = format!("\x1b[2J\x1b[H\x1b[36m╭{}╮\x1b[0m\r\n", "─".repeat(cols - 2));
+        for l in &lines {
+            let pad = inner - l.chars().count().min(inner);
+            out.push_str(&format!("\x1b[36m│\x1b[0m \x1b[1m{l}\x1b[0m{} \x1b[36m│\x1b[0m\r\n", " ".repeat(pad)));
+        }
+        out.push_str(&format!("\x1b[36m╰{}╯\x1b[0m\r\n", "─".repeat(cols - 2)));
+        for i in 0..(rows as usize).saturating_sub(lines.len() + 6) {
+            out.push_str(&format!("\x1b[33m●\x1b[0m Agent(self) task {} running · {}s\r\n", i + 1, 30 + i * 7));
+        }
+        out.push_str(&format!("\x1b[2m{}\x1b[0m\r\n\x1b[1m>\x1b[0m this is cool ok. this is ", "─".repeat(cols)));
+        out.into_bytes()
+    }
+
+    /// A canvas of `screen` (points and scale) at the default font.
+    fn canvas(screen: (f32, f32, f32)) -> Terminal {
+        let mut t = Terminal::default();
+        t.set_scale(screen.2);
+        t.size(screen.0, screen.1);
+        t
+    }
+
+    /// Screenshots of COMPAT W7a (docs/viewer-size.md): the canvas's own
+    /// renderer, in the state the canvas put it in (the fitted font included),
+    /// drawn by regina-render's CPU compositor, which the parity test holds to
+    /// the shader. A desktop window and a phone show one terminal, before the
+    /// size policy and after. Ignored by default (it writes files):
+    /// `REGINA_SHOTS_DIR=/dir cargo test --lib screenshots -- --ignored`.
+    #[test]
+    #[ignore = "writes screenshots to REGINA_SHOTS_DIR"]
+    fn screenshots_before_and_after_the_size_policy() {
+        use regina_terminal::{RecordingLink, Settings, StreamEvent, TerminalSession};
+        const DESK: (f32, f32, f32) = (1280.0, 720.0, 1.0);
+        const PHONE: (f32, f32, f32) = (390.0, 760.0, 2.0);
+        let dir = std::path::PathBuf::from(std::env::var("REGINA_SHOTS_DIR").expect("REGINA_SHOTS_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let natural = |screen| {
+            let l = canvas(screen).layout.unwrap();
+            (l.cols, l.rows)
+        };
+        let (desk, phone) = (natural(DESK), natural(PHONE));
+        // A session whose screen is `grid` (`fitted`: told by the core, W7a;
+        // else its own, the old way) with the agent drawn for `drawn`.
+        let frame = |grid: (u16, u16), fitted: bool, drawn: (u16, u16)| {
+            let now = std::time::Instant::now();
+            let mut s = TerminalSession::new(grid.0, grid.1, RecordingLink::new(true), Settings::default()).unwrap();
+            if fitted {
+                s.ingest(StreamEvent::Resized { cols: grid.0, rows: grid.1 }, now);
+            }
+            s.ingest(StreamEvent::Data(agent_screen(drawn.0, drawn.1)), now);
+            s.frame()
+        };
+        let shoot = |name: &str, screen: (f32, f32, f32), f: Frame| {
+            let mut t = canvas(screen);
+            bind_frame(&mut t, &f);
+            let l = t.layout.unwrap();
+            let s = t.scale;
+            let view = View {
+                hover_link: 0,
+                scrollbar: false,
+                width: (screen.0 * s).round() as u32,
+                height: (screen.1 * s).round() as u32,
+                origin: ((l.origin.0 * s).round() as i32, (l.origin.1 * s).round() as i32),
+                shift: 0,
+                now_ms: 100.0,
+                focused: true,
+                indicator: 0.0,
+                scale: s,
+            };
+            let frame = t.frame.clone();
+            let img = t.renderer.as_mut().unwrap().draw(&frame, &view);
+            let mut ppm = format!("P6\n{} {}\n255\n", img.width, img.height).into_bytes();
+            for p in img.pixels.as_chunks::<4>().0 {
+                ppm.extend_from_slice(&p[..3]);
+            }
+            std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
+            eprintln!("{name}: grid {}x{} on a {}x{} canvas, cell {:.2}x{:.2} pt", f.cols, f.rows, screen.0, screen.1, l.cell_w, l.cell_h);
+        };
+        // Before: the phone opened the terminal and the PTY took its size; the
+        // agent redrew at the phone's width and the desktop showed that narrow
+        // column with the rest of its window empty (the bug report).
+        shoot("1-before-desktop-after-the-phone-opened-it", DESK, frame(desk, false, phone));
+        shoot("2-before-phone", PHONE, frame(phone, false, phone));
+        // After: the desktop in use keeps its size; a phone that only shows it
+        // (not in front) draws the desktop's whole grid, scaled down.
+        shoot("3-after-desktop-in-use", DESK, frame(desk, true, desk));
+        shoot("4-after-phone-not-in-use-draws-the-desktop-grid", PHONE, frame(desk, true, desk));
+        // The phone picked up (its app in front): the PTY fits the phone like a
+        // local terminal; the desktop draws the phone's grid at its own font
+        // size, not reflowed. The phone put away: picture 3 again.
+        shoot("5-after-phone-in-front", PHONE, frame(phone, true, phone));
+        shoot("6-after-desktop-while-the-phone-is-in-front", DESK, frame(phone, true, phone));
     }
 }

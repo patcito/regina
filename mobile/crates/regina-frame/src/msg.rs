@@ -159,6 +159,22 @@ pub enum Msg {
     },
     /// The canvas gained or lost focus.
     Focus(bool),
+    /// How the canvas shows its terminal now ([`view`]): hidden (the app in
+    /// the background, the window minimised), visible (on screen, not where
+    /// the person works) or focused (in the focused window; posted again on a
+    /// press in it: the person is using this terminal here). The core sizes
+    /// the PTY for the viewer in use (COMPAT W7a).
+    View(u8),
+}
+
+/// [`Msg::View`] states, the wire's `VIEW_*`.
+pub mod view {
+    /// Not on any screen.
+    pub const HIDDEN: u8 = 0;
+    /// On screen, not where the person works.
+    pub const VISIBLE: u8 = 1;
+    /// On screen in the focused window or app.
+    pub const FOCUSED: u8 = 2;
 }
 
 /// What a selection grows by.
@@ -251,6 +267,7 @@ impl Msg {
                 format!("key {} {} {mods} {a}", enc(code), enc(key))
             }
             Msg::Focus(on) => format!("focus {}", *on as u8),
+            Msg::View(state) => format!("view {state}"),
         }
     }
 
@@ -336,6 +353,12 @@ impl Msg {
                 "0" => false,
                 _ => return None,
             }),
+            "view" if want(1) => Msg::View(match f[0] {
+                "0" => view::HIDDEN,
+                "1" => view::VISIBLE,
+                "2" => view::FOCUSED,
+                _ => return None,
+            }),
             _ => return None,
         })
     }
@@ -374,6 +397,9 @@ mod tests {
             Msg::Key { code: "".into(), key: "é".into(), mods: 0, action: KeyAction::Up },
             Msg::Focus(true),
             Msg::Focus(false),
+            Msg::View(view::HIDDEN),
+            Msg::View(view::VISIBLE),
+            Msg::View(view::FOCUSED),
         ]
     }
 
@@ -404,6 +430,9 @@ mod tests {
             "open %ff",
             "key KeyA a 0 sideways",
             "focus 2",
+            "view 3",
+            "view",
+            "view focused",
             "font NaN",
             "font inf",
             "nope",

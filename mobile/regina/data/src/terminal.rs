@@ -371,6 +371,11 @@ pub fn take_warm(key: &str) -> Option<(u16, u16)> {
     // Shown now: focused again (a no-op when the blur was not sent yet).
     e.blur_pending = false;
     e.session.focus(true);
+    // On screen again (W7a): a hidden viewer never takes the size, even when typed in, and the canvas
+    // that opened it may say nothing until its first frame. Its own VIEW follows and wins.
+    if e.session.view_state() == Some(regina_terminal::regina_frame::msg::view::HIDDEN) {
+        e.session.view(regina_terminal::regina_frame::msg::view::VISIBLE);
+    }
     Some(e.size)
 }
 
@@ -434,6 +439,8 @@ pub fn ingest(key: &str, event: StreamEvent) {
         e.session.ingest(event, Instant::now());
         if std::mem::take(&mut e.blur_pending) {
             e.session.focus(false);
+            // Not on screen: it never sets the size (W7a) until a canvas shows it.
+            e.session.view(regina_terminal::regina_frame::msg::view::HIDDEN);
         }
         // A program's clipboard write (OSC 52) lands only when the setting lets programs copy. A host without
         // a clipboard of the data crate's own gets it with the next answer, for the view's `copyText`.
@@ -811,6 +818,9 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
     let out = with(key, |s, now| {
         s.msg(&msg, now);
     });
+    if let Msg::View(state) = msg {
+        others_view(key, state);
+    }
     // Copy on select: a mouse selection (a desktop's) is on the clipboard once the button is up.
     if selected && !cfg!(any(target_os = "android", target_os = "ios")) && behaviour().copy_on_select {
         return act(key, Act::Copy).map(|v| (v, open));
@@ -826,6 +836,29 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         }
     }
     out.map(|(_, v)| (v, open))
+}
+
+/// COMPAT W7a: how the app shows its other terminals once one canvas said how
+/// it shows `key`. The app has one window: one hidden (the app in the
+/// background, the window minimised) hides them all, and only one terminal is
+/// the one in use at a time: another that was in use is only on screen now on
+/// the desktop (an unfocused pane) and off screen on a phone (one terminal at
+/// a time). A terminal whose canvas went away (another tab, the phone's list)
+/// says nothing itself; this keeps it from holding the size it once had.
+fn others_view(key: &str, state: u8) {
+    use regina_terminal::regina_frame::msg::view;
+    let demoted = if cfg!(any(target_os = "android", target_os = "ios")) { view::HIDDEN } else { view::VISIBLE };
+    let mut r = registry();
+    for (k, e) in r.sessions.iter_mut() {
+        if k == key {
+            continue;
+        }
+        match state {
+            view::HIDDEN if e.session.view_state() != Some(view::HIDDEN) => _ = e.session.view(view::HIDDEN),
+            view::FOCUSED if e.session.view_state() == Some(view::FOCUSED) => _ = e.session.view(demoted),
+            _ => {}
+        }
+    }
 }
 
 /// What a clipboard shortcut or menu entry does.

@@ -47,7 +47,10 @@ pub enum StreamEvent {
         /// Lines sent in all.
         lines: u32,
     },
-    /// The terminal's grid changed size (an observer told of it).
+    /// `RESIZE` from the core: the terminal's grid is this size now. An
+    /// observer hears it, and so does every viewer of a core with the size
+    /// policy (COMPAT W7a): such a session draws the core's grid fitted to its
+    /// canvas and never resizes its own screen ahead of the core.
     Resized {
         /// Columns.
         cols: u16,
@@ -92,6 +95,9 @@ pub trait Link {
     fn resize(&mut self, cols: u16, rows: u16);
     /// `FOCUS`.
     fn focus(&mut self, focused: bool);
+    /// `VIEW` (COMPAT W7a): how the app shows the terminal now
+    /// (`regina_frame::msg::view`). A core without the size policy never hears it.
+    fn view(&mut self, _state: u8) {}
     /// The core answers `terminal.complete` (Tab prediction's listings).
     fn supports_complete(&self) -> bool {
         false
@@ -121,6 +127,8 @@ pub enum Sent {
     Resize(u16, u16),
     /// [`Link::focus`].
     Focus(bool),
+    /// [`Link::view`].
+    View(u8),
     /// [`Link::facts`].
     Facts(serde_json::Value),
     /// [`Link::credit`].
@@ -196,6 +204,9 @@ impl Link for RecordingLink {
     fn focus(&mut self, focused: bool) {
         self.sent.push(Sent::Focus(focused));
     }
+    fn view(&mut self, state: u8) {
+        self.sent.push(Sent::View(state));
+    }
     fn supports_complete(&self) -> bool {
         self.complete
     }
@@ -229,6 +240,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     }
     fn focus(&mut self, focused: bool) {
         (**self).focus(focused)
+    }
+    fn view(&mut self, state: u8) {
+        (**self).view(state)
     }
     fn supports_complete(&self) -> bool {
         (**self).supports_complete()

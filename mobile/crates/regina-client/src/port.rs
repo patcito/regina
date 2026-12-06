@@ -58,6 +58,11 @@ pub enum Request {
         terminal: String,
         focused: bool,
     },
+    /// How the app shows the terminal now (`frame::VIEW_*`, COMPAT W7a).
+    View {
+        terminal: String,
+        state: u8,
+    },
     /// A shell in `cwd`, in the desktop workspace `space` if any, on the
     /// machine `on` if one is named (`terminal.run`'s `on`).
     Create {
@@ -149,6 +154,9 @@ struct Conn {
     /// The latest attach asked for each terminal: an older one that completes
     /// after it (attaches run side by side) is dropped, not installed.
     wanted: HashMap<String, u64>,
+    /// How the app shows each terminal (VIEW, COMPAT W7a), the latest: one said
+    /// while its attach is still on its way is applied once it lands.
+    views: HashMap<String, u8>,
 }
 
 struct Shared {
@@ -280,7 +288,7 @@ impl Network {
             // A dial attempt: the connection log reads it from `history()`.
             Event::Dial { .. } => {}
         }));
-        self.conns.lock().unwrap().insert(id, Conn { client, attachments: HashMap::new(), wanted: HashMap::new() });
+        self.conns.lock().unwrap().insert(id, Conn { client, attachments: HashMap::new(), wanted: HashMap::new(), views: HashMap::new() });
         id
     }
 
@@ -358,9 +366,20 @@ impl Network {
                 self.attachment(conn, &terminal)?.focus(focused)?;
                 return Ok(0);
             }
+            Request::View { terminal, state } => {
+                if let Some(c) = self.conns.lock().unwrap().get_mut(&conn) {
+                    c.views.insert(terminal.clone(), state);
+                }
+                // Not attached yet: the attach applies it when it lands.
+                if let Ok(a) = self.attachment(conn, &terminal) {
+                    a.view(state)?;
+                }
+                return Ok(0);
+            }
             Request::Detach { terminal } => {
                 let gone = self.conns.lock().unwrap().get_mut(&conn).and_then(|c| {
                     c.wanted.remove(&terminal);
+                    c.views.remove(&terminal);
                     c.attachments.remove(&terminal)
                 });
                 if let Some((a, stop)) = gone {
@@ -397,8 +416,12 @@ impl Network {
                                 reply(Ok(String::new()));
                                 return;
                             }
+                            let view = c.as_ref().and_then(|c| c.views.get(&terminal).copied());
                             let previous = c.and_then(|c| c.attachments.insert(terminal.clone(), (a.clone(), stop.clone())));
                             drop(conns);
+                            if let Some(v) = view {
+                                let _ = a.view(v);
+                            }
                             if let Some((old, old_stop)) = previous {
                                 old_stop.store(true, Ordering::Relaxed);
                                 old.detach();
@@ -489,6 +512,7 @@ impl Network {
             | Request::Automatic { .. }
             | Request::Resize { .. }
             | Request::Focus { .. }
+            | Request::View { .. }
             | Request::Detach { .. } => unreachable!("answered above"),
         };
         self.jobs.send(Job::Run(job)).map_err(|_| Error::new(ErrorKind::NotConnected, "the network has stopped"))?;

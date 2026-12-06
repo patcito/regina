@@ -34,8 +34,16 @@ pub const MAX_SELECTION_TEXT: usize = 64 << 10;
 const SYNC_OUTPUT: u16 = 2026;
 const SYNC_OUTPUT_ON: &[u8] = b"\x1b[?2026h";
 /// The frame's [`modes`] bits [`TerminalSession::chrome_modes`] answers.
-const CHROME_MODES: u32 =
-    modes::CTRL | modes::CTRL_LOCKED | modes::ALT | modes::ALT_LOCKED | modes::ENDED | modes::HISTORY_LOADING;
+const CHROME_MODES: u32 = modes::CTRL
+    | modes::CTRL_LOCKED
+    | modes::ALT
+    | modes::ALT_LOCKED
+    | modes::ENDED
+    | modes::HISTORY_LOADING
+    | modes::FITTED;
+
+/// Each session's [`Frame::session`] (0 is none).
+static NEXT_SESSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// The longest a program holds the screen before it is drawn anyway (the
 /// former desktop app's `MAX_HOLD`).
 pub const MAX_HOLD: Duration = Duration::from_millis(1000);
@@ -190,6 +198,16 @@ pub struct TerminalSession<L: Link> {
     /// The last trace stopped at its size or time limit: `"typing_trace": "on"` does not start
     /// another one until it is turned off and on again.
     trace_spent: bool,
+    /// The core sizes the grid (COMPAT W7a: it said so with a RESIZE): the
+    /// screen follows the core's RESIZE only, and the canvas's size is only
+    /// told to the core, which applies it when this is the viewer in use.
+    managed: bool,
+    /// The size in cells the canvas last reported (what this viewer would show).
+    own: Option<(u16, u16)>,
+    /// How the canvas shows the terminal (`msg::view`), as last said.
+    view: Option<u8>,
+    /// This session's [`Frame::session`].
+    id: u32,
 }
 
 impl<L: Link> TerminalSession<L> {
@@ -223,6 +241,10 @@ impl<L: Link> TerminalSession<L> {
             trace_armed: None,
             trace_report: None,
             trace_spent: false,
+            managed: false,
+            own: Some((cols, rows)),
+            view: None,
+            id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1),
         };
         s.start_attachment();
         Ok(s)
@@ -247,9 +269,14 @@ impl<L: Link> TerminalSession<L> {
             // Older cores (regina 0.1.19, Regina before terminal.complete) are never asked.
             self.predictor.listing_unsupported();
         }
-        let (cols, rows) = self.term.size();
+        // The size this viewer would show (the core's grid may be another
+        // viewer's, W7a), and how it shows the terminal.
+        let (cols, rows) = self.own.unwrap_or_else(|| self.term.size());
         self.link.resize(cols, rows);
         self.link.facts(&self.facts());
+        if let Some(v) = self.view {
+            self.link.view(v);
+        }
     }
 
     fn facts(&self) -> serde_json::Value {
@@ -568,7 +595,18 @@ impl<L: Link> TerminalSession<L> {
             }
             StreamEvent::HistoryEnd { .. } => self.history.get_or_insert_with(HistoryLoad::default).done = true,
             StreamEvent::Resized { cols, rows } => {
-                // Another viewer sized it (this one observes): follow, without telling the core.
+                // The core's grid (another viewer sized it, or the core applied
+                // this one's size): follow, without telling the core. From now
+                // on the core sizes this screen (W7a).
+                if !std::mem::replace(&mut self.managed, true)
+                    && self.attached
+                    && let Some(own) = self.own.filter(|&o| o != (cols, rows))
+                {
+                    // The first grid of this attachment: a canvas size said while the attach was on
+                    // its way never reached the core (the attach carried an older one). Said again
+                    // now, once, so the core has this viewer's size for when it is the one in use.
+                    self.link.resize(own.0, own.1);
+                }
                 let cell = self.cell_px;
                 self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
                 self.predictor.invalidate();
@@ -603,6 +641,8 @@ impl<L: Link> TerminalSession<L> {
                 self.attached = true;
                 self.history = None;
                 self.selection = None;
+                // A new attachment: the core says again (RESIZE first) if it sizes the screen.
+                self.managed = false;
                 self.start_attachment();
                 match self.input.take_buffer() {
                     Ok(buffered) if !buffered.is_empty() => {
@@ -1077,6 +1117,26 @@ impl<L: Link> TerminalSession<L> {
     /// hears it, and prediction starts over, as after a desktop resize.
     pub fn resize(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) -> Changed {
         let (cols, rows) = (cols.max(2), rows.max(1));
+        if self.managed {
+            // W7a: the core decides the grid. This viewer's size is told, and
+            // the screen changes only when the core's RESIZE says so (the
+            // canvas draws the grid it has, fitted, meanwhile).
+            if self.own == Some((cols, rows)) && cell_px == self.cell_px {
+                return Changed::default();
+            }
+            self.own = Some((cols, rows));
+            if cell_px != self.cell_px {
+                self.cell_px = cell_px;
+                let (c, r) = self.term.size();
+                self.term.vt_mut().resize_cells(c, r, cell_px);
+            }
+            if self.attached {
+                self.link.resize(cols, rows);
+                self.link.facts(&self.facts());
+            }
+            return Changed::default();
+        }
+        self.own = Some((cols, rows));
         if (cols, rows) == self.term.size() && cell_px == self.cell_px {
             return Changed::default();
         }
@@ -1137,6 +1197,30 @@ impl<L: Link> TerminalSession<L> {
     /// The core cannot list (an `unknown_method` answer): never asked again on this attachment.
     pub fn listing_unsupported(&mut self) {
         self.predictor.listing_unsupported();
+    }
+
+    /// How the canvas shows the terminal now (`msg::view`), for the core's
+    /// size policy (COMPAT W7a). Focused is said again on every press (use);
+    /// the other states only when they change.
+    pub fn view(&mut self, state: u8) -> Changed {
+        if self.view == Some(state) && state != msg::view::FOCUSED {
+            return Changed::default();
+        }
+        self.view = Some(state);
+        if self.attached {
+            self.link.view(state);
+        }
+        Changed::default()
+    }
+
+    /// How the canvas last said it shows the terminal.
+    pub fn view_state(&self) -> Option<u8> {
+        self.view
+    }
+
+    /// Whether the core sizes this screen (COMPAT W7a).
+    pub fn managed(&self) -> bool {
+        self.managed
     }
 
     /// The canvas's focus.
@@ -1280,6 +1364,7 @@ impl<L: Link> TerminalSession<L> {
             }
             Msg::Key { code, key, mods, action } => self.key(code, key, *mods, *action, now),
             Msg::Focus(on) => self.focus(*on),
+            Msg::View(state) => self.view(*state),
             Msg::Context { col, row } => {
                 self.context_link = self.link_at(*col, *row).unwrap_or_default();
                 Changed::default()
@@ -1507,6 +1592,7 @@ impl<L: Link> TerminalSession<L> {
             | bit(self.sticky.alt == keys::Latch::Locked, modes::ALT_LOCKED)
             | bit(!self.attached, modes::ENDED)
             | bit(self.history.is_some(), modes::HISTORY_LOADING)
+            | bit(self.managed, modes::FITTED)
     }
 
     /// The viewport as the terminal has it now, with the predicted keys over
@@ -1554,6 +1640,7 @@ impl<L: Link> TerminalSession<L> {
             links,
             preedit: self.field.preedit().to_string(),
             modes: 0,
+            session: self.id,
         };
         // The cursor, where the program puts it.
         let c = grid.cursor_info;
