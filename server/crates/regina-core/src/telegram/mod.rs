@@ -152,6 +152,8 @@ pub struct Bridge {
     pub wake: Notify,
     pub started: std::sync::atomic::AtomicBool,
     pub api: std::sync::OnceLock<http::Api>,
+    /// One save at a time ([`persist`]).
+    pub save_lock: Mutex<()>,
 }
 
 impl Bridge {
@@ -323,16 +325,33 @@ pub fn status_view(core: &Core) -> Value {
 
 /// Saves both files now (after an API change).
 pub async fn save_now(core: &Arc<Core>) -> Result<(), RpcError> {
-    let (saved, tokens) = {
-        let mut i = core.telegram.lock();
-        i.dirty = false;
-        (i.saved.clone(), i.tokens.clone())
-    };
-    let dir = core.paths.state.clone();
-    tokio::task::spawn_blocking(move || store::save_tokens(&dir, &tokens).and_then(|_| store::save_state(&dir, &saved)))
+    persist(core)
         .await
-        .map_err(|_| RpcError::internal("saving the Telegram settings failed"))?
         .map_err(|e| RpcError::unavailable(format!("cannot save the Telegram settings: {}", e.kind())))
+}
+
+/// Writes what is in memory now to both files. Saves are one at a time, and
+/// each takes its copy only once it holds the turn, so the last write is
+/// always the newest state: an older copy (an allowed sender since removed,
+/// a token since cleared) can never land on disk after a newer one.
+pub async fn persist(core: &Arc<Core>) -> std::io::Result<()> {
+    let c = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let _turn = c.telegram.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (saved, tokens) = {
+            let mut i = c.telegram.lock();
+            i.dirty = false;
+            (i.saved.clone(), i.tokens.clone())
+        };
+        let dir = &c.paths.state;
+        let r = store::save_tokens(dir, &tokens).and_then(|_| store::save_state(dir, &saved));
+        if r.is_err() {
+            c.telegram.lock().dirty = true;
+        }
+        r
+    })
+    .await
+    .map_err(|_| std::io::Error::other("the save task failed"))?
 }
 
 /// Checks a token with Telegram (`getMe`); its bot id and username. The

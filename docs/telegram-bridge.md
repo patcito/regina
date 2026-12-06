@@ -56,7 +56,9 @@ Finding the chat id: once the token is set, the core starts reading the bot's
 updates and remembers the last chats it saw (`telegram.status` →
 `chats_seen`, the dialog's **Chats this bot saw** list). Write anything in the
 group after adding the bot, and it shows up there with its title. A group's id
-is negative (`-100…` for supergroups).
+is negative (`-100…` for supergroups). When Telegram turns a group into a
+supergroup its id changes: the link keeps the old id and goes quiet (nothing
+is typed from the new id) until you set the new one.
 
 ## Output: what goes to Telegram
 
@@ -98,12 +100,21 @@ never pattern-matches the output to decide a kind):
   and 20 a minute (Telegram's group limit), 25 a second in all. When Telegram
   answers 429, the sender waits the `retry_after` it gives. At most 50
   messages wait per tab; past that the oldest `output` messages go first and
-  the next message says how many were dropped.
+  the next message says how many were dropped. A waiting message is looked at
+  again right before it goes: if the bridge, the tab's output or its kind was
+  turned off meanwhile, or the tab was unlinked or moved to another chat or
+  bot, it is dropped.
+- **Mentions.** The bridge's own messages never tag anyone: in a plain
+  message an `@name` at the start of a word gets an invisible word joiner
+  after the `@`, so Telegram sees no mention (screen text is in a monospace
+  block, where Telegram finds none).
 - **Secrets.** Before anything leaves the machine it goes through the
   redaction patterns (Settings > General > Telegram > Redact): on by default,
   with patterns for API keys and tokens (`sk-…`, `ghp_…`, `github_pat_…`,
   `AKIA…`, `xox…-`, `glpat-…`, `AIza…`, Telegram bot tokens, JWTs, private
-  key blocks, `password=…` and the like, `Bearer …`, `0x` + 64 hex digits,
+  key blocks, `password=…` and the like (also as the end of a name, as in an
+  `.env` file: `DB_PASSWORD=…`, `AWS_SECRET_ACCESS_KEY=…`, `GITHUB_TOKEN=…`),
+  `Bearer …`, `0x` + 64 hex digits,
   passwords in URLs). Every match becomes `[redacted]`. You can add your own
   patterns (regular expressions, at most 32 of at most 200 characters each).
   The bot tokens this core knows are always redacted, even with the defaults
@@ -124,13 +135,17 @@ is dropped); `\\` at the end types one `\` and Enter. Control characters other
 than newline and tab are taken out (a message is text, never keys: no Escape,
 no Ctrl+C). Nothing else in the text means anything to the core: no commands,
 no links followed, no keys by name.
+A program that did not ask for bracketed paste (a plain `sh`, for one) gets a
+multi-line message as typed lines: every newline is an Enter there, so each
+line runs as it arrives, and a trailing `\` holds back only the last one.
 A program that is blocked on a question gets the answer typed like any key.
 
 ### Who is "this tab"
 
 Each poller sees the group through one bot. For one message:
 
-1. It mentions a bot (`@regina_box_bot`): it is for that bot's tab in this
+1. It mentions a bot (`@regina_box_bot`, or a command meant for one,
+   `/status@regina_box_bot`): it is for that bot's tab in this
    chat. The mention is taken out of the text.
 2. Else it replies to one of the bot's messages: it is for the tab that sent
    that message (the core remembers the last 500 message ids per tab, across
@@ -169,7 +184,9 @@ input wrapped the way notes between agents are:
 Messages Telegram delivers from another bot are ignored, unless that bot's
 user id is in the tab's **Allowed senders** *and* **Hear the other agents**
 is on (an agent on another machine, with Bot-to-Bot Communication Mode on);
-the same relay limits apply. A copy of a message from a bot of this core is
+the same relay limits apply (it counts as one more agent in that chat: at most
+one of its messages every 10 s per tab, and only within the person's budget
+above). A copy of a message from a bot of this core is
 always ignored (the core already relayed it).
 
 ### ⛔: don't send this again
@@ -260,8 +277,8 @@ terminal's machine (`box/t3`); the others take `on`. A read-only key gets
 | `telegram.link.set` | `terminal`, `token?` (string: its own, `null`: use the general one), `chat?`, `output?`, `screen?`, `input?`, `allow?` (user ids), `confirm?`, `hear_agents?`, `unaddressed?` (`one`, `all`, `none`; for the chat) | `Link` |
 | `telegram.link.clear` | `terminal` | `{cleared: bool}` |
 | `telegram.link.mute` | `terminal`, `kind`, `muted` | `Link` |
-| `telegram.link.approve` | `terminal`, `user`, `allow` (true: allow and type the held message, false: refuse) | `Link` |
-| `telegram.link.test` | `terminal` | `{sent: true}`: a test message to the chat |
+| `telegram.link.approve` | `terminal`, `user`, `allow` (true: allow and type the held message, false: refuse) | `Link` (the held message is typed only while input is on, for the machine and the tab) |
+| `telegram.link.test` | `terminal` | `{sent: true}`: a test message to the chat (`disabled` while the bridge is off in Settings) |
 
 `Link`: `{terminal, linked, token: "own"|"general"|"none", bot: {id, username}|null,
 chat, output, screen, input, allow, refused, confirm, hear_agents, unaddressed,
@@ -271,7 +288,8 @@ an allowed sender or confirm mode, a live terminal, the poller running): the app
 shows the tab's Telegram badge from it.
 
 The `rgn` command line: `rgn telegram status`, `rgn telegram token` (reads the
-token from standard input, never from the command line, where other users of
+token from standard input with the terminal's echo off (on Windows the typed
+token shows: pipe it in there), never from the command line, where other users of
 the machine could see it), `rgn telegram link <tab> [--chat ID] [--own-token]
 [--output on|off] [--screen on|off] [--input on|off] [--allow ID,ID]
 [--confirm on|off] [--hear-agents on|off] [--unaddressed one|all|none]`,

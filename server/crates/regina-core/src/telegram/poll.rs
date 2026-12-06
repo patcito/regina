@@ -75,14 +75,8 @@ pub async fn poller(core: Arc<Core>, bot: i64) {
                 }
                 let next = list.iter().filter_map(|u| u["update_id"].as_i64()).max().map(|m| m + 1).unwrap_or(offset);
                 // The offset is on disk before anything is acted on: at most once.
-                let saved = {
-                    let mut i = core.telegram.lock();
-                    i.saved.bots.entry(bot.to_string()).or_default().offset = next;
-                    i.saved.clone()
-                };
-                let dir = core.paths.state.clone();
-                let wrote = tokio::task::spawn_blocking(move || store::save_state(&dir, &saved)).await;
-                if !matches!(wrote, Ok(Ok(()))) {
+                core.telegram.lock().saved.bots.entry(bot.to_string()).or_default().offset = next;
+                if super::persist(&core).await.is_err() {
                     set_state(&core, bot, "error", "cannot save the update offset: nothing is acted on".into());
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     continue;
@@ -128,7 +122,25 @@ pub fn handle(core: &Arc<Core>, bot: i64, u: &serde_json::Value) {
                 i.dirty = true;
             }
             Action::HumanSpoke { chat } => out::human_spoke(&core.telegram, chat),
-            Action::Deliver { addr, text, from_bot, .. } => {
+            Action::Deliver { addr, text, user, from_bot } => {
+                if from_bot {
+                    // An agent on another machine (its bot is allowed and heard): the
+                    // local relay's limits apply to it too, or two machines' agents
+                    // could keep each other busy without a person.
+                    let Some(chat) = u["message"]["chat"]["id"].as_i64() else { continue };
+                    let ok = {
+                        let mut i = core.telegram.lock();
+                        let r = i.relay.entry(chat).or_default();
+                        out::relay_allowed(r, &format!("bot {user}"), &addr, Instant::now())
+                    };
+                    if !ok {
+                        let mut i = core.telegram.lock();
+                        let r = i.links.entry(addr).or_default();
+                        r.ignored = "another agent, past the relay's limits (a person writes to start again)".into();
+                        r.ignored_count += 1;
+                        continue;
+                    }
+                }
                 type_into(core, &addr, text, if from_bot { Who::Agent } else { Who::Person });
             }
             Action::Hold { addr, pending } => {
@@ -165,12 +177,27 @@ pub fn handle(core: &Arc<Core>, bot: i64, u: &serde_json::Value) {
     }
 }
 
+/// Whether anything from Telegram may be typed into `addr` now: every
+/// switch on (config.toml, Settings, the tab's input) and, for another
+/// agent's words, the tab hears the other agents. Checked when a message is
+/// let through and again right before it is typed (a held message allowed
+/// later, a delivery that waited for a draft).
+pub fn may_type(core: &Core, i: &super::Inner, addr: &str, who: Who) -> bool {
+    core.config.telegram && i.saved.enabled && i.saved.input && i.saved.links.get(addr).is_some_and(|l| l.input && (who == Who::Person || l.hear_agents))
+}
+
 /// Types `text` into a tab (rate limited, one at a time per tab), as
 /// `rgn send` does: after a person's draft, bracketed paste when asked for,
 /// then Enter unless the text ends with `\`.
 pub fn type_into(core: &Arc<Core>, addr: &str, text: String, who: Who) {
     let lock = {
         let mut i = core.telegram.lock();
+        if !may_type(core, &i, addr, who) {
+            let r = i.links.entry(addr.to_string()).or_default();
+            r.ignored = "input is off for this tab".into();
+            r.ignored_count += 1;
+            return;
+        }
         let r = i.links.entry(addr.to_string()).or_default();
         let now = Instant::now();
         while r.typed.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
@@ -191,6 +218,10 @@ pub fn type_into(core: &Arc<Core>, addr: &str, text: String, who: Who) {
         let _one = lock.lock().await;
         if let Err(e) = crate::api::agent::gate(None, &core, &t).await {
             core.telegram.lock().links.entry(addr).or_default().error = format!("typing: {}", e.message);
+            return;
+        }
+        // The wait for a draft can be long: a switch turned off meanwhile wins.
+        if !may_type(&core, &core.telegram.lock(), &addr, who) {
             return;
         }
         if who == Who::Person {

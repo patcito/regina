@@ -50,10 +50,11 @@ fn i(v: &Value) -> Option<i64> {
     v.as_i64()
 }
 
-/// Bot usernames a message mentions (`@…bot`), lowercase, without `@`.
+/// Bot usernames a message mentions (`@…bot`, also a command meant for one,
+/// `/cmd@…bot`), lowercase, without `@`.
 fn mentioned_bots(text: &str) -> Vec<String> {
     text.split(|c: char| c.is_whitespace() || ",;:!?()[]".contains(c))
-        .filter_map(|w| w.strip_prefix('@'))
+        .filter_map(|w| w.strip_prefix('@').or_else(|| w.strip_prefix('/').and_then(|c| c.split_once('@')).map(|(_, b)| b)))
         .map(|w| w.trim_end_matches(['.', '\'', '"']).to_lowercase())
         .filter(|w| w.len() >= 4 && w.ends_with("bot") && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         .collect()

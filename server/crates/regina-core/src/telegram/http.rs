@@ -203,10 +203,18 @@ fn read_answer(method: &str, status: u16, body: &[u8], token: &str) -> Result<Va
     if v["ok"] == true {
         return Ok(v["result"].clone());
     }
-    let mut desc = crate::activity::clean(v["description"].as_str().unwrap_or("no description"), 200);
-    if token.len() >= 8 && desc.contains(token) {
+    // The token out first, then cut: a cut could leave a piece of a token that
+    // the replacement no longer finds.
+    let mut desc = v["description"].as_str().unwrap_or("no description").to_string();
+    if token.len() >= 8 {
         desc = desc.replace(token, "[token]");
+        if let Some((_, secret)) = token.split_once(':')
+            && secret.len() >= 8
+        {
+            desc = desc.replace(secret, "[token]");
+        }
     }
+    let desc = crate::activity::clean(&desc, 200);
     Err(ApiError::Telegram { code: v["error_code"].as_i64().unwrap_or(i64::from(status)), desc, retry_after: v["parameters"]["retry_after"].as_u64() })
 }
 
@@ -308,6 +316,10 @@ mod tests {
         let e = read_answer("sendMessage", 400, body.as_bytes(), token).unwrap_err();
         assert!(!e.reason().contains(token), "{e:?}");
         assert_eq!(e, ApiError::Telegram { code: 400, desc: "bad [token]".into(), retry_after: Some(3) });
+        // Where the cut to 200 characters would fall inside the token.
+        let body = format!("{{\"ok\":false,\"error_code\":400,\"description\":\"{}{token}\"}}", "x".repeat(180));
+        let e = read_answer("sendMessage", 400, body.as_bytes(), token).unwrap_err();
+        assert!(!e.reason().contains("ABCDEFGHIJ"), "{e:?}");
     }
 
     #[test]

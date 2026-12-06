@@ -449,6 +449,51 @@ async fn tg2_two_bots_in_one_group() {
     s.stop();
 }
 
+/// The switches win over what is already on its way: a held sender allowed while input is off is
+/// not typed; and an agent on another machine (an allowed bot the tab hears) is held to the relay's
+/// limits like a local one.
+#[tokio::test(flavor = "multi_thread")]
+async fn tg4_switches_win_and_remote_agents_are_limited() {
+    const OTHER_BOT: i64 = 333333;
+    let (base, fake) = serve_fake().await;
+    let (s, mut p) = world(&base).await;
+    let t = shell(&mut p, "agent").await;
+    p.call("telegram.general.set", json!({"token": TOKEN_A})).await;
+    p.call("telegram.link.set", json!({"terminal": t, "chat": CHAT, "input": true, "allow": [ME, OTHER_BOT], "hear_agents": true, "screen": false})).await;
+    until(10, "live input", || (futures_block(call_once(&s, "telegram.link.get", json!({"terminal": t})))["live_input"] == true).then_some(())).await;
+
+    // A stranger is held; input is turned off for the whole machine; allowing them types nothing.
+    fake.lock().unwrap().push(TOKEN_A, message(STRANGER, "echo HELD-$((6*7))", json!({})));
+    until(15, "the held sender", || futures_block(call_once(&s, "telegram.link.get", json!({"terminal": t})))["pending"].as_array().is_some_and(|a| !a.is_empty()).then_some(())).await;
+    p.call("telegram.general.set", json!({"input": false})).await;
+    let l = p.call("telegram.link.approve", json!({"terminal": t, "user": STRANGER, "allow": true})).await;
+    assert!(l["allow"].as_array().unwrap().contains(&json!(STRANGER)), "{l}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!screen(&mut p, &t).await.contains("HELD-42"), "typed with input off");
+    p.call("telegram.general.set", json!({"input": true})).await;
+
+    // A person writes; then another machine's agent writes twice in a row: once is typed (one relay
+    // per pair every 10 s), the second is not.
+    let bot = |text: &str| {
+        let mut m = message(OTHER_BOT, text, json!({}));
+        m["message"]["from"]["is_bot"] = json!(true);
+        m
+    };
+    {
+        let mut f = fake.lock().unwrap();
+        f.push(TOKEN_A, message(ME, "echo PERSON-$((1+1))", json!({})));
+    }
+    until(15, "the person's message", || futures_block(screen_once(&s, &t)).contains("PERSON-2").then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    fake.lock().unwrap().push(TOKEN_A, bot("echo REMOTE-$((10+1))"));
+    until(15, "the remote agent's first message", || futures_block(screen_once(&s, &t)).contains("REMOTE-11").then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    fake.lock().unwrap().push(TOKEN_A, bot("echo REMOTE-$((20+2))"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!screen(&mut p, &t).await.contains("REMOTE-22"), "a second remote message within 10 s was typed");
+    s.stop();
+}
+
 /// The switch in config.toml no app can undo, and read-only answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn tg3_turned_off_in_config() {

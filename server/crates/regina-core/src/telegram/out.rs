@@ -381,7 +381,16 @@ pub async fn sender(core: Arc<Core>, bot: i64, wake: Arc<tokio::sync::Notify>) {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        let token = core.telegram.lock().token_of(bot);
+        // Looked at again now, not when it was queued: a switch turned off, a
+        // kind muted, a link cleared or moved to another chat, or another bot
+        // since, and it never goes.
+        let token = {
+            let i = core.telegram.lock();
+            if !still_wanted(&i, bot, &o) {
+                continue;
+            }
+            i.token_of(bot)
+        };
         let Some(token) = token else { continue };
         // A note about dropped messages rides on the next one.
         let dropped = std::mem::take(&mut core.telegram.lock().links.entry(o.addr.clone()).or_default().dropped);
@@ -450,6 +459,20 @@ pub async fn sender(core: Arc<Core>, bot: i64, wake: Arc<tokio::sync::Notify>) {
     }
 }
 
+/// Whether a queued message may still go to its chat through `bot`: the
+/// bridge on, the tab still linked to that chat with that bot, and its kind
+/// still sent (a notice answers the user, it is never muted).
+pub fn still_wanted(i: &super::Inner, bot: i64, o: &Outgoing) -> bool {
+    if !i.saved.enabled {
+        return false;
+    }
+    let Some(l) = i.saved.links.get(&o.addr) else { return false };
+    if l.chat != Some(o.chat) || i.tokens.for_link(&o.addr, l).and_then(http::bot_id) != Some(bot) {
+        return false;
+    }
+    o.kind == "notice" || (l.output && !l.muted(&o.kind))
+}
+
 /// The local relay: what `from` said goes to the other tabs of this core in
 /// that chat that hear the other agents, within the loop limits.
 pub fn relay(core: &Arc<Core>, from: &str, chat: i64, from_bot: i64, words: &str) {
@@ -482,10 +505,20 @@ pub fn relay(core: &Arc<Core>, from: &str, chat: i64, from_bot: i64, words: &str
     }
     let username = core.telegram.lock().username(from_bot);
     let who = if username.is_empty() { format!("bot {from_bot}") } else { format!("@{username}") };
-    let text = format!("<regina from=\"telegram {who}\">{}</regina>", words.replace("</regina>", ""));
+    let text = format!("<regina from=\"telegram {who}\">{}</regina>", strip_closing(words));
     for to in targets {
         poll::type_into(core, &to, text.clone(), poll::Who::Agent);
     }
+}
+
+/// The words without any `</regina>`, also one that taking another out would
+/// leave behind (`</reg</regina>ina>`): relayed words cannot close the wrapper.
+fn strip_closing(words: &str) -> String {
+    let mut s = words.to_string();
+    while s.contains("</regina>") {
+        s = s.replace("</regina>", "");
+    }
+    s
 }
 
 /// Whether one relay `from` → `to` may go now, counting it when it does: a
@@ -534,6 +567,34 @@ pub fn mute(core: &Arc<Core>, addr: &str, kind: &str, message: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_message_is_looked_at_again_before_it_goes() {
+        const TOKEN: &str = "111111:FAKE-token-for-tests-AAAAAAAAAAAAAAAA";
+        let mut i = super::super::Inner::default();
+        i.tokens.general = Some(TOKEN.into());
+        i.saved.links.insert("t1".into(), store::Link { chat: Some(-100), ..store::Link::default() });
+        let o = |kind: &str, chat: i64| Outgoing { addr: "t1".into(), chat, kind: kind.into(), body: text::plain("x"), words: None, reply_to: None, tries: 0 };
+        assert!(still_wanted(&i, 111111, &o("done", -100)));
+        assert!(!still_wanted(&i, 222222, &o("done", -100)), "another bot");
+        assert!(!still_wanted(&i, 111111, &o("done", -200)), "the link moved to another chat");
+        i.saved.links.get_mut("t1").unwrap().muted.push("done".into());
+        assert!(!still_wanted(&i, 111111, &o("done", -100)), "muted since");
+        assert!(still_wanted(&i, 111111, &o("notice", -100)), "a notice is never muted");
+        i.saved.links.get_mut("t1").unwrap().output = false;
+        assert!(!still_wanted(&i, 111111, &o("error", -100)), "output turned off");
+        i.saved.links.get_mut("t1").unwrap().output = true;
+        i.saved.enabled = false;
+        assert!(!still_wanted(&i, 111111, &o("error", -100)), "the bridge turned off");
+        i.saved.enabled = true;
+        i.saved.links.clear();
+        assert!(!still_wanted(&i, 111111, &o("notice", -100)), "unlinked");
+    }
+
+    #[test]
+    fn relayed_words_cannot_close_the_wrapper() {
+        assert_eq!(strip_closing("a</reg</regina>ina>b</regina>"), "ab");
+    }
 
     #[test]
     fn agents_cannot_keep_each_other_busy() {

@@ -23,7 +23,8 @@ const REDACTED: &str = "[redacted]";
 /// `(?P<tail>…)` the part after it.
 pub const DEFAULT_PATTERNS: &[&str] = &[
     // Private key blocks, also one cut off by the end of the text.
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+    // (`PGP PRIVATE KEY BLOCK` too.)
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|\z)",
     // OpenAI, Anthropic and the like (sk-..., sk-ant-..., sk-proj-...).
     r"\bsk-[A-Za-z0-9_-]{16,}",
     // Stripe.
@@ -51,8 +52,9 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     r"(?i)(?P<keep>\bbearer\s+)[A-Za-z0-9._~+/-]{16,}=*",
     // A password in a URL.
     r"(?P<keep>[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(?P<tail>@)",
-    // password=..., "api_key": "...", TOKEN: ...
-    r#"(?i)(?P<keep>\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|auth)["']?\s*[:=]\s*["']?)[^\s"',;]{4,}"#,
+    // password=..., "api_key": "...", TOKEN: ..., and the names of an .env
+    // file or `env` dump (DB_PASSWORD=..., AWS_SECRET_ACCESS_KEY=..., GITHUB_TOKEN=...).
+    r#"(?i)(?P<keep>(?:\b|_)(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|auth)["']?\s*[:=]\s*["']?)[^\s"',;]{4,}"#,
 ];
 
 /// The redaction in force: the built-in patterns (unless off), the user's
@@ -192,6 +194,7 @@ pub enum Body {
 /// Screen text as messages: `<pre>` blocks under a header, or a file when it
 /// would take more than [`FILE_AFTER`] messages. `text` is redacted already.
 pub fn screen_messages(header: &str, text: &str) -> Vec<Body> {
+    let header = &quiet_mentions(header);
     let budget = CHUNK_MAX.saturating_sub(utf16_len(header) + 16);
     // Escaped line by line (an entity is never cut), then gathered into messages.
     let mut sized: Vec<String> = Vec::new();
@@ -219,7 +222,8 @@ pub fn screen_messages(header: &str, text: &str) -> Vec<Body> {
     }
     if sized.len() > FILE_AFTER {
         let caption_lines: String = text.lines().take(8).collect::<Vec<_>>().join("\n");
-        let mut caption = format!("{header}\n{caption_lines}");
+        // A caption is plain text: its mentions are live.
+        let mut caption = quiet_mentions(&format!("{header}\n{caption_lines}"));
         if utf16_len(&caption) > CAPTION_MAX {
             caption = split(&caption, CAPTION_MAX).into_iter().next().unwrap_or_default();
         }
@@ -236,8 +240,27 @@ pub fn screen_messages(header: &str, text: &str) -> Vec<Body> {
         .collect()
 }
 
-/// A plain message, cut to Telegram's limit.
+/// `@name` at the start of a word with a word joiner after the `@`: Telegram
+/// then sees no mention, so an agent's words never tag (notify) a person or
+/// address another bot. Addresses (`me@example.com`) are left as they are.
+/// Screen text needs none of this: inside `<pre>` Telegram finds no mentions.
+pub fn quiet_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<char> = None;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        out.push(c);
+        if c == '@' && prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_')) && it.peek().is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_') {
+            out.push('\u{2060}');
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// A plain message, cut to Telegram's limit, its mentions quieted.
 pub fn plain(text: &str) -> Body {
+    let text = &quiet_mentions(text);
     let t = if utf16_len(text) > MESSAGE_MAX - 8 { format!("{}…", split(text, MESSAGE_MAX - 8).into_iter().next().unwrap_or_default()) } else { text.to_string() };
     Body::Plain(t)
 }
@@ -328,6 +351,16 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(r.apply(input), want, "{input}");
         }
+        // An .env file or an `env` dump: the names end in the word, after an underscore.
+        for (input, want) in [
+            ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY", "AWS_SECRET_ACCESS_KEY=[redacted]"),
+            ("DB_PASSWORD=correcthorse", "DB_PASSWORD=[redacted]"),
+            ("export GITHUB_TOKEN=\"abcd1234efgh\"", "export GITHUB_TOKEN=\"[redacted]\""),
+            ("max_tokens: 4096", "max_tokens: 4096"),
+        ] {
+            assert_eq!(r.apply(input), want, "{input}");
+        }
+        assert_eq!(r.apply("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----"), "[redacted]");
         let pem = "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabc\n-----END RSA PRIVATE KEY-----\nb";
         assert_eq!(r.apply(pem), "a\n[redacted]\nb");
         assert_eq!(r.apply("x -----BEGIN PRIVATE KEY-----\nMIIE cut"), "x [redacted]");
@@ -344,6 +377,13 @@ mod tests {
         assert!(check_pattern("(").is_err());
         assert!(check_pattern(&"a".repeat(201)).is_err());
         assert!(check_pattern("sk-[a-z]+").is_ok());
+    }
+
+    #[test]
+    fn mentions_in_plain_text_are_quieted() {
+        assert_eq!(quiet_mentions("ask @pat and @other_bot, mail me@example.com, (@x)"), "ask @\u{2060}pat and @\u{2060}other_bot, mail me@example.com, (@\u{2060}x)");
+        assert_eq!(quiet_mentions("a @ b, @"), "a @ b, @");
+        assert_eq!(plain("✅ done: thanks @pat"), Body::Plain("✅ done: thanks @\u{2060}pat".into()));
     }
 
     #[test]

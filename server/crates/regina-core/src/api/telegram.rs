@@ -277,15 +277,18 @@ pub async fn link_test(ctx: &Ctx, p: &Value) -> RpcResult {
     let core = &ctx.core;
     let t = target(ctx, p)?;
     linked(ctx, &t.addr)?;
-    let (token, chat) = {
+    let (token, chat, enabled, redactor) = {
         let i = core.telegram.lock();
         let l = &i.saved.links[&t.addr];
-        (i.tokens.for_link(&t.addr, l).map(String::from), l.chat)
+        (i.tokens.for_link(&t.addr, l).map(String::from), l.chat, i.saved.enabled, i.redactor.clone())
     };
+    if !enabled {
+        return Err(RpcError::new("disabled", "the Telegram bridge is turned off in Settings > General > Telegram"));
+    }
     let token = token.ok_or_else(|| RpcError::new("needs_token", "no bot token for this tab").hint("set the tab's own, or the general one in Settings > General > Telegram"))?;
     let chat = chat.ok_or_else(|| RpcError::new("needs_chat", "no chat id for this tab"))?;
     let tab = tg::tab_name(core, &t.addr);
-    let line = format!("🔗 Regina: {tab} on {} is linked to this chat.", core.ident.name);
+    let line = text::quiet_mentions(&redactor.apply(&format!("🔗 Regina: {tab} on {} is linked to this chat.", core.ident.name)));
     let r = core
         .telegram
         .api()

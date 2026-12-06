@@ -150,6 +150,9 @@ fn a_mention_picks_one_bots_tab() {
     let w1 = World::one();
     assert_eq!(w1.decide(BOT_A, &msg(ME, "ask @pat about it")), vec![deliver("t1", "ask @pat about it")]);
     assert_eq!(w.decide(BOT_A, &msg(ME, "@a_claude_bot")), vec![Action::Ignore("only a mention")]);
+    // A command meant for another bot is for that bot, never typed here.
+    assert_eq!(w1.decide(BOT_A, &msg(ME, "/start@b_codex_bot")), vec![Action::Ignore("for another bot")]);
+    assert_eq!(w1.decide(BOT_A, &msg(ME, "/status@A_CLAUDE_BOT now")), vec![deliver("t1", "/status now")]);
 }
 
 #[test]
