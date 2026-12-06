@@ -82,8 +82,9 @@ inside the terminal it names is refused.
 ```
 
 `Stop` gives `last_assistant_message` (the summary, a finish), `Notification`
-gives `message` and `notification_type` (`permission_prompt` and
-`elicitation_dialog` are "waiting", as is a message asking for permission;
+gives `message` and `notification_type` (`permission_prompt`,
+`elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input` and
+`worker_permission_prompt` are "waiting", as is a message asking for permission;
 `idle_prompt`, "Claude is waiting for your input", is dropped: Claude Code
 sends it after about a minute without input even when nothing is asked, and
 the Stop hook already told the finish), `UserPromptSubmit` gives the
@@ -130,7 +131,7 @@ status words, turn counter and `activity` only.
 | status → `error` (OSC 7501) | yes, **error** | it failed |
 | status → blocked (OSC 7501) | yes, **waiting** | it needs permission or input: once per blocked spell |
 | hook `--event done` / Stop | yes, **done**, unless the terminal reports its status | then the status already said it; the hook only adds the words |
-| hook `--event waiting` / Notification (permission, elicitation) | yes, **waiting**, unless the status is blocked and that spell was told | same spell, one notification; without a blocked status (Codex's approval hook) each request is a new one |
+| hook `--event waiting` / Notification (permission, elicitation, an agent that needs input) | yes, **waiting**, unless the status is blocked and that spell was told | same spell, one notification; without a blocked status (Codex's approval hook) each request is a new one |
 | Notification `idle_prompt` ("Claude is waiting for your input") | no | Claude Code's idle reminder, sent after about a minute without input even when nothing is asked; the finish was already told |
 | hook `--event error` | yes, **error** | |
 | OSC 99 / 9 / 777 while the status is blocked | yes, **waiting** (same spell rule) | the program says why it waits |

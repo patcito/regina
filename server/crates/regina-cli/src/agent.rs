@@ -99,7 +99,12 @@ pub fn from_hook(v: &Value) -> Option<Value> {
             if kind == "idle_prompt" {
                 return None;
             }
-            let waiting = matches!(kind, "permission_prompt" | "elicitation_dialog") || lower.contains("permission");
+            // Claude Code's other questions are real too: an MCP server's link dialog, a
+            // background agent that needs input, a worker's permission (also network access).
+            let waiting = matches!(
+                kind,
+                "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" | "worker_permission_prompt"
+            ) || lower.contains("permission");
             if !waiting && lower.contains("waiting for your input") {
                 return None;
             }
@@ -238,6 +243,15 @@ mod tests {
         let elicit = json!({"hook_event_name": "Notification", "message": "Claude Code needs your input",
             "notification_type": "elicitation_dialog"});
         assert_eq!(from_hook(&elicit).unwrap()["event"], "waiting");
+        // Questions whose words do not say "permission": still waiting.
+        for (kind, msg) in [
+            ("elicitation_url_dialog", "An MCP server needs your input"),
+            ("agent_needs_input", "reviewer needs your input"),
+            ("worker_permission_prompt", "worker needs network access to example.com"),
+        ] {
+            let q = json!({"hook_event_name": "Notification", "message": msg, "notification_type": kind});
+            assert_eq!(from_hook(&q).unwrap()["event"], "waiting", "{kind}");
+        }
         let old_permission = json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash"});
         assert_eq!(from_hook(&old_permission).unwrap()["event"], "waiting");
         let info = json!({"hook_event_name": "Notification", "message": "Compacted", "notification_type": "other"});
