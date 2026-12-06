@@ -391,3 +391,60 @@ async fn w18_chunked_put() {
     assert!(path.starts_with(s.state_dir().join("files/t1").to_str().unwrap()));
     assert_eq!(std::fs::read(path).unwrap(), b"abcdef");
 }
+
+/// T7 and W7 (docs/agent-theme.md, layer A): a program that turned mode 2031 on hears
+/// `ESC[?997;1n` / `ESC[?997;2n` when the colours of the terminal's size owner change; a viewer that
+/// is not the owner changes nothing until it is active again (the most recently active viewer wins);
+/// OSC 11 and `CSI ?996n` are answered from the owner's colours.
+#[tokio::test(flavor = "multi_thread")]
+async fn w19_the_owners_colours_reach_the_program() {
+    let (s, f) = framed_server().await;
+    let r = f
+        .call("terminal.run", json!({"argv": ["sh", "-c", "printf '\\033[?2031h'; stty -icanon -echo; od -An -c"], "name": "scheme"}))
+        .await;
+    let t = r["address"].as_str().unwrap().to_string();
+    let (ch, _) = attach(&f, json!({"terminal": t, "cols": 80, "rows": 24})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.send(ch, FACTS, br##"{"fg":"#e0e0e0","bg":"#101010"}"##);
+    f.send(ch, FACTS, br##"{"fg":"#202020","bg":"#fafafa"}"##);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A newer viewer owns the terminal: its dark background is reported.
+    let g = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let (gch, _) = attach(&g, json!({"terminal": t, "cols": 80, "rows": 24})).await;
+    g.send(gch, FACTS, br##"{"bg":"#000000"}"##);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The first viewer is no longer the owner: its colours wait (no report), while the owner's still count.
+    f.send(ch, FACTS, br##"{"bg":"#ffffff"}"##);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    g.send(gch, FACTS, br##"{"bg":"#010101"}"##);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Typing makes it the owner again, and its light background applies.
+    f.send(ch, DATA, &[b'Z'; 16]);
+    let got = f.data_until(ch, b"Z   Z", T).await.unwrap_or_else(|g| panic!("od: {:?}", String::from_utf8_lossy(&g)));
+    let flat: String = String::from_utf8_lossy(&got).chars().filter(|c| !c.is_whitespace()).collect();
+    let reports: Vec<&str> = flat.match_indices("997;").map(|(i, _)| &flat[i + 4..i + 6]).collect();
+    assert_eq!(
+        reports,
+        ["1n", "2n", "1n", "1n", "2n"],
+        "dark, light, the newer viewer's dark twice, then the first viewer's light once it is active: {flat}"
+    );
+
+    // OSC 11 and the scheme query, asked after the owner said its colours.
+    let r = f
+        .call(
+            "terminal.run",
+            json!({"argv": ["sh", "-c", "stty -icanon -echo; head -c 1 >/dev/null; printf '\\033]11;?\\007\\033[?996n'; od -An -c"], "name": "ask"}),
+        )
+        .await;
+    let t = r["address"].as_str().unwrap().to_string();
+    let (ch, _) = attach(&f, json!({"terminal": t, "cols": 80, "rows": 24})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.send(ch, FACTS, br##"{"fg":"#202020","bg":"#fafafa"}"##);
+    f.send(ch, DATA, b"q");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.send(ch, DATA, &[b'Z'; 16]);
+    let got = f.data_until(ch, b"Z   Z", T).await.unwrap_or_else(|g| panic!("od: {:?}", String::from_utf8_lossy(&g)));
+    let flat: String = String::from_utf8_lossy(&got).chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(flat.contains("]11;rgb:fafa/fafa/fafa"), "OSC 11 answers the owner's background: {flat}");
+    assert!(flat.contains("[?997;2n"), "a light background is the light scheme: {flat}");
+}

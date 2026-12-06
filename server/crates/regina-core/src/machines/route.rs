@@ -6,7 +6,7 @@ use serde_json::Value;
 /// Methods routed by their `on` param (removed before forwarding).
 pub const ON_METHODS: &[&str] = &[
     "terminal.run", "machine.exec", "file.read", "file.write", "file.edit", "file.read_bytes", "file.write_bytes",
-    "doc.get", "doc.set", "server.whoami", "project.icon",
+    "doc.get", "doc.set", "server.whoami", "project.icon", "agent.theme",
 ];
 
 /// Keys whose string values are terminal addresses (M5).

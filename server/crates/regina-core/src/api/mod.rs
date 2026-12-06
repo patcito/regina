@@ -1,6 +1,7 @@
 //! The request/response API (COMPAT A): routing, permissions, dispatch.
 
 pub mod agent;
+pub mod agent_theme;
 pub mod files;
 pub mod project;
 pub mod server;
@@ -136,6 +137,7 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "terminal.put_abort" => files::put_abort(ctx, p).await,
         "machine.exec" => files::exec(ctx, p).await,
         "project.icon" => project::icon(ctx, p).await,
+        "agent.theme" => agent_theme::theme(ctx, p).await,
         "file.read" => files::read(ctx, p).await,
         "file.read_bytes" => files::read_bytes(ctx, p).await,
         "file.write" => files::write(ctx, p).await,
