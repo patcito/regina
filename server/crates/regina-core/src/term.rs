@@ -17,6 +17,10 @@ use tokio::sync::watch;
 
 /// Escape-stripped output kept for `terminal.wait --output`.
 const RECENT: usize = 64 * 1024;
+/// W7a: how long a VIEW change waits before the size follows it, so focus
+/// bouncing between windows (or a phone briefly woken) never reflows the program
+/// back and forth. Typing and detaching act at once.
+pub const VIEW_SETTLE: Duration = Duration::from_millis(200);
 
 /// `title` and `activity` events of one terminal are at most this often (a
 /// spinner in a title changes it ten times a second); the last value always
@@ -93,6 +97,11 @@ pub struct TermState {
     pub recent_base: u64,
     strip: Strip,
     pub ever_viewed: bool,
+    /// W7a: bumped by every VIEW change; a pending settle runs only if no newer one came.
+    pub settle_gen: u64,
+    /// W7a: the size-policy viewer whose display facts answer queries now
+    /// (connection, channel), so they are applied once per owner change.
+    pub display_owner: Option<(u64, u32)>,
     /// The size a terminal had before any viewer.
     pub base_size: (u16, u16),
     /// When the process behind the saved resume record was first seen gone,
@@ -142,6 +151,8 @@ impl Term {
                 recent_base: 0,
                 strip: Strip::default(),
                 ever_viewed: false,
+                settle_gen: 0,
+                display_owner: None,
                 base_size: size,
                 resume_gone: None,
                 resume_looked: None,
@@ -427,7 +438,17 @@ impl Term {
         if !automatic {
             st.human.last_key = Some(Instant::now());
             track_draft(&mut st.human, bytes);
-            self.claim_size(&mut st, v);
+            if v.size_policy {
+                // W7a: typing is use: one on screen is in front now, and the
+                // newest, at once (no debounce: a key is never a flap). A
+                // hidden viewer (a headless bridge) stays hidden.
+                if v.view_state() == frame::VIEW_VISIBLE {
+                    v.set_view_state(frame::VIEW_FOCUSED);
+                }
+                self.engage(&mut st, v);
+            } else {
+                self.claim_size(&mut st, v);
+            }
             // A person typed: the turn this starts (or the one running) is theirs, its finish is told.
             if crate::activity::typed(bytes) {
                 st.rec.touch();
@@ -456,7 +477,9 @@ impl Term {
         if v.observe {
             return;
         }
-        if on {
+        // W7a: a size-policy viewer's FOCUS is the program's focus event and
+        // scheduling only; where it is used is said by VIEW.
+        if on && !v.size_policy {
             self.claim_size(&mut st, v);
         }
         if st.rec.live() && st.screen.as_ref().is_some_and(|s| s.dec_mode(1004)) {
@@ -476,7 +499,56 @@ impl Term {
         }
         let mut st = self.lock();
         v.set_size(cols, rows);
-        self.claim_size(&mut st, v);
+        if !v.size_policy {
+            self.claim_size(&mut st, v);
+            return;
+        }
+        // W7a: a viewer's size is only remembered, unless it is the one in
+        // use: then the PTY follows it at once (a window drag, the phone's
+        // keyboard), as a local terminal would.
+        if self.owner(&st).is_some_and(|o| Arc::ptr_eq(&o, v)) {
+            self.resize_to(&mut st, cols, rows);
+        }
+    }
+
+    /// VIEW from a size-policy viewer (W7a): how it shows the terminal now.
+    /// Focused is use (it becomes the newest); the size follows after
+    /// [`VIEW_SETTLE`] without a newer VIEW, so focus bouncing between
+    /// windows never resizes the program back and forth.
+    pub fn view(self: &Arc<Self>, v: &Arc<Viewer>, state: u8) {
+        if !v.size_policy {
+            return;
+        }
+        let mut st = self.lock();
+        v.set_view_state(state);
+        if state == frame::VIEW_FOCUSED {
+            let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
+            v.set_active(next);
+        }
+        st.settle_gen += 1;
+        let gen_now = st.settle_gen;
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.settle_size(&mut st);
+            return;
+        }
+        drop(st);
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(VIEW_SETTLE).await;
+            let Some(t) = weak.upgrade() else { return };
+            let mut st = t.lock();
+            if st.settle_gen == gen_now && st.rec.live() {
+                t.settle_size(&mut st);
+            }
+        });
+    }
+
+    /// W7a: a size-policy viewer was used (typed, or attached focused): it is
+    /// the newest, and the size follows whoever owns it now.
+    fn engage(&self, st: &mut TermState, v: &Arc<Viewer>) {
+        let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
+        v.set_active(next);
+        self.settle_size(st);
     }
 
     /// FACTS from a viewer: used only from the size owner.
@@ -502,8 +574,18 @@ impl Term {
 
     // -------------------------------------------------------------- size
 
-    fn owner(&self, st: &TermState) -> Option<Arc<Viewer>> {
-        st.viewers.iter().filter(|v| !v.observe && v.active() > 0).max_by_key(|v| v.active()).cloned()
+    /// The viewer the size follows (W7, W7a): the most recently used one in
+    /// the highest tier ([`Viewer::size_tier`]): one in use now (a focused
+    /// size-policy viewer, or a legacy viewer once active) before one that is
+    /// only on screen. Hidden viewers, observers and viewers never used own
+    /// nothing. With only legacy viewers this is the last-active rule of W7.
+    pub fn owner(&self, st: &TermState) -> Option<Arc<Viewer>> {
+        st.viewers
+            .iter()
+            .map(|v| (v.size_tier(), v))
+            .filter(|(tier, _)| *tier > 0)
+            .max_by_key(|(tier, v)| (*tier, v.active()))
+            .map(|(_, v)| v.clone())
     }
 
     /// Makes `v` the last active viewer and applies its size.
@@ -516,6 +598,7 @@ impl Term {
         let next = core.as_ref().map(|c| c.next_activity()).unwrap_or(1);
         v.set_active(next);
         if !was_owner {
+            st.display_owner = Some((v.conn_id, v.channel));
             self.apply_display(st, v);
         }
         let (cols, rows) = v.size();
@@ -525,6 +608,12 @@ impl Term {
     /// Picks the size after viewers changed (W7).
     pub fn settle_size(&self, st: &mut TermState) {
         if let Some(o) = self.owner(st) {
+            let key = Some((o.conn_id, o.channel));
+            if o.size_policy && st.display_owner != key {
+                // Its colours answer the display queries from now on (T7).
+                st.display_owner = key;
+                self.apply_display(st, &o);
+            }
             let (c, r) = o.size();
             self.resize_to(st, c, r);
         } else if !st.viewers.iter().any(|v| !v.observe) && st.ever_viewed {
@@ -571,6 +660,9 @@ impl Term {
                 let paint = st.screen.as_ref().map(|s| s.paint(0, &extra)).unwrap_or_else(|| vec![0x18]);
                 v.push_resize_repaint(cols, rows, paint);
             }
+            // W7a: every size-policy viewer draws the PTY's grid, the one in
+            // use too (it never resizes its own screen ahead of the core).
+            v.tell_grid(cols, rows, || st.screen.as_ref().map(|s| s.paint(0, &extra)).unwrap_or_else(|| vec![0x18]));
         }
         let core = self.core();
         let (addr, data) = (self.addr.clone(), json!({"cols": cols, "rows": rows}));
@@ -592,7 +684,14 @@ impl Term {
     pub fn add_viewer(&self, st: &mut TermState, v: Arc<Viewer>, resumed: bool) {
         st.ever_viewed |= !v.observe;
         st.viewers.push(v.clone());
-        if !v.observe && !resumed {
+        if v.size_policy {
+            // W7a: attaching is not use. Only a viewer opened where the person
+            // is working (focused) takes the size, at once; a hidden or merely
+            // visible one draws the grid as it is.
+            if !resumed && v.view_state() == frame::VIEW_FOCUSED {
+                self.engage(st, &v);
+            }
+        } else if !v.observe && !resumed {
             self.claim_size(st, &v);
         }
     }

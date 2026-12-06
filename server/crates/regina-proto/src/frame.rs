@@ -29,6 +29,45 @@ pub const HISTORY: u8 = 11;
 pub const HISTORY_END: u8 = 12;
 pub const PING: u8 = 13;
 pub const PONG: u8 = 14;
+/// Viewer → server, `size_policy` attaches only (W7a): 1 byte, how the viewer
+/// shows the terminal now ([`VIEW_HIDDEN`], [`VIEW_VISIBLE`], [`VIEW_FOCUSED`]).
+pub const VIEW: u8 = 15;
+
+/// VIEW states. Hidden: not on any screen (app in the background, another
+/// terminal shown, a headless viewer); it never sets the size.
+pub const VIEW_HIDDEN: u8 = 0;
+/// On screen, not where the person is working (an unfocused pane or window).
+pub const VIEW_VISIBLE: u8 = 1;
+/// On screen in the focused window/app. Sent again on a press in the
+/// terminal: the person is using this viewer now.
+pub const VIEW_FOCUSED: u8 = 2;
+
+/// VIEW payload: one known state byte.
+pub fn parse_view(p: &[u8]) -> Option<u8> {
+    match p {
+        [s] if *s <= VIEW_FOCUSED => Some(*s),
+        _ => None,
+    }
+}
+
+/// A VIEW state's name on the wire (`terminal.attach` `view`).
+pub fn view_name(s: u8) -> &'static str {
+    match s {
+        VIEW_FOCUSED => "focused",
+        VIEW_VISIBLE => "visible",
+        _ => "hidden",
+    }
+}
+
+/// A `view` name back to its state (unknown: None).
+pub fn view_state(name: &str) -> Option<u8> {
+    match name {
+        "focused" => Some(VIEW_FOCUSED),
+        "visible" => Some(VIEW_VISIBLE),
+        "hidden" => Some(VIEW_HIDDEN),
+        _ => None,
+    }
+}
 
 /// PTY_STATE flag bits.
 pub const PTY_ECHO: u8 = 1;

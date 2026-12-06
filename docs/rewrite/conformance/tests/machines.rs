@@ -366,3 +366,39 @@ async fn m6_saved_forwards_come_back() {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(saved["forwards"], json!([]), "{saved}");
 }
+
+/// W7a across a hop (M3, M7): the relay negotiates `size_policy`, forwards VIEW
+/// and RESIZE, and the far core sizes the PTY for the viewer in use only.
+#[tokio::test(flavor = "multi_thread")]
+async fn m7a_viewer_size_policy_through_the_relay() {
+    const VIEW: u8 = 15;
+    let (s, mut p) = two_cores().await;
+    p.call("terminal.run", json!({"on": "loop", "argv": ["sh"], "name": "vs", "env": {"PS1": "$ "}})).await;
+    let attach = |cols: u16, rows: u16, view: &str| {
+        json!({"terminal": "loop/vs", "cols": cols, "rows": rows, "size_policy": true, "view": view})
+    };
+    let desk = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let a = desk.call("terminal.attach", attach(190, 48, "focused")).await;
+    assert_eq!(a["size_policy"], true, "confirmed for the whole path: {a}");
+    let d = a["channel"].as_u64().unwrap() as u32;
+    desk.data_until(d, b"$ ", T).await.expect("prompt through the relay");
+    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let b = phone.call("terminal.attach", attach(55, 40, "visible")).await;
+    let ph = b["channel"].as_u64().unwrap() as u32;
+    phone.send(ph, RESIZE, &resize(50, 30));
+    phone.send(ph, FOCUS, &[1]);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    desk.send(d, DATA, b"stty size\r");
+    desk.data_until(d, b"48 190", T).await.expect("a viewer that only looks leaves the size");
+    phone.send(ph, VIEW, &[2]);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    phone.send(ph, VIEW, &[0]);
+    // While the phone was in front the PTY was the phone's; it went to the
+    // background, and the desktop's size is back (the desktop typing also
+    // makes it the newest, so check after the settle).
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let got = desk.frame_where(T, |fr| fr.channel == d && fr.kind == RESIZE && fr.payload == resize(50, 30)).await;
+    assert!(got.is_some(), "the desktop was told the phone's grid through the relay");
+    desk.send(d, DATA, b"stty size\r");
+    desk.data_until(d, b"48 190", T).await.expect("back to the desktop's size");
+}
