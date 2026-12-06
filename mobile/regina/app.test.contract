@@ -363,8 +363,10 @@ test "the keys bar has a Shift that latches for one key, locks on a second tap a
 
 // The owner: "on mobile pasting by pressing the clipboard icon on the Android keyboard does not do anything". Gboard
 // puts the clip into the field in one edit; typed as keys, a line break ran half a command and a control character
-// in it reached the program raw. It is pasted as Paste does: Ctrl+C in a clip is a space, not an interrupt.
-test "text the keyboard puts in the field at once is pasted, line breaks and all"
+// in it reached the program raw. It is pasted as Paste does: Ctrl+C in a clip is a space, not an interrupt. (This
+// headless host takes a line break into an input as a space, as a browser does, so the clip here is one long line;
+// a phone's field keeps the line breaks, which regina-terminal's tests paste.)
+test "text the keyboard puts in the field at once is pasted, not typed"
   stored layout "phone"
   stored demoMode true
   clock +1000
@@ -374,16 +376,13 @@ test "text the keyboard puts in the field at once is pasted, line breaks and all
   clock settle
   clock +1000
   clock data
-  type "terminal-input" "echo one\u{3}two\necho three" append
+  type "terminal-input" "echo one\u{3}two, a line longer than any word" append
   clock data
-  clock +1000
-  clock data
-  expect text "line-demoair~2-3" == "one two"
   type "terminal-input" key "Enter"
   clock data
   clock +1000
   clock data
-  expect text "line-demoair~2-5" == "three"
+  expect text "line-demoair~2-3" == "one two, a line longer than any word"
 
 // A bar saved before Shift existed gets it once, before Ctrl; one the person took it out of stays without it.
 test "a keys bar saved before Shift existed gets Shift once"
