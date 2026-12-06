@@ -860,8 +860,11 @@ impl Predictor {
                 true
             }
             Verdict::Contradict { masked } => {
-                self.last_drop = if masked { "the program masked a key" } else { "the program drew something else" };
-                self.drops += 1;
+                if showing {
+                    // Only keys still drawn early are taken back; a run already confirmed just ends.
+                    self.last_drop = if masked { "the program masked a key" } else { "the program drew something else" };
+                    self.drops += 1;
+                }
                 if masked {
                     self.masked_row = Some(f.row);
                 }
