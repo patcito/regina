@@ -23,7 +23,7 @@ terminal at the size the program has, scaled to fit, and never changes it.
 | You work at the desktop | the desktop's window |
 | You open the terminal on the phone, the app in front | the phone's screen, after 200 ms (like a terminal on the phone) |
 | The phone's keyboard comes up or it rotates | follows the phone at once |
-| The phone goes to the background, locks, or you leave that terminal | back to the desktop's at once (after 200 ms) |
+| The phone goes to the background, locks, or opens another terminal | back to the desktop's (after 200 ms) |
 | You click, scroll or type at the desktop again, or its window gets the focus | the desktop's |
 | A screen only shows it (an unfocused window, a pane without focus) | unchanged |
 | A headless viewer (a bridge, a bot) | unchanged, always |
@@ -70,13 +70,21 @@ at its own size, and keeps the old rule. A headless viewer (a chat bridge, a
 bot, a recorder) attaches with `observe: true`, or with `size_policy: true`
 and `view: hidden`: either way it never changes the size, even when it types.
 The control socket's calls (`rgn send`, `rgn keys`, `rgn read`) attach no
-viewer and never did.
+viewer and never did; neither does the Telegram bridge, which types through
+the same agent delivery.
 
 ## Not covered
 
 - A canvas that goes away without being hidden (a desktop tab switched away
   from) keeps its last state until another terminal is used; on the desktop
-  that is "visible", which only matters when no screen is in front.
+  that is "visible", which only matters when no screen is in front. On the
+  phone, going back from a terminal to the list with the app still in front
+  says nothing either: the phone stays the screen in use for that terminal
+  until it opens another one or goes to the background, or until the desktop
+  is used (a click, a scroll, a key, its window getting the focus).
+- The phone's keyboard or a rotation changes the phone's canvas before the
+  core has resized: for one round trip the phone draws the old grid scaled
+  to the new area, then the program redraws at the new size.
 - macOS's host does not report the window's focus to canvases: there a click,
   a scroll or a key in the terminal says the desktop is in use again.
 - There is no pinch-zoom or pan of a fitted grid yet; the phone shows a
