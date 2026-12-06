@@ -164,7 +164,7 @@ for f in install.sh install.ps1; do
 done
 sh -n "${DIR}/install.sh" || die "install.sh does not parse"
 if command -v jq >/dev/null 2>&1; then
-  jq -e --arg v "$VERSION" '.version == $v and (.targets | length > 0)' "${DIR}/regina-core.json" >/dev/null \
+  jq -e --arg v "$VERSION" '.version == $v and (.targets | length > 0)' <"${DIR}/regina-core.json" >/dev/null \
     || die "regina-core.json is not the manifest it should be"
 fi
 

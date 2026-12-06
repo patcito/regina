@@ -34,7 +34,8 @@ REGINA_APP_EXE="$APP_EXE"
 REGINA_APP_VERSION="$VERSION"
 REGINA_CORE_EXE="$([ -n "$CORE" ] && win "$(cd "$(dirname "$CORE")" && pwd)/$(basename "$CORE")" || true)"
 REGINA_OUT_DIR="$(win "$OUT")"
-"$ISCC" /Q "$(win "${ROOT}/packaging/windows/regina-app.iss")"
+# Git Bash would rewrite /Q as a path; the script path is a Windows one already.
+MSYS2_ARG_CONV_EXCL='*' "$ISCC" /Q "$(win "${ROOT}/packaging/windows/regina-app.iss")"
 setup="${OUT}/regina-app-windows-x86_64-setup.exe"
 [ -f "$setup" ] || { echo "$0: ISCC wrote no $setup" >&2; exit 1; }
 echo "==> ${setup} ($(wc -c <"$setup" | tr -d ' ') bytes)${CORE:+, with regina-core.exe}"

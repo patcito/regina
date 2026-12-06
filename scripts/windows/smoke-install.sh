@@ -114,7 +114,7 @@ check "and the core it carries" test -f "$CORE_DIR/regina-core.exe" -a -f "$CORE
 # --- 4. open the installed app
 "$CORE_DIR/rgn.exe" server stop </dev/null >/dev/null 2>&1 || true
 "$CORE_DIR/rgn.exe" server status --json </dev/null >"$T/before.json" 2>/dev/null || true
-check "no core runs before the app opens" bash -c "! jq -e '.pid' '$T/before.json' >/dev/null 2>&1"
+check "no core runs before the app opens" bash -c "! jq -e '.pid' <'$T/before.json' >/dev/null 2>&1"
 echo "==> opening $app_exe"
 ps "
 \$env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + \$env:Path
@@ -135,10 +135,11 @@ check "the app is still running after it opened" grep -q 'exited=False' "$T/open
 check "and owns a window" grep -q 'window=True' "$T/open.log"
 for _ in $(seq 1 20); do
   "$CORE_DIR/rgn.exe" server status --json </dev/null >"$T/after.json" 2>/dev/null || true
-  jq -e '.pid' "$T/after.json" >/dev/null 2>&1 && break
+  jq -e '.pid' <"$T/after.json" >/dev/null 2>&1 && break
   sleep 1
 done
-check "the app found and started regina-core (server status never starts one on Windows)" jq -e '.pid' "$T/after.json"
+started_core() { jq -e '.pid' <"$T/after.json" >/dev/null 2>&1; }
+check "the app found and started regina-core (server status never starts one on Windows)" started_core
 
 if [ "$fails" -gt 0 ]; then
   echo "$fails check(s) failed" >&2

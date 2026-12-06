@@ -50,7 +50,8 @@ rgn() {
   out="$T/$n"
   "$RGN" "$@" </dev/null >"$out" 2>"$out.err"
 }
-jqt() { jq -e "$@" "$out" >/dev/null 2>&1; }
+# jq reads stdin: on Windows it is a native program that cannot open a /tmp path.
+jqt() { jq -e "$@" <"$out" >/dev/null 2>&1; }
 check() {
   local what=$1
   shift
@@ -81,7 +82,7 @@ check "rgn --version runs" grep -q '^rgn ' "$out"
 rgn ls --json || true
 check "rgn ls starts a core" jqt '.terminals == []'
 rgn server status --json || true
-core_pid="$(jq -r '.pid // empty' "$out")"
+core_pid="$(jq -r '.pid // empty' <"$out")"
 check "server status names the core's pid" test -n "$core_pid"
 
 if [ "$OS" = macos ]; then
@@ -108,7 +109,7 @@ rgn read keep --json || true
 check "typed input reaches it and its echo comes back" jqt '.text | contains("typed-in\n")'
 
 rgn server status --json || true
-holder_before="$(jq -r '.holders[0].instance // empty' "$out")"
+holder_before="$(jq -r '.holders[0].instance // empty' <"$out")"
 check "server status lists the holder" test -n "$holder_before"
 
 if [ "$OS" = windows ]; then
@@ -137,12 +138,12 @@ check "its screen came back" jqt '.text | contains("typed-in")'
 
 # A crash: the holder starts a new core after its grace (H1), which adopts.
 rgn server status --json || true
-core_pid="$(jq -r '.pid' "$out")"
+core_pid="$(jq -r '.pid' <"$out")"
 if [ "$OS" = windows ]; then taskkill /F /PID "$core_pid" >/dev/null 2>&1 || true; else kill -9 "$core_pid" 2>/dev/null || true; fi
 for _ in $(seq 1 60); do
   # Windows: server status never starts a core itself, so only the holder can.
   rgn server status --json || true
-  [ "$(jq -r '.pid // empty' "$out")" != "" ] && [ "$(jq -r '.pid' "$out")" != "$core_pid" ] && break
+  [ "$(jq -r '.pid // empty' <"$out")" != "" ] && [ "$(jq -r '.pid' <"$out")" != "$core_pid" ] && break
   sleep 1
 done
 check "a crashed core is replaced" jqt --arg p "$core_pid" '(.pid | tostring) != $p and .live >= 1'
@@ -174,7 +175,7 @@ if [ "$OS" != windows ]; then
     check "terminal.ports finds the listening socket" jqt --argjson p "$port" '[.ports[] | select(.port == $p and .proto == "tcp" and .address == "127.0.0.1")] | length == 1'
     if ! jqt --argjson p "$port" '[.ports[] | select(.port == $p)] | length == 1'; then
       rgn read port --json || true
-      echo "  the program says: $(jq -r '.text' "$out" | tail -n 3)"
+      echo "  the program says: $(jq -r '.text' <"$out" | tail -n 3)"
       echo "  lsof sees: $(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>&1 | tail -n 2)"
     fi
     rgn kill port --json || true
@@ -192,7 +193,7 @@ rgn server stop --json || true
 check "server stop" jqt '.stopped == true'
 if [ "$OS" = windows ]; then
   rgn server status --json || true
-  check "server status does not start a core on Windows (C4)" bash -c "! jq -e '.pid' '$out' >/dev/null 2>&1"
+  check "server status does not start a core on Windows (C4)" bash -c "! jq -e '.pid' <'$out' >/dev/null 2>&1"
 fi
 if [ "$OS" = macos ]; then
   # The finished job is unloaded by the next start, never left to pile up.
