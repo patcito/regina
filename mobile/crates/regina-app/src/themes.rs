@@ -275,6 +275,11 @@ pub fn all() -> Vec<TerminalTheme> {
     RAW.iter().map(build).chain(custom()).collect()
 }
 
+/// Whether a theme with `id` exists (built in, or a file of `themes/`).
+pub fn exists(id: &str) -> bool {
+    RAW.iter().any(|r| r.id == id) || custom().iter().any(|t| t.id == id)
+}
+
 /// The theme with `id`, or the default for an unknown one (a kept setting from
 /// a build that had a theme this one lacks).
 pub fn by_id(id: &str) -> TerminalTheme {

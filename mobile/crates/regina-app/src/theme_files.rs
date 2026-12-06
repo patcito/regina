@@ -81,6 +81,8 @@ pub fn install(home: &Path) -> Result<(), String> {
         let p = d.join(format!("{name}.json"));
         if !p.exists() {
             std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+            // A listing read in the last second (before the folder had this file) is read again.
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     Ok(())
