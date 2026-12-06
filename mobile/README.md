@@ -1027,7 +1027,7 @@ What the desktop adds (all of it also harmless on a phone):
     second time, as folder groups under the computer. `machine.list` gives each machine's core id (`id`); a terminal
     whose machine's id is the core id of another host the app is connected to (`AppCore::mirror_hosts`) is left out of
     the sidebar, the Agents panel, Go to..., the switcher, the waiting count and notifications, and is listed under
-    that host only. While that host is not connected the copy is listed again, so its terminals stay reachable. The
+    that host only. While that host is not connected, or does not list that terminal itself (its list not come yet), the copy is listed, so no terminal is listed nowhere. The
     machine list is asked in the background every 30 s for a host whose core lists such terminals (every 4 s while
     the Machines screen is open, as before); a core that sends no machine ids hides nothing. No wire change.
   - **A space's git** (0.1.27's `spaces` mod). Every space the sidebar shows (a folded machine's are not) is read with

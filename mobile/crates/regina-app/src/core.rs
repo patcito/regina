@@ -1825,15 +1825,22 @@ impl AppCore {
     }
 
     /// `host`'s workspaces as the lists show them: without the terminals that are copies of a
-    /// connected host's own ([`Self::mirror_hosts`]), which that host lists. A folder group or a
-    /// space left with none of its terminals goes too; one that had none to begin with stays.
+    /// connected host's own ([`Self::mirror_hosts`]), which that host lists. A copy `name/x` goes
+    /// only while that host lists `x` itself (M5: its `t7` is `name/t7` here): a host that is
+    /// connected but has not listed its terminals yet, or does not list that one, leaves the copy
+    /// in place, so no terminal is ever listed nowhere. A folder group or a space left with none of
+    /// its terminals goes too; one that had none to begin with stays.
     fn listed_workspaces(&self, host: &str) -> Vec<Workspace> {
         let mut all = self.backend().workspaces(host);
         let copies = self.mirror_hosts(host);
         if copies.is_empty() {
             return all;
         }
-        let copy = |id: &str| id.split_once('/').is_some_and(|(m, _)| copies.contains_key(m));
+        let own: BTreeMap<&str, BTreeSet<String>> = copies
+            .iter()
+            .map(|(m, h)| (m.as_str(), self.backend().workspaces(h).into_iter().flat_map(|w| w.terminals).map(|t| t.id).collect()))
+            .collect();
+        let copy = |id: &str| id.split_once('/').is_some_and(|(m, x)| own.get(m).is_some_and(|ids| ids.contains(x)));
         all.retain_mut(|w| {
             let had = w.terminals.len();
             w.terminals.retain(|t| !copy(&t.id));
@@ -3377,6 +3384,21 @@ mod tests {
         let keys = listed(&a);
         assert!(keys.contains(&"demoair~studio/1".to_string()), "reachable through MacBook Air's core: {keys:?}");
         assert!(!keys.iter().any(|k| k.starts_with("demostudio~")));
+    }
+
+    // A host that is connected but does not list the terminal (its list not come yet, a slow or partial one, or one it
+    // closed while the link still shows it): the copy is the only row of that terminal and stays.
+    #[test]
+    fn a_copy_stays_while_its_connected_host_does_not_list_that_terminal() {
+        let mut a = demo_app();
+        settle_machines(&mut a, 8_000.0);
+        assert!(!listed(&a).contains(&"demoair~studio/1".to_string()));
+        a.close_terminal("demostudio~1").unwrap();
+        assert!(!a.terminal_keys("demostudio").contains(&"demostudio~1".to_string()));
+        assert_eq!(a.mirror_hosts("demoair").len(), 1, "Studio is still connected");
+        let keys = listed(&a);
+        assert!(keys.contains(&"demoair~studio/1".to_string()), "listed nowhere else: {keys:?}");
+        assert!(a.subject("demoair~studio/1").is_some());
     }
 
     #[test]
