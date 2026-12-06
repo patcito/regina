@@ -1086,6 +1086,49 @@ test "with the keyboard on a space row, Backspace and Enter reach the terminal l
   expect state termKey == "demoair~2"
   expect focused "terminal-input"
 
+// Pat's report: in a Regina terminal running Claude Code, Tab did not accept the prompt suggestion. With the
+// keyboard on a sidebar row (a click leaves it there) Tab moved it to the next row; the terminal's field already
+// sent Tab. Both now go to the program and the keyboard stays on (or returns to) the terminal.
+test "Tab and Shift+Tab go to the terminal, from its field and from a sidebar row"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect focused "terminal-input"
+  type "terminal-input" key "a"
+  type "terminal-input" key "b"
+  clock data
+  clock +1000
+  clock data
+  type "terminal-input" key "Tab"
+  clock settle
+  expect focused "terminal-input"
+  type "terminal-input" key "Shift+Tab"
+  clock settle
+  expect focused "terminal-input"
+  type "space-demoair~marketing-site" key "Tab"
+  clock settle
+  expect focused "terminal-input"
+  expect state termKey == "demoair~2"
+  type "space-demoair~marketing-site" key "Shift+Tab"
+  clock settle
+  expect focused "terminal-input"
+  type "terminal-input" key "c"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-2" == "~/code/marketing ❯ abc"
+
 // Spaces and tabs: the host's regina-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"

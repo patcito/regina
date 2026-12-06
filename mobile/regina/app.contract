@@ -1505,6 +1505,18 @@ component Regina
         focus("term-input")
       focusTick = focusTick + 1
       send termSent = terminalKey(termKey, e.code, k, e.shiftKey, e.ctrlKey, e.altKey and optionAsAlt, e.metaKey)
+    else if (typeToFocus or canvasKeys) and k == "Tab" and not e.ctrlKey and not e.altKey and not e.metaKey and not e.isComposing
+      // Tab and Shift+Tab are the terminal's (Claude Code accepts a suggestion with Tab, a shell completes):
+      // Exact's default moves the focus to the next stop, and a canvas never hears Tab at all. With the keyboard
+      // on a sidebar row, a tab or the canvas, Tab went to the next sidebar row instead of the program. The
+      // terminal's own field sends it as a key already (fieldKey). Keyboard focus traversal stays where a
+      // terminal is not open (Settings, dialogs, the home list), and Ctrl+Tab stays the tab switch.
+      preventDefault()
+      stopPropagation()
+      if term.connected
+        focus("term-input")
+      focusTick = focusTick + 1
+      send termSent = terminalKey(termKey, e.code, k, e.shiftKey, false, false, false)
   action runCommand(name: string, arg: string)
     if name == "app.palette"
       if onPalette
