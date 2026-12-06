@@ -159,6 +159,7 @@ named key, D7). MUST.
 | `deferred_history` | READY/HISTORY/HISTORY_END (W10) |
 | `terminal_complete` | `terminal.complete` (apps never call it without the feature) |
 | `forward_loopback_host` | `forward.add` / `tunnel.open` accept `host` |
+| `project_icon` | `project.icon` (added after 0.1.41; apps never call it without the feature) |
 
 - On a **direct QUIC** connection whose framed hello has no `core` and offers
   `ordered_key_datagrams` (without `stream_input_only`) the reply's `features`
@@ -187,9 +188,16 @@ Added in 0.1.41, additive (older clients never call it): `terminal.notify`,
 an agent's hook saying what its program does, finished or waits for (the
 record's `activity`, T8; `rgn agent notify`, `docs/agent-notify.md`).
 
+Added after 0.1.41, additive (feature `project_icon`; the apps never call it
+on a core that does not list it, and a client that does not know the feature
+ignores it: the ALPN `regina/1`, the hello and every other method are
+unchanged): `project.icon`, the icon of the project a folder is in, for the
+desktop sidebar (A5).
+
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
-(`regina-app`, also with `on`), `terminal.attach`, `terminal.run`,
+(`regina-app`, also with `on`), `project.icon` (also with `on`, only when the
+core lists `project_icon`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
 `machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from
@@ -317,6 +325,22 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   Relative paths without `cwd` from another machine resolve against `$HOME`.
   MUST [T: a13, c10].
 - **doc.get / doc.set**: see W/E docs section (E3). MUST [T: a7].
+- **project.icon** `{cwd, on?}` → `{root, icon}` (feature `project_icon`).
+  `cwd` is absolute or `~/...`. `root` is the project's folder: the nearest
+  folder up from `cwd` with a project marker (`.git`, `.hg`, `.svn`,
+  `package.json`, lock files, `pyproject.toml`, `Cargo.toml`, `go.mod`,
+  `composer.json`, `mix.exs`, `deno.json(c)`), else the nearest that looks like
+  it holds icons, else `cwd`; never the home folder, a folder above it, `/` or
+  a system top folder (then `root` and `icon` are null). `icon` is null or
+  `{mime, data (base64), name, bytes}`: the best-ranked favicon or logo under
+  the root (prettymux's heuristic, see `server/crates/regina-core/src/project_icon.rs`),
+  `image/png`, `image/webp` or `image/svg+xml`, at most 64 KiB raw; an `.ico`
+  is sent as its best PNG entry, or its bitmap entry decoded and scaled to at
+  most 64 px as PNG. Only regular files inside the root are read (no link
+  out, no FIFO), at most 1 MiB each; the walk stops after 3 s or 20 000
+  entries; an SVG with scripts, event handlers, entities, foreign objects or
+  references outside itself is skipped. Two searches at a time; an answer is
+  kept 2 min per folder. Not callable with a read-only key. SHOULD [T: a16].
 - **server.status** → `{core, version, pid, uptime_ms, live, finished, holder,
   holders[{current, instance, pid, terminals}], installed_by,
   keeps_running_after_logout, logout_linger_user, quic_addr?,
@@ -1134,7 +1158,8 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
 ### M5. Routing and addresses
 
 - Methods with `on` (`terminal.run`, `machine.exec`, `file.read`, `file.write`,
-  `file.edit`, `file.read_bytes`, `file.write_bytes`, `doc.get`, `doc.set`)
+  `file.edit`, `file.read_bytes`, `file.write_bytes`, `doc.get`, `doc.set`,
+  `project.icon`)
   route by `on` (removed before forwarding). Terminal methods route by the
   prefix before the first `/` of `terminal`: this core's id or name → local; a
   machine's name or id → that machine (the rest is forwarded, so `b/c/t1`

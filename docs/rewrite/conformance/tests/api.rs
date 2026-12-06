@@ -375,6 +375,41 @@ async fn a15_complete_lists_for_a_shell_in_the_foreground() {
     assert_eq!(e["error"]["data"]["kind"], "unavailable", "only while a shell is in the foreground");
 }
 
+/// project.icon (additive, feature `project_icon`): the project's root and its icon, found where the
+/// files are. The home folder is nobody's project, an unsafe SVG is passed over, and a link out of the
+/// project is never followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a16_project_icon_from_the_folder() {
+    let (s, mut p) = plain().await;
+    let h = p.call("hello", hello_params()).await;
+    assert!(h["features"].as_array().unwrap().iter().any(|f| f == "project_icon"), "{h}");
+    let proj = s.work().join("proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::create_dir_all(proj.join("src/deep")).unwrap();
+    std::fs::create_dir_all(proj.join("public")).unwrap();
+    std::fs::write(proj.join("favicon.svg"), "<svg onload=\"x()\"/>").unwrap();
+    std::fs::write(proj.join("public/logo.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>").unwrap();
+    let outside = s.work().join("outside.svg");
+    std::fs::write(&outside, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+    std::os::unix::fs::symlink(&outside, proj.join("favicon.png")).unwrap();
+    let r = p.call("project.icon", json!({"cwd": proj.join("src/deep")})).await;
+    golden::check("api.project_icon", &r);
+    assert_eq!(r["root"], json!(std::fs::canonicalize(&proj).unwrap()));
+    assert_eq!(r["icon"]["mime"], "image/svg+xml");
+    assert_eq!(r["icon"]["name"], "logo.svg");
+    let svg = std::fs::read(proj.join("public/logo.svg")).unwrap();
+    assert_eq!(r["icon"]["bytes"], svg.len());
+    // The file's bytes as they are, base64.
+    assert_eq!(r["icon"]["data"], "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4IDgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiLz48L3N2Zz4=");
+    // The home folder (and `~`) is nobody's project; a missing folder has no root.
+    let home = p.call("project.icon", json!({"cwd": "~"})).await;
+    assert_eq!(home, json!({"root": null, "icon": null}));
+    let gone = p.call("project.icon", json!({"cwd": s.work().join("nope")})).await;
+    assert_eq!(gone["root"], Value::Null);
+    let bad = p.call_raw("project.icon", json!({"cwd": "relative/dir"})).await;
+    assert_eq!(bad["error"]["data"]["kind"], "invalid_params");
+}
+
 /// T8 activity (0.1.41, additive): what a program says it does, finished or waits
 /// for, from structured signals only (titles, OSC 777 / 99 / 9, OSC 9;4), and from
 /// an agent's hook through `terminal.notify`. A spinner in the title is paced.

@@ -33,6 +33,7 @@ pub const FEATURES: &[&str] = &[
     "deferred_history",
     "terminal_complete",
     "forward_loopback_host",
+    "project_icon",
 ];
 
 /// The OpenRPC document `rpc.discover` serves (the API baseline of 0.1.39,
@@ -73,13 +74,23 @@ mod tests {
     #[test]
     fn openrpc_lists_the_51_methods_and_the_added_ones() {
         let m = super::methods();
-        // 0.1.39's 51, server.import_previous (0.1.40) and terminal.notify (0.1.41).
-        assert_eq!(m.len(), 53);
+        // 0.1.39's 51, server.import_previous (0.1.40), terminal.notify (0.1.41) and project.icon.
+        assert_eq!(m.len(), 54);
         assert!(m.contains(&"server.import_previous".to_string()));
         assert!(m.contains(&"terminal.notify".to_string()));
+        assert!(m.contains(&"project.icon".to_string()));
         assert_eq!(m[0], "hello");
         assert!(m.contains(&"rpc.discover".to_string()));
         assert_eq!(super::openrpc()["info"]["version"], super::VERSION);
+    }
+
+    /// project.icon is announced by the `project_icon` feature, added after every 0.1.39 one: a
+    /// client gates on the name, and one that does not know it ignores it.
+    #[test]
+    fn project_icon_is_a_feature_added_at_the_end() {
+        let f = super::FEATURES;
+        assert_eq!(f.last(), Some(&"project_icon"));
+        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 2));
     }
 
     /// Every parser of client- or peer-supplied bytes, fed noise (raw bytes,

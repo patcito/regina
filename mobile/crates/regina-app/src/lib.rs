@@ -30,6 +30,7 @@ pub mod model;
 pub mod notify;
 pub mod pairing;
 pub mod programs;
+pub mod project_icons;
 pub mod git;
 pub mod exec;
 pub mod real;
