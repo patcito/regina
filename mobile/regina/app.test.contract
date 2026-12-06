@@ -3807,3 +3807,61 @@ test "Settings > Themes has a filter, which narrows the list the theme picker sh
   clock settle
   tap "theme-paper"
   expect state themeId == "paper"
+
+// The whole app follows the theme of Settings > Themes (regina-app's chrome.rs): a light theme makes it light, a
+// dark one dark, in the theme's own colours; a tab's, space's or host's theme changes that terminal only.
+test "a light theme makes the whole app light and a dark one dark, in the theme's own colours"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state ui.scheme == "dark"
+  expect state ui.bg == "#101114"
+  expect state ui.fg == "#e4e4e8"
+  tap "open-settings"
+  clock settle
+  tap "settings-themes"
+  clock settle
+  tap "theme-paper"
+  clock settle
+  clock data
+  expect state ui.scheme == "light"
+  expect state ui.bg == "#ffffff"
+  expect state ui.fg == "#25272c"
+  tap "theme-nord"
+  clock settle
+  clock data
+  expect state ui.scheme == "dark"
+  expect state ui.bg == "#2e3440"
+  expect state ui.fg == "#d8dee9"
+  expect state ui.accent == "#81a1c1"
+  // The light/dark pair's theme is the app's too.
+  type "set-theme-light" "solarized-light"
+  type "set-theme-dark" "solarized-light"
+  clock settle
+  clock data
+  expect state ui.scheme == "light"
+  expect state ui.bg == "#fdf6e3"
+
+test "a tab's own theme changes its terminal, not the app's colours"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-tab"
+  clock settle
+  tap "pick-theme-paper"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#ffffff"
+  expect state ui.scheme == "dark"
+  expect state ui.bg == "#101114"

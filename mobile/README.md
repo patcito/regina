@@ -1113,6 +1113,28 @@ What the desktop adds (all of it also harmless on a phone):
   key). On the phone the Host Settings select works; the tab and space menu items and the picker dialog are
   desktop only (the phone has no right-click, and the picker is a dialog with a field). The app's own colours
   stay those of the app's theme: a scope changes its terminals' colours only.
+- **The whole app in the theme's colours** (desktop and phone). The theme of Settings > Themes (the light/dark
+  pair's when one is set) colours the app, not only its terminals: a light theme makes the app light and a dark
+  one dark (Exact's `setScheme`, so the platform's own controls, menus and sheets follow, and the root's
+  `color-scheme`), and its grounds, text, lines and accent are made from the theme's background, foreground and
+  palette (`regina-app`'s `chrome.rs`, the data crate's pure source `appColors`): `bg` the theme's background,
+  `raised` (dialogs, menus, the Go to... card) and `fill` (hovered and pressed controls, chips) small mixes of the
+  foreground into it, `fg` the foreground, `muted` and `faint` mixes of foreground and background, `border`,
+  `selected` (a mix with the accent), `accent` the theme's blue (else its next bright hue that stands out) as the
+  root's `accent-color`, `onAccent` and `danger`. Each text colour is checked against both grounds with WCAG 2's
+  contrast ratio: `fg` and `muted` at 4.5:1, `faint`, `accent` and `danger` at 3:1; a mix that falls short moves
+  toward the foreground, and a foreground that falls short toward black or white (a unit test runs every
+  built-in theme and the shipped theme files through it). Exact's theme tokens (`app.forma`, a root `theme`
+  block) are fixed when the app is built, so the colours reach the view as Exact's own sample apps theme at run
+  time: one value (`ui`) the root `provide`s and the components `inject`, written where the view used to name a
+  platform role (`-exact-label` is `ui.fg`, `-exact-secondary-label` `ui.muted`, `-exact-tertiary-label`
+  `ui.faint`, `-exact-tertiary-fill` `ui.fill`, `-exact-separator` `ui.border`, the backgrounds `ui.bg` and
+  `ui.raised`, `-exact-system-red` `ui.danger`). Not themed: a grouped list's cards (Settings' sections, whose
+  card colour Exact fixes at build time) and the platform's own controls, which take the scheme and the accent
+  only. A tab's, space's or host's theme changes its terminal's colours and leaves the app's: the terminal
+  route's ground, a pane's and a floating window's (their title bars, the find bar, the phone's header) are `ui.bg`, and
+  only the canvases draw in the scope's theme. Appearance (Light, Dark, Auto) picks which theme of a light/dark pair
+  is the app's; it never sets the scheme itself, which is always the app theme's.
 - **Opening a terminal is a view swap** (0.1.27 kept every tab's terminals attached; `regina/data/src/lib.rs`
   `warm_terminals`). The desktop attaches the terminals of every connected host before they are opened, a few
   per request, the most recently active first, at most 24 (about 2 MB each with 1000 lines of history), each at

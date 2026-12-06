@@ -343,7 +343,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 329 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store" 0 "test result: ok. 333 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 22 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -444,6 +444,16 @@ if group contract; then
     # kept canvas left a terminal opened after launch a blank preview whose keys went nowhere).
     expect "the terminal canvas is made again for each terminal" 0 "TerminalCanvas" -- bash -c \
       "grep -A1 -E '^ *for k in \[termKey\] key=k$' '$ROOT/mobile/regina/app.contract' | grep -E 'TerminalCanvas\(terminalKey=k,' && ! grep -qE 'TerminalCanvas\(terminalKey=termKey' '$ROOT/mobile/regina/app.contract'"
+    # The app's scheme is the app theme's (ui.scheme, the followScheme task) and nothing else sets it: Appearance used
+    # to set the scheme too, so a light theme under Appearance Dark drew dark native controls on a light app.
+    expect "the scheme is only ever the app theme's (setScheme(ui.scheme))" 0 "^ok$" -- bash -c \
+      "grep -oE 'setScheme\\([^)]*\\)' '$ROOT/mobile/regina/app.contract' | sort -u | tr -d '\\n' | grep -qx 'setScheme(ui.scheme)' && echo ok"
+    # The chrome around and over a terminal (the route's ground, a pane's and a float's, their title bars, the find bar,
+    # the phone's header) is drawn in the app's colours (ui), so it never takes the ground of a tab's, space's or
+    # host's theme: that ground under ui.fg text was unreadable when the scope's theme and the app's differed in
+    # lightness. Only the canvases draw the terminal's own background.
+    expect "no chrome is grounded in a scoped terminal theme (background-color=term.background)" 0 "^0$" -- bash -c \
+      "grep -c 'background-color=term.background' '$ROOT/mobile/regina/app.contract'; true"
     # Every dialog an action opens with showModal is presented by Android's
     # painted host only when it is an alert-shaped alertdialog (or a dialog
     # whose author painted its surface); a plain dialog is refused in the
@@ -526,7 +536,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^110 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^112 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
