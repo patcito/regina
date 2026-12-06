@@ -181,6 +181,8 @@ pub struct PipeStream {
     h: Arc<OwnedHandle>,
     /// Read timeout in ms, 0 for none.
     timeout_ms: Arc<AtomicU64>,
+    /// Write timeout in ms, 0 for none.
+    write_timeout_ms: Arc<AtomicU64>,
 }
 
 struct Event(HANDLE);
@@ -202,7 +204,7 @@ fn eof(code: u32) -> bool {
 
 impl PipeStream {
     pub fn from_handle(h: OwnedHandle) -> PipeStream {
-        PipeStream { h: Arc::new(h), timeout_ms: Arc::new(AtomicU64::new(0)) }
+        PipeStream { h: Arc::new(h), timeout_ms: Arc::new(AtomicU64::new(0)), write_timeout_ms: Arc::new(AtomicU64::new(0)) }
     }
 
     pub fn handle(&self) -> RawHandle {
@@ -211,12 +213,23 @@ impl PipeStream {
 
     /// Another handle on the same connection, with its own read timeout.
     pub fn try_clone(&self) -> io::Result<PipeStream> {
-        Ok(PipeStream { h: self.h.clone(), timeout_ms: Arc::new(AtomicU64::new(self.timeout_ms.load(Ordering::Relaxed))) })
+        Ok(PipeStream {
+            h: self.h.clone(),
+            timeout_ms: Arc::new(AtomicU64::new(self.timeout_ms.load(Ordering::Relaxed))),
+            write_timeout_ms: Arc::new(AtomicU64::new(self.write_timeout_ms.load(Ordering::Relaxed))),
+        })
     }
 
     /// Reads give up with `TimedOut` after this long (None: wait for ever).
     pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         self.timeout_ms.store(t.map(|t| (t.as_millis() as u64).max(1)).unwrap_or(0), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Writes give up with `TimedOut` after this long (None: wait for ever),
+    /// as a Unix socket's SO_SNDTIMEO does when the reader stops reading.
+    pub fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        self.write_timeout_ms.store(t.map(|t| (t.as_millis() as u64).max(1)).unwrap_or(0), Ordering::Relaxed);
         Ok(())
     }
 
@@ -239,9 +252,10 @@ impl PipeStream {
                 return if !write && eof(e) { Ok(0) } else { Err(io::Error::from_raw_os_error(e as i32)) };
             }
         }
-        let timeout = self.timeout_ms.load(Ordering::Relaxed);
-        if !write && timeout > 0 && unsafe { WaitForSingleObject(event.0, timeout.min(u32::MAX as u64 - 1) as u32) } != WAIT_OBJECT_0 {
-            // Cancelled before anything arrived consumes nothing.
+        let timeout = if write { &self.write_timeout_ms } else { &self.timeout_ms }.load(Ordering::Relaxed);
+        if timeout > 0 && unsafe { WaitForSingleObject(event.0, timeout.min(u32::MAX as u64 - 1) as u32) } != WAIT_OBJECT_0 {
+            // Cancelled before anything moved consumes nothing; a partial
+            // transfer reports what moved.
             unsafe { CancelIoEx(h, &ov) };
             let mut n = 0u32;
             if unsafe { GetOverlappedResult(h, &ov, &mut n, 1) } != 0 {
@@ -250,7 +264,7 @@ impl PipeStream {
             let e = unsafe { GetLastError() };
             return if e == ERROR_OPERATION_ABORTED {
                 Err(io::Error::from(io::ErrorKind::TimedOut))
-            } else if eof(e) {
+            } else if !write && eof(e) {
                 Ok(0)
             } else {
                 Err(io::Error::from_raw_os_error(e as i32))
