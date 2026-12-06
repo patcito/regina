@@ -43,7 +43,7 @@ cp "$CORE_TAR" "$APP_ZIP" "$rel/"
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 URL="http://127.0.0.1:${port}"
 "${ROOT}/scripts/release-installers.sh" "$TAG" "$rel" --releases-url "$URL"
-(cd "$rel" && shasum -a 256 ./*.tar.gz ./*.zip install.sh install.ps1 regina-core.json | sed 's# \./# #' >SHA256SUMS.txt)
+(cd "$rel" && shasum -a 256 -- *.tar.gz *.zip install.sh install.ps1 regina-core.json >SHA256SUMS.txt)
 python3 -m http.server --bind 127.0.0.1 --directory "$T/srv" "$port" >"$T/http.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 50); do curl -fsS "$URL/download/$TAG/SHA256SUMS.txt" >/dev/null 2>&1 && break; sleep 0.1; done

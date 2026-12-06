@@ -64,7 +64,10 @@ cp "$CORE_ZIP" "$CORE_SETUP" "$APP_ZIP" "$APP_SETUP" "$rel/"
 port="$("$PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 URL="http://127.0.0.1:${port}"
 "${ROOT}/scripts/release-installers.sh" "$TAG" "$rel" --releases-url "$URL"
-(cd "$rel" && sha256sum ./*.zip ./*.exe install.sh install.ps1 regina-core.json | sed 's# \./# #' >SHA256SUMS.txt)
+# Plain names: Git Bash's sha256sum marks binary mode with "*", which the
+# installers accept, as GitHub's SHA256SUMS.txt from release.yml has none.
+(cd "$rel" && sha256sum -- *.zip *.exe install.sh install.ps1 regina-core.json >SHA256SUMS.txt)
+cat "$rel/SHA256SUMS.txt"
 "$PY" -m http.server --bind 127.0.0.1 --directory "$(cygpath -w "$T/srv")" "$port" >"$T/http.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 50); do curl -fsS "$URL/download/$TAG/SHA256SUMS.txt" >/dev/null 2>&1 && break; sleep 0.2; done
