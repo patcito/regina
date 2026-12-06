@@ -1131,7 +1131,10 @@ What the desktop adds (all of it also harmless on a phone):
   `ui.faint`, `-exact-tertiary-fill` `ui.fill`, `-exact-separator` `ui.border`, the backgrounds `ui.bg` and
   `ui.raised`, `-exact-system-red` `ui.danger`). Not themed: a grouped list's cards (Settings' sections, whose
   card colour Exact fixes at build time) and the platform's own controls, which take the scheme and the accent
-  only. A tab's, space's or host's theme changes its terminal's colours and leaves the app's.
+  only. A tab's, space's or host's theme changes its terminal's colours and leaves the app's: the terminal
+  route's ground, a pane's and a floating window's (their title bars, the find bar, the phone's header) are `ui.bg`, and
+  only the canvases draw in the scope's theme. Appearance (Light, Dark, Auto) picks which theme of a light/dark pair
+  is the app's; it never sets the scheme itself, which is always the app theme's.
 - **Opening a terminal is a view swap** (0.1.27 kept every tab's terminals attached; `regina/data/src/lib.rs`
   `warm_terminals`). The desktop attaches the terminals of every connected host before they are opened, a few
   per request, the most recently active first, at most 24 (about 2 MB each with 1000 lines of history), each at

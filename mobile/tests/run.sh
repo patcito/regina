@@ -444,6 +444,16 @@ if group contract; then
     # kept canvas left a terminal opened after launch a blank preview whose keys went nowhere).
     expect "the terminal canvas is made again for each terminal" 0 "TerminalCanvas" -- bash -c \
       "grep -A1 -E '^ *for k in \[termKey\] key=k$' '$ROOT/mobile/regina/app.contract' | grep -E 'TerminalCanvas\(terminalKey=k,' && ! grep -qE 'TerminalCanvas\(terminalKey=termKey' '$ROOT/mobile/regina/app.contract'"
+    # The app's scheme is the app theme's (ui.scheme, the followScheme task) and nothing else sets it: Appearance used
+    # to set the scheme too, so a light theme under Appearance Dark drew dark native controls on a light app.
+    expect "the scheme is only ever the app theme's (setScheme(ui.scheme))" 0 "^ok$" -- bash -c \
+      "grep -oE 'setScheme\\([^)]*\\)' '$ROOT/mobile/regina/app.contract' | sort -u | tr -d '\\n' | grep -qx 'setScheme(ui.scheme)' && echo ok"
+    # The chrome around and over a terminal (the route's ground, a pane's and a float's, their title bars, the find bar,
+    # the phone's header) is drawn in the app's colours (ui), so it never takes the ground of a tab's, space's or
+    # host's theme: that ground under ui.fg text was unreadable when the scope's theme and the app's differed in
+    # lightness. Only the canvases draw the terminal's own background.
+    expect "no chrome is grounded in a scoped terminal theme (background-color=term.background)" 0 "^0$" -- bash -c \
+      "grep -c 'background-color=term.background' '$ROOT/mobile/regina/app.contract'; true"
     # Every dialog an action opens with showModal is presented by Android's
     # painted host only when it is an alert-shaped alertdialog (or a dialog
     # whose author painted its surface); a plain dialog is refused in the
