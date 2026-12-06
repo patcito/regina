@@ -378,28 +378,56 @@ fn app_hosts_file() -> Option<PathBuf> {
     Some(base.join("exact").join(APP_ID).join("data").join("hosts.json"))
 }
 
+/// Whether `a` and `b` name the same socket: the same path, or the same file
+/// name in the same folder once the folders' symlinks are resolved (the socket
+/// itself may not exist: this session's core is stopped during an import).
+fn same_socket(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let dir = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).and_then(|d| std::fs::canonicalize(d).ok());
+    a.file_name().is_some() && a.file_name() == b.file_name() && dir(a).is_some_and(|d| dir(b) == Some(d))
+}
+
+/// Whether a core answers at `socket`. Only a socket that is gone or that
+/// nothing listens on counts as not answering: any other failure (a folder
+/// that cannot be searched, a busy core) may still be a live core.
+fn core_answers(socket: &Path) -> bool {
+    match Client::connect(socket) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused),
+    }
+}
+
 /// Whether one of the app's hosts is the previous core on this computer, at
 /// its old socket: a host with a socket and nothing else (no address, no ssh
-/// route), whose socket is the one the previous core wrote in its `core.lock`
-/// or lies in the previous product's runtime folder (`<prefix>-core/`), is not
-/// this session's own socket, and has no core answering on it. Every other
-/// host, a remote one or this computer's current core, never matches.
+/// route, no candidates), whose socket is the one the previous core wrote in
+/// its `core.lock` or is this session's socket name in the previous product's
+/// runtime folder beside this session's (`<run dir>/<prefix>-core/<session>.sock`),
+/// is not this session's own socket, and has no core answering on it. Every
+/// other host, a remote one, another session's, or this computer's current
+/// core, never matches.
 fn is_stale_local_host(host: &Value, own_socket: &Path, found: &Found, answers: &dyn Fn(&Path) -> bool) -> bool {
     let socket = host["local_socket"].as_str().map(str::trim).unwrap_or_default();
     if socket.is_empty() {
         return false;
     }
-    let reaches_elsewhere = ["address", "tcp_address", "ssh_target"].iter().any(|k| host[*k].as_str().is_some_and(|v| !v.trim().is_empty()));
+    let reaches_elsewhere = ["address", "tcp_address", "ssh_target"].iter().any(|k| host[*k].as_str().is_some_and(|v| !v.trim().is_empty()))
+        || ["quic_candidates", "tcp_candidates"].iter().any(|k| host[*k].as_array().is_some_and(|v| !v.is_empty()));
     if reaches_elsewhere {
         return false;
     }
     let socket = Path::new(socket);
-    if socket == own_socket || std::fs::canonicalize(socket).ok().is_some_and(|c| std::fs::canonicalize(own_socket).ok() == Some(c)) {
+    if !socket.is_absolute() || same_socket(socket, own_socket) {
         return false;
     }
     let old_socket = found.socket.as_deref() == Some(socket);
-    let old_folder = found.prefix.as_deref().is_some_and(|prefix| {
-        socket.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some(format!("{prefix}-core").as_str())
+    let session = found.dir.file_name().and_then(|n| n.to_str());
+    let old_folder = found.prefix.as_deref().zip(session).is_some_and(|(prefix, session)| {
+        let folder = socket.parent();
+        socket.file_name().and_then(|n| n.to_str()) == Some(format!("{session}.sock").as_str())
+            && folder.and_then(Path::file_name).and_then(|n| n.to_str()) == Some(format!("{prefix}-core").as_str())
+            && folder.and_then(Path::parent).is_some_and(|run| Some(run) == own_socket.parent().and_then(Path::parent))
     });
     (old_socket || old_folder) && !answers(socket)
 }
@@ -440,8 +468,7 @@ fn drop_stale_app_hosts(paths: &Paths, found: &Found, r: &mut Report) {
             return;
         }
     };
-    let answers = |p: &Path| Client::connect(p).is_ok();
-    let gone = drop_stale_hosts(&mut doc, &paths.socket, found, &answers);
+    let gone = drop_stale_hosts(&mut doc, &paths.socket, found, &core_answers);
     if gone.is_empty() {
         return;
     }
@@ -483,8 +510,6 @@ fn import(paths: &Paths, found: &Found, force: bool) -> RpcResult<(Vec<String>, 
     import_state(found, read, &paths.state, &mut report)?;
     import_config(found, paths, &mut report);
     import_app_home(found, &mut report);
-    // The previous core has stopped answering (handed over above).
-    drop_stale_app_hosts(paths, found, &mut report);
     let holders: Vec<String> = found
         .socket
         .as_deref()
@@ -500,6 +525,9 @@ fn import(paths: &Paths, found: &Found, force: bool) -> RpcResult<(Vec<String>, 
         &paths.state.join(prev::IMPORTED),
         json!({"from": found.dir.to_string_lossy(), "ms": regina_core::store::now_ms()}).to_string().as_bytes(),
     )?;
+    // Only once the import is recorded: a failed one leaves the app's hosts
+    // as they were. The previous core has stopped answering (handed over above).
+    drop_stale_app_hosts(paths, found, &mut report);
     Ok((holders, report, lock))
 }
 
@@ -564,19 +592,18 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["from"].as_str().map(PathBuf::from));
         let same_folder = |d: PathBuf| std::fs::canonicalize(d).ok().is_some_and(|d| std::fs::canonicalize(&found.dir).ok() == Some(d));
+        let mut r = Report::default();
         if imported_from.is_some_and(same_folder) {
-            let mut r = Report::default();
             drop_stale_app_hosts(&paths, &found, &mut r);
-            for h in &r.stale_hosts {
-                eprintln!("rgn: removed the app's host for the previous core: {h}");
-            }
         }
+        // Said in the error itself: with --json, stderr stays one JSON line.
+        let removed: String = r.stale_hosts.iter().map(|h| format!("; removed the app's host for the previous core: {h}")).collect();
         return Err(usage(format!(
             "{} already has a core's state of its own ({}): importing would replace its identity",
             paths.state.display(),
             used.join(", ")
         ))
-        .hint("--force replaces it (paired devices pair again)"));
+        .hint(format!("--force replaces it (paired devices pair again){removed}")));
     }
     // No core starts here (an autostart, a holder) until the import is done.
     mkdir_private(&paths.state).map_err(|e| io(&paths.state, e))?;
@@ -721,5 +748,69 @@ mod tests {
         let mut v = json!({"something": "else"});
         assert!(drop_stale_hosts(&mut v, Path::new(OWN), &found(Some("prev"), Some(OLD)), &|_| false).is_empty());
         assert_eq!(v, json!({"something": "else"}));
+        // Candidates are a route too.
+        for k in ["quic_candidates", "tcp_candidates"] {
+            let mut v = hosts();
+            v["hosts"][0][k] = json!(["10.0.0.2:7300"]);
+            assert!(drop_stale_hosts(&mut v, Path::new(OWN), &found(Some("prev"), Some(OLD)), &|_| false).is_empty(), "{k}");
+        }
+    }
+
+    /// The folder rule names one socket: this session's, beside this
+    /// session's own runtime folder. Another session of the previous product,
+    /// the same name elsewhere, or a relative path is kept.
+    #[test]
+    fn the_folder_rule_is_this_sessions_socket_in_the_run_dir_only() {
+        for other in [
+            "/run/user/1000/prev-core/work.sock",
+            "/home/me/prev-core/default.sock",
+            "/run/user/1000/x/prev-core/default.sock",
+            "prev-core/default.sock",
+            "../prev-core/default.sock",
+        ] {
+            let mut v = hosts();
+            v["hosts"][0]["local_socket"] = json!(other);
+            assert!(drop_stale_hosts(&mut v, Path::new(OWN), &found(Some("prev"), None), &|_| false).is_empty(), "{other}");
+            assert_eq!(ids(&v), ["h1", "h2", "h3"]);
+        }
+    }
+
+    /// A previous runtime folder that is a symlink to this session's is this
+    /// session's socket, even while its core is stopped (no socket file).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_spelling_of_the_own_socket_is_kept() {
+        let d = std::env::temp_dir().join(format!("rgn-mig-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("regina-core")).unwrap();
+        std::os::unix::fs::symlink(d.join("regina-core"), d.join("prev-core")).unwrap();
+        let own = d.join("regina-core/default.sock");
+        let mut v = hosts();
+        v["hosts"][0]["local_socket"] = json!(d.join("prev-core/default.sock").to_string_lossy());
+        let kept = drop_stale_hosts(&mut v, &own, &found(Some("prev"), None), &|_| false);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(ids(&v), ["h1", "h2", "h3"]);
+    }
+
+    /// Only a missing socket or one nothing listens on is "not answering".
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_that_cannot_be_checked_counts_as_answering() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("rgn-mig-ans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("closed")).unwrap();
+        assert!(!super::core_answers(&d.join("missing.sock")));
+        // A socket file with no listener.
+        drop(std::os::unix::net::UnixListener::bind(d.join("dead.sock")).unwrap());
+        assert!(!super::core_answers(&d.join("dead.sock")));
+        // A folder that cannot be searched: unknown, so kept (root searches anything).
+        std::fs::set_permissions(d.join("closed"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let root = unsafe { libc::getuid() } == 0;
+        let closed = super::core_answers(&d.join("closed/x.sock"));
+        std::fs::set_permissions(d.join("closed"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(root || closed);
     }
 }

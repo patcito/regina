@@ -500,6 +500,9 @@ async fn h9m_the_apps_stale_local_host_is_removed() {
     let again = s.cli(&["migrate", "--auto"]);
     assert!(!again.status.success(), "already imported: {}", String::from_utf8_lossy(&again.stderr));
     assert!(String::from_utf8_lossy(&again.stderr).contains("removed the app's host for the previous core"), "{}", String::from_utf8_lossy(&again.stderr));
+    // Piped, the error is still one JSON line, and says what was removed.
+    let err: Value = serde_json::from_slice(again.stderr.trim_ascii()).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&again.stderr)));
+    assert!(err["error"]["hint"].as_str().unwrap().contains(&stale), "{err}");
     assert_eq!(read_json(&app_hosts(&s))["hosts"], json!([before["hosts"][1]]));
 }
 
