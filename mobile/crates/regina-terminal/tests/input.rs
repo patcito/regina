@@ -376,6 +376,10 @@ fn a_modifier_press_the_page_heard_latches_nothing() {
             type Case<'a> = (&'a str, &'a str, u16, &'a [u8], &'a [u8], &'a [u8]);
             let after: &[Case] = &[
                 ("Backspace", "Backspace", 0, b"\x7f", b"\x7f", b"\x1b[127u"),
+                // Backspace with a modifier: Alt deletes a word in readline, Ctrl is ^H in the legacy encoding.
+                ("Backspace", "Backspace", mods::ALT, b"\x1b\x7f", b"\x1b[127;3u", b"\x1b[127;3u"),
+                ("Backspace", "Backspace", mods::CTRL, b"\x08", b"\x1b[127;5u", b"\x1b[127;5u"),
+                ("Backspace", "Backspace", mods::SHIFT, b"\x7f", b"\x1b[127;2u", b"\x1b[127;2u"),
                 ("KeyK", "k", 0, b"k", b"k", b"\x1b[107;;107u"),
                 ("KeyC", "c", 0, b"c", b"c", b"\x1b[99;;99u"),
                 // Enter answered Claude Code's permission prompt with nothing (`CSI 13;9u`).

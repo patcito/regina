@@ -1475,9 +1475,11 @@ component Regina
       preventDefault()
       stopPropagation()
       runCommand(tk == "command" ? tc : gh.map(b => b.command).join(""), tk == "command" ? th.map(b => b.arg).join("") : gh.map(b => b.arg).join(""))
-    else if typeToFocus and not e.isComposing and (k == " " or (k.length == 1 and not e.ctrlKey and not e.altKey and not e.metaKey) or ((e.ctrlKey or e.altKey) and not e.metaKey and k != "Tab" and k != "Control" and k != "Alt" and k != "Shift" and k != "Dead" and k != "Process" and k != "Unidentified" and k != "Meta"))
+    else if typeToFocus and not e.isComposing and not e.metaKey and k != "Tab" and k != "Control" and k != "Alt" and k != "Shift" and k != "AltGraph" and k != "Dead" and k != "Process" and k != "Unidentified" and k != "Meta"
       // The keyboard is on a sidebar row or a tab (a click or Tab put it there) and a key that is not the
-      // app's arrives: it is the terminal's, so the terminal takes the focus and hears the key.
+      // app's arrives: it is the terminal's, so the terminal takes the focus and hears the key. Every key,
+      // not only the ones that type text: Backspace, Enter, Delete, the arrows and Escape went to the row
+      // instead, so Backspace did nothing and Enter followed the space row's link to the space's first tab.
       preventDefault()
       stopPropagation()
       if term.connected
