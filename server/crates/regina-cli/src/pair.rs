@@ -1,5 +1,7 @@
-//! `rgn pair [--host H]... [--no-qr] [--light]`: the link (and QR code) an
-//! app scans to dial this core directly (COMPAT R).
+//! `rgn pair [--host H]... [--no-qr] [--light] [--setup|--yes] [--listen A]
+//! [--dry-run]`: the link (and QR code) an app scans to dial this core
+//! directly (COMPAT R). With no listener bound it offers to set one up
+//! (`pairsetup`).
 
 use crate::Ctx;
 use crate::args::{self, Kind::*};
@@ -70,8 +72,15 @@ pub fn candidates(bound: &str, hosts: &[String], ifaces: &[IpAddr]) -> Vec<Strin
     ranked.into_iter().take(3).map(|(_, ip)| fmt(&ip, port)).collect()
 }
 
-#[cfg(windows)]
+/// This computer's interface addresses.
 fn interfaces() -> Vec<IpAddr> {
+    named_interfaces().into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// This computer's interface addresses with their interface's name (empty
+/// on Windows, where the adapters are told apart by address only).
+#[cfg(windows)]
+pub fn named_interfaces() -> Vec<(String, IpAddr)> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
@@ -97,8 +106,8 @@ fn interfaces() -> Vec<IpAddr> {
             let sa = unsafe { (*u).Address.lpSockaddr };
             if !sa.is_null() {
                 match unsafe { (*sa).sa_family } {
-                    AF_INET => out.push(IpAddr::from(unsafe { (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr }.to_ne_bytes())),
-                    AF_INET6 => out.push(IpAddr::from(unsafe { (*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte })),
+                    AF_INET => out.push((String::new(), IpAddr::from(unsafe { (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr }.to_ne_bytes()))),
+                    AF_INET6 => out.push((String::new(), IpAddr::from(unsafe { (*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte }))),
                     _ => {}
                 }
             }
@@ -110,7 +119,7 @@ fn interfaces() -> Vec<IpAddr> {
 }
 
 #[cfg(unix)]
-fn interfaces() -> Vec<IpAddr> {
+pub fn named_interfaces() -> Vec<(String, IpAddr)> {
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -120,13 +129,14 @@ fn interfaces() -> Vec<IpAddr> {
     while !p.is_null() {
         let ifa = unsafe { &*p };
         if !ifa.ifa_addr.is_null() {
+            let name = if ifa.ifa_name.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned() };
             let fam = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
             if fam == libc::AF_INET {
                 let sa = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                out.push(IpAddr::from(u32::from_be(sa.sin_addr.s_addr).to_be_bytes()));
+                out.push((name, IpAddr::from(u32::from_be(sa.sin_addr.s_addr).to_be_bytes())));
             } else if fam == libc::AF_INET6 {
                 let sa = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                out.push(IpAddr::from(sa.sin6_addr.s6_addr));
+                out.push((name, IpAddr::from(sa.sin6_addr.s6_addr)));
             }
         }
         p = ifa.ifa_next;
@@ -162,14 +172,39 @@ pub fn qr_text(text: &str, light: bool) -> Option<String> {
 }
 
 pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
-    let p = args::parse(rest, &[("host", None, Value), ("no-qr", None, Flag), ("light", None, Flag)], false)?;
+    let p = args::parse(
+        rest,
+        &[
+            ("host", None, Value),
+            ("no-qr", None, Flag),
+            ("light", None, Flag),
+            ("setup", None, Flag),
+            ("yes", Some('y'), Flag),
+            ("listen", None, Value),
+            ("dry-run", None, Flag),
+        ],
+        false,
+    )?;
     no_extra(&p.pos, 0)?;
-    let st = ctx.call("server.status", json!({}))?;
+    let mut st = ctx.call("server.status", json!({}))?;
+    if !crate::pairsetup::bound(&st) {
+        match crate::pairsetup::ensure(ctx, &p)? {
+            crate::pairsetup::Outcome::Bound(s) => st = s,
+            crate::pairsetup::Outcome::DryRun => return Ok(0),
+        }
+    } else if p.has("dry-run") {
+        let v = json!({"dry_run": true, "changes": {}, "restart": false, "quic_addr": st["quic_addr"]});
+        ctx.print(&v, |v| format!("a direct listener is already bound at {}: nothing would change", v["quic_addr"].as_str().unwrap_or("?")));
+        return Ok(0);
+    }
     let (Some(pin), Some(qaddr)) = (st["quic_cert_sha256"].as_str(), st["quic_addr"].as_str()) else {
-        return Err(RpcError::unavailable("no direct listener is bound").hint("set quic_listen and quic_auth_token in config.toml, then rgn server restart"));
+        return Err(crate::pairsetup::no_listener(&crate::listener::config_path()));
     };
     let token = ctx.config.quic_auth_token.clone().filter(|t| regina_proto::direct::token_ok(t)).ok_or_else(|| {
-        RpcError::unavailable("config.toml has no usable quic_auth_token").hint("set quic_auth_token (at least 16 characters) in config.toml")
+        RpcError::unavailable("config.toml has no usable quic_auth_token").hint(format!(
+            "set quic_auth_token (at least 16 characters) in {} (if a managed setup such as agent-infra owns that file, set it there), then rgn server restart",
+            crate::listener::config_path().display()
+        ))
     })?;
     let hosts = p.all("host");
     let ifaces = if hosts.is_empty() { interfaces() } else { Vec::new() };

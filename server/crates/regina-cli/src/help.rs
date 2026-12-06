@@ -40,7 +40,7 @@ More
   server start|stop|status|restart
   update                     install the latest release
   machine add|ls|login|update|rename|rm
-  pair                       a QR code and link for the apps
+  pair                       a QR code and link for the apps (offers to set up the listener)
   connect                    the API on stdin/stdout
   migrate --auto|--from dir  move a previous server's session (its state folder) here,
                              keeping its programs running (--auto finds it)
@@ -86,9 +86,9 @@ pub fn command_help(prog: &str, cmd: &str, sub: Option<&str>) -> String {
         ("update", _) => "update [--version X.Y.Z | --from FILE] [--force]",
         ("machine", Some("add")) => "machine add [--name N] [--session S] [--temp] [--install] [--quic-addr A --quic-cert-sha256 PIN] (<TARGET> | --via CMD --name N)",
         ("machine", _) => "machine add|ls|login|update|rename|rm ...",
-        ("pair", _) => "pair [--host H]... [--no-qr] [--light]",
+        ("pair", _) => "pair [--host H]... [--no-qr] [--light] [--setup | --yes] [--listen IP:PORT] [--dry-run]\n\nPrints the link (and QR code) an app scans to dial this core directly. The link holds the core's\nquic_auth_token: treat it like a password.\n\nIt needs a direct listener: quic_listen and quic_auth_token in config.toml\n($XDG_CONFIG_HOME/regina-core/config.toml, else ~/.config/regina-core/config.toml).\nWhen none is bound, rgn pair offers to set one up and asks first (y/N). The setup adds\nquic_listen (this computer's Tailscale address, 100.64.0.0/10, port 4433 or the next free\none) and a new random quic_auth_token to config.toml (mode 0600, every other line kept),\nrestarts the core (programs keep running), waits for the listener, then pairs. It never\noverwrites a value config.toml has, never shows the token outside the link, and never writes\na config.toml another tool manages (a symlink, a \"managed by\" comment, read-only): it prints\nthe lines to add there instead.\n\n  --host H         an address to put in the link (repeat for more)\n  --no-qr          the link only\n  --light          a QR code for a light terminal\n  --setup, --yes   set the listener up without asking (scripts); without a terminal and\n                   without this flag, a missing listener is an error\n  --listen IP:PORT the address to bind (required for anything outside 100.64.0.0/10:\n                   loopback, a LAN or public address, 0.0.0.0)\n  --dry-run        say what the setup would change, change nothing",
         ("connect", _) => "connect [--session S]",
-        ("migrate", _) => "migrate (--auto | --from <STATE DIR>) [--force] [--check]\n\nThe previous core hands over; its state and running programs move to this session.\n--auto finds your previous server's state directory in this user's state folders; --check only says what it found.",
+        ("migrate", _) => "migrate (--auto | --from <STATE DIR>) [--force] [--check]\n\nThe previous core hands over; its state and running programs move to this session.\n--auto finds your previous server's state directory in this user's state folders; --check only says what it found\nand what would happen to its config.toml.\nThe previous config.toml is copied when this computer has none. When it has one, the direct listener's keys it\nlacks (quic_listen, quic_auth_token, tcp_listen, quic_clients) are added to it, so paired phones keep working;\na key it already has is kept. The token is never printed. Run again after an import, it adds keys still missing.",
         _ => return main_help(prog),
     };
     format!("Usage: {prog} {body}\n\nOptions: --json (JSON output even in a terminal), -h, --help\n")

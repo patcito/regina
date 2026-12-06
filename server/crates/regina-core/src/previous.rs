@@ -71,7 +71,8 @@ pub struct Found {
     pub dir: PathBuf,
     /// The previous product's prefix, when its folders were named `<prefix>-core`.
     pub prefix: Option<String>,
-    /// Its config.toml (`<config home>/<folder>/config.toml`), when there is one.
+    /// Its config.toml (`<config home>/<folder>/config.toml`, else
+    /// `~/.config/<folder>/config.toml`), when there is one.
     pub config: Option<PathBuf>,
     /// The previous app's folder (`<config home>/<prefix>-app`), when there is one.
     pub app_home: Option<PathBuf>,
@@ -226,6 +227,22 @@ fn state_roots() -> Vec<PathBuf> {
     v
 }
 
+/// Where a previous server's config folder may be: this user's config home
+/// (`$XDG_CONFIG_HOME`), then `~/.config` (a previous server started without
+/// that variable, or an import run from an environment that sets it).
+fn config_roots() -> Vec<PathBuf> {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut v = vec![paths::config_home()];
+    #[cfg(not(windows))]
+    {
+        let dflt = paths::home().join(".config");
+        if !v.contains(&dflt) {
+            v.push(dflt);
+        }
+    }
+    v
+}
+
 fn same(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -242,7 +259,7 @@ pub fn describe(dir: &Path) -> Option<Found> {
         .and_then(|f| f.strip_suffix("-core"))
         .filter(|p| !p.is_empty() && *p != OWN_PREFIX && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
         .map(String::from);
-    let config = folder.as_deref().map(|f| paths::config_home().join(f).join("config.toml")).filter(|p| p.is_file());
+    let config = folder.as_deref().and_then(|f| config_roots().into_iter().map(|h| h.join(f).join("config.toml")).find(|p| p.is_file()));
     let app_home = prefix.as_deref().map(|p| paths::config_home().join(format!("{p}{LAYOUT_SUFFIX}"))).filter(|p| trusted_dir(p).is_ok());
     let socket = read_trusted(&dir.join("core.lock"), 4096)
         .ok()

@@ -17,10 +17,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = o.open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    // A failed write or rename (a full disk, an immutable target) leaves no
+    // `.tmp` behind: it may hold a secret (config.toml's quic_auth_token).
+    let done = f.write_all(bytes).and_then(|()| f.sync_all());
     drop(f);
-    std::fs::rename(&tmp, path)
+    let done = done.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -175,6 +180,20 @@ pub fn read_json_or_quarantine<T: for<'de> Deserialize<'de>>(path: &Path) -> Opt
 
 #[cfg(test)]
 mod tests {
+    /// A rename that fails (the target is a folder with something in it)
+    /// leaves the old target and no `.tmp` holding the new bytes.
+    #[test]
+    fn a_failed_atomic_write_leaves_no_tmp() {
+        let d = std::env::temp_dir().join(format!("rgn-store-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("f.toml/inside")).unwrap();
+        let p = d.join("f.toml");
+        assert!(super::write_atomic(&p, b"quic_auth_token = \"secret\"").is_err());
+        assert!(!d.join("f.toml.tmp").exists(), "no secret left behind");
+        assert!(p.join("inside").is_dir());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn atomic_write_is_private() {
         let d = std::env::temp_dir().join(format!("rgn-store-{}", std::process::id()));

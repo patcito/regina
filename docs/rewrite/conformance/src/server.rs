@@ -143,6 +143,68 @@ impl Server {
         }
     }
 
+    /// Runs the CLI on a pseudo-terminal (its stdin, stdout and stderr), as a
+    /// person at a terminal would: once the output shows `prompt`, types
+    /// `answer`. Returns the exit code and everything it printed.
+    pub fn cli_tty(&self, args: &[&str], prompt: &str, answer: &str) -> (Option<i32>, String) {
+        use std::io::{Read, Write};
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (master, slave) = unsafe {
+            let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(m >= 0, "posix_openpt");
+            assert_eq!(libc::grantpt(m), 0);
+            assert_eq!(libc::unlockpt(m), 0);
+            let name = std::ffi::CStr::from_ptr(libc::ptsname(m)).to_owned();
+            let s = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            assert!(s >= 0, "open the pty slave");
+            (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s))
+        };
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot run {}: {e}", bin().display()));
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader = master.try_clone().unwrap();
+        let sink = out.clone();
+        // Ends at EIO once the child (the last holder of the slave) is gone.
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+        let mut writer = master;
+        let mut answered = false;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let code = loop {
+            if !answered && String::from_utf8_lossy(&out.lock().unwrap()).contains(prompt) {
+                writer.write_all(answer.as_bytes()).unwrap();
+                answered = true;
+            }
+            if let Some(st) = child.try_wait().unwrap() {
+                break st.code();
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("rgn {args:?} on a terminal did not finish in 60 s: {}", String::from_utf8_lossy(&out.lock().unwrap()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // What it printed last is still on its way through the pty.
+        let settle = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < settle {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        (code, text)
+    }
+
     /// The CLI's stdout as JSON (asserting exit 0).
     pub fn cli_json(&self, args: &[&str]) -> Value {
         let out = self.cli(args);
