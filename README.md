@@ -30,6 +30,9 @@
 - **Focus-aware priority & network-aware throttling (`server/crates/regina-core/src/conn.rs`)**:
   - Focused terminals always drain before background streams; under degraded network conditions (sampled live from `quinn` RTT/loss stats), background streams are paced at 250 ms intervals with an explicit writer deadline timer while the focused terminal stays 100% unthrottled.
   - Window-active state is factored into `wire::FOCUS` from the desktop app, and relayed focus state is restored automatically after remote reattachment.
+- **The terminal's size follows the screen you use (`server/crates/regina-core/src/term.rs`, [docs/viewer-size.md](docs/viewer-size.md))**:
+  - A program has one terminal size, but a terminal can be open on the desktop and the phone at once. The apps draw; the core only decides whose size the program gets: the screen in use (its app in front and focused, or typed, clicked or scrolled in last). Picking the phone up fits the terminal to the phone like a local one; putting it away, or going back to the desktop, gives the desktop its size back. A screen that only shows the terminal never changes it, and draws the program's grid whole, scaled to fit, instead of reflowing it.
+  - Opt-in per attach (hello feature `size_policy`, frame VIEW, COMPAT W7a). Older apps keep the old rule (the last one to attach, resize or type sets the size); changes of focus settle after 200 ms so nothing flaps.
 - **One-loop PTY holder (`server/crates/regina-holder`)**:
   - Programs live in a small holder process (one `poll` loop over every PTY and the core's socket, a 1 MiB output tail per terminal), so they survive core restarts, updates and crashes.
 - **Opt-in OSC 7577 resume ruleset (`server/crates/regina-core/src/{config.rs,keep.rs,resume.rs}`)**:
