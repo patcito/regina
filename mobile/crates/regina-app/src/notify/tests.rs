@@ -382,3 +382,74 @@ fn hostile_words_are_cleaned_and_cannot_break_the_token() {
     assert_eq!(clean("a\u{202e}b\n\tc", 100), "a b c");
     assert_eq!(clean("ééé", 5), "é…");
 }
+
+/// A monitor-driven agent finishes a turn every few minutes ("restarted the watcher, no action
+/// needed") with nothing for the person: the core marks a turn nobody typed for (its `activity`'s
+/// `unasked_turn`, which may land after the status), and its finish is not told. Questions,
+/// failures and long commands still are; a turn the person started is told however long it took.
+#[test]
+fn a_finish_nobody_asked_for_is_not_told() {
+    let mut w = World::new();
+    // The person typed, left, and the turn ran for twenty minutes: told.
+    w.status("h~1", Status::Running, "working");
+    w.run(20.0 * 60_000.0, 30_000.0);
+    w.status("h~1", Status::Done, "done");
+    assert_eq!(w.run(3000.0, 100.0).iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["done"]);
+    // Then the agent wakes on its own, several times: nothing.
+    for _ in 0..3 {
+        w.status("h~1", Status::Running, "working");
+        w.run(60_000.0, 1000.0);
+        w.status("h~1", Status::Done, "done");
+        w.run(200.0, 100.0);
+        let turn = w.t("h~1").turn;
+        w.t("h~1").activity.unasked_turn = turn;
+        assert!(w.run(10_000.0, 250.0).is_empty(), "an unasked finish is the sidebar's only");
+    }
+    // An unasked turn that needs the person, or fails, is told.
+    w.status("h~1", Status::Running, "working");
+    w.run(6000.0, 1000.0);
+    w.status("h~1", Status::Blocked, "blocked");
+    assert_eq!(w.run(3000.0, 100.0).iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["waiting"]);
+    w.status("h~1", Status::Running, "working");
+    w.run(6000.0, 1000.0);
+    w.status("h~1", Status::Done, "error");
+    let turn = w.t("h~1").turn;
+    w.t("h~1").activity.unasked_turn = turn;
+    assert_eq!(w.run(3000.0, 100.0).iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["error"]);
+    // The person types again: the next finish is told (an older unasked turn does not match).
+    w.status("h~1", Status::Running, "working");
+    w.run(6000.0, 1000.0);
+    w.status("h~1", Status::Done, "done");
+    assert_eq!(w.run(3000.0, 100.0).iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["done"]);
+    // A hook's unasked finish where no status reports: nothing; a long command still is told.
+    let mut w = World::new();
+    w.t("h~3").reported = false;
+    w.notice("h~3", |n| {
+        n.kind = "done".into();
+        n.source = "hook".into();
+        n.body = "Restarted watch_events.py, no action needed".into();
+        n.unasked = true;
+    });
+    assert!(w.run(10_000.0, 250.0).is_empty());
+    w.notice("h~3", |n| {
+        n.kind = "command".into();
+        n.secs = Some(95);
+    });
+    assert_eq!(w.run(3000.0, 100.0).iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["command"]);
+}
+
+/// A core older than this rule sends no `unasked_turn`: every finish is told, as before.
+#[test]
+fn an_older_core_tells_every_finish() {
+    let a: Activity = serde_json::from_value(serde_json::json!({"summary": "ok"})).unwrap();
+    assert_eq!(a.unasked_turn, 0);
+    let n: Notice = serde_json::from_value(serde_json::json!({"seq": 1, "source": "hook", "kind": "done", "ms": 1})).unwrap();
+    assert!(!n.unasked);
+    let mut w = World::new();
+    for _ in 0..3 {
+        w.status("h~1", Status::Running, "working");
+        w.run(6000.0, 1000.0);
+        w.status("h~1", Status::Done, "done");
+        assert_eq!(w.run(3000.0, 100.0).len(), 1);
+    }
+}

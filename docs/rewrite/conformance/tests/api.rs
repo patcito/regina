@@ -517,3 +517,93 @@ async fn a13_activity_from_structured_signals_and_hooks() {
     assert!(f64::from(titles) <= secs * 4.0 + 3.0, "{titles} title events in {secs:.1} s");
     assert!(activities <= 2, "{activities} activity events for a spinner over the folder's name");
 }
+
+/// T8 activity (additive): a finish nobody asked for. A new terminal's first turn is the
+/// person's; a turn the program then starts on its own (no typing since the last finish) is
+/// marked `unasked_turn`; `terminal.send` makes the next one asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a17_a_finish_nobody_asked_for_is_marked() {
+    let (_s, mut p) = plain().await;
+    let turn = |n: &str| format!(r#"printf '\033]7501;state=working\007'; sleep 0.3; printf '\033]7501;state=done\007'; echo {n}; "#);
+    let script = format!("{}sleep 0.3; {}read l; {}sleep 600", turn("one"), turn("two"), turn("three"));
+    let t = p.call("terminal.run", json!({"argv": ["sh", "-c", script], "name": "wakes"})).await;
+    let addr = t["address"].as_str().unwrap().to_string();
+    let mut got = Value::Null;
+    for _ in 0..200 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["turn"] == 2 && got["activity"]["unasked_turn"].is_u64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got["turn"], 2, "{got}");
+    assert_eq!(got["activity"]["unasked_turn"], 2, "the program's own second turn: {got}");
+    p.call("terminal.send", json!({"terminal": addr, "text": "go"})).await;
+    for _ in 0..200 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["turn"] == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got["turn"], 3, "{got}");
+    assert_eq!(got["activity"]["unasked_turn"], 2, "the turn `terminal.send` started is asked for: {got}");
+    p.call("terminal.kill", json!({"terminal": addr})).await;
+}
+
+/// T8 activity (additive): a prompt sent while the program runs a turn of its own may be queued
+/// behind it, so the turn after that one is asked for too; a note from another agent (`terminal.send`
+/// with a `caller` that reports its status) is not a person asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a18_a_prompt_sent_mid_turn_and_notes_between_agents() {
+    let (_s, mut p) = plain().await;
+    let w = r"printf '\033]7501;state=working\007'; ";
+    let d = r"printf '\033]7501;state=done\007'; ";
+    let turn = |n: &str| format!("{w}sleep 0.3; {d}echo {n}; ");
+    let script = format!("{}{w}read l; sleep 0.3; {d}echo two; {}sleep 1.5; {}read m; {}sleep 600", turn("one"), turn("three"), turn("four"), turn("five"));
+    let t = p.call("terminal.run", json!({"argv": ["sh", "-c", script], "name": "wakes"})).await;
+    let addr = t["address"].as_str().unwrap().to_string();
+    let boss = p.call("terminal.run", json!({"argv": ["sh", "-c", r"printf '\033]7501;state=idle\007'; sleep 600"], "name": "boss"})).await;
+    let boss = boss["address"].as_str().unwrap().to_string();
+    let mut got = Value::Null;
+    for _ in 0..200 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["turn"] == 1 && got["status"]["state"] == "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got["status"]["state"], "working", "{got}");
+    // A person's prompt while it works: this turn and the queued one after it are theirs.
+    p.call("terminal.send", json!({"terminal": addr, "text": "go"})).await;
+    for _ in 0..200 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["turn"] == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got["turn"], 3, "{got}");
+    assert!(got["activity"]["unasked_turn"].is_null(), "turns two and three were asked for: {got}");
+    for _ in 0..200 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["turn"] == 4 && got["activity"]["unasked_turn"].is_u64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got["activity"]["unasked_turn"], 4, "then its own turn: {got}");
+    // Another agent's note starts turn five: not asked for by a person.
+    let r = p.call("terminal.send", json!({"terminal": addr, "text": "status?", "caller": boss})).await;
+    assert!(r.get("turn").is_some(), "{r}");
+    for _ in 0..200 {
+        got = p.call("terminal.get", json!({"terminal": addr})).await;
+        if got["turn"] == 5 && got["activity"]["unasked_turn"] == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got["activity"]["unasked_turn"], 5, "a note between agents is not a person: {got}");
+    p.call("terminal.kill", json!({"terminal": addr})).await;
+    p.call("terminal.kill", json!({"terminal": boss})).await;
+}

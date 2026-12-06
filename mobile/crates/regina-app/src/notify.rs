@@ -6,7 +6,10 @@
 //! `docs/agent-notify.md`. In short, a notification is one of:
 //!
 //! - `done`: an agent finished its turn (status working to done, a hook's
-//!   Stop, a notice the program sent with a finish);
+//!   Stop, a notice the program sent with a finish), only when someone typed
+//!   into the terminal since its previous finish (the core's
+//!   `activity.unasked_turn`, a notice's `unasked`): a turn the program
+//!   started on its own (a monitor's wake) is the sidebar's only;
 //! - `waiting`: it needs the person (status to blocked, a permission or
 //!   input notice);
 //! - `error`: it failed (status `error`, a hook's error, progress to error);
@@ -312,6 +315,10 @@ impl Notifier {
                 if t.reported || self.told_turn.get(key).is_some_and(|&n| n >= t.turn) && t.turn > 0 {
                     return;
                 }
+                // A finish of a turn nobody started (a monitor's wake): the sidebar only.
+                if n.kind == "done" && n.unasked {
+                    return;
+                }
                 n.kind.as_str()
             }
             "waiting" => {
@@ -357,6 +364,13 @@ impl Notifier {
         self.pending.remove(&key);
         let s = subject(&key)?;
         let t = &s.terminal;
+        // A finish of a turn nobody started: no one typed into the terminal since its previous
+        // finish (the program woke on its own: a monitor, a timer). Checked here, once the core's
+        // `activity` has caught up with the status. A failure is told all the same.
+        if c.kind == "done" && t.reported && t.turn > 0 && t.activity.unasked_turn == t.turn {
+            self.dropped += 1;
+            return None;
+        }
         // Whatever the person is looking at needs no notification, unless it is urgent and the
         // sender did not ask for "only when not looking" (kitty o=unfocused / o=invisible).
         let looking = self.prefs.focused == key;

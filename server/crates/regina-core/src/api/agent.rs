@@ -165,11 +165,21 @@ pub async fn send(ctx: &Ctx, p: &Value) -> RpcResult {
         return Err(RpcError::new("blocked", format!("{} is blocked: it waits for a person", t.addr)).hint("answer it, or send with --force"));
     }
     gate(Some(ctx), &ctx.core, &t).await?;
-    let text = match sender_tag(ctx, p, &t) {
+    let from = sender_tag(ctx, p, &t);
+    let note = from.is_some();
+    let text = match from {
         Some(from) => format!("<regina from=\"{from}\">{text}</regina>"),
         None => text.to_string(),
     };
-    let turn0 = t.lock().rec.turn;
+    let turn0 = {
+        // Asked for by name (a person's `rgn send`, the app's task): the turn it starts is told.
+        // A note from another agent is not a person asking.
+        let mut st = t.lock();
+        if !note {
+            st.rec.touch();
+        }
+        st.rec.turn
+    };
     deliver(&t, &text).await?;
     let mut r = json!({"status": t.lock().rec.status_word(), "turn": turn0, "started": null});
     if bool_param(p, "wait")? {
@@ -186,6 +196,7 @@ pub async fn keys(ctx: &Ctx, p: &Value) -> RpcResult {
         steps.push((key_bytes(&t, k)?, Duration::from_millis(30)));
     }
     gate(Some(ctx), &ctx.core, &t).await?;
+    t.lock().rec.touch();
     type_steps(&t, steps).await?;
     let st = t.lock();
     Ok(json!({"status": st.rec.status_word(), "turn": st.rec.turn}))
@@ -306,7 +317,7 @@ pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
     if !crate::activity::EVENTS.contains(&event.as_str()) {
         return Err(RpcError::invalid(format!("event must be one of {}", crate::activity::EVENTS.join(", "))));
     }
-    let push = crate::activity::Push {
+    let mut push = crate::activity::Push {
         event,
         title: text("title")?.unwrap_or_default(),
         body: text("body")?.unwrap_or_default(),
@@ -314,6 +325,7 @@ pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
         summary: text("summary")?,
         id: text("id")?.unwrap_or_default(),
         quiet: bool_param(p, "quiet")?,
+        unasked: false,
     };
     // A hook names its own process: it must run inside the terminal it names by
     // `caller`. A shared agent daemon (Codex's app server) can carry another
@@ -335,6 +347,19 @@ pub async fn notify(ctx: &Ctx, p: &Value) -> RpcResult {
             return Err(RpcError::new("not_inside", format!("process {pid} does not run in {}", t.addr)).hint("name the terminal with --terminal"));
         }
         let st = &mut *st;
+        // A hook's finish stands for the turn only where no status reports it (OSC 7501 does).
+        if !st.rec.reported {
+            match push.event.as_str() {
+                "working" => st.rec.hook_busy = true,
+                "done" => {
+                    st.rec.hook_busy = false;
+                    let rec = &mut st.rec;
+                    push.unasked = crate::activity::finish(&mut rec.untouched, &mut rec.typed_busy);
+                }
+                "error" => st.rec.hook_busy = false,
+                _ => {}
+            }
+        }
         let changed = crate::activity::on_push(&mut st.rec.activity, &mut st.tracker, &push, crate::store::now_ms());
         (changed, st.rec.activity.api())
     };

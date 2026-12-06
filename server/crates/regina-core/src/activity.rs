@@ -79,6 +79,14 @@ pub struct Notice {
     /// Kitty's `o=`: `unfocused` or `invisible` (empty: always).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub when: String,
+    /// A hook's finish (`kind` `done`) of a turn nobody started: no one
+    /// typed into the terminal since its previous finish. Not told.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unasked: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Default for Notice {
@@ -97,6 +105,7 @@ impl Default for Notice {
             // Kitty's default action: a click opens the terminal.
             focus: true,
             when: String::new(),
+            unasked: false,
         }
     }
 }
@@ -129,6 +138,15 @@ pub struct Activity {
     pub notice: Option<Notice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    /// The last turn (the record's `turn`) that finished with nobody having
+    /// typed into the terminal since the previous finish: the program started
+    /// it on its own (a monitor's wake, a timer), so its finish is not told.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unasked_turn: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Activity {
@@ -622,6 +640,58 @@ pub struct Push {
     pub id: String,
     /// Update the activity without raising a notice.
     pub quiet: bool,
+    /// A `done` of a turn nobody started (see [`Notice::unasked`]).
+    pub unasked: bool,
+}
+
+/// The status left `working` on `word` and the turn counter is now `turn`.
+/// A finish (`done`, `error`; not a pause on `blocked` or `idle`) with
+/// `untouched` set (nobody typed into the terminal since the previous
+/// finish) is of a turn the program started on its own (a monitor's wake, a
+/// timer): it is marked in `unasked_turn`, and `untouched` is set again for
+/// the next turn. Returns whether `a` changed.
+pub fn on_turn_end(a: &mut Activity, untouched: &mut bool, typed_busy: &mut bool, turn: u64, word: &str) -> bool {
+    if !matches!(word, "done" | "error") || !finish(untouched, typed_busy) {
+        return false;
+    }
+    a.unasked_turn = turn;
+    true
+}
+
+/// A finish: whether nobody typed since the previous one (the turn was the
+/// program's own). Input typed while the turn ran (`typed_busy`) may be
+/// queued behind it and start the next turn (a prompt sent while the agent
+/// was busy, an Enter that raced the finish), so the next finish is the
+/// person's as well; otherwise it needs new typing.
+pub fn finish(untouched: &mut bool, typed_busy: &mut bool) -> bool {
+    std::mem::replace(untouched, !std::mem::take(typed_busy))
+}
+
+/// Whether input a person's viewer sent is typing: anything but focus
+/// reports (`CSI I`, `CSI O`) and mouse reports (SGR `CSI < … M/m`, urxvt
+/// `CSI n;n;n M`, X10 `CSI M` and three bytes). Clicking a notification, or
+/// scrolling and clicking in a program that asked for the mouse, does not
+/// start a turn.
+pub fn typed(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rest) = bytes[i..].strip_prefix(b"\x1b[") else { return true };
+        match rest.first() {
+            Some(b'I' | b'O') => i += 3,
+            Some(b'M') if rest.len() >= 4 => i += 6,
+            Some(b'<' | b'0'..=b'9') => {
+                let body = if rest[0] == b'<' { &rest[1..] } else { rest };
+                let n = body.iter().take_while(|c| c.is_ascii_digit() || **c == b';').count();
+                match body.get(n) {
+                    Some(b'M' | b'm') if rest[0] == b'<' && n > 0 => i += 2 + 1 + n + 1,
+                    Some(b'M') if rest[0] != b'<' && body[..n].iter().filter(|c| **c == b';').count() == 2 => i += 2 + n + 1,
+                    _ => return true,
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 pub const EVENTS: &[&str] = &["done", "waiting", "error", "working", "info"];
@@ -669,6 +739,7 @@ pub fn on_push(a: &mut Activity, t: &mut Tracker, p: &Push, now: u64) -> bool {
             body,
             source: "hook".into(),
             kind: kind.into(),
+            unasked: p.unasked && kind == "done",
             ..Notice::default()
         };
         a.raise(n, now);

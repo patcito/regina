@@ -255,6 +255,11 @@ impl Term {
                 let c = record::apply_status(&mut st.rec, r, now);
                 events.push(("status", json!({"status": st.rec.status, "records": st.rec.records, "reported": st.rec.reported})));
                 if let Some(word) = c.turn_ended {
+                    if signals {
+                        // Nobody typed since the last finish: the program started this turn on its own.
+                        let rec = &mut st.rec;
+                        activity |= crate::activity::on_turn_end(&mut rec.activity, &mut rec.untouched, &mut rec.typed_busy, rec.turn, &word);
+                    }
                     events.push(("turn", json!({"turn": st.rec.turn, "state": word})));
                 }
                 if signals && r.id.is_empty() {
@@ -407,6 +412,10 @@ impl Term {
             st.human.last_key = Some(Instant::now());
             track_draft(&mut st.human, bytes);
             self.claim_size(&mut st, v);
+            // A person typed: the turn this starts (or the one running) is theirs, its finish is told.
+            if crate::activity::typed(bytes) {
+                st.rec.touch();
+            }
         }
         if st.typing {
             st.held.push(bytes.to_vec());
