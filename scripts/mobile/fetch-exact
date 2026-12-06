@@ -48,6 +48,10 @@ else
   echo "fetching expo/exact $PIN into $DEST"
   git -C "$DEST" fetch -q --depth 1 origin "$PIN"
   git -C "$DEST" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
+  # A file a patch added at the previous pin (host/apple/iconutil.mjs) is untracked, so the
+  # checkout leaves it and the patch then refuses to add it again. Ignored files (node_modules,
+  # target) are kept.
+  git -C "$DEST" clean -fdq
   if [ -f "$DEST/.gitmodules" ]; then
     git -C "$DEST" submodule update -q --init --depth 1 --recursive
   fi
@@ -68,12 +72,15 @@ for patch in "$ROOT"/mobile/patches/exact/*.patch; do
   fi
 done
 
-run_bun() { # <dir> <args...>: bun in <dir>, under safewrap where the machine has it
-  local dir="$1"; shift
+run_bun() { # <dir> <args...>: bun in <dir>, under safewrap where the machine has it,
+  # with Rust at the SDK's own toolchain (scripts/mobile/lib.sh, exact_rust)
+  local dir="$1" rust; shift
+  rust="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$DEST/rust-toolchain.toml" 2>/dev/null | head -1)"
+  local pin=(); [ -n "$rust" ] && pin=(env RUSTUP_TOOLCHAIN="$rust" MISE_RUST_VERSION="$rust")
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null; then
-    (cd "$dir" && safewrap bun --no-env-file "$@")
+    (cd "$dir" && safewrap ${pin[@]+"${pin[@]}"} bun --no-env-file "$@")
   else
-    (cd "$dir" && bun --no-env-file "$@")
+    (cd "$dir" && ${pin[@]+"${pin[@]}"} bun --no-env-file "$@")
   fi
 }
 

@@ -163,8 +163,11 @@ else
     || die "no $APP_DIR/node_modules: run 'bun install --frozen-lockfile' in mobile/regina (or 'bun --no-env-file install --frozen-lockfile' via in_mobile)"
   # rustup writes ~/.rustup, which safewrap cannot, so it is checked and never run here.
   command -v rustup >/dev/null 2>&1 || die "rustup not found: it installs the Mac target Exact cross-compiles to"
-  rustup target list --toolchain 1.99.1 --installed 2>/dev/null | grep -qx "$triple" \
-    || die "the pinned Rust toolchain has no $triple target: run 'rustup target add --toolchain 1.99.1 $triple'"
+  # The SDK's own pin (rust-toolchain.toml), which Exact's scripts build with: it moves with EXACT_SDK_PIN.
+  rust="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$sdk_dir/rust-toolchain.toml" 2>/dev/null | head -1)"
+  [ -n "$rust" ] || die "no Rust channel in $sdk_dir/rust-toolchain.toml"
+  rustup target list --toolchain "$rust" --installed 2>/dev/null | grep -qx "$triple" \
+    || die "the pinned Rust toolchain has no $triple target: run 'rustup target add --toolchain $rust $triple'"
 
   [ -d "$sdk" ] || die "no Apple SDK at $sdk (EXACT_APPLE_SDK: Exact's scripts/fetch-sdk.sh makes a darwin.artifactbundle)"
   [ -n "$signer" ] || die "rcodesign not found: set RCODESIGN or put it on PATH (it signs the app ad hoc)"

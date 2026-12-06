@@ -38,11 +38,14 @@ expect() {
 
 wrap() { # in mobile/, under safewrap when present; the sandbox is started at the
   # repository root and sees the whole checkout (the mobile crates build on
-  # shared/regina-wire, shared/ghostty-vt and shared/echo-predict)
+  # shared/regina-wire, shared/ghostty-vt and shared/echo-predict). Rust is the
+  # Exact SDK's toolchain (scripts/mobile/lib.sh, exact_rust), not the sandbox's.
+  local rust; rust="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/mobile/regina/.vendor/exact/rust-toolchain.toml" 2>/dev/null | head -1)"
+  local pin=(); [ -n "$rust" ] && pin=(env RUSTUP_TOOLCHAIN="$rust" MISE_RUST_VERSION="$rust")
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
-    (cd "$ROOT" && safewrap bash -c 'cd mobile && exec "$@"' bash "$@")
+    (cd "$ROOT" && safewrap ${pin[@]+"${pin[@]}"} bash -c 'cd mobile && exec "$@"' bash "$@")
   else
-    (cd "$ROOT/mobile" && "$@")
+    (cd "$ROOT/mobile" && ${pin[@]+"${pin[@]}"} "$@")
   fi
 }
 

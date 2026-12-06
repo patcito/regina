@@ -41,6 +41,14 @@ need_file() {
 
 use_safewrap() { [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; }
 
+# The Rust toolchain the Exact SDK at the pin builds with (its rust-toolchain.toml), empty
+# before fetch-exact. A sandbox that sets RUSTUP_TOOLCHAIN to the machine's own pin (safewrap
+# does, and a mise shim for bun sets it again) would otherwise win over that file for part of
+# Exact's build: since the SDK moved to Rust 1.100, `exact.mjs linux` then fails reading a
+# build script's output (`.../build/<crate>-<hash>/run/stdout`), the 1.100 Cargo layout, in
+# the layout the older Cargo wrote.
+exact_rust() { sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$APP_DIR/.vendor/exact/rust-toolchain.toml" 2>/dev/null | head -1; }
+
 # Runs a command from mobile/, under safewrap when the machine has it unless
 # REGINA_NO_SAFEWRAP=1. The sandbox is started at the repository root, which is
 # all it can see: the mobile crates depend on crates in shared/ (the
@@ -57,6 +65,13 @@ in_mobile() {
     if [ -n "${!v:-}" ]; then keep+=("$v"); fi
   done
   if [ "${1:-}" = "--" ]; then shift; fi
+  local rust
+  rust="$(exact_rust)"
+  if [ -n "$rust" ]; then
+    # Both: the mise shim for bun puts its own pin back unless MISE_RUST_VERSION names this one.
+    local RUSTUP_TOOLCHAIN="$rust" MISE_RUST_VERSION="$rust"
+    keep+=(RUSTUP_TOOLCHAIN MISE_RUST_VERSION)
+  fi
   if use_safewrap; then
     mkdir -p "$MOBILE/.build"
     envfile="$(mktemp "$MOBILE/.build/env.XXXXXX")"
