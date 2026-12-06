@@ -3955,3 +3955,34 @@ test "a theme's background image is picked, refused with a reason when it cannot
   tap "theme-bg-remove"
   expect state themeBgs == []
   expect text "theme-bg-name" == "None"
+
+// Settings > Themes > Agents (docs/agent-theme.md): on by default, each host's core is asked to set its agents
+// to the light or dark of the theme (the demo core: Claude Code goes to auto, Codex is not installed); off asks
+// it to put them back.
+test "the agents follow the theme by default, and the switch turns that off and puts them back"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-themes"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state agentTheme == true
+  expect tree has "set-agent-theme"
+  expect text "agent-theme-claude" == "Follows the theme (auto)"
+  expect tree missing "agent-theme-codex"
+  tap "set-agent-theme"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state agentTheme == false
+  expect tree missing "agent-theme-claude"
+  expect text "agent-theme-hint" == "Agents keep their own theme settings. The ones Regina changed were put back."

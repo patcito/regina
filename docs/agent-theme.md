@@ -99,6 +99,21 @@ The variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`,
 `GROK_HOME`) are read from the core's environment. If you set one only in a
 shell's startup file, the core may not see it.
 
+## In the app
+
+Settings > Themes > **Agents** has one switch, **Switch Agents to Light or
+Dark**, on unless you turn it off. While it is on, the app asks the core of
+each connected host (one that lists `agent_theme`) to set its agents to the
+light or dark of that host's theme: its own theme (Theme for This Host), else
+the theme of Settings > Themes as it shows now (the light/dark pair included).
+It asks once per connection and again whenever that changes, and lists under
+the switch what the active host's core did for each installed agent. A tab's
+or a space's own theme reaches its terminals through their colours (layer A)
+but is not a machine's, so it does not change a configuration file. Turning
+the switch off asks each core, once per connection, to put back what it
+changed. Machines added to a core (`rgn machine add`) are not asked by the
+app; their terminals still get the colours.
+
 ## What each agent does
 
 Checked on Linux with Claude Code 2.1.317, Codex 0.166.0, opencode 2.2.5,

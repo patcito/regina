@@ -24,6 +24,7 @@ mod pane_ops;
 pub use pane_ops::{FloatView, PaneDivider, PaneLayoutView, PanePlace};
 mod worktrees;
 mod icons;
+mod agent_theme;
 pub use worktrees::{WorktreeRow, WorktreeView};
 
 /// A task goes to a new program this long after it started (it needs a moment to listen).
@@ -738,6 +739,8 @@ pub struct AppCore {
     icon_book: BTreeMap<icons::IconPlace, icons::IconSlot>,
     icon_calls: BTreeMap<(HostId, u64), icons::IconPlace>,
     icon_visible: Vec<(HostId, String)>,
+    /// Settings > Themes > Agents: what each host's core was asked for its agents' light or dark ([`agent_theme`]).
+    agent_theme: agent_theme::AgentTheme,
     worktree: Option<worktrees::WorktreeJob>,
     worktree_seq: u64,
 }
@@ -813,6 +816,7 @@ impl AppCore {
             icon_book: BTreeMap::new(),
             icon_calls: BTreeMap::new(),
             icon_visible: Vec::new(),
+            agent_theme: agent_theme::AgentTheme::default(),
             worktree: None,
             worktree_seq: 0,
         }
@@ -1489,7 +1493,7 @@ impl AppCore {
                         self.transfer_answer(&host, token, result);
                     } else if self.git_calls.contains_key(&(host.clone(), token)) {
                         self.git_answer(&host, token, result);
-                    } else if self.icon_answer(&host, token, &result) {
+                    } else if self.icon_answer(&host, token, &result) || self.agent_theme_answer(&host, token, &result) {
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
                     } else if self.previous_answer(&host, token, &result) {
@@ -1504,6 +1508,7 @@ impl AppCore {
         self.poll_previous(now);
         self.poll_git(now);
         self.poll_icons(now);
+        self.poll_agent_theme(now);
         self.send_due(now);
         self.tell_due(now);
         // Every frame is kept until `take_stream`: a dropped `Output` is a

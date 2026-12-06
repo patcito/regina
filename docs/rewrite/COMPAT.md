@@ -202,7 +202,7 @@ dark terminal theme (A5, `docs/agent-theme.md`).
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `project.icon` (also with `on`, only when the
-core lists `project_icon`), `terminal.attach`, `terminal.run`,
+core lists `project_icon`), `agent.theme` (only when the core lists `agent_theme`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
 `machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from

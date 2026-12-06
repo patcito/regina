@@ -1025,6 +1025,12 @@ What the desktop adds (all of it also harmless on a phone):
     The app checks the bytes against the type, makes it a `data:` URL (`Section.icon`, `Row.projectIcon`) and draws it
     in place of the letter (`SpaceAvatar`); a terminal row draws it in place of its program glyph unless an agent runs
     there, whose logo stays. No icon, an older core or a failed call: the letter, as before.
+  - **Agents follow the theme** (Settings > Themes > Agents, `regina_app::agent_theme`, docs/agent-theme.md). A switch,
+    on unless turned off (`agentTheme`, kept with the app). Its terminals' colours always reach the programs (FACTS,
+    per tab); this switch also asks each connected host's core that lists `agent_theme` to set its agents' theme key
+    with `agent.theme {scheme}`: the light or dark of the host's own theme (Theme for This Host), else of the app's.
+    Asked once per connection and again when that changes; off asks `{restore: true}` once per connection. A failed call
+    is asked again after a minute. The page lists what the active host's core said for each installed agent.
   - **New Worktree / Open Worktree** (0.1.27's `worktree` mod), from the space menu, in a dialog. New: the field starts as
     the space's branch; Create runs `git show-ref --verify --quiet refs/heads/<branch>` in the main checkout, then
     `git worktree add <path> <branch>` (it exists) or `git worktree add -b <branch> <path> HEAD` in the space's
