@@ -4079,3 +4079,182 @@ test "the agents follow the theme by default, and the switch turns that off and 
   expect state agentTheme == false
   expect tree missing "agent-theme-claude"
   expect text "agent-theme-hint" == "Agents keep their own theme settings. The ones Regina changed were put back."
+
+// The Telegram bridge (docs/telegram-bridge.md): a tab's right-click menu opens its Telegram dialog, which links
+// the tab on its host's core (the demo core: one bot, @demo_regina_bot, and one held sender, Sam). A token typed
+// there goes to the core and is never shown back; input goes on only after the warning.
+test "a tab's Telegram dialog links it to a chat, asks before input goes on, and never shows a token back"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  expect tree has "tmenu-telegram"
+  tap "tmenu-telegram"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state tgKey == "demostudio~1"
+  expect tree has "tg-dialog"
+  expect text "tg-state" == "Not linked"
+  expect tree missing "tg-output"
+  expect tree missing "tab-tg-demostudio~1"
+  type "tg-token" "123456:FAKE-demo-token-ABCDEFGHIJKLMNOP"
+  tap "tg-token-save"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state tgToken == ""
+  expect text "tg-bot" == "This tab's own bot @demo_regina_bot"
+  type "tg-chat" "-1001234567890"
+  tap "tg-chat-save"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "tg-output"
+  expect tree has "tg-held-777"
+  // Input: a warning first, and nothing changes until Turn On.
+  tap "tg-input"
+  clock settle
+  expect tree has "tg-warn"
+  expect tree missing "tg-live"
+  tap "tg-input-confirm"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree missing "tg-warn"
+  expect text "tg-live" == "Typing from Telegram"
+  // The held sender: allowed.
+  tap "tg-allow-777"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree missing "tg-held-777"
+  // A bad allowed list is refused in the app, with the reason.
+  type "tg-allow" "777, @pat"
+  tap "tg-allow-save"
+  clock settle
+  clock +1000
+  clock data
+  expect text "tg-note" == "“@pat” is not a Telegram user id (a positive number)"
+  // Closed: the tab shows that Telegram can type into it.
+  tap "tg-done"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state tgKey == ""
+  expect tree has "tab-tg-demostudio~1"
+
+test "unlinking a tab from its Telegram dialog takes its badge away"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-telegram"
+  clock settle
+  clock +1000
+  clock data
+  type "tg-token" "123456:FAKE-demo-token-ABCDEFGHIJKLMNOP"
+  tap "tg-token-save"
+  clock settle
+  clock +1000
+  clock data
+  type "tg-chat" "-100777"
+  tap "tg-chat-save"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "tg-test"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "tg-note" == "A test message was sent to the chat."
+  tap "tg-unlink"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "tg-state" == "Not linked"
+  expect tree missing "tg-output"
+  tap "tg-done"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-tg-demostudio~1"
+
+test "Settings > General > Telegram sets the general bot and the switches on the active host's core"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-general"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "tg-settings"
+  expect text "set-tg-bot" == "None"
+  type "set-tg-token" "123456:FAKE-demo-token-ABCDEFGHIJKLMNOP"
+  tap "set-tg-token-save"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state tgGenToken == ""
+  expect text "set-tg-bot" == "bot @demo_regina_bot"
+  tap "set-tg-input"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state tgGen.input == false
+  // A token Telegram (here the demo core) refuses: the reason, nothing kept.
+  type "set-tg-token" "not-a-token"
+  tap "set-tg-token-save"
+  clock settle
+  clock +1000
+  clock data
+  expect text "set-tg-note" == "refused: that is not a bot token (BotFather gives one like 123456789:AA…)"
+  tap "set-tg-token-clear"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "set-tg-bot" == "None"

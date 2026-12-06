@@ -62,7 +62,7 @@ mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    AgentRow, AppColors, About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    AgentRow, TgChat, TgGeneral, TgHeld, TgKind, TgLink, AppColors, About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
@@ -620,6 +620,121 @@ fn agent_line(a: &regina_app::agent_theme::AgentState) -> String {
     }
 }
 
+fn tg_link_empty(offered: bool) -> Value {
+    TgLink {
+        offered,
+        linked: false,
+        token: "none".into(),
+        bot: String::new(),
+        general_bot: String::new(),
+        chat: String::new(),
+        output: true,
+        screen: true,
+        input: false,
+        confirm: true,
+        hear_agents: false,
+        allow: String::new(),
+        unaddressed: "one".into(),
+        muted: vec![],
+        pending: vec![],
+        chats: vec![],
+        state: String::new(),
+        note: String::new(),
+        note_error: false,
+        busy: false,
+        live: false,
+    }
+    .to_value()
+}
+
+/// A tab's Telegram link for its dialog: the masked bot, never a token.
+fn tg_link(core: &regina_app::core::AppCore, key: &regina_app::model::TerminalKey) -> Value {
+    use regina_app::telegram::{bot_words, kind_words};
+    if !core.telegram_offered(&key.host) {
+        return tg_link_empty(false);
+    }
+    let st = core.telegram_status(&key.host).unwrap_or_default();
+    let (note_error, note) = core.telegram_note(&key.encode());
+    let busy = core.telegram_busy(&key.host, &key.encode());
+    let general_bot = if st.general { bot_words(&st.general_bot, st.general_bot_id) } else { String::new() };
+    let Some(l) = core.telegram_link(key) else {
+        return TgLink {
+            offered: true,
+            linked: false,
+            token: "none".into(),
+            bot: String::new(),
+            general_bot,
+            chat: String::new(),
+            output: true,
+            screen: true,
+            input: false,
+            confirm: true,
+            hear_agents: false,
+            allow: String::new(),
+            unaddressed: "one".into(),
+            muted: vec![],
+            pending: vec![],
+            chats: st.chats_for(st.general_bot_id).into_iter().map(|c| TgChat { id: c.id.to_string(), title: c.title }).collect(),
+            state: "Not linked".into(),
+            note,
+            note_error,
+            busy,
+            live: false,
+        }
+        .to_value();
+    };
+    TgLink {
+        offered: true,
+        linked: true,
+        token: l.token.clone(),
+        bot: bot_words(&l.bot, l.bot_id),
+        general_bot,
+        chat: l.chat.map(|c| c.to_string()).unwrap_or_default(),
+        output: l.output,
+        screen: l.screen,
+        input: l.input,
+        confirm: l.confirm,
+        hear_agents: l.hear_agents,
+        allow: l.allow.iter().map(i64::to_string).collect::<Vec<_>>().join(", "),
+        unaddressed: l.unaddressed.clone(),
+        muted: l.muted.iter().map(|k| TgKind { id: k.clone(), words: kind_words(k).into() }).collect(),
+        pending: l.pending.iter().map(|h| TgHeld { user: h.user.to_string(), name: h.name.clone(), text: h.text.clone() }).collect(),
+        chats: st.chats_for(l.bot_id).into_iter().map(|c| TgChat { id: c.id.to_string(), title: c.title }).collect(),
+        state: l.state_words(),
+        note,
+        note_error,
+        busy,
+        live: l.live_input,
+    }
+    .to_value()
+}
+
+fn tg_general_empty(offered: bool) -> Value {
+    TgGeneral { offered, enabled: true, input: true, redact_defaults: true, token: false, bot: String::new(), redact: String::new(), note: String::new(), note_error: false, busy: false }.to_value()
+}
+
+/// Settings > General > Telegram for one host's core.
+fn tg_general(core: &regina_app::core::AppCore, host: &str) -> Value {
+    if !core.telegram_offered(host) {
+        return tg_general_empty(false);
+    }
+    let Some(st) = core.telegram_status(host) else { return tg_general_empty(true) };
+    let (note_error, note) = core.telegram_note(host);
+    TgGeneral {
+        offered: true,
+        enabled: st.enabled,
+        input: st.input,
+        redact_defaults: st.redact_defaults,
+        token: st.general,
+        bot: if st.general { regina_app::telegram::bot_words(&st.general_bot, st.general_bot_id) } else { String::new() },
+        redact: st.redact.join("\n"),
+        note,
+        note_error,
+        busy: core.telegram_busy(host, host),
+    }
+    .to_value()
+}
+
 /// `themeBackgroundPrune(themeBgs)`, sent each time the list changes: the copies the previous list drew and this one
 /// does not are deleted from `backgrounds/` (background.rs `forget`). The first list seen (at launch) deletes nothing.
 fn background_prune(bgs: &[String]) -> Value {
@@ -961,7 +1076,9 @@ fn placeholder(source: &str) -> Option<Value> {
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
         "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new() }.to_value(),
-        "agentThemeRows" => Value::list(vec![]),
+        "agentThemeRows" | "telegramLive" => Value::list(vec![]),
+        "telegramLink" => tg_link_empty(false),
+        "telegramGeneral" => tg_general_empty(false),
         "controlInbox" => Value::list(vec![]),
         "controlAck" => reply(true, String::new(), "", String::new()),
         "coreStatus" => CoreStatus {
@@ -1180,6 +1297,59 @@ impl Regina {
                     .map(|a| AgentRow { id: a.agent.clone(), name: agent_name(&a.agent).into(), line: agent_line(&a) }.to_value())
                     .collect();
                 Value::list(rows)
+            }
+            // The tab's Telegram dialog (docs/telegram-bridge.md): (key, now, demoMode). What the terminal's host's
+            // core says of its link, never a token.
+            "telegramLink" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let k = text(args, 0);
+                let Some(key) = regina_app::model::TerminalKey::decode(&k) else { return Ok(Answer::Now(tg_link_empty(false))) };
+                tg_link(core, &key)
+            }
+            // Settings > General > Telegram for a host: (host, now, demoMode).
+            "telegramGeneral" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                tg_general(core, &text(args, 0))
+            }
+            // The tabs whose link types messages now (their badge): (now, demoMode).
+            "telegramLive" => {
+                core.set_demo(flag(args, 1));
+                core.tick(number(args, 0));
+                Value::list(core.telegram_live().iter().map(|k| Value::str(k)).collect())
+            }
+            // A change from the dialog: (key, field, value, demoMode).
+            "telegramLinkSet" => {
+                core.set_demo(flag(args, 3));
+                let Some(key) = regina_app::model::TerminalKey::decode(&text(args, 0)) else { return Ok(Answer::Now(refused("no terminal"))) };
+                match core.telegram_link_set(&key, &text(args, 1), &text(args, 2)) {
+                    Ok(()) => ok(""),
+                    Err(e) => refused(e),
+                }
+            }
+            // Mute, approve, test or clear: (key, op, a, b, demoMode).
+            "telegramLinkOp" => {
+                core.set_demo(flag(args, 4));
+                let Some(key) = regina_app::model::TerminalKey::decode(&text(args, 0)) else { return Ok(Answer::Now(refused("no terminal"))) };
+                match core.telegram_link_op(&key, &text(args, 1), &text(args, 2), &text(args, 3)) {
+                    Ok(()) => ok(""),
+                    Err(e) => refused(e),
+                }
+            }
+            // Settings > General > Telegram: (host, field, value, demoMode).
+            "telegramGeneralSet" => {
+                core.set_demo(flag(args, 3));
+                match core.telegram_general_set(&text(args, 0), &text(args, 1), &text(args, 2)) {
+                    Ok(()) => ok(""),
+                    Err(e) => refused(e),
+                }
+            }
+            // The dialog opened or closed: the host's status is asked again. (host, demoMode).
+            "telegramRefresh" => {
+                core.set_demo(flag(args, 1));
+                core.telegram_refresh(&text(args, 0));
+                ok("")
             }
             "importPrevious" => {
                 core.set_demo(flag(args, 1));
@@ -2500,7 +2670,8 @@ impl Regina {
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
-        "machines" | "worktreeView" | "previousState" | "agentThemeRows" => Some(number(args, 1)),
+        "machines" | "worktreeView" | "previousState" | "agentThemeRows" | "telegramLink" | "telegramGeneral" => Some(number(args, 1)),
+        "telegramLive" => Some(number(args, 0)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
         _ => None,
     }

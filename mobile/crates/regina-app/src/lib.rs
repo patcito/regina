@@ -6,6 +6,7 @@
 //! the screens from.
 
 pub mod agent_theme;
+pub mod telegram;
 pub mod attention;
 pub mod backend;
 pub mod core_local;

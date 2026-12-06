@@ -535,6 +535,57 @@ shape AgentRow
   name: string
   line: string
 
+// The Telegram bridge (docs/telegram-bridge.md): a tab's link as its host's core says (data/src/lib.rs
+// `tg_link`), never a token: `token` says where it comes from (own, general, none), `bot` is "bot @name".
+shape TgHeld
+  user: string
+  name: string
+  text: string
+
+shape TgChat
+  id: string
+  title: string
+
+shape TgKind
+  id: string
+  words: string
+
+shape TgLink
+  offered: bool
+  linked: bool
+  token: string
+  bot: string
+  generalBot: string
+  chat: string
+  output: bool
+  screen: bool
+  input: bool
+  confirm: bool
+  hearAgents: bool
+  allow: string
+  unaddressed: string
+  muted: TgKind[]
+  pending: TgHeld[]
+  chats: TgChat[]
+  state: string
+  note: string
+  noteError: bool
+  busy: bool
+  live: bool
+
+// Settings > General > Telegram for the active host's core.
+shape TgGeneral
+  offered: bool
+  enabled: bool
+  input: bool
+  redactDefaults: bool
+  token: bool
+  bot: string
+  redact: string
+  note: string
+  noteError: bool
+  busy: bool
+
 shape PreviousState
   offered: bool
   path: string
@@ -941,6 +992,22 @@ component Regina
   state dlDraft = ""
   // The space or tab a menu or dialog is about (host, space id, tab id; a loose terminal has no tab id, its key is wsKey), its name, and the name being typed.
   state wsHost = ""
+  // The tab's Telegram dialog: its terminal key and host, the drafts of its fields (a token draft is never
+  // filled from an answer: the core never gives one back), the warning before input goes on.
+  state tgKey = ""
+  state tgHost = ""
+  state tgName = ""
+  state tgToken = ""
+  state tgChat = ""
+  state tgChatEdit = false
+  state tgAllow = ""
+  state tgAllowEdit = false
+  state tgWarn = false
+  state tgErr = ""
+  state tgGenToken = ""
+  state tgRedact = ""
+  state tgRedactEdit = false
+  state tgGenErr = ""
   state wsSpace = ""
   state wsTab = ""
   state wsKey = ""
@@ -1044,6 +1111,11 @@ component Regina
   resource prevSt = previousState(home.activeHost, now, demoMode) when home.activeHost != "" and now > 0 as shape PreviousState else empty(offered=false, path="", busy=false, note="", error="") transient
   // What the active host's agents were set to (Settings > Themes > Agents).
   resource agentThemeList = agentThemeRows(home.activeHost, now, demoMode) when onPage == "themes" and home.activeHost != "" as shape AgentRow[] else empty() transient
+  // The Telegram bridge (docs/telegram-bridge.md): the open dialog's tab, Settings > General > Telegram for the
+  // active host, and the tabs whose link types messages now (their badge). Only cores with `telegram_bridge`.
+  resource tg = telegramLink(tgKey, now, demoMode) when tgKey != "" and now > 0 as shape TgLink else empty(offered=false, linked=false, token="none", bot="", generalBot="", chat="", output=true, screen=true, input=false, confirm=true, hearAgents=false, allow="", unaddressed="one", muted=[], pending=[], chats=[], state="", note="", noteError=false, busy=false, live=false) transient
+  resource tgGen = telegramGeneral(home.activeHost, now, demoMode) when onPage == "general" and home.activeHost != "" and now > 0 as shape TgGeneral else empty(offered=false, enabled=true, input=true, redactDefaults=true, token=false, bot="", redact="", note="", noteError=false, busy=false) transient
+  resource tgLive = telegramLive(now, demoMode) when now > 0 as shape string[] else empty() transient
   // The system's appearance ("light" or "dark"): what a light/dark theme pair follows when Appearance is Auto.
   resource sysApp = systemAppearance(now) when desktop and now > 0 as shape string else empty()
   resource themeList = themes() as shape Theme[] else empty()
@@ -1101,6 +1173,9 @@ component Regina
   mutation machined as shape Reply refreshes mach then afterMachine
   mutation imported as shape Reply refreshes prevSt then afterImport
   mutation agentThemeSent as shape Reply refreshes agentThemeList
+  mutation tgSent as shape Reply refreshes tg then afterTg
+  mutation tgGenSent as shape Reply refreshes tgGen then afterTgGen
+  mutation tgRefreshed as shape Reply
   mutation worktreeEdited as shape Reply queue refreshes wt, home then afterWorktree
   mutation notified as shape Reply
   mutation notifyAcked as shape Reply
@@ -2044,6 +2119,98 @@ component Regina
       themeQuery = ""
       themeSel = 0
       showModal("theme-pick")
+  // The tab's Telegram dialog (docs/telegram-bridge.md): set up on the core of the tab's host, which routes a
+  // machine's terminal (`machine/tN`) to that machine's core.
+  action openTelegram
+    tgKey = wsKey
+    tgHost = wsHost
+    tgName = wsName
+    tgToken = ""
+    tgChat = ""
+    tgChatEdit = false
+    tgAllow = ""
+    tgAllowEdit = false
+    tgWarn = false
+    tgErr = ""
+    send tgRefreshed = telegramRefresh(wsHost, demoMode)
+    showModal("telegram")
+  action tgClosed
+    if tgHost != ""
+      send tgRefreshed = telegramRefresh(tgHost, demoMode)
+    tgKey = ""
+    tgToken = ""
+    tgWarn = false
+  action tgSet(field: string, value: string)
+    tgErr = ""
+    send tgSent = telegramLinkSet(tgKey, field, value, demoMode)
+  action tgSwitch(field: string, on: bool)
+    tgSet(field, on ? "true" : "false")
+  // Input on asks first: allowed Telegram users type into this terminal.
+  action tgInputSwitch(on: bool)
+    if on
+      tgWarn = true
+    else
+      tgWarn = false
+      tgSet("input", "false")
+  action tgInputConfirm
+    tgWarn = false
+    tgSet("input", "true")
+  action tgWarnCancel
+    tgWarn = false
+  action tgPick(field: string, v: string)
+    tgSet(field, v)
+  action tgEditToken(v: string)
+    tgToken = v
+  action tgSaveToken
+    let t = tgToken.trim()
+    tgToken = ""
+    if t != ""
+      tgSet("token", t)
+  action tgEditChat(v: string)
+    tgChat = v
+    tgChatEdit = true
+  action tgSaveChat
+    tgChatEdit = false
+    tgSet("chat", tgChat.trim())
+  action tgPickChat(id: string)
+    tgChat = id
+    tgChatEdit = false
+    tgSet("chat", id)
+  action tgEditAllow(v: string)
+    tgAllow = v
+    tgAllowEdit = true
+  action tgSaveAllow
+    tgAllowEdit = false
+    tgSet("allow", tgAllow)
+  action tgOp(op: string, a: string, b: string)
+    tgErr = ""
+    send tgSent = telegramLinkOp(tgKey, op, a, b, demoMode)
+  action afterTg
+    tgErr = reply(tgSent)
+  // Settings > General > Telegram, on the active host's core.
+  action tgGenSwitch(field: string, on: bool)
+    tgGenErr = ""
+    send tgGenSent = telegramGeneralSet(home.activeHost, field, on ? "true" : "false", demoMode)
+  action tgEditGenToken(v: string)
+    tgGenToken = v
+  action tgSaveGenToken
+    let t = tgGenToken.trim()
+    tgGenToken = ""
+    if t != ""
+      tgGenErr = ""
+      send tgGenSent = telegramGeneralSet(home.activeHost, "token", t, demoMode)
+  action tgClearGenToken
+    tgGenErr = ""
+    send tgGenSent = telegramGeneralSet(home.activeHost, "token", "", demoMode)
+  action tgEditRedact(v: string)
+    tgRedact = v
+    tgRedactEdit = true
+  action tgSaveRedact
+    tgRedactEdit = false
+    tgGenErr = ""
+    send tgGenSent = telegramGeneralSet(home.activeHost, "redact", tgRedact, demoMode)
+  action afterTgGen
+    tgGenErr = reply(tgGenSent)
   // A tab's menu: the tab (a terminal no tab holds is its own tab, by its key), its space or its host.
   action pickForTab(kind: string)
     openThemePick(kind, wsHost, kind == "host" ? "" : wsSpace, kind == "tab" ? (wsTab != "" ? wsTab : wsKey) : "", kind == "host" ? hostNameIn(hostList, wsHost) : (kind == "space" ? spaceNameIn(home.hosts, wsHost, wsSpace) : (wsSpace != "" ? `${spaceNameIn(home.hosts, wsHost, wsSpace)}, tab ${wsName}` : wsName)))
@@ -3586,6 +3753,8 @@ component Regina
                             text tabText(t) font-size=12.5 font-weight=(t.active ? 500 : 400) color=(t.active ? ui.fg : ui.muted) flex=1 min-width=0 line-clamp=1 text-align="left" testId=`tab-title-${t.key}`
                             if t.status != "idle"
                               TabStatus(status=t.status, agent=t.agent, size=12, tid=`tab-status-${t.key}`)
+                            if tgLive.includes(t.key)
+                              image "symbol:share" color="AccentColor" width=11 height=11 flex-shrink=0 aria-label="Typing from Telegram" testId=`tab-tg-${t.key}`
                           view width=22 height=22 margin-right=4 display="flex" align-items="center" justify-content="center" flex-shrink=0
                             if t.active or hoverKey == t.key
                               button press=closeTabItem(t.id, t.key, tabText(t)) aria-label=`Close ${tabText(t)}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" testId=`tab-close-${t.key}`
@@ -3637,6 +3806,8 @@ component Regina
                           text tabText(t) font-size=13 font-weight=(t.active ? 500 : 400) color=(t.active ? ui.fg : ui.muted) flex=1 min-width=0 line-clamp=1 overflow="hidden" text-overflow="ellipsis" white-space="nowrap" text-align="left" testId=`tab-title-${t.key}`
                           if t.status != "idle"
                             TabStatus(status=t.status, agent=t.agent, size=12, tid=`tab-status-${t.key}`)
+                          if tgLive.includes(t.key)
+                            image "symbol:share" color="AccentColor" width=12 height=12 flex-shrink=0 aria-label="Typing from Telegram" testId=`tab-tg-${t.key}`
                         // The open tab's close: a finger-sized target at its end (the others close from their menu).
                         if t.active
                           button press=closeTabItem(t.id, t.key, tabText(t)) aria-label=`Close ${tabText(t)}` appearance="none" width=34 height=36 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`tab-close-${t.key}`
@@ -4177,6 +4348,36 @@ component Regina
                           text kindWords(nth(o.split("|"), 0)) font="-exact-footnote" color=ui.muted
                         button press=optReenable(o) buttonStyle="bordered" aria-label=`Re-enable ${kindWords(nth(o.split("|"), 0))} from ${nth(o.split("|"), 2)}` testId=`notify-on-${offPair(o)}`
                           text "Re-enable"
+                // The Telegram bridge of the active host's core (docs/telegram-bridge.md); a core without it shows nothing.
+                if tgGen.offered
+                  section testId="tg-settings"
+                    header
+                      text "Telegram"
+                    row
+                      text "Telegram Bridge"
+                      input type="checkbox" switch checked=tgGen.enabled change=tgGenSwitch("enabled") aria-label="Telegram Bridge" testId="set-tg-enabled"
+                    row
+                      text "Allow Input from Telegram"
+                      input type="checkbox" switch checked=tgGen.input change=tgGenSwitch("input") disabled=(not tgGen.enabled) aria-label="Allow Input from Telegram" testId="set-tg-input"
+                    row
+                      text "General Bot" flex=1
+                      text (tgGen.token ? tgGen.bot : "None") color=ui.muted testId="set-tg-bot"
+                    row gap=8
+                      input value=tgGenToken input=tgEditGenToken submit=tgSaveGenToken type="password" placeholder=(tgGen.token ? "Replace the general bot's token" : "Bot token from @BotFather") aria-label="General Bot Token" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="set-tg-token"
+                      button press=tgSaveGenToken disabled=(tgGenToken.trim() == "" or tgGen.busy) testId="set-tg-token-save"
+                        text "Set"
+                      if tgGen.token
+                        button press=tgClearGenToken destructive=true disabled=tgGen.busy testId="set-tg-token-clear"
+                          text "Clear"
+                    row
+                      text "Redact Secrets"
+                      input type="checkbox" switch checked=tgGen.redactDefaults change=tgGenSwitch("redact_defaults") aria-label="Redact Secrets" testId="set-tg-redact-defaults"
+                    row gap=8
+                      textarea value=(tgRedactEdit ? tgRedact : tgGen.redact) input=tgEditRedact placeholder="More patterns to redact, one per line (regular expressions)" aria-label="More Patterns to Redact" rows=3 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="set-tg-redact"
+                      button press=tgSaveRedact disabled=(not tgRedactEdit or tgGen.busy) testId="set-tg-redact-save"
+                        text "Save"
+                    footer
+                      text (tgGenErr != "" ? tgGenErr : (tgGen.note != "" ? tgGen.note : "For the computer the active host runs on. Link a tab to a Telegram chat from its right-click menu, Telegram…. The token stays on that computer and is never shown again. Redacted secrets (API keys, tokens, private keys, passwords) are replaced before anything is sent.")) color=((tgGenErr != "" or tgGen.noteError) ? ui.danger : ui.muted) testId="set-tg-note"
                 section
                   row
                     text "Reconnect Automatically"
@@ -4933,6 +5134,11 @@ component Regina
           button press=pickForTab("host") popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-theme-host"
             image "symbol:icon.set-themes"
             text "Theme for This Host…"
+        // Link this tab to a Telegram chat (docs/telegram-bridge.md).
+        if wsKey != ""
+          button press=openTelegram popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-telegram"
+            image "symbol:share"
+            text "Telegram…"
         button press=askWsClose destructive=true popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-close"
           image "symbol:close"
           text (wsTab != "" ? "Close Tab" : "Close Session")
@@ -5151,6 +5357,103 @@ component Regina
           if wtMode == "new"
             button press=wtCreate buttonStyle="filled" disabled=(not wt.ready or wt.busy or wtText.trim() == "") testId="wt-create"
               text (wt.busy ? "Creating…" : "Create")
+      // A tab's Telegram link (docs/telegram-bridge.md). A token typed here goes to the core and is never shown back.
+      dialog id="telegram" aria-label=`Telegram for ${tgName}` close=tgClosed testId="tg-dialog" display="flex" flex-direction="column" gap=10 background-color=ui.raised color=ui.fg padding=20 border-radius=16 width="calc(100% - 48px)" max-width="34rem"
+        row align-items="baseline" gap=8
+          text `Telegram for ${tgName}` font-weight=600 flex=1 min-width=0 line-clamp=1 testId="tg-title"
+          if tg.live
+            text "Typing from Telegram" font="-exact-caption1" color="AccentColor" testId="tg-live"
+        if not tg.offered
+          text "This host's core has no Telegram bridge yet: update it (rgn update) to link this tab." font="-exact-footnote" color=ui.muted testId="tg-unoffered"
+        else
+          scroll display="flex" flex-direction="column" gap=10 max-height=460 overflow-y="auto" testId="tg-body"
+            text tg.state font="-exact-footnote" color=ui.muted testId="tg-state"
+            column gap=4
+              text "Bot" font-weight=500
+              text (tg.token == "own" ? `This tab's own ${tg.bot}` : (tg.generalBot != "" ? `The general ${tg.generalBot}, from Settings > General > Telegram` : "No general bot yet: set one in Settings > General > Telegram, or give this tab its own.")) font="-exact-footnote" color=ui.muted testId="tg-bot"
+              row gap=8
+                input value=tgToken input=tgEditToken submit=tgSaveToken type="password" placeholder=(tg.token == "own" ? "Replace this tab's bot token" : "This tab's own bot token (from @BotFather)") aria-label="Bot Token for This Tab" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-token"
+                button press=tgSaveToken disabled=(tgToken.trim() == "" or tg.busy) testId="tg-token-save"
+                  text "Set"
+              if tg.token == "own"
+                button press=tgPick("token", "") disabled=tg.busy testId="tg-use-general"
+                  text "Use the General Bot"
+            column gap=4
+              text "Chat" font-weight=500
+              row gap=8
+                input value=(tgChatEdit ? tgChat : tg.chat) input=tgEditChat submit=tgSaveChat placeholder="Chat id, such as -1001234567890" aria-label="Chat ID" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-chat"
+                button press=tgSaveChat disabled=(not tgChatEdit or tg.busy) testId="tg-chat-save"
+                  text (tg.linked ? "Set" : "Link")
+              if tg.chats.length > 0
+                text "Chats this bot saw (write in the group to have it listed):" font="-exact-footnote" color=ui.muted
+                for c in tg.chats key=c.id
+                  button press=tgPickChat(c.id) appearance="none" display="flex" padding="4px 8px" border-radius=8 background-color=(tg.chat == c.id ? ui.fill : "transparent") text-align="left" testId=`tg-chat-${c.id}`
+                    text `${c.title != "" ? c.title : "Untitled"} (${c.id})` font-size=12.5 color=ui.fg line-clamp=1
+            if tg.linked
+              row align-items="center" gap=8
+                text "Send Output" flex=1
+                input type="checkbox" switch checked=tg.output change=tgSwitch("output") aria-label="Send Output" testId="tg-output"
+              row align-items="center" gap=8
+                text "Screen Text" flex=1
+                input type="checkbox" switch checked=tg.screen change=tgSwitch("screen") disabled=(not tg.output) aria-label="Screen Text" testId="tg-screen"
+              row align-items="center" gap=8
+                text "Type Messages from Telegram" flex=1
+                input type="checkbox" switch checked=(tg.input or tgWarn) change=tgInputSwitch aria-label="Type Messages from Telegram" testId="tg-input"
+              if tgWarn
+                row align-items="center" gap=8 testId="tg-warn"
+                  text "The allowed Telegram users will be able to type into this terminal, as if at its keyboard." font="-exact-footnote" color=ui.danger flex=1
+                  button press=tgWarnCancel testId="tg-warn-cancel"
+                    text "Cancel"
+                  button press=tgInputConfirm buttonStyle="filled" testId="tg-input-confirm"
+                    text "Turn On"
+              row align-items="center" gap=8
+                text "Ask Before a New Sender" flex=1
+                input type="checkbox" switch checked=tg.confirm change=tgSwitch("confirm") aria-label="Ask Before a New Sender" testId="tg-confirm"
+              row align-items="center" gap=8
+                text "Hear the Other Agents" flex=1
+                input type="checkbox" switch checked=tg.hearAgents change=tgSwitch("hear_agents") aria-label="Hear the Other Agents" testId="tg-hear"
+              column gap=4
+                text "Allowed Senders" font-weight=500
+                row gap=8
+                  input value=(tgAllowEdit ? tgAllow : tg.allow) input=tgEditAllow submit=tgSaveAllow placeholder="Telegram user ids, such as 12345678, 23456789" aria-label="Allowed Senders" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-allow"
+                  button press=tgSaveAllow disabled=(not tgAllowEdit or tg.busy) testId="tg-allow-save"
+                    text "Save"
+              row align-items="center" gap=8
+                text "Messages Without a Mention" flex=1
+                select value=tg.unaddressed change=tgPick("unaddressed") aria-label="Messages Without a Mention or a Reply" testId="tg-unaddressed"
+                  option "To the only tab here" value="one"
+                  option "To every tab here" value="all"
+                  option "To no tab" value="none"
+              if tg.pending.length > 0
+                column gap=4 testId="tg-pending"
+                  text "Waiting to Be Allowed" font-weight=500
+                  for p in tg.pending key=p.user
+                    row align-items="center" gap=8 testId=`tg-held-${p.user}`
+                      column flex=1 min-width=0
+                        text `${p.name} (${p.user})` line-clamp=1
+                        text p.text font="-exact-footnote" color=ui.muted line-clamp=1
+                      button press=tgOp("approve", p.user, "false") testId=`tg-refuse-${p.user}`
+                        text "Refuse"
+                      button press=tgOp("approve", p.user, "true") buttonStyle="filled" testId=`tg-allow-${p.user}`
+                        text "Allow"
+              if tg.muted.length > 0
+                column gap=4 testId="tg-muted"
+                  text "Turned Off (⛔)" font-weight=500
+                  for k in tg.muted key=k.id
+                    row align-items="center" gap=8 testId=`tg-muted-${k.id}`
+                      text k.words flex=1 min-width=0 line-clamp=1
+                      button press=tgOp("mute", k.id, "false") testId=`tg-unmute-${k.id}`
+                        text "Send Again"
+              row gap=8
+                button press=tgOp("test", "", "") disabled=tg.busy testId="tg-test"
+                  text "Send Test Message"
+                button press=tgOp("clear", "", "") destructive=true disabled=tg.busy testId="tg-unlink"
+                  text "Unlink"
+        if tgErr != "" or tg.note != ""
+          text (tgErr != "" ? tgErr : tg.note) role="status" font="-exact-footnote" color=((tgErr != "" or tg.noteError) ? ui.danger : ui.muted) testId="tg-note"
+        row gap=8 justify-content="flex-end"
+          button commandfor="telegram" command="close" testId="tg-done"
+            text "Done"
       dialog id="shortcut-edit" aria-label="Edit Shortcut" keycapture=captureKey close=cancelCapture testId="shortcut-dialog" display="flex" flex-direction="column" gap=12 background-color=ui.raised color=ui.fg padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
         column gap=2
           text capTitle font-weight=600 testId="sc-edit-title"

@@ -155,6 +155,10 @@ pub struct MockBackend {
     pub icon_calls: u64,
     /// Each `agent.theme` call: (host, params).
     pub agent_theme_calls: Vec<(String, String)>,
+    /// Each `telegram.*` call: (host, method, params).
+    pub telegram_calls: Vec<(String, String, String)>,
+    /// The demo core's Telegram bridge, per host.
+    telegram: BTreeMap<String, crate::telegram::Status>,
 }
 
 impl Default for MockBackend {
@@ -439,6 +443,8 @@ impl MockBackend {
             old_core: false,
             icon_calls: 0,
             agent_theme_calls: Vec::new(),
+            telegram_calls: Vec::new(),
+            telegram: BTreeMap::new(),
         }
     }
 
@@ -857,9 +863,9 @@ impl Backend for MockBackend {
         let h = self.hosts.get(host)?;
         h.state.is_connected().then(|| ServerInfo {
             version: "rgn 0.1.26".into(),
-            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE]
+            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE, crate::telegram::FEATURE]
                 .into_iter()
-                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE))
+                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE && *f != crate::telegram::FEATURE))
                 .map(String::from)
                 .collect(),
             machine: h.config.name.clone(),
@@ -1266,6 +1272,12 @@ impl Backend for MockBackend {
                 ]})
                 .to_string())
             }
+            m if m.starts_with("telegram.") && self.old_core => Err(format!("unknown method {m}")),
+            m if m.starts_with("telegram.") => {
+                self.telegram_calls.push((host.to_string(), m.to_string(), params.clone()));
+                let st = self.telegram.entry(host.to_string()).or_insert_with(|| crate::telegram::Status { enabled: true, input: true, redact_defaults: true, ..Default::default() });
+                demo_telegram(st, m, &p)
+            }
             other => Err(format!("the demo core has no {other}")),
         };
         self.events.push(BackendEvent::Rpc { host: host.into(), token, result });
@@ -1298,6 +1310,133 @@ impl MockBackend {
     /// How many `exec` runs the demo answered (tests).
     pub fn exec_count(&self) -> u64 {
         self.exec_seq
+    }
+}
+
+/// The demo core's Telegram bridge (docs/telegram-bridge.md): the same answers a core gives, kept in
+/// memory, with one demo bot `@demo_regina_bot` for any token of the right shape. A token is never kept:
+/// only whether one is set, as the core shows it. A tab linked with "Ask before a new sender" on gets one
+/// held demo sender (Sam, 777) to allow or refuse.
+fn demo_telegram(st: &mut crate::telegram::Status, method: &str, p: &serde_json::Value) -> Result<String, String> {
+    use crate::telegram::{Held, Link};
+    use serde_json::json;
+    const BOT: (i64, &str) = (123456, "demo_regina_bot");
+    let token_ok = |v: &serde_json::Value| -> Result<Option<bool>, String> {
+        match v {
+            serde_json::Value::Null => Ok(Some(false)),
+            serde_json::Value::String(t) => {
+                let ok = t.split_once(':').is_some_and(|(id, rest)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && rest.len() >= 20);
+                if ok { Ok(Some(true)) } else { Err("refused: that is not a bot token (BotFather gives one like 123456789:AA…)".into()) }
+            }
+            _ => Ok(None),
+        }
+    };
+    let link_view = |st: &crate::telegram::Status, l: &Link| -> serde_json::Value {
+        let has_token = l.token == "own" || (l.token == "general" && st.general);
+        let live = st.enabled && st.input && l.input && l.chat.is_some() && has_token && (!l.allow.is_empty() || l.confirm);
+        json!({
+            "terminal": l.terminal, "linked": true,
+            "token": if has_token { l.token.as_str() } else { "none" },
+            "bot": if has_token { json!({"id": BOT.0, "username": BOT.1}) } else { serde_json::Value::Null },
+            "chat": l.chat, "output": l.output, "screen": l.screen, "input": l.input, "allow": l.allow, "refused": [],
+            "confirm": l.confirm, "hear_agents": l.hear_agents, "unaddressed": l.unaddressed, "muted": l.muted,
+            "pending": l.pending.iter().map(|h| json!({"user": h.user, "name": h.name, "text": h.text, "ms": 1})).collect::<Vec<_>>(),
+            "state": if !st.enabled { "off" } else if has_token { "ok" } else { "no_token" }, "error": null, "live_input": live,
+        })
+    };
+    let status = |st: &crate::telegram::Status| -> String {
+        json!({
+            "enabled": st.enabled, "input": st.input, "redact_defaults": st.redact_defaults, "redact": st.redact,
+            "general": {"token": st.general, "bot": if st.general { json!({"id": BOT.0, "username": BOT.1}) } else { serde_json::Value::Null }},
+            "links": st.links.iter().map(|l| link_view(st, l)).collect::<Vec<_>>(),
+            "bots": if st.general || st.links.iter().any(|l| l.token == "own") { json!([{"id": BOT.0, "username": BOT.1, "state": "ok", "error": null, "chats_seen": [{"id": -1001234567890i64, "title": "Agents", "type": "supergroup", "ms": 1}]}]) } else { json!([]) },
+        })
+        .to_string()
+    };
+    let terminal = p["terminal"].as_str().unwrap_or_default().to_string();
+    match method {
+        "telegram.status" => Ok(status(st)),
+        "telegram.general.set" => {
+            if let Some(t) = p.get("token") {
+                if let Some(set) = token_ok(t)? {
+                    st.general = set;
+                }
+            }
+            for (k, f) in [("enabled", &mut st.enabled), ("input", &mut st.input), ("redact_defaults", &mut st.redact_defaults)] {
+                if let Some(b) = p[k].as_bool() {
+                    *f = b;
+                }
+            }
+            if let Some(r) = p["redact"].as_array() {
+                st.redact = r.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+            }
+            Ok(status(st))
+        }
+        "telegram.link.get" => Ok(match st.link(&terminal) {
+            Some(l) => link_view(st, l),
+            None => json!({"terminal": terminal, "linked": false, "token": "none", "bot": null, "chat": null, "live_input": false}),
+        }
+        .to_string()),
+        "telegram.link.set" => {
+            let own = match p.get("token") {
+                Some(t) => token_ok(t)?,
+                None => None,
+            };
+            if !st.links.iter().any(|l| l.terminal == terminal) {
+                st.links.push(Link { terminal: terminal.clone(), linked: true, token: "general".into(), output: true, screen: true, confirm: true, unaddressed: "one".into(), ..Default::default() });
+            }
+            let l = st.links.iter_mut().find(|l| l.terminal == terminal).expect("just made");
+            if let Some(o) = own {
+                l.token = if o { "own".into() } else { "general".into() };
+            }
+            if let Some(c) = p["chat"].as_i64() {
+                l.chat = Some(c);
+            }
+            for (k, f) in [("output", &mut l.output), ("screen", &mut l.screen), ("input", &mut l.input), ("confirm", &mut l.confirm), ("hear_agents", &mut l.hear_agents)] {
+                if let Some(b) = p[k].as_bool() {
+                    *f = b;
+                }
+            }
+            if let Some(a) = p["allow"].as_array() {
+                l.allow = a.iter().filter_map(|x| x.as_i64()).collect();
+            }
+            if let Some(u) = p["unaddressed"].as_str() {
+                l.unaddressed = u.into();
+            }
+            if l.chat.is_some() && l.confirm && l.pending.is_empty() && !l.allow.contains(&777) {
+                l.pending.push(Held { user: 777, name: "Sam (demo)".into(), text: "git status".into() });
+            }
+            let l = l.clone();
+            Ok(link_view(st, &l).to_string())
+        }
+        "telegram.link.clear" => {
+            let had = st.links.iter().any(|l| l.terminal == terminal);
+            st.links.retain(|l| l.terminal != terminal);
+            Ok(json!({"cleared": had}).to_string())
+        }
+        "telegram.link.mute" | "telegram.link.approve" | "telegram.link.test" => {
+            let Some(l) = st.links.iter_mut().find(|l| l.terminal == terminal) else { return Err(format!("not_found: {terminal} is not linked to Telegram")) };
+            match method {
+                "telegram.link.mute" => {
+                    let kind = p["kind"].as_str().unwrap_or_default().to_string();
+                    l.muted.retain(|k| *k != kind);
+                    if p["muted"].as_bool().unwrap_or(true) {
+                        l.muted.push(kind);
+                    }
+                }
+                "telegram.link.approve" => {
+                    let user = p["user"].as_i64().unwrap_or(0);
+                    l.pending.retain(|h| h.user != user);
+                    if p["allow"].as_bool().unwrap_or(true) && !l.allow.contains(&user) {
+                        l.allow.push(user);
+                    }
+                }
+                _ => return Ok(json!({"sent": true}).to_string()),
+            }
+            let l = l.clone();
+            Ok(link_view(st, &l).to_string())
+        }
+        other => Err(format!("unknown method {other}")),
     }
 }
 
