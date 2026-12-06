@@ -40,11 +40,18 @@ fn a_core_sized_grid_is_drawn_whole_and_never_resized_here() {
     let now = Instant::now();
     let mut s = session(55, 40);
     s.ingest(StreamEvent::Resized { cols: 190, rows: 48 }, now);
+    // The first grid of an attachment: the phone says its own size again (one
+    // said while the attach was on its way never reached the core).
+    assert_eq!(resizes(&s.link_mut().take()), vec![(55, 40)]);
     s.ingest(StreamEvent::Data(b"\x18\x1b[Hdesktop wide line".to_vec()), now);
     let f = s.frame();
     assert_eq!((f.cols, f.rows), (190, 48), "the core's grid, not the phone's");
     assert!(f.mode(modes::FITTED), "the canvas fits it");
     assert!(s.managed());
+    // Another grid later: only followed, never answered with a size.
+    s.ingest(StreamEvent::Resized { cols: 180, rows: 48 }, now);
+    s.ingest(StreamEvent::Resized { cols: 190, rows: 48 }, now);
+    assert!(resizes(&s.link_mut().take()).is_empty(), "no ping-pong with the core");
     // The keyboard comes up: the core hears the phone's size, the screen stays.
     s.msg(&size(55, 22), now);
     assert_eq!(resizes(&s.link_mut().take()), vec![(55, 22)]);

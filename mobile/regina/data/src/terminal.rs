@@ -371,6 +371,11 @@ pub fn take_warm(key: &str) -> Option<(u16, u16)> {
     // Shown now: focused again (a no-op when the blur was not sent yet).
     e.blur_pending = false;
     e.session.focus(true);
+    // On screen again (W7a): a hidden viewer never takes the size, even when typed in, and the canvas
+    // that opened it may say nothing until its first frame. Its own VIEW follows and wins.
+    if e.session.view_state() == Some(regina_terminal::regina_frame::msg::view::HIDDEN) {
+        e.session.view(regina_terminal::regina_frame::msg::view::VISIBLE);
+    }
     Some(e.size)
 }
 

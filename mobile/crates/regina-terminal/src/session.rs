@@ -598,7 +598,15 @@ impl<L: Link> TerminalSession<L> {
                 // The core's grid (another viewer sized it, or the core applied
                 // this one's size): follow, without telling the core. From now
                 // on the core sizes this screen (W7a).
-                self.managed = true;
+                if !std::mem::replace(&mut self.managed, true)
+                    && self.attached
+                    && let Some(own) = self.own.filter(|&o| o != (cols, rows))
+                {
+                    // The first grid of this attachment: a canvas size said while the attach was on
+                    // its way never reached the core (the attach carried an older one). Said again
+                    // now, once, so the core has this viewer's size for when it is the one in use.
+                    self.link.resize(own.0, own.1);
+                }
                 let cell = self.cell_px;
                 self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
                 self.predictor.invalidate();
