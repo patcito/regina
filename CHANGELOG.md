@@ -5,6 +5,9 @@
 ### New
 - **Desktop app and core for macOS.** The macOS desktop app (`Regina.app` for Apple silicon, signed ad hoc and not notarized: right-click > Open the first time) and the core for macOS (Apple silicon and Intel) come with the release. On a Mac, `install.sh` installs the core like on Linux, and with `REGINA_INSTALL_APP=1` the app too, in `~/Applications`. The core runs fully on macOS: process names, folders and ports, and it starts on login as a launchd job. They were meant for 0.1.42, but its macOS build failed and nothing was attached for macOS (#121, #134).
 
+### Fixed
+- **No more "needs you" when Claude Code is only idle.** With the Claude Code hooks installed, Claude Code's idle reminder ("Claude is waiting for your input", sent after about a minute without input even when nothing is asked, for example with only a suggestion in the prompt) raised a "needs you" notification for a session that was not waiting for anything. It is now ignored: the finished turn was already told. Permission prompts and Claude Code's questions still notify as before.
+
 ## [0.1.42] - 2026-12-06
 
 ### New
