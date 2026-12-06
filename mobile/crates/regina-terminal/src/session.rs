@@ -772,6 +772,12 @@ impl<L: Link> TerminalSession<L> {
     /// of its own (the action key commits what is composing, then submits;
     /// a keyboard keeps a word marked after its space). The held text goes
     /// first, as typed, then the key: it was dropped before.
+    ///
+    /// The pin 15638b7a did not make this unnecessary: its action key ends a
+    /// composition in place rather than restarting the keyboard, so the word
+    /// survives in the field, but no edit of the field follows it, so the
+    /// text is still this side's to send before the key. A live (ASCII)
+    /// composition went as it was typed and holds nothing.
     fn commit_held_composition(&mut self, now: Instant) -> Changed {
         if !self.field.composing() {
             // A live composition went as it was typed: only its end is told.
