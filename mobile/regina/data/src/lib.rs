@@ -61,7 +61,7 @@ mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    AppColors, About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
@@ -715,6 +715,25 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 })
                 .collect(),
         ),
+        // The app's own colours for a theme (regina-app chrome.rs): Settings > Themes' theme makes the whole app.
+        "appColors" => {
+            let c = regina_app::chrome::of(&themes::by_id(&text(args, 0)));
+            AppColors {
+                scheme: c.scheme.into(),
+                bg: c.bg,
+                raised: c.raised,
+                fg: c.fg,
+                muted: c.muted,
+                faint: c.faint,
+                border: c.border,
+                fill: c.fill,
+                selected: c.selected,
+                accent: c.accent,
+                on_accent: c.on_accent,
+                danger: c.danger,
+            }
+            .to_value()
+        }
         "themePreview" => {
             let theme = themes::by_id(&text(args, 0));
             let screen = themes::preview_screen();

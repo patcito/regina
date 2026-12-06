@@ -398,6 +398,22 @@ shape Theme
   foreground: string
   swatches: string[]
 
+// The app's own colours, made from the theme picked in Settings > Themes (regina-app's chrome.rs): its scheme
+// (light or dark, as the theme), grounds, text, lines and accent, each text colour checked against its grounds.
+shape AppColors
+  scheme: string
+  bg: string
+  raised: string
+  fg: string
+  muted: string
+  faint: string
+  border: string
+  fill: string
+  selected: string
+  accent: string
+  onAccent: string
+  danger: string
+
 shape Hit
   id: string
   title: string
@@ -998,6 +1014,9 @@ component Regina
   resource fontChoices = fontFamilies(now, fontFamily) when desktop and now > 0 as shape string[] else empty()
   // The files of themes/ in the app's folder, after the built-in ones.
   resource themeExtra = themeFiles(now) when desktop and now > 0 as shape Theme[] else empty()
+  // The whole app's colours follow the theme of Settings > Themes (the light/dark pair's when one is set): a light
+  // theme makes the app light, a dark one dark (setScheme, below), its grounds, text and accent the theme's own.
+  resource ui = appColors(themeNow) as shape AppColors else empty(scheme="dark", bg="#101114", raised="#1f2024", fg="#e4e4e8", muted="#a4a4a9", faint="#7a7a7e", border="#323337", fill="#2a2b2f", selected="#22303f", accent="#6aa6f8", onAccent="#000000", danger="#f0616d")
   resource preview = themePreview(themeId) as shape Term else empty(background="#101114", foreground="#e4e4e8")
   // The theme picker's preview: the row the keyboard holds (Default: the theme the scope falls back to).
   resource pickPreview = themePreview(pickHi != "" ? pickHi : pickInherited) when pickKind != "" as shape Term else empty(background="#101114", foreground="#e4e4e8")
@@ -1057,14 +1076,15 @@ component Regina
   derive amberInk = "light-dark(#b45309, #f59e0b)"
   // The desktop tab strip and Go to...: the dialog's surface, its edge, the field and its focus ring, the row
   // the keyboard holds, and the active tab's outline (dark first, as Pat's reference; light mode its mirror).
-  derive gotoBg = "light-dark(#ffffff, #232428)"
-  derive gotoEdge = "light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.10))"
-  derive gotoField = "light-dark(rgba(0, 0, 0, 0.03), rgba(255, 255, 255, 0.03))"
-  derive gotoRing = "light-dark(rgba(37, 99, 235, 0.55), rgba(147, 197, 253, 0.55))"
-  derive gotoSel = "light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07))"
-  derive tabEdge = "light-dark(rgba(0, 0, 0, 0.16), rgba(255, 255, 255, 0.16))"
-  derive tabFill = "light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.06))"
-  derive tabHoverFill = "light-dark(rgba(0, 0, 0, 0.035), rgba(255, 255, 255, 0.04))"
+  // (All from the app's colours, `ui`: the theme of Settings > Themes, regina-app's chrome.rs.)
+  derive gotoBg = ui.raised
+  derive gotoEdge = ui.border
+  derive gotoField = ui.fill
+  derive gotoRing = ui.accent
+  derive gotoSel = ui.selected
+  derive tabEdge = ui.border
+  derive tabFill = ui.fill
+  derive tabHoverFill = ui.fill
   derive amberSoft = "light-dark(rgba(217, 119, 6, 0.10), rgba(245, 158, 11, 0.12))"
   derive isMac = page.platform == "macos"
   derive switchQ = switcherQuery.trim().toLowerCase()
@@ -1354,6 +1374,11 @@ component Regina
   action focusSwitcherInput
     focus("switcher-input")
   // The theme picker's field takes the keyboard when it opens, and the row the keyboard holds stays in view.
+  // Exact's scheme (the platform's own controls, menus and sheets) is the app theme's: light or dark.
+  task followScheme when ui.scheme != "" key=ui.scheme
+    after(1, applyScheme)
+  action applyScheme
+    setScheme(ui.scheme)
   task focusThemePick when desktop and pickKind != "" key=`${pickKind}|${pickHost}|${pickSpace}|${pickTab}`
     after(20, focusThemePickInput)
   action focusThemePickInput
@@ -3086,8 +3111,11 @@ component Regina
   action clearLogs
     send cleared = clearLogs()
 
+  // The app's colours reach every component of this file (Exact's provide/inject, as its exact-live sample themes its views).
+  provide
+    ui
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow notificationclick=notifClicked keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui")
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow color-scheme=ui.scheme accent-color=ui.accent background-color=ui.bg color=ui.fg notificationclick=notifClicked keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui")
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? (desktop ? sideSplit : "split") : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home"
@@ -3098,7 +3126,7 @@ component Regina
               column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
                 EmptyState(symbol="symbol:icon.host-desktop", title="No Hosts Yet", message=(desktop and coreSt.checked and not coreSt.found ? "regina-core runs the terminals on this computer, and it is not installed. Install it, or pair with another computer running Regina." : "Pair with a computer running Regina to see its sessions here."))
                   if desktop and coreSt.checked and coreSt.busy
-                    text coreSt.label color="-exact-secondary-label" testId="core-busy"
+                    text coreSt.label color=ui.muted testId="core-busy"
                   if desktop and coreSt.checked and not coreSt.busy and not coreSt.found
                     button press=installCore buttonStyle="filled" padding-top=9 padding-bottom=7 testId="core-install"
                       text "Install regina-core"
@@ -3106,7 +3134,7 @@ component Regina
                     button press=startCore buttonStyle="filled" padding-top=9 padding-bottom=7 testId="core-start"
                       text "Start regina-core"
                   if desktop and coreSt.error != "" and not coreSt.busy
-                    text coreSt.error color="-exact-system-red" testId="core-error"
+                    text coreSt.error color=ui.danger testId="core-error"
                   if painted
                     button press=openConnect buttonStyle="filled" padding-top=9 padding-bottom=7 testId="empty-connect"
                       text "Connect to Remote Host"
@@ -3129,18 +3157,18 @@ component Regina
             if desktop
               // The desktop sidebar's head: searchable machine/session switcher trigger with shortcut hint, search and sidebar toggle.
               row align-items="center" gap=4 padding="0 8px 0 8px" height=36 flex-shrink=0 testId="side-header"
-                button press=openSwitcherMenu aria-label="Switch Machine or Session" aria-expanded=switcherOpen appearance="none" padding="4px 6px" border-radius=7 background-color=(switcherOpen ? "-exact-tertiary-fill" : "transparent") display="flex" align-items="center" gap=7 flex=1 min-width=0 testId="host-pill"
+                button press=openSwitcherMenu aria-label="Switch Machine or Session" aria-expanded=switcherOpen appearance="none" padding="4px 6px" border-radius=7 background-color=(switcherOpen ? ui.fill : "transparent") display="flex" align-items="center" gap=7 flex=1 min-width=0 testId="host-pill"
                   image "assets/regina-logo.svg" alt="" width=20 height=20 object-fit="contain" flex-shrink=0 aria-hidden=true testId="host-logo"
                   column flex=1 min-width=0 align-items="flex-start" gap=0
-                    text (activeSectionName == "" ? "Regina" : activeSectionName) role="heading" aria-level=2 font-size=13 font-weight=600 color="-exact-label" line-clamp=1 testId="host-name"
+                    text (activeSectionName == "" ? "Regina" : activeSectionName) role="heading" aria-level=2 font-size=13 font-weight=600 color=ui.fg line-clamp=1 testId="host-name"
                     if activeSectionName != "" and activeHostLabel != ""
-                      text activeHostLabel font-size=10.5 color="-exact-tertiary-label" line-clamp=1 testId="host-sub"
-                  text (isMac ? "⌘K" : "Ctrl+K") font-size=10 font-weight=500 color="-exact-tertiary-label" padding="1px 5px" border-radius=4 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-tertiary-fill" flex-shrink=0 testId="switcher-shortcut-hint"
-                  image "symbol:icon.updown" color="-exact-tertiary-label" width=11 height=11 flex-shrink=0 aria-hidden=true
+                      text activeHostLabel font-size=10.5 color=ui.faint line-clamp=1 testId="host-sub"
+                  text (isMac ? "⌘K" : "Ctrl+K") font-size=10 font-weight=500 color=ui.faint padding="1px 5px" border-radius=4 border-width=1 border-style="solid" border-color=ui.border background-color=ui.fill flex-shrink=0 testId="switcher-shortcut-hint"
+                  image "symbol:icon.updown" color=ui.faint width=11 height=11 flex-shrink=0 aria-hidden=true
                 button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-search"
-                  image "symbol:search" color="-exact-secondary-label" width=15 height=15
+                  image "symbol:search" color=ui.muted width=15 height=15
                 button press=runCommand("layout.toggle", "sidebar") aria-label="Hide Sidebar" appearance="none" width=26 height=26 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="toggle-sidebar"
-                  image "symbol:icon.sidebar" color="-exact-secondary-label" width=15 height=15
+                  image "symbol:icon.sidebar" color=ui.muted width=15 height=15
               if searching
                 input id="search-input" type="search" value=query input=search placeholder="Search Sessions" aria-label="Search Sessions" autofocus=true testId="search" margin="0 8px 4px" width="calc(100% - 16px)"
             else
@@ -3167,25 +3195,25 @@ component Regina
                   text waitingText font="-exact-footnote" font-weight=600 color=amberInk flex=1 min-width=0 line-clamp=1 text-align="left" testId="attention-text"
                   image "symbol:forward-chevron" color=amberInk aria-hidden=true
             if desktop and appupd.available and updateDismissed != appupd.version
-              row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="update-banner"
-                image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
-                text `Regina ${appupd.version} is available. ${appupd.hint}` flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="update-banner-text"
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color=ui.raised testId="update-banner"
+                image "symbol:icon.set-about" aria-hidden=true color=ui.muted
+                text `Regina ${appupd.version} is available. ${appupd.hint}` flex=1 min-width=0 font="-exact-footnote" color=ui.muted testId="update-banner-text"
                 button press=dismissUpdate buttonStyle="bordered" testId="update-dismiss"
                   text "Dismiss"
             if prevSt.offered or prevSt.busy
-              row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="previous-banner"
-                image "symbol:icon.set-about" aria-hidden=true color="-exact-secondary-label"
-                text (prevSt.busy ? "Importing your previous server's state. Its terminals keep running." : (prevSt.error != "" ? `The import did not finish: ${prevSt.error}` : "This core found your previous server's state (its terminals, spaces and pairing).")) flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="previous-banner-text"
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color=ui.raised testId="previous-banner"
+                image "symbol:icon.set-about" aria-hidden=true color=ui.muted
+                text (prevSt.busy ? "Importing your previous server's state. Its terminals keep running." : (prevSt.error != "" ? `The import did not finish: ${prevSt.error}` : "This core found your previous server's state (its terminals, spaces and pairing).")) flex=1 min-width=0 font="-exact-footnote" color=ui.muted testId="previous-banner-text"
                 if not prevSt.busy
                   button press=importPrevious buttonStyle="bordered" testId="previous-import"
                     text (prevSt.error != "" ? "Try the import again" : "Import previous server state")
             if home.bannerKind != ""
-              row role="status" gap=8 align-items="center" padding="8px 16px" background-color="-exact-secondary-grouped-background" testId="banner"
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color=ui.raised testId="banner"
                 if home.bannerKind == "connecting" or home.bannerKind == "reconnecting"
                   progress aria-label="Connecting"
                 else
-                  image "symbol:icon.offline" aria-hidden=true color="-exact-secondary-label"
-                text home.bannerText flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="banner-text"
+                  image "symbol:icon.offline" aria-hidden=true color=ui.muted
+                text home.bannerText flex=1 min-width=0 font="-exact-footnote" color=ui.muted testId="banner-text"
                 if home.bannerKind == "failed" or home.bannerKind == "offline"
                   button press=connectHost(home.bannerHost) buttonStyle="bordered" testId="banner-retry"
                     text "Retry"
@@ -3200,53 +3228,53 @@ component Regina
               // One column, measured: dragging the Agents panel's top edge moves the share between the two lists (the layout's weights).
               column flex=1 min-height=0 display="flex" flex-direction="column" resize=listsSized testId="side-lists"
                 row align-items="center" padding="4px 8px 2px 14px" height=28 flex-shrink=0 testId="spaces-head"
-                  text "Spaces" font-size=11.5 color="-exact-secondary-label" flex=1 testId="spaces-title"
+                  text "Spaces" font-size=11.5 color=ui.muted flex=1 testId="spaces-title"
                   button press=wsDo("space.new", home.activeHost, "", "", "") aria-label="New Space" disabled=(home.hosts.length == 0) appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="space-new"
-                    image "symbol:add" color="-exact-secondary-label" width=14 height=14
+                    image "symbol:add" color=ui.muted width=14 height=14
                 scroll id="sessions" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px" testId="sessions"
                   for h in home.hosts key=h.id
                     column flex-shrink=0
                       column flex-shrink=0
                         row gap=6 align-items="center" height=26 padding="0 4px 0 8px" opacity=(h.stateKind == "online" ? 1 : 0.7) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`
-                          image h.symbol aria-hidden=true color="-exact-secondary-label" width=13 height=13
-                          text h.name font-size=11.5 font-weight=400 color="-exact-secondary-label" flex=1 min-width=0 line-clamp=1 testId=`host-title-${h.id}`
+                          image h.symbol aria-hidden=true color=ui.muted width=13 height=13
+                          text h.name font-size=11.5 font-weight=400 color=ui.muted flex=1 min-width=0 line-clamp=1 testId=`host-title-${h.id}`
                           if h.stateKind != "online"
-                            text h.stateLabel font-size=10.5 color="-exact-tertiary-label" line-clamp=1 max-width=90 flex-shrink=1 testId=`host-state-${h.id}`
+                            text h.stateLabel font-size=10.5 color=ui.faint line-clamp=1 max-width=90 flex-shrink=1 testId=`host-state-${h.id}`
                           if sideHover == `host-${h.id}`
                             button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-more-${h.id}`
-                              image "symbol:more" color="-exact-secondary-label" width=13 height=13
+                              image "symbol:more" color=ui.muted width=13 height=13
                           button press=wsDo("space.new", h.id, "", "", "") aria-label=`New Space on ${h.name}` disabled=(h.stateKind != "online") appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-new-${h.id}`
-                            image "symbol:add" color="-exact-secondary-label" width=12 height=12
-                          view width=6 height=6 border-radius=3 flex-shrink=0 background-color=(h.stateKind == "online" ? "-exact-system-green" : (h.stateKind == "connecting" or h.stateKind == "reconnecting" ? "-exact-system-orange" : "-exact-tertiary-label")) aria-label=h.stateLabel testId=`host-dot-${h.id}`
+                            image "symbol:add" color=ui.muted width=12 height=12
+                          view width=6 height=6 border-radius=3 flex-shrink=0 background-color=(h.stateKind == "online" ? "-exact-system-green" : (h.stateKind == "connecting" or h.stateKind == "reconnecting" ? "-exact-system-orange" : ui.faint)) aria-label=h.stateLabel testId=`host-dot-${h.id}`
                           button press=fold(`host-${h.id}`) aria-label=(collapsed.includes(`host-${h.id}`) ? `Expand ${h.name}` : `Collapse ${h.name}`) aria-expanded=(not collapsed.includes(`host-${h.id}`)) appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-fold-${h.id}`
-                            image (collapsed.includes(`host-${h.id}`) ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" width=11 height=11
+                            image (collapsed.includes(`host-${h.id}`) ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color=ui.muted width=11 height=11
                       if h.sections.length == 0
                         row padding="0 12px" height=28 align-items="center" testId=`host-empty-${h.id}`
-                          text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color="-exact-tertiary-label" font-size=12
+                          text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color=ui.faint font-size=12
                       if not collapsed.includes(`host-${h.id}`)
                         for s in h.sections key=s.key
                           if s.space != ""
-                            row align-items="center" gap=2 height=30 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? "-exact-tertiary-fill" : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
+                            row align-items="center" gap=2 height=30 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
                               if s.rows.length > 0
                                 link id="row" href=path("terminal", spaceOpenKey(recentTerms, s.rows.map(r => r.key))) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
                                   // A worktree under its repo's main checkout (0.1.27's ├─ └─).
                                   if s.tree != ""
-                                    text s.tree font-size=12 color="-exact-tertiary-label" flex-shrink=0 margin-right=-4 aria-hidden=true testId=`section-tree-${s.key}`
+                                    text s.tree font-size=12 color=ui.faint flex-shrink=0 margin-right=-4 aria-hidden=true testId=`section-tree-${s.key}`
                                   SpaceAvatar(icon=s.icon, letter=s.letter, tint=s.tint, tid=s.key)
-                                  text s.name font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="62%" testId=`section-name-${s.key}`
-                                  text s.note font-size=11.5 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0 text-align="right" testId=`section-note-${s.key}`
+                                  text s.name font-size=13 color=ui.fg line-clamp=1 flex-shrink=0 max-width="62%" testId=`section-name-${s.key}`
+                                  text s.note font-size=11.5 color=ui.faint line-clamp=1 flex=1 min-width=0 text-align="right" testId=`section-note-${s.key}`
                                   // Ahead of and behind its upstream, as 0.1.27 drew them after the branch.
                                   if s.ahead > 0
                                     text `↑${s.ahead}` font-size=11.5 color="-exact-system-green" flex-shrink=0 font-variant-numeric="tabular-nums" aria-label=`${s.ahead} ahead` testId=`section-ahead-${s.key}`
                                   if s.behind > 0
-                                    text `↓${s.behind}` font-size=11.5 color="-exact-system-red" flex-shrink=0 font-variant-numeric="tabular-nums" aria-label=`${s.behind} behind` testId=`section-behind-${s.key}`
+                                    text `↓${s.behind}` font-size=11.5 color=ui.danger flex-shrink=0 font-variant-numeric="tabular-nums" aria-label=`${s.behind} behind` testId=`section-behind-${s.key}`
                               else
                                 button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" padding=0 testId=`new-${s.key}`
                                   SpaceAvatar(icon=s.icon, letter=s.letter, tint=s.tint, tid=s.key)
-                                  text s.name font-size=13 color="-exact-secondary-label" line-clamp=1 flex-shrink=0 max-width="62%"
+                                  text s.name font-size=13 color=ui.muted line-clamp=1 flex-shrink=0 max-width="62%"
                               if sideHover == s.key
                                 button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`space-more-${s.key}`
-                                  image "symbol:more" color="-exact-secondary-label" width=14 height=14
+                                  image "symbol:more" color=ui.muted width=14 height=14
                               else if s.rows.filter(r => r.status == "blocked").length > 0
                                 row align-items="center" gap=3 padding="0 4px" flex-shrink=0 testId=`section-attn-${s.key}`
                                   view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-hidden=true
@@ -3254,80 +3282,80 @@ component Regina
                               else if s.rows.filter(r => r.status == "done").length > 0
                                 view width=7 height=7 border-radius=4 background-color="-exact-system-blue" flex-shrink=0 margin="0 7px" aria-label="Done" testId=`section-done-${s.key}`
                               else if s.rows.length > 1
-                                text `${s.rows.length}` font-size=11.5 color="-exact-tertiary-label" flex-shrink=0 padding="0 4px" font-variant-numeric="tabular-nums"
+                                text `${s.rows.length}` font-size=11.5 color=ui.faint flex-shrink=0 padding="0 4px" font-variant-numeric="tabular-nums"
                           else
                             // A folder group of a host with no spaces: its terminals are the rows.
                             row align-items="center" gap=6 height=26 padding="0 4px 0 12px" testId=`section-${s.key}`
-                              text s.name flex=1 min-width=0 line-clamp=1 font-size=11.5 color="-exact-secondary-label" testId=`section-name-${s.key}`
+                              text s.name flex=1 min-width=0 line-clamp=1 font-size=11.5 color=ui.muted testId=`section-name-${s.key}`
                               button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`new-${s.key}`
-                                image "symbol:add" color="-exact-secondary-label" width=12 height=12
+                                image "symbol:add" color=ui.muted width=12 height=12
                             for r in s.rows key=r.key
-                              link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px 0 12px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`row-${r.key}`
+                              link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="center" gap=8 height=28 padding="0 8px 0 12px" border-radius=8 background-color=(r.key == termKey ? ui.fill : "transparent") testId=`row-${r.key}`
                                 // The project's icon, unless an agent runs there: then its logo, as before.
                                 if not r.agent and r.projectIcon != ""
                                   image r.projectIcon alt="" aria-hidden=true width=15 height=15 border-radius=3 object-fit="contain" flex-shrink=0 testId=`row-icon-${r.key}`
                                 else
                                   AgentGlyph(logo=r.logo, tint=r.logoTint, size=15)
-                                text r.title font-size=13 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="60%" testId=`title-${r.key}`
-                                text r.cwd font-size=11.5 color="-exact-tertiary-label" line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
-                                text r.ago font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
+                                text r.title font-size=13 color=ui.fg line-clamp=1 flex-shrink=0 max-width="60%" testId=`title-${r.key}`
+                                text r.cwd font-size=11.5 color=ui.faint line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
+                                text r.ago font-size=11 color=ui.faint font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
                 if agentRows.length > 0
-                  column flex-shrink=0 height=`${floor(agentsShareNow * 1000) / 10}%` min-height=90 position="relative" border-top-width=1 border-top-style="solid" border-top-color="-exact-separator" testId="agents-panel"
+                  column flex-shrink=0 height=`${floor(agentsShareNow * 1000) / 10}%` min-height=90 position="relative" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="agents-panel"
                     // Its top edge moves the border between the lists (written to the layout on release).
                     view position="absolute" left=0 right=0 top=-3 height=7 z-index=2 cursor="row-resize" touch-action="none" pan=agentsDragged panrelease=agentsDropped aria-label="Resize the Agents Panel" testId="agents-resize"
                     row align-items="center" padding="8px 8px 2px 14px" height=30 flex-shrink=0
-                      text "Agents" font-size=11.5 color="-exact-secondary-label" flex=1 testId="agents-title"
+                      text "Agents" font-size=11.5 color=ui.muted flex=1 testId="agents-title"
                       button popovertarget="filter-menu" aria-label="Filter Agents" appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="agents-filter"
-                        image "symbol:icon.history" color="-exact-secondary-label" width=14 height=14
+                        image "symbol:icon.history" color=ui.muted width=14 height=14
                     scroll id="agents" display="flex" flex-direction="column" flex=1 min-height=0 overflow-x="hidden" overflow-y="auto" padding="0 6px 6px" gap=4 testId="agents"
                       for g in ["blocked", "running", "done", "idle"] key=g
                         if agentRows.filter(r => r.status == g).length > 0
                           column flex-shrink=0 gap=2
                             column flex-shrink=0
                               button press=fold(`ag-${g}`) aria-expanded=(not collapsed.includes(`ag-${g}`)) appearance="none" display="flex" align-items="center" gap=6 height=24 padding="0 8px" width="100%" testId=`agents-group-${g}`
-                                text (g == "blocked" ? "Blocked" : (g == "running" ? "Working" : (g == "done" ? "Done" : "Idle"))) font-size=11.5 font-weight=600 color=(g == "blocked" ? amberInk : (g == "running" ? "-exact-secondary-label" : (g == "done" ? "-exact-secondary-label" : "-exact-tertiary-label")))
+                                text (g == "blocked" ? "Blocked" : (g == "running" ? "Working" : (g == "done" ? "Done" : "Idle"))) font-size=11.5 font-weight=600 color=(g == "blocked" ? amberInk : (g == "running" ? ui.muted : (g == "done" ? ui.muted : ui.faint)))
                                 if g == "blocked"
                                   view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-hidden=true testId="agents-blocked-dot"
-                                text `${agentRows.filter(r => r.status == g).length}` font-size=11 color="-exact-tertiary-label" font-variant-numeric="tabular-nums"
+                                text `${agentRows.filter(r => r.status == g).length}` font-size=11 color=ui.faint font-variant-numeric="tabular-nums"
                                 column flex=1
                                 if collapsed.includes(`ag-${g}`)
-                                  image "symbol:icon.chevron-right" color="-exact-tertiary-label" width=11 height=11
+                                  image "symbol:icon.chevron-right" color=ui.faint width=11 height=11
                             if not collapsed.includes(`ag-${g}`)
                               for r in agentRows.filter(r => r.status == g) key=r.key
-                                link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="flex-start" gap=8 padding="7px 8px" border-radius=8 background-color=(r.key == termKey ? "-exact-tertiary-fill" : (r.status == "blocked" ? amberSoft : "transparent")) border-width=(r.key == termKey ? 1 : 0) border-style="solid" border-color="-exact-separator" testId=`agent-${r.key}`
+                                link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="flex-start" gap=8 padding="7px 8px" border-radius=8 background-color=(r.key == termKey ? ui.fill : (r.status == "blocked" ? amberSoft : "transparent")) border-width=(r.key == termKey ? 1 : 0) border-style="solid" border-color=ui.border testId=`agent-${r.key}`
                                   view padding-top=1 flex-shrink=0
                                     AgentGlyph(logo=r.logo, tint=r.logoTint, size=18)
                                   column flex=1 min-width=0 gap=1
                                     row align-items="center" gap=6 min-width=0
-                                      text r.title font-size=12.5 font-weight=600 color="-exact-label" line-clamp=1 flex=1 min-width=0 testId=`agent-title-${r.key}`
+                                      text r.title font-size=12.5 font-weight=600 color=ui.fg line-clamp=1 flex=1 min-width=0 testId=`agent-title-${r.key}`
                                       if r.status == "running"
                                         image "assets/icons/spinner.svg" alt="" aria-label="Working" color=workingInk -exact-tint-color=workingInk width=12 height=12 object-fit="contain" flex-shrink=0 animation="workingSpin 900ms steps(9) infinite" testId=`agent-spin-${r.key}`
                                       else if r.status == "blocked"
                                         view width=6 height=6 border-radius=3 background-color=amberInk flex-shrink=0 aria-label="Blocked"
                                       else if r.status == "done"
                                         view width=6 height=6 border-radius=3 background-color="-exact-system-blue" flex-shrink=0 aria-label="Done"
-                                      text r.ago font-size=10.5 color="-exact-tertiary-label" font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
+                                      text r.ago font-size=10.5 color=ui.faint font-variant-numeric="tabular-nums" flex-shrink=0 testId=`agent-ago-${r.key}`
                                     // Second line: what the agent says it does, waits for or finished (structured signals
                                     // only, regina_app Terminal::status_detail); its place moves under it. Without such words,
                                     // the place is the second line, as before.
                                     if r.status == "blocked"
                                       text (r.blockedLabel != "" ? r.blockedLabel : "Waiting for permission") font-size=11 font-weight=600 color=amberInk line-clamp=1 padding-top=2 testId=`agent-blocked-label-${r.key}`
                                       if r.statusDetail != ""
-                                        text r.statusDetail font-size=11.5 color="-exact-secondary-label" line-clamp=2 testId=`agent-detail-${r.key}`
+                                        text r.statusDetail font-size=11.5 color=ui.muted line-clamp=2 testId=`agent-detail-${r.key}`
                                     else if r.statusDetail != ""
-                                      text r.statusDetail font-size=11.5 color=(r.status == "running" ? "-exact-label" : "-exact-secondary-label") line-clamp=(r.status == "done" ? 2 : 1) testId=`agent-detail-${r.key}`
-                                    text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font-size=(r.statusDetail != "" ? 10.5 : 11) color="-exact-tertiary-label" line-clamp=1 testId=`agent-sub-${r.key}`
+                                      text r.statusDetail font-size=11.5 color=(r.status == "running" ? ui.fg : ui.muted) line-clamp=(r.status == "done" ? 2 : 1) testId=`agent-detail-${r.key}`
+                                    text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font-size=(r.statusDetail != "" ? 10.5 : 11) color=ui.faint line-clamp=1 testId=`agent-sub-${r.key}`
             else if phoneAgents
                 // The phone's agents, as the desktop's Agents panel groups them: Blocked (with what it waits for and
                 // the prompt itself), Working (its current activity), Done and Idle.
-                list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="phone-agents"
+                list id="sessions" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="phone-agents"
                   for g in ["blocked", "running", "done", "idle"] key=g
                     if agentRows.filter(r => r.status == g).length > 0
                       section
                         header
                           row gap=6 align-items="center" testId=`agents-group-${g}`
-                            text (g == "blocked" ? "Blocked" : (g == "running" ? "Working" : (g == "done" ? "Done" : "Idle"))) font="-exact-footnote" font-weight=600 color=(g == "blocked" ? amberInk : "-exact-secondary-label")
-                            text `${agentRows.filter(r => r.status == g).length}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`agents-count-${g}`
+                            text (g == "blocked" ? "Blocked" : (g == "running" ? "Working" : (g == "done" ? "Done" : "Idle"))) font="-exact-footnote" font-weight=600 color=(g == "blocked" ? amberInk : ui.muted)
+                            text `${agentRows.filter(r => r.status == g).length}` font="-exact-footnote" color=ui.muted font-variant-numeric="tabular-nums" testId=`agents-count-${g}`
                         for r in agentRows.filter(r => r.status == g) key=r.key
                           link id="row" href=path("terminal", r.key) pointerup=sideUp contextmenu=aim(r.key, r.title) contextPopover="row-menu" display="flex" align-items="flex-start" gap=10 testId=`agent-${r.key}`
                             SessionIcon(icon=r.icon, tile=r.tile, size=30)
@@ -3335,44 +3363,44 @@ component Regina
                               row gap=6 align-items="center" min-width=0
                                 text r.title font-weight=600 flex=1 min-width=0 line-clamp=1 testId=`agent-title-${r.key}`
                                 TabStatus(status=r.status, agent=true, size=12, tid=`agent-status-${r.key}`)
-                                text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`agent-ago-${r.key}`
+                                text r.ago font="-exact-caption1" color=ui.muted font-variant-numeric="tabular-nums" testId=`agent-ago-${r.key}`
                               if r.status == "blocked"
                                 text (r.blockedLabel != "" ? r.blockedLabel : "Waiting for permission") font="-exact-footnote" font-weight=600 color=amberInk line-clamp=1 testId=`agent-blocked-label-${r.key}`
                                 if r.statusDetail != ""
-                                  text r.statusDetail font="-exact-footnote" color="-exact-label" line-clamp=3 testId=`agent-detail-${r.key}`
+                                  text r.statusDetail font="-exact-footnote" color=ui.fg line-clamp=3 testId=`agent-detail-${r.key}`
                               else if r.statusDetail != ""
-                                text r.statusDetail font="-exact-footnote" color="-exact-secondary-label" line-clamp=2 testId=`agent-detail-${r.key}`
-                              text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`agent-sub-${r.key}`
+                                text r.statusDetail font="-exact-footnote" color=ui.muted line-clamp=2 testId=`agent-detail-${r.key}`
+                              text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font="-exact-caption1" color=ui.muted line-clamp=1 testId=`agent-sub-${r.key}`
             else
-                list id="sessions" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
+                list id="sessions" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
                   for h in home.hosts key=h.id
                     section
                       header
                         row gap=8 align-items="center" opacity=(h.stateKind == "online" ? 1 : 0.6) testId=`host-${h.id}`
                           image h.symbol aria-hidden=true
-                          text h.name font-weight=600 flex=1 min-width=0 color="-exact-label" testId=`host-title-${h.id}`
+                          text h.name font-weight=600 flex=1 min-width=0 color=ui.fg testId=`host-title-${h.id}`
                           if h.stateKind != "online"
-                            text h.stateLabel font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId=`host-state-${h.id}`
+                            text h.stateLabel font="-exact-caption1" color=ui.muted line-clamp=1 testId=`host-state-${h.id}`
                           button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" padding=4 testId=`host-more-${h.id}`
-                            image "symbol:more" color="-exact-secondary-label"
+                            image "symbol:more" color=ui.muted
                       if h.sections.length == 0
                         row testId=`host-empty-${h.id}`
-                          text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color="-exact-secondary-label" font="-exact-footnote"
+                          text (h.stateKind == "online" ? "No sessions" : h.stateLabel) color=ui.muted font="-exact-footnote"
                     for s in h.sections key=s.key
                       section
                         header
                           row gap=6 align-items="center" testId=`section-${s.key}`
-                            text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color="-exact-secondary-label" testId=`section-name-${s.key}`
+                            text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color=ui.muted testId=`section-name-${s.key}`
                             if s.machine != ""
-                              text s.machine font="-exact-caption2" color="-exact-secondary-label" line-clamp=1 flex-shrink=0 max-width="40%" testId=`section-machine-${s.key}`
-                            image s.statusSymbol aria-label=`${s.name}: ${s.status}` color="-exact-secondary-label" font="-exact-footnote"
+                              text s.machine font="-exact-caption2" color=ui.muted line-clamp=1 flex-shrink=0 max-width="40%" testId=`section-machine-${s.key}`
+                            image s.statusSymbol aria-label=`${s.name}: ${s.status}` color=ui.muted font="-exact-footnote"
                             button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
-                              image "symbol:add" color="-exact-secondary-label" font="-exact-footnote"
+                              image "symbol:add" color=ui.muted font="-exact-footnote"
                             if s.space != ""
                               button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" padding=4 testId=`space-more-${s.key}`
-                                image "symbol:more" color="-exact-secondary-label" font="-exact-footnote"
+                                image "symbol:more" color=ui.muted font="-exact-footnote"
                             button press=fold(s.key) aria-label=(s.collapsed ? `Expand ${s.name}` : `Collapse ${s.name}`) aria-expanded=(not s.collapsed) appearance="none" padding=4 testId=`fold-${s.key}`
-                              image (s.collapsed ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color="-exact-secondary-label" font="-exact-footnote"
+                              image (s.collapsed ? "symbol:icon.chevron-right" : "symbol:icon.chevron-down") color=ui.muted font="-exact-footnote"
                         if not s.collapsed
                           for r in s.rows key=r.key
                             scroll swipeContent="row" swipeTrailing=`rename-${r.key} close-${r.key}` display="flex" padding-right=0 overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" scroll-snap-type="x mandatory"
@@ -3381,12 +3409,12 @@ component Regina
                                 column flex=1 min-width=0
                                   row gap=4 align-items="baseline" min-width=0
                                     text r.title font-weight=600 flex-shrink=0 testId=`title-${r.key}`
-                                    text r.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId=`cwd-${r.key}`
+                                    text r.cwd color=ui.muted line-clamp=1 min-width=0 testId=`cwd-${r.key}`
                                   if r.detail != ""
-                                    text r.detail font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId=`detail-${r.key}`
+                                    text r.detail font="-exact-footnote" color=ui.muted line-clamp=1 testId=`detail-${r.key}`
                                 if r.chip != ""
                                   Badge(label=r.chip, tint=none)
-                                text r.ago font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
+                                text r.ago font="-exact-caption1" color=ui.muted font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
                                 image "symbol:forward-chevron"
                               button id=`rename-${r.key}` press=askRename(r.key, r.title) aria-label="Rename" accent-color="-exact-system-indigo" flex-shrink=0 scroll-snap-align="start" testId=`swipe-rename-${r.key}`
                                 image "symbol:pencil"
@@ -3400,14 +3428,14 @@ component Regina
             if desktop
               row align-items="center" gap=2 padding="4px 8px" flex-shrink=0 testId="side-footer"
                 button press=openSettings aria-label="Settings" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-settings"
-                  image "symbol:settings" color="-exact-secondary-label" width=16 height=16
+                  image "symbol:settings" color=ui.muted width=16 height=16
                 column flex=1
                 button popovertarget="filter-menu" aria-label=(filtering ? "Filters On" : "Filter") appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-filter"
-                  image (filtering ? "symbol:icon.filter-on" : "symbol:filter") color="-exact-secondary-label" width=16 height=16
+                  image (filtering ? "symbol:icon.filter-on" : "symbol:filter") color=ui.muted width=16 height=16
                 button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" disabled=(home.hosts.length == 0) testId="open-overview"
-                  image "symbol:layers" color="-exact-secondary-label" width=16 height=16
+                  image "symbol:layers" color=ui.muted width=16 height=16
                 button popovertarget="home-menu" aria-label="More" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="home-more"
-                  image "symbol:more" color="-exact-secondary-label" width=16 height=16
+                  image "symbol:more" color=ui.muted width=16 height=16
             else
               footer display="flex" align-items="center" gap=16 padding="8px 16px"
                 button press=openSettings aria-label="Settings" buttonStyle="bordered" testId="open-settings"
@@ -3420,20 +3448,20 @@ component Regina
                 button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher"
                   image "symbol:layers"
         if e.name == "terminal"
-          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color=term.background drop=termDropped testId="route-terminal"
+          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=term.background drop=termDropped testId="route-terminal"
             // The desktop has no header: its tab strip is the top of the terminal (Pat's reference), and says where
             // the terminal is in its tabs' titles and the hover card (space, machine and host).
             if desktop
-              row align-items="center" gap=2 height=40 padding="0 6px" box-sizing="border-box" flex-shrink=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color="light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.06))" testId="tab-strip"
+              row align-items="center" gap=2 height=40 padding="0 6px" box-sizing="border-box" flex-shrink=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border background-color=ui.bg testId="tab-strip"
                 // A narrow window pushes the terminal over the list (no split): its Back is here.
                 if winW > 0 and winW < 900 and lay.sidebarShown
                   button id="back" press=back aria-label="Back" appearance="none" width=28 height=28 border-radius=7 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="terminal-back"
-                    image "symbol:back" color="-exact-secondary-label" width=15 height=15
+                    image "symbol:back" color=ui.muted width=15 height=15
                 if not lay.sidebarShown
                   button press=runCommand("layout.toggle", "sidebar") aria-label="Show Sidebar" appearance="none" width=28 height=28 border-radius=7 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="terminal-show-sidebar"
-                    image "symbol:icon.sidebar" color="-exact-secondary-label" width=15 height=15
+                    image "symbol:icon.sidebar" color=ui.muted width=15 height=15
                 button press=openSwitcherMenu aria-label=(isMac ? "Go to… (⌘K)" : "Go to… (Ctrl+K)") aria-expanded=switcherOpen appearance="none" width=28 height=28 border-radius=7 display="flex" align-items="center" justify-content="center" flex-shrink=0 background-color=(switcherOpen ? tabFill : "transparent") testId="tab-search"
-                  image "symbol:search" color="-exact-secondary-label" width=14 height=14
+                  image "symbol:search" color=ui.muted width=14 height=14
                 scroll display="flex" flex=1 min-width=0 height=40 overflow-x="auto" overflow-y="hidden" scrollbar-width="none" testId="tab-scroll"
                   row role="tablist" aria-label="Tabs" gap=2 align-items="center" height=40 width="100%" padding="0 2px" box-sizing="border-box"
                     if lay.tabsShown and not lay.tabsVertical and stripTabs.length > 0
@@ -3443,50 +3471,50 @@ component Regina
                         row id=`tabat-${t.key}` align-items="center" flex-grow=0 flex-shrink=1 flex-basis=232 min-width=112 max-width=280 height=30 box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(t.active ? tabEdge : "transparent") background-color=(t.active ? tabFill : (hoverKey == t.key ? tabHoverFill : "transparent")) hover=tabHover(t.key) pointermove=tabMove(t.key) testId=`tabbox-${t.key}`
                           row id="tabbtn" role="tab" aria-selected=t.active aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` press=showKey(t.key) pointerup=sideUp draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" display="flex" align-items="center" gap=7 flex=1 min-width=0 box-sizing="border-box" height=28 padding="0 4px 0 9px" border-radius=8 cursor="default" testId=`tab-${t.key}`
                             AgentGlyph(logo=t.logo, tint=t.logoTint, size=14)
-                            text tabText(t) font-size=12.5 font-weight=(t.active ? 500 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label") flex=1 min-width=0 line-clamp=1 text-align="left" testId=`tab-title-${t.key}`
+                            text tabText(t) font-size=12.5 font-weight=(t.active ? 500 : 400) color=(t.active ? ui.fg : ui.muted) flex=1 min-width=0 line-clamp=1 text-align="left" testId=`tab-title-${t.key}`
                             if t.status != "idle"
                               TabStatus(status=t.status, agent=t.agent, size=12, tid=`tab-status-${t.key}`)
                           view width=22 height=22 margin-right=4 display="flex" align-items="center" justify-content="center" flex-shrink=0
                             if t.active or hoverKey == t.key
                               button press=closeTabItem(t.id, t.key, tabText(t)) aria-label=`Close ${tabText(t)}` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" testId=`tab-close-${t.key}`
-                                image "symbol:close" color="-exact-secondary-label" width=10 height=10
+                                image "symbol:close" color=ui.muted width=10 height=10
                     else
                       // No tab bar to draw (a terminal no space holds, or the layout hides the tabs): the open terminal alone.
                       row align-items="center" gap=7 flex-grow=0 flex-shrink=1 flex-basis=232 min-width=112 max-width=280 height=30 padding="0 9px" box-sizing="border-box" border-radius=8 border-width=1 border-style="solid" border-color=tabEdge background-color=tabFill testId="tab-only"
                         SessionIcon(icon=term.icon, tile=term.tile, size=14)
-                        text (term.cwd != "" ? term.cwd : term.title) font-size=12.5 font-weight=500 color="-exact-label" flex=1 min-width=0 line-clamp=1
+                        text (term.cwd != "" ? term.cwd : term.title) font-size=12.5 font-weight=500 color=ui.fg flex=1 min-width=0 line-clamp=1
                 button press=stripNewTab aria-label="New Tab" appearance="none" width=28 height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
-                  image "symbol:add" color="-exact-secondary-label" width=14 height=14
+                  image "symbol:add" color=ui.muted width=14 height=14
                 if term.tabs.filter(t => t.settled).length > 0
                   button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="0 6px" height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=3 testId="tab-settled"
-                    image "symbol:icon.chevron-down" color="-exact-secondary-label" width=12 height=12
-                    text `${term.tabs.filter(t => t.settled).length}` font-size=11.5 color="-exact-secondary-label"
+                    image "symbol:icon.chevron-down" color=ui.muted width=12 height=12
+                    text `${term.tabs.filter(t => t.settled).length}` font-size=11.5 color=ui.muted
                 button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-overview"
-                  image "symbol:layers" color="-exact-secondary-label" width=14 height=14
+                  image "symbol:layers" color=ui.muted width=14 height=14
                 button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=28 height=28 border-radius=7 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="terminal-more"
-                  image "symbol:more" color="-exact-secondary-label" width=15 height=15
+                  image "symbol:more" color=ui.muted width=15 height=15
             else
               header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
-                button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-back"
-                  image "symbol:back" color="-exact-label"
+                button id="back" press=back aria-label="Back" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="terminal-back"
+                  image "symbol:back" color=ui.fg
                 SessionIcon(icon=term.icon, tile=term.tile, size=26)
                 column flex=1 min-width=0 overflow="hidden"
                   row gap=6 align-items="baseline" min-width=0 overflow="hidden"
-                    text term.title id="term-title" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" flex-shrink=0 line-clamp=1 testId="terminal-title"
-                    text term.cwd color="-exact-secondary-label" line-clamp=1 min-width=0 testId="terminal-cwd"
-                  text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="terminal-workspace"
+                    text term.title id="term-title" role="heading" aria-level=1 font="-exact-headline" color=ui.fg flex-shrink=0 line-clamp=1 testId="terminal-title"
+                    text term.cwd color=ui.muted line-clamp=1 min-width=0 testId="terminal-cwd"
+                  text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font="-exact-caption1" color=ui.muted line-clamp=1 testId="terminal-workspace"
                 // Go to... (the desktop's Ctrl+K): every space's tabs in a sheet, searchable.
-                button press=openGoto aria-label="Go to…" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-goto"
-                  image "symbol:search" color="-exact-label"
-                button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="terminal-more"
-                  image "symbol:more" color="-exact-label"
+                button press=openGoto aria-label="Go to…" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="terminal-goto"
+                  image "symbol:search" color=ui.fg
+                button popovertarget="terminal-menu" aria-label="Terminal Actions" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="terminal-more"
+                  image "symbol:more" color=ui.fg
             // The tabs of the open terminal's space (the phone; the desktop's are the strip above): the desktop strip's
             // tabs, sized for a finger. Each has its program's logo, its title (the name given it, else where it is),
             // its status (spinner, amber dot, blue dot), the open one an outline and a close button. A tab shrinks to
             // its logo and a few letters (the open one keeps more), then the row scrolls with the open tab kept in
             // view; + stays at the right. A long press opens the tab's menu (rename, move, close).
             if term.space != "" and not desktop
-              row gap=2 align-items="center" height=44 padding="0 2px 0 8px" box-sizing="border-box" flex-shrink=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color="light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.06))" testId="tab-bar"
+              row gap=2 align-items="center" height=44 padding="0 2px 0 8px" box-sizing="border-box" flex-shrink=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border background-color=ui.bg testId="tab-bar"
                 scroll display="flex" flex=1 min-width=0 height=44 overflow-x="auto" overflow-y="hidden" scrollbar-width="none" testId="tab-scroll"
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center" height=44 width="100%" box-sizing="border-box"
                     for t in stripTabs key=t.key
@@ -3494,40 +3522,40 @@ component Regina
                         row id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp draggable=true dataTransfer=DataTransfer(text=t.label) dragstart=tabDragStart(t.id) dragend=tabDragEnd drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` display="flex" align-items="center" gap=6 flex=1 min-width=0 height=36 box-sizing="border-box" padding=(t.active ? "0 2px 0 10px" : "0 10px") border-radius=9 cursor="default" testId=`tab-${t.key}`
                           view display="flex" flex-shrink=0 testId=`tab-logo-${t.key}-${t.logo == "" ? "program.svg" : t.logo}`
                             AgentGlyph(logo=t.logo, tint=t.logoTint, size=16)
-                          text tabText(t) font-size=13 font-weight=(t.active ? 500 : 400) color=(t.active ? "-exact-label" : "-exact-secondary-label") flex=1 min-width=0 line-clamp=1 overflow="hidden" text-overflow="ellipsis" white-space="nowrap" text-align="left" testId=`tab-title-${t.key}`
+                          text tabText(t) font-size=13 font-weight=(t.active ? 500 : 400) color=(t.active ? ui.fg : ui.muted) flex=1 min-width=0 line-clamp=1 overflow="hidden" text-overflow="ellipsis" white-space="nowrap" text-align="left" testId=`tab-title-${t.key}`
                           if t.status != "idle"
                             TabStatus(status=t.status, agent=t.agent, size=12, tid=`tab-status-${t.key}`)
                         // The open tab's close: a finger-sized target at its end (the others close from their menu).
                         if t.active
                           button press=closeTabItem(t.id, t.key, tabText(t)) aria-label=`Close ${tabText(t)}` appearance="none" width=34 height=36 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`tab-close-${t.key}`
                             view width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center"
-                              image "symbol:close" color="-exact-secondary-label" width=11 height=11
+                              image "symbol:close" color=ui.muted width=11 height=11
                 button press=stripNewTab aria-label="New Tab" appearance="none" width=44 height=44 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="tab-new"
-                  image "symbol:add" color="-exact-secondary-label" width=18 height=18
+                  image "symbol:add" color=ui.muted width=18 height=18
                 if term.tabs.filter(t => t.settled).length > 0
                   button popovertarget="settled-menu" aria-label=`Settled Tabs (${term.tabs.filter(t => t.settled).length})` appearance="none" padding="0 8px" height=44 flex-shrink=0 display="flex" align-items="center" justify-content="center" gap=4 testId="tab-settled"
-                    image "symbol:icon.chevron-down" color="-exact-secondary-label"
-                    text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color="-exact-secondary-label"
+                    image "symbol:icon.chevron-down" color=ui.muted
+                    text `${term.tabs.filter(t => t.settled).length}` font="-exact-caption1" color=ui.muted
             // Find in the terminal: over the focused pane (on the phone, its one terminal), its matches drawn by the terminal itself.
             if tf.findOpen
               row gap=6 align-items="center" padding="4px 12px 8px" role="search" aria-label="Find in terminal" testId="find-bar"
                 input id="find-input" type="search" value=findQuery input=findEdited key=findKey placeholder="Find in terminal" aria-label="Find in terminal" flex=1 min-width=0 max-width=420 testId="find-input"
-                text (tf.findError != "" ? "Invalid pattern" : (findQuery == "" ? "" : (tf.findTotal == 0 ? "No matches" : `${tf.findIndex} of ${tf.findTotal}`))) role="status" font="-exact-footnote" color="-exact-secondary-label" flex-shrink=0 testId="find-count"
-                button press=toggleFindCase aria-label="Match Case" aria-pressed=findCase appearance="none" padding="4px 8px" border-radius=8 flex-shrink=0 background-color=(findCase ? "AccentColor" : "-exact-tertiary-fill") testId="find-case"
-                  text "Aa" font="-exact-footnote" font-weight=600 color=(findCase ? "ink.on-tile" : "-exact-label")
-                button press=toggleFindRegex aria-label="Regular Expression" aria-pressed=findRegex appearance="none" padding="4px 8px" border-radius=8 flex-shrink=0 background-color=(findRegex ? "AccentColor" : "-exact-tertiary-fill") testId="find-regex"
-                  text ".*" font="-exact-footnote" font-weight=600 color=(findRegex ? "ink.on-tile" : "-exact-label")
-                button press=findStep(true) aria-label="Previous Match" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" background-color="-exact-tertiary-fill" testId="find-prev"
-                  image "symbol:icon.key-up" color="-exact-label"
-                button press=findStep(false) aria-label="Next Match" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" background-color="-exact-tertiary-fill" testId="find-next"
-                  image "symbol:icon.key-down" color="-exact-label"
+                text (tf.findError != "" ? "Invalid pattern" : (findQuery == "" ? "" : (tf.findTotal == 0 ? "No matches" : `${tf.findIndex} of ${tf.findTotal}`))) role="status" font="-exact-footnote" color=ui.muted flex-shrink=0 testId="find-count"
+                button press=toggleFindCase aria-label="Match Case" aria-pressed=findCase appearance="none" padding="4px 8px" border-radius=8 flex-shrink=0 background-color=(findCase ? "AccentColor" : ui.fill) testId="find-case"
+                  text "Aa" font="-exact-footnote" font-weight=600 color=(findCase ? "ink.on-tile" : ui.fg)
+                button press=toggleFindRegex aria-label="Regular Expression" aria-pressed=findRegex appearance="none" padding="4px 8px" border-radius=8 flex-shrink=0 background-color=(findRegex ? "AccentColor" : ui.fill) testId="find-regex"
+                  text ".*" font="-exact-footnote" font-weight=600 color=(findRegex ? "ink.on-tile" : ui.fg)
+                button press=findStep(true) aria-label="Previous Match" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" background-color=ui.fill testId="find-prev"
+                  image "symbol:icon.key-up" color=ui.fg
+                button press=findStep(false) aria-label="Next Match" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" background-color=ui.fill testId="find-next"
+                  image "symbol:icon.key-down" color=ui.fg
                 button press=closeFind aria-label="Close Find" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="find-close"
-                  image "symbol:close" color="-exact-secondary-label"
+                  image "symbol:close" color=ui.muted
             if not term.exists and term.offline != ""
               column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty"
-                image "symbol:icon.offline" font-size=36 color="-exact-secondary-label"
-                text "Not Connected" role="heading" font="-exact-headline" color="-exact-label"
-                text term.offline role="status" font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
+                image "symbol:icon.offline" font-size=36 color=ui.muted
+                text "Not Connected" role="heading" font="-exact-headline" color=ui.fg
+                text term.offline role="status" font="-exact-footnote" color=ui.muted testId="terminal-offline-text"
                 button press=retryTerminal(term.host) buttonStyle="filled" testId="terminal-retry"
                   text "Retry"
                 button press=back buttonStyle="bordered" testId="terminal-offline-back"
@@ -3542,11 +3570,11 @@ component Regina
                 column flex=1 min-height=0 position="relative" resize=areaSized testId="pane-area"
                   for p in paneLay.panes key=p.key
                     if not paneLay.zoomed or p.key == termKey
-                      column position="absolute" display="flex" box-sizing="border-box" left=(paneLay.zoomed ? "0%" : p.left) top=(paneLay.zoomed ? "0%" : p.top) width=(paneLay.zoomed ? "100%" : p.width) height=(paneLay.zoomed ? "100%" : p.height) border-width=1 border-style="solid" border-color=(p.key == termKey ? "AccentColor" : "-exact-separator") background-color=term.background pointerdown=focusPane(p.key) testId=`pane-${p.key}`
+                      column position="absolute" display="flex" box-sizing="border-box" left=(paneLay.zoomed ? "0%" : p.left) top=(paneLay.zoomed ? "0%" : p.top) width=(paneLay.zoomed ? "100%" : p.width) height=(paneLay.zoomed ? "100%" : p.height) border-width=1 border-style="solid" border-color=(p.key == termKey ? "AccentColor" : ui.border) background-color=term.background pointerdown=focusPane(p.key) testId=`pane-${p.key}`
                         // The title bar: the pane's own name, else what its terminal is called, with its program's icon.
-                        row gap=6 align-items="center" padding="0 8px" height=24 flex-shrink=0 overflow="hidden" draggable=true dataTransfer=DataTransfer(text=p.key) dragstart=paneDragStart(p.key) dragend=paneDragEnd contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
+                        row gap=6 align-items="center" padding="0 8px" height=24 flex-shrink=0 overflow="hidden" draggable=true dataTransfer=DataTransfer(text=p.key) dragstart=paneDragStart(p.key) dragend=paneDragEnd contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? ui.fill : "transparent") testId=`pane-title-${p.key}`
                           SessionIcon(icon=p.icon, tile=p.tile, size=14)
-                          text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
+                          text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? ui.fg : ui.muted) line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
                           PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
                   if not paneLay.zoomed
@@ -3557,21 +3585,21 @@ component Regina
                   if not paneLay.zoomed
                     for fw in paneLay.floats key=fw.id
                       if not fw.minimized and not fw.hidden
-                        column position="absolute" display="flex" box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? "AccentColor" : "-exact-separator") background-color=term.background left=(floatId == fw.id and floatMode == "move" ? `calc(${fw.left} + ${floatDX}px)` : fw.left) top=(floatId == fw.id and floatMode == "move" ? `calc(${fw.top} + ${floatDY}px)` : fw.top) width=(floatId == fw.id and floatMode == "size" ? `calc(${fw.width} + ${floatDX}px)` : fw.width) height=(floatId == fw.id and floatMode == "size" ? `calc(${fw.height} + ${floatDY}px)` : fw.height) pointerdown=floatDown(fw.id) testId=`float-${fw.key}`
-                          row gap=4 align-items="center" padding="0 4px 0 8px" height=26 flex-shrink=0 touch-action="none" pan=floatPan(fw.id, "move") panrelease=floatRelease(fw.id, "move") background-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? "-exact-tertiary-fill" : "transparent") testId=`float-title-${fw.key}`
-                            text fw.title font="-exact-caption1" font-weight=600 color="-exact-label" line-clamp=1 flex=1 min-width=0
+                        column position="absolute" display="flex" box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? "AccentColor" : ui.border) background-color=term.background left=(floatId == fw.id and floatMode == "move" ? `calc(${fw.left} + ${floatDX}px)` : fw.left) top=(floatId == fw.id and floatMode == "move" ? `calc(${fw.top} + ${floatDY}px)` : fw.top) width=(floatId == fw.id and floatMode == "size" ? `calc(${fw.width} + ${floatDX}px)` : fw.width) height=(floatId == fw.id and floatMode == "size" ? `calc(${fw.height} + ${floatDY}px)` : fw.height) pointerdown=floatDown(fw.id) testId=`float-${fw.key}`
+                          row gap=4 align-items="center" padding="0 4px 0 8px" height=26 flex-shrink=0 touch-action="none" pan=floatPan(fw.id, "move") panrelease=floatRelease(fw.id, "move") background-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? ui.fill : "transparent") testId=`float-title-${fw.key}`
+                            text fw.title font="-exact-caption1" font-weight=600 color=ui.fg line-clamp=1 flex=1 min-width=0
                             button press=floatRun("fminimize", fw.id) aria-label="Minimize Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-min-${fw.key}`
-                              image "symbol:icon.chevron-down" color="-exact-secondary-label"
+                              image "symbol:icon.chevron-down" color=ui.muted
                             button press=floatRun("dock", fw.id) aria-label="Dock Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-dock-${fw.key}`
-                              image "symbol:icon.updown" color="-exact-secondary-label"
+                              image "symbol:icon.updown" color=ui.muted
                             button press=askCloseFloat(fw.id, fw.title) aria-label="Close Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-close-${fw.key}`
-                              image "symbol:close" color="-exact-secondary-label"
+                              image "symbol:close" color=ui.muted
                           column flex=1 min-height=0 position="relative"
                             for p in fw.panes key=p.key
-                              column position="absolute" display="flex" box-sizing="border-box" left=p.left top=p.top width=p.width height=p.height border-width=(fw.panes.length > 1 ? 1 : 0) border-style="solid" border-color=(p.key == termKey ? "AccentColor" : "-exact-separator") pointerdown=focusPane(p.key) testId=`pane-${p.key}`
+                              column position="absolute" display="flex" box-sizing="border-box" left=p.left top=p.top width=p.width height=p.height border-width=(fw.panes.length > 1 ? 1 : 0) border-style="solid" border-color=(p.key == termKey ? "AccentColor" : ui.border) pointerdown=focusPane(p.key) testId=`pane-${p.key}`
                                 if fw.panes.length > 1
-                                  row gap=6 align-items="center" padding="0 8px" height=22 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? "-exact-tertiary-fill" : "transparent") testId=`pane-title-${p.key}`
-                                    text (p.name != "" ? p.name : p.label) font="-exact-caption1" color=(p.key == termKey ? "-exact-label" : "-exact-secondary-label") line-clamp=1 flex=1 min-width=0
+                                  row gap=6 align-items="center" padding="0 8px" height=22 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? ui.fill : "transparent") testId=`pane-title-${p.key}`
+                                    text (p.name != "" ? p.name : p.label) font="-exact-caption1" color=(p.key == termKey ? ui.fg : ui.muted) line-clamp=1 flex=1 min-width=0
                                 for f in paneFrames.filter(f => f.key == p.key) key=f.key
                                   PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
                             for d in fw.dividers key=d.id
@@ -3579,10 +3607,10 @@ component Regina
                           view position="absolute" right=0 bottom=0 width=16 height=16 touch-action="none" pan=floatPan(fw.id, "size") panrelease=floatRelease(fw.id, "size") aria-label="Resize Window" testId=`float-size-${fw.key}`
                   // Windows put away sit in a strip along the bottom of the area; one click brings it back on top.
                   if paneLay.floats.filter(f => f.minimized).length > 0
-                    row position="absolute" left=0 right=0 bottom=0 gap=6 padding="4px 8px" background-color="-exact-secondary-background" testId="float-strip"
+                    row position="absolute" left=0 right=0 bottom=0 gap=6 padding="4px 8px" background-color=ui.raised testId="float-strip"
                       for fw in paneLay.floats.filter(f => f.minimized) key=fw.id
-                        button press=floatRun("frestore", fw.id) appearance="none" padding="3px 10px" border-radius=8 background-color="-exact-tertiary-fill" testId=`float-restore-${fw.key}`
-                          text fw.title font="-exact-caption1" color="-exact-label" line-clamp=1 max-width="12rem"
+                        button press=floatRun("frestore", fw.id) appearance="none" padding="3px 10px" border-radius=8 background-color=ui.fill testId=`float-restore-${fw.key}`
+                          text fw.title font="-exact-caption1" color=ui.fg line-clamp=1 max-width="12rem"
                   // Dragging a pane by its title bar over another pane shows its four edges to drop on: the pane lands beside it on that side.
                   if paneDragging != ""
                     for p in paneLay.panes.filter(p => p.key != paneDragging) key=p.key
@@ -3601,15 +3629,15 @@ component Regina
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
                 row role="status" gap=8 align-items="center" padding="4px 12px" testId="terminal-offline"
-                  text term.offline flex=1 min-width=0 font="-exact-footnote" color="-exact-secondary-label" testId="terminal-offline-text"
+                  text term.offline flex=1 min-width=0 font="-exact-footnote" color=ui.muted testId="terminal-offline-text"
                   button press=retryTerminal(term.host) buttonStyle="bordered" testId="terminal-retry-screen"
                     text "Retry"
               // On the desktop the status sits over the canvas: as a row it took the grid's last row while a
               // terminal attached and gave it back, which resized the program twice as it opened.
               if term.pending != "" and desktop
-                text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" position="absolute" left=0 bottom=0 background-color=term.background testId="terminal-pending"
+                text term.pending role="status" font="-exact-footnote" color=ui.muted padding="4px 12px" position="absolute" left=0 bottom=0 background-color=term.background testId="terminal-pending"
               else if term.pending != ""
-                text term.pending role="status" font="-exact-footnote" color="-exact-secondary-label" padding="4px 12px" testId="terminal-pending"
+                text term.pending role="status" font="-exact-footnote" color=ui.muted padding="4px 12px" testId="terminal-pending"
               // The app is portrait only (app.json `orientation`): the keys
               // pill sits under the canvas, and the keyboard button beside it.
               // The input field is invisible and takes no row at all: text goes
@@ -3624,67 +3652,67 @@ component Regina
                 if not desktop
                   // A narrow phone scrolls the keys sideways rather than cutting the ends off.
                   scroll display="flex" align-self="center" min-width=0 max-width="100%" overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" border-radius=20 testId="accessory-scroll"
-                    row role="group" aria-label="Keys" gap=6 flex-shrink=0 padding="4px 8px" border-radius=20 background-color="-exact-tertiary-fill" testId="accessory"
+                    row role="group" aria-label="Keys" gap=6 flex-shrink=0 padding="4px 8px" border-radius=20 background-color=ui.fill testId="accessory"
                       button press=toggleKeyboard retainFocus=true aria-label=(keyboardUp ? "Hide Keyboard" : "Show Keyboard") aria-pressed=keyboardUp appearance="none" padding="6px 10px" border-radius=12 background-color=(keyboardUp ? "AccentColor" : "transparent") testId="key-keyboard"
-                        image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : "-exact-label")
+                        image "symbol:icon.set-keyboard" color=(keyboardUp ? "ink.on-tile" : ui.fg)
                       if canSend
                         button popovertarget="attach-menu" retainFocus=true aria-label="Send a Photo or File" appearance="none" padding="6px 10px" testId="key-attach"
-                          image "symbol:open-app" color="-exact-label"
+                          image "symbol:open-app" color=ui.fg
                       for k in accessoryKeys key=k
                         if keySymbol(k) != ""
                           button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`
-                            image keySymbol(k) color="-exact-label"
+                            image keySymbol(k) color=ui.fg
                         else
                           button press=key(k) retainFocus=true aria-label=keyLabel(k) aria-pressed=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn)) appearance="none" padding="6px 10px" border-radius=12 background-color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "AccentColor" : "transparent") testId=`key-${k}`
-                            text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : "-exact-label") font="-exact-footnote" font-weight=600
+                            text keyLabel(k) color=((k == "ctrl" and ctrlOn) or (k == "alt" and altOn) ? "ink.on-tile" : ui.fg) font="-exact-footnote" font-weight=600
                       button popovertarget="more-keys" retainFocus=true aria-label="More Keys" appearance="none" padding="6px 10px" testId="key-more"
-                        image "symbol:add" color="-exact-label"
+                        image "symbol:add" color=ui.fg
             if desktop and previewKey != "" and previewKey == hoverKey and tabPic.tiles.length > 0
               // The hover card: the tab's picture, its title and where it is, and (the header's old line) its space, machine and host.
-              column position="absolute" top=44 left=max(8, previewX - (lay.sidebarShown and winW >= 900 ? sidePx : 0)) width=300 gap=4 padding=8 border-radius=12 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-secondary-background" box-shadow="0 12px 32px rgba(0, 0, 0, 0.35)" z-index=20 testId="tab-preview"
+              column position="absolute" top=44 left=max(8, previewX - (lay.sidebarShown and winW >= 900 ? sidePx : 0)) width=300 gap=4 padding=8 border-radius=12 border-width=1 border-style="solid" border-color=ui.border background-color=ui.raised box-shadow="0 12px 32px rgba(0, 0, 0, 0.35)" z-index=20 testId="tab-preview"
                 view position="relative" width="100%" height=160 overflow="hidden" border-radius=6 margin-bottom=2
                   TabPicture(tab=tabPic, height=160)
                 for t in stripTabs.filter(t => t.key == previewKey) key=t.key
-                  text tabText(t) font-size=12.5 font-weight=500 color="-exact-label" line-clamp=1 testId="tab-preview-title"
+                  text tabText(t) font-size=12.5 font-weight=500 color=ui.fg line-clamp=1 testId="tab-preview-title"
                   if t.program != ""
-                    text t.program font-size=11.5 color="-exact-secondary-label" line-clamp=1
-                text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font-size=11.5 color="-exact-tertiary-label" line-clamp=1 testId="terminal-workspace"
+                    text t.program font-size=11.5 color=ui.muted line-clamp=1
+                text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font-size=11.5 color=ui.faint line-clamp=1 testId="terminal-workspace"
         if e.name == "overview"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background" testId="route-overview"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
-              button id="back" press=back aria-label="Close Overview" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="overview-close"
-                image "symbol:close" color="-exact-label"
-              text "Tab Overview" role="heading" aria-level=1 flex=1 min-width=0 font="-exact-headline" color="-exact-label" line-clamp=1 testId="overview-title"
-              text (ov.hostName == "" ? "" : ov.hostName) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="overview-host"
+              button id="back" press=back aria-label="Close Overview" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="overview-close"
+                image "symbol:close" color=ui.fg
+              text "Tab Overview" role="heading" aria-level=1 flex=1 min-width=0 font="-exact-headline" color=ui.fg line-clamp=1 testId="overview-title"
+              text (ov.hostName == "" ? "" : ov.hostName) font="-exact-caption1" color=ui.muted line-clamp=1 testId="overview-host"
             scroll flex=1 min-height=0 resize=ovResized testId="overview-grid"
               if ovAll.length == 0
                 EmptyState(symbol="symbol:layers", title="No Tabs", message="This host has no spaces with tabs yet.")
               column gap=4 padding="4px 0 16px"
                 for sp in ov.spaces key=sp.id
                   column gap=8 padding="8px 12px 4px" testId=`ov-space-${sp.id}`
-                    text sp.name font="-exact-subheadline" font-weight=600 color="-exact-secondary-label" line-clamp=1
+                    text sp.name font="-exact-subheadline" font-weight=600 color=ui.muted line-clamp=1
                     row flex-wrap="wrap" gap=12
                       for t in sp.tabs key=t.key
                         column width=240 gap=6 testId=`ov-card-${t.key}`
-                          button press=overviewPick(t.key) aria-label=`Show ${t.label}` appearance="none" display="block" padding=0 height=150 overflow="hidden" border-radius=10 border-width=2 border-style="solid" border-color=(t.key == ovCur ? "AccentColor" : (t.active ? "-exact-secondary-label" : "-exact-separator")) testId=`ov-pick-${t.key}`
+                          button press=overviewPick(t.key) aria-label=`Show ${t.label}` appearance="none" display="block" padding=0 height=150 overflow="hidden" border-radius=10 border-width=2 border-style="solid" border-color=(t.key == ovCur ? "AccentColor" : (t.active ? ui.muted : ui.border)) testId=`ov-pick-${t.key}`
                             TabPicture(tab=t, height=146)
                           row gap=6 align-items="center" min-width=0
-                            text t.label font="-exact-caption1" font-weight=(t.active ? 600 : 400) color=(t.settled ? "-exact-secondary-label" : "-exact-label") line-clamp=1 min-width=0
+                            text t.label font="-exact-caption1" font-weight=(t.active ? 600 : 400) color=(t.settled ? ui.muted : ui.fg) line-clamp=1 min-width=0
                             if t.active
-                              text "Open" font="-exact-caption2" color="-exact-secondary-label" flex-shrink=0
+                              text "Open" font="-exact-caption2" color=ui.muted flex-shrink=0
                             else if t.settled
-                              text "Settled" font="-exact-caption2" color="-exact-secondary-label" flex-shrink=0 testId=`ov-settled-${t.key}`
+                              text "Settled" font="-exact-caption2" color=ui.muted flex-shrink=0 testId=`ov-settled-${t.key}`
         if e.name == "switcher"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="-exact-background" testId="route-switcher"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-switcher"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
-              button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="switcher-close"
-                image "symbol:close" color="-exact-label"
+              button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="switcher-close"
+                image "symbol:close" color=ui.fg
               row flex=1 min-width=0 gap=8 align-items="center" justify-content="center"
                 if activeIcon != ""
                   SessionIcon(icon=activeIcon, tile=activeTile, size=22)
-                text activeCard role="heading" aria-level=1 min-width=0 font="-exact-headline" color="-exact-label" line-clamp=1 testId="switcher-title"
-              button popovertarget="switcher-menu" aria-label="Switcher Actions" appearance="none" width=36 height=36 border-radius=18 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="switcher-more"
-                image "symbol:more" color="-exact-label"
+                text activeCard role="heading" aria-level=1 min-width=0 font="-exact-headline" color=ui.fg line-clamp=1 testId="switcher-title"
+              button popovertarget="switcher-menu" aria-label="Switcher Actions" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="switcher-more"
+                image "symbol:more" color=ui.fg
             scroll flex=1 min-height=0 testId="switcher-grid"
               if sw.cards.length == 0
                 EmptyState(symbol="symbol:layers", title="No Terminals", message="This host has no terminals open.")
@@ -3692,27 +3720,27 @@ component Regina
                 for c in pageCards key=c.key
                   column width="calc(50% - 6px)" max-width="16rem" gap=6 testId=`card-${c.key}`
                     column position="relative"
-                      link href=path("terminal", c.key) contextmenu=aim(c.key, c.title) contextPopover="card-menu" swipe=closeCard(c.key, c.title) swipe-follow="left" aria-label=`Open ${c.title}` appearance="none" display="block" height=180 overflow="hidden" border-radius=14 border-width=2 border-style="solid" border-color=(c.key == aimed ? "-exact-label" : "-exact-separator") background-color=c.background padding=6 testId=`card-open-${c.key}`
+                      link href=path("terminal", c.key) contextmenu=aim(c.key, c.title) contextPopover="card-menu" swipe=closeCard(c.key, c.title) swipe-follow="left" aria-label=`Open ${c.title}` appearance="none" display="block" height=180 overflow="hidden" border-radius=14 border-width=2 border-style="solid" border-color=(c.key == aimed ? ui.fg : ui.border) background-color=c.background padding=6 testId=`card-open-${c.key}`
                         for l in c.lines key=l.row
                           row white-space="pre" overflow="hidden"
                             for sp in l.spans key=sp.col
                               text sp.text font-family="ui-monospace, monospace" font-size=5 line-height=1.2 white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400)
-                      button press=closeCard(c.key, c.title) aria-label=`Close ${c.title}` appearance="none" position="absolute" top=-6 left=-6 width=24 height=24 border-radius=12 background-color="-exact-secondary-background" display="flex" align-items="center" justify-content="center" testId=`card-close-${c.key}`
-                        image "symbol:close" font-size=11 color="-exact-label"
+                      button press=closeCard(c.key, c.title) aria-label=`Close ${c.title}` appearance="none" position="absolute" top=-6 left=-6 width=24 height=24 border-radius=12 background-color=ui.raised display="flex" align-items="center" justify-content="center" testId=`card-close-${c.key}`
+                        image "symbol:close" font-size=11 color=ui.fg
                     row gap=6 align-items="center" min-width=0
                       SessionIcon(icon=c.icon, tile=c.tile, size=18)
-                      text c.title font="-exact-caption1" font-weight=600 color="-exact-label" line-clamp=1 flex-shrink=0 max-width="55%"
-                      text c.cwd font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 min-width=0
+                      text c.title font="-exact-caption1" font-weight=600 color=ui.fg line-clamp=1 flex-shrink=0 max-width="55%"
+                      text c.cwd font="-exact-caption1" color=ui.muted line-clamp=1 min-width=0
             column align-items="center" gap=6 padding="8px 16px" padding-bottom="calc(12px + var(--exact-safe-area-inset-bottom))"
               button popovertarget="switcher-hosts" aria-label=`Host: ${sw.hostName}. Switch Host` buttonStyle="bordered" testId="switcher-host"
                 text sw.hostName
                 image "symbol:icon.updown"
               if activeWorkspace != ""
-                text activeWorkspace font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 testId="switcher-workspace"
+                text activeWorkspace font="-exact-caption1" color=ui.muted line-clamp=1 testId="switcher-workspace"
               if pageCount > 1
                 row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
                   for n in range(pageCount) key=n
-                    button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? "-exact-label" : "-exact-tertiary-label") testId=`page-${n}`
+                    button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? ui.fg : ui.faint) testId=`page-${n}`
         if e.name == "goto"
           // Go to... on the phone (the desktop's Ctrl+K dialog as a sheet): every host's spaces, each a section of its
           // tabs with their status and agent, the active host first. Typing filters; a tap, or Return for the first
@@ -3724,23 +3752,23 @@ component Regina
               text "Go to…" role="heading" testId="goto-title"
               view width=32 aria-hidden=true
             input id="switcher-input" type="search" value=switcherQuery input=switcherEdit submit=gotoSubmit placeholder="Tab, space or agent" aria-label="Go to a tab, space or agent" autocapitalize="off" autocorrect="off" spellcheck=false enterkeyhint="go" margin="4px 16px 8px" testId="switcher-input"
-            list id="goto-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="goto-list"
+            list id="goto-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 testId="goto-list"
               for sp in goSpaces key=sp.key
                 section
                   header
                     row gap=8 align-items="center" testId=`goto-space-${sp.key}`
                       view width=18 height=18 border-radius=5 background-color=sp.tint display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
                         text sp.letter font-size=10.5 font-weight=700 color="#ffffff"
-                      text (goManyHosts ? `${sp.name} · ${sp.hostName}` : sp.name) font="-exact-footnote" color="-exact-secondary-label" flex=1 min-width=0 line-clamp=1 testId=`goto-head-${sp.key}`
+                      text (goManyHosts ? `${sp.name} · ${sp.hostName}` : sp.name) font="-exact-footnote" color=ui.muted flex=1 min-width=0 line-clamp=1 testId=`goto-head-${sp.key}`
                   for t in sp.tabs.filter(t => goMatches(sp, t, switchQ)) key=t.key
                     button press=gotoPick(sp.host, t.key) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "blocked" ? ", needs you" : (t.status == "running" ? ", working" : ""))}` aria-current=t.active display="flex" align-items="center" gap=10 testId=`goto-row-${t.key}`
                       SessionIcon(icon=t.icon, tile=t.tile, size=28)
                       column flex=1 min-width=0 gap=1
-                        text goText(t) font-weight=(t.active ? 600 : 400) color="-exact-label" line-clamp=1 text-align="left" testId=`goto-text-${t.key}`
+                        text goText(t) font-weight=(t.active ? 600 : 400) color=ui.fg line-clamp=1 text-align="left" testId=`goto-text-${t.key}`
                         if t.program != "" or t.cwd != ""
-                          text (t.program != "" ? (t.cwd != "" ? `${t.program} · ${t.cwd}` : t.program) : t.cwd) font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 text-align="left" testId=`goto-agent-${t.key}`
+                          text (t.program != "" ? (t.cwd != "" ? `${t.program} · ${t.cwd}` : t.program) : t.cwd) font="-exact-caption1" color=ui.muted line-clamp=1 text-align="left" testId=`goto-agent-${t.key}`
                       if t.status == "done"
-                        text "finished" font="-exact-caption1" color="-exact-secondary-label" flex-shrink=0 testId=`goto-done-${t.key}`
+                        text "finished" font="-exact-caption1" color=ui.muted flex-shrink=0 testId=`goto-done-${t.key}`
                       else if t.status == "blocked"
                         text "needs you" font="-exact-caption1" font-weight=600 color=amberInk flex-shrink=0 testId=`goto-blocked-${t.key}`
                       TabStatus(status=t.status, agent=t.agent, size=12, tid=`goto-status-${t.key}`)
@@ -3752,16 +3780,16 @@ component Regina
                       text `Create space "${switcherQuery.trim()}"`
                   else
                     row testId="switcher-empty"
-                      text (switchQ == "" ? "No tabs yet" : "No matching tabs") color="-exact-secondary-label"
+                      text (switchQ == "" ? "No tabs yet" : "No matching tabs") color=ui.muted
         if e.name == "connect"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect"
             column gap=12 padding="8px 16px 16px" align-items="stretch" width="100%" max-width=560 align-self="center" testId="connect-sheet"
               if desktop
                 row justify-content="flex-end"
-                  button press=back aria-label="Close" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" testId="connect-close"
-                    image "symbol:close" color="-exact-label"
+                  button press=back aria-label="Close" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="connect-close"
+                    image "symbol:close" color=ui.fg
               text "Connect to Remote Host" role="heading" aria-level=2 text-align="center" testId="connect-title"
-              text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color="-exact-secondary-label" font="-exact-footnote" testId="connect-note"
+              text "Enter your Regina server's address, or scan the pairing code it shows." text-align="center" color=ui.muted font="-exact-footnote" testId="connect-note"
               if painted
                 button press=openManual buttonStyle="bordered" padding-top=8 padding-bottom=6 testId="connect-manual"
                   text "Set Up Manually"
@@ -3773,7 +3801,7 @@ component Regina
                   image "symbol:icon.qr"
                   text "Pair via QR Code"
               column gap=6 testId="connect-paste"
-                text "Or paste the pairing link `rgn pair` prints." text-align="center" color="-exact-secondary-label" font="-exact-footnote"
+                text "Or paste the pairing link `rgn pair` prints." text-align="center" color=ui.muted font="-exact-footnote"
                 row gap=8 align-items="center"
                   input value=pasteLink input=editPasteLink submit=openPasted placeholder="regina://pair?…" aria-label="Pairing Link" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop flex=1 min-width=0 testId="connect-link"
                   if painted
@@ -3790,7 +3818,7 @@ component Regina
               text "Set Up Manually" role="heading"
               button press=saveManual buttonStyle="bordered-prominent" aria-label="Pair" disabled=(not check.ok or pending(paired)) testId="manual-save"
                 image "symbol:checkmark"
-            list id="manual-form" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+            list id="manual-form" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0
               section
                 header
                   text "Host"
@@ -3798,12 +3826,12 @@ component Regina
                   column flex=1 min-width=0 gap=4
                     input value=mAddress input=editAddress placeholder="Address (studio.local or 10.0.0.2)" aria-label="Address" autocapitalize="off" autocorrect="off" inputmode="url" autofocus=true aria-invalid=(mAddress != "" and check.address != "") testId="manual-address"
                     if mAddress != "" and check.address != ""
-                      text check.address font="-exact-footnote" color="-exact-system-red" testId="manual-address-error"
+                      text check.address font="-exact-footnote" color=ui.danger testId="manual-address-error"
                 row
                   column flex=1 min-width=0 gap=4
                     input value=mPort input=editPort placeholder="Port (4433)" aria-label="Port" inputmode="numeric" testId="manual-port"
                     if check.port != ""
-                      text check.port font="-exact-footnote" color="-exact-system-red" testId="manual-port-error"
+                      text check.port font="-exact-footnote" color=ui.danger testId="manual-port-error"
                 row
                   input value=mName input=editName placeholder="Name (optional)" aria-label="Name" testId="manual-name" flex=1 min-width=0
               section
@@ -3813,18 +3841,18 @@ component Regina
                   column flex=1 min-width=0 gap=4
                     input value=mToken input=editToken placeholder="Token" aria-label="Token" type="password" autocapitalize="off" autocorrect="off" testId="manual-token"
                     if mToken != "" and check.token != ""
-                      text check.token font="-exact-footnote" color="-exact-system-red" testId="manual-token-error"
+                      text check.token font="-exact-footnote" color=ui.danger testId="manual-token-error"
                 row
                   column flex=1 min-width=0 gap=4
                     textarea value=mFingerprint input=editFingerprint placeholder="Certificate fingerprint (SHA-256)" aria-label="Certificate Fingerprint" rows=2 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" testId="manual-fingerprint"
                     if mFingerprint != "" and check.fingerprint != ""
-                      text check.fingerprint font="-exact-footnote" color="-exact-system-red" testId="manual-fingerprint-error"
+                      text check.fingerprint font="-exact-footnote" color=ui.danger testId="manual-fingerprint-error"
                 footer
                   text "Required. The connection is refused unless the host presents this certificate; the link `rgn pair` prints carries it as pin=." testId="manual-hint"
               if reply(paired) != "" and replyCode(paired) != "pin-changed"
                 section
                   row
-                    text reply(paired) color="-exact-system-red" testId="manual-error"
+                    text reply(paired) color=ui.danger testId="manual-error"
         if e.name == "scan"
           column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-scan"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -3841,7 +3869,7 @@ component Regina
                     text "Set Up Manually"
             else if scanPayload == ""
               exact-camera srcObject=scanTrack aria-label="Viewfinder" object-fit="cover" flex=1 min-height=0 margin=16 border-radius=16 overflow="hidden" testId="scan-viewfinder"
-              text "Point the camera at the code `rgn pair` shows on the host." text-align="center" padding=16 color="-exact-secondary-label" testId="scan-hint"
+              text "Point the camera at the code `rgn pair` shows on the host." text-align="center" padding=16 color=ui.muted testId="scan-hint"
             else
               PairingSummary(p=scannedPairing, pairing=pending(paired), error=(replyCode(paired) == "pin-changed" ? "" : reply(paired)), confirm=pairScanned, retry=rescan, prefix="scan")
         if e.name == "pair"
@@ -3858,25 +3886,25 @@ component Regina
               button id="back" press=back aria-label="Close" testId="palette-close"
                 image "symbol:close"
             head title="Command Palette"
-            list id="palette-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="palette-list"
+            list id="palette-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 testId="palette-list"
               section
                 if palette.length == 0
                   row
-                    text "No commands match." color="-exact-secondary-label" testId="palette-empty"
+                    text "No commands match." color=ui.muted testId="palette-empty"
                 for c, i in palette key=c.id
-                  button press=paletteRun(c.name, c.arg) appearance="none" display="flex" align-items="center" gap=12 padding="8px 12px" box-sizing="border-box" width="100%" background-color=(i == paletteSel ? "-exact-tertiary-fill" : "transparent") aria-selected=(i == paletteSel) testId=`cmd-${c.id}`
+                  button press=paletteRun(c.name, c.arg) appearance="none" display="flex" align-items="center" gap=12 padding="8px 12px" box-sizing="border-box" width="100%" background-color=(i == paletteSel ? ui.fill : "transparent") aria-selected=(i == paletteSel) testId=`cmd-${c.id}`
                     column flex=1 min-width=0 align-items="flex-start"
                       text c.title
-                      text c.about font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                      text c.about font="-exact-footnote" color=ui.muted line-clamp=1
                     if c.keys != ""
-                      text c.keys font="-exact-footnote" color="-exact-secondary-label" testId=`cmd-keys-${c.id}`
+                      text c.keys font="-exact-footnote" color=ui.muted testId=`cmd-keys-${c.id}`
         if e.name == "keys"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="keys-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-keys"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
               text "Keyboard Shortcuts" role="heading"
               button id="back" press=back aria-label="Close" testId="keys-close"
                 image "symbol:close"
-            list id="keys-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="keys-list"
+            list id="keys-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 testId="keys-list"
               section
                 header
                   text "Anywhere"
@@ -3884,22 +3912,22 @@ component Regina
                   row testId=`help-${c.id}`
                     column flex=1 min-width=0
                       text c.title line-clamp=1 testId=`help-title-${c.id}`
-                      text c.about font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
-                    text c.keys color="-exact-secondary-label" text-align="right" max-width="50%" testId=`help-keys-${c.id}`
+                      text c.about font="-exact-footnote" color=ui.muted line-clamp=1
+                    text c.keys color=ui.muted text-align="right" max-width="50%" testId=`help-keys-${c.id}`
               section
                 header
                   text "In a terminal"
                 for c in helpTerminal key=c.id
                   row testId=`help-t-${c.id}`
                     text c.title flex=1 min-width=0 line-clamp=1 testId=`help-t-title-${c.id}`
-                    text c.keys color="-exact-secondary-label" testId=`help-t-keys-${c.id}`
+                    text c.keys color=ui.muted testId=`help-t-keys-${c.id}`
               section
                 footer
                   text `Edit keys.json in ${sf.dir} and the keys change at once. Keys for spaces, tabs and panes are listed there too and start working with those features.` testId="keys-hint"
               if keysState.problem != ""
                 section
                   footer
-                    text keysState.problem color="-exact-system-red" testId="keys-problem"
+                    text keysState.problem color=ui.danger testId="keys-problem"
         if e.name == "settings"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-settings"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -3907,19 +3935,19 @@ component Regina
               button id="back" press=back aria-label="Close" testId="settings-close"
                 image "symbol:close"
             if settingsQuery.trim() != ""
-              list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="settings-hits"
+              list id="settings-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 testId="settings-hits"
                 section
                   if hits.length == 0
                     row
-                      text `No settings match “${settingsQuery.trim()}”.` color="-exact-secondary-label" testId="settings-no-hits"
+                      text `No settings match “${settingsQuery.trim()}”.` color=ui.muted testId="settings-no-hits"
                   for h in hits key=h.id
                     link href=path("page", h.page) testId=`hit-${h.id}`
                       column flex=1 min-width=0
                         text h.title
-                        text h.pageTitle font="-exact-footnote" color="-exact-secondary-label"
+                        text h.pageTitle font="-exact-footnote" color=ui.muted
                       image "symbol:forward-chevron"
             else
-              list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="settings-list"
+              list id="settings-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 testId="settings-list"
                 section
                   SettingLink(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", value="")
                   SettingLink(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", value=`${hostList.length}`)
@@ -3937,23 +3965,23 @@ component Regina
             row padding="8px 16px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
               input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
         if e.name == "page"
-          column navigationKey=`${e.id}` navigationScroll="page-list" position="absolute" inset=0 display="flex" flex-direction="column" padding-left=(desktop and wideSettings ? 241 : 0) background-color=(desktop ? "-exact-background" : "transparent") testId=`route-page-${e.params.page}`
+          column navigationKey=`${e.id}` navigationScroll="page-list" position="absolute" inset=0 display="flex" flex-direction="column" padding-left=(desktop and wideSettings ? 241 : 0) background-color=(desktop ? ui.bg : "transparent") testId=`route-page-${e.params.page}`
             if desktop
               view position="absolute" inset=0 resize=pageSized aria-hidden=true testId="settings-measure"
             if desktop and wideSettings
-              column position="absolute" left=0 top=0 bottom=0 width=240 display="flex" flex-direction="column" background-color="-exact-secondary-background" testId="settings-nav"
-                text "Settings" role="heading" aria-level=1 font="-exact-headline" color="-exact-label" padding="14px 16px 6px" testId="settings-nav-title"
+              column position="absolute" left=0 top=0 bottom=0 width=240 display="flex" flex-direction="column" background-color=ui.raised testId="settings-nav"
+                text "Settings" role="heading" aria-level=1 font="-exact-headline" color=ui.fg padding="14px 16px 6px" testId="settings-nav-title"
                 row padding="4px 12px 8px"
                   input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
                 scroll flex=1 min-height=0
                   column gap=2 padding="0 8px 12px"
                     if settingsQuery.trim() != ""
                       if hits.length == 0
-                        text `No settings match “${settingsQuery.trim()}”.` color="-exact-secondary-label" font="-exact-footnote" padding="8px" testId="settings-no-hits"
+                        text `No settings match “${settingsQuery.trim()}”.` color=ui.muted font="-exact-footnote" padding="8px" testId="settings-no-hits"
                       for h in hits key=h.id
-                        button press=showPage(h.page) appearance="none" display="flex" flex-direction="column" align-items="flex-start" padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(navPage(e.params.page) == h.page ? "-exact-tertiary-fill" : "transparent") testId=`hit-${h.id}`
-                          text h.title color="-exact-label" line-clamp=1
-                          text h.pageTitle font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        button press=showPage(h.page) appearance="none" display="flex" flex-direction="column" align-items="flex-start" padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(navPage(e.params.page) == h.page ? ui.fill : "transparent") testId=`hit-${h.id}`
+                          text h.title color=ui.fg line-clamp=1
+                          text h.pageTitle font="-exact-footnote" color=ui.muted line-clamp=1
                     else
                       SettingsNavItem(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", current=(navPage(e.params.page) == "general"), onPick=showPage)
                       SettingsNavItem(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", current=(navPage(e.params.page) == "hosts"), onPick=showPage)
@@ -3965,18 +3993,18 @@ component Regina
                       SettingsNavItem(page="developer", icon="symbol:icon.set-developer", tile="#5e5ce6", label="Developer", current=(navPage(e.params.page) == "developer"), onPick=showPage)
                       SettingsNavItem(page="about", icon="symbol:icon.set-about", tile="#ff9f0a", label="About", current=(navPage(e.params.page) == "about"), onPick=showPage)
             if desktop and wideSettings
-              view position="absolute" left=240 top=0 bottom=0 width=1 background-color="-exact-separator" testId="settings-nav-divider"
+              view position="absolute" left=240 top=0 bottom=0 width=1 background-color=ui.border testId="settings-nav-divider"
             header display="flex" align-items="center" gap=(desktop ? 8 : 0) padding="8px 16px"
               if desktop and settingsDepth > 1
-                button press=back aria-label="Back" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-back"
-                  image "symbol:back" color="-exact-label"
+                button press=back aria-label="Back" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-back"
+                  image "symbol:back" color=ui.fg
               text pageTitle(e.params.page) role="heading" aria-level=2 flex-grow=(desktop ? 1 : 0) min-width=0 testId="page-title"
               if e.params.page == "hosts"
                 button press=openConnect aria-label="Add Host" testId="hosts-add"
                   image "symbol:add"
               if desktop
-                button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-close"
-                  image "symbol:close" color="-exact-label"
+                button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-close"
+                  image "symbol:close" color=ui.fg
             if desktop and not wideSettings
               scroll display="flex" overflow-x="scroll" overflow-y="hidden" scrollbar-width="none" flex-shrink=0 testId="settings-tabs"
                 row gap=6 padding="0 12px 8px"
@@ -3989,7 +4017,7 @@ component Regina
                   SettingsTab(page="keyboard", label="Keyboard", current=(navPage(e.params.page) == "keyboard"), onPick=showPage)
                   SettingsTab(page="developer", label="Developer", current=(navPage(e.params.page) == "developer"), onPick=showPage)
                   SettingsTab(page="about", label="About", current=(navPage(e.params.page) == "about"), onPick=showPage)
-            list id="page-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 width="100%" max-width=720 align-self="center"
+            list id="page-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 width="100%" max-width=720 align-self="center"
               if e.params.page == "general"
                 section
                   row
@@ -4034,7 +4062,7 @@ component Regina
                       row testId=`notify-off-${offPair(o)}`
                         column flex=1 min-width=0
                           text nth(o.split("|"), 2) line-clamp=1
-                          text kindWords(nth(o.split("|"), 0)) font="-exact-footnote" color="-exact-secondary-label"
+                          text kindWords(nth(o.split("|"), 0)) font="-exact-footnote" color=ui.muted
                         button press=optReenable(o) buttonStyle="bordered" aria-label=`Re-enable ${kindWords(nth(o.split("|"), 0))} from ${nth(o.split("|"), 2)}` testId=`notify-on-${offPair(o)}`
                           text "Re-enable"
                 section
@@ -4077,13 +4105,13 @@ component Regina
                     text "This Computer's Core"
                   if not coreSt.checked
                     row
-                      text "Looking for regina-core" color="-exact-secondary-label"
+                      text "Looking for regina-core" color=ui.muted
                   else if coreSt.found
                     DiagRow(label="regina-core", value=`${coreSt.version}${coreSt.running ? ", running" : ", stopped"}`, id="core-version")
                     DiagRow(label="Where", value=coreSt.bin, id="core-bin")
                   else
                     row
-                      text "regina-core is not installed." color="-exact-secondary-label" testId="core-missing"
+                      text "regina-core is not installed." color=ui.muted testId="core-missing"
                   if coreSt.busy
                     row
                       progress aria-label="Working"
@@ -4098,7 +4126,7 @@ component Regina
                     button press=updateCore testId="core-update"
                       text `Update to ${coreSt.latest}`
                   footer
-                    text (coreSt.error != "" ? coreSt.error : coreSt.done != "" ? coreSt.done : coreSt.updatable and coreSt.managed ? `${coreSt.latest} is available. ${coreSt.hint}` : coreSt.hint != "" ? coreSt.hint : "regina-core keeps your terminals running when this app closes. Updating it keeps them.") color=(coreSt.error != "" ? "-exact-system-red" : "-exact-secondary-label") testId="core-hint"
+                    text (coreSt.error != "" ? coreSt.error : coreSt.done != "" ? coreSt.done : coreSt.updatable and coreSt.managed ? `${coreSt.latest} is available. ${coreSt.hint}` : coreSt.hint != "" ? coreSt.hint : "regina-core keeps your terminals running when this app closes. Updating it keeps them.") color=(coreSt.error != "" ? ui.danger : ui.muted) testId="core-hint"
               if e.params.page == "general" and desktop
                 section
                   header
@@ -4109,28 +4137,28 @@ component Regina
                       text "Open the Release Page"
                   else
                     row
-                      text (appupd.checking ? "Checking for a new release" : "Regina is up to date.") color="-exact-secondary-label" testId="update-none"
+                      text (appupd.checking ? "Checking for a new release" : "Regina is up to date.") color=ui.muted testId="update-none"
                   footer
                     text (appupd.available ? appupd.hint : "A newer release is looked for at launch and twice a day. The app never installs one: your package manager does.") testId="update-hint"
               if e.params.page == "general" and desktop
                 section
                   footer
-                    text `Kept in ${sf.dir}/settings.json, the file the earlier desktop app used. Edit it by hand and the app follows.${sf.problem != "" ? ` ${sf.problem}` : ""}` color=(sf.problem != "" ? "-exact-system-red" : "-exact-secondary-label") testId="settings-file-hint"
+                    text `Kept in ${sf.dir}/settings.json, the file the earlier desktop app used. Edit it by hand and the app follows.${sf.problem != "" ? ` ${sf.problem}` : ""}` color=(sf.problem != "" ? ui.danger : ui.muted) testId="settings-file-hint"
               if e.params.page == "hosts"
                 section
                   if hostList.length == 0
                     row
-                      text "No hosts paired." color="-exact-secondary-label" testId="hosts-none"
+                      text "No hosts paired." color=ui.muted testId="hosts-none"
                   for h in hostList key=h.id
                     link href=path("host", h.id) testId=`hostrow-${h.id}`
                       image "symbol:icon.host-desktop" aria-hidden=true
                       column flex=1 min-width=0
                         text h.name
-                        text h.endpoint font="-exact-footnote" color="-exact-secondary-label"
-                      text h.stateLabel font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 max-width="40%"
+                        text h.endpoint font="-exact-footnote" color=ui.muted
+                      text h.stateLabel font="-exact-caption1" color=ui.muted line-clamp=1 max-width="40%"
                       image "symbol:forward-chevron"
                   footer
-                    text "Pair a host with its QR code (`rgn pair`) or its address, token and certificate fingerprint." color="-exact-secondary-label"
+                    text "Pair a host with its QR code (`rgn pair`) or its address, token and certificate fingerprint." color=ui.muted
                 section
                   button press=openConnect testId="hosts-connect"
                     text "Connect to Remote Host"
@@ -4170,7 +4198,7 @@ component Regina
                     for l in layList key=l.name
                       button role="radio" aria-checked=l.active press=pickLayout(l.name) display="flex" justify-content="space-between" align-items="center" gap=8 testId=`window-layout-${l.name}`
                         text l.name font-weight=(l.active ? 600 : 400)
-                        text (l.active ? "Shown" : l.note) font="-exact-footnote" color="-exact-secondary-label"
+                        text (l.active ? "Shown" : l.note) font="-exact-footnote" color=ui.muted
                     footer
                       text "layouts/<name>.json in the app's folder, as 0.1.27's: hide or show the sidebar with Ctrl+Shift+B, switch with Ctrl+Shift+L, or layout.* in the palette and keys.json." testId="window-layout-hint"
               if e.params.page == "themes"
@@ -4187,7 +4215,7 @@ component Regina
                   ThemeSection(title="Light", themes=themeShown.filter(t => t.light), chosen=themeId, hi="", prefix="theme-", first=0, onPick=setTheme, onHover=noHover)
                 if themeShown.length == 0
                   section
-                    text `No themes match “${themeQuery.trim()}”.` color="-exact-secondary-label" testId="themes-no-match"
+                    text `No themes match “${themeQuery.trim()}”.` color=ui.muted testId="themes-no-match"
                 section
                   header
                     text "Light and Dark"
@@ -4332,11 +4360,11 @@ component Regina
                 if keysState.problem != ""
                   section
                     footer
-                      text keysState.problem color="-exact-system-red" testId="keys-editor-problem"
+                      text keysState.problem color=ui.danger testId="keys-editor-problem"
                 if keyRows.length == 0
                   section
                     row
-                      text keyQuery.trim() != "" ? `No shortcuts match “${keyQuery.trim()}”.` : "Loading shortcuts…" color="-exact-secondary-label" testId="keys-empty"
+                      text keyQuery.trim() != "" ? `No shortcuts match “${keyQuery.trim()}”.` : "Loading shortcuts…" color=ui.muted testId="keys-empty"
                 for g in keyGroups key=g
                   section
                     header
@@ -4345,12 +4373,12 @@ component Regina
                       row press=openShortcut(r.id) testId=`sc-${r.id}`
                         column flex=1 min-width=0
                           text r.title line-clamp=1 testId=`sc-title-${r.id}`
-                          text (r.ready ? r.about : `${r.about} · not active yet`) font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                          text (r.ready ? r.about : `${r.about} · not active yet`) font="-exact-footnote" color=ui.muted line-clamp=1
                         view display="flex" flex-wrap="wrap" justify-content="flex-end" align-items="center" gap=6 max-width="55%"
                           for id in r.ids key=id
                             text keyChipLabel(r, id) font="-exact-footnote" padding="3px 8px" border-radius=6 border="1px solid -exact-separator" testId=`sc-key-${r.id}-${id}`
                           if r.ids.length == 0
-                            text "Not set" font="-exact-footnote" color="-exact-secondary-label"
+                            text "Not set" font="-exact-footnote" color=ui.muted
                 section
                   header
                     text "Terminal Keys"
@@ -4396,7 +4424,7 @@ component Regina
                 section
                   if logLines.length == 0
                     row
-                      text "Nothing logged yet." color="-exact-secondary-label" testId="logs-empty"
+                      text "Nothing logged yet." color=ui.muted testId="logs-empty"
                   for l, i in logLines key=`${i}`
                     row
                       text l font-family="ui-monospace, monospace" font="-exact-caption1" testId=`log-${i}`
@@ -4409,22 +4437,22 @@ component Regina
                     text (home.activeName == "" ? "Machines" : `Machines of ${home.activeName}`)
                   if not mach.connected
                     row
-                      text "Connect a host to see the machines it reaches." color="-exact-secondary-label" testId="machines-offline"
+                      text "Connect a host to see the machines it reaches." color=ui.muted testId="machines-offline"
                   else if not mach.listed and mach.error == ""
                     row
                       progress aria-label="Loading machines"
                   else if mach.rows.length == 0 and mach.error == ""
                     row
-                      text "No machines yet." color="-exact-secondary-label" testId="machines-none"
+                      text "No machines yet." color=ui.muted testId="machines-none"
                   if mach.error != ""
                     row
-                      text mach.error color="-exact-system-red" testId="machines-error"
+                      text mach.error color=ui.danger testId="machines-error"
                   for m in mach.rows key=m.name
                     button press=selectMachine(m.name) appearance="none" width="100%" testId=`machine-${m.name}`
                       column flex=1 min-width=0 align-items="flex-start"
                         text m.name
-                        text `${m.via ? "Command: " : ""}${m.target}${m.version != "" ? `  rgn ${m.version}` : ""}` font="-exact-footnote" color="-exact-secondary-label"
-                        text (m.stopsAtLogout and not m.warn ? "Connected. Its programs stop when the last login there ends." : m.detail) font="-exact-footnote" color=(m.warn or m.stopsAtLogout ? "-exact-system-orange" : "-exact-secondary-label")
+                        text `${m.via ? "Command: " : ""}${m.target}${m.version != "" ? `  rgn ${m.version}` : ""}` font="-exact-footnote" color=ui.muted
+                        text (m.stopsAtLogout and not m.warn ? "Connected. Its programs stop when the last login there ends." : m.detail) font="-exact-footnote" color=(m.warn or m.stopsAtLogout ? "-exact-system-orange" : ui.muted)
                   footer
                     text (coreSt.busy ? coreSt.label : coreSt.error != "" ? coreSt.error : mach.note != "" ? mach.note : coreSt.done != "" ? coreSt.done : mach.busy ? "Working" : "The machines this host's core reaches over ssh. A new space can run its terminals on one.") testId="machines-note"
                 if machSel != ""
@@ -4471,19 +4499,19 @@ component Regina
                   for l in about.licenses key=l.name
                     row
                       text l.name flex=1
-                      text l.license color="-exact-secondary-label"
+                      text l.license color=ui.muted
         if e.name == "host"
           column navigationKey=`${e.id}` navigationScroll="host-detail" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-host"
             for h in hostList.filter(x => x.id == e.params.id) key=h.id
               header display="flex" align-items="center" gap=8 padding="8px 16px"
                 if desktop
-                  button press=back aria-label="Back" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hostdetail-back"
-                    image "symbol:back" color="-exact-label"
+                  button press=back aria-label="Back" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hostdetail-back"
+                    image "symbol:back" color=ui.fg
                 text h.name role="heading" aria-level=2 flex-grow=(desktop ? 1 : 0) min-width=0 testId="hostdetail-title"
                 if desktop
-                  button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color="-exact-tertiary-fill" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hostdetail-close"
-                    image "symbol:close" color="-exact-label"
-              list id="host-detail" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+                  button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hostdetail-close"
+                    image "symbol:close" color=ui.fg
+              list id="host-detail" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0
                 section
                   DiagRow(label="Address", value=h.endpoint, id="hostdetail-endpoint")
                   DiagRow(label="State", value=h.stateLabel, id="hostdetail-state")
@@ -4538,68 +4566,68 @@ component Regina
         dialog id="goto" aria-label="Go to" close=gotoClosed testId="goto-dialog" position="absolute" inset=0 width="100%" height="100%" max-width="100%" max-height="100%" margin=0 box-sizing="border-box" padding="48px 24px 24px" border-width=0 background-color="transparent" display="flex" flex-direction="column" align-items="center"
           // A click beside the card closes it (the dialog is the whole window so the card can sit under the tab strip).
           button press=closeSwitcherMenu aria-label="Close Go to" tabindex=-1 appearance="none" position="absolute" inset=0 background-color="transparent" testId="goto-backdrop"
-          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=700 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color="-exact-label" box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="goto-card"
+          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=700 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color=ui.fg box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="goto-card"
             row align-items="center" gap=8 padding="0 6px"
-              text "Go to…" role="heading" aria-level=2 font-size=15 font-weight=600 color="-exact-label" flex=1 min-width=0 testId="goto-title"
-              text "Esc" font-size=11 color="-exact-tertiary-label" flex-shrink=0 testId="goto-esc"
+              text "Go to…" role="heading" aria-level=2 font-size=15 font-weight=600 color=ui.fg flex=1 min-width=0 testId="goto-title"
+              text "Esc" font-size=11 color=ui.faint flex-shrink=0 testId="goto-esc"
             row align-items="center" gap=8 height=40 padding="0 12px" box-sizing="border-box" border-radius=10 border-width=1 border-style="solid" border-color=(focusId == "switcher-input" ? gotoRing : gotoEdge) background-color=gotoField flex-shrink=0 testId="goto-field"
-              image "symbol:search" color="-exact-tertiary-label" width=14 height=14 flex-shrink=0 aria-hidden=true
-              input id="switcher-input" type="search" value=switcherQuery input=switcherEdit key=switcherKey placeholder="Go to a tab, space or agent..." aria-label="Go to a tab, space or agent" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color="-exact-label" testId="switcher-input"
+              image "symbol:search" color=ui.faint width=14 height=14 flex-shrink=0 aria-hidden=true
+              input id="switcher-input" type="search" value=switcherQuery input=switcherEdit key=switcherKey placeholder="Go to a tab, space or agent..." aria-label="Go to a tab, space or agent" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color=ui.fg testId="switcher-input"
             scroll display="flex" flex-direction="column" flex=1 min-height=0 max-height=420 overflow-x="hidden" overflow-y="auto" gap=2 testId="goto-list"
               for sp in goSpaces key=sp.key
                 column flex-shrink=0 gap=1 padding-bottom=4 testId=`goto-space-${sp.key}`
                   row align-items="center" gap=8 height=28 padding="0 10px" testId=`goto-head-${sp.key}`
                     view width=16 height=16 border-radius=4 background-color=sp.tint display="flex" align-items="center" justify-content="center" flex-shrink=0 aria-hidden=true
                       text sp.letter font-size=10 font-weight=700 color="#ffffff" line-height="16px"
-                    text (goManyHosts ? `${sp.name} · ${sp.hostName}` : sp.name) font-size=11.5 color="-exact-tertiary-label" flex=1 min-width=0 line-clamp=1
+                    text (goManyHosts ? `${sp.name} · ${sp.hostName}` : sp.name) font-size=11.5 color=ui.faint flex=1 min-width=0 line-clamp=1
                   for t in sp.tabs.filter(t => goMatches(sp, t, switchQ)) key=t.key
                     button id=`gotoat-${t.key}` press=gotoPick(sp.host, t.key) hover=gotoHover(goKeys.indexOf(t.key)) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=10 width="100%" height=34 padding="0 10px 0 12px" border-radius=8 flex-shrink=0 background-color=(goKeys.indexOf(t.key) == goSelIdx ? gotoSel : "transparent") aria-selected=(goKeys.indexOf(t.key) == goSelIdx) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : ""}${bindKey(goBinds, "tab.select", goKeys.indexOf(t.key) + 1) != "" ? `, ${bindKey(goBinds, "tab.select", goKeys.indexOf(t.key) + 1)}` : ""}` testId=`goto-row-${t.key}`
                       TabStatus(status=t.status, agent=t.agent, size=10, tid=`goto-status-${t.key}`)
                       // The sidebar's words for it: its title, then what it is doing (grey, the first to give way).
-                      text goText(t) font-size=13 font-weight=(t.active ? 600 : 400) color="-exact-label" flex-shrink=1 min-width=40 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" text-align="left" testId=`goto-text-${t.key}`
+                      text goText(t) font-size=13 font-weight=(t.active ? 600 : 400) color=ui.fg flex-shrink=1 min-width=40 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" text-align="left" testId=`goto-text-${t.key}`
                       if t.detail != "" and t.detail != goText(t)
-                        text t.detail font-size=12 color="-exact-tertiary-label" flex=1 min-width=0 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" text-align="left" testId=`goto-detail-${t.key}`
+                        text t.detail font-size=12 color=ui.faint flex=1 min-width=0 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" text-align="left" testId=`goto-detail-${t.key}`
                       else
                         view flex=1 min-width=0
                       if t.status == "done"
-                        text "finished" font-size=11 color="-exact-secondary-label" flex-shrink=0 testId=`goto-done-${t.key}`
+                        text "finished" font-size=11 color=ui.muted flex-shrink=0 testId=`goto-done-${t.key}`
                       else if t.status == "blocked"
                         text "needs you" font-size=11 color=amberInk flex-shrink=0 testId=`goto-blocked-${t.key}`
                       if t.program != ""
-                        text t.program font-size=11.5 color="-exact-tertiary-label" flex-shrink=1 min-width=0 max-width=160 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" testId=`goto-agent-${t.key}`
+                        text t.program font-size=11.5 color=ui.faint flex-shrink=1 min-width=0 max-width=160 line-clamp=1 white-space="nowrap" overflow-x="hidden" text-overflow="ellipsis" testId=`goto-agent-${t.key}`
                       // Last, the key that goes to this row while Go to... is open (tab.select N picks its Nth row).
                       if bindKey(goBinds, "tab.select", goKeys.indexOf(t.key) + 1) != ""
                         KeyHint(label=bindKey(goBinds, "tab.select", goKeys.indexOf(t.key) + 1), tid=`goto-key-${t.key}`)
               if goRows.length == 0
                 if switchQ != "" and home.hosts.length > 0
                   button press=gotoPickIdx(0) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=10 width="100%" height=34 padding="0 12px" border-radius=8 background-color=gotoSel testId="switcher-create"
-                    image "symbol:add" width=12 height=12 color="-exact-secondary-label" flex-shrink=0 aria-hidden=true
-                    text `Create space "${switcherQuery.trim()}"` font-size=13 color="-exact-label" flex=1 min-width=0 line-clamp=1 text-align="left"
+                    image "symbol:add" width=12 height=12 color=ui.muted flex-shrink=0 aria-hidden=true
+                    text `Create space "${switcherQuery.trim()}"` font-size=13 color=ui.fg flex=1 min-width=0 line-clamp=1 text-align="left"
                 else
-                  text (switchQ == "" ? "No tabs yet" : "No matching tabs") font-size=12.5 color="-exact-tertiary-label" padding="10px 12px" testId="switcher-empty"
+                  text (switchQ == "" ? "No tabs yet" : "No matching tabs") font-size=12.5 color=ui.faint padding="10px 12px" testId="switcher-empty"
       if desktop
         // The theme picker of a tab, a space or a host (their menus, Host Settings): Settings > Themes' list
         // (ThemeSection) with a filter and a preview, in a modal dialog as Go to... is. Default takes the scope's
         // own theme away, so it falls back to the space's, the host's or the app's.
         dialog id="theme-pick" aria-label=`Theme for ${scopeWords(pickKind)}` close=themePickClosed testId="theme-pick-dialog" position="absolute" inset=0 width="100%" height="100%" max-width="100%" max-height="100%" margin=0 box-sizing="border-box" padding="48px 24px 24px" border-width=0 background-color="transparent" display="flex" flex-direction="column" align-items="center"
           button press=closeThemePick aria-label="Close Theme Picker" tabindex=-1 appearance="none" position="absolute" inset=0 background-color="transparent" testId="theme-pick-backdrop"
-          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=560 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color="-exact-label" box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="theme-pick-card"
+          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=560 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color=ui.fg box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="theme-pick-card"
             row align-items="center" gap=8 padding="0 6px"
               column flex=1 min-width=0 gap=1
-                text `Theme for ${scopeWords(pickKind)}` role="heading" aria-level=2 font-size=15 font-weight=600 color="-exact-label" testId="theme-pick-title"
-                text pickName font-size=11.5 color="-exact-tertiary-label" line-clamp=1 testId="theme-pick-name"
-              text "Esc" font-size=11 color="-exact-tertiary-label" flex-shrink=0
+                text `Theme for ${scopeWords(pickKind)}` role="heading" aria-level=2 font-size=15 font-weight=600 color=ui.fg testId="theme-pick-title"
+                text pickName font-size=11.5 color=ui.faint line-clamp=1 testId="theme-pick-name"
+              text "Esc" font-size=11 color=ui.faint flex-shrink=0
             row align-items="center" gap=8 height=40 padding="0 12px" box-sizing="border-box" border-radius=10 border-width=1 border-style="solid" border-color=(focusId == "theme-pick-input" ? gotoRing : gotoEdge) background-color=gotoField flex-shrink=0
-              image "symbol:search" color="-exact-tertiary-label" width=14 height=14 flex-shrink=0 aria-hidden=true
-              input id="theme-pick-input" type="search" value=themeQuery input=themePickEdit key=themePickKey placeholder="Filter themes..." aria-label="Filter themes" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color="-exact-label" testId="theme-pick-input"
+              image "symbol:search" color=ui.faint width=14 height=14 flex-shrink=0 aria-hidden=true
+              input id="theme-pick-input" type="search" value=themeQuery input=themePickEdit key=themePickKey placeholder="Filter themes..." aria-label="Filter themes" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color=ui.fg testId="theme-pick-input"
             row padding=0 flex-shrink=0 border-radius=8 overflow="hidden" testId="theme-pick-preview"
               TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures)
-            list id="theme-pick-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 max-height=360 testId="theme-pick-list"
+            list id="theme-pick-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 max-height=360 testId="theme-pick-list"
               if themeQ == ""
                 section
-                  button id="pick-row-inherit" role="radio" aria-checked=(pickCurrent == "") press=applyScoped("") hover=themePickHover(0) background-color=(pickHi == "" ? "-exact-tertiary-fill" : "transparent") testId="pick-theme-inherit"
+                  button id="pick-row-inherit" role="radio" aria-checked=(pickCurrent == "") press=applyScoped("") hover=themePickHover(0) background-color=(pickHi == "" ? ui.fill : "transparent") testId="pick-theme-inherit"
                     text "Default" flex=1
-                    text `${scopeSource(themeScopes, pickKind, pickHost, pickSpace) == "space" ? "The space's" : (scopeSource(themeScopes, pickKind, pickHost, pickSpace) == "host" ? "The host's" : "The app's")}: ${themeNameOf(themeAll, pickInherited)}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId="pick-theme-inherit-name"
+                    text `${scopeSource(themeScopes, pickKind, pickHost, pickSpace) == "space" ? "The space's" : (scopeSource(themeScopes, pickKind, pickHost, pickSpace) == "host" ? "The host's" : "The app's")}: ${themeNameOf(themeAll, pickInherited)}` font="-exact-footnote" color=ui.muted line-clamp=1 testId="pick-theme-inherit-name"
                     if pickCurrent == ""
                       image "symbol:checkmark"
               if themeShown.filter(t => not t.light).length > 0
@@ -4608,17 +4636,17 @@ component Regina
                 ThemeSection(title="Light", themes=themeShown.filter(t => t.light), chosen=pickCurrent, hi=pickHi, prefix="pick-theme-", first=(themeQ == "" ? 1 : 0) + themeShown.filter(t => not t.light).length, onPick=applyScoped, onHover=themePickHover)
               if themeShown.length == 0
                 section
-                  text `No themes match “${themeQuery.trim()}”.` color="-exact-secondary-label" testId="theme-pick-empty"
+                  text `No themes match “${themeQuery.trim()}”.` color=ui.muted testId="theme-pick-empty"
       if toast != ""
-        text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color="-exact-secondary-background" color="-exact-label" testId="toast"
+        text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color=ui.raised color=ui.fg testId="toast"
       // After a notification's click: stop this kind for this agent (Settings › General lists and undoes it).
       if optToast != ""
-        row role="status" position="absolute" left=24 right=24 bottom="calc(132px + var(--exact-safe-area-inset-bottom))" align-items="center" gap=10 padding="8px 8px 8px 16px" border-radius=12 background-color="-exact-secondary-background" testId="opt-toast"
-          text `Turn off notifications about ${kindWords(nth(optToast.split("|"), 1))} for ${nth(optToast.split("|"), 3)}?` color="-exact-label" flex=1 min-width=0 line-clamp=2 testId="opt-toast-text"
+        row role="status" position="absolute" left=24 right=24 bottom="calc(132px + var(--exact-safe-area-inset-bottom))" align-items="center" gap=10 padding="8px 8px 8px 16px" border-radius=12 background-color=ui.raised testId="opt-toast"
+          text `Turn off notifications about ${kindWords(nth(optToast.split("|"), 1))} for ${nth(optToast.split("|"), 3)}?` color=ui.fg flex=1 min-width=0 line-clamp=2 testId="opt-toast-text"
           button press=optAccept buttonStyle="bordered" testId="opt-toast-off"
             text "Turn Off"
           button press=optDismiss aria-label="Keep These Notifications" appearance="none" padding=6 testId="opt-toast-close"
-            image "symbol:close" color="-exact-secondary-label" width=12 height=12
+            image "symbol:close" color=ui.muted width=12 height=12
 
       // ---- menus ----
       column id="host-menu" popover="auto" role="menu" aria-label="Hosts"
@@ -4698,7 +4726,7 @@ component Regina
           image "symbol:pencil"
           text "Rename" flex=1
           if desktop
-            text "Shift+F2" font-size=11.5 color="-exact-tertiary-label"
+            text "Shift+F2" font-size=11.5 color=ui.faint
         // 0.1.27's worktree items: `git worktree` on the space's machine (machine.exec), in a dialog.
         if desktop
           button press=wtAsk("new") popovertarget="space-menu" popovertargetaction="hide" testId="smenu-new-worktree"
@@ -4923,7 +4951,7 @@ component Regina
       // `dialog_presentation.awk` check in mobile/tests/run.sh refuses a
       // showModal'd dialog with a field that is not author-painted). Hence the
       // surface: `-exact-secondary-background`, padding, corners and width.
-      dialog id="rename" role="alertdialog" aria-label="Rename Session" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+      dialog id="rename" role="alertdialog" aria-label="Rename Session" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
         input value=renameDraft input=editRename aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="rename-field"
         button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"
           text "Rename"
@@ -4935,19 +4963,19 @@ component Regina
           text "Close"
         button commandfor="close" command="close" testId="close-cancel"
           text "Cancel"
-      dialog id="ws-rename" role="alertdialog" aria-label=(wsTab != "" ? "Rename Tab" : "Rename Space") background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+      dialog id="ws-rename" role="alertdialog" aria-label=(wsTab != "" ? "Rename Tab" : "Rename Space") background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
         input value=wsDraft input=editWsDraft aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="ws-rename-field"
         button press=wsRenameSave commandfor="ws-rename" command="close" testId="ws-rename-save"
           text "Rename"
         button commandfor="ws-rename" command="close" testId="ws-rename-cancel"
           text "Cancel"
-      dialog id="worktree" aria-label=(wtMode == "open" ? "Open Worktree" : "New Worktree") close=wtClosed testId="wt-dialog" display="flex" flex-direction="column" gap=10 background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width=(wtMode == "open" ? "34rem" : "28rem")
+      dialog id="worktree" aria-label=(wtMode == "open" ? "Open Worktree" : "New Worktree") close=wtClosed testId="wt-dialog" display="flex" flex-direction="column" gap=10 background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width=(wtMode == "open" ? "34rem" : "28rem")
         row align-items="baseline" gap=8
           text (wt.title != "" ? wt.title : (wtMode == "open" ? "Open Worktree" : "New Worktree")) font-weight=600 flex=1 min-width=0 line-clamp=1 testId="wt-title"
           if wtMode == "open" and wt.ready
-            text wt.count font="-exact-caption1" color="-exact-secondary-label" testId="wt-count"
+            text wt.count font="-exact-caption1" color=ui.muted testId="wt-count"
         if wt.detail != ""
-          text wt.detail font="-exact-footnote" color="-exact-secondary-label" testId="wt-detail"
+          text wt.detail font="-exact-footnote" color=ui.muted testId="wt-detail"
         if wtSeq == "" or wt.loading
           progress aria-label="Looking at the repository" testId="wt-loading"
         if wt.ready
@@ -4957,25 +4985,25 @@ component Regina
             for r in wt.rows key=r.path
               button press=wtPick(r.path) appearance="none" display="flex" flex-direction="column" align-items="stretch" justify-content="center" gap=2 padding="6px 10px" border-radius=8 width="100%" box-sizing="border-box" text-align="left" testId=`wt-row-${r.branch}`
                 row gap=8 align-items="baseline" width="100%"
-                  text r.branch font-size=13 color="-exact-label" flex=1 min-width=0 line-clamp=1 text-align="left"
-                  text r.note font-size=11 color=(r.open ? "AccentColor" : "-exact-secondary-label") flex-shrink=0 testId=`wt-note-${r.branch}`
-                text r.shown font-size=11.5 color="-exact-secondary-label" line-clamp=1 width="100%" text-align="left"
+                  text r.branch font-size=13 color=ui.fg flex=1 min-width=0 line-clamp=1 text-align="left"
+                  text r.note font-size=11 color=(r.open ? "AccentColor" : ui.muted) flex-shrink=0 testId=`wt-note-${r.branch}`
+                text r.shown font-size=11.5 color=ui.muted line-clamp=1 width="100%" text-align="left"
             if wt.rows.length == 0
-              text "No matching worktrees." font="-exact-footnote" color="-exact-secondary-label" padding="6px 10px" testId="wt-none"
+              text "No matching worktrees." font="-exact-footnote" color=ui.muted padding="6px 10px" testId="wt-none"
         if wt.error != ""
-          text wt.error role="alert" font="-exact-footnote" color="-exact-system-red" testId="wt-error"
+          text wt.error role="alert" font="-exact-footnote" color=ui.danger testId="wt-error"
         row gap=8 justify-content="flex-end"
           button commandfor="worktree" command="close" testId="wt-cancel"
             text "Cancel"
           if wtMode == "new"
             button press=wtCreate buttonStyle="filled" disabled=(not wt.ready or wt.busy or wtText.trim() == "") testId="wt-create"
               text (wt.busy ? "Creating…" : "Create")
-      dialog id="shortcut-edit" aria-label="Edit Shortcut" keycapture=captureKey close=cancelCapture testId="shortcut-dialog" display="flex" flex-direction="column" gap=12 background-color="-exact-secondary-background" color="-exact-label" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
+      dialog id="shortcut-edit" aria-label="Edit Shortcut" keycapture=captureKey close=cancelCapture testId="shortcut-dialog" display="flex" flex-direction="column" gap=12 background-color=ui.raised color=ui.fg padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
         column gap=2
           text capTitle font-weight=600 testId="sc-edit-title"
-          text capAbout font="-exact-footnote" color="-exact-secondary-label" testId="sc-edit-id"
+          text capAbout font="-exact-footnote" color=ui.muted testId="sc-edit-id"
         column gap=6
-          text "Keys" font="-exact-footnote" color="-exact-secondary-label"
+          text "Keys" font="-exact-footnote" color=ui.muted
           view display="flex" flex-wrap="wrap" gap=6
             for id in capIds key=id
               button press=pickKey(id) appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == id and not capClear ? "2px solid AccentColor" : "1px solid -exact-separator") aria-pressed=(capEntry == id) testId=`sc-edit-key-${id}`
@@ -4983,13 +5011,13 @@ component Regina
             button press=pickKey("") appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == "" and not capClear ? "2px solid AccentColor" : "1px dashed -exact-separator") aria-pressed=(capEntry == "") testId="sc-edit-new"
               text "New key" font="-exact-footnote"
         column gap=4
-          text (capEntry == "" ? "New shortcut" : "Replace the selected key") font="-exact-footnote" color="-exact-secondary-label"
-          view padding="10px 12px" border-radius=8 border="2px solid AccentColor" background-color="-exact-tertiary-fill" testId="sc-capture"
+          text (capEntry == "" ? "New shortcut" : "Replace the selected key") font="-exact-footnote" color=ui.muted
+          view padding="10px 12px" border-radius=8 border="2px solid AccentColor" background-color=ui.fill testId="sc-capture"
             text (capClear ? "The key will be removed" : capChord == "" ? "Press the new keys…" : capShown) testId="sc-capture-text"
-          text "Esc closes. Backspace removes the selected key. Any other key, Enter included, is the new shortcut." font="-exact-footnote" color="-exact-secondary-label"
+          text "Esc closes. Backspace removes the selected key. Any other key, Enter included, is the new shortcut." font="-exact-footnote" color=ui.muted
         if capAsk != ""
           column gap=6 testId="sc-ask-box"
-            text capAsk color=(capCode == "error" ? "-exact-system-red" : "-exact-system-orange") testId="sc-ask"
+            text capAsk color=(capCode == "error" ? ui.danger : "-exact-system-orange") testId="sc-ask"
             row gap=8
               if capCode == "conflict"
                 button press=keyYes("replace") testId="sc-replace"
@@ -5008,14 +5036,14 @@ component Regina
               text "Cancel"
             button press=saveShortcut buttonStyle="filled" disabled=(not (capClear or (capChord != "" and capAsk == ""))) testId="sc-save"
               text "Save"
-      dialog id="file-download" role="alertdialog" aria-label="Download File" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
-        text (desktop ? "Save a file of this terminal's machine into Downloads." : "Get a file of this terminal's machine: pick where to save it in the share sheet.") font="-exact-footnote" color="-exact-secondary-label"
+      dialog id="file-download" role="alertdialog" aria-label="Download File" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
+        text (desktop ? "Save a file of this terminal's machine into Downloads." : "Get a file of this terminal's machine: pick where to save it in the share sheet.") font="-exact-footnote" color=ui.muted
         input value=dlDraft input=editDlDraft aria-label="Path" placeholder="Path (relative: from the terminal's folder)" autofocus=true width="24rem" max-width="100%" testId="download-field"
         button press=dlSave commandfor="file-download" command="close" testId="download-save"
           text "Download"
         button commandfor="file-download" command="close" testId="download-cancel"
           text "Cancel"
-      dialog id="pane-rename" role="alertdialog" aria-label="Rename Pane" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+      dialog id="pane-rename" role="alertdialog" aria-label="Rename Pane" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
         input value=paneDraft input=editPaneDraft aria-label="Name" placeholder="Name (empty: unnamed)" autofocus=true width="18rem" max-width="100%" testId="pane-rename-field"
         button press=paneRenameSave commandfor="pane-rename" command="close" testId="pane-rename-save"
           text "Rename"
@@ -5033,7 +5061,7 @@ component Regina
           text "Close"
         button commandfor="ws-close" command="close" testId="ws-close-cancel"
           text "Cancel"
-      dialog id="host-rename" role="alertdialog" aria-label="Rename Host" background-color="-exact-secondary-background" padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
+      dialog id="host-rename" role="alertdialog" aria-label="Rename Host" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
         input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true width="18rem" max-width="100%" testId="host-rename-field"
         button press=saveHostName commandfor="host-rename" command="close" disabled=(hostDraft.trim() == "") testId="host-rename-save"
           text "Rename"
@@ -5073,6 +5101,8 @@ component TabPicture
 // turning spinner while it works, an amber dot when it needs the person, a blue dot when it finished, and when
 // idle a ring (an agent) or a short dash (anything else).
 component TabStatus
+  inject
+    ui: AppColors
   props
     status: string
     agent: bool
@@ -5087,9 +5117,9 @@ component TabStatus
       else if status == "done"
         view width=6 height=6 border-radius=3 background-color="-exact-system-blue" aria-label="Done"
       else if agent
-        view width=(size - 2) height=(size - 2) border-radius=size box-sizing="border-box" border-width=1.5 border-style="solid" border-color="-exact-tertiary-label" aria-label="Idle"
+        view width=(size - 2) height=(size - 2) border-radius=size box-sizing="border-box" border-width=1.5 border-style="solid" border-color=ui.faint aria-label="Idle"
       else
-        view width=4 height=1.5 border-radius=1 background-color="-exact-tertiary-label" aria-label="Idle"
+        view width=4 height=1.5 border-radius=1 background-color=ui.faint aria-label="Idle"
 
 component SessionIcon
   props
@@ -5107,6 +5137,8 @@ component SessionIcon
 
 // One section of the desktop settings window's list (beside the page): its icon and name, lit when its page is open.
 component SettingsNavItem
+  inject
+    ui: AppColors
   props
     page: string
     icon: string
@@ -5117,12 +5149,14 @@ component SettingsNavItem
   action picked
     onPick(page)
   view
-    button press=picked appearance="none" display="flex" align-items="center" gap=10 padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(current ? "-exact-tertiary-fill" : "transparent") aria-current=current testId=`settings-${page}`
+    button press=picked appearance="none" display="flex" align-items="center" gap=10 padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(current ? ui.fill : "transparent") aria-current=current testId=`settings-${page}`
       SessionIcon(icon=icon, tile=tile, size=24)
-      text label flex=1 min-width=0 color="-exact-label" font-weight=(current ? 600 : 400) text-align="left" line-clamp=1
+      text label flex=1 min-width=0 color=ui.fg font-weight=(current ? 600 : 400) text-align="left" line-clamp=1
 
 // A section of the desktop settings window when the pane is too narrow for the list beside the page: a tab above it.
 component SettingsTab
+  inject
+    ui: AppColors
   props
     page: string
     label: string
@@ -5131,11 +5165,13 @@ component SettingsTab
   action picked
     onPick(page)
   view
-    button press=picked appearance="none" padding="5px 12px" border-radius=14 flex-shrink=0 background-color=(current ? "-exact-tertiary-fill" : "transparent") aria-current=current testId=`settings-${page}`
-      text label color="-exact-label" font-weight=(current ? 600 : 400) line-clamp=1
+    button press=picked appearance="none" padding="5px 12px" border-radius=14 flex-shrink=0 background-color=(current ? ui.fill : "transparent") aria-current=current testId=`settings-${page}`
+      text label color=ui.fg font-weight=(current ? 600 : 400) line-clamp=1
 
 // A settings row: coloured icon, label, grey value, chevron.
 component SettingLink
+  inject
+    ui: AppColors
   props
     page: string
     icon: string
@@ -5147,10 +5183,12 @@ component SettingLink
       SessionIcon(icon=icon, tile=tile, size=28)
       text label flex=1
       if value != ""
-        text value color="-exact-secondary-label" testId=`settings-value-${page}`
+        text value color=ui.muted testId=`settings-value-${page}`
       image "symbol:forward-chevron"
 
 component DiagRow
+  inject
+    ui: AppColors
   props
     label: string
     value: string
@@ -5158,12 +5196,14 @@ component DiagRow
   view
     row gap=12 flex=1 width="100%" min-width=0
       text label flex-shrink=0
-      text value color="-exact-secondary-label" text-align="end" flex=1 min-width=0 overflow-wrap="break-word" testId=id
+      text value color=ui.muted text-align="end" flex=1 min-width=0 overflow-wrap="break-word" testId=id
 
 // A group of themes (Dark or Light) as Settings > Themes lists them; the theme picker of a tab, a space or a
 // host shows the same list. `hi` is the row the picker's keyboard holds, `prefix` names the rows' testIds,
 // `first` is the first row's index among the picker's rows (Up, Down and a pointer over a row hold it).
 component ThemeSection
+  inject
+    ui: AppColors
   props
     title: string
     themes: Theme[]
@@ -5181,6 +5221,8 @@ component ThemeSection
         ThemeRow(t=t, chosen=(chosen == t.id), hi=(hi == t.id), tid=`${prefix}${t.id}`, rid=`${prefix == "theme-" ? "theme-row" : "pick-row"}-${t.id}`, pick=onPick(t.id), hover=onHover(first + i))
 
 component ThemeRow
+  inject
+    ui: AppColors
   props
     t: Theme
     chosen: bool
@@ -5190,7 +5232,7 @@ component ThemeRow
     pick: action
     hover: action
   view
-    button id=rid role="radio" aria-checked=chosen press=pick hover=hover background-color=(hi ? "-exact-tertiary-fill" : "transparent") testId=tid
+    button id=rid role="radio" aria-checked=chosen press=pick hover=hover background-color=(hi ? ui.fill : "transparent") testId=tid
       row gap=3 padding=4 border-radius=6 background-color=t.background aria-hidden=true
         for c, i in t.swatches key=`${i}`
           view width=8 height=16 border-radius=2 background-color=c
@@ -5201,6 +5243,8 @@ component ThemeRow
 // The pairing a code was read as: shown while it pairs, and the error with
 // Try Again when it is refused.
 component PairingSummary
+  inject
+    ui: AppColors
   props
     p: Pairing
     pairing: bool
@@ -5213,7 +5257,7 @@ component PairingSummary
       if not p.ok
         section
           row
-            text (p.error == "" ? "Reading the code…" : p.error) color=(p.error == "" ? "-exact-secondary-label" : "-exact-system-red") testId=`${prefix}-invalid`
+            text (p.error == "" ? "Reading the code…" : p.error) color=(p.error == "" ? ui.muted : ui.danger) testId=`${prefix}-invalid`
           button press=retry testId=`${prefix}-retry`
             text "Try Again"
       else
@@ -5231,7 +5275,7 @@ component PairingSummary
         if error != ""
           section
             row
-              text error color="-exact-system-red" testId=`${prefix}-error`
+              text error color=ui.danger testId=`${prefix}-error`
         section
           button press=confirm disabled=pairing testId=`${prefix}-confirm`
             text "Pair"
@@ -5255,23 +5299,27 @@ component SpaceAvatar
 // byte for byte): a one-colour glyph in the text colour (`tint`), else the picture as it is; the program glyph when
 // nothing names one.
 component AgentGlyph
+  inject
+    ui: AppColors
   props
     logo: string
     tint: bool
     size: number
   view
     if logo == ""
-      image "assets/icons/programs/program.svg" alt="" aria-hidden=true color="-exact-secondary-label" -exact-tint-color="-exact-secondary-label" width=size height=size object-fit="contain" flex-shrink=0
+      image "assets/icons/programs/program.svg" alt="" aria-hidden=true color=ui.muted -exact-tint-color=ui.muted width=size height=size object-fit="contain" flex-shrink=0
     else if tint
-      image `assets/icons/programs/${logo}` alt="" aria-hidden=true color="-exact-label" -exact-tint-color="-exact-label" width=size height=size object-fit="contain" flex-shrink=0
+      image `assets/icons/programs/${logo}` alt="" aria-hidden=true color=ui.fg -exact-tint-color=ui.fg width=size height=size object-fit="contain" flex-shrink=0
     else
       image `assets/icons/programs/${logo}` alt="" aria-hidden=true width=size height=size object-fit="contain" flex-shrink=0
 
 // A key from keys.json beside what it goes to, in the sidebar head's Ctrl+K chip (a text pill, never a binding:
 // the key itself is keys.json's, run by `shortcut`).
 component KeyHint
+  inject
+    ui: AppColors
   props
     label: string
     tid: string
   view
-    text label font-size=10 font-weight=500 color="-exact-tertiary-label" white-space="nowrap" padding="1px 5px" border-radius=4 border-width=1 border-style="solid" border-color="-exact-separator" background-color="-exact-tertiary-fill" flex-shrink=0 font-variant-numeric="tabular-nums" testId=tid
+    text label font-size=10 font-weight=500 color=ui.faint white-space="nowrap" padding="1px 5px" border-radius=4 border-width=1 border-style="solid" border-color=ui.border background-color=ui.fill flex-shrink=0 font-variant-numeric="tabular-nums" testId=tid
