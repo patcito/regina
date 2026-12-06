@@ -1426,9 +1426,15 @@ during `connecting` wait up to `machine_timeout` (30 s), then fail
     `core.log` warning. A file that does not parse is set aside as
     `forwards.json.bad`. Entries whose local address is not `127.0.0.1`,
     `::1` or `localhost`, whose `host` is not loopback, whose machine is gone
-    (found by core id, then name), past the first 64, or that repeat one are
-    dropped with a log line. Removing a machine drops its saved forwards;
-    renaming it keeps them. MUST [T: m6].
+    (found by its id; by name only for an entry written without an id, so a
+    machine added later under a removed one's name does not inherit its
+    forwards), past the first 64, or that repeat one are dropped with a log
+    line. Removing a machine drops its saved forwards; renaming it keeps
+    them. A new forward does not take a local port a saved one still waits
+    to bind again. Loopback is shared by every local user: any of them can
+    connect to a forward's port, and one can bind a saved forward's port
+    first while the core is down (the forward then shows `failed`). That is
+    no different from a forward made by hand. MUST [T: m6].
 
 ### M9. Install and update over the line
 

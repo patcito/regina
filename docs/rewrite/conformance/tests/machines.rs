@@ -331,12 +331,15 @@ async fn m6_saved_forwards_come_back() {
     assert!(forwards(&mut p).await.is_empty());
     assert!(s.state_dir().join("forwards.json.bad").exists());
 
-    // Writable by others: ignored. A non-loopback local address: dropped.
+    // Writable by others: ignored. A non-loopback local address: dropped. A machine id that is
+    // gone: dropped, even when a machine has its old name (entries without an id match by name).
     let entry = |addr: &str, l: u64| json!({"machine": "loop", "port": port, "local_addr": addr, "local": l, "created_ms": 1});
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as u64;
     for (mode, body, want) in [
         (0o666, json!({"version": 1, "forwards": [entry("127.0.0.1", free)]}), 0),
         (0o600, json!({"version": 1, "forwards": [entry("0.0.0.0", free), entry("127.0.0.1", free)]}), 1),
+        // Saved for another machine (its id) that had this name: not given to "loop".
+        (0o600, json!({"version": 1, "forwards": [{"machine": "loop", "machine_id": "m-gone", "port": port, "local_addr": "127.0.0.1", "local": free}]}), 0),
     ] {
         drop(p);
         s.stop();
@@ -356,6 +359,7 @@ async fn m6_saved_forwards_come_back() {
     }
     assert!(s.core_log().contains("writable by others"), "the reason is logged");
     assert!(s.core_log().contains("is not loopback"), "the reason is logged");
+    assert!(s.core_log().contains("is gone"), "the reason is logged");
 
     // Removing the machine drops its saved forwards.
     p.call("machine.rm", json!({"machine": "loop"})).await;
