@@ -47,7 +47,7 @@ fn the_shader_draws_what_the_cpu_compositor_draws() {
     };
     let mut t = Terminal::default();
     let coded = frame_string();
-    t.bind(&[Value::str(&coded), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")], None).unwrap();
+    t.bind(&[Value::str(&coded), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")], None).unwrap();
     let (w, h, scale) = (360.0, 240.0, 2.0);
     t.size(w, h);
     let f = gpu_frame(w, h, scale);
@@ -90,7 +90,7 @@ fn the_shader_draws_what_the_cpu_compositor_draws() {
 #[test]
 fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
     let mut t = Terminal::default();
-    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")], None).unwrap();
+    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")], None).unwrap();
     // No size yet: nothing to tell. A size in points at a scale gives cells.
     assert!(t.messages().is_empty());
     t.size(390.0, 600.0);
@@ -130,7 +130,7 @@ fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
 #[test]
 fn a_desktop_mouse_selects_and_the_keyboard_zooms() {
     let mut t = Terminal::default();
-    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")], None).unwrap();
+    t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")], None).unwrap();
     t.size(390.0, 600.0);
     t.set_scale(3.0);
     t.messages();
@@ -180,4 +180,51 @@ fn the_shader_validates() {
         .expect("WGSL validates");
     let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(entries, ["vs", "fs"]);
+}
+
+/// The background image's shader (a theme's picture behind the text) validates too.
+#[test]
+fn the_background_shader_validates() {
+    let module = naga::front::wgsl::parse_str(regina_gpu::BACKGROUND_SHADER).expect("WGSL parses");
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&module)
+        .expect("WGSL validates");
+    let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(entries, ["vs", "fs"]);
+}
+
+/// A theme's background image is drawn behind the text: half opaque over the terminal's background it lands
+/// between the two, and with none the background is the theme's alone.
+/// A real frame: the scene's first quad, the whole canvas in its background, must not hide the picture.
+#[test]
+fn a_background_image_shows_behind_the_terminal_at_its_opacity() {
+    let Some(gpu) = exact_gpu::fixture::device_or_skip(exact_gpu::fixture::device()) else {
+        eprintln!("skipped: no GPU adapter on this machine");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("regina-gpu-bg-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("red.rgba");
+    let mut data = b"RGBA".to_vec();
+    data.extend(4u32.to_le_bytes());
+    data.extend(4u32.to_le_bytes());
+    data.extend([255u8, 0, 0, 255].repeat(16));
+    std::fs::write(&copy, &data).unwrap();
+    let coded = frame_string();
+    let centre = |opacity: f64| {
+        let mut t = Terminal::default();
+        t.bind(&[Value::str(&coded), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(copy.to_str().unwrap()), Value::Number(opacity), Value::str("cover")], None).unwrap();
+        let (w, h, scale) = (100.0, 80.0, 1.0);
+        t.size(w, h);
+        let (pixels, _) = exact_gpu::fixture::render(&gpu, &mut t, &gpu_frame(w, h, scale)).expect("render");
+        let p = pixels.at(50, 40);
+        [p[0], p[1], p[2]]
+    };
+    let plain = centre(0.0);
+    let half = centre(0.5);
+    let full = centre(1.0);
+    assert!(full[0] > 240 && full[1] < 15, "opaque: the picture alone, {full:?}");
+    assert!(half[0] > plain[0] + 60 && half[0] < full[0], "half: between the two, {plain:?} {half:?} {full:?}");
+    assert!(half[1] <= plain[1], "{plain:?} {half:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

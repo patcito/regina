@@ -23,6 +23,9 @@ regina-app = { path = "../../crates/regina-app" }
 regina-vt = { path = "../../crates/regina-vt" }
 regina-terminal = { path = "../../crates/regina-terminal" }
 regina-client = { path = "../../crates/regina-client" }
+# A theme's background image (background.rs): the PNG and JPEG decoders Exact's own image code uses.
+png = "0.18"
+zune-jpeg = "0.5"
 
 # The system tray (a StatusNotifierItem), where there is a desktop to have one.
 [target.'cfg(target_os = "linux")'.dependencies]

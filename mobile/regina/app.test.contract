@@ -3865,3 +3865,93 @@ test "a tab's own theme changes its terminal, not the app's colours"
   expect state term.background == "#ffffff"
   expect state ui.scheme == "dark"
   expect state ui.bg == "#101114"
+
+// A theme's background image (data/src/background.rs): picked with the file picker or a path, checked by the data
+// crate (a PNG or a JPEG, at most 32 MB and 64 megapixels), drawn behind the text of the terminals in that theme.
+test "a theme's background image is picked, refused with a reason when it cannot be shown, kept across a restart and removed"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-themes"
+  clock settle
+  clock +1000
+  clock data
+  expect text "theme-bg-name" == "None"
+  // Not a picture, too many pixels, a path that is not a full one: refused, nothing kept.
+  tap "theme-bg-choose"
+  pick "theme-bg-file" "data/tests/fixtures/not-an-image.png"
+  clock settle
+  clock data
+  expect state bgError != ""
+  expect state themeBgs == []
+  tap "theme-bg-choose"
+  pick "theme-bg-file" "data/tests/fixtures/huge.png"
+  clock settle
+  clock data
+  expect state bgError != ""
+  expect state themeBgs == []
+  type "theme-bg-path" "pictures/beach.png"
+  tap "theme-bg-use"
+  clock settle
+  clock data
+  expect text "theme-bg-note" == "Give the file's full path (it starts with / or ~/)."
+  expect state themeBgs == []
+  // A JPEG: kept, its opacity and fit set.
+  tap "theme-bg-choose"
+  pick "theme-bg-file" "data/tests/fixtures/background.jpg"
+  clock settle
+  clock data
+  expect state bgError == ""
+  expect text "theme-bg-name" == "background.jpg"
+  type "theme-bg-opacity" "60"
+  type "theme-bg-fit" "contain"
+  back
+  clock settle
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.theme == "regina-dark"
+  expect state term.bgOpacity == 0.6
+  expect state term.bgFit == "contain"
+  expect state term.bgImage != ""
+  // A tab in another theme has none.
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-tab"
+  clock settle
+  tap "pick-theme-nord"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.bgImage == ""
+  // After a restart it is still there (the nord tab has none, its neighbour has it).
+  reload
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demostudio~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.bgImage != ""
+  expect state term.bgOpacity == 0.6
+  // Removed.
+  back
+  clock settle
+  tap "open-settings"
+  clock settle
+  tap "settings-themes"
+  clock settle
+  tap "theme-bg-remove"
+  expect state themeBgs == []
+  expect text "theme-bg-name" == "None"

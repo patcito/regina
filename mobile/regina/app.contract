@@ -275,6 +275,9 @@ shape PaneFrame
   cursorCol: number
   cursorRow: number
   lines: Line[]
+  bgImage: string
+  bgOpacity: number
+  bgFit: string
 
 shape HostRow
   id: string
@@ -322,6 +325,12 @@ shape Term
   tabNext: string
   spacePrev: string
   spaceNext: string
+  // The theme it is drawn in (its tab's, space's or host's, else the app's) and that theme's background image: the
+  // prepared copy the canvas draws behind the text ("" for none), its opacity (0 to 1) and how it fits (cover, contain, stretch).
+  theme: string
+  bgImage: string
+  bgOpacity: number
+  bgFit: string
 
 shape Card
   key: string
@@ -723,6 +732,15 @@ fn spaceNameIn(hs: HostBlock[], host: string, space: string): string = match hs.
 // Where a scope's Default comes from: "space", "host" or "app".
 fn scopeSource(xs: string[], kind: string, host: string, space: string): string = kind == "tab" and space != "" and scopeGet(xs, "space", host, space, "") != "" ? "space" : (kind != "host" and scopeGet(xs, "host", host, "", "") != "" ? "host" : "app")
 fn scopeWords(kind: string): string = kind == "tab" ? "This Tab" : (kind == "space" ? "This Space" : "This Host")
+// A theme's background image (data/src/background.rs): `themeBgs` holds `theme|path|opacity|fit|copy` entries, one per
+// theme: the path the person picked (as given), and the prepared copy the data crate made of it in the app's folder.
+fn bgEntry(xs: string[], id: string): string = match xs.filter(x => x.startsWith(`${id}|`)).at(-1) { case some(x) => x.slice(id.length + 1), case none => "" }
+fn bgPathOf(e: string): string = nth(e.split("|"), 0)
+fn bgOpacityOf(e: string): number = e == "" ? 0.3 : (match parseNumber(nth(e.split("|"), 1)) { case some(n) => n, case none => 0.3 })
+fn bgFitOf(e: string): string = e == "" ? "cover" : (nth(e.split("|"), 2) == "" ? "cover" : nth(e.split("|"), 2))
+fn bgCopyOf(e: string): string = nth(e.split("|"), 3)
+fn bgSet(xs: string[], id: string, path: string, opacity: number, fit: string, copy: string): string[] = xs.filter(x => not x.startsWith(`${id}|`)).concat(path == "" ? [] : [`${id}|${path}|${opacity}|${fit}|${copy}`])
+fn fileName(p: string): string = match p.split("/").at(-1) { case some(n) => n, case none => p }
 
 component Regina
   // ---- persisted settings (root states, `persist`) ----
@@ -810,6 +828,13 @@ component Regina
   state pickName = ""
   state themeQuery = ""
   state themeSel = 0
+  // Each theme's background image (bgEntry), kept with the app on this device; the Themes page's draft of a path,
+  // the theme a check is for, the path being checked and why the last one was refused.
+  state themeBgs: string[] = [] persist
+  state bgDraft = ""
+  state bgFor = ""
+  state bgTrying = ""
+  state bgError = ""
   // A tab being dragged to a new place (its id), "" when none.
   state tabDragging = ""
   // The previous (desktop) app's settings were applied (or it had none): done once.
@@ -971,7 +996,7 @@ component Regina
   // New Worktree / Open Worktree: the job the dialog shows (wtSeq, the data crate's number), its rows filtered by the field.
   resource wt = worktreeView(wtSeq, now, demoMode, wtText) when desktop and wtSeq != "" as shape Worktree else empty(seq=0, mode="", title="", detail="", loading=false, busy=false, ready=false, error="", first="", rows=[], count="", finished=false, openKey="") transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
-  resource term = terminal(termKey, now, demoMode, themeNow, settledTabs, themeScopes) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
+  resource term = terminal(termKey, now, demoMode, themeNow, settledTabs, themeScopes, themeBgs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
   resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", notice="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
@@ -979,7 +1004,7 @@ component Regina
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   // A file downloaded for the share sheet (a phone): its path, name and a stamp, once it is written.
   resource dlReady = downloadReady(now) when termKey != "" and not desktop as shape string[] else empty() transient
-  resource paneFrames = paneFrames(paneKeys, now, themeNow, themeScopes) when split as shape PaneFrame[] else empty() transient
+  resource paneFrames = paneFrames(paneKeys, now, themeNow, themeScopes, themeBgs) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs, themeScopes) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
   // Go to... (desktop, while open): every host's spaces and tabs, the active host first.
@@ -1047,6 +1072,8 @@ component Regina
   mutation paneSent as shape TermFrame queue refreshes paneFrames then afterPaneMsg
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation exported as shape Reply then afterExport
+  mutation bgChecked as shape Reply then afterBg
+  mutation bgPruned as shape Reply
   mutation windowSaved as shape Reply
   mutation layoutSent as shape Reply refreshes lay, layList then afterLayout
   mutation ctlDone as shape Reply refreshes ctl
@@ -1105,6 +1132,8 @@ component Regina
   // The theme picker: the themes the filter leaves (Settings > Themes and the picker share it), the rows the
   // keyboard walks (Default first while nothing is typed: the scope's own choice taken away), the one it holds,
   // the scope's own choice and what it falls back to.
+  // The background image of the theme shown now (Settings > Themes edits that one's).
+  derive bgNow = bgEntry(themeBgs, themeNow)
   derive themeQ = themeQuery.trim().toLowerCase()
   derive themeShown = themeAll.filter(t => themeMatches(t, themeQ))
   derive pickIds = (themeQ == "" ? [""] : []).concat(themeShown.filter(t => not t.light).map(t => t.id)).concat(themeShown.filter(t => t.light).map(t => t.id))
@@ -2060,6 +2089,54 @@ component Regina
       themeSel = 0
   action filterThemes(v: string)
     themeQuery = v
+
+  // ---- a theme's background image (Settings > Themes) ----
+  // A file picked (Exact's file picker) or a path typed is read and checked by the data crate (a PNG or a JPEG,
+  // at most 32 MB and 64 megapixels) before it is kept; a refusal says why and keeps the image there was.
+  action chooseBg
+    showPicker("theme-bg-file")
+  action bgPicked(files: Picked[])
+    match files.at(0)
+      case some(f)
+        // The picker's copy is temporary: the setting keeps the file's name, the data crate's own copy draws it.
+        bgTry(f.path, f.name.split("|").join("_"))
+      case none
+        bgError = ""
+  action editBgDraft(v: string)
+    bgDraft = v
+  action useBgDraft
+    bgTry(bgDraft.trim(), bgDraft.trim())
+  // Checks the file at `p`; `kept` is what the setting keeps of it (a path typed, a picked file's name).
+  action bgTry(p: string, kept: string)
+    bgFor = themeNow
+    bgTrying = kept
+    bgError = ""
+    send bgChecked = themeBackgroundCheck(p)
+  action afterBg
+    match bgChecked
+      case some(r)
+        if r.ok
+          themeBgs = bgSet(themeBgs, bgFor, bgTrying, bgOpacityOf(bgEntry(themeBgs, bgFor)), bgFitOf(bgEntry(themeBgs, bgFor)), r.id)
+          bgDraft = ""
+          bgError = ""
+        else
+          bgError = r.error
+      case none
+        bgError = ""
+  action setBgOpacity(v: number)
+    if bgNow != ""
+      themeBgs = bgSet(themeBgs, themeNow, bgPathOf(bgNow), max(0.05, min(1, v / 100)), bgFitOf(bgNow), bgCopyOf(bgNow))
+  action setBgFit(v: string)
+    if bgNow != ""
+      themeBgs = bgSet(themeBgs, themeNow, bgPathOf(bgNow), bgOpacityOf(bgNow), v, bgCopyOf(bgNow))
+  action removeBg
+    themeBgs = bgSet(themeBgs, themeNow, "", 0, "", "")
+    bgError = ""
+  // Each change of the list deletes the copies it no longer draws (a picture removed or replaced: up to 59 MB each).
+  task pruneBgs key=themeBgs.join("\n")
+    after(1, pruneBgsNow)
+  action pruneBgsNow
+    send bgPruned = themeBackgroundPrune(themeBgs)
 
   // ---- the palette ----
   action paletteEdit(v: string)
@@ -3577,7 +3654,7 @@ component Regina
                           SessionIcon(icon=p.icon, tile=p.tile, size=14)
                           text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? ui.fg : ui.muted) line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
+                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures, bgImage=f.bgImage, bgOpacity=f.bgOpacity, bgFit=f.bgFit)
                   if not paneLay.zoomed
                     for d in paneLay.dividers key=d.id
                       view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
@@ -3602,7 +3679,7 @@ component Regina
                                   row gap=6 align-items="center" padding="0 8px" height=22 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? ui.fill : "transparent") testId=`pane-title-${p.key}`
                                     text (p.name != "" ? p.name : p.label) font="-exact-caption1" color=(p.key == termKey ? ui.fg : ui.muted) line-clamp=1 flex=1 min-width=0
                                 for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
+                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures, bgImage=f.bgImage, bgOpacity=f.bgOpacity, bgFit=f.bgFit)
                             for d in fw.dividers key=d.id
                               view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent * (d.vertical ? fw.w : fw.h)) aria-label="Resize Panes" testId=`float-divider-${fw.key}-${d.index}`
                           view position="absolute" right=0 bottom=0 width=16 height=16 touch-action="none" pan=floatPan(fw.id, "size") panrelease=floatRelease(fw.id, "size") aria-label="Resize Window" testId=`float-size-${fw.key}`
@@ -3625,7 +3702,7 @@ component Regina
                 // canvas does when it is made. A desktop click replaces the terminal route (#93), and a canvas kept
                 // with only its key changed never said a size again: the terminal stayed a blank preview, keys lost.
                 for k in [termKey] key=k
-                  TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures)
+                  TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures, bgImage=term.bgImage, bgOpacity=term.bgOpacity, bgFit=term.bgFit)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -4205,7 +4282,35 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures)
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="")
+                // The shown theme's background image, behind the text of every terminal drawn in that theme.
+                section testId="theme-bg"
+                  header
+                    text `Background Image for ${themeNameOf(themeAll, themeNow)}`
+                  row
+                    text (bgNow == "" ? "None" : fileName(bgPathOf(bgNow))) flex=1 min-width=0 line-clamp=1 testId="theme-bg-name"
+                    input type="file" id="theme-bg-file" accept="image/png,image/jpeg" display="none" change=bgPicked aria-label="Choose a Background Image" testId="theme-bg-file"
+                    button press=chooseBg buttonStyle="bordered" testId="theme-bg-choose"
+                      text "Choose…"
+                    if bgNow != ""
+                      button press=removeBg buttonStyle="bordered" destructive=true testId="theme-bg-remove"
+                        text "Remove"
+                  row
+                    input type="text" value=bgDraft input=editBgDraft placeholder="/path/to/picture.png" aria-label="Background image path" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="theme-bg-path"
+                    button press=useBgDraft disabled=(bgDraft.trim() == "") buttonStyle="bordered" testId="theme-bg-use"
+                      text "Use"
+                  if bgNow != ""
+                    row
+                      text "Opacity" flex=1
+                      input type="range" min=5 max=100 step=5 value=round(bgOpacityOf(bgNow) * 100) change=setBgOpacity aria-label="Background image opacity" testId="theme-bg-opacity"
+                    row
+                      text "Fit" flex=1
+                      select value=bgFitOf(bgNow) change=setBgFit aria-label="How the background image fits" testId="theme-bg-fit"
+                        option "Fill" value="cover"
+                        option "Fit" value="contain"
+                        option "Stretch" value="stretch"
+                  footer
+                    text (bgError != "" ? bgError : "A PNG or JPEG, at most 32 MB, drawn behind the terminal text of every terminal in this theme. A low opacity keeps the text easy to read.") color=(bgError != "" ? ui.danger : ui.muted) testId="theme-bg-note"
                 section
                   row
                     input type="search" value=themeQuery input=filterThemes placeholder="Filter Themes" aria-label="Filter Themes" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="themes-filter"
@@ -4622,7 +4727,7 @@ component Regina
               image "symbol:search" color=ui.faint width=14 height=14 flex-shrink=0 aria-hidden=true
               input id="theme-pick-input" type="search" value=themeQuery input=themePickEdit key=themePickKey placeholder="Filter themes..." aria-label="Filter themes" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color=ui.fg testId="theme-pick-input"
             row padding=0 flex-shrink=0 border-radius=8 overflow="hidden" testId="theme-pick-preview"
-              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures)
+              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="")
             list id="theme-pick-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 max-height=360 testId="theme-pick-list"
               if themeQ == ""
                 section
