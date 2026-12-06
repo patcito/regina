@@ -64,7 +64,8 @@
     "store": {
       "ios": "0",
       "linux": "0",
-      "macos": "0"
+      "macos": "0",
+      "windows": "0"
     }
   },
   "variants": {

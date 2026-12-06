@@ -65,6 +65,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# GNU sha256sum, or macOS's shasum with the same output.
+command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256 "$@"; }
 OUT_DIR="${OUT_DIR:-$ROOT/mobile/libs}"
 WORK_DIR="${WORK_DIR:-$ROOT/mobile/.build}"
 GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT/shared/vendor/ghostty}"
@@ -297,6 +299,8 @@ llvm_tool() { # <name> -> path, honouring a versioned name
   return 1
 }
 
+# llvm-ar x restores each member's stored mode, which Zig writes as 0: every
+# extraction below makes its files readable again.
 AR_TOOL="$(llvm_tool llvm-ar || llvm_tool ar || true)"
 OBJDUMP_TOOL="$(llvm_tool llvm-objdump || true)"
 
@@ -317,14 +321,23 @@ verify_archive() { # <target> <archive>
     host) case "$(uname -m)" in aarch64|arm64) want_file="ELF 64-bit LSB relocatable, ARM aarch64" ;; *) want_file="ELF 64-bit LSB relocatable, x86-64" ;; esac ;;
   esac
   dir="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
+  (cd "$dir" && "$AR_TOOL" x "$archive" && chmod -R u+rw .) || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
   for f in "$dir"/*; do
     [ -f "$f" ] || continue
     n=$((n + 1))
     desc="$(file -b "$f")"
+    # GNU file says "Mach-O 64-bit arm64 object", Apple's "Mach-O 64-bit object arm64".
+    apple_file=""
+    case "$want_file" in
+      "Mach-O 64-bit "*" object") apple_file="${want_file#Mach-O 64-bit }"; apple_file="Mach-O 64-bit object ${apple_file% object}" ;;
+    esac
     case "$desc" in
       "$want_file"*) ;;
-      *) echo "  FAIL: member $(basename "$f") is '$desc', expected '$want_file'"; bad=1; continue ;;
+      *)
+        if [ -z "$apple_file" ] || [ "${desc#"$apple_file"}" = "$desc" ]; then
+          echo "  FAIL: member $(basename "$f") is '$desc', expected '$want_file'"; bad=1; continue
+        fi
+        ;;
     esac
     if [ -n "${want_platform:-}" ]; then
       if [ -z "$OBJDUMP_TOOL" ]; then
@@ -363,7 +376,7 @@ weaken_darwin_compiler_rt() { # <archive>
   local archive="$1" dir shared sym args=() f
   [ -n "$NM_TOOL" ] && [ -n "$OBJCOPY_TOOL" ] || { echo "  FAIL: llvm-nm and llvm-objcopy are needed for the Darwin archives"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/weaken.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; return 1; }
+  (cd "$dir" && "$AR_TOOL" x "$archive" && chmod -R u+rw .) || { rm -rf -- "$dir"; return 1; }
   if [ ! -f "$dir/compiler_rt.o" ]; then rm -rf -- "$dir"; return 0; fi
   : >"$dir/others"
   for f in "$dir"/*.o; do
@@ -387,7 +400,7 @@ verify_no_duplicates() { # <archive>
   local archive="$1" dir dups f
   [ -n "$NM_TOOL" ] || { echo "  FAIL: llvm-nm not found, cannot check $archive for duplicate symbols"; return 1; }
   dir="$(mktemp -d "$WORK_DIR/dups.XXXXXX")"
-  (cd "$dir" && "$AR_TOOL" x "$archive") || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
+  (cd "$dir" && "$AR_TOOL" x "$archive" && chmod -R u+rw .) || { rm -rf -- "$dir"; echo "  FAIL: cannot extract $archive"; return 1; }
   : >"$dir/defs"
   for f in "$dir"/*.o; do
     strong_defs "$f" >>"$dir/defs" || { rm -rf -- "$dir"; echo "  FAIL: llvm-nm cannot read $(basename "$f")"; return 1; }
@@ -425,7 +438,8 @@ verify_target() { # <target> <libdir>
         desc="$(file -b "$so")"
         echo "  shared: $desc"
         case "$desc" in
-          "Mach-O 64-bit $arch dynamically linked shared library"*) ;;
+          # GNU file, then Apple's wording.
+          "Mach-O 64-bit $arch dynamically linked shared library"* | "Mach-O 64-bit dynamically linked shared library $arch"*) ;;
           *) echo "  FAIL: $so is not a Mach-O $arch dylib"; return 1 ;;
         esac
       fi
@@ -436,7 +450,7 @@ verify_target() { # <target> <libdir>
     if [ -n "$OBJDUMP_TOOL" ]; then
       local one
       one="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
-      (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a")
+      (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a" && chmod -R u+rw .)
       echo "  minos: $("$OBJDUMP_TOOL" --macho --private-headers "$(ls -1 "$one"/* | head -1)" | awk '$1 == "minos" { print $2; exit }')"
       rm -rf -- "$one"
     fi

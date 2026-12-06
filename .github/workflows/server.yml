@@ -6,12 +6,14 @@ on:
       - 'server/**'
       - 'docs/rewrite/**'
       - 'shared/**'
-      - 'mobile/crates/**'
       - 'packaging/install/**'
       - 'scripts/server-notices.sh'
-      - 'scripts/build-mobile-libs.sh'
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
+      - 'scripts/windows/**'
+      - 'scripts/macos/check-env.sh'
+      - 'scripts/macos/zig-cc'
+      - 'scripts/smoke-core.sh'
       - '.github/workflows/server.yml'
   push:
     branches: [main]
@@ -19,12 +21,14 @@ on:
       - 'server/**'
       - 'docs/rewrite/**'
       - 'shared/**'
-      - 'mobile/crates/**'
       - 'packaging/install/**'
       - 'scripts/server-notices.sh'
-      - 'scripts/build-mobile-libs.sh'
       - 'scripts/release-installers.sh'
       - 'scripts/test-release-installers.sh'
+      - 'scripts/windows/**'
+      - 'scripts/macos/check-env.sh'
+      - 'scripts/macos/zig-cc'
+      - 'scripts/smoke-core.sh'
       - '.github/workflows/server.yml'
 
 jobs:
@@ -51,7 +55,7 @@ jobs:
             docs/rewrite/conformance
       # Every crate of every workspace is linted with -D warnings: server,
       # shared (+ its own ghostty-vt workspace), the conformance suite here,
-      # and the mobile crates in the mobile job below.
+      # and the mobile crates by scripts/check-mobile.sh on vm-ft.
       - name: Clippy
         run: |
           cargo clippy --manifest-path server/Cargo.toml --workspace --all-targets --locked -- -D warnings
@@ -73,15 +77,16 @@ jobs:
       - name: Release installers (install.sh, install.ps1, regina-core.json) against a local release
         run: scripts/test-release-installers.sh server/target/debug/regina-core
 
-  mobile:
-    # The app's crates (mobile/crates/*): each is its own workspace. regina-vt
-    # links the host libghostty-vt that scripts/build-mobile-libs.sh builds, and
-    # regina-client's tests run a real regina-core. mobile/regina/{data,gpu}
-    # live in the Exact toolchain's generated workspaces and build with the app.
+  # The app's crates (mobile/crates/*) are linted and tested on vm-ft with
+  # scripts/check-mobile.sh, not here.
+
+  macos-check:
+    # The server type-checked for both Apple targets on Linux (Zig compiles
+    # the C dependencies against its macOS headers, nothing is linked), and
+    # the native smoke test on Linux. The macOS binaries themselves are built
+    # and tested on a Mac only when a release is published (desktop-builds.yml).
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target-mobile
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Ghostty sources (libghostty-vt)
@@ -92,30 +97,74 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
+          key: macos-check
           workspaces: |
-            mobile/crates/regina-app -> ../../../target-mobile
-      - name: Host libghostty-vt (mobile/libs/host)
-        run: scripts/build-mobile-libs.sh --target host
-      - name: regina-core for regina-client's tests
-        run: cargo build --manifest-path server/Cargo.toml -p regina --locked
-      - name: Clippy and tests, every mobile crate
-        env:
-          REGINA_CORE_BIN: ${{ github.workspace }}/target-mobile/debug/regina-core
+            server
+      - name: Clippy (aarch64-apple-darwin, x86_64-apple-darwin)
         run: |
-          set -euo pipefail
-          for c in regina-frame regina-vt regina-terminal regina-render regina-client regina-app regina-tray; do
-            echo "::group::$c"
-            cargo clippy --manifest-path "mobile/crates/$c/Cargo.toml" --all-targets --locked -- -D warnings
-            cargo test --manifest-path "mobile/crates/$c/Cargo.toml" --locked
-            echo "::endgroup::"
+          . scripts/macos/check-env.sh
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo clippy --manifest-path server/Cargo.toml --workspace --all-targets --locked --target "$t" -- -D warnings
           done
-          # A crate added later is linted too, or this fails.
-          for m in mobile/crates/*/Cargo.toml; do
-            c=$(basename "$(dirname "$m")")
-            case " regina-frame regina-vt regina-terminal regina-render regina-client regina-app regina-tray " in
-              *" $c "*) ;;
-              *) echo "mobile/crates/$c is not in the clippy list of .github/workflows/server.yml" >&2; exit 1 ;;
-            esac
-          done
+      - name: Native smoke test (scripts/smoke-core.sh)
+        run: |
+          cargo build --manifest-path server/Cargo.toml -p regina --locked
+          mkdir -p "$RUNNER_TEMP/core"
+          cp server/target/debug/regina-core "$RUNNER_TEMP/core/"
+          ln -s regina-core "$RUNNER_TEMP/core/rgn"
+          scripts/smoke-core.sh "$RUNNER_TEMP/core"
+
+  windows:
+    # The Windows server, cross-built on Linux (scripts/windows/build.sh): no
+    # Windows runner. Clippy for the target, the zip and setup exe with their
+    # DLL closure checked, the release installers with the zip (pwsh runs
+    # install.ps1 up to the Windows binary), and a smoke test of the zip
+    # under a pinned Wine build. Wine is not Windows: see docs/rewrite/PORTING.md.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          workspaces: |
+            server
+      - name: Clippy (x86_64-pc-windows-gnu)
+        run: |
+          . scripts/windows/env.sh
+          cargo clippy --manifest-path server/Cargo.toml --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Cross-build the zip and the setup exe
+        run: scripts/windows/build.sh
+      - name: Release installers with the Windows zip
+        run: |
+          cargo build --manifest-path server/Cargo.toml -p regina --locked
+          scripts/test-release-installers.sh server/target/debug/regina-core dist/windows/regina-core-windows-x86_64.zip
+      - name: Wine (pinned portable build)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wine.tar.xz" https://github.com/Kron4ek/Wine-Builds/releases/download/11.22/wine-11.22-amd64-wow64.tar.xz
+          echo "e2967393d203121195cba94159efe9b575a6fa8fad2815c557036e69285093d8  $RUNNER_TEMP/wine.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wine"
+          tar -xJf "$RUNNER_TEMP/wine.tar.xz" -C "$RUNNER_TEMP/wine" --strip-components=1
+      - name: Smoke test under Wine
+        run: |
+          mkdir -p "$RUNNER_TEMP/regina-win"
+          unzip -q dist/windows/regina-core-windows-x86_64.zip -d "$RUNNER_TEMP/regina-win"
+          WINE="$RUNNER_TEMP/wine/bin/wine" scripts/windows/smoke-wine.sh "$RUNNER_TEMP/regina-win"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regina-core-windows-x86_64
+          path: |
+            dist/windows/regina-core-windows-x86_64.zip
+            dist/windows/regina-core-windows-x86_64-setup.exe

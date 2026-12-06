@@ -47,7 +47,7 @@ pub fn state_home() -> PathBuf {
         if let Some(p) = var("LOCALAPPDATA") {
             return PathBuf::from(p);
         }
-        return home().join("AppData").join("Local");
+        home().join("AppData").join("Local")
     }
     #[cfg(not(windows))]
     home().join(".local").join("state")
@@ -88,8 +88,11 @@ impl Paths {
             Some(p) => p.clone(),
             None => default_socket(&session, &state),
         };
+        // Pipe names are machine-wide: on Windows the holders' carry the
+        // user's name too (the client pipe's, `.sock` -> `.holder.sock`).
         let holder_base = match &custom {
             Some(p) => p.with_extension("holder.sock"),
+            None if cfg!(windows) => socket.with_extension("holder.sock"),
             None => socket.with_file_name(format!("{session}.holder.sock")),
         };
         let p = Paths { session, state, config_dir, config, socket, holder_base };
@@ -144,7 +147,7 @@ fn default_socket(session: &str, state: &Path) -> PathBuf {
     {
         let _ = state;
         let user: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        return PathBuf::from(format!(r"\\.\pipe\regina-core-{user}-{session}.sock"));
+        PathBuf::from(format!(r"\\.\pipe\regina-core-{user}-{session}.sock"))
     }
     #[cfg(not(windows))]
     {

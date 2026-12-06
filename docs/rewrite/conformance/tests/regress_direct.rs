@@ -156,6 +156,12 @@ async fn attacker(ep: quinn::Endpoint, addr: String) -> Option<(quinn::Connectio
 
 #[tokio::test(flavor = "multi_thread")]
 async fn r1_quic_flood_keeps_the_core_small_and_real_clients_in() {
+    // Linux routes all of 127/8 to the loopback interface; macOS answers only
+    // 127.0.0.1 unless each address is aliased, and has no /proc.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: needs Linux's loopback /8 and /proc");
+        return;
+    }
     let d = direct();
     // A real client connected before the flood.
     let (_ep0, _c0, mut before) = quic_plain("127.0.0.1", &d, TOKEN).await.expect("authed client");
@@ -229,6 +235,12 @@ where
 
 #[tokio::test(flavor = "multi_thread")]
 async fn r2_wrong_tokens_slow_an_address_down_but_the_right_token_gets_in() {
+    // Linux routes all of 127/8 to the loopback interface; macOS answers only
+    // 127.0.0.1 unless each address is aliased, and has no /proc.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: needs Linux's loopback /8 and /proc");
+        return;
+    }
     let d = direct();
     // QUIC: every wrong token is refused as D4 says.
     for i in 0..10 {
@@ -276,6 +288,12 @@ fn flood_addr(i: usize) -> String {
 /// a new client must still get in afterwards, on both transports.
 #[tokio::test(flavor = "multi_thread")]
 async fn r3_one_wrong_token_from_each_of_many_addresses_locks_nobody_out() {
+    // Linux routes all of 127/8 to the loopback interface; macOS answers only
+    // 127.0.0.1 unless each address is aliased, and has no /proc.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: needs Linux's loopback /8 and /proc");
+        return;
+    }
     const ADDRS: usize = 16 * 1024 + 200;
     let d = Arc::new(direct());
     let t0 = std::time::Instant::now();

@@ -37,7 +37,7 @@ Legend of names used below: `<state>` is the session state directory (P2),
 
 | # | Rule | Level |
 |---|---|---|
-| B1 | One executable, `regina-core` (`regina-core.exe` on Windows). Installs put links `rgn` beside it (symlinks on Unix; hard links or `.cmd` shims on Windows). Other cores, the apps and the SSH dial line look for **`regina-core`** by that name. | MUST |
+| B1 | One executable, `regina-core` (`regina-core.exe` on Windows). Installs put links `rgn` beside it (symlinks on Unix; on Windows a copy `rgn.exe`, which `rgn update` and the setup refresh with it, or `.cmd` shims). Other cores, the apps and the SSH dial line look for **`regina-core`** by that name. | MUST |
 | B2 | `-V` / `--version` prints exactly one line `rgn <version>\n` on stdout, exit 0. Parsers accept `rgn ` followed by a digit. [T: c1_version_line_and_argv0] | MUST |
 | B3 | Version string of this release: `0.1.39`. It is `hello.version`, `server.status.version`, `rpc.discover.info.version`. The new server continues the numbering (next release 0.1.40 or later); clients never gate on it numerically. | MUST |
 | B4 | Protocol **generation 1**. `hello` with another `generation` fails with kind `unsupported_generation` (message `protocol generation G not supported`, hint `this core speaks generation 1`). A missing `generation` is accepted. | MUST |
@@ -54,7 +54,7 @@ Legend of names used below: `<state>` is the session state directory (P2),
 | P2 | State dir: `<state_home>/regina-core/<session>`. `state_home` = `$XDG_STATE_HOME` if non-empty (all OSes), else Unix `$HOME/.local/state`, Windows `%LOCALAPPDATA%` (else `%USERPROFILE%\AppData\Local`). | MUST |
 | P3 | Config file: `<config_home>/regina-core/config.toml`, `config_home` = `$XDG_CONFIG_HOME` if non-empty, else `$HOME/.config` (Windows `%APPDATA%`). Shared by all sessions. Never written by the server. Templates: `<config_home>/regina-core/templates/`. | MUST |
 | P4 | Client socket, first match wins: `$REGINA_SOCKET` (not trimmed); `socket` key in config.toml (ignored if the file does not parse); `$XDG_RUNTIME_DIR/regina-core/<session>.sock`; `/run/user/<uid>/regina-core/<session>.sock` if `/run/user/<uid>` is a directory; else `<state>/<session>.sock` (no `regina-core` subfolder). Windows: named pipe `\\.\pipe\regina-core-<USERNAME with only ASCII alphanumerics>-<session>.sock`. A custom socket does not move the state dir. | MUST |
-| P5 | Holder sockets live beside the client socket. Base `<dir>/<session>.holder.sock` (with `REGINA_SOCKET`/`socket`: the socket path with its last extension replaced by `holder.sock`). Each holder listens on `<base without .sock>.<8 lowercase hex>.sock` (older holders: 32 hex; the bare base also existed). Windows: same names as pipes. | MUST (for holder adoption, H2) |
+| P5 | Holder sockets live beside the client socket. Base `<dir>/<session>.holder.sock` (with `REGINA_SOCKET`/`socket`: the socket path with its last extension replaced by `holder.sock`). Each holder listens on `<base without .sock>.<8 lowercase hex>.sock` (older holders: 32 hex; the bare base also existed). Windows: pipes, and since pipe names are machine-wide the default base is the client pipe's name with `.sock` replaced by `.holder.sock` (`\\.\pipe\regina-core-<user>-<session>.holder.sock`); the core finds them by listing `\\.\pipe\` and in `<state>/holder-pipes` (S6). | MUST (for holder adoption, H2) |
 | P6 | Path length: if the client socket, or the holder base plus 9 bytes, exceeds the OS limit (Linux 107, macOS 103, Windows 256) every command fails with kind `usage`: `the socket path for session "S" is too long here (N bytes; this system allows M)`, hint `use a shorter REGINA_SESSION (or socket in the config)`. | MUST |
 | P7 | Directories the server creates (state dir, socket dir, every missing ancestor) get mode 0700. Existing directories are never re-moded. | MUST |
 | P8 | `<state>/core.lock`: opened without truncation, exclusive non-blocking `flock` held for the core's life. A `serve` that cannot take it exits 0 silently. If something already answers on the socket, `serve` fails "another core already listens at <path>". The winner truncates the file and writes the socket path's raw bytes, **no trailing newline**. Clients and the desktop app read it (trimmed) as "where the core listens". | MUST |
@@ -1462,6 +1462,7 @@ decodable only by the same Ghostty version; undecodable means "no screen".
 | `restart-env.json` | H5 | MUST for cross-version restart [Q-1] |
 | `resume-<id>-<32hex>.json` / `.claim` | `{argv, cwd, shell}` ≤ 128 KiB, mode 0600, for `__resume` | MUST if kept terminals must resume across a swap |
 | `files/tN/` | uploads (A5 `terminal.put`); part files `.rgn-put-<hex>` swept at start | MUST (paths returned to clients) |
+| `holder-pipes` | Windows: the holder pipes this session's cores started, one per line, pruned at adoption (a second source besides listing `\\.\pipe\`, which not every Windows-compatible system supports) | MAY |
 | `file-copies/`, `execs/`, `parked/`, `bin/` | internal (copies in flight, exec sweep tokens, parked screens, CLI links for PATH) | MAY |
 
 ### S7. Templates
@@ -1572,7 +1573,14 @@ the core's unit; linger fields), SHOULD (unit names).
   (P4, P9), ConPTY (`conpty\conpty.dll` beside the exe if present), one job
   object per terminal (programs die with their holder on Windows), installed
   to `%LOCALAPPDATA%\Programs\regina-core`. `server status` never autostarts.
-  MUST.
+  MUST. Cores and holders start with no console window, in their own process
+  group and, when the job they run in allows it, outside that job. A client
+  talks only to a pipe whose server process runs as the same user. With no
+  signals, a holder types Ctrl+C for SIGNAL 2 and ends the terminal's job for
+  every other number (EXITED then says `{code: null, signal: N}`); FOREGROUND
+  answers -1; TERMIOS is always 0; no login records. The default shell is
+  `$SHELL`, else `%COMSPEC%`, else `cmd.exe`. `machine.exec` at its timeout
+  ends the child's process tree. `server.whoami`'s caller `uid` is null.
 
 ### H5. Restart and handover
 
@@ -1607,7 +1615,10 @@ processes carrying its terminals' `REGINA_SCOPE` (HUP, TERM, KILL), skipping any
   generation, notes?, targets{"<os>-<arch>": {url, sha256}}}`; archives
   `regina-core-<target>.tar.gz` (Windows `.zip`) containing `regina-core`, `rgn`
   link, `LICENSE`, `THIRD-PARTY-NOTICES` (macOS also the app bundle;
-  Windows `conpty/`). Generation ≠ 1 refused without `--force`. Refused when a
+  Windows `regina-core.exe` and a copy `rgn.exe`, plus `conpty/` when shipped).
+  On Windows the running binary cannot be replaced, only renamed: the swap moves
+  `regina-core.exe` and `rgn.exe` aside to `.regina-core.old.<pid>.<name>`
+  (deleted by the next update) and copies the new one over both. Generation ≠ 1 refused without `--force`. Refused when a
   package manager owns the binary (`/Cellar/`, `/nix/store/`, `/mise/installs/`,
   or an unwritable folder: `installed_by` in `server.status`). Swap: copy to
   `.regina-core.new.<pid>`, check `--version`, rename over, restart a running
@@ -1621,8 +1632,15 @@ processes carrying its terminals' `REGINA_SCOPE` (HUP, TERM, KILL), skipping any
   `irm …/install.ps1 | iex`); `install.sh` picks `regina-core-<os>-<arch>.tar.gz`,
   checks it against `SHA256SUMS.txt`, and puts `regina-core` and an `rgn` link
   in `$REGINA_INSTALL_DIR` (default `~/.local/bin`, no sudo), leaving another
-  program called `rgn` alone. Until there is a Windows build, `install.ps1`
-  fails saying Windows is not supported yet. The app's "a newer core exists"
+  program called `rgn` alone; on Windows it says to run `install.ps1`.
+  `install.ps1` takes `regina-core-windows-<arch>.zip` (x86_64 on Arm when that
+  is all there is), checks it against `SHA256SUMS.txt` and runs
+  `regina-core.exe __setup` from it: copy to `%LOCALAPPDATA%\Programs\regina-core`
+  (or `$REGINA_INSTALL_DIR`) as `regina-core.exe` and `rgn.exe`, append that
+  folder to `HKCU\Environment\Path` once, restart a running core. The release
+  also carries `regina-core-windows-<arch>-setup.exe`, the same binary, which
+  does the same when double-clicked. A release without a Windows zip gets an
+  `install.ps1` that fails saying Windows is not supported yet. The app's "a newer core exists"
   check reads `version` from the same `latest/download/regina-core.json`.
   SHOULD (names and URLs MUST: the app requests them).
 - Arch packages (`packaging/arch`): `regina-core` installs `/usr/bin/regina-core`

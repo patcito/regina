@@ -126,11 +126,61 @@ pub fn installed_by(exe: &Path) -> Option<String> {
         }
     }
     let dir = exe.parent()?;
-    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
-    (unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0).then(|| format!("{} is not writable", dir.display()))
+    #[cfg(unix)]
+    let writable = {
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+        unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    };
+    #[cfg(windows)]
+    let writable = {
+        let probe = dir.join(format!(".regina-core.probe.{}", std::process::id()));
+        let ok = std::fs::File::create(&probe).is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    };
+    (!writable).then(|| format!("{} is not writable", dir.display()))
 }
 
-fn version_of(bin: &Path) -> RpcResult<String> {
+/// Puts the staged binary in place of the running one. Windows cannot
+/// replace a running executable, only rename it: each of `regina-core.exe`
+/// and its `rgn.exe` copy moves aside to `.regina-core.old.<pid>.<name>`
+/// (deleted by a later update) and gets the new binary.
+pub(crate) fn swap_in(staged: &Path, exe: &Path) -> RpcResult<()> {
+    #[cfg(windows)]
+    {
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(".regina-core.old.") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let mut targets = vec![exe.to_path_buf()];
+        for name in ["regina-core.exe", "rgn.exe"] {
+            let p = dir.join(name);
+            if p.exists() && !targets.iter().any(|t| t.file_name() == p.file_name()) {
+                targets.push(p);
+            }
+        }
+        for t in &targets {
+            let name = t.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let old = dir.join(format!(".regina-core.old.{}.{name}", std::process::id()));
+            std::fs::rename(t, &old).map_err(io)?;
+            if let Err(e) = std::fs::copy(staged, t) {
+                let _ = std::fs::rename(&old, t);
+                let _ = std::fs::remove_file(staged);
+                return Err(io(e));
+            }
+        }
+        let _ = std::fs::remove_file(staged);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(staged, exe).map_err(io)
+    }
+}
+
+pub(crate) fn version_of(bin: &Path) -> RpcResult<String> {
     let o = Command::new(bin).arg("--version").output().map_err(io)?;
     let s = String::from_utf8_lossy(&o.stdout);
     s.split_whitespace().nth(1).filter(|v| v.starts_with(|c: char| c.is_ascii_digit())).map(String::from).ok_or_else(|| io(format!("{} does not run here", bin.display())))
@@ -199,8 +249,9 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         cleanup();
         return Err(RpcError::refused(format!("{new_version} is older than this {was}")).hint("--force to go back anyway"));
     }
-    let staged = exe.with_file_name(format!(".regina-core.new.{}", std::process::id()));
+    let staged = exe.with_file_name(format!(".regina-core.new.{}{}", std::process::id(), std::env::consts::EXE_SUFFIX));
     std::fs::copy(&new_bin, &staged).map_err(io)?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
@@ -210,12 +261,15 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         cleanup();
         return Err(io("the new binary does not run here"));
     }
-    std::fs::rename(&staged, &exe).map_err(io)?;
+    swap_in(&staged, &exe)?;
     cleanup();
-    // A running core takes it with a planned restart.
-    let paths = ctx.paths()?;
+    // A running core takes it with a planned restart. The binary is already
+    // swapped: a session whose paths do not resolve here (a socket path over
+    // the OS limit) has no core to restart, and the update stands.
     let (mut restarted, mut pid) = (false, Value::Null);
-    if crate::autostart::connect_existing(&paths).is_some() {
+    if let Ok(paths) = ctx.paths()
+        && crate::autostart::connect_existing(&paths).is_some()
+    {
         let o = Command::new(&exe).args(["server", "restart", "--json"]).stdin(Stdio::null()).stderr(Stdio::inherit()).output().map_err(io)?;
         if o.status.success() {
             restarted = true;

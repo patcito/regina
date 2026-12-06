@@ -54,8 +54,10 @@ pub fn spawn(argv: &[String], env: &[(String, String)], cwd: &str, cols: u16, ro
     env_p.push(std::ptr::null());
 
     let (mut master, mut slave) = (0, 0);
-    let ws = winsize(cols, rows);
-    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws) } != 0 {
+    let mut ws = winsize(cols, rows);
+    // libc declares the termios and winsize pointers const on Linux and mutable
+    // on the BSDs and macOS; openpty only reads them either way.
+    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut ws) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let master = unsafe { OwnedFd::from_raw_fd(master) };

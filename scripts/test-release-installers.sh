@@ -6,24 +6,37 @@
 #   - install.sh runs exactly as the app's "install core" runs it
 #     (curl -fsSL <releases>/latest/download/install.sh | sh), in a scratch
 #     HOME: installs, installs again, keeps another rgn, honours
-#     REGINA_INSTALL_DIR, refuses a tampered archive, an unbuilt CPU and Windows;
+#     REGINA_INSTALL_DIR, refuses a tampered archive and an unbuilt CPU, and
+#     sends Windows to install.ps1;
 #   - `rgn update` reads the generated regina-core.json: up to date, then
 #     --force through the manifest's url and sha256, then a tampered archive;
-#   - install.ps1 says Windows is not supported yet (run when pwsh exists).
+#   - install.ps1 says Windows is not supported yet (run when pwsh exists);
+#   - with a Windows zip (scripts/windows/build.sh): the manifest carries it,
+#     the generator refuses a zip whose rgn.exe is another binary, and
+#     install.ps1 (run when pwsh exists) downloads it, checks it against
+#     SHA256SUMS.txt and refuses it tampered. It stops where it would run the
+#     Windows binary: that part is scripts/windows/smoke-wine.sh's.
 #
-# Usage: scripts/test-release-installers.sh path/to/regina-core
+# Usage: scripts/test-release-installers.sh path/to/regina-core [path/to/regina-core-windows-x86_64.zip]
 #
 # Nothing outside a fresh temp folder is touched: every command runs with
 # env -i and its own HOME, XDG folders and REGINA_SESSION, and no core is
 # started. PYTHON (default python3) serves the files.
 set -euo pipefail
 
-[ "$#" -eq 1 ] && [ -x "$1" ] || { echo "usage: $0 path/to/regina-core" >&2; exit 64; }
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] && [ -x "$1" ] || { echo "usage: $0 path/to/regina-core [path/to/regina-core-windows-x86_64.zip]" >&2; exit 64; }
 BIN="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+WINZIP=""
+if [ "$#" -eq 2 ]; then
+  [ -f "$2" ] || { echo "$0: no such zip: $2" >&2; exit 64; }
+  WINZIP="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY=${PYTHON:-python3}
 command -v jq >/dev/null || { echo "$0: needs jq" >&2; exit 64; }
 jqt() { jq -e "$@" >/dev/null; }
+# GNU sha256sum, or macOS's shasum: the same output format.
+sha256sum() { if command -v sha256sum >/dev/null 2>&1; then command sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
 T="$(mktemp -d)"
 server_pid=""
@@ -72,7 +85,7 @@ mkdir -p "$srv/bad/download" "$srv/bad/latest"
 cp -r "$good" "$srv/bad/download/$TAG"
 printf 'tampered\n' > "$T/pkg/EXTRA"
 tar -C "$T/pkg" -czf "$srv/bad/download/$TAG/$ASSET" regina-core rgn LICENSE EXTRA
-sed -i "s|$URL/good/|$URL/bad/|" "$srv/bad/download/$TAG/regina-core.json"
+sed "s|$URL/good/|$URL/bad/|" "$srv/bad/download/$TAG/regina-core.json" >"$T/bad.json" && mv "$T/bad.json" "$srv/bad/download/$TAG/regina-core.json"
 ln -s "../download/$TAG" "$srv/bad/latest/download"
 
 $PY -m http.server --bind 127.0.0.1 --directory "$srv" "$port" >"$T/http.log" 2>&1 &
@@ -85,7 +98,9 @@ m="$good/regina-core.json"
 check "manifest: version, generation 1, this target's url and sha256" jqt \
   --arg v "$VERSION" --arg t "$TARGET" --arg u "$URL/good/download/$TAG/$ASSET" --arg s "$(sha256sum "$good/$ASSET" | awk '{print $1}')" \
   '.version == $v and .generation == 1 and .targets[$t].url == $u and .targets[$t].sha256 == $s' "$m"
-check "install.ps1 names the release" grep -q "release $TAG has no Windows build" "$good/install.ps1"
+check "install.ps1 names the release" grep -q "release \$tag has no Windows build" "$good/install.ps1"
+check "and has no Windows target to install" grep -q "^    \$windows = @()$" "$good/install.ps1"
+check "install.ps1 is this release's" grep -q "^    \$tag = '$TAG'$" "$good/install.ps1"
 
 # A scratch world per run: HOME, XDG folders, session.
 world() {
@@ -156,7 +171,7 @@ if SHIM="$T/shim" app_install "$w5" "$URL/good" FAKE_S=MINGW64_NT-10.0 >"$T/out6
 else
   pass "Windows is refused by install.sh"
 fi
-check "saying it is not supported yet" grep -q "Windows is not supported yet" "$T/out6"
+check "pointing at install.ps1" grep -q "on Windows, run install.ps1" "$T/out6"
 check "nothing installed by either" test ! -e "$w5/home/.local/bin/regina-core"
 
 # 6. rgn update reads the manifest (COMPAT.md H7).
@@ -165,8 +180,11 @@ out="$(in_world "$w" REGINA_RELEASES_URL="$URL/good" "$rgn" update --json)" || t
 check "rgn update: up to date with the generated manifest" jqt --arg v "$VERSION" \
   '. == {release: $v, now: ("rgn " + $v), updated: false}' <<<"$out"
 out="$(in_world "$w" REGINA_RELEASES_URL="$URL/good" "$rgn" update --force --json)" || true
-check "rgn update --force: fetched by the manifest's url, checked by its sha256, swapped in" jqt --arg v "$VERSION" --arg p "$dir/regina-core" \
-  '.path == $p and .was == ("rgn " + $v) and .now == ("rgn " + $v) and .release == $v and .restarted == false' <<<"$out"
+# The path as the binary knows itself: on macOS /var is /private/var.
+real_dir="$(cd "$dir" && pwd -P)"
+check "rgn update --force: fetched by the manifest's url, checked by its sha256, swapped in" jqt --arg v "$VERSION" --arg p "$dir/regina-core" --arg q "$real_dir/regina-core" \
+  '(.path == $p or .path == $q) and .was == ("rgn " + $v) and .now == ("rgn " + $v) and .release == $v and .restarted == false' <<<"$out"
+jq -e '.path' >/dev/null 2>&1 <<<"$out" || echo "  rgn update said: $out" >&3
 check "the core still runs after the swap" test "$("$dir/regina-core" --version)" = "rgn $VERSION"
 if in_world "$w" REGINA_RELEASES_URL="$URL/bad" "$rgn" update --force --json >"$T/out7" 2>"$T/err7"; then
   fail "rgn update refuses a tampered archive"
@@ -186,6 +204,59 @@ if command -v pwsh >/dev/null 2>&1; then
   check "saying Windows is not supported yet" grep -q "Windows is not supported yet" "$T/out8"
 else
   echo "skip - install.ps1 run (no pwsh here)" >&3
+fi
+
+# 8. A release with a Windows build.
+if [ -n "$WINZIP" ]; then
+  win="$srv/win/download/$TAG"
+  mkdir -p "$win" "$srv/win/latest"
+  cp "$good/$ASSET" "$win/"
+  cp "$WINZIP" "$win/regina-core-windows-x86_64.zip"
+  unzip -p "$WINZIP" regina-core.exe > "$win/regina-core-windows-x86_64-setup.exe"
+  check "the generator takes the Windows zip and its setup exe" "$ROOT/scripts/release-installers.sh" "$TAG" "$win" --releases-url "$URL/win"
+  (cd "$win" && sha256sum "$ASSET" regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe install.sh install.ps1 regina-core.json > SHA256SUMS.txt)
+  ln -s "../download/$TAG" "$srv/win/latest/download"
+  check "manifest: the windows-x86_64 zip, by url and sha256" jqt \
+    --arg u "$URL/win/download/$TAG/regina-core-windows-x86_64.zip" --arg s "$(sha256sum "$WINZIP" | awk '{print $1}')" --arg t "$TARGET" \
+    '(.targets | keys) == ([$t, "windows-x86_64"] | sort) and .targets["windows-x86_64"] == {url: $u, sha256: $s}' "$win/regina-core.json"
+  check "install.ps1 installs windows-x86_64" grep -q "^    \$windows = @('windows-x86_64')$" "$win/install.ps1"
+  # A zip whose rgn.exe is another program is refused.
+  odd="$T/odd/download/$TAG"
+  mkdir -p "$odd" "$T/oddzip"
+  cp "$good/$ASSET" "$odd/"
+  (cd "$T/oddzip" && unzip -q "$WINZIP" && printf 'MZ other' > rgn.exe && zip -q -X "$odd/regina-core-windows-x86_64.zip" ./*)
+  if "$ROOT/scripts/release-installers.sh" "$TAG" "$odd" >"$T/out9" 2>&1; then
+    fail "a zip whose rgn.exe differs is refused"
+  else
+    pass "a zip whose rgn.exe differs is refused"
+  fi
+  check "saying so" grep -q "rgn.exe is not the same binary" "$T/out9"
+  printf 'x' > "$odd/regina-core-windows-x86_64.msi"
+  rm -f "$odd/regina-core-windows-x86_64.zip"
+  if "$ROOT/scripts/release-installers.sh" "$TAG" "$odd" >"$T/out10" 2>&1; then
+    fail "another kind of Windows file is refused"
+  else
+    pass "another kind of Windows file is refused"
+  fi
+  # The same release with its zip replaced after the checksums were taken.
+  winbad="$srv/winbad/download/$TAG"
+  mkdir -p "$srv/winbad/latest" "$srv/winbad/download"
+  cp -r "$win" "$winbad"
+  printf 'tampered\n' >> "$winbad/regina-core-windows-x86_64.zip"
+  ln -s "../download/$TAG" "$srv/winbad/latest/download"
+  if command -v pwsh >/dev/null 2>&1; then
+    # pwsh on Linux gets this far: download, SHA256SUMS.txt, unzip; running
+    # the Windows binary is where it stops (smoke-wine.sh covers the rest).
+    ps() { env -i HOME="$T/w/ps" PATH=/usr/bin:/bin PROCESSOR_ARCHITECTURE=AMD64 REGINA_RELEASES_URL="$1" "$(command -v pwsh)" -NoProfile -Command "irm $1/latest/download/install.ps1 | iex"; }
+    mkdir -p "$T/w/ps"
+    ps "$URL/win" >"$T/out11" 2>&1 || true
+    check "install.ps1 downloads the zip" grep -q "downloading regina-core-windows-x86_64.zip ($TAG)" "$T/out11"
+    check "and it matches SHA256SUMS.txt" bash -c "! grep -q 'does not match' '$T/out11'"
+    if ps "$URL/winbad" >"$T/out12" 2>&1; then fail "install.ps1 refuses a tampered zip"; else pass "install.ps1 refuses a tampered zip"; fi
+    check "with the checksum named" grep -q "does not match SHA256SUMS.txt" "$T/out12"
+  else
+    echo "skip - install.ps1 run of the Windows release (no pwsh here)" >&3
+  fi
 fi
 
 if [ "$fails" -gt 0 ]; then

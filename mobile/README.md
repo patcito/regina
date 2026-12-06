@@ -42,6 +42,7 @@ mobile/
   dist/              build output of scripts/mobile/build-native      (gitignored)
   .build/            scratch: staged sources, SDKs, caches           (gitignored)
 scripts/build-mobile-libs.sh   cross-compiles libghostty-vt per target
+scripts/check-mobile.sh        clippy -D warnings and tests of mobile/crates/* (run on vm-ft, not in CI)
 scripts/mobile/                fetch-exact, preflight, build-native, sign-ios, upload
 ```
 

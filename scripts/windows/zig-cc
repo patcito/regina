@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# C compiler and linker for x86_64-pc-windows-gnu: `zig cc`, which carries
+# the mingw-w64 headers and import libraries, so no mingw toolchain is needed.
+# cargo uses it as CC_x86_64_pc_windows_gnu and as the target's linker.
+set -euo pipefail
+zig=${ZIG:-zig}
+
+# Import libraries Zig's mingw-w64 set lacks, made from a .def on first use.
+# Newer Rust std links synchronization (WaitOnAddress and WakeByAddress*,
+# exported by api-ms-win-core-synch-l1-2-0.dll).
+implib() {
+  local name=$1 dll=$2 dir
+  shift 2
+  dir="${ZIG_GLOBAL_CACHE_DIR:-${TMPDIR:-/tmp}}/regina-implib"
+  if [ ! -f "$dir/lib$name.a" ]; then
+    mkdir -p "$dir"
+    local tmp
+    tmp="$(mktemp -d "$dir/.new.XXXXXX")"
+    { echo "LIBRARY $dll"; echo "EXPORTS"; printf '%s\n' "$@"; } > "$tmp/$name.def"
+    "$zig" dlltool -m i386:x86-64 -d "$tmp/$name.def" -D "$dll" -l "$tmp/lib$name.a"
+    mv -f "$tmp/lib$name.a" "$dir/lib$name.a"
+    rm -rf "$tmp"
+  fi
+  # By path: in dynamic mode Zig only probes <name>.dll on -L folders.
+  args+=("$dir/lib$name.a")
+}
+
+args=()
+for a in "$@"; do
+  case $a in
+    # cc-rs names the target itself; zig takes it from -target below.
+    --target=*) ;;
+    # rustc's windows-gnu link line names GCC's runtime and unwinder, mingw's
+    # pthread archive and msvcrt; zig links compiler-rt and the UCRT itself,
+    # and its libunwind is the unwinder.
+    -lgcc_s | -lgcc | -l:libpthread.a | -lmsvcrt) ;;
+    -lgcc_eh) args+=(-lunwind) ;;
+    -lsynchronization)
+      implib synchronization api-ms-win-core-synch-l1-2-0.dll WaitOnAddress WakeByAddressSingle WakeByAddressAll ;;
+    # GNU ld only (lld ignores -O1 with a warning, and rejects the other).
+    -Wl,--disable-auto-image-base | -Wl,-O1) ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec "$zig" cc -target x86_64-windows-gnu "${args[@]}"

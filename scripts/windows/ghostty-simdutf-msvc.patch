@@ -1,0 +1,14 @@
+diff --git a/pkg/simdutf/build.zig b/pkg/simdutf/build.zig
+index 3efc082..6ab5dc8 100644
+--- a/pkg/simdutf/build.zig
++++ b/pkg/simdutf/build.zig
+@@ -69,6 +69,9 @@ pub fn build(b: *std.Build) !void {
+         // On MSVC we skip linkLibCpp (see above), so the C++ standard is
+         // not set implicitly. simdutf requires C++17, so set it explicitly.
+         try flags.append(b.allocator, "-std=c++17");
++        // Warnings stay warnings against MSVC's headers: simdutf's dead
++        // four-chunk branch trips -Warray-bounds under the Haswell kernel.
++        try flags.appendSlice(b.allocator, &.{ "-Wno-error", "-Wno-array-bounds", "-Wno-unused-command-line-argument" });
+     }
+ 
+     if (target.result.os.tag == .freebsd or

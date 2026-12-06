@@ -5,12 +5,27 @@ use regina_proto::rpc::{self, Incoming};
 use regina_proto::{RpcError, RpcResult};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+/// The local socket to the core: a Unix socket, or on Windows a named pipe.
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+pub type Stream = regina_holder::pipe::PipeStream;
+
+/// Connects to the core's socket (on Windows: a pipe served by this user).
+pub fn connect_stream(socket: &Path) -> std::io::Result<Stream> {
+    #[cfg(unix)]
+    {
+        Stream::connect(socket)
+    }
+    #[cfg(windows)]
+    regina_holder::pipe::connect(socket)
+}
+
 pub struct Client {
-    read: BufReader<UnixStream>,
-    write: UnixStream,
+    read: BufReader<Stream>,
+    write: Stream,
     next_id: u64,
 }
 
@@ -21,15 +36,15 @@ pub fn unavailable(msg: impl Into<String>) -> RpcError {
 impl Client {
     /// Connects without starting a core.
     pub fn connect(socket: &Path) -> std::io::Result<Client> {
-        let s = UnixStream::connect(socket)?;
+        let s = connect_stream(socket)?;
         Ok(Client { read: BufReader::new(s.try_clone()?), write: s, next_id: 1 })
     }
 
-    pub fn stream(&self) -> &UnixStream {
+    pub fn stream(&self) -> &Stream {
         &self.write
     }
 
-    pub fn into_parts(self) -> (BufReader<UnixStream>, UnixStream) {
+    pub fn into_parts(self) -> (BufReader<Stream>, Stream) {
         (self.read, self.write)
     }
 
@@ -58,12 +73,17 @@ impl Client {
     /// Like `next_raw_line`, but gives up after `ms` without data (Ok(None) then
     /// too; `closed` tells the end of the stream apart).
     pub fn poll_raw_line(&mut self, ms: i32, closed: &mut bool) -> RpcResult<Option<String>> {
-        use std::os::fd::AsRawFd;
+        #[cfg(unix)]
         if self.read.buffer().is_empty() {
+            use std::os::fd::AsRawFd;
             let mut pfd = libc::pollfd { fd: self.write.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut pfd, 1, ms) } <= 0 {
                 return Ok(None);
             }
+        }
+        #[cfg(windows)]
+        if self.read.buffer().is_empty() && !self.write.wait_readable(ms.max(0) as u64) {
+            return Ok(None);
         }
         let l = self.next_raw_line()?;
         *closed = l.is_none();
@@ -109,8 +129,8 @@ impl Client {
 
 /// A framed connection (W1): hello as a plain line, then frames.
 pub struct Framed {
-    pub read: UnixStream,
-    pub write: UnixStream,
+    pub read: Stream,
+    pub write: Stream,
     pub hello: Value,
     /// Frame bytes that arrived with the hello reply.
     pub early: Vec<u8>,
@@ -118,7 +138,7 @@ pub struct Framed {
 
 impl Framed {
     pub fn open(socket: &Path, client: &str) -> RpcResult<Framed> {
-        let s = UnixStream::connect(socket).map_err(|e| unavailable(format!("cannot reach the core at {}: {e}", socket.display())))?;
+        let s = connect_stream(socket).map_err(|e| unavailable(format!("cannot reach the core at {}: {e}", socket.display())))?;
         let mut w = s.try_clone().map_err(|e| unavailable(e.to_string()))?;
         let mut line = serde_json::to_vec(&rpc::request(&json!(0), "hello", json!({"generation": 1, "framed": true, "client": client}))).unwrap();
         line.push(b'\n');

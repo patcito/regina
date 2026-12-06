@@ -70,6 +70,46 @@ pub fn candidates(bound: &str, hosts: &[String], ifaces: &[IpAddr]) -> Vec<Strin
     ranked.into_iter().take(3).map(|(_, ip)| fmt(&ip, port)).collect()
 }
 
+#[cfg(windows)]
+fn interfaces() -> Vec<IpAddr> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut len = 16 * 1024u32;
+    let mut buf: Vec<u64>;
+    loop {
+        buf = vec![0u64; (len as usize).div_ceil(8)];
+        let r = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), buf.as_mut_ptr().cast(), &mut len) };
+        if r == ERROR_SUCCESS {
+            break;
+        }
+        if r != ERROR_BUFFER_OVERFLOW {
+            return Vec::new();
+        }
+    }
+    let mut out = Vec::new();
+    let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !a.is_null() {
+        let ad = unsafe { &*a };
+        let mut u = ad.FirstUnicastAddress;
+        while !u.is_null() {
+            let sa = unsafe { (*u).Address.lpSockaddr };
+            if !sa.is_null() {
+                match unsafe { (*sa).sa_family } {
+                    AF_INET => out.push(IpAddr::from(unsafe { (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr }.to_ne_bytes())),
+                    AF_INET6 => out.push(IpAddr::from(unsafe { (*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte })),
+                    _ => {}
+                }
+            }
+            u = unsafe { (*u).Next };
+        }
+        a = ad.Next;
+    }
+    out
+}
+
+#[cfg(unix)]
 fn interfaces() -> Vec<IpAddr> {
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();

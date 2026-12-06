@@ -69,7 +69,14 @@ Requires Rust (see `rust-toolchain.toml`) and Zig 0.16 for `libghostty-vt`:
 git submodule update --init --depth 1 shared/vendor/ghostty
 cargo build --release --manifest-path server/Cargo.toml -p regina
 cargo test --manifest-path server/Cargo.toml
+# The app's crates (mobile/crates/*): clippy -D warnings and tests. They are
+# checked on the maintainers' build machine, not in GitHub Actions.
+scripts/check-mobile.sh
 ```
+GitHub Actions runs the server's Linux checks on pull requests (`server.yml`), and
+builds the Windows and macOS apps and the macOS core only when a release is
+published (`desktop-builds.yml`, see [docs/rewrite/PORTING.md](docs/rewrite/PORTING.md)).
+
 The desktop app is the Exact app in `mobile/`; build and package it as described in [mobile/README.md](mobile/README.md) (`scripts/mobile/package-linux` for the Linux tarball).
 
 ## Credits

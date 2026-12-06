@@ -3,17 +3,25 @@
 # archives:
 #
 #   install.sh        what the app's "install core" runs on Linux and macOS
-#                     (curl -fsSL <releases>/latest/download/install.sh | sh)
-#   install.ps1       the same on Windows (irm ... | iex): says Windows is not
-#                     supported yet, since there is no Windows build
+#                     (curl -fsSL <releases>/latest/download/install.sh | sh);
+#                     with REGINA_INSTALL_APP=1 on a Mac it also installs
+#                     Regina.app from the release's regina-app-macos-<arch>.zip
+#   install.ps1       the same on Windows (irm ... | iex): installs the
+#                     regina-core-windows-<arch>.zip of the release, or says
+#                     Windows is not supported yet when the release has none;
+#                     with REGINA_INSTALL_APP=1 also the desktop app from its
+#                     regina-app-windows-<arch>.zip
 #   regina-core.json  the manifest `rgn update` reads (COMPAT.md H7):
 #                     {version, generation, targets{"<os>-<arch>": {url, sha256}}}
 #
 # Usage:
 #   scripts/release-installers.sh <tag> <dir> [--releases-url URL]
 #
-# <dir> holds the release's regina-core-<os>-<arch>.tar.gz archives (the
-# output of scripts/build-release-local.sh). The manifest points at
+# <dir> holds the release's regina-core-<os>-<arch>.tar.gz archives and its
+# regina-core-windows-<arch>.zip (the output of scripts/build-release-local.sh,
+# scripts/windows/build.sh and scripts/macos/build-core.sh), and may hold the
+# desktop apps (regina-app-windows-<arch>.zip, regina-app-macos-<arch>.zip, from
+# .github/workflows/desktop-builds.yml): install.ps1 lists the Windows ones. The manifest points at
 # <releases-url>/download/<tag>/<archive>; the default releases URL is the
 # GitHub one, a test passes a local server's.
 set -euo pipefail
@@ -55,10 +63,35 @@ host_target() {
 }
 
 shopt -s nullglob
-windows=("$DIR"/regina-core-windows-*)
-[ "${#windows[@]}" -eq 0 ] || die "${windows[0]##*/}: a Windows build needs a real install.ps1 and a .zip in the manifest, which this script does not write yet"
+for f in "$DIR"/regina-core-windows-*; do
+  case "${f##*/}" in
+    regina-core-windows-*.zip | regina-core-windows-*-setup.exe) ;;
+    *) die "${f##*/}: a Windows build is a regina-core-windows-<arch>.zip (and its -setup.exe), nothing else" ;;
+  esac
+done
 archives=("$DIR"/regina-core-*.tar.gz)
-[ "${#archives[@]}" -gt 0 ] || die "no regina-core-<os>-<arch>.tar.gz in $DIR"
+zips=("$DIR"/regina-core-windows-*.zip)
+[ "$(( ${#archives[@]} + ${#zips[@]} ))" -gt 0 ] || die "no regina-core-<os>-<arch>.tar.gz or regina-core-windows-<arch>.zip in $DIR"
+app_targets=()
+for f in "$DIR"/regina-app-*; do
+  name=${f##*/}
+  case "$name" in
+    regina-app-windows-x86_64.zip | regina-app-windows-x86_64-setup.exe | regina-app-macos-aarch64.zip | regina-app-macos-x86_64.zip) ;;
+    *) die "$name: a desktop app is regina-app-windows-x86_64.zip (and its -setup.exe) or regina-app-macos-<aarch64|x86_64>.zip" ;;
+  esac
+  case "$name" in
+    regina-app-windows-*.zip)
+      command -v unzip >/dev/null 2>&1 || die "needs unzip to check $name"
+      unzip -Z1 "$f" | grep -iE '^Regina/[^/]+\.exe$' >/dev/null || die "$name holds no Regina/<app>.exe"
+      t=${name#regina-app-}
+      app_targets+=("'${t%.zip}'")
+      ;;
+    regina-app-macos-*.zip)
+      command -v unzip >/dev/null 2>&1 || die "needs unzip to check $name"
+      unzip -Z1 "$f" | grep -x 'Regina.app/Contents/Info.plist' >/dev/null || die "$name holds no Regina.app"
+      ;;
+  esac
+done
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -84,6 +117,33 @@ for archive in "${archives[@]}"; do
   targets+=("$target")
 done
 
+# Windows: a zip (COMPAT H7) with regina-core.exe and its rgn.exe copy.
+windows_targets=()
+for archive in "${zips[@]}"; do
+  name=${archive##*/}
+  target=${name#regina-core-}
+  target=${target%.zip}
+  [[ "$target" =~ ^windows-(x86_64|aarch64)$ ]] || die "$name: not a regina-core-windows-<arch>.zip archive"
+  command -v unzip >/dev/null 2>&1 || die "needs unzip to check $name"
+  listing="$(unzip -Z1 "$archive")" || die "$name is not a zip"
+  for f in regina-core.exe rgn.exe LICENSE; do
+    grep -qx "$f" <<<"$listing" || die "$name holds no $f"
+  done
+  # Both are the same program: rgn.exe must not be some other build.
+  unzip -p "$archive" regina-core.exe >"${stage}/core.exe" && unzip -p "$archive" rgn.exe >"${stage}/rgn.exe"
+  cmp -s "${stage}/core.exe" "${stage}/rgn.exe" || die "$name: rgn.exe is not the same binary as regina-core.exe"
+  [ "$(head -c 2 "${stage}/core.exe")" = "MZ" ] || die "$name: regina-core.exe is not a Windows executable"
+  setup="${archive%.zip}-setup.exe"
+  if [ -f "$setup" ]; then
+    cmp -s "$setup" "${stage}/core.exe" || die "${setup##*/} is not the zip's regina-core.exe"
+  fi
+  # The version is in the binary; this machine cannot run it.
+  grep -aqF "$VERSION" "${stage}/core.exe" || die "$name: regina-core.exe does not carry version ${VERSION}"
+  entries+=("$(printf '    "%s": {\n      "url": "%s/download/%s/%s",\n      "sha256": "%s"\n    }' "$target" "$BASE" "$TAG" "$name" "$(sha256 "$archive")")")
+  targets+=("$target")
+  windows_targets+=("'$target'")
+done
+
 {
   printf '{\n  "version": "%s",\n  "generation": %s,\n  "targets": {\n' "$VERSION" "$GENERATION"
   for i in "${!entries[@]}"; do
@@ -95,13 +155,16 @@ done
 
 sed "s/@@TAG@@/${TAG}/g" "${ROOT}/packaging/install/install.sh.in" > "${DIR}/install.sh"
 list="$(IFS=,; echo "${targets[*]}")"
-sed -e "s/@@TAG@@/${TAG}/g" -e "s/@@TARGETS@@/${list//,/, }/g" "${ROOT}/packaging/install/install.ps1.in" > "${DIR}/install.ps1"
+wlist="$(IFS=,; echo "${windows_targets[*]}")"
+alist="$(IFS=,; echo "${app_targets[*]}")"
+sed -e "s/@@TAG@@/${TAG}/g" -e "s/@@TARGETS@@/${list//,/, }/g" -e "s/@@WINDOWS_TARGETS@@/${wlist//,/, }/g" \
+  -e "s/@@WINDOWS_APP_TARGETS@@/${alist//,/, }/g" "${ROOT}/packaging/install/install.ps1.in" > "${DIR}/install.ps1"
 for f in install.sh install.ps1; do
   ! grep -q '@@' "${DIR}/${f}" || die "${f}: a placeholder is left"
 done
 sh -n "${DIR}/install.sh" || die "install.sh does not parse"
 if command -v jq >/dev/null 2>&1; then
-  jq -e --arg v "$VERSION" '.version == $v and (.targets | length > 0)' "${DIR}/regina-core.json" >/dev/null \
+  jq -e --arg v "$VERSION" '.version == $v and (.targets | length > 0)' <"${DIR}/regina-core.json" >/dev/null \
     || die "regina-core.json is not the manifest it should be"
 fi
 
