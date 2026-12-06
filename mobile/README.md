@@ -1000,11 +1000,36 @@ What the desktop adds (all of it also harmless on a phone):
   (the first letter or emoji, one of the old app's six hues chosen by a hash of the space key, so it is stable),
   its name, a grey note and, on the right, a red `!n` for terminals blocked, a blue dot for done ones, or the
   terminal count. A click opens the space's first terminal (its tab bar has the rest); a right-click or the hover
-  `...` opens the space menu (New Tab, Rename, New Worktree, Open Worktree, Move, Close). A host with no spaces lists
-  its terminals as slim rows. Docked below, the *Agents* panel groups the agents of every host Needs you, Done, Working
+  `...` opens the space menu (New Tab, Rename, New Worktree, Open Worktree, Move, Close). Terminals no space holds
+  are listed in folder groups, by their folder. Docked below, the *Agents* panel groups the agents of every host Needs you, Done, Working
   and Idle, each row 0.1.27's logo, name, the title after a dot, host, age and a status mark (dot, spinner ring, `!`);
   a click opens the terminal. The footer has Settings, the status Filter, the Tab Overview and the More menu. Built
   from `link`, `scroll`, `progress`, popover menus and the data crate's `Section.letter|tint|note|ahead|behind|tree`.
+  - **Four kinds of rows, told apart by shape** (the owner: "there is no way to differentiate a folder from a space from
+    a host or a shell"). Each kind differs by icon, indent, weight, size and ground, never by colour alone, and every
+    colour is the app's own (`ui`, from the theme, so light, dark and scoped themes keep working):
+    a **host** is a band on the raised ground (`ui.raised`, a `ui.border` line round it, 8 px of room above it) with
+    its machine's icon in the text colour and its name in bold small capitals (11 px, `text-transform: uppercase`,
+    letter-spaced), then the `+`, the status dot and the chevron; a **space** is a 30 px row with its avatar and its
+    name in bold (600); a **folder group** is indented 12 px with a thin `ui.border` rule down its left, a folder icon
+    (`icon.folder`, SF Symbol `folder` on Apple, `assets/icons/folder.svg` elsewhere) and its folder in monospace (11 px,
+    muted), and the `+` for a new terminal there; a **terminal** of a folder group is a lighter 26 px row under that
+    rule, regular weight, its program's glyph (or its project's icon) at 13 px, its folder and age in grey, no avatar.
+    Selection (`ui.fill`), hover menus, right-click menus, the blocked and done marks and the rows' `testId`s are as
+    before.
+  - **Next Space and Previous Space** (`space.next`, `space.prev`) walk every row of the sidebar that opens a terminal,
+    host after host in the sidebar's order: a space is one stop (opened on the tab it showed last), and each terminal of
+    a folder group is a stop of its own, as a click on its row opens it. After the last they start again at the first;
+    a host that is not connected has nothing to show and is passed over (`spaceWalk` in `app.contract`; a terminal the
+    search hides walks its own host's rows as `AppCore::terminal`'s `space_prev`/`space_next` list them).
+  - **One terminal, one row.** A core lists the terminals of every machine it links to as `name/tN` (COMPAT E2, M5),
+    so a computer whose core links to a server the app also reaches directly would list that server's terminals a
+    second time, as folder groups under the computer. `machine.list` gives each machine's core id (`id`); a terminal
+    whose machine's id is the core id of another host the app is connected to (`AppCore::mirror_hosts`) is left out of
+    the sidebar, the Agents panel, Go to..., the switcher, the waiting count and notifications, and is listed under
+    that host only. While that host is not connected, or does not list that terminal itself (its list not come yet), the copy is listed, so no terminal is listed nowhere. The
+    machine list is asked in the background every 30 s for a host whose core lists such terminals (every 4 s while
+    the Machines screen is open, as before); a core that sends no machine ids hides nothing. No wire change.
   - **A space's git** (0.1.27's `spaces` mod). Every space the sidebar shows (a folded machine's are not) is read with
     `machine.exec` on the space's own machine (`on`): `git rev-parse --path-format=absolute --show-toplevel
     --git-common-dir --abbrev-ref HEAD` in the folder of its first terminal (one run: top, repo, branch), then

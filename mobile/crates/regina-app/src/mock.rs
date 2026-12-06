@@ -560,8 +560,21 @@ impl MockBackend {
                 ],
             ),
             "demoair" => (
-                vec![("marketing-site", "marketing-site", code("marketing"))],
                 vec![
+                    ("marketing-site", "marketing-site", code("marketing")),
+                    // Two folder groups (terminals no space holds, listed by their folder): a shell of its own, and
+                    // a copy of Studio's first terminal, which this computer's core lists because it links to the
+                    // machine `studio` (`studio/1`, COMPAT E2). The sidebar shows the copy only while Studio is
+                    // not connected in the app (regina_app::AppCore::mirror_hosts).
+                    ("dir:notes", "notes", format!("{HOME}/notes")),
+                    ("dir:storefront", "storefront", code("storefront")),
+                ],
+                vec![
+                    ("dir:notes", term("3", "zsh", "", &format!("{HOME}/notes"), Script::fixed(Idle), 4.0 * 86_400_000.0)),
+                    (
+                        "dir:storefront",
+                        term("studio/1", "claude", "Adding Apple Pay to checkout", &code("storefront"), Script::fixed(Done), 60_000.0),
+                    ),
                     (
                         "marketing-site",
                         term(
@@ -648,9 +661,11 @@ impl MockBackend {
         h.workspaces = ws.into_iter().map(|(i, n, c)| (i.to_string(), n.to_string(), c)).collect();
         h.terminals = ts.into_iter().map(|(w, t)| (w.to_string(), t)).collect();
         h.doc = Document {
+            // A `dir:` workspace is a folder group: no space of the document holds its terminals.
             spaces: h
                 .workspaces
                 .iter()
+                .filter(|(id, _, _)| !id.starts_with("dir:"))
                 .map(|(id, name, cwd)| Space {
                     id: id.clone(),
                     name: name.clone(),
@@ -848,7 +863,8 @@ impl Backend for MockBackend {
                 .map(String::from)
                 .collect(),
             machine: h.config.name.clone(),
-            core_id: "c0ffee".into(),
+            // Each demo core its own permanent id: the demo machine `studio` is the demo host Studio's core.
+            core_id: format!("demo-{}", h.config.id),
             home: HOME.into(),
             cert_sha256: MOCK_CERT.into(),
         })
@@ -1175,7 +1191,7 @@ impl Backend for MockBackend {
         let result = match method {
             "machine.list" => Ok(serde_json::json!({
                 "machines": self.machines.iter().enumerate().map(|(i, (name, target))| serde_json::json!({
-                    "name": name, "target": target, "via": false, "version": "0.1.31", "host": name,
+                    "name": name, "target": target, "via": false, "version": "0.1.31", "host": name, "id": format!("demo-{}", if name == "studio" { "demostudio" } else { name.as_str() }),
                     "state": if i == 0 { "connected" } else { "needs_login" },
                 })).collect::<Vec<_>>()
             })

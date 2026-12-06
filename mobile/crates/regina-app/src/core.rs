@@ -13,8 +13,8 @@ use crate::layout::{self, Op as LayoutOp};
 use crate::machines::{self, MachineRow};
 use crate::mock::{self, MockBackend};
 use crate::model::{
-    AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, Transport, relative_time,
-    short_cwd,
+    AppKind, ConnectionState, HostConfig, HostId, MachineKind, Status, TerminalKey, Transport, Workspace,
+    relative_time, short_cwd,
 };
 use crate::pairing::{self, PairingInfo};
 use crate::real::{RealBackend, UnlinkedClient};
@@ -178,6 +178,9 @@ struct PreviousBook {
 /// How often a running import is asked after (ms), and how long at most.
 const PREVIOUS_POLL_MS: f64 = 2_000.0;
 const PREVIOUS_WAIT_MS: f64 = 120_000.0;
+/// How often a host whose core lists another machine's terminals is asked for its machines
+/// while the Machines screen is not open (ms).
+const MIRROR_LIST_MS: f64 = 30_000.0;
 
 /// The one-button import prompt for one host.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1690,11 +1693,13 @@ impl AppCore {
     }
 
     /// Asks every connected host for its machines now and then while the
-    /// screen is in use, one call at a time per host.
+    /// screen is in use, one call at a time per host. A host whose core lists
+    /// terminals of a machine it links to (`name/tN`) is asked as well, every
+    /// [`MIRROR_LIST_MS`], screen or not: the machines' ids are how the sidebar
+    /// knows such a terminal is a copy of a host the app reaches itself
+    /// ([`Self::mirror_hosts`]).
     fn poll_machines(&mut self, now: f64) {
-        if now - self.machines_wanted > 15_000.0 {
-            return;
-        }
+        let screen = now - self.machines_wanted <= 15_000.0;
         for c in self.all_configs() {
             if !self.backend().state(&c.id).is_connected() {
                 continue;
@@ -1703,6 +1708,11 @@ impl AppCore {
             if book.listing.is_some() || (book.asked_at > 0.0 && now - book.asked_at < 4_000.0) {
                 continue;
             }
+            let stale = book.asked_at <= 0.0 || now - book.asked_at >= MIRROR_LIST_MS;
+            if !screen && !(stale && self.backend().workspaces(&c.id).iter().any(|w| w.terminals.iter().any(|t| t.id.contains('/')))) {
+                continue;
+            }
+            let book = self.machine_books.entry(c.id.clone()).or_default();
             book.asked_at = now.max(1.0);
             match self.backend_mut().rpc(&c.id, "machine.list", "{}".into()) {
                 Ok(token) => {
@@ -1770,6 +1780,74 @@ impl AppCore {
         Ok(())
     }
 
+
+    // ---- one terminal, one row: copies through a core's link ------------------------
+
+    /// The machines of `host`'s core that the app is also connected to as hosts of their own, by
+    /// the name `host`'s core gives them, with that host's id. A core lists the terminals of every
+    /// machine it links to as `name/tN` (COMPAT E2, M5), so a computer whose core links to a server
+    /// the app also reaches directly lists that server's terminals a second time. The machine's id
+    /// (`machine.list`, the other core's permanent id) is matched against each host's core id (its
+    /// hello's, else the pairing code's). A host that is not connected right now matches nothing:
+    /// its terminals then stay reachable through the copy.
+    pub fn mirror_hosts(&self, host: &str) -> BTreeMap<String, HostId> {
+        let mut out = BTreeMap::new();
+        let Some(book) = self.machine_books.get(host) else { return out };
+        if book.rows.iter().all(|m| m.id.trim().is_empty()) {
+            return out;
+        }
+        let ids: Vec<(HostId, String)> = self
+            .all_configs()
+            .into_iter()
+            .filter(|c| c.id != host && self.backend().state(&c.id).is_connected())
+            .map(|c| {
+                let id = self.backend().server_info(&c.id).map(|i| i.core_id).filter(|i| !i.trim().is_empty()).unwrap_or(c.core_id);
+                (c.id, id.trim().to_string())
+            })
+            .filter(|(_, id)| !id.is_empty())
+            .collect();
+        for m in &book.rows {
+            let id = m.id.trim();
+            if id.is_empty() || m.name.is_empty() {
+                continue;
+            }
+            if let Some((h, _)) = ids.iter().find(|(_, core)| core == id) {
+                out.insert(m.name.clone(), h.clone());
+            }
+        }
+        out
+    }
+
+    /// The host a terminal `host`'s core lists is a copy of (see [`Self::mirror_hosts`]), if it is one.
+    pub fn mirror_origin(&self, host: &str, terminal: &str) -> Option<HostId> {
+        let (machine, _) = terminal.split_once('/')?;
+        self.mirror_hosts(host).remove(machine)
+    }
+
+    /// `host`'s workspaces as the lists show them: without the terminals that are copies of a
+    /// connected host's own ([`Self::mirror_hosts`]), which that host lists. A copy `name/x` goes
+    /// only while that host lists `x` itself (M5: its `t7` is `name/t7` here): a host that is
+    /// connected but has not listed its terminals yet, or does not list that one, leaves the copy
+    /// in place, so no terminal is ever listed nowhere. A folder group or a space left with none of
+    /// its terminals goes too; one that had none to begin with stays.
+    fn listed_workspaces(&self, host: &str) -> Vec<Workspace> {
+        let mut all = self.backend().workspaces(host);
+        let copies = self.mirror_hosts(host);
+        if copies.is_empty() {
+            return all;
+        }
+        let own: BTreeMap<&str, BTreeSet<String>> = copies
+            .iter()
+            .map(|(m, h)| (m.as_str(), self.backend().workspaces(h).into_iter().flat_map(|w| w.terminals).map(|t| t.id).collect()))
+            .collect();
+        let copy = |id: &str| id.split_once('/').is_some_and(|(m, x)| own.get(m).is_some_and(|ids| ids.contains(x)));
+        all.retain_mut(|w| {
+            let had = w.terminals.len();
+            w.terminals.retain(|t| !copy(&t.id));
+            had == 0 || !w.terminals.is_empty()
+        });
+        all
+    }
 
     // ---- files to and from a terminal's machine (transfer.rs) ----------------
 
@@ -2054,7 +2132,8 @@ impl AppCore {
         let key = TerminalKey::decode(key)?;
         let h = self.config(&key.host)?;
         let home = self.backend().server_info(&h.id).map(|s| s.home).unwrap_or_default();
-        for w in self.backend().workspaces(&key.host) {
+        // A copy of a connected host's terminal: that host tells it, once.
+        for w in self.listed_workspaces(&key.host) {
             if let Some(t) = w.terminals.iter().find(|t| t.id == key.terminal) {
                 let name = [t.custom_title.trim(), w.name.trim()].into_iter().find(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| t.display_title());
                 return Some(crate::notify::Subject { terminal: t.clone(), name, cwd: short_cwd(&t.cwd, &home), host: h.name.clone() });
@@ -2183,7 +2262,7 @@ impl AppCore {
             .iter()
             .filter(|h| self.backend().state(&h.id).is_connected())
             .map(|h| {
-                self.backend().workspaces(&h.id).iter().flat_map(|w| w.terminals.iter()).filter(|t| t.status == Status::Blocked).count()
+                self.listed_workspaces(&h.id).iter().flat_map(|w| w.terminals.iter()).filter(|t| t.status == Status::Blocked).count()
             })
             .sum()
     }
@@ -2224,7 +2303,7 @@ impl AppCore {
             // The document's spaces, each under its machine: a move never
             // crosses documents, so a space is placed among its machine's own.
             let doc = self.backend().layout(&h.id).filter(|l| l.loaded).map(|l| l.doc);
-            for w in self.backend().workspaces(&h.id) {
+            for w in self.listed_workspaces(&h.id) {
                 // A space on a machine the app also reaches as a host of its own is that host's: it is listed
                 // there, from its own core, and not a second time here (the old app's import makes a host of
                 // every machine the old core reached, while this core still places spaces on them).
@@ -2375,19 +2454,43 @@ impl AppCore {
                 let here = tab_keys.iter().position(|k| *k == all[at].tabs[tab_at].key).unwrap_or(0);
                 v.tab_prev = around(&tab_keys, here, -1);
                 v.tab_next = around(&tab_keys, here, 1);
-                let live: Vec<usize> = (0..all.len()).filter(|i| !all[*i].tabs.is_empty()).collect();
-                let space_keys: Vec<String> = live.iter().map(|i| all[*i].tabs[0].key.clone()).collect();
-                if let Some(here) = live.iter().position(|i| *i == at) {
-                    v.space_prev = around(&space_keys, here, -1);
-                    v.space_next = around(&space_keys, here, 1);
-                }
                 let s = &all[at];
                 v.machine = s.machine.clone();
                 v.space = s.id.clone();
                 v.tabs = s.tabs.clone();
             }
+            (v.space_prev, v.space_next) = self.space_neighbours(&key.host, key_text);
         }
         v
+    }
+
+    /// Where Space Next and Previous go from `key_text` among its host's rows, as the sidebar lists them
+    /// (`""` when nowhere), wrapping round: a space is one stop (its first terminal named), and each terminal
+    /// of a folder group (one no space holds) a stop of its own, as a click on its row opens it. The app walks
+    /// every host's rows; this is its walk for a terminal the sidebar does not show (a search hides it).
+    fn space_neighbours(&self, host: &str, key_text: &str) -> (String, String) {
+        let home = self.home(&HomeQuery { host: host.to_string(), ..Default::default() });
+        let stops: Vec<Vec<String>> = home
+            .hosts
+            .iter()
+            .flat_map(|h| &h.workspaces)
+            .filter(|w| !w.rows.is_empty())
+            .flat_map(|w| {
+                if w.space.is_empty() {
+                    w.rows.iter().map(|r| vec![r.key.clone()]).collect::<Vec<_>>()
+                } else {
+                    vec![w.rows.iter().map(|r| r.key.clone()).collect()]
+                }
+            })
+            .collect();
+        let n = stops.len() as isize;
+        match stops.iter().position(|keys| keys.iter().any(|k| k == key_text)) {
+            Some(at) if n > 1 => {
+                let first = |by: isize| stops[(at as isize + by).rem_euclid(n) as usize][0].clone();
+                (first(-1), first(1))
+            }
+            _ => (String::new(), String::new()),
+        }
     }
 
     fn terminal_base(&self, key_text: &str) -> TerminalView {
@@ -2530,7 +2633,7 @@ impl AppCore {
         let h = configs.iter().find(|h| h.id == id).cloned();
         let mut cards = vec![];
         if let Some(h) = &h {
-            for w in self.backend().workspaces(&h.id) {
+            for w in self.listed_workspaces(&h.id) {
                 for t in &w.terminals {
                     let row = self.row(h, &w.name, t, self.now);
                     let key = TerminalKey::new(h.id.clone(), t.id.clone());
@@ -2781,7 +2884,7 @@ impl AppCore {
             if !self.backend().state(&h.id).is_connected() {
                 continue;
             }
-            for w in self.backend().workspaces(&h.id) {
+            for w in self.listed_workspaces(&h.id) {
                 for t in w.terminals {
                     all.push((t.last_activity_ms, TerminalKey::new(&h.id, t.id.clone()).encode(), t.cols, t.rows));
                 }
@@ -2898,7 +3001,7 @@ impl AppCore {
     /// not read (or the host has none): the lists then show plain workspaces.
     pub fn spaces(&self, host: &str) -> Vec<SpaceView> {
         let Some(state) = self.backend().layout(host).filter(|l| l.loaded) else { return Vec::new() };
-        let workspaces = self.backend().workspaces(host);
+        let workspaces = self.listed_workspaces(host);
         let live: BTreeSet<&str> = workspaces.iter().flat_map(|w| w.terminals.iter().map(|t| t.id.as_str())).collect();
         // The status the host last reported per terminal: a tab whose live
         // terminal is blocked has an agent waiting for the person.
@@ -2999,7 +3102,7 @@ impl AppCore {
             let spaces = self.spaces(&h.id);
             if spaces.is_empty() {
                 let home = self.backend().server_info(&h.id).map(|s| s.home).unwrap_or_default();
-                for w in self.backend().workspaces(&h.id) {
+                for w in self.listed_workspaces(&h.id) {
                     let tabs: Vec<TabView> = w
                         .terminals
                         .iter()
@@ -3211,6 +3314,117 @@ mod tests {
             a.tick(ms);
         }
         a
+    }
+
+    /// Every row key the sidebar lists, host by host.
+    fn listed(a: &AppCore) -> Vec<String> {
+        a.home(&HomeQuery::default()).hosts.iter().flat_map(|h| &h.workspaces).flat_map(|w| &w.rows).map(|r| r.key.clone()).collect()
+    }
+
+    /// Ticks the demo on until the machine lists asked on the last tick have come back.
+    fn settle_machines(a: &mut AppCore, from: f64) -> f64 {
+        let mut t = from;
+        for _ in 0..4 {
+            t += 500.0;
+            a.tick(t);
+        }
+        t
+    }
+
+    // The owner's screenshot: this computer's core links to a server the app is also connected to, so the server's
+    // agent was listed twice, once under the server and once as a folder group of this computer. The demo has the
+    // same: MacBook Air's core lists `studio/1`, a copy of Studio's terminal 1.
+    // The owner's screenshot: Next Space went from a host's last space straight to the next host and skipped the shell
+    // listed under the grey folder group. A folder group's terminal is a stop of its own, in the sidebar's order.
+    #[test]
+    fn space_next_and_prev_stop_at_a_folder_groups_terminal() {
+        let mut a = demo_app();
+        settle_machines(&mut a, 8_000.0);
+        // MacBook Air: the space marketing-site (terminals 1 and 2), then the folder group notes (its shell, 3).
+        let air = a.terminal("demoair~1");
+        assert_eq!((air.space_prev.as_str(), air.space_next.as_str()), ("demoair~3", "demoair~3"));
+        let shell = a.terminal("demoair~3");
+        assert_eq!((shell.space_prev.as_str(), shell.space_next.as_str()), ("demoair~1", "demoair~1"));
+        assert_eq!(a.terminal("demoair~2").space_next, "demoair~3", "from any terminal of the space");
+        // Studio has no folder group: its two spaces, round and round.
+        let studio = a.terminal("demostudio~5");
+        assert_eq!((studio.space_prev.as_str(), studio.space_next.as_str()), ("demostudio~1", "demostudio~1"));
+    }
+
+    #[test]
+    fn a_copy_of_a_connected_hosts_terminal_is_listed_once_under_that_host() {
+        let mut a = demo_app();
+        settle_machines(&mut a, 8_000.0);
+        assert_eq!(a.mirror_hosts("demoair"), BTreeMap::from([("studio".to_string(), "demostudio".to_string())]));
+        assert_eq!(a.mirror_origin("demoair", "studio/1").as_deref(), Some("demostudio"));
+        assert_eq!(a.mirror_origin("demoair", "3"), None, "a terminal of its own");
+        let keys = listed(&a);
+        assert!(keys.contains(&"demostudio~1".to_string()), "under its own host: {keys:?}");
+        assert!(!keys.contains(&"demoair~studio/1".to_string()), "not again under MacBook Air: {keys:?}");
+        assert_eq!(keys.iter().filter(|k| k.ends_with("~1") || k.ends_with("~studio/1")).filter(|k| k.contains("studio")).count(), 1);
+        // The folder group that held only the copy goes; the shell's own group stays.
+        let air = a.home(&HomeQuery::default()).hosts.into_iter().find(|h| h.id == "demoair").expect("MacBook Air");
+        let groups: Vec<&str> = air.workspaces.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(groups, ["marketing-site", "notes"]);
+        // Nor anywhere else that lists terminals: the switcher, Go to..., the wake-ups.
+        assert!(!a.switcher("demoair").cards.iter().any(|c| c.key == "demoair~studio/1"));
+        assert!(!a.goto_spaces("").iter().flat_map(|s| &s.tabs).any(|t| t.key == "demoair~studio/1"));
+        assert!(a.subject("demoair~studio/1").is_none(), "its host tells about it, once");
+        assert!(a.subject("demostudio~1").is_some());
+    }
+
+    #[test]
+    fn the_copy_stays_reachable_while_its_own_host_is_not_connected() {
+        let mut a = demo_app();
+        let t = settle_machines(&mut a, 8_000.0);
+        assert!(!listed(&a).contains(&"demoair~studio/1".to_string()));
+        a.disconnect("demostudio");
+        a.tick(t + 500.0);
+        assert!(a.mirror_hosts("demoair").is_empty(), "Studio is not connected");
+        let keys = listed(&a);
+        assert!(keys.contains(&"demoair~studio/1".to_string()), "reachable through MacBook Air's core: {keys:?}");
+        assert!(!keys.iter().any(|k| k.starts_with("demostudio~")));
+    }
+
+    // A host that is connected but does not list the terminal (its list not come yet, a slow or partial one, or one it
+    // closed while the link still shows it): the copy is the only row of that terminal and stays.
+    #[test]
+    fn a_copy_stays_while_its_connected_host_does_not_list_that_terminal() {
+        let mut a = demo_app();
+        settle_machines(&mut a, 8_000.0);
+        assert!(!listed(&a).contains(&"demoair~studio/1".to_string()));
+        a.close_terminal("demostudio~1").unwrap();
+        assert!(!a.terminal_keys("demostudio").contains(&"demostudio~1".to_string()));
+        assert_eq!(a.mirror_hosts("demoair").len(), 1, "Studio is still connected");
+        let keys = listed(&a);
+        assert!(keys.contains(&"demoair~studio/1".to_string()), "listed nowhere else: {keys:?}");
+        assert!(a.subject("demoair~studio/1").is_some());
+    }
+
+    #[test]
+    fn a_copy_is_only_known_by_the_machines_id_and_other_terminals_are_never_hidden() {
+        let mut a = demo_app();
+        settle_machines(&mut a, 8_000.0);
+        // A core that does not send machine ids (or a list not come yet): nothing can be told apart, nothing is hidden.
+        for b in a.machine_books.values_mut() {
+            for m in &mut b.rows {
+                m.id.clear();
+            }
+        }
+        assert!(a.mirror_hosts("demoair").is_empty());
+        assert!(listed(&a).contains(&"demoair~studio/1".to_string()));
+        // A machine whose id is no connected host's (build-box), or a host's own id (Studio listing itself), hides nothing.
+        for b in a.machine_books.values_mut() {
+            for m in &mut b.rows {
+                m.id = format!("demo-{}", if m.name == "studio" { "demostudio" } else { m.name.as_str() });
+            }
+        }
+        assert!(a.mirror_hosts("demostudio").is_empty(), "Studio's own id is not another host");
+        assert_eq!(a.mirror_hosts("demoair").len(), 1);
+        let keys = listed(&a);
+        for k in ["demoair~1", "demoair~2", "demoair~3", "demostudio~1", "demostudio~6", "demostaging~1"] {
+            assert!(keys.contains(&k.to_string()), "{k} stays: {keys:?}");
+        }
     }
 
     #[test]

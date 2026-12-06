@@ -24,6 +24,10 @@ pub struct MachineRow {
     pub version: String,
     /// The hostname the other core calls itself.
     pub host: String,
+    /// The other core's permanent id (`""` before its first hello, or from a core that does not send it):
+    /// what tells the app that a terminal this core lists as `name/tN` is a copy of a host it also reaches
+    /// itself (the sidebar lists such a terminal once, under that host).
+    pub id: String,
     /// Stops running programs when the last login ends (the core's own check).
     pub stops_at_logout: bool,
 }
@@ -62,6 +66,7 @@ pub fn parse_list(json_text: &str) -> Result<Vec<MachineRow>, String> {
                 state,
                 version: s(m, "version"),
                 host: s(m, "host"),
+                id: s(m, "id"),
                 stops_at_logout: m.get("keeps_running_after_logout").and_then(Value::as_bool) == Some(false),
             }
         })
@@ -146,6 +151,7 @@ mod tests {
         assert!(rows[1].via && rows[1].temporary && rows[1].stops_at_logout);
         assert_eq!(rows[1].detail, "Unreachable: timed out");
         assert!(rows[2].detail.starts_with("Needs a login"));
+        assert_eq!((rows[0].id.as_str(), rows[1].id.as_str(), rows[2].id.as_str()), ("c1", "c2", ""));
     }
 
     #[test]

@@ -19,6 +19,15 @@ fn demo() -> AppCore {
     app
 }
 
+/// The demo once the machine lists asked at the start have come back: MacBook Air's copy of Studio's terminal
+/// (`studio/1`, its core's link to the machine `studio`) is then known as one and listed under Studio only.
+fn demo_settled() -> AppCore {
+    let mut app = demo();
+    app.tick(T0 + 1_500.0);
+    app.tick(T0 + 2_000.0);
+    app
+}
+
 /// A manual pairing as the form makes it, pinned to the mock cores' certificate.
 fn manual(address: &str, token: &str) -> pairing::PairingInfo {
     pairing::validate(&ManualForm {
@@ -52,7 +61,7 @@ fn a_fresh_install_asks_to_pair() {
 
 #[test]
 fn demo_mode_shows_three_hosts_grouped_by_workspace() {
-    let app = demo();
+    let app = demo_settled();
     let home = app.home(&HomeQuery::default());
     assert_eq!(home.empty, "");
     let names: Vec<_> = home.hosts.iter().map(|h| h.name.as_str()).collect();
@@ -76,9 +85,12 @@ fn demo_mode_shows_three_hosts_grouped_by_workspace() {
     assert_eq!(rows[3].app, AppKind::Neovim);
     assert_eq!(rows[3].ago, "15m");
     assert_eq!(studio.workspaces[0].status, Status::Blocked, "a section shows its most urgent status");
-    // Ten sessions, a worktree's shell and the agent zoo on staging-1 (one agent of every program 0.1.27's table lists).
-    assert_eq!(home.total, 33);
-    assert_eq!(home.shown, 33);
+    // MacBook Air's own shell in a folder group (no space holds it); its copy of Studio's agent is not listed again.
+    let air: Vec<_> = home.hosts[1].workspaces.iter().map(|w| (w.name.as_str(), w.space.as_str())).collect();
+    assert_eq!(air, [("marketing-site", "marketing-site"), ("notes", "")]);
+    // Eleven sessions, a worktree's shell and the agent zoo on staging-1 (one agent of every program 0.1.27's table lists).
+    assert_eq!(home.total, 34);
+    assert_eq!(home.shown, 34);
 }
 
 #[test]
@@ -99,7 +111,7 @@ fn the_demo_has_an_agent_of_every_program_and_each_shows_its_own_logo() {
 
 #[test]
 fn search_filter_collapse_and_host_choice() {
-    let app = demo();
+    let app = demo_settled();
     let q = |query: &str, statuses: &[&str], host: &str| HomeQuery {
         query: query.into(),
         statuses: statuses.iter().map(|s| s.to_string()).collect(),
@@ -111,7 +123,7 @@ fn search_filter_collapse_and_host_choice() {
     assert_eq!(titles(&app, &q("", &["blocked"], "")), ["Codex"]);
     let done = titles(&app, &q("", &["done"], ""));
     assert_eq!(done, ["Claude Code", "Claude Code"], "{done:?}");
-    assert_eq!(titles(&app, &q("", &[], "demoair")), ["Gemini", "Shell"]);
+    assert_eq!(titles(&app, &q("", &[], "demoair")), ["Gemini", "Shell", "Shell"]);
     let none = app.home(&q("no such thing", &[], ""));
     assert_eq!(none.empty, "no-match");
     assert!(none.hosts.is_empty());
@@ -391,7 +403,8 @@ fn terminals_type_rename_close_and_create() {
     let new_key = app.created().to_string();
     assert!(!new_key.is_empty(), "the create answered no key");
     assert!(app.terminal(&new_key).exists);
-    assert_eq!(app.terminal_keys("demoair").len(), 3);
+    // Its two, the folder group's shell, the copy its core lists of Studio's agent (`studio/1`), and the new one.
+    assert_eq!(app.terminal_keys("demoair").len(), 5);
     app.close_terminal(&new_key).unwrap();
     assert!(!app.terminal(&new_key).exists);
     assert!(app.close_terminal(&new_key).is_err());

@@ -63,6 +63,8 @@ const icons = {
   // Machines.
   'host-desktop': rect(2, 3.5, 20, 13, 2) + hole(4, 5.5, 16, 9, 1) + rect(10, 16.5, 4, 3) + rect(7, 19, 10, 2, 1),
   'host-laptop': rect(4, 4.5, 16, 11, 2) + hole(6, 6.5, 12, 7, 1) + rect(1.5, 16.5, 21, 2.5, 1.2),
+  // A folder group's glyph in the desktop sidebar: a folder's outline, its tab solid.
+  folder: rect(2.5, 4.5, 8, 4.5, 1.5) + rect(2.5, 7, 19, 13, 2.2) + hole(4.4, 8.9, 15.2, 9.2, 1),
   'host-server': rect(3, 3, 18, 7.5, 2) + hole(4.8, 4.8, 14.4, 3.9, 1) + rect(3, 13.5, 18, 7.5, 2) + hole(4.8, 15.3, 14.4, 3.9, 1) + circle(16.5, 6.75, 1.1) + circle(16.5, 17.25, 1.1),
   offline: ring(12, 12, 9.5, 2) + stroke([[6, 6], [18, 18]], 2),
   // The desktop sidebar: its toggle (a window with a left column) and the agents panel's history.

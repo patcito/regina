@@ -14,6 +14,7 @@ icons
   icon.host-desktop = icon(sf "desktopcomputer", svg "icons/host-desktop.svg")
   icon.host-laptop = icon(sf "laptopcomputer", svg "icons/host-laptop.svg")
   icon.host-server = icon(sf "server.rack", svg "icons/host-server.svg")
+  icon.folder = icon(sf "folder", svg "icons/folder.svg")
   icon.offline = icon(sf "wifi.slash", svg "icons/offline.svg")
   icon.sidebar = icon(sf "sidebar.left", svg "icons/sidebar.svg")
   icon.history = icon(sf "clock", svg "icons/history.svg")

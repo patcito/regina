@@ -221,7 +221,7 @@ mod tests {
         settle(&mut app, T0 + 1_000.0);
         let shown = section_icon(&app, "demostudio", "storefront");
         assert!(!shown.is_empty());
-        let place = app.icon_book.keys().find(|k| k.2.ends_with("/code/storefront")).cloned().expect("asked");
+        let place = app.icon_book.keys().find(|k| k.0 == "demostudio" && k.2.ends_with("/code/storefront")).cloned().expect("asked");
         app.icon_calls.insert(("demostudio".into(), 77), place.clone());
         assert!(app.icon_answer("demostudio", 77, &Err("needs_update: the machine's rgn is older".into())));
         assert_eq!(section_icon(&app, "demostudio", "storefront"), shown, "an old machine or a lost line keeps it");
