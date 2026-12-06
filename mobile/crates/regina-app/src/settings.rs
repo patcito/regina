@@ -3,6 +3,10 @@
 //! view's persisted state (Exact `persist`, UserDefaults on iOS); the screens
 //! hand the ones the data side needs to it as arguments.
 
+mod bounds;
+
+use bounds::clamp_scrollback;
+pub use bounds::SCROLLBACK;
 use serde::Serialize;
 
 /// The terminal's settings, as the terminal canvas takes them.
@@ -32,7 +36,6 @@ pub fn plausible_family(name: &str) -> bool {
 pub const CURSOR_SHAPES: &[&str] = &["block", "bar", "underline"];
 pub const FONT_SIZE: (f64, f64) = (8.0, 28.0);
 pub const LINE_HEIGHT: (f64, f64) = (1.0, 1.6);
-pub const SCROLLBACK: (u32, u32) = (500, 100_000);
 
 impl Default for TerminalSettings {
     fn default() -> Self {
@@ -72,7 +75,7 @@ impl TerminalSettings {
         } else {
             d.line_height
         };
-        self.scrollback_lines = self.scrollback_lines.clamp(SCROLLBACK.0, SCROLLBACK.1);
+        self.scrollback_lines = clamp_scrollback(self.scrollback_lines);
         self.theme = crate::themes::by_id(&self.theme).id.to_string();
         self
     }

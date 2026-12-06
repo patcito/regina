@@ -5,6 +5,11 @@
 //! Streaming: an escape sequence cut by a read is held until it completes,
 //! unless it grows past a bound (then it is passed on as plain bytes).
 
+#[path = "scan/step.rs"]
+mod step;
+
+use step::{Escape, HOLD_CSI, escape_byte, hold_string, string_ends};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
     /// Bytes for the emulator and the viewers.
@@ -24,10 +29,6 @@ enum State {
     Str(u8),
     StrEsc(u8),
 }
-
-/// Longest sequence held back while it may still be one we care about.
-const HOLD_CSI: usize = 256;
-const HOLD_STR: usize = 16 * 1024;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
@@ -158,20 +159,18 @@ impl Scanner {
                     }
                 }
                 State::Esc => {
+                    let action = escape_byte(self.seq.len(), b);
                     self.seq.push(b);
-                    match b {
-                        b'[' => self.state = State::Csi,
-                        b']' | b'P' | b'_' | b'^' | b'X' => self.state = State::Str(b),
-                        0x1b => {
-                            // ESC ESC: the first one stands alone.
-                            push_plain(&mut out, &self.seq[..1]);
-                            self.seq.drain(..1);
+                    match action {
+                        Escape::Csi => self.state = State::Csi,
+                        Escape::String => self.state = State::Str(b),
+                        Escape::Restart => {
+                            let prefix = self.seq.len() - 1;
+                            push_plain(&mut out, &self.seq[..prefix]);
+                            self.seq.drain(..prefix);
                         }
-                        // Intermediates: keep collecting, but never more than a
-                        // CSI may hold (a lone ESC followed by endless spaces
-                        // would otherwise grow without bound and hold output back).
-                        0x20..=0x2f if self.seq.len() <= HOLD_CSI => {}
-                        _ => {
+                        Escape::Hold => {}
+                        Escape::Flush => {
                             push_plain(&mut out, &self.seq);
                             self.seq.clear();
                             self.state = State::Ground;
@@ -203,7 +202,7 @@ impl Scanner {
                 }
                 State::Str(k) | State::StrEsc(k) => {
                     let esc_before = matches!(self.state, State::StrEsc(_));
-                    let end = (k == b']' && b == 0x07) || (esc_before && b == b'\\');
+                    let end = string_ends(k, esc_before, b);
                     if self.passing {
                         // Streaming a long string: find its end.
                         if end {
@@ -238,8 +237,7 @@ impl Scanner {
                         // that its answer cannot change (it was yes, or the string would stream
                         // already), so a long held body costs nothing more per byte.
                         let maybe = body_end - 2 > INTEREST_PREFIX || str_interest(k, &self.seq[2..body_end], self.agent_signals).0;
-                        let limit = if k == b'_' { 64 * 1024 } else { HOLD_STR };
-                        if !maybe || self.seq.len() > limit {
+                        if !hold_string(k, self.seq.len(), maybe) {
                             push_plain(&mut out, &std::mem::take(&mut self.seq));
                             self.passing = true;
                         }
@@ -298,6 +296,48 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_restarts_after_an_intermediate() {
+        let bytes = b"\x1b \x1b[5n";
+        for split in 0..=bytes.len() {
+            let mut s = Scanner::default();
+            let mut seen = Seen::default();
+            let mut pieces = s.feed(&bytes[..split], &mut seen);
+            pieces.extend(s.feed(&bytes[split..], &mut seen));
+            assert_eq!(pieces, [Piece::Plain(b"\x1b ".to_vec()), Piece::Query(b"\x1b[5n".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn only_a_bare_esc_introduces_a_control_string() {
+        let bytes = b"\x1b ]9;plain\x07";
+        let mut s = Scanner::default();
+        assert_eq!(s.feed(bytes, &mut Seen::default()), [Piece::Plain(bytes.to_vec())]);
+        assert!(s.agent.is_empty());
+        // `[` or `]` after an intermediate is a final byte: it neither opens a CSI
+        // (`ESC SP [$p` would read as a DECRQM query) nor a string that would
+        // swallow the query after it.
+        let cases: [(&[u8], &[Piece]); 2] = [
+            (b"\x1b [$p", &[Piece::Plain(b"\x1b [$p".to_vec())]),
+            (b"\x1b ]\x1b[5n", &[Piece::Plain(b"\x1b ]".to_vec()), Piece::Query(b"\x1b[5n".to_vec())]),
+        ];
+        for (bytes, want) in cases {
+            for split in 0..=bytes.len() {
+                let mut s = Scanner::default();
+                let mut seen = Seen::default();
+                // Plain bytes from separate reads are separate pieces; join them.
+                let mut pieces = Vec::new();
+                for piece in s.feed(&bytes[..split], &mut seen).into_iter().chain(s.feed(&bytes[split..], &mut seen)) {
+                    match (pieces.last_mut(), piece) {
+                        (Some(Piece::Plain(p)), Piece::Plain(q)) => p.extend_from_slice(&q),
+                        (_, piece) => pieces.push(piece),
+                    }
+                }
+                assert_eq!(pieces, want, "split at {split}");
+            }
+        }
+    }
 
     fn run(chunks: &[&[u8]]) -> (Vec<Piece>, Seen, Vec<Vec<u8>>) {
         let mut s = Scanner::default();

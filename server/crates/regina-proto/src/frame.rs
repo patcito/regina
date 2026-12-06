@@ -1,8 +1,16 @@
 //! Framed mode (COMPAT W1, W2): `[channel u32][kind u8][len u32][payload]`,
 //! little-endian, payload at most 16 MiB.
 
-pub const HEADER: usize = 9;
-pub const MAX_PAYLOAD: usize = 16 << 20;
+#[path = "frame/bounds.rs"]
+mod bounds;
+
+#[path = "../../../../shared/frame_header.rs"]
+mod wire_header;
+
+use bounds::field_end;
+pub use bounds::history_rows_per_chunk;
+use wire_header::{encode_header, header_fields, payload_end};
+pub use wire_header::{HEADER, MAX_PAYLOAD};
 /// Output credit every stream starts with (W11).
 pub const WINDOW: u32 = 256 * 1024;
 
@@ -29,9 +37,7 @@ pub const PTY_ICANON: u8 = 2;
 /// Appends one frame to `out`.
 pub fn encode_into(out: &mut Vec<u8>, channel: u32, kind: u8, payload: &[u8]) {
     out.reserve(HEADER + payload.len());
-    out.extend_from_slice(&channel.to_le_bytes());
-    out.push(kind);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header(channel, kind, payload.len()));
     out.extend_from_slice(payload);
 }
 
@@ -43,11 +49,7 @@ pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
 
 /// Just the 9-byte header (for writers that send the payload separately).
 pub fn header(channel: u32, kind: u8, len: usize) -> [u8; HEADER] {
-    let mut h = [0u8; HEADER];
-    h[0..4].copy_from_slice(&channel.to_le_bytes());
-    h[4] = kind;
-    h[5..9].copy_from_slice(&(len as u32).to_le_bytes());
-    h
+    encode_header(channel, kind, len as u32)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +80,7 @@ impl Decoder {
         if self.at > 0 && self.at == self.buf.len() {
             self.buf.clear();
             self.at = 0;
-        } else if self.at > 64 * 1024 && self.at * 2 > self.buf.len() {
+        } else if self.at > 64 * 1024 && self.at > self.buf.len() / 2 {
             self.buf.drain(..self.at);
             self.at = 0;
         }
@@ -96,31 +98,30 @@ impl Decoder {
         if b.len() < HEADER {
             return Ok(None);
         }
-        let len = u32::from_le_bytes([b[5], b[6], b[7], b[8]]) as usize;
+        let (channel, kind, len) = header_fields(b[..HEADER].try_into().expect("header length checked"));
+        let len = len as usize;
         if len > MAX_PAYLOAD {
             return Err(TooBig(len));
         }
-        if b.len() < HEADER + len {
-            return Ok(None);
-        }
+        let Some(end) = payload_end(b.len(), len) else { return Ok(None) };
         let frame = Frame {
-            channel: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            kind: b[4],
-            payload: b[HEADER..HEADER + len].to_vec(),
+            channel,
+            kind,
+            payload: b[HEADER..end].to_vec(),
         };
-        self.at += HEADER + len;
+        self.at += end;
         Ok(Some(frame))
     }
 }
 
 pub fn u16_at(p: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(p.get(at..at.checked_add(2)?)?.try_into().ok()?))
+    Some(u16::from_le_bytes(p.get(at..field_end(p.len(), at, 2)?)?.try_into().ok()?))
 }
 pub fn u32_at(p: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(p.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    Some(u32::from_le_bytes(p.get(at..field_end(p.len(), at, 4)?)?.try_into().ok()?))
 }
 pub fn u64_at(p: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(p.get(at..at.checked_add(8)?)?.try_into().ok()?))
+    Some(u64::from_le_bytes(p.get(at..field_end(p.len(), at, 8)?)?.try_into().ok()?))
 }
 
 /// RESIZE payload: cols, rows.
@@ -187,14 +188,23 @@ pub fn parse_input_seq(p: &[u8]) -> Option<(u64, &[u8])> {
     Some((u64_at(p, 0)?, &p[8..]))
 }
 
-/// History rows per HISTORY chunk for a grid width (W10).
-pub fn history_rows_per_chunk(cols: u16) -> u32 {
-    (32768 / u32::from(cols.max(1))).clamp(16, 4096)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_end_matches_wide_arithmetic() {
+        let values = [0, 1, 2, 4, 8, usize::MAX / 2, usize::MAX - 8, usize::MAX - 1, usize::MAX];
+        for available in values {
+            for offset in values {
+                for width in values {
+                    let end = offset as u128 + width as u128;
+                    let expected = (end <= available as u128).then_some(end as usize);
+                    assert_eq!(field_end(available, offset, width), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn layout_matches_the_golden_pong() {
