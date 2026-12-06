@@ -1129,6 +1129,112 @@ test "Tab and Shift+Tab go to the terminal, from its field and from a sidebar ro
   clock data
   expect text "line-demoair~2-2" == "~/code/marketing ❯ abc"
 
+// Each space reopens on the tab it showed last; a tab closed since then gives way to the newest one left.
+test "a space remembers its last tab when you switch away and back"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  type "terminal-input" key "Control+Tab"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~2"
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+  tap "tab-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~2"
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~2"
+  // The remembered tab is closed: the space opens on the newest of its tabs left.
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+Shift+W"
+  clock settle
+  clock +1000
+  clock data
+  expect tree missing "tab-demostudio~2"
+  expect state termKey == "demostudio~3"
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~3"
+
+test "the last tab of a space is kept with the app's state"
+  size 1100x720
+  stored demoMode true
+  stored recentTerms ["demostudio~4", "demoair~99"]
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~4"
+  // A remembered terminal that no longer exists is skipped: the space opens on its first tab.
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+
+// Pat's recording: a click on a space with four tabs, Ctrl+Tab twice to the third, type and Enter: the app
+// jumped back to the first tab. The click left the keyboard on the space row, and Enter followed its link,
+// which always named the space's first tab. The row now names the tab the space showed last.
+test "Enter on a space row after Ctrl+Tab keeps the tab Ctrl+Tab chose"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+Tab"
+  clock settle
+  type "terminal-input" key "Control+Tab"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~3"
+  type "space-demostudio~storefront" key "Enter"
+  clock settle
+  clock data
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~3"
+
 // Spaces and tabs: the host's regina-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"

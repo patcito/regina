@@ -659,6 +659,9 @@ fn numArg(a: string): number = match parseNumber(a) { case some(n) => n, case no
 fn keyAt(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
 fn afterOf(xs: string[], k: string): string = xs.length < 2 or not xs.includes(k) ? "" : keyAt(xs, xs.indexOf(k) > 0 ? xs.indexOf(k) - 1 : 1)
 fn firstKey(rows: Row[]): string = match rows.at(0) { case some(r) => r.key, case none => "" }
+// The terminal a space opens on: of its terminals `keys`, the one shown last (`recent`, newest first), else its first.
+// A tab closed since then is no longer among `keys`, so the space opens on its first tab again.
+fn spaceOpenKey(recent: string[], keys: string[]): string = match recent.filter(k => keys.includes(k)).at(0) { case some(k) => k, case none => nth(keys, 0) }
 fn nth(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn keyAtId(rs: Short[], id: string): string = match rs.at(0) { case some(r) => keyAt(r.keys, r.ids.indexOf(id)), case none => "" }
@@ -706,6 +709,8 @@ component Regina
   state echoPrediction = true persist
   state predictionUnderline = false persist
   state accessoryKeys: string[] = ["esc", "tab", "ctrl", "left", "up", "down", "right"] persist
+  // The terminals shown, newest first (at most 200): a space opens on the tab it showed last (spaceOpenKey).
+  state recentTerms: string[] = [] persist
   state ctrlSticky = true persist
   state optionAsAlt = true persist
   state keyHaptics = true persist
@@ -1667,9 +1672,9 @@ component Regina
           case none
             toast = `No tab ${arg}`
     else if name == "space.next" and term.spaceNext != ""
-      showKey(term.spaceNext)
+      showSpaceOf(term.spaceNext)
     else if name == "space.prev" and term.spacePrev != ""
-      showKey(term.spacePrev)
+      showSpaceOf(term.spacePrev)
     else if name == "space.select"
       let wasOpen = switcherOpen
       let list = home.hosts.map(h => h.sections).flat()
@@ -1680,7 +1685,7 @@ component Regina
           switcherOpen = false
           switcherQuery = ""
           switcherSel = 0
-          showKey(firstKey(sec.rows))
+          showKey(spaceOpenKey(recentTerms, sec.rows.map(r => r.key)))
           focusTick = focusTick + 1
         case none
           toast = `No space ${arg}`
@@ -2213,6 +2218,15 @@ component Regina
     if previewKey == "" and hoverKey == key
       previewX = max(8, e.clientX - 40)
   // A tab put away comes back when it is shown (its agent needing the person is the core's: it reports the tab as not settled).
+  // Each terminal shown goes to the front of recentTerms, so switching back to its space reopens it.
+  task rememberShown when termKey != "" and nth(recentTerms, 0) != termKey key=termKey
+    after(1, rememberShownNow)
+  action rememberShownNow
+    if termKey != "" and nth(recentTerms, 0) != termKey
+      recentTerms = [termKey].concat(recentTerms.filter(k => k != termKey)).slice(0, 200)
+  // The terminal a space opens on, for a key of any of its terminals (space.next and space.prev name its first).
+  action showSpaceOf(key: string)
+    showKey(nth(home.hosts.map(h => h.sections).flat().filter(sec => sec.rows.map(r => r.key).includes(key)).map(sec => spaceOpenKey(recentTerms, sec.rows.map(r => r.key))).concat([key]), 0))
   task unsettleShown when desktop and activeTabId != "" and settledTabs.includes(activeTabId) key=activeTabId
     after(1, unsettleShownNow)
   action unsettleShownNow
@@ -3047,7 +3061,7 @@ component Regina
                           if s.space != ""
                             row align-items="center" gap=2 height=30 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? "-exact-tertiary-fill" : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
                               if s.rows.length > 0
-                                link id="row" href=path("terminal", nth(s.rows.map(r => r.key), 0)) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
+                                link id="row" href=path("terminal", spaceOpenKey(recentTerms, s.rows.map(r => r.key))) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
                                   // A worktree under its repo's main checkout (0.1.27's ├─ └─).
                                   if s.tree != ""
                                     text s.tree font-size=12 color="-exact-tertiary-label" flex-shrink=0 margin-right=-4 aria-hidden=true testId=`section-tree-${s.key}`
