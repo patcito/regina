@@ -28,9 +28,15 @@
 //!   never predicts.
 //! - The remote PTY reports canonical no-echo (`ICANON` on, `ECHO` off), or
 //!   the sample is unknown or was invalidated (`PTY_STATE` 0/0 after a lost line).
-//! - Alternate screen, mouse tracking, Kitty keyboard mode, a hidden cursor
-//!   (TUIs such as Claude Code's input box draw their own), scrollback view,
-//!   IME composition, a resize, or the line would reach the last column.
+//! - Scrollback view, IME composition, a synchronized redraw in progress, a
+//!   resize, or the line would reach the last column.
+//! - Alternate screen, mouse tracking, Kitty keyboard mode or a hidden cursor
+//!   (full-screen programs such as Claude Code and Codex, which draw their own
+//!   input line): the line editor's echo model does not apply. Their input is
+//!   predicted from the finished screen instead (`Tui`): printable characters
+//!   and Backspace at the caret, with blanks to its right, in raw mode only,
+//!   under the same epoch proof, ACK watermark and timeouts, and rolled back as
+//!   soon as a finished frame shows anything else on that row.
 //! - The epoch is not proven. Enter, Tab, Escape, unmodelled keys, pastes, a
 //!   mismatch, a mode change, or remote output arriving while nothing was
 //!   predicted start a new epoch. Keys of an unproven epoch are tracked but
@@ -126,6 +132,9 @@ pub struct PredictContext {
     pub marked: bool,
     pub cursor_visible: bool,
     pub at_ground: bool,
+    /// The program holds the screen (synchronized output, mode 2026): its
+    /// cells and cursor may be half way through a redraw.
+    pub held: bool,
     /// The cursor's cell in the active screen.
     pub cursor: (u16, u16),
     pub cols: u16,
@@ -140,6 +149,18 @@ impl PredictContext {
             && !self.scrolled
             && !self.marked
             && self.cursor_visible
+            && !self.held
+    }
+
+    /// A full-screen program owns the terminal (alternate screen, mouse
+    /// tracking, Kitty keyboard mode or a hidden cursor) and the screen is a
+    /// finished frame: its input line is predicted by the screen model
+    /// ([`Tui`]), not by the line editor's echo.
+    fn tui(&self) -> bool {
+        (self.alt_screen || self.mouse_tracking || self.kitty_keyboard_flags != 0 || !self.cursor_visible)
+            && !self.scrolled
+            && !self.marked
+            && !self.held
     }
 }
 
@@ -527,6 +548,106 @@ impl Run {
     }
 }
 
+/// The input line of a full-screen program (Claude Code, Codex, an editor in
+/// insert mode), predicted from the screen rather than from the bytes of its
+/// echo: these programs redraw their input with absolute cursor moves, inside
+/// synchronized output, around a caret of their own, so no byte model of a
+/// line editor follows them. What every one of them does with a typed letter
+/// at the end of its input is the same on the finished screen: the letter
+/// appears at the caret and the caret moves one cell right (Backspace: the
+/// last letter goes and the caret moves back).
+///
+/// A run is only that: printable characters and Backspace appended at the
+/// caret, on one row, with nothing but blanks to the right of the caret (a
+/// placeholder or any other text there, and the first key is not predicted),
+/// never into the last blank cell before that text or the last column. Each
+/// finished frame (at ground, outside synchronized output) is checked:
+/// the cells left of the run must be unchanged, and the run's cells must read
+/// as one of the predicted states, or the whole run is rolled back. A state
+/// counts as echoed only with the cursor (the program's, also when hidden:
+/// Claude Code keeps it at its caret) right after its text. Anything else
+/// typed (Enter, Tab, Escape, arrows, control keys, a paste) ends the run, so
+/// a key that is a command to the program (vim's normal mode, a menu) is never
+/// shown: the epoch must be proven again by an echo first.
+#[derive(Debug)]
+struct Tui {
+    row: u16,
+    cols: u16,
+    /// The caret's column when the run began: the run's text starts here.
+    start: u16,
+    /// The row left of `start` when the run began (`UNREADABLE` for a cell that cannot be read).
+    prefix: Vec<char>,
+    /// The run's text may reach up to (not including) this column: the blanks right of the
+    /// caret when the run began, less one cell for the caret, never the last column.
+    limit: u16,
+    /// The terminal cursor is hidden: the program draws its own caret.
+    own_caret: bool,
+    ops: VecDeque<Pending>,
+    /// `texts[k]`: the run's text after the first `k` ops (`texts[0]`: as the screen shows it).
+    texts: Vec<Vec<char>>,
+    /// The first `matched` ops are on the authoritative screen.
+    matched: usize,
+}
+
+impl Tui {
+    /// A run at the caret, when the rest of its row is blank.
+    fn start(ctx: &PredictContext, cell_at: &impl Fn(u16, u16) -> Option<char>) -> Option<Tui> {
+        let (col, row) = ctx.cursor;
+        if row >= ctx.rows || col >= ctx.cols {
+            return None;
+        }
+        let blank_end = (col..ctx.cols).find(|&c| cell_at(c, row) != Some(' ')).unwrap_or(ctx.cols);
+        let limit = blank_end.min(ctx.cols).saturating_sub(1);
+        if limit <= col {
+            return None;
+        }
+        let prefix = (0..col).map(|c| cell_at(c, row).unwrap_or(UNREADABLE)).collect();
+        Some(Tui {
+            row,
+            cols: ctx.cols,
+            start: col,
+            prefix,
+            limit,
+            own_caret: !ctx.cursor_visible,
+            ops: VecDeque::new(),
+            texts: vec![Vec::new()],
+            matched: 0,
+        })
+    }
+
+    fn last(&self) -> &Vec<char> {
+        self.texts.last().expect("base text")
+    }
+
+    /// What the finished screen shows of the run: `Err` when it is none of the predicted
+    /// states (or the row left of the run changed), `Ok(Some(k))` when it shows state `k`
+    /// with the cursor after it, `Ok(None)` when its text is a predicted state's but the
+    /// cursor is elsewhere (a frame the program has not finished positioning).
+    fn reads(&self, ctx: &PredictContext, cell_at: &impl Fn(u16, u16) -> Option<char>) -> Result<Option<usize>, ()> {
+        if ctx.cols != self.cols || self.row >= ctx.rows {
+            return Err(());
+        }
+        let row = self.row;
+        if (0..self.start).any(|c| cell_at(c, row).unwrap_or(UNREADABLE) != self.prefix[c as usize]) {
+            return Err(());
+        }
+        let mut live = Vec::with_capacity((self.limit + 1 - self.start) as usize);
+        // One cell past `limit`: the caret's when the text reaches it, blank otherwise.
+        for c in self.start..=self.limit.min(self.cols - 1) {
+            live.push(cell_at(c, row).ok_or(())?);
+        }
+        while live.last() == Some(&' ') {
+            live.pop();
+        }
+        let trimmed = |t: &[char]| t.iter().rposition(|&c| c != ' ').map_or(0, |i| i + 1);
+        let states: Vec<usize> = (self.matched..self.texts.len()).filter(|&k| self.texts[k][..trimmed(&self.texts[k])] == live[..]).collect();
+        if states.is_empty() {
+            return Err(());
+        }
+        Ok(states.into_iter().rev().find(|&k| ctx.cursor == (self.start + self.texts[k].len() as u16, row)))
+    }
+}
+
 /// A cell to draw over the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PredictedCell {
@@ -544,6 +665,11 @@ pub struct Overlay {
     pub cursor: (u16, u16),
     /// A predicted Enter on the last row: draw the screen scrolled up by one row.
     pub scroll: bool,
+    /// The program hides the terminal's cursor and draws a caret of its own (Claude
+    /// Code's inverse cell): draw the predicted caret as such a cell at `cursor`, even
+    /// though the terminal's cursor is hidden. The program's caret where the text was
+    /// is among `cells`, as a blank.
+    pub caret: bool,
 }
 
 #[derive(Debug)]
@@ -564,6 +690,8 @@ pub struct Predictor {
     /// The latest echo latencies (key sent to its echo matched), newest last.
     echo_rtt: VecDeque<Duration>,
     run: Option<Run>,
+    /// A full-screen program's input line, predicted from the screen (never with `run`).
+    tui: Option<Tui>,
     /// Earliest matching visible key in this epoch, awaiting its ACK.
     proof_seq: Option<u64>,
     /// Prompts where a typed line was echoed, with the mode they were proven in.
@@ -630,6 +758,7 @@ impl Predictor {
             trust_only: false,
             echo_rtt: VecDeque::new(),
             run: None,
+            tui: None,
             proof_seq: None,
             trusted: Vec::new(),
             history: Vec::new(),
@@ -672,7 +801,9 @@ impl Predictor {
 
     /// Something is drawn early right now (given a context that allows it).
     pub fn is_showing(&self) -> bool {
-        self.confirmed && self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.settled())
+        self.confirmed
+            && (self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.settled())
+                || self.tui.as_ref().is_some_and(|t| t.matched < t.ops.len()))
     }
 
     /// Drops every prediction and starts a new, unproven epoch. Everything sent so
@@ -694,6 +825,7 @@ impl Predictor {
             self.after_close();
         }
         self.run = None;
+        self.tui = None;
         self.confirmed = false;
         self.trust_only = false;
         self.proof_seq = None;
@@ -877,6 +1009,9 @@ impl Predictor {
             return;
         }
         self.sent_seq = seq;
+        if self.tui_input(seq, bytes, ctx, now, &cell_at) {
+            return;
+        }
         let Some(op) = classify(bytes, self.mode) else {
             // Enter, Tab, Escape, history, control keys, pastes: the remote may change mode now.
             if self.closing {
@@ -1148,6 +1283,103 @@ impl Predictor {
         run.lines.push(Line { text, point });
     }
 
+    /// A key typed into a full-screen program ([`Tui`]): a printable character or
+    /// Backspace, appended at the caret. `false`: not this model's (the caller's rules
+    /// then end any run and the epoch).
+    fn tui_input(&mut self, seq: u64, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: &impl Fn(u16, u16) -> Option<char>) -> bool {
+        if self.closing || self.run.is_some() || self.mode != EchoMode::Application || ctx.allows() || !ctx.tui() || !ctx.at_ground {
+            return false;
+        }
+        let backspace = match bytes {
+            [b' '..=b'~'] => false,
+            [0x7f] => true,
+            _ => return false,
+        };
+        if self.tui.as_ref().is_some_and(|t| t.row != ctx.cursor.1 || t.cols != ctx.cols) {
+            return false;
+        }
+        if self.tui.is_none() {
+            // A run needs a positive ACK on this attachment and nothing untracked in flight,
+            // and starts at a caret with blanks to its right: Backspace never starts one.
+            if backspace || self.ack_seq == 0 || self.ack_seq < self.untracked_through {
+                return false;
+            }
+            let Some(t) = Tui::start(ctx, cell_at) else { return false };
+            self.tui = Some(t);
+        }
+        let t = self.tui.as_mut().expect("tui run");
+        let mut next = t.last().clone();
+        if backspace {
+            if next.pop().is_none() {
+                // Text left of the run's start: not the run's to erase.
+                return false;
+            }
+        } else {
+            next.push(bytes[0] as char);
+        }
+        if t.start as usize + next.len() > t.limit as usize || t.ops.len() >= MAX_OPS {
+            // The program wraps or scrolls its input from here.
+            return false;
+        }
+        t.ops.push_back(Pending { seq, op: if backspace { Op::Backspace } else { Op::Char(bytes[0] as char) }, sent_at: now, acked_at: None });
+        t.texts.push(next);
+        // As at a prompt: typed text (it may be a password the program masks), not history.
+        self.line_typed = true;
+        self.lose_history_track();
+        true
+    }
+
+    /// A finished frame of a full-screen program, checked against the run: the
+    /// predicted states it shows are confirmed, anything else rolls the run back.
+    /// Unrelated output (a spinner, a transcript above) never ends it.
+    fn tui_output(&mut self, ctx: &PredictContext, now: Instant, cell_at: &impl Fn(u16, u16) -> Option<char>) -> bool {
+        let showing = self.is_showing();
+        if !ctx.at_ground || ctx.held {
+            // Half a frame: judged when it is finished. Nothing is drawn meanwhile.
+            return false;
+        }
+        let read = match self.tui.as_ref() {
+            Some(t) if ctx.tui() && !ctx.allows() && self.mode == EchoMode::Application => t.reads(ctx, cell_at),
+            _ => Err(()),
+        };
+        let k = match read {
+            Ok(Some(k)) => k,
+            Ok(None) => return false,
+            Err(()) => {
+                self.invalidate();
+                return showing;
+            }
+        };
+        let t = self.tui.as_mut().expect("tui run");
+        let before = t.matched;
+        if k == before {
+            return false;
+        }
+        for p in t.ops.range(before..k) {
+            if self.echo_rtt.len() == ECHO_SAMPLES {
+                self.echo_rtt.pop_front();
+            }
+            self.echo_rtt.push_back(now.saturating_duration_since(p.sent_at));
+        }
+        let echoed = t.ops.range(before..k).filter(|p| matches!(p.op, Op::Char(c) if c.is_ascii_graphic() && c != '*')).map(|p| p.seq).min();
+        t.matched = k;
+        if k == t.ops.len() {
+            // Everything predicted is on screen: that is the run's text now.
+            let text = t.texts[k].clone();
+            t.texts = vec![text];
+            t.ops.clear();
+            t.matched = 0;
+        }
+        if let Some(seq) = echoed
+            && !self.confirmed
+            && self.proof_seq.is_none()
+        {
+            self.proof_seq = Some(seq);
+        }
+        self.confirm_proof();
+        self.is_showing() != showing || showing
+    }
+
     /// Starts the model of the input line at the cursor. At a row that begins with
     /// a remembered prompt the line's text after the prompt is known and the epoch
     /// is trusted; anywhere else the line starts at the cursor and must be proven.
@@ -1223,10 +1455,9 @@ impl Predictor {
         }
         // Reordered or repeated ACKs never move the watermark back.
         self.ack_seq = self.ack_seq.max(ack_seq);
-        if let Some(run) = self.run.as_mut() {
-            for p in run.ops.iter_mut().filter(|p| p.seq <= ack_seq) {
-                p.acked_at.get_or_insert(now);
-            }
+        let ops = self.run.as_mut().map(|r| &mut r.ops).into_iter().chain(self.tui.as_mut().map(|t| &mut t.ops));
+        for p in ops.flat_map(|ops| ops.iter_mut()).filter(|p| p.seq <= ack_seq) {
+            p.acked_at.get_or_insert(now);
         }
         self.confirm_proof();
     }
@@ -1252,6 +1483,9 @@ impl Predictor {
     pub fn on_output(&mut self, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: impl Fn(u16, u16) -> Option<char>) -> bool {
         if !self.enabled || bytes.is_empty() {
             return false;
+        }
+        if self.tui.is_some() {
+            return self.tui_output(ctx, now, &cell_at);
         }
         let showing = self.is_showing();
         let Some(run) = self.run.as_mut().filter(|run| ctx.allows() && self.mode.allows() && run.cols == ctx.cols) else {
@@ -1370,15 +1604,19 @@ impl Predictor {
     /// Drops predictions whose echo is overdue. Returns whether anything was dropped.
     pub fn expire(&mut self, now: Instant) -> bool {
         let wait = self.unechoed_wait();
-        let overdue = self.run.as_ref().is_some_and(|run| {
-            run.ops.iter().skip(run.matched).any(|p| {
-                now.saturating_duration_since(p.sent_at) >= wait
-                    || p.acked_at.is_some_and(|at| now.saturating_duration_since(at) >= UNMATCHED_AFTER_ACK)
-            })
-        });
+        let late = |p: &Pending| {
+            now.saturating_duration_since(p.sent_at) >= wait || p.acked_at.is_some_and(|at| now.saturating_duration_since(at) >= UNMATCHED_AFTER_ACK)
+        };
+        let overdue = self.run.as_ref().is_some_and(|run| run.ops.iter().skip(run.matched).any(late));
         if overdue {
             let showing = self.is_showing();
             self.mismatch();
+            return showing;
+        }
+        if self.tui.as_ref().is_some_and(|t| t.ops.iter().skip(t.matched).any(late)) {
+            // The program did not draw the key where predicted (in time): back to its screen.
+            let showing = self.is_showing();
+            self.invalidate();
             return showing;
         }
         false
@@ -1395,18 +1633,20 @@ impl Predictor {
 
     /// When `expire` may next drop something.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let run = self.run.as_ref()?;
+        let pending = match (&self.run, &self.tui) {
+            (Some(run), _) => run.ops.iter().skip(run.matched),
+            (None, Some(t)) => t.ops.iter().skip(t.matched),
+            (None, None) => return None,
+        };
         let wait = self.unechoed_wait();
-        run.ops
-            .iter()
-            .skip(run.matched)
-            .flat_map(|p| [Some(p.sent_at + wait), p.acked_at.map(|at| at + UNMATCHED_AFTER_ACK)])
-            .flatten()
-            .min()
+        pending.flat_map(|p| [Some(p.sent_at + wait), p.acked_at.map(|at| at + UNMATCHED_AFTER_ACK)]).flatten().min()
     }
 
     /// What to draw over the authoritative grid: predicted cells and the predicted cursor.
     pub fn overlay(&self, ctx: &PredictContext) -> Option<Overlay> {
+        if let Some(t) = &self.tui {
+            return self.tui_overlay(t, ctx);
+        }
         if !self.is_showing() || !self.mode.allows() || !ctx.allows() || !ctx.at_ground {
             return None;
         }
@@ -1423,16 +1663,34 @@ impl Predictor {
             .collect();
         if run.entering() {
             let scroll = row + 1 >= ctx.rows;
-            return Some(Overlay { cells, cursor: (0, if scroll { row } else { row + 1 }), scroll });
+            return Some(Overlay { cells, cursor: (0, if scroll { row } else { row + 1 }), scroll, caret: false });
         }
-        Some(Overlay { cells, cursor: (col0 + full.point as u16, row), scroll: false })
+        Some(Overlay { cells, cursor: (col0 + full.point as u16, row), scroll: false, caret: false })
+    }
+
+    /// A full-screen program's run: the predicted text over the confirmed one, the caret
+    /// after it, and where the program hides its cursor, its own caret cell blanked.
+    fn tui_overlay(&self, t: &Tui, ctx: &PredictContext) -> Option<Overlay> {
+        if !self.is_showing() || self.mode != EchoMode::Application || ctx.allows() || !ctx.tui() || !ctx.at_ground || ctx.cols != t.cols {
+            return None;
+        }
+        let shown = &t.texts[t.matched];
+        let full = t.last();
+        let cells = (0..=full.len().max(shown.len()))
+            .filter(|&i| full.get(i) != shown.get(i) || (t.own_caret && i == shown.len()))
+            .map(|i| PredictedCell { col: t.start + i as u16, row: t.row, ch: full.get(i).copied().unwrap_or(' ') })
+            .collect();
+        Some(Overlay { cells, cursor: (t.start + full.len() as u16, t.row), scroll: false, caret: t.own_caret })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recorded::{BASH, BASH_START, BASH2, BASH2_START, HIST, HIST_START, HIST2, HIST2_START, TAB, TAB_START};
+    use crate::recorded::{
+        BASH, BASH_START, BASH2, BASH2_START, CLAUDE, CLAUDE_START, CODEX, CODEX_START, HIST, HIST_START, HIST2, HIST2_START, TAB,
+        TAB_START,
+    };
 
     const RAW: u8 = 0;
     const COOKED: u8 = FLAG_ECHO | FLAG_ICANON;
@@ -1447,6 +1705,7 @@ mod tests {
             marked: false,
             cursor_visible: true,
             at_ground: true,
+            held: false,
             cursor: (col, row),
             cols: 80,
             rows: 24,
@@ -1952,9 +2211,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_input_box_is_never_predicted() {
-        // Claude Code (Ink): raw mode, hidden terminal cursor, its own inverse-video caret,
-        // and every key redraws the box from rows above.
+    fn a_hidden_cursor_program_whose_redraw_never_shows_the_key_is_never_predicted() {
+        // A full-screen program with a hidden cursor that answers every key with a redraw
+        // where the key is not at the caret: the screen model never sees its echo, so the
+        // epoch is never proven (the recorded Claude Code and Codex sessions below are).
         let mut p = Predictor::new();
         p.attach(true);
         let now = Instant::now();
@@ -2561,6 +2821,7 @@ mod tests {
             marked: false,
             cursor_visible: vt.cursor_visible(),
             at_ground: vt.at_ground(),
+            held: vt.held(),
             cursor: vt.cursor_xy(),
             cols: vt.cols,
             rows: vt.rows,
@@ -2763,6 +3024,7 @@ mod tests {
             marked: false,
             cursor_visible: vt.cursor_visible(),
             at_ground: vt.at_ground(),
+            held: vt.held(),
             cursor: vt.cursor_xy(),
             cols: vt.cols,
             rows: vt.rows,
@@ -3269,5 +3531,321 @@ mod tests {
         rig.p.listing(dir, generation, Some(vec![("lnk".into(), EntryKind::Link), ("lnkb".into(), EntryKind::File)]));
         rig.key("\t", &screen);
         assert_eq!(rig.p.overlay(&ctx(screen.cursor.0, 1)).unwrap().cells.iter().map(|c| c.ch).collect::<String>(), "nk");
+    }
+
+    // ---- full-screen programs (Claude Code, Codex) ----
+
+    fn tui_ctx(vt: &crate::vt::Vt) -> PredictContext {
+        PredictContext {
+            alt_screen: vt.alt_screen(),
+            mouse_tracking: vt.mouse_tracking(),
+            kitty_keyboard_flags: vt.kitty_keyboard_flags(),
+            scrolled: false,
+            marked: false,
+            cursor_visible: vt.cursor_visible() && !vt.held(),
+            at_ground: vt.at_ground(),
+            held: vt.held(),
+            cursor: vt.cursor_xy(),
+            cols: vt.cols,
+            rows: vt.rows,
+        }
+    }
+
+    /// The row as displayed: the terminal's cells with the overlay's over them, and the caret.
+    fn displayed(vt: &crate::vt::Vt, p: &Predictor, row: u16) -> (String, (u16, u16)) {
+        let c = tui_ctx(vt);
+        let mut cells: Vec<char> = (0..vt.cols).map(|col| vt.prediction_char(col, row).unwrap_or('?')).collect();
+        let mut cursor = vt.cursor_xy();
+        if let Some(o) = p.overlay(&c) {
+            for cell in o.cells.iter().filter(|cell| cell.row == row) {
+                cells[cell.col as usize] = cell.ch;
+            }
+            cursor = o.cursor;
+        }
+        (cells.into_iter().collect::<String>().trim_end().to_string(), cursor)
+    }
+
+    /// Replays a recorded full-screen session through the real terminal engine: each key
+    /// as the app sends it, the core's ACK, then the program's reply chunk by chunk. Every
+    /// prediction drawn must be exactly what the program then drew, caret included.
+    /// Returns which keys were drawn before their echo.
+    fn replay_tui(start: &[u8], steps: &[(&[u8], &[&[u8]])]) -> Vec<bool> {
+        use crate::vt::Vt;
+        let mut vt = Vt::new(80, 24);
+        let now = Instant::now();
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(start);
+        p.on_pty_state(RAW, 0, now);
+        p.on_output(start, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        let mut shown = Vec::new();
+        for (i, (key, chunks)) in steps.iter().enumerate() {
+            let seq = i as u64 + 1;
+            p.on_input(seq, key, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+            let overlay = p.overlay(&tui_ctx(&vt));
+            let early = overlay.as_ref().map(|o| displayed(&vt, &p, o.cursor.1));
+            p.on_pty_state(RAW, seq, now);
+            for chunk in chunks.iter() {
+                vt.write(chunk);
+                p.on_output(chunk, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+            }
+            if let (Some(o), Some(early)) = (&overlay, early) {
+                // What was drawn early is exactly what the program drew.
+                assert_eq!(displayed(&vt, &Predictor::new(), o.cursor.1), early, "step {i} key {key:?}");
+                assert!(!p.is_showing(), "step {i}: confirmed by the echo");
+            }
+            shown.push(overlay.is_some());
+        }
+        shown
+    }
+
+    #[test]
+    fn real_claude_code_prompt_is_predicted_after_its_first_echo() {
+        let shown = replay_tui(CLAUDE_START, CLAUDE);
+        // As at a shell: the first key waits for the attachment's first ACK, the second
+        // proves the echo.
+        assert!(!shown[0] && !shown[1], "{shown:?}");
+        assert!(shown[2..].iter().all(|s| *s), "every key after them, Backspaces included: {shown:?}");
+    }
+
+    #[test]
+    fn real_codex_prompt_is_predicted_after_its_placeholder_goes() {
+        let shown = replay_tui(CODEX_START, CODEX);
+        // The first key lands on the placeholder (not modelled), the second proves the echo.
+        assert!(!shown[0] && !shown[1], "{shown:?}");
+        assert!(shown[2..].iter().all(|s| *s), "{shown:?}");
+    }
+
+    /// Keypress-to-display with a simulated network: keys every `gap`, the core's ACK one
+    /// round trip later, the program's recorded reply `proc` after that. Every displayed
+    /// state of the input row (terminal plus overlay) must be one the program really went
+    /// through; returns each key's display latency.
+    fn simulate(start: &[u8], steps: &[(&[u8], &[&[u8]])], predict: bool, rtt: Duration, gap: Duration) -> Vec<Duration> {
+        use crate::vt::Vt;
+        const PROC: Duration = Duration::from_millis(15);
+        let mut vt = Vt::new(80, 24);
+        let t0 = Instant::now();
+        let mut p = Predictor::new();
+        p.attach(predict);
+        vt.write(start);
+        p.on_pty_state(RAW, 0, t0);
+        p.on_output(start, &tui_ctx(&vt), t0, |c, r| vt.prediction_char(c, r));
+        let row = vt.cursor_xy().1;
+        // The program's states of the row, and the caret after each: what the terminal shows
+        // once each key's reply is in.
+        let mut truth = vec![displayed(&vt, &Predictor::new(), row)];
+        {
+            let mut v = Vt::new(80, 24);
+            v.write(start);
+            for (_, chunks) in steps {
+                for c in chunks.iter() {
+                    v.write(c);
+                }
+                truth.push(displayed(&v, &Predictor::new(), row));
+            }
+        }
+        // Events: (time, order, kind, step). Kinds: 0 key, 1 ACK, 2 output chunk.
+        let mut events: Vec<(Duration, usize, u8, usize, usize)> = Vec::new();
+        for (i, (_, chunks)) in steps.iter().enumerate() {
+            let t = gap * i as u32;
+            events.push((t, events.len(), 0, i, 0));
+            events.push((t + rtt, events.len(), 1, i, 0));
+            for c in 0..chunks.len() {
+                events.push((t + rtt + PROC, events.len(), 2, i, c));
+            }
+        }
+        events.sort();
+        let mut latency: Vec<Option<Duration>> = vec![None; steps.len()];
+        let mut sent = 0;
+        for (t, _, kind, i, c) in events {
+            let now = t0 + t;
+            p.expire(now);
+            match kind {
+                0 => {
+                    p.on_input(i as u64 + 1, steps[i].0, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+                    sent = i + 1;
+                }
+                1 => p.on_pty_state(RAW, i as u64 + 1, now),
+                _ => {
+                    let chunk = steps[i].1[c];
+                    vt.write(chunk);
+                    p.on_output(chunk, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+                }
+            }
+            if !vt.at_ground() || vt.held() {
+                continue; // the app does not paint half a frame
+            }
+            let shows = displayed(&vt, &p, row);
+            // The latest state the program had by now that looks like this (a state can repeat:
+            // Backspace back to an earlier text).
+            let Some(state) = truth[..=sent].iter().rposition(|s| *s == shows) else {
+                assert!(
+                    p.overlay(&tui_ctx(&vt)).is_none(),
+                    "at {t:?} after key {sent}: the overlay shows {shows:?}, a state the program never had by then"
+                );
+                continue; // the program's own frame between two states (a cursor move)
+            };
+            for (k, l) in latency.iter_mut().enumerate().take(state) {
+                l.get_or_insert(t.saturating_sub(gap * k as u32));
+            }
+        }
+        latency.into_iter().map(|l| l.expect("every key displayed")).collect()
+    }
+
+    fn median(v: &[Duration]) -> Duration {
+        let mut v = v.to_vec();
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    #[test]
+    fn keypress_to_display_with_a_simulated_round_trip() {
+        // A key every 150 ms (about 80 words a minute) over a 100 ms round trip. Keys typed
+        // faster than the round trip wait for their ACKs before a run starts, as at a shell.
+        let rtt = Duration::from_millis(100);
+        let gap = Duration::from_millis(150);
+        for (name, start, steps) in [("Claude Code", CLAUDE_START, CLAUDE), ("Codex", CODEX_START, CODEX)] {
+            let off = simulate(start, steps, false, rtt, gap);
+            let on = simulate(start, steps, true, rtt, gap);
+            let ms = |v: &[Duration]| v.iter().map(|d| d.as_millis()).collect::<Vec<_>>();
+            eprintln!("{name}: rtt {rtt:?}, a key every {gap:?}");
+            eprintln!("  without prediction: median {:?}, per key (ms) {:?}", median(&off), ms(&off));
+            eprintln!("  with prediction:    median {:?}, per key (ms) {:?}", median(&on), ms(&on));
+            assert!(median(&off) >= rtt, "{name}: without prediction a key shows with its echo");
+            // Typed faster than the round trip: once the epoch is proven, every key shows at once.
+            let proven = on.iter().position(|d| d.is_zero()).expect("a key shown at once");
+            assert!(on[proven..].iter().all(|d| d.is_zero()), "{name}: {:?}", ms(&on));
+            assert!(proven <= 4, "{name}: proven by the first echoes: {:?}", ms(&on));
+            assert!(median(&on) < median(&off), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_full_screen_program_that_draws_something_else_rolls_back_at_once() {
+        use crate::vt::Vt;
+        let mut vt = Vt::new(80, 24);
+        let now = Instant::now();
+        let mut p = Predictor::new();
+        p.attach(true);
+        // A full-screen program's input row: "> " and a caret, nothing to its right.
+        vt.write(b"\x1b[?1049h\x1b[>1u\x1b[10;1H> ");
+        p.on_pty_state(RAW, 0, now);
+        let out = |p: &mut Predictor, vt: &mut Vt, bytes: &[u8]| {
+            vt.write(bytes);
+            p.on_output(bytes, &tui_ctx(vt), now, |c, r| vt.prediction_char(c, r));
+        };
+        let key = |p: &mut Predictor, vt: &Vt, seq: u64, k: &[u8]| {
+            p.on_input(seq, k, &tui_ctx(vt), now, |c, r| vt.prediction_char(c, r));
+            p.on_pty_state(RAW, seq, now);
+        };
+        // The attachment's first key (no ACK yet) and the one that proves the echo.
+        key(&mut p, &vt, 1, b"a");
+        out(&mut p, &mut vt, b"a");
+        key(&mut p, &vt, 2, b"b");
+        assert!(p.overlay(&tui_ctx(&vt)).is_none(), "unproven");
+        out(&mut p, &mut vt, b"b");
+        key(&mut p, &vt, 3, b"c");
+        assert_eq!(p.overlay(&tui_ctx(&vt)).unwrap().cells, vec![PredictedCell { col: 4, row: 9, ch: 'c' }]);
+        // The program answers with something else at the caret (a menu, a mode it entered).
+        out(&mut p, &mut vt, b"?");
+        assert!(p.overlay(&tui_ctx(&vt)).is_none(), "rolled back");
+        assert!(!p.is_showing());
+        // And the next key must prove the echo again.
+        key(&mut p, &vt, 4, b"d");
+        assert!(p.overlay(&tui_ctx(&vt)).is_none());
+
+        // The row left of the run changing (the input moved, a dialog took its place) rolls back.
+        let mut vt = Vt::new(80, 24);
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"\x1b[?1049h\x1b[?25l\x1b[10;1H> ");
+        p.on_pty_state(RAW, 0, now);
+        for (seq, k) in [(1, b"a"), (2, b"b")] {
+            key(&mut p, &vt, seq, k);
+            out(&mut p, &mut vt, k);
+        }
+        key(&mut p, &vt, 3, b"c");
+        assert!(p.is_showing());
+        out(&mut p, &mut vt, b"\x1b[10;1HAllow? \x1b[10;5H");
+        assert!(!p.is_showing());
+
+        // An echo that never comes is dropped half a second after the ACK.
+        let mut vt = Vt::new(80, 24);
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"\x1b[?1049h\x1b[10;1H> ");
+        p.on_pty_state(RAW, 0, now);
+        for (seq, k) in [(1, b"a"), (2, b"b")] {
+            key(&mut p, &vt, seq, k);
+            out(&mut p, &mut vt, k);
+        }
+        key(&mut p, &vt, 3, b"c");
+        assert!(p.is_showing());
+        assert!(p.next_deadline().is_some_and(|d| d <= now + UNMATCHED_AFTER_ACK));
+        assert!(p.expire(now + UNMATCHED_AFTER_ACK));
+        assert!(!p.is_showing());
+    }
+
+    #[test]
+    fn full_screen_keys_that_are_not_typed_text_are_never_predicted() {
+        use crate::vt::Vt;
+        let now = Instant::now();
+        let setup = || {
+            let mut vt = Vt::new(80, 24);
+            let mut p = Predictor::new();
+            p.attach(true);
+            vt.write(b"\x1b[?1049h\x1b[10;1H> ");
+            p.on_pty_state(RAW, 0, now);
+            for (seq, k) in [(1, b"a"), (2, b"b")] {
+                p.on_input(seq, k, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+                p.on_pty_state(RAW, seq, now);
+                vt.write(k);
+                p.on_output(k, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+            }
+            assert!(p.confirmed && p.tui.is_some());
+            (vt, p)
+        };
+        // Enter, Tab, Escape, arrows, control keys, a Kitty-encoded key, a paste: each ends the
+        // run and the epoch, so the key after it is not shown before its own echo.
+        for k in [&b"\r"[..], b"\t", b"\x1b", b"\x1b[D", b"\x01", b"\x15", b"\x1b[97;5u", b"\x1b[200~hi\x1b[201~", b"ab"] {
+            let (vt, mut p) = setup();
+            p.on_input(3, k, &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+            assert!(!p.is_showing(), "{k:?}");
+            p.on_pty_state(RAW, 3, now);
+            p.on_input(4, b"x", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+            assert!(p.overlay(&tui_ctx(&vt)).is_none(), "after {k:?}");
+        }
+        // Backspace within the run is predicted, past its start (text typed before it) not.
+        let (vt, mut p) = setup();
+        p.on_input(3, b"\x7f", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        assert_eq!(p.overlay(&tui_ctx(&vt)).unwrap().cells, vec![PredictedCell { col: 3, row: 9, ch: ' ' }]);
+        p.on_input(4, b"\x7f", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        assert!(!p.is_showing(), "the run began at b: a is not its to erase");
+        // Cooked or secret input (a password prompt) is never a full-screen run.
+        let (vt, mut p) = setup();
+        p.on_pty_state(SECRET, 2, now);
+        p.on_input(3, b"x", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        assert!(p.overlay(&tui_ctx(&vt)).is_none());
+        // Text right of the caret (a placeholder, a suggestion): the run does not start.
+        let mut vt = Vt::new(80, 24);
+        let mut p = Predictor::new();
+        p.attach(true);
+        vt.write(b"\x1b[?1049h\x1b[10;1H> \x1b[2mAsk anything\x1b[0m\x1b[10;3H");
+        p.on_pty_state(RAW, 0, now);
+        p.on_input(1, b"a", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        assert!(p.tui.is_none());
+        // Mid-frame (synchronized output) nothing is drawn or judged.
+        let (mut vt, mut p) = setup();
+        p.on_input(3, b"c", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        p.on_pty_state(RAW, 3, now);
+        assert!(p.overlay(&tui_ctx(&vt)).is_some());
+        vt.write(b"\x1b[?2026h\x1b[10;1H\x1b[2K");
+        assert!(p.overlay(&tui_ctx(&vt)).is_none(), "held");
+        p.on_output(b"x", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        assert!(p.tui.is_some(), "half a frame is not judged");
+        vt.write(b"> abc\x1b[?2026l");
+        p.on_output(b"x", &tui_ctx(&vt), now, |c, r| vt.prediction_char(c, r));
+        assert!(!p.is_showing(), "the finished frame confirmed it");
+        assert!(p.tui.is_some(), "and the run goes on");
     }
 }

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use regina_echo::recorded::{BASH, BASH_START, BASH2, BASH2_START, HIST, HIST_START, TAB, TAB_START};
+use regina_echo::recorded::{BASH, BASH_START, BASH2, BASH2_START, CLAUDE, CLAUDE_START, CODEX, CODEX_START, HIST, HIST_START, TAB, TAB_START};
 use regina_echo::{FLAG_ECHO, FLAG_ICANON};
 use regina_frame::frame::modes;
 use regina_frame::msg::{KeyAction, Msg, SelectUnit, mods};
@@ -130,6 +130,78 @@ fn replay(start: &[u8], steps: &[(&[u8], &[u8])], listing: impl Fn(&str) -> Opti
 
 fn no_listing(_: &str) -> Option<serde_json::Value> {
     None
+}
+
+/// Replays a recorded full-screen program (Claude Code, Codex) through a TerminalSession:
+/// each key sent as recorded (also under the program's Kitty keyboard mode), the core's
+/// ACK, then the program's reply chunk by chunk. Whatever the frame predicts (text, and
+/// the caret: the cursor, or the program's own inverse cell) must be what the program
+/// then drew. Returns which keys were drawn before their echo.
+fn replay_tui(start: &[u8], steps: &[(&[u8], &[&[u8]])]) -> Vec<bool> {
+    let mut s = session(80, 24);
+    let now = Instant::now();
+    data(&mut s, start, now);
+    pty(&mut s, RAW, 0, now);
+    s.link_mut().take();
+    let mut shown = Vec::new();
+    for (i, (key, chunks)) in steps.iter().enumerate() {
+        let seq = i as u64 + 1;
+        press(&mut s, key, now);
+        let input: Vec<u8> = s
+            .link_mut()
+            .take()
+            .into_iter()
+            .flat_map(|item| match item {
+                Sent::Input(n, b) if n > 0 => {
+                    assert_eq!(n, seq, "step {i}: sequence");
+                    b
+                }
+                other => panic!("step {i}: unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(input, *key, "step {i}: sent as recorded");
+        let before = s.frame();
+        let early = predicted(&before);
+        pty(&mut s, RAW, seq, now);
+        for chunk in chunks.iter() {
+            data(&mut s, chunk, now);
+        }
+        s.link_mut().take();
+        let after = s.frame();
+        assert!(predicted(&after).is_empty(), "step {i}: the echo confirmed everything");
+        if !early.is_empty() {
+            let blank = |t: &str| if t.is_empty() { " ".to_string() } else { t.to_string() };
+            for (c, r, text) in &early {
+                assert_eq!(blank(&after.cell(*c, *r).unwrap().text), blank(text), "step {i} key {key:?}: predicted {text:?} at {c},{r}");
+            }
+            match (before.cursor, after.cursor) {
+                (Some(b), Some(a)) => assert_eq!((b.col, b.row), (a.col, a.row), "step {i}: cursor"),
+                (None, None) => {
+                    // The program's own caret: the cell right after the predicted text is drawn
+                    // as the program then drew it (inverse), and the cell before it is not.
+                    let r = early[0].1;
+                    let (lo, hi) = (early.iter().map(|e| e.0).min().unwrap(), early.iter().map(|e| e.0).max().unwrap());
+                    let carets: Vec<u16> = (lo.saturating_sub(1)..=hi + 1).filter(|&c| before.cell(c, r).unwrap().bg != before.bg).collect();
+                    assert_eq!(carets.len(), 1, "step {i}: one caret drawn, at {carets:?}");
+                    let caret = carets[0];
+                    let (b, a) = (before.cell(caret, r).unwrap(), after.cell(caret, r).unwrap());
+                    assert_eq!((b.fg, b.bg), (a.fg, a.bg), "step {i}: the caret at {caret},{r}");
+                    assert_ne!(a.bg, after.bg, "step {i}: the program's caret is an inverse cell");
+                }
+                other => panic!("step {i}: cursor {other:?}"),
+            }
+        }
+        shown.push(!early.is_empty());
+    }
+    shown
+}
+
+#[test]
+fn recorded_claude_code_and_codex_prompts_predict_after_their_first_echoes() {
+    let claude = replay_tui(CLAUDE_START, CLAUDE);
+    assert!(!claude[0] && !claude[1] && claude[2..].iter().all(|s| *s), "{claude:?}");
+    let codex = replay_tui(CODEX_START, CODEX);
+    assert!(!codex[0] && !codex[1] && codex[2..].iter().all(|s| *s), "{codex:?}");
 }
 
 #[test]

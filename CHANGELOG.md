@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### New
+- **Typing in Claude Code and Codex feels local over QUIC.** Echo prediction now covers full-screen programs too: a key typed at the end of Claude Code's or Codex's prompt (or another full-screen program's input line) shows at once instead of after a round trip, as at a shell. It is checked against every finished frame the program draws and dropped at once when the program drew anything else, so wrong text never stays on screen. Enter, Tab, Escape, arrows, control keys and pastes still wait for the program, and so does the next key after them. With a 100 ms round trip, keys after the first two showed in 0 ms instead of 115 ms in the tests' replay of real Claude Code and Codex sessions.
+
 ## [0.1.41] - 2026-12-06
 
 ### New

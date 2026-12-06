@@ -72,6 +72,14 @@ impl Vt {
         screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE
     }
 
+    /// Synchronized output (mode 2026) is on: the program is half way through a frame.
+    pub fn held(&self) -> bool {
+        let mut cfg = GhosttyTerminalModeConfig { mode: 2026, value: false };
+        // GHOSTTY_TERMINAL_DATA_MODE (ghostty-vt's DATA_MODE).
+        unsafe { ghostty_terminal_get(self.term, 37 as GhosttyTerminalData, &mut cfg as *mut _ as *mut c_void) };
+        cfg.value
+    }
+
     pub fn at_ground(&self) -> bool {
         let mut consumed = 0;
         unsafe { ghostty_terminal_vt_write_until_ground(self.term, std::ptr::null(), 0, &mut consumed) == GHOSTTY_SUCCESS }

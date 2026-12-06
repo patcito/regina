@@ -323,6 +323,7 @@ impl<L: Link> TerminalSession<L> {
             // its cursor anywhere, so nothing is predicted until it is done.
             cursor_visible: vt.cursor_visible() && self.held_since.is_none(),
             at_ground: vt.at_ground(),
+            held: self.held_since.is_some(),
             cursor: vt.cursor_xy(),
             cols,
             rows,
@@ -1324,7 +1325,7 @@ impl<L: Link> TerminalSession<L> {
             });
         }
         // Predicted keys, drawn over the remote's cells until its echo replaces them.
-        if let Some(overlay) = self.prediction(predictions && frame.cursor.is_some()) {
+        if let Some(overlay) = self.prediction(predictions, frame.cursor.is_some()) {
             if overlay.scroll && rows > 0 {
                 let w = cols as usize;
                 frame.cells.drain(..w);
@@ -1337,7 +1338,13 @@ impl<L: Link> TerminalSession<L> {
                     continue;
                 }
                 let i = row as usize * cols as usize + p.col as usize;
+                // A program's own caret (an inverse cell) under a predicted key: the key is
+                // drawn plain, the caret moves with the overlay's.
+                let inverse = !overlay.scroll && grid.cell(p.col, row).is_some_and(|c| c.inverse);
                 let cell = &mut frame.cells[i];
+                if inverse {
+                    cell.bg = theme.bg;
+                }
                 cell.text = p.ch.to_string();
                 cell.fg = theme.fg;
                 cell.underline_color = theme.fg;
@@ -1348,6 +1355,15 @@ impl<L: Link> TerminalSession<L> {
                     attrs.set_underline(1);
                 }
                 cell.attrs = attrs;
+            }
+            if overlay.caret && frame.cursor.is_none() {
+                // The program draws its own caret (Claude Code's inverse cell): so does the overlay.
+                let (col, row) = overlay.cursor;
+                if col < cols && row < rows {
+                    let cell = &mut frame.cells[row as usize * cols as usize + col as usize];
+                    cell.fg = theme.bg;
+                    cell.bg = theme.fg;
+                }
             }
             if let Some(cur) = frame.cursor.as_mut() {
                 cur.col = overlay.cursor.0.min(cols.saturating_sub(1));
@@ -1405,13 +1421,17 @@ impl<L: Link> TerminalSession<L> {
     }
 
     /// The prediction to draw, as the desktop's `predict_over`: none unless
-    /// the cursor shows, and none (the prediction dropped) when a cell it
-    /// would cover cannot be compared (wide, combining, concealed).
-    fn prediction(&mut self, cursor_shown: bool) -> Option<Overlay> {
-        if !self.predictor.is_showing() || !cursor_shown {
+    /// the cursor shows (or the program draws its own caret, which the
+    /// overlay then draws too), and none (the prediction dropped) when a cell
+    /// it would cover cannot be compared (wide, combining, concealed).
+    fn prediction(&mut self, predictions: bool, cursor_shown: bool) -> Option<Overlay> {
+        if !predictions || !self.predictor.is_showing() {
             return None;
         }
         let overlay = self.predictor.overlay(&self.predict_context())?;
+        if !cursor_shown && !overlay.caret {
+            return None;
+        }
         if overlay.cells.iter().any(|cell| self.term.prediction_char(cell.col, cell.row).is_none()) {
             self.predictor.invalidate();
             return None;
