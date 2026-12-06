@@ -40,7 +40,9 @@ Invoke-WebRequest, which set no quarantine flag or mark of the web.
   `app.regina.core.<pid>.<nanos>` (`AbandonProcessGroup`, stderr to
   core.log), env and rlimits handed over a private socket (JSON, ack 0x01),
   `--regina-launchd <socket>` on the core side, which then execs `serve`
-  (H4). Finished jobs are unloaded before the next start. Over SSH, or when
+  (H4). A finished job stays loaded (a small record, gone at logout): the
+  CLI does not unload it, so nothing it left running (holders, programs) can
+  be ended by launchd on its way out. Over SSH, or when
   `launchctl bootstrap` fails, the CLI says so and starts the core with
   `setsid` (`regina-cli/src/autostart.rs`, `launchd`).
 - [ ] `--regina-install-bundle <src> <dest>` and the `Regina Core.app` bundle
@@ -58,6 +60,9 @@ Invoke-WebRequest, which set no quarantine flag or mark of the web.
   report terminal devices reliably.
 - [ ] Login records through `utmpx` (T4) are written but untested.
 - [x] `host_id` uses the OS machine id (`IOPlatformUUID`, via `ioreg`) (A3).
+- The conformance suite runs on the Mac runner (report only). Three tests
+  need Linux's loopback /8 and `/proc` (r1-r3 in `regress_direct.rs`) and
+  skip elsewhere; the rest pass.
 - `server.yml`'s `macos-check` job lints the server for both Apple targets on
   Linux on every change (Zig's macOS headers, nothing linked): the server had
   stopped compiling for Apple targets (`openpty`'s pointer types) without

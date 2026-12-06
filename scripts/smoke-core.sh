@@ -10,7 +10,8 @@
 # output and exit code; an interactive shell and typed input; a planned
 # restart that keeps it (holder adoption, screen restored); a crashed core
 # replaced by its holder; kill; server stop. Then per OS:
-#   macOS    the core is a launchd job (H4), process facts (name, argv, cwd,
+#   macOS    the core is a launchd job (H4), whose programs outlive it (a crash,
+#            the next start), process facts (name, argv, cwd,
 #            foreground) and listening ports of a terminal's programs
 #   Linux    process facts
 #   Windows  server status never autostarts (C4), the session's pipe and its
@@ -135,6 +136,17 @@ rgn server status --json || true
 check "adopted from the same holder" jqt --arg h "$holder_before" '[.holders[].instance] | index($h) != null'
 rgn read keep --json || true
 check "its screen came back" jqt '.text | contains("typed-in")'
+alive_after() { # <marker>: the program still runs: it echoes what is typed now
+  rgn send keep "echo $1" --json || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    rgn read keep --json || true
+    jqt --arg m "$1" '.text | contains($m + "\n")' && return 0
+    sleep 1
+  done
+  return 1
+}
+sleep 2
+check "and the program still runs after the restart" alive_after after-restart
 
 # A crash: the holder starts a new core after its grace (H1), which adopts.
 rgn server status --json || true
@@ -149,6 +161,8 @@ done
 check "a crashed core is replaced" jqt --arg p "$core_pid" '(.pid | tostring) != $p and .live >= 1'
 rgn read keep --json || true
 check "which adopts the terminal again" jqt '.text | contains("typed-in")'
+sleep 2
+check "and the program still runs after the crash" alive_after after-crash
 
 if [ "$OS" != windows ]; then
   # Process facts (A5, T8): a program's name, argv and cwd, and the foreground.
@@ -194,12 +208,6 @@ check "server stop" jqt '.stopped == true'
 if [ "$OS" = windows ]; then
   rgn server status --json || true
   check "server status does not start a core on Windows (C4)" bash -c "! jq -e '.pid' <'$out' >/dev/null 2>&1"
-fi
-if [ "$OS" = macos ]; then
-  # The finished job is unloaded by the next start, never left to pile up.
-  rgn ls --json || true
-  rgn server stop --json || true
-  check "finished launchd jobs do not pile up" bash -c "[ \$(launchctl list | awk '\$1 == \"-\" && \$3 ~ /^app\\.regina\\.core\\./' | wc -l) -le 1 ]"
 fi
 
 if [ "$fails" -gt 0 ]; then

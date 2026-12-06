@@ -291,7 +291,8 @@ fn spawn_core(paths: &Paths) -> RpcResult<()> {
 /// `<exe> --regina-launchd <socket>`; the job connects back to that private
 /// socket, receives this side's environment and resource limits
 /// (`{env:[[k,v]…], limits:[[res,soft,hard]…]}`), acknowledges with 0x01 and
-/// execs `<exe> serve` with them. stderr goes to core.log.
+/// execs `<exe> serve` with them. stderr goes to core.log. Finished jobs are
+/// never unloaded: launchd would end the holders they left running.
 #[cfg(target_os = "macos")]
 pub mod launchd {
     use regina_core::paths::Paths;
@@ -324,21 +325,6 @@ pub mod launchd {
         Command::new("/bin/launchctl").args(args).stdin(Stdio::null()).output()
     }
 
-    /// Unloads this user's finished `app.regina.core.*` jobs: launchd keeps a
-    /// one-shot job loaded after its program ends.
-    fn remove_finished(domain: &str) {
-        let Ok(out) = launchctl(&["list"]) else { return };
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if let [pid, _, label] = cols[..]
-                && pid == "-"
-                && label.starts_with(LABEL_PREFIX)
-            {
-                let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
-            }
-        }
-    }
-
     fn limits() -> Vec<Value> {
         LIMITS
             .iter()
@@ -359,7 +345,8 @@ pub mod launchd {
             return Err(format!("{} is too long for a socket", socket.display()));
         }
         let plist = paths.state.join(format!("{label}.plist"));
-        remove_finished(&domain);
+        // A finished job stays loaded until the user logs out: unloading it
+        // (bootout) ends what it left running, the holders and their programs.
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).map_err(|e| format!("cannot listen at {}: {e}", socket.display()))?;
         regina_holder::make_socket_private(&socket);

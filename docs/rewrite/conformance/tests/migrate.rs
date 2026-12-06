@@ -243,7 +243,8 @@ async fn h9e_a_running_previous_release_is_adopted() {
 }
 
 fn alive(pid: i64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    // kill(pid, 0): every Unix has it, not only Linux's /proc.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 /// The core looks for a previous state before it answers anyone, so the very
