@@ -1135,6 +1135,22 @@ What the desktop adds (all of it also harmless on a phone):
   route's ground, a pane's and a floating window's (their title bars, the find bar, the phone's header) are `ui.bg`, and
   only the canvases draw in the scope's theme. Appearance (Light, Dark, Auto) picks which theme of a light/dark pair
   is the app's; it never sets the scheme itself, which is always the app theme's.
+- **A background image per theme** (Settings > Themes, for the theme shown). **Choose…** (Exact's file picker) or a
+  full path typed in the field (`/…` or `~/…`) and **Use**; **Opacity** (5 to 100 %, 30 % at first, so the text stays
+  readable), **Fit** (Fill: covers the terminal, cut at its edges; Fit: whole, bands beside it; Stretch) and
+  **Remove**. The data crate (`data/src/background.rs`) reads only the file picked, checks it (a PNG or a JPEG, the
+  formats Exact's image code decodes; at most 32 MB and 64 megapixels, the header's size checked before anything is
+  decoded) and says why when it refuses one (not a picture, too big, no such file, not a full path); the setting
+  then keeps what it had. An accepted picture is scaled to fit 3840 px and written once, as plain RGBA, to
+  `backgrounds/` in the app's folder; the setting (`themeBgs`, a persisted view state: `theme|path|opacity|fit|copy`)
+  keeps the path as given and that copy. A typed path is read again when the file changes (its size or time); a
+  picked file is Exact's temporary copy, so its copy in `backgrounds/` is what is drawn, and a file removed since
+  keeps showing that copy. Every terminal drawn in that theme (the app's, or a tab's, space's or host's) gets
+  the copy (`Term.bgImage`, `bgOpacity`, `bgFit`, also per pane), and the GPU canvas (`gpu/src/lib.rs`, inputs
+  `bg`, `bg_opacity`, `bg_fit`) reads it once into a texture and draws it as one quad over the theme's background
+  and under the cells' own backgrounds and the text (its own small pipeline, `BACKGROUND_SHADER`): nothing is
+  decoded while text is drawn. The text rows the headless host and the theme preview draw show no picture. The
+  phone has the same section; there the picker is the only way in.
 - **Opening a terminal is a view swap** (0.1.27 kept every tab's terminals attached; `regina/data/src/lib.rs`
   `warm_terminals`). The desktop attaches the terminals of every connected host before they are opened, a few
   per request, the most recently active first, at most 24 (about 2 MB each with 1000 lines of history), each at

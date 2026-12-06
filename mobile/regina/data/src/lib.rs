@@ -50,6 +50,7 @@ use serde_json::json;
 
 pub mod wire;
 mod appearance;
+mod background;
 mod ctl;
 mod window;
 mod desk;
@@ -571,6 +572,39 @@ fn scoped_canvas_theme(core: &AppCore, key: &str, global: &themes::TerminalTheme
     theme
 }
 
+/// The background image of the theme `id` among the view's `themeBgs` (`theme|path|opacity|fit|copy`): the
+/// prepared copy the canvas draws (background.rs: the file again when it changed, else the copy made when it was
+/// picked, which outlives a picker's temporary file; "" when none), its opacity and its fit.
+fn theme_bg(id: &str, bgs: &[String]) -> (String, f64, String) {
+    let prefix = format!("{id}|");
+    let Some(e) = bgs.iter().rev().find_map(|e| e.strip_prefix(prefix.as_str())) else { return (String::new(), 0.0, String::new()) };
+    let mut parts = e.split('|');
+    let path = parts.next().unwrap_or_default();
+    let opacity = parts.next().and_then(|o| o.parse::<f64>().ok()).unwrap_or(0.3).clamp(0.0, 1.0);
+    let fit = match parts.next().unwrap_or_default() {
+        f @ ("contain" | "stretch") => f.to_string(),
+        _ => "cover".to_string(),
+    };
+    let copy = parts.next().unwrap_or_default();
+    let dir = regina_app::settings_file::app_dir().join("backgrounds");
+    match background::cached(path, &dir) {
+        Some(p) => (p.to_string_lossy().into_owned(), opacity, fit),
+        // Only a copy this app made (in its own backgrounds folder) is used as is.
+        None if !copy.is_empty() && std::path::Path::new(copy).starts_with(&dir) && std::path::Path::new(copy).is_file() => (copy.to_string(), opacity, fit),
+        None => (String::new(), 0.0, String::new()),
+    }
+}
+
+/// `themeBackgroundCheck(path)`: whether the file can be a background image (read, checked and its copy
+/// written now), and why not.
+fn background_check(path: &str) -> Value {
+    let dir = regina_app::settings_file::app_dir().join("backgrounds");
+    match background::prepare(path, &dir) {
+        Ok(p) => ok(p.to_string_lossy().into_owned()),
+        Err(e) => refused(e),
+    }
+}
+
 fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term {
     let v = core.terminal(key);
     let key = key.to_string();
@@ -608,6 +642,10 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         tab_next: v.tab_next,
         space_prev: v.space_prev,
         space_next: v.space_next,
+        theme: theme.id.into(),
+        bg_image: String::new(),
+        bg_opacity: 0.0,
+        bg_fit: String::new(),
     }
 }
 
@@ -766,6 +804,10 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 tab_next: String::new(),
                 space_prev: String::new(),
                 space_next: String::new(),
+                theme: theme.id.into(),
+                bg_image: String::new(),
+                bg_opacity: 0.0,
+                bg_fit: String::new(),
             }
             .to_value()
         }
@@ -938,6 +980,10 @@ fn placeholder(source: &str) -> Option<Value> {
             tab_next: String::new(),
             space_prev: String::new(),
             space_next: String::new(),
+            theme: themes::DEFAULT.into(),
+            bg_image: String::new(),
+            bg_opacity: 0.0,
+            bg_fit: String::new(),
         }
         .to_value(),
         "switcher" => Switcher { host: String::new(), host_name: String::new(), hosts: vec![], cards: vec![] }.to_value(),
@@ -1188,7 +1234,10 @@ impl Regina {
                 // The tab's, its space's or its host's theme (themeScopes), else the app's.
                 let key = text(args, 0);
                 let theme = scoped_canvas_theme(core, &key, &global, &texts(args, 5));
-                term_value(core, &key, &theme).to_value()
+                let mut t = term_value(core, &key, &theme);
+                // Its theme's background image (themeBgs).
+                (t.bg_image, t.bg_opacity, t.bg_fit) = theme_bg(theme.id, &texts(args, 6));
+                t.to_value()
             }
             "gotoList" => {
                 // (activeHost, now, demoMode, settledTabs, open terminal key)
@@ -2082,6 +2131,7 @@ impl Regina {
         self.core.tick(number(args, 1));
         let global = themes::by_id(&text(args, 2));
         let scopes = texts(args, 3);
+        let bgs = texts(args, 4);
         let live = answers_live();
         let mut out = Vec::new();
         for key in texts(args, 0) {
@@ -2091,6 +2141,7 @@ impl Regina {
             let view = terminal::frame(&key).map_err(DataError::Unavailable)?;
             self.sync_terminal(&key);
             let rows = if live { None } else { Some(term_value(&self.core, &key, &theme)) };
+            let (bg_image, bg_opacity, bg_fit) = theme_bg(theme.id, &bgs);
             out.push(
                 PaneFrame {
                     key,
@@ -2101,6 +2152,9 @@ impl Regina {
                     cursor_col: rows.as_ref().map_or(-1.0, |t| t.cursor_col),
                     cursor_row: rows.as_ref().map_or(-1.0, |t| t.cursor_row),
                     lines: rows.map(|t| t.lines).unwrap_or_default(),
+                    bg_image,
+                    bg_opacity,
+                    bg_fit,
                 }
                 .to_value(),
             );
@@ -2456,6 +2510,14 @@ impl DataSource for Regina {
         if source == "downloadReady" {
             return self.download_ready();
         }
+        if source == "themeBackgroundCheck" {
+            // A picked file is Exact's copy under app:/tmp, read through Exact's storage (`parse` checks its bytes).
+            let path = text(args, 0);
+            if path.starts_with("app:/") {
+                return Ok(Answer::Later(storage::request("fs.readFile", json!({"path": path}))));
+            }
+            return Ok(Answer::Now(background_check(&path)));
+        }
         if let Some(answer) = pure(source, args) {
             return answer.map(Answer::Now);
         }
@@ -2491,6 +2553,16 @@ impl DataSource for Regina {
         let result = storage::response(outcome);
         if source == "terminalUpload" || source == "terminalClipImage" {
             return self.uploaded(result);
+        }
+        if source == "themeBackgroundCheck" {
+            let dir = regina_app::settings_file::app_dir().join("backgrounds");
+            return Ok(Answer::Now(match regina_app::transfer::picked_bytes(result.map(|v| v.to_string())) {
+                Ok(b) => match background::prepare_bytes(&b, &dir) {
+                    Ok(p) => ok(p.to_string_lossy().into_owned()),
+                    Err(e) => refused(e),
+                },
+                Err(e) => refused(format!("Cannot read the picked file: {e}.")),
+            }));
         }
         if source == "terminalDrop" {
             if let Some(job) = self.drop_job.as_mut() {

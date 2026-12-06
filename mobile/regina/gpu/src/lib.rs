@@ -110,6 +110,12 @@ pub struct Terminal {
     active_at: f64,
     /// The scroll position thumb stays (the `scrollbar` input, the `pane_scrollbars` setting).
     scrollbar: bool,
+    /// The theme's background image (the `bg`, `bg_opacity` and `bg_fit` inputs): the data crate's prepared
+    /// RGBA copy, drawn behind the text; "" for none.
+    bg_path: String,
+    bg_opacity: f32,
+    bg_fit: Fit,
+    background: Option<Background>,
     gpu: Option<Gpu>,
     waker: Option<SurfaceWaker>,
     published: Option<String>,
@@ -128,6 +134,10 @@ impl Default for Terminal {
             scroll_speed: 1.0,
             ligatures: false,
             family: String::new(),
+            bg_path: String::new(),
+            bg_opacity: 0.0,
+            bg_fit: Fit::Cover,
+            background: None,
             bar_drag: false,
             focused: true,
             size: (0.0, 0.0),
@@ -400,13 +410,29 @@ impl Surface for Terminal {
             ("scroll_speed", Value::Number(1.0)),
             ("ligatures", Value::Bool(false)),
             ("family", Value::str("")),
+            ("bg", Value::str("")),
+            ("bg_opacity", Value::Number(0.0)),
+            ("bg_fit", Value::str("cover")),
         ]
     }
 
     fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures, family] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected 10 inputs, got {}", inputs.len())));
+        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures, family, bg, bg_opacity, bg_fit] = inputs else {
+            return Err(SurfaceError(format!("terminal: expected 13 inputs, got {}", inputs.len())));
         };
+        let bg = bg.as_str().ok_or_else(|| SurfaceError("terminal.bg: expected a string".into()))?.to_string();
+        let bg_opacity = number(bg_opacity, "bg_opacity")?.clamp(0.0, 1.0);
+        let bg_fit = match bg_fit.as_str().ok_or_else(|| SurfaceError("terminal.bg_fit: expected a string".into()))? {
+            "contain" => Fit::Contain,
+            "stretch" => Fit::Stretch,
+            _ => Fit::Cover,
+        };
+        if (bg != self.bg_path) || bg_opacity != self.bg_opacity || bg_fit != self.bg_fit {
+            self.fresh = true;
+        }
+        self.bg_path = bg;
+        self.bg_opacity = bg_opacity;
+        self.bg_fit = bg_fit;
         self.scroll_speed = number(scroll_speed, "scroll_speed")?.clamp(0.1, 5.0);
         let ligatures = ligatures.as_bool().ok_or_else(|| SurfaceError("terminal.ligatures: expected a boolean".into()))?;
         let family = family.as_str().ok_or_else(|| SurfaceError("terminal.family: expected a string".into()))?.to_string();
@@ -690,6 +716,20 @@ impl Surface for Terminal {
             .flat_map(|f| f.to_le_bytes())
             .collect();
         queue.write_buffer(&gpu.uniform, 0, &uniform);
+        // The background image: read once per file (the data crate's RGBA copy), kept on the GPU, placed each frame.
+        let background = if self.bg_path.is_empty() || self.bg_opacity <= 0.0 {
+            None
+        } else {
+            let bgr = match self.background.take() {
+                Some(b) if b.format == format => b,
+                _ => Background::new(device, format),
+            };
+            let mut bgr = bgr;
+            bgr.load(device, queue, &self.bg_path);
+            let placed = bgr.place(queue, (w as f32, h as f32), self.bg_opacity, self.bg_fit);
+            self.background = Some(bgr);
+            placed.then_some(())
+        };
         {
             let bg = self.frame.bg;
             let lin = |c: u8| {
@@ -709,6 +749,10 @@ impl Surface for Terminal {
                 })],
                 ..Default::default()
             });
+            // The picture first, over the theme's background: the cells' own backgrounds and the text over it.
+            if let (Some(()), Some(b)) = (background, self.background.as_ref()) {
+                b.draw(&mut pass);
+            }
             if count > 0 {
                 pass.set_pipeline(&gpu.pipeline);
                 pass.set_bind_group(0, &gpu.bind, &[]);
@@ -738,6 +782,195 @@ impl Surface for Terminal {
             || since_scroll < INDICATOR_MS + 400.0
             || blinking
             || !self.out.is_empty()
+    }
+}
+
+/// How a background image fills the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// Covers the canvas, cut at its edges (CSS's `cover`).
+    Cover,
+    /// Inside the canvas, whole (CSS's `contain`).
+    Contain,
+    /// Stretched to the canvas.
+    Stretch,
+}
+
+/// The background image's shader: one quad, the picture sampled at the opacity asked for, premultiplied.
+pub const BACKGROUND_SHADER: &str = r#"
+struct B { rect: vec4<f32>, uv: vec4<f32>, a: vec4<f32> }
+@group(0) @binding(0) var<uniform> b: B;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+struct O { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
+  let c = vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
+  var o: O;
+  o.pos = vec4<f32>(mix(b.rect.x, b.rect.z, c.x), mix(b.rect.y, b.rect.w, c.y), 0.0, 1.0);
+  o.uv = vec2<f32>(mix(b.uv.x, b.uv.z, c.x), mix(b.uv.y, b.uv.w, c.y));
+  return o;
+}
+@fragment fn fs(i: O) -> @location(0) vec4<f32> {
+  let t = textureSample(tex, samp, i.uv);
+  let a = t.a * b.a.x;
+  return vec4<f32>(t.rgb * a, a);
+}
+"#;
+
+/// Where the picture goes on a `w` x `h` canvas, in clip space (left, top, right, bottom).
+fn placement(w: f32, h: f32, iw: f32, ih: f32, fit: Fit) -> [f32; 4] {
+    let (dw, dh) = match fit {
+        Fit::Stretch => (w, h),
+        Fit::Cover => {
+            let s = (w / iw).max(h / ih);
+            (iw * s, ih * s)
+        }
+        Fit::Contain => {
+            let s = (w / iw).min(h / ih);
+            (iw * s, ih * s)
+        }
+    };
+    let (x0, y0) = ((w - dw) / 2.0, (h - dh) / 2.0);
+    let ndc = |x: f32, y: f32| (x / w * 2.0 - 1.0, 1.0 - y / h * 2.0);
+    let (l, t) = ndc(x0, y0);
+    let (r, b) = ndc(x0 + dw, y0 + dh);
+    [l, t, r, b]
+}
+
+/// The pixels of a prepared copy: `RGBA`, width and height (little-endian u32), then the pixels.
+fn read_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 12 || &data[..4] != b"RGBA" {
+        return None;
+    }
+    let w = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    let h = u32::from_le_bytes(data[8..12].try_into().ok()?);
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    (w > 0 && h > 0 && data.len() == 12 + len).then(|| (w, h, data[12..].to_vec()))
+}
+
+/// The background image on the GPU: its pipeline, and the texture of the file last read.
+struct Background {
+    format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform: wgpu::Buffer,
+    /// The file read (also when it could not be: it is not read again every frame), and its bind group and size.
+    loaded: String,
+    texture: Option<(wgpu::BindGroup, f32, f32)>,
+}
+
+impl Background {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Background {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("terminal background"), source: wgpu::ShaderSource::Wgsl(BACKGROUND_SHADER.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terminal background"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("terminal background"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terminal background"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terminal background"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("terminal background"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        Background { format, pipeline, layout, sampler, uniform, loaded: String::new(), texture: None }
+    }
+
+    /// Reads `path` into a texture when it is not the file read last.
+    fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &str) {
+        if self.loaded == path {
+            return;
+        }
+        self.loaded = path.to_string();
+        self.texture = None;
+        let Some((w, h, pixels)) = read_rgba(path) else { return };
+        let max = device.limits().max_texture_dimension_2d;
+        if w > max || h > max {
+            return;
+        }
+        // The copy holds sRGB values: an sRGB target samples them as linear light, as the text's colours are.
+        let tex_format = if self.format.is_srgb() { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terminal background"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: tex_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            size,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terminal background"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.texture = Some((bind, w as f32, h as f32));
+    }
+
+    /// Writes where the picture goes and how opaque it is; false when there is no picture to draw.
+    fn place(&self, queue: &wgpu::Queue, (w, h): (f32, f32), opacity: f32, fit: Fit) -> bool {
+        let Some((_, iw, ih)) = &self.texture else { return false };
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let rect = placement(w, h, *iw, *ih, fit);
+        let data: Vec<u8> = rect.iter().chain(&[0.0, 0.0, 1.0, 1.0]).chain(&[opacity, 0.0, 0.0, 0.0]).flat_map(|f| f.to_le_bytes()).collect();
+        queue.write_buffer(&self.uniform, 0, &data);
+        true
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some((bind, _, _)) = &self.texture {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
     }
 }
 
@@ -1095,7 +1328,7 @@ mod tests {
     /// A frame bound with `frame` as its only change from the defaults.
     fn bind_frame(t: &mut Terminal, frame: &Frame) {
         t.bind(
-            &[Value::str(&frame.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str("")],
+            &[Value::str(&frame.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
             None,
         )
         .unwrap();
@@ -1161,13 +1394,13 @@ mod tests {
     #[test]
     fn the_family_input_picks_the_font_and_an_unknown_family_keeps_the_bundled_one() {
         let mut t = Terminal::default();
-        assert_eq!(Terminal::default().arguments().last().map(|(n, v)| (*n, v.clone())), Some(("family", Value::str(""))));
+        assert_eq!(Terminal::default().arguments().iter().find(|(n, _)| *n == "family").map(|(n, v)| (*n, v.clone())), Some(("family", Value::str(""))));
         t.set_scale(1.0);
         t.size(400.0, 300.0);
         let bundled = t.renderer.as_ref().unwrap().glyphs.metrics();
         let bind = |t: &mut Terminal, family: &str| {
             t.bind(
-                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(family)],
+                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(family), Value::str(""), Value::Number(0.0), Value::str("cover")],
                 None,
             )
             .unwrap()
@@ -1189,7 +1422,7 @@ mod tests {
         assert!(!t.renderer.as_ref().unwrap().glyphs.ligatures(), "off unless the setting asks");
         let bind = |t: &mut Terminal, on: bool| {
             t.bind(
-                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(on), Value::str("")],
+                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(on), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
                 None,
             )
             .unwrap()
@@ -1198,5 +1431,37 @@ mod tests {
         assert!(t.renderer.as_ref().unwrap().glyphs.ligatures());
         bind(&mut t, false);
         assert!(!t.renderer.as_ref().unwrap().glyphs.ligatures());
+    }
+
+    #[test]
+    fn a_background_image_covers_fits_or_stretches_over_the_canvas() {
+        // A 200x100 picture on a 100x100 canvas.
+        let [l, t, r, b] = placement(100.0, 100.0, 200.0, 100.0, Fit::Cover);
+        assert_eq!((l, t, r, b), (-2.0, 1.0, 2.0, -1.0), "cover: full height, cut at the sides");
+        let [l, t, r, b] = placement(100.0, 100.0, 200.0, 100.0, Fit::Contain);
+        assert_eq!((l, t, r, b), (-1.0, 0.5, 1.0, -0.5), "contain: full width, bands above and below");
+        assert_eq!(placement(100.0, 100.0, 200.0, 100.0, Fit::Stretch), [-1.0, 1.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn the_background_input_is_bound_and_a_bad_copy_draws_nothing() {
+        let mut t = Terminal::default();
+        let d = std::env::temp_dir().join(format!("regina-gpu-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let good = d.join("a.rgba");
+        let mut data = b"RGBA".to_vec();
+        data.extend(2u32.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend([1, 2, 3, 255, 4, 5, 6, 255]);
+        std::fs::write(&good, &data).unwrap();
+        assert_eq!(read_rgba(good.to_str().unwrap()), Some((2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255])));
+        let short = d.join("b.rgba");
+        std::fs::write(&short, &data[..14]).unwrap();
+        assert_eq!(read_rgba(short.to_str().unwrap()), None, "a copy cut short is refused");
+        assert_eq!(read_rgba(d.join("none").to_str().unwrap()), None);
+        let inputs = [Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(good.to_str().unwrap()), Value::Number(0.4), Value::str("contain")];
+        t.bind(&inputs, None).unwrap();
+        assert_eq!((t.bg_path.as_str(), t.bg_opacity, t.bg_fit), (good.to_str().unwrap(), 0.4, Fit::Contain));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

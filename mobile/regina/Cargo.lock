@@ -3969,12 +3969,14 @@ dependencies = [
  "contract",
  "exact-data",
  "exact-runner",
+ "png",
  "regina-app",
  "regina-client",
  "regina-terminal",
  "regina-tray",
  "regina-vt",
  "serde_json",
+ "zune-jpeg",
 ]
 
 [[package]]
