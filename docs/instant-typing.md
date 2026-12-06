@@ -35,7 +35,11 @@ agent's own repaints until the agent draws the same text:
 
 An agent is recognised from what the program says about itself: an OSC 7501 status
 report, or its name in the window title (Claude Code, Codex, Antigravity, Gemini,
-opencode, ...), until it leaves the alternate screen; the app can also say so.
+opencode, ...), until it leaves the alternate screen or the PTY is seen in canonical
+(line) mode: agents read their input raw, so a line-mode PTY means a shell is running a
+command (the agent exited, or something it started reads the terminal), and a shell, an
+ssh session or a password prompt started from there is not treated as the agent's input.
+The app can also say so (that hint is kept).
 
 ## Never in front of a secret
 
@@ -45,8 +49,12 @@ Instant typing is off, and keys wait for their echo, when:
   is not known yet (the first key after attaching waits for the first ACK);
 - the caret's row (left of the caret) or one of the two rows above reads like a prompt
   for a password, passphrase, passcode, token, secret, API key, PIN, OTP or code (the word,
-  and the row ending in `:`, `?`, `>` or `›`, or the word followed by `:`); a mention such
-  as "1.2k tokens" in a transcript is not a prompt;
+  and the row ending in `:`, `?`, `>`, `›` or a full-width `：`/`？`, or the word followed by
+  `:`); a mention such as "1.2k tokens" in a transcript is not a prompt. The word for a
+  password in the languages sudo, ssh and PAM are translated into most often (Passwort, mot
+  de passe, contraseña, senha, пароль, パスワード, 密码, 비밀번호, ...) counts too;
+- the row right above the caret's names a password, passphrase, API key or private key
+  outright, even without a prompt's punctuation ("Enter your API key" over an input box);
 - the character before the caret is a mask (`*`, `•`, `●`), or the agent drew a mask where a
   key had been drawn on that row (the row is not predicted again until Enter);
 - the program asked for no prediction (below);
@@ -75,9 +83,10 @@ printf '\e[?7578h'   # do not predict my input
 printf '\e[?7578l'   # prediction allowed again
 ```
 
-The request holds until it is reset or the terminal is attached again (a new attachment
-starts without it, so a program that wants it for good sends it again when it redraws).
-It is a private mode of Regina's apps; other terminals ignore it. A program that cannot
+`7578` may also be one of a list (`CSI ? 2026;7578 h`). The request holds until it is
+reset with `CSI ? 7578 l` or a full reset (`ESC c`), also across a reconnection (a program
+reading a secret when the line dropped still is). It is a private mode of Regina's apps;
+other terminals ignore it. A program that cannot
 send it (Claude Code today) is still covered by the rules above.
 
 ## Measuring

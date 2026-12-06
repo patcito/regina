@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 #[path = "agent.rs"]
 mod agent;
 use agent::{Fast, Gate, Snap};
-pub use agent::{AGENT_UNECHOED, NO_PREDICT_OFF, NO_PREDICT_ON, PredictionMode, looks_secret};
+pub use agent::{AGENT_UNECHOED, NO_PREDICT_OFF, NO_PREDICT_ON, PredictionMode, looks_secret, names_secret};
 
 /// Termios flag bit 0: `ECHO` is enabled on the remote PTY.
 pub const FLAG_ECHO: u8 = 1;
@@ -831,8 +831,18 @@ impl Predictor {
 
     /// A new attachment: sequences restart at 1, nothing reported is trusted.
     /// `enabled`: the setting is on, the terminal is remote and the core speaks `regina_echo`.
+    /// What the program said about itself is kept: its opt-out (`CSI ? 7578 h`: a program
+    /// reading a secret when the line dropped still is) and that it is an agent (until the PTY
+    /// is seen in canonical mode).
     pub fn attach(&mut self, enabled: bool) {
-        *self = Self { enabled, pmode: self.pmode, agent_hint: self.agent_hint, ..Self::new() };
+        *self = Self {
+            enabled,
+            pmode: self.pmode,
+            agent_hint: self.agent_hint,
+            agent_seen: self.agent_seen,
+            opt_out: self.opt_out,
+            ..Self::new()
+        };
     }
 
     /// The line to the core dropped: nothing more is known about the remote PTY.
@@ -1509,6 +1519,12 @@ impl Predictor {
         if ack_seq < self.ack_seq && mode.allows() {
             // A stale ACK cannot re-enable prediction or replace a newer mode.
             return;
+        }
+        if flags & FLAG_ICANON != 0 {
+            // Agents read their input raw. A line-mode PTY is a shell running a command (the
+            // agent exited, or something it ran reads the terminal): what the program said
+            // about itself before (a status report, its name in the title) no longer counts.
+            self.agent_seen = false;
         }
         if mode == EchoMode::NoEcho {
             self.forget_prompts();

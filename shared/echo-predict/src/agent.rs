@@ -190,12 +190,59 @@ pub(super) fn agent_key(bytes: &[u8]) -> AgentKey {
     AgentKey::Edit(op)
 }
 
-/// Words that make a prompt a secret one.
-const SECRET_WORDS: &[&str] = &[
+/// Words that make a row a secret prompt even without a prompt's punctuation ("Enter your API
+/// key", "Passwort für pat"), when on the row right above the caret's. English and
+/// the languages sudo, ssh and PAM are translated into most often.
+const STRONG_SECRET_WORDS: &[&str] = &[
     "password",
     "passphrase",
     "passcode",
     "passwd",
+    "api key",
+    "api-key",
+    "apikey",
+    "private key",
+    "secret key",
+    "access key",
+    "passwort",
+    "kennwort",
+    "mot de passe",
+    "contraseña",
+    "contrasena",
+    "senha",
+    "parola d'ordine",
+    "wachtwoord",
+    "hasło",
+    "haslo",
+    "heslo",
+    "jelszó",
+    "salasana",
+    "lösenord",
+    "losenord",
+    "adgangskode",
+    "passord",
+    "şifre",
+    "sifre",
+    "parolă",
+    "пароль",
+    "κωδικός",
+    "סיסמה",
+    "كلمة المرور",
+    "パスワード",
+    "暗証番号",
+    "密码",
+    "密碼",
+    "口令",
+    "비밀번호",
+    "암호",
+    "mật khẩu",
+    "รหัสผ่าน",
+];
+
+/// Words that make a prompt a secret one.
+const SECRET_WORDS: &[&str] = &[
+    "parola",
+    "clave",
     "secret",
     "token",
     "api key",
@@ -221,20 +268,33 @@ pub(super) fn mask(c: char) -> bool {
 /// row ending in `:`, `?`, `>` or `›` (a prompt waiting for input), or the word followed by `:`.
 /// Transcript text that merely mentions a token ("1.2k tokens", "the token is set.") is not.
 pub fn looks_secret(row: &str) -> bool {
+    secret_in(row, false)
+}
+
+/// A row that names a secret outright ("Enter your API key", "Passwort für pat"): a strong
+/// secret word, whatever the punctuation. Checked on the row right above the caret's.
+pub fn names_secret(row: &str) -> bool {
+    secret_in(row, true)
+}
+
+fn secret_in(row: &str, strong_alone: bool) -> bool {
     let text: String = row.chars().filter(|c| !('\u{2500}'..='\u{257f}').contains(c)).collect::<String>().to_lowercase();
     let text = text.trim_end();
-    let prompt_end = text.ends_with([':', '?', '>', '›', '❯']);
+    let prompt_end = text.ends_with([':', '?', '>', '›', '❯', '：', '？']);
     let alnum = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric());
-    SECRET_WORDS.iter().any(|w| {
+    // Scripts written without spaces between words (CJK, Thai, ...) have no word boundary to check.
+    let spaced = |w: &str| w.chars().all(|c| c.is_ascii() || ('\u{80}'..'\u{530}').contains(&c));
+    let found = |w: &str, alone: bool| {
         text.match_indices(w).any(|(at, _)| {
             let before = text[..at].chars().next_back();
             let after_s = &text[at + w.len()..];
-            if alnum(before) || alnum(after_s.chars().next()) {
+            if spaced(w) && (alnum(before) || alnum(after_s.chars().next())) {
                 return false;
             }
-            prompt_end || after_s.trim_start().starts_with(':')
+            alone || prompt_end || after_s.trim_start().starts_with([':', '：'])
         })
-    })
+    };
+    STRONG_SECRET_WORDS.iter().any(|w| found(w, strong_alone)) || SECRET_WORDS.iter().any(|w| found(w, false))
 }
 
 /// The last finished frame, as far as typing at it is concerned. A key typed while the
@@ -290,7 +350,11 @@ impl Snap {
     /// Any of the caret's row (left of the caret) or the two rows above reads like a secret prompt.
     pub fn secret(&self) -> bool {
         let left: String = self.row[..self.caret.0 as usize].iter().collect();
-        looks_secret(&left) || self.above.iter().any(|r| looks_secret(r))
+        // Left of the caret may hold what the person typed ("fix the password check"): only a
+        // prompt's punctuation makes it a secret prompt there.
+        looks_secret(&left)
+            || self.above.iter().any(|r| looks_secret(r))
+            || self.above.first().is_some_and(|r| names_secret(r))
     }
 }
 
@@ -477,36 +541,73 @@ pub(super) struct Gate {
     pub empties: bool,
 }
 
-/// The signals in `tail ++ bytes`, in order: `0` the opt-out on, `1` off, `2` an OSC 7501
-/// report. `tail` keeps the last bytes, so a sequence split across two chunks is found
-/// once (a match is reported in the call whose bytes complete it).
+/// The longest unfinished escape sequence kept between two chunks of output.
+const SIGNAL_TAIL_MAX: usize = 64;
+
+/// What the escape sequence at the start of `s` says: `Err(())` when it is not finished yet
+/// (more bytes may complete it), `Ok(None)` for one that is no signal.
+fn signal_at(s: &[u8]) -> Result<Option<usize>, ()> {
+    debug_assert_eq!(s.first(), Some(&0x1b));
+    match s.get(1) {
+        None => Err(()),
+        // RIS: a full reset ends an opt-out.
+        Some(b'c') => Ok(Some(1)),
+        Some(b'[') => {
+            if s.get(2).is_none() {
+                return Err(());
+            }
+            if s[2] != b'?' {
+                return Ok(None);
+            }
+            // `CSI ? Pm h` / `CSI ? Pm l`: 7578 anywhere in the list (`CSI ? 25;7578 h`).
+            let params = &s[3..];
+            let Some(end) = params.iter().position(|b| !(b.is_ascii_digit() || *b == b';')) else { return Err(()) };
+            let on = match params[end] {
+                b'h' => 0,
+                b'l' => 1,
+                _ => return Ok(None),
+            };
+            Ok(params[..end].split(|b| *b == b';').any(|p| p == b"7578").then_some(on))
+        }
+        Some(b']') => {
+            // An OSC 7501 report counts with the byte after its prefix (`?` is the query).
+            let n = s.len().min(STATUS_REPORT.len() + 1);
+            if s[..n.min(STATUS_REPORT.len())] != STATUS_REPORT[..n.min(STATUS_REPORT.len())] {
+                return Ok(None);
+            }
+            if n <= STATUS_REPORT.len() {
+                return Err(());
+            }
+            Ok((s[STATUS_REPORT.len()] != b'?').then_some(2))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+/// The signals in `tail ++ bytes`, in order: `0` the opt-out on (`CSI ? 7578 h`, also within a
+/// list of modes), `1` off (`CSI ? 7578 l`, or a full reset `ESC c`), `2` an OSC 7501 report.
+/// `tail` keeps an escape sequence left unfinished at the end of the last chunk, so one split
+/// across chunks is found once, in the call whose bytes complete it.
 pub(super) fn scan(tail: &mut Vec<u8>, bytes: &[u8]) -> Vec<usize> {
-    // A report counts with the byte after its prefix (`?` is the query).
-    let pats: [&[u8]; 3] = [NO_PREDICT_ON, NO_PREDICT_OFF, STATUS_REPORT];
-    let old = tail.len();
     let mut joined = std::mem::take(tail);
     joined.extend_from_slice(bytes);
-    let mut found: Vec<(usize, usize)> = Vec::new();
-    for (i, p) in pats.iter().enumerate() {
-        let need = p.len() + usize::from(i == 2);
-        let mut from = 0;
-        while let Some(at) = joined[from..].windows(p.len()).position(|w| w == *p) {
-            let at = from + at;
-            from = at + 1;
-            if at + need > joined.len() || at + need <= old {
-                // Not complete yet (seen again next time), or completed in an earlier call.
-                continue;
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = joined[from..].iter().position(|&b| b == 0x1b) {
+        let at = from + at;
+        from = at + 1;
+        match signal_at(&joined[at..]) {
+            Ok(Some(i)) => found.push(i),
+            Ok(None) => {}
+            Err(()) => {
+                if joined.len() - at <= SIGNAL_TAIL_MAX {
+                    *tail = joined[at..].to_vec();
+                }
+                break;
             }
-            if i == 2 && joined[at + p.len()] == b'?' {
-                continue;
-            }
-            found.push((at, i));
         }
     }
-    found.sort();
-    let keep = 12.min(joined.len());
-    *tail = joined[joined.len() - keep..].to_vec();
-    found.into_iter().map(|(_, i)| i).collect()
+    found
 }
 
 impl Predictor {
@@ -1263,6 +1364,86 @@ mod tests {
         {
             assert!(!looks_secret(s), "{s}");
         }
+        // Translated prompts (sudo, ssh and PAM are localised), full-width punctuation, scripts
+        // without spaces between words.
+        for s in [
+            "[sudo] Passwort für pat: ",
+            "Mot de passe :",
+            "Contraseña:",
+            "Пароль:",
+            "パスワード：",
+            "パスワードを入力してください：",
+            "请输入密码：",
+            "비밀번호:",
+            "Şifre:",
+            "Hasło:",
+            "Parola:",
+        ] {
+            assert!(looks_secret(s), "{s}");
+        }
+        // Named outright, without a prompt's punctuation (on the row right above the caret).
+        for s in ["Enter your API key", "  Paste your OpenAI API key below", "Passwort für pat", "Private key passphrase"] {
+            assert!(names_secret(s), "{s}");
+        }
+        for s in ["I updated the code.", "Claude Code v2", "1.2k tokens", "the secret sauce", "spinning"] {
+            assert!(!names_secret(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_secret_named_on_the_row_above_stops_instant_keys_but_not_two_rows_up() {
+        let (mut rig, agent) = started(Kind::Claude, PredictionMode::Agents, true);
+        rig.out(b"\x1b[20;1H\x1b[2KEnter your API key\x1b[21;3H");
+        rig.key(b"s");
+        assert!(!rig.p.is_showing(), "named on the row above");
+        assert_eq!(rig.shows(agent.row), "❯");
+        // A transcript line two rows up that mentions a password, with no prompt's punctuation.
+        let (mut rig, _) = started(Kind::Claude, PredictionMode::Agents, true);
+        rig.out(b"\x1b[19;1H\x1b[2KI fixed the password check\x1b[20;1H\x1b[2K\x1b[21;3H");
+        rig.key(b"s");
+        assert!(rig.p.is_showing(), "a mention two rows up is not a prompt");
+    }
+
+    #[test]
+    fn the_opt_out_is_found_in_a_list_of_modes_kept_across_attachments_and_reset() {
+        let mut tail = Vec::new();
+        assert_eq!(scan(&mut tail, b"\x1b[?25;7578h"), vec![0]);
+        assert_eq!(scan(&mut tail, b"\x1b[?1049;7578;25l"), vec![1]);
+        assert!(scan(&mut tail, b"\x1b[?17578h\x1b[?75780h\x1b[7578h").is_empty(), "not mode 7578");
+        assert!(scan(&mut tail, b"x\x1b[?2").is_empty());
+        assert_eq!(scan(&mut tail, b"5;75"), Vec::<usize>::new());
+        assert_eq!(scan(&mut tail, b"78h rest"), vec![0], "split across three chunks");
+        assert!(scan(&mut tail, b"more").is_empty(), "reported once");
+        assert_eq!(scan(&mut tail, b"\x1bc"), vec![1], "a full reset");
+        let (mut rig, _) = started(Kind::Claude, PredictionMode::Agents, true);
+        rig.out(b"\x1b[?2026;7578h\x1b[?2026l");
+        assert!(rig.p.opted_out());
+        rig.p.attach(true);
+        assert!(rig.p.opted_out(), "a program reading a secret when the line dropped still is");
+        assert!(rig.p.is_agent());
+        rig.p.on_pty_state(RAW, 0, rig.now);
+        rig.out(b"\x1b[?7578l");
+        assert!(!rig.p.opted_out());
+    }
+
+    #[test]
+    fn a_line_mode_pty_means_the_agent_is_no_longer_in_front() {
+        // The agent named itself in its title, then exited to the shell, which runs a command
+        // (canonical mode): a shell or ssh session started from there is not an agent's input.
+        let (mut rig, _) = started(Kind::Codex, PredictionMode::Agents, false);
+        rig.p.set_title("codex");
+        assert!(rig.p.is_agent());
+        rig.seq += 1;
+        rig.p.on_passive_input(rig.seq, b"\x1b[I");
+        rig.p.on_pty_state(FLAG_ICANON | FLAG_ECHO, rig.seq, rig.now);
+        assert!(!rig.p.is_agent());
+        rig.p.on_pty_state(RAW, rig.seq, rig.now);
+        rig.key(b"s");
+        assert!(!rig.p.is_showing(), "back in raw mode (ssh, a password read raw): no instant keys");
+        // The app's own hint is not a guess from the screen: it stays.
+        let (mut rig, _) = started(Kind::Claude, PredictionMode::Agents, true);
+        rig.p.on_pty_state(FLAG_ICANON, rig.seq, rig.now);
+        assert!(rig.p.is_agent());
     }
 
     #[test]
