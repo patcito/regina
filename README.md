@@ -36,7 +36,7 @@
   - Claude Code and Codex resume on their session after a lost terminal through `scripts/agent-resume` (a SessionStart and UserPromptSubmit hook that sends OSC 7577 with `claude --resume <id>` or `codex resume <id>`, keeping only known flags). The record and the terminal's token are saved in `terminals.json`, so they survive a core restart and a reboot. See [scripts/agent-resume/README.md](scripts/agent-resume/README.md).
 - **Agents follow the light or dark theme ([docs/agent-theme.md](docs/agent-theme.md))**:
   - The core answers a program's colour questions (OSC 10/11/12, `CSI ?996n`) from the colours the app draws that terminal in (its tab's, space's or host's theme, else the app's), and tells programs that turned on mode 2031 when they change (`CSI ?997;1n` dark, `;2n` light). With several viewers, the most recently active one's colours count.
-  - `agent.theme` (feature `agent_theme`) sets one theme key per installed agent on the core's machine and can put it back: Claude Code `theme: auto`, opencode `theme.mode: system`, Antigravity `colorScheme: adaptive`, Grok's light or dark theme; Codex needs nothing. Only the user's own files, only that key, values the user chose are left alone.
+  - `agent.theme` (feature `agent_theme`) sets one theme key per installed agent on the core's machine and can put it back: Claude Code `theme: auto`, opencode `theme.mode: system`, Antigravity `colorScheme: adaptive`, Grok's light or dark theme; Codex needs nothing. Only the user's own files, only that key, values the user chose are left alone. The apps ask each host's core from Settings > Themes > Agents (on unless turned off; off puts the values back).
 
 ## Repository Layout
 

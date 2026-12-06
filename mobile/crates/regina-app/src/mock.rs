@@ -153,6 +153,8 @@ pub struct MockBackend {
     /// how many `project.icon` calls were made.
     pub old_core: bool,
     pub icon_calls: u64,
+    /// Each `agent.theme` call: (host, params).
+    pub agent_theme_calls: Vec<(String, String)>,
 }
 
 impl Default for MockBackend {
@@ -436,6 +438,7 @@ impl MockBackend {
             exec_seq: 0,
             old_core: false,
             icon_calls: 0,
+            agent_theme_calls: Vec::new(),
         }
     }
 
@@ -839,9 +842,9 @@ impl Backend for MockBackend {
         let h = self.hosts.get(host)?;
         h.state.is_connected().then(|| ServerInfo {
             version: "rgn 0.1.26".into(),
-            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE]
+            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE]
                 .into_iter()
-                .filter(|f| !self.old_core || *f != crate::project_icons::FEATURE)
+                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE))
                 .map(String::from)
                 .collect(),
             machine: h.config.name.clone(),
@@ -1233,6 +1236,18 @@ impl Backend for MockBackend {
                     }
                     None => serde_json::json!({"root": if cwd.is_empty() { serde_json::Value::Null } else { cwd.into() }, "icon": null}),
                 }
+                .to_string())
+            }
+            // The demo machine's agents: Claude Code installed (its theme goes to auto), the others not.
+            "agent.theme" if self.old_core => Err("unknown method agent.theme".to_string()),
+            "agent.theme" => {
+                self.agent_theme_calls.push((host.to_string(), params.clone()));
+                let restore = p.get("restore").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (status, value) = if restore { ("restored", "dark") } else { ("set", "auto") };
+                Ok(serde_json::json!({"agents": [
+                    {"agent": "claude", "file": format!("{HOME}/.claude.json"), "status": status, "value": value, "live": true, "note": ""},
+                    {"agent": "codex", "file": null, "status": "absent", "value": null, "live": false, "note": "not installed here"},
+                ]})
                 .to_string())
             }
             other => Err(format!("the demo core has no {other}")),

@@ -529,6 +529,12 @@ shape CoreStatus
 // A previous server's state that the active host's core found and offers to import
 // (`server.status.previous_state`): one button, `server.import_previous`. `error`: why the
 // last import failed (`server.status.import_error`), "" when it did not; the button tries again.
+// One agent on the active host as its core last said (Settings > Themes > Agents, docs/agent-theme.md).
+shape AgentRow
+  id: string
+  name: string
+  line: string
+
 shape PreviousState
   offered: bool
   path: string
@@ -807,6 +813,10 @@ component Regina
   state winH = 0
   state themeLight = "" persist
   state themeDark = "" persist
+  // Settings > Themes > Agents: the agents installed where a host's terminals run (Claude Code, Codex, opencode,
+  // Antigravity, Grok) are switched to light or dark with that host's theme by its core (docs/agent-theme.md). On
+  // unless turned off; off asks each core to put back what it changed.
+  state agentTheme = true persist
   // The system tray icon (Linux; settings.json: tray). On unless turned off.
   state trayOn = true persist
   state traySeen = 0
@@ -1032,6 +1042,8 @@ component Regina
   resource mach = machines(home.activeHost, now, demoMode) when onPage == "machines" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   // The active host's core found a previous server's state (after an upgrade): the import banner.
   resource prevSt = previousState(home.activeHost, now, demoMode) when home.activeHost != "" and now > 0 as shape PreviousState else empty(offered=false, path="", busy=false, note="", error="") transient
+  // What the active host's agents were set to (Settings > Themes > Agents).
+  resource agentThemeList = agentThemeRows(home.activeHost, now, demoMode) when onPage == "themes" and home.activeHost != "" as shape AgentRow[] else empty() transient
   // The system's appearance ("light" or "dark"): what a light/dark theme pair follows when Appearance is Auto.
   resource sysApp = systemAppearance(now) when desktop and now > 0 as shape string else empty()
   resource themeList = themes() as shape Theme[] else empty()
@@ -1088,6 +1100,7 @@ component Regina
   mutation stepped as shape Reply refreshes coreSt then afterStep
   mutation machined as shape Reply refreshes mach then afterMachine
   mutation imported as shape Reply refreshes prevSt then afterImport
+  mutation agentThemeSent as shape Reply refreshes agentThemeList
   mutation worktreeEdited as shape Reply queue refreshes wt, home then afterWorktree
   mutation notified as shape Reply
   mutation notifyAcked as shape Reply
@@ -2133,6 +2146,14 @@ component Regina
     themeBgs = bgSet(themeBgs, themeNow, "", 0, "", "")
     bgError = ""
   // Each change of the list deletes the copies it no longer draws (a picture removed or replaced: up to 59 MB each).
+  // The agents follow the theme: the switch, the app's theme and the scoped ones go to regina-app, which tells
+  // each connected host's core (a host that connects later is told then).
+  task agentThemeSync when now > 0 key=`${agentTheme}|${themeNow}|${themeScopes.join("\n")}`
+    after(1, agentThemeSyncNow)
+  action agentThemeSyncNow
+    send agentThemeSent = agentThemeSet(agentTheme, themeNow, themeScopes)
+  action setAgentTheme(on: bool)
+    agentTheme = on
   task pruneBgs key=themeBgs.join("\n")
     after(1, pruneBgsNow)
   action pruneBgsNow
@@ -4339,6 +4360,19 @@ component Regina
                         option t.name value=t.id
                   footer
                     text "A theme for each appearance of the system, as 0.1.27's theme.light and theme.dark. Interface > Appearance picks which one shows: Auto follows the system." testId="theme-pair-hint"
+                section
+                  header
+                    text "Agents"
+                  row
+                    text "Switch Agents to Light or Dark" flex=1
+                    input type="checkbox" switch checked=agentTheme change=setAgentTheme aria-label="Switch Agents to Light or Dark with the Theme" testId="set-agent-theme"
+                  if agentTheme
+                    for a in agentThemeList key=a.id
+                      row
+                        text a.name flex=1
+                        text a.line color=ui.muted testId=`agent-theme-${a.id}`
+                  footer
+                    text (agentTheme ? "Claude Code, Codex, opencode, Antigravity and Grok switch to light or dark with this theme (a host's own theme counts for that host). Only their theme setting is changed, on the computer where they run. Codex and Grok change in sessions started afterwards." : "Agents keep their own theme settings. The ones Regina changed were put back.") color=ui.muted testId="agent-theme-hint"
               if e.params.page == "terminal"
                 section
                   header

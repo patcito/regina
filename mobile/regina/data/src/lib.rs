@@ -62,7 +62,7 @@ mod shapes {
     include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 }
 use shapes::{
-    AppColors, About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
+    AgentRow, AppColors, About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
     CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
@@ -595,6 +595,31 @@ fn theme_bg(id: &str, bgs: &[String]) -> (String, f64, String) {
     }
 }
 
+/// An agent's name as Settings shows it.
+fn agent_name(agent: &str) -> &str {
+    match agent {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "opencode",
+        "agy" => "Antigravity",
+        "grok" => "Grok",
+        other => other,
+    }
+}
+
+/// What an agent does with the theme, in a few words (Settings > Themes > Agents).
+fn agent_line(a: &regina_app::agent_theme::AgentState) -> String {
+    let value = if a.value.is_empty() { String::new() } else { format!(" ({})", a.value) };
+    match a.status.as_str() {
+        "set" | "already" | "follows" if a.live => format!("Follows the theme{value}"),
+        "set" | "already" | "follows" => format!("New sessions follow the theme{value}"),
+        "kept" => format!("Left as you set it{value}"),
+        "restored" | "unchanged" => format!("Its own setting{value}"),
+        "error" => "Could not be changed".into(),
+        other => other.into(),
+    }
+}
+
 /// `themeBackgroundPrune(themeBgs)`, sent each time the list changes: the copies the previous list drew and this one
 /// does not are deleted from `backgrounds/` (background.rs `forget`). The first list seen (at launch) deletes nothing.
 fn background_prune(bgs: &[String]) -> Value {
@@ -936,6 +961,7 @@ fn placeholder(source: &str) -> Option<Value> {
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
         "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new() }.to_value(),
+        "agentThemeRows" => Value::list(vec![]),
         "controlInbox" => Value::list(vec![]),
         "controlAck" => reply(true, String::new(), "", String::new()),
         "coreStatus" => CoreStatus {
@@ -1136,6 +1162,24 @@ impl Regina {
                 core.tick(number(args, 1));
                 let v = core.previous_state(&text(args, 0));
                 PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note, error: v.error }.to_value()
+            }
+            // Settings > Themes > Agents (docs/agent-theme.md): (on, themeNow, themeScopes). regina-app tells each
+            // connected host's core the light or dark of that host's theme, or to put its agents back when off.
+            "agentThemeSet" => {
+                core.set_agent_theme(flag(args, 0), &text(args, 1), &texts(args, 2));
+                ok("")
+            }
+            // What the active host's agents are set to after the app's last call: (host, now, demoMode).
+            "agentThemeRows" => {
+                core.set_demo(flag(args, 2));
+                core.tick(number(args, 1));
+                let rows: Vec<Value> = core
+                    .agent_theme_agents(&text(args, 0))
+                    .into_iter()
+                    .filter(|a| a.status != "absent")
+                    .map(|a| AgentRow { id: a.agent.clone(), name: agent_name(&a.agent).into(), line: agent_line(&a) }.to_value())
+                    .collect();
+                Value::list(rows)
             }
             "importPrevious" => {
                 core.set_demo(flag(args, 1));
@@ -2456,7 +2500,7 @@ impl Regina {
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
         "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
-        "machines" | "worktreeView" | "previousState" => Some(number(args, 1)),
+        "machines" | "worktreeView" | "previousState" | "agentThemeRows" => Some(number(args, 1)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
         _ => None,
     }
