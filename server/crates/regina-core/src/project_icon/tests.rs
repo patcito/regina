@@ -212,6 +212,9 @@ fn nothing_outside_the_root_is_read_through_a_link() {
         std::os::unix::fs::symlink(f.home.join("outside/favicon.png"), f.home.join("proj/favicon.png")).unwrap();
         std::os::unix::fs::symlink(f.home.join("outside"), f.home.join("proj/public")).unwrap();
         assert_eq!(f.picked("proj"), None);
+        // Nor through a link earlier in the path: `public/icons` is `outside/icons`.
+        f.put("outside/icons/favicon.png", &png(16, 16));
+        assert_eq!(f.picked("proj"), None);
         // A link that stays inside is fine.
         f.put("proj/brand/mark.svg", SVG);
         std::os::unix::fs::symlink(f.home.join("proj/brand/mark.svg"), f.home.join("proj/logo.svg")).unwrap();
@@ -253,9 +256,30 @@ fn pngs_are_checked_by_their_header() {
 
 #[test]
 fn webp_goes_as_it_is_when_small() {
-    let mut w = b"RIFF\x20\0\0\0WEBPVP8 ".to_vec();
-    w.extend_from_slice(&[0u8; 20]);
+    // VP8 (lossy): frame tag, start code, 14-bit width and height.
+    let mut w = b"RIFF\x20\0\0\0WEBPVP8 \x14\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
+    w.extend_from_slice(&[32, 0, 32, 0]);
+    w.extend_from_slice(&[0u8; 10]);
+    assert_eq!(webp_size(&w), Some((32, 32)));
     assert_eq!(picture(&w).map(|x| x.0), Some("image/webp"));
+    // VP8L (lossless): signature, then width-1 and height-1 in 14 bits each.
+    let mut l = b"RIFF\x20\0\0\0WEBPVP8L\x10\0\0\0\x2f".to_vec();
+    l.extend_from_slice(&(63u32 | (15 << 14)).to_le_bytes());
+    l.extend_from_slice(&[0u8; 10]);
+    assert_eq!(webp_size(&l), Some((64, 16)));
+    // VP8X (extended): canvas width-1 and height-1 in 24 bits each.
+    let mut x = b"RIFF\x20\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+    x.extend_from_slice(&[127, 0, 0, 127, 0, 0]);
+    assert_eq!(webp_size(&x), Some((128, 128)));
+    // A small file that declares a huge canvas (the app would decode all of it), or none: refused.
+    let mut bomb = x.clone();
+    bomb[24..30].copy_from_slice(&[0xff, 0x3f, 0, 0xff, 0x3f, 0]);
+    assert_eq!(webp_size(&bomb), None);
+    assert_eq!(picture(&bomb), None);
+    let mut zero = w.clone();
+    zero[26..30].copy_from_slice(&[0, 0, 0, 0]);
+    assert_eq!(picture(&zero), None);
+    assert_eq!(picture(&b"RIFF\x20\0\0\0WEBPVP8 "[..]), None);
 }
 
 #[test]
@@ -313,6 +337,10 @@ fn an_svg_that_could_run_or_load_something_is_refused() {
         b"<svg><style>@import url(x.css);</style></svg>",
         b"<svg><foreignObject><p>x</p></foreignObject></svg>",
         b"<svg><a href=\"javascript:x()\"/></svg>",
+        b"<svg><image><animate attributeName=\"href\" values=\"https://x/a.png\"/></image></svg>",
+        b"<svg><image><set attributeName=\"href\" to=\"https://x/a.png\"/></image></svg>",
+        b"<svg><style>rect{fill:u\\72l(https://x/y)}</style></svg>",
+        b"<svg><rect style=\"fill:&#117;rl(https://x/y)\"/></svg>",
         b"not an svg",
         b"<html><body/></html>",
         b"<svg>\xff\xfe</svg>",

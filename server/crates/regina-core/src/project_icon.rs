@@ -230,15 +230,10 @@ impl Ranked {
     }
 }
 
-/// A file inside `root` that is a regular file (a link only when it stays inside the root).
+/// A file inside `root` that is a regular file. Every component is resolved, not only the last:
+/// `public/icons/favicon.png` with `public` a link out of the root is outside it.
 fn inside_file(root: &Path, path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => true,
-        Ok(m) if m.file_type().is_symlink() => {
-            std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(root) && real.is_file())
-        }
-        _ => false,
-    }
+    std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(root) && std::fs::symlink_metadata(&real).is_ok_and(|m| m.is_file()))
 }
 
 /// The root's candidates, best first (rule 2), within `time`.
@@ -305,7 +300,11 @@ pub fn candidates(root: &Path, time: Duration) -> Vec<PathBuf> {
 /// The icon for `cwd`: the root and what to show (rules 1-3, then the first candidate that can be sent).
 pub fn detect(cwd: &Path, home: &Path, time: Duration) -> Option<(PathBuf, Option<Icon>)> {
     let root = root_for(cwd, home)?;
-    let icon = candidates(&root, time).into_iter().find_map(|p| load(&p));
+    // Read where the file really is, and only if that is still inside the root.
+    let icon = candidates(&root, time).into_iter().find_map(|p| {
+        let real = std::fs::canonicalize(&p).ok().filter(|r| r.starts_with(&root))?;
+        load(&real).map(|i| Icon { path: p, ..i })
+    });
     Some((root, icon))
 }
 
@@ -320,7 +319,8 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NONBLOCK);
+        // A link put in its place since it was checked is not followed.
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let f = o.open(path).ok()?;
     let md = f.metadata().ok()?;
@@ -348,7 +348,7 @@ pub fn picture(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
         return ico(bytes).map(|b| ("image/png", b));
     }
     if bytes.len() >= 16 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return (bytes.len() <= MAX_ICON_BYTES).then(|| ("image/webp", bytes.to_vec()));
+        return (bytes.len() <= MAX_ICON_BYTES && webp_size(bytes).is_some()).then(|| ("image/webp", bytes.to_vec()));
     }
     if bytes.len() <= MAX_ICON_BYTES && safe_svg(bytes) {
         return Some(("image/svg+xml", bytes.to_vec()));
@@ -377,6 +377,27 @@ pub fn png_size(b: &[u8]) -> Option<(u32, u32)> {
     ((1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h)).then_some((w, h))
 }
 
+/// A WebP's canvas size from its first chunk (`VP8 `, `VP8L` or `VP8X`), when it is a sane one:
+/// a few kilobytes can declare a 16383-pixel square, which the app would decode.
+pub fn webp_size(b: &[u8]) -> Option<(u32, u32)> {
+    if b.get(..4)? != b"RIFF" || b.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    let le24 = |at: usize| Some(u32::from_le_bytes([*b.get(at)?, *b.get(at + 1)?, *b.get(at + 2)?, 0]));
+    let (w, h) = match b.get(12..16)? {
+        b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
+        b"VP8L" if *b.get(20)? == 0x2f => {
+            let bits = le32(b, 21)?;
+            ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+        }
+        b"VP8 " if b.get(23..26)? == [0x9d, 0x01, 0x2a] => {
+            (u32::from(le16(b, 26)? & 0x3fff), u32::from(le16(b, 28)? & 0x3fff))
+        }
+        _ => return None,
+    };
+    ((1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h)).then_some((w, h))
+}
+
 /// An SVG that draws only itself: UTF-8, an `<svg` element, and nothing that runs or loads
 /// anything (scripts, event handlers, entities, foreign objects, references that are not
 /// inside the document or an embedded picture).
@@ -390,9 +411,15 @@ pub fn safe_svg(b: &[u8]) -> bool {
     if !head.starts_with('<') {
         return false;
     }
-    if ["<script", "<!entity", "<!doctype", "<foreignobject", "javascript:", "@import", "<iframe", "<embed", "<object"]
-        .iter()
-        .any(|bad| lower.contains(bad))
+    // Also refused: animation (`<animate attributeName="href" values="https://...">` sets a
+    // reference no `href=` shows), CSS escapes and character references (`u\72l(`, `&#117;rl(`
+    // spell `url(` once decoded, which the checks below would not see).
+    if [
+        "<script", "<!entity", "<!doctype", "<foreignobject", "javascript:", "@import", "<iframe", "<embed", "<object",
+        "<animate", "<set", "\\", "&#",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
     {
         return false;
     }

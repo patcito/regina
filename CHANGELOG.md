@@ -2,13 +2,13 @@
 
 ## [Unreleased]
 
+### New
+- **Project icons in the sidebar.** A space now shows its project's own icon (its favicon or logo) instead of the coloured letter, and a terminal in a host's folder groups shows it too, unless an agent runs there: then the agent's logo stays. The icon is found where the files are, by the core on that machine (remote machines included), with prettymux's rules: the nearest folder with `.git`, `package.json`, `Cargo.toml`, `go.mod` and the like is the project, and `favicon.ico`, `favicon.png`, `favicon.svg`, `apple-touch-icon.png`, `icon.*` or `logo.*` in it or in `public/`, `assets/`, `static/`, `icons/`, `img/` win. It never reads outside the project, skips anything over 64 KiB and any SVG that could run or load something, and the sidebar never waits for it. A space without one, or a core older than this release, keeps its letter (new method `project.icon`, feature `project_icon`; installed apps and older cores are unaffected).
+
 ### Fixed
 - **Claude Code and Codex come back after a reboot, not as a plain shell.** A kept terminal's OSC 7577 resume record (the `claude --resume <id>` or `codex resume <id>` that `scripts/agent-resume` reports) and the terminal's resume token were kept in memory only. After a reboot, or a core restart followed by a reboot, kept terminals came back as plain shells. Both are now saved with the terminal in `terminals.json`, so the next core starts the recorded command in its folder. A program that keeps running through `rgn server restart` can report again with its token. A record from the previous server's state (`rgn migrate --auto`) is read too.
 - **An agent you quit is not brought back.** When the agent that reported a record has exited and its terminal still prints output 2 s later (its shell prompt, what you type), the record is forgotten, so a later reboot gives that terminal a shell. A shutdown that ends the agent just before the rest keeps it.
 - **A resume into a folder that is gone starts a shell.** If the recorded folder no longer exists (a reboot clears `/tmp`), the kept terminal gets a shell in its own folder instead of retrying a start that cannot work.
-
-### New
-- **Project icons in the sidebar.** A space now shows its project's own icon (its favicon or logo) instead of the coloured letter, and a terminal in a host's folder groups shows it too, unless an agent runs there: then the agent's logo stays. The icon is found where the files are, by the core on that machine (remote machines included), with prettymux's rules: the nearest folder with `.git`, `package.json`, `Cargo.toml`, `go.mod` and the like is the project, and `favicon.ico`, `favicon.png`, `favicon.svg`, `apple-touch-icon.png`, `icon.*` or `logo.*` in it or in `public/`, `assets/`, `static/`, `icons/`, `img/` win. It never reads outside the project, skips anything over 64 KiB and any SVG that could run or load something, and the sidebar never waits for it. A space without one, or a core older than this release, keeps its letter (new method `project.icon`, feature `project_icon`; installed apps and older cores are unaffected).
 
 ## [0.1.41] - 2026-12-06
 
