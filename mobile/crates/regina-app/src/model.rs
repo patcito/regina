@@ -597,6 +597,10 @@ pub struct Activity {
     pub notice: Option<Notice>,
     #[serde(default)]
     pub progress: Option<Progress>,
+    /// The last turn its program started on its own (nobody typed since the finish before):
+    /// that turn's finish is not told. 0: none, or a core from before this rule.
+    #[serde(default)]
+    pub unasked_turn: u64,
 }
 
 /// The newest notification a program (or its hook) asked for.
@@ -627,6 +631,9 @@ pub struct Notice {
     pub exit: Option<i64>,
     #[serde(default)]
     pub secs: Option<u64>,
+    /// A hook's finish of a turn nobody started (nobody typed since the finish before): not told.
+    #[serde(default)]
+    pub unasked: bool,
 }
 
 fn yes() -> bool {

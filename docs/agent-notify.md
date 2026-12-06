@@ -127,10 +127,11 @@ status words, turn counter and `activity` only.
 
 | Signal | Notified? | Why |
 |---|---|---|
-| status working → done (OSC 7501) | yes, **done** | the agent finished its turn: once per turn |
+| status working → done (OSC 7501) | yes, **done**, if someone typed into the terminal since its previous finish | the agent finished a turn the person asked for: once per turn (see below) |
+| status working → done with nobody typing since the previous finish | no | the agent started that turn on its own (a monitor's wake, a timer): the sidebar shows it |
 | status → `error` (OSC 7501) | yes, **error** | it failed |
 | status → blocked (OSC 7501) | yes, **waiting** | it needs permission or input: once per blocked spell |
-| hook `--event done` / Stop | yes, **done**, unless the terminal reports its status | then the status already said it; the hook only adds the words |
+| hook `--event done` / Stop | yes, **done**, unless the terminal reports its status, or nobody typed since its previous finish | then the status already said it; the hook only adds the words |
 | hook `--event waiting` / Notification (permission, elicitation, an agent that needs input) | yes, **waiting**, unless the status is blocked and that spell was told | same spell, one notification; without a blocked status (Codex's approval hook) each request is a new one |
 | Notification `idle_prompt` ("Claude is waiting for your input") | no | Claude Code's idle reminder, sent after about a minute without input even when nothing is asked; the finish was already told |
 | hook `--event error` | yes, **error** | |
@@ -170,6 +171,34 @@ What it says: the title is who and what (`regina finished: Fix README typo`,
 `Claude Code in regina needs you`, `regina: command failed (exit 2)`), the
 body the agent's own words (its summary, why it waits, the notice's text),
 else the folder and host. **Show Message Text** off leaves the body out.
+
+### A finish is told only when the person asked for that turn
+
+An agent driven by a monitor or a timer finishes a turn every few minutes
+("restarted the watcher, no action needed") with nothing for the person to
+do. So a finish is told only when someone typed into the terminal since its
+previous finish. The core keeps that per terminal (saved with it, so a
+restart does not lose it):
+
+- **Typing counts**: keys a person's viewer sends (letters, Enter, Escape,
+  arrows, a paste, also typed and left without Enter), and `terminal.send`
+  and `terminal.keys` (`rgn send`, the app's task for a new agent). Focus
+  reports (clicking a notification), mouse reports, the terminal's own
+  answers to queries and notes between agents do not.
+- **A new terminal** counts as asked: its first turn is the person's.
+- **A finish** is the status leaving `working` on `done` or `error` (or a
+  hook's `--event done` where no status is reported). A pause on `blocked`
+  or `idle` is not one: a turn the person started, that waited for
+  permission and then ran for an hour, is still told when it ends.
+- A finish nobody asked for is marked in the record's
+  `activity.unasked_turn` (that turn's number; a hook's notice carries
+  `unasked`), and the app does not tell it as **done**. The sidebar still
+  shows the summary. A failure, a question (blocked, a permission hook), an
+  urgent notice and a long command are told whoever started the turn.
+
+A core from before this rule sends neither field, and the app tells every finish
+as before. There is no setting: a finished turn nobody asked for is not
+something to be told.
 
 ### Turning a kind off for one agent
 

@@ -111,6 +111,12 @@ pub struct Record {
     pub turn: u64,
     #[serde(default)]
     pub reported: bool,
+    /// Nobody typed into it since its program last finished a turn: the next
+    /// finish is of a turn the program started on its own (a monitor's wake,
+    /// a timer), marked in `activity.unasked_turn` so clients do not tell it.
+    /// False for a new terminal (its first turn is the person's). Not in the API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untouched: bool,
     #[serde(default)]
     pub title: String,
     #[serde(default)]

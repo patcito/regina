@@ -48,6 +48,12 @@
             "description": "What its last turn finished with, in its own words, at most 1000 bytes.",
             "type": "string"
           },
+          "unasked_turn": {
+            "description": "The last turn (the record's `turn`) that finished with nobody typing into the terminal since the finish before: the program started it on its own (a monitor's wake, a timer), so a client does not tell its finish. Absent: none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "waiting": {
             "description": "Why it waits for a person, while blocked, at most 300 bytes.",
             "type": "string"
@@ -1470,6 +1476,10 @@
           "title": {
             "description": "At most 200 bytes.",
             "type": "string"
+          },
+          "unasked": {
+            "description": "A hook's finish (kind `done`) of a turn nobody started: nobody typed into the terminal since its previous finish. A client does not tell it. Absent: false.",
+            "type": "boolean"
           },
           "when": {
             "description": "Kitty's o=: show only when the terminal is not focused, or not visible.",

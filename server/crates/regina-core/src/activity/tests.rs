@@ -356,3 +356,66 @@ fn recorded_codex() {
     assert!(a.doing.is_empty());
     assert!(changes <= 2, "{changes} changes");
 }
+
+// ------------------------------------------- finishes nobody asked for
+
+#[test]
+fn a_turn_nobody_typed_for_is_marked_unasked() {
+    let mut a = Activity::default();
+    // A new terminal: its first turn is the person's.
+    let mut untouched = false;
+    assert!(!on_turn_end(&mut a, &mut untouched, 1, "done"));
+    assert_eq!(a.unasked_turn, 0);
+    // Then the agent wakes on its own (a monitor) and finishes again: marked, not told.
+    assert!(on_turn_end(&mut a, &mut untouched, 2, "done"));
+    assert_eq!(a.unasked_turn, 2);
+    assert!(on_turn_end(&mut a, &mut untouched, 3, "error"));
+    assert_eq!(a.unasked_turn, 3);
+    // A person types (then leaves for minutes, a long turn, a pause on a permission prompt in
+    // between): the finish is theirs.
+    untouched = false;
+    assert!(!on_turn_end(&mut a, &mut untouched, 4, "blocked"));
+    assert!(!untouched, "a pause is not a finish");
+    assert!(!on_turn_end(&mut a, &mut untouched, 5, "idle"));
+    assert!(!on_turn_end(&mut a, &mut untouched, 6, "done"));
+    assert_eq!(a.unasked_turn, 3, "turn 6 was asked for");
+    assert!(untouched, "the next turn needs new typing");
+    assert_eq!(a.api()["unasked_turn"], 3);
+    assert!(Activity::default().api().get("unasked_turn").is_none(), "absent until a turn was unasked");
+}
+
+#[test]
+fn a_hook_finish_carries_unasked() {
+    let (mut a, mut t) = (Activity::default(), Tracker::default());
+    on_push(&mut a, &mut t, &Push { event: "done".into(), body: "Restarted the watcher".into(), unasked: true, ..Push::default() }, 1);
+    let n = a.notice.clone().unwrap();
+    assert!(n.unasked && n.kind == "done");
+    assert_eq!(serde_json::to_value(&n).unwrap()["unasked"], true);
+    on_push(&mut a, &mut t, &Push { event: "done".into(), body: "Fixed it".into(), ..Push::default() }, 2);
+    let n = a.notice.clone().unwrap();
+    assert!(!n.unasked);
+    assert!(serde_json::to_value(&n).unwrap().get("unasked").is_none(), "left out when false");
+    // Only a finish is ever unasked: a question always is a question.
+    on_push(&mut a, &mut t, &Push { event: "waiting".into(), body: "Claude needs your permission".into(), unasked: true, ..Push::default() }, 3);
+    assert!(!a.notice.as_ref().unwrap().unasked);
+}
+
+#[test]
+fn typing_is_not_focus_or_mouse() {
+    for keys in [&b"a"[..], b"\r", b"\x1b[13u", b"\x1b[A", b"\x1b", b"\x1b[200~text\x1b[201~", b"\x1b[I x", b"\x1b[<0;3;4Mq"] {
+        assert!(typed(keys), "{keys:?}");
+    }
+    for report in [
+        &b""[..],
+        b"\x1b[I",
+        b"\x1b[O",
+        b"\x1b[I\x1b[O\x1b[I",
+        b"\x1b[<64;10;5M",
+        b"\x1b[<0;10;5m",
+        b"\x1b[<35;1;1M\x1b[<35;2;1M",
+        b"\x1b[M !!",
+        b"\x1b[32;10;5M",
+    ] {
+        assert!(!typed(report), "{report:?}");
+    }
+}
