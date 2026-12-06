@@ -143,8 +143,10 @@ pub struct Record {
     pub win32_input: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume: Option<Value>,
+    /// OSC 7577 state (token and the verified record): kept on disk so a
+    /// kept terminal resumes its program after a core restart or a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::resume::lenient")]
+    pub resume: Option<crate::resume::Saved>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

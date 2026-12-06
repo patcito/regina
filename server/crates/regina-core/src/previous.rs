@@ -96,7 +96,7 @@ fn bad(msg: impl Into<String>) -> std::io::Error {
 }
 
 #[cfg(unix)]
-fn check_owner(md: &std::fs::Metadata, what: &Path) -> std::io::Result<()> {
+pub(crate) fn check_owner(md: &std::fs::Metadata, what: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::getuid() };
     if md.uid() != uid {
@@ -109,7 +109,7 @@ fn check_owner(md: &std::fs::Metadata, what: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_owner(_: &std::fs::Metadata, _: &Path) -> std::io::Result<()> {
+pub(crate) fn check_owner(_: &std::fs::Metadata, _: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

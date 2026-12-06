@@ -246,7 +246,11 @@ impl Core {
     /// Loads terminals.json (a corrupt one is set aside, Q-3).
     pub fn load_registry(self: &Arc<Self>) -> Vec<Arc<Term>> {
         let path = self.paths.file("terminals.json");
-        let file: RegistryFile = store::read_json_or_quarantine(&path).unwrap_or_default();
+        let mut file: RegistryFile = store::read_json_or_quarantine(&path).unwrap_or_default();
+        let dropped = crate::resume::drop_unless_private(&mut file, &path);
+        if dropped > 0 {
+            crate::log(&format!("{} can be written by another user: its {dropped} resume records are not used", path.display()));
+        }
         let mut r = self.reg.lock().unwrap();
         r.next_id = file.next_id.max(1);
         r.extra = file.extra;

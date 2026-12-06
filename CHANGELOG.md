@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Claude Code and Codex come back after a reboot, not as a plain shell.** A kept terminal's OSC 7577 resume record (the `claude --resume <id>` or `codex resume <id>` that `scripts/agent-resume` reports) and the terminal's resume token were kept in memory only. After a reboot, or a core restart followed by a reboot, kept terminals came back as plain shells. Both are now saved with the terminal in `terminals.json`, so the next core starts the recorded command in its folder. A program that keeps running through `rgn server restart` can report again with its token. A record from the previous server's state (`rgn migrate --auto`) is read too.
+- **An agent you quit is not brought back.** When the agent that reported a record has exited and its terminal still prints output 2 s later (its shell prompt, what you type), the record is forgotten, so a later reboot gives that terminal a shell. A shutdown that ends the agent just before the rest keeps it.
+- **A resume into a folder that is gone starts a shell.** If the recorded folder no longer exists (a reboot clears `/tmp`), the kept terminal gets a shell in its own folder instead of retrying a start that cannot work.
+
 ## [0.1.41] - 2026-12-06
 
 ### New

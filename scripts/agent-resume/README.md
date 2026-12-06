@@ -13,7 +13,10 @@ sends it for them from their hooks, so a lost `claude` comes back as
 
 A planned core restart (`rgn server restart`, `rgn update`, a restart that
 only restarts the core and the app) and a core crash do not stop the programs
-at all: the holder keeps them running, so there is nothing to resume.
+at all: the holder keeps them running, so there is nothing to resume. The
+saved record and the terminal's token are kept in the core's `terminals.json`,
+so the running agent can report again after such a restart, and a reboot
+later still resumes it.
 
 ## Install
 
@@ -80,8 +83,9 @@ and `~/.codex/hooks.json` is the same with `codex` as the argument.
 The hook prints nothing and always exits 0. Agents run hooks without a
 controlling terminal, so it writes the report to the agent's own terminal (the
 pts on the agent's stdin, stdout or stderr). The report names the agent's pid:
-Regina accepts it only from a process of that terminal and forgets it a couple
-of seconds after the agent exits normally. The token never reaches anything
+Regina accepts it only from a process of that terminal and forgets it once the
+agent has exited and the terminal still prints output 2 seconds later (its
+shell prompt, what you type). The token never reaches anything
 the hook starts, and the MAC is computed with the `printf` builtin, so the
 token is not on any command line.
 
@@ -112,7 +116,7 @@ the `claude` and `codex` rules, or the hook's session id is not used.
 In a kept terminal running an agent, after one prompt:
 
 ```sh
-jq '.terminals[].resume.words[]?.record | select(.) | {argv, reported_cwd}' \
+jq '.terminals[].resume | select(.argv) | {argv, cwd}' \
   "${XDG_STATE_HOME:-$HOME/.local/state}/regina-core/default/terminals.json"
 ```
 
