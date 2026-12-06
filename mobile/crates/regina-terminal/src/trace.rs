@@ -1,0 +1,425 @@
+//! The typing trace: a timestamped log of what happens to every key typed into one
+//! terminal, to see where typing latency comes from in a real session (docs/typing-trace.md).
+//!
+//! One JSON object per line, each with `id` (counting from 1), `t_ms` (milliseconds since
+//! the trace began, monotonic), `wall_ms` (Unix time) and `ev`:
+//!
+//! - `start`: `label`, `keeps_text` (whether typed text is kept), the terminal size.
+//! - `key`: `class` (`printable`, `backspace`, `delete`, `arrow`, `home_end`, `enter`,
+//!   `escape`, `tab`, `control`, `alt`, `kitty`, `paste`, `other`), `len` (bytes), `seq` (the
+//!   input sequence, 0 when not sequenced), `predicted` (drawn at once), `why` (the
+//!   predictor's reason), `secret` (the key was typed where a secret may be typed), and
+//!   `text` only when the trace keeps text and the key was not typed at a secret.
+//! - `ack`: `seq`, the core's input watermark, and the PTY's `echo` / `icanon`.
+//! - `output`: `len`, `hash` (FNV-1a of the bytes), `sync` (synchronized output began or
+//!   ended in it), `cursor_hide` / `cursor_show`, `clear` (an erase of a line or the screen),
+//!   `showing` (keys are drawn early after it), and `text` only as for keys.
+//! - `drop`: predicted keys taken off the screen, and `why`.
+//! - `frame`: a frame drawn with `predicting`.
+//! - `focus`, `resize`, `agent` (an agent was recognised), `stop` (`why`).
+//!
+//! Typed and printed text is left out unless the trace was started with text, and even then
+//! never while the predictor says a secret may be typed (no echo, a secret prompt, a mask,
+//! the program's opt-out). The file is created `0600`, stops at [`MAX_BYTES`] or after
+//! [`MAX_DURATION`], and is never sent anywhere. Stopping writes a report next to it.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+/// The most a trace writes before it stops itself.
+pub const MAX_BYTES: u64 = 8 << 20;
+/// The longest a trace runs before it stops itself.
+pub const MAX_DURATION: Duration = Duration::from_secs(600);
+
+/// The marker phrase that starts a trace when one is armed: `typing from agent <name>` then
+/// Enter; `typing from agent stop` stops it.
+pub const MARKER: &str = "typing from agent ";
+
+/// How a trace is started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceOptions {
+    /// What the person says is running (`claude`, `agy`, ...).
+    pub label: String,
+    /// Keep typed and printed text (never at a secret). Off by default.
+    pub text: bool,
+}
+
+/// The kind of a key, without what it typed.
+pub fn key_class(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [b' '..=b'~'] => "printable",
+        [0x7f] | [0x08] => "backspace",
+        [b'\r'] | [b'\n'] => "enter",
+        [b'\t'] => "tab",
+        [0x1b] => "escape",
+        [c] if *c < 0x20 => "control",
+        b"\x1b[3~" => "delete",
+        b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"\x1bOA" | b"\x1bOB" | b"\x1bOC" | b"\x1bOD" => "arrow",
+        b"\x1b[H" | b"\x1b[F" | b"\x1bOH" | b"\x1bOF" | b"\x1b[1~" | b"\x1b[4~" => "home_end",
+        [0x1b, b'[', .., b'u'] => "kitty",
+        [0x1b, b'[', b'2', b'0', b'0', b'~', ..] => "paste",
+        [0x1b, c] if c.is_ascii_graphic() => "alt",
+        _ if std::str::from_utf8(bytes).is_ok_and(|s| s.chars().count() == 1) => "printable",
+        _ if bytes.len() > 8 => "paste",
+        _ => "other",
+    }
+}
+
+fn fnv(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn has(bytes: &[u8], pat: &[u8]) -> bool {
+    bytes.windows(pat.len()).any(|w| w == pat)
+}
+
+/// One key, for the report.
+#[derive(Clone, Debug)]
+struct KeyStat {
+    seq: u64,
+    at: Instant,
+    predicted: bool,
+    acked: Option<Instant>,
+    /// The first output after its ACK (its echo, or the program's answer).
+    answered: Option<Instant>,
+}
+
+/// A running trace.
+pub struct Trace {
+    file: File,
+    path: PathBuf,
+    opts: TraceOptions,
+    start: Instant,
+    written: u64,
+    next_id: u64,
+    keys: Vec<KeyStat>,
+    drops: u32,
+    dropped_after_contradiction: u32,
+}
+
+impl Trace {
+    /// Starts a trace in `dir` (created `0700` if needed), as `typing-<unix ms>-<label>.jsonl`.
+    pub fn start(dir: &Path, opts: TraceOptions, cols: u16, rows: u16, now: Instant) -> io::Result<Trace> {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let label: String = opts.label.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(32).collect();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let path = dir.join(format!("typing-{wall}-{}.jsonl", if label.is_empty() { "trace" } else { &label }));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let file = o.open(&path)?;
+        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0 };
+        let (label, text) = (t.opts.label.clone(), t.opts.text);
+        t.write(now, "start", json!({"label": label, "keeps_text": text, "cols": cols, "rows": rows}));
+        Ok(t)
+    }
+
+    /// The log's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The label it was started with.
+    pub fn label(&self) -> &str {
+        &self.opts.label
+    }
+
+    /// Whether the trace has run out of room or time (the session then stops it).
+    pub fn spent(&self, now: Instant) -> bool {
+        self.written >= MAX_BYTES || now.saturating_duration_since(self.start) >= MAX_DURATION
+    }
+
+    fn write(&mut self, at: Instant, ev: &str, mut fields: Value) {
+        if self.written >= MAX_BYTES {
+            return;
+        }
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let t = at.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
+        if let Some(o) = fields.as_object_mut() {
+            o.insert("id".into(), json!(self.next_id));
+            o.insert("t_ms".into(), json!((t * 1000.0).round() / 1000.0));
+            o.insert("wall_ms".into(), json!(wall));
+            o.insert("ev".into(), json!(ev));
+        }
+        self.next_id += 1;
+        let mut line = fields.to_string();
+        line.push('\n');
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.written += line.len() as u64;
+        }
+    }
+
+    /// A key sent. `secret`: typed where a secret may be typed (its text is never kept).
+    pub fn key(&mut self, at: Instant, bytes: &[u8], seq: u64, predicted: bool, why: &str, secret: bool) {
+        let mut f = json!({"class": key_class(bytes), "len": bytes.len(), "seq": seq, "predicted": predicted, "why": why, "secret": secret});
+        if self.opts.text && !secret {
+            f["text"] = json!(String::from_utf8_lossy(bytes));
+        }
+        self.write(at, "key", f);
+        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None });
+    }
+
+    /// The core's input watermark.
+    pub fn ack(&mut self, at: Instant, seq: u64, echo: bool, icanon: bool) {
+        self.write(at, "ack", json!({"seq": seq, "echo": echo, "icanon": icanon}));
+        for k in self.keys.iter_mut().filter(|k| k.seq > 0 && k.seq <= seq && k.acked.is_none()) {
+            k.acked = Some(at);
+        }
+    }
+
+    /// Output from the core. `showing`: keys are drawn early after it.
+    pub fn output(&mut self, at: Instant, bytes: &[u8], showing: bool, secret: bool) {
+        let mut f = json!({
+            "len": bytes.len(),
+            "hash": fnv(bytes),
+            "sync": has(bytes, b"\x1b[?2026h") || has(bytes, b"\x1b[?2026l"),
+            "cursor_hide": has(bytes, b"\x1b[?25l"),
+            "cursor_show": has(bytes, b"\x1b[?25h"),
+            "clear": has(bytes, b"\x1b[2K") || has(bytes, b"\x1b[K") || has(bytes, b"\x1b[J") || has(bytes, b"\x1b[2J"),
+            "showing": showing,
+        });
+        if self.opts.text && !secret {
+            f["text"] = json!(String::from_utf8_lossy(bytes));
+        }
+        self.write(at, "output", f);
+        for k in self.keys.iter_mut().filter(|k| k.acked.is_some() && k.answered.is_none()) {
+            k.answered = Some(at);
+        }
+    }
+
+    /// Keys drawn early were taken off the screen.
+    pub fn dropped(&mut self, at: Instant, why: &str) {
+        self.drops += 1;
+        if why.contains("something else") || why.contains("masked") {
+            self.dropped_after_contradiction += 1;
+        }
+        self.write(at, "drop", json!({"why": why}));
+    }
+
+    /// Anything else worth a line (`focus`, `resize`, `agent`, `frame`).
+    pub fn note(&mut self, at: Instant, ev: &str, fields: Value) {
+        self.write(at, ev, fields);
+    }
+
+    /// Stops the trace: writes the `stop` line and the report next to the log. Returns the report's path.
+    pub fn stop(mut self, at: Instant, why: &str) -> io::Result<PathBuf> {
+        self.write(at, "stop", json!({"why": why}));
+        self.file.flush()?;
+        let report = self.report();
+        let path = self.path.with_extension("report.txt");
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(&path)?.write_all(report.as_bytes())?;
+        Ok(path)
+    }
+
+    /// The summary: keystroke to visible (0 for a key drawn at once, else the program's first
+    /// output after its ACK), keystroke to ACK, the program's lag after the ACK, the drops.
+    pub fn report(&self) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let pct = |mut v: Vec<f64>, p: usize| -> String {
+            if v.is_empty() {
+                return "-".into();
+            }
+            v.sort_by(|a, b| a.total_cmp(b));
+            format!("{:.0}", v[((v.len() - 1) * p) / 100])
+        };
+        let visible: Vec<f64> =
+            self.keys.iter().filter_map(|k| if k.predicted { Some(0.0) } else { k.answered.map(|a| ms(a - k.at)) }).collect();
+        let ack: Vec<f64> = self.keys.iter().filter_map(|k| k.acked.map(|a| ms(a - k.at))).collect();
+        let lag: Vec<f64> = self.keys.iter().filter_map(|k| Some(ms(k.answered? - k.acked?))).collect();
+        let predicted = self.keys.iter().filter(|k| k.predicted).count();
+        let stall = visible.iter().copied().fold(0.0, f64::max);
+        let line = |name: &str, v: &[f64]| format!("{name:<28} p50 {:>6} ms   p95 {:>6} ms   max {:>6} ms\n", pct(v.to_vec(), 50), pct(v.to_vec(), 95), pct(v.to_vec(), 100));
+        let mut r = format!(
+            "Regina typing trace: {}\nlabel: {}\nkeys: {} ({} drawn at once)\n\n",
+            self.path.display(),
+            if self.opts.label.is_empty() { "-" } else { &self.opts.label },
+            self.keys.len(),
+            predicted
+        );
+        r += &line("keystroke to visible", &visible);
+        r += &line("keystroke to ACK", &ack);
+        r += &line("program answer after ACK", &lag);
+        r += &format!(
+            "\npredictions dropped: {} ({} because the program drew something else)\nlongest wait for a key: {:.0} ms\n",
+            self.drops, self.dropped_after_contradiction, stall
+        );
+        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\n";
+        r
+    }
+}
+
+/// Watches typed keys for the marker phrase while a trace is armed: `typing from agent <name>`
+/// then Enter starts one labelled `<name>`, `typing from agent stop` then Enter stops it. The
+/// phrase itself reaches the program (it is typed text); the trace's first line says so.
+#[derive(Default)]
+pub struct Marker {
+    line: String,
+}
+
+/// What the marker phrase asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MarkerAction {
+    Start(String),
+    Stop,
+}
+
+impl Marker {
+    /// A key typed. Returns an action when Enter ends a marker phrase.
+    pub fn key(&mut self, bytes: &[u8]) -> Option<MarkerAction> {
+        match key_class(bytes) {
+            "printable" => {
+                self.line.push_str(&String::from_utf8_lossy(bytes));
+                if self.line.len() > 64 {
+                    self.line.drain(..self.line.len() - 64);
+                }
+                None
+            }
+            "backspace" => {
+                self.line.pop();
+                None
+            }
+            "enter" => {
+                let line = std::mem::take(&mut self.line);
+                let rest = line.trim().strip_prefix(MARKER.trim_end())?.trim();
+                match rest {
+                    "" => None,
+                    "stop" => Some(MarkerAction::Stop),
+                    name if !name.contains(' ') => Some(MarkerAction::Start(name.to_string())),
+                    _ => None,
+                }
+            }
+            _ => {
+                self.line.clear();
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("regina-trace-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn lines(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_trace_is_json_lines_with_ids_times_and_no_typed_text_by_default() {
+        let d = dir("plain");
+        let t0 = Instant::now();
+        let mut t = Trace::start(&d, TraceOptions { label: "agy".into(), text: false }, 80, 24, t0).unwrap();
+        t.key(t0 + Duration::from_millis(1), b"s", 1, true, "drawn at once", false);
+        t.key(t0 + Duration::from_millis(2), b"\x7f", 2, false, "conservative rules", false);
+        t.ack(t0 + Duration::from_millis(40), 2, false, false);
+        t.output(t0 + Duration::from_millis(60), b"\x1b[?2026h\x1b[?25lsecret-ish output\x1b[2K\x1b[?2026l", false, false);
+        t.dropped(t0 + Duration::from_millis(61), "the program drew something else");
+        let log = t.path().to_path_buf();
+        let report = t.stop(t0 + Duration::from_millis(70), "button").unwrap();
+        let l = lines(&log);
+        assert_eq!(l.iter().map(|e| e["id"].as_u64().unwrap()).collect::<Vec<_>>(), (1..=7).collect::<Vec<_>>());
+        assert_eq!(l.iter().map(|e| e["ev"].as_str().unwrap()).collect::<Vec<_>>(), ["start", "key", "key", "ack", "output", "drop", "stop"]);
+        assert_eq!(l[1]["class"], "printable");
+        assert_eq!(l[2]["class"], "backspace");
+        assert_eq!(l[4]["sync"], true);
+        assert_eq!(l[4]["cursor_hide"], true);
+        assert_eq!(l[4]["clear"], true);
+        assert!(l.iter().all(|e| e["wall_ms"].as_u64().is_some() && e["t_ms"].as_f64().is_some()));
+        let raw = std::fs::read_to_string(&log).unwrap();
+        assert!(!raw.contains("\"text\""), "no typed or printed text by default: {raw}");
+        assert!(!raw.contains("secret-ish"), "output only as a hash");
+        let r = std::fs::read_to_string(&report).unwrap();
+        assert!(r.contains("keys: 2 (1 drawn at once)") && r.contains("predictions dropped: 1 (1 because"), "{r}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&report).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn typed_text_is_kept_only_when_asked_and_never_at_a_secret() {
+        let d = dir("text");
+        let t0 = Instant::now();
+        let mut t = Trace::start(&d, TraceOptions { label: "claude".into(), text: true }, 80, 24, t0).unwrap();
+        t.key(t0, b"h", 1, true, "drawn at once", false);
+        t.key(t0, b"p", 2, false, "not drawn: a secret prompt", true);
+        t.output(t0, b"Password: ", false, false);
+        t.output(t0, b"*", false, true);
+        let log = t.path().to_path_buf();
+        t.stop(t0, "test").unwrap();
+        let l = lines(&log);
+        assert_eq!(l[1]["text"], "h");
+        assert!(l[2].get("text").is_none(), "a key at a secret keeps no text");
+        assert_eq!(l[3]["text"], "Password: ");
+        assert!(l[4].get("text").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_marker_phrase_starts_and_stops() {
+        let mut m = Marker::default();
+        let mut typed = |s: &str| s.bytes().map(|b| m.key(&[b])).last().flatten();
+        assert_eq!(typed("typing from agent agy\r"), Some(MarkerAction::Start("agy".into())));
+        assert_eq!(typed("typing from agent stop\r"), Some(MarkerAction::Stop));
+        assert_eq!(typed("hello\r"), None);
+        assert_eq!(typed("typing from agent two words\r"), None);
+        let mut m = Marker::default();
+        for b in b"typing from agent cla" {
+            m.key(&[*b]);
+        }
+        m.key(b"\x1b[D");
+        assert_eq!(m.key(b"\r"), None, "an arrow in the middle is not the phrase");
+    }
+
+    #[test]
+    fn key_classes() {
+        for (b, c) in [
+            (&b"a"[..], "printable"),
+            ("é".as_bytes(), "printable"),
+            (b"\x7f", "backspace"),
+            (b"\r", "enter"),
+            (b"\x1b", "escape"),
+            (b"\x1b[A", "arrow"),
+            (b"\x1b[97u", "kitty"),
+            (b"\x1bb", "alt"),
+            (b"\x03", "control"),
+            (b"\x1b[200~hi\x1b[201~", "paste"),
+        ] {
+            assert_eq!(key_class(b), c, "{b:?}");
+        }
+    }
+}

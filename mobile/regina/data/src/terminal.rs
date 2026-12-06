@@ -204,6 +204,8 @@ struct Behaviour {
     /// `echo_prediction` and `prediction_mode` (docs/instant-typing.md).
     echo_prediction: bool,
     prediction_mode: regina_terminal::PredictionMode,
+    /// `typing_trace` (`off`, `on`, `marker`), its label and whether it keeps text (docs/typing-trace.md).
+    trace: (String, String, bool),
 }
 
 impl Default for Behaviour {
@@ -215,6 +217,7 @@ impl Default for Behaviour {
             selection: None,
             echo_prediction: true,
             prediction_mode: regina_terminal::PredictionMode::default(),
+            trace: ("off".into(), String::new(), false),
         }
     }
 }
@@ -245,6 +248,7 @@ fn refresh_behaviour(r: &mut Registry) {
             prediction_mode: regina_app::settings_file::prediction_mode(&dir)
                 .and_then(|m| regina_terminal::PredictionMode::parse(&m))
                 .unwrap_or_default(),
+            trace: regina_app::settings_file::typing_trace(&dir),
         }
     } else {
         Behaviour::default()
@@ -254,6 +258,24 @@ fn refresh_behaviour(r: &mut Registry) {
     }
     r.behaviour = next;
     apply_behaviour(r);
+}
+
+/// Starts, stops or arms a session's typing trace as settings.json says, into the app folder's `traces`.
+fn apply_trace(session: &mut TerminalSession<BoxedLink>, (mode, label, text): &(String, String, bool)) {
+    let dir = regina_app::settings_file::app_dir().join("traces");
+    let now = Instant::now();
+    match mode.as_str() {
+        "on" if !session.tracing() => {
+            session.arm_trace(None);
+            let _ = session.start_trace(&dir, regina_terminal::trace::TraceOptions { label: label.clone(), text: *text }, now);
+        }
+        "marker" => session.arm_trace(Some((dir, *text))),
+        "on" => {}
+        _ => {
+            session.arm_trace(None);
+            session.stop_trace(now, "turned off");
+        }
+    }
 }
 
 fn apply_behaviour(r: &mut Registry) {
@@ -270,6 +292,7 @@ fn apply_behaviour(r: &mut Registry) {
         let s = settings_for(r, &key);
         if let Some(e) = r.sessions.get_mut(&key) {
             e.session.set_settings(s);
+            apply_trace(&mut e.session, &r.behaviour.trace);
         }
     }
 }
@@ -319,7 +342,8 @@ pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> 
     perf::mark("data.attach", || format!("{key} {cols}x{rows}"));
     let mut r = registry();
     let settings = settings_for(&r, key);
-    let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
+    let mut session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
+    apply_trace(&mut session, &r.behaviour.trace);
     r.previews.remove(key);
     r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false });
     Ok(())

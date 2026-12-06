@@ -19,6 +19,7 @@ pub mod link;
 pub mod search;
 pub mod selection;
 mod session;
+pub mod trace;
 pub mod urls;
 
 pub use link::{Link, LinkDown, RecordingLink, Sent, StreamEvent};

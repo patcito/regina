@@ -715,6 +715,12 @@ pub struct Predictor {
     gate: Option<Gate>,
     /// The program masked a key on this row (a secret field): no instant run here until Enter.
     masked_row: Option<u16>,
+    /// Why the last key was or was not drawn early (for the typing trace).
+    decision: &'static str,
+    /// Why the last drawn keys were dropped (for the typing trace).
+    last_drop: &'static str,
+    /// Drops counted (kept across attachments, for the typing trace).
+    drops: u64,
     mode: EchoMode,
     ack_seq: u64,
     sent_seq: u64,
@@ -799,6 +805,9 @@ impl Predictor {
             fast: None,
             gate: None,
             masked_row: None,
+            decision: "",
+            last_drop: "",
+            drops: 0,
             mode: EchoMode::Unknown,
             ack_seq: 0,
             sent_seq: 0,
@@ -841,6 +850,7 @@ impl Predictor {
             agent_hint: self.agent_hint,
             agent_seen: self.agent_seen,
             opt_out: self.opt_out,
+            drops: self.drops,
             ..Self::new()
         };
     }
@@ -1077,6 +1087,7 @@ impl Predictor {
             self.fast_input(seq, bytes, ctx, now, &cell_at);
             return;
         }
+        self.decision = "conservative rules";
         if self.tui_input(seq, bytes, ctx, now, &cell_at) {
             return;
         }
