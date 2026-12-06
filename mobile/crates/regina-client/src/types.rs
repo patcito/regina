@@ -159,6 +159,9 @@ pub struct Features {
     pub automatic_input: bool,
     pub deferred_history: bool,
     pub resize_notifications: bool,
+    /// `size_policy` (COMPAT W7a): the PTY's size follows the viewer in use; every
+    /// viewer is told the grid (RESIZE) and draws it, and says how it shows the terminal (VIEW).
+    pub size_policy: bool,
     /// Every feature string, for anything not named above.
     pub all: Vec<String>,
 }
@@ -489,6 +492,12 @@ pub trait Attachment: Send {
     fn send_automatic(&self, bytes: &[u8]) -> Result<()>;
     fn resize(&self, cols: u16, rows: u16) -> Result<()>;
     fn focus(&self, focused: bool) -> Result<()>;
+    /// How the app shows the terminal now (`frame::VIEW_*`, COMPAT W7a): only
+    /// sent to a core with `size_policy`; kept for a reattach either way.
+    fn view(&self, state: u8) -> Result<()> {
+        let _ = state;
+        Ok(())
+    }
     fn detach(&self);
 }
 

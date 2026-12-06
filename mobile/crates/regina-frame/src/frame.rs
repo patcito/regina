@@ -200,6 +200,10 @@ pub mod modes {
     pub const HISTORY_LOADING: u32 = 1 << 10;
     /// The program asked for the Kitty keyboard protocol.
     pub const KITTY_KEYBOARD: u32 = 1 << 11;
+    /// The grid's size is the core's, not this canvas's (COMPAT W7a): the
+    /// canvas draws it fitted to its own area, at most at its font size,
+    /// instead of telling the terminal a size of its own to reflow to.
+    pub const FITTED: u32 = 1 << 12;
 }
 
 /// The viewport, ready to draw.
@@ -237,6 +241,10 @@ pub struct Frame {
     pub preedit: String,
     /// [`modes`] bits.
     pub modes: u32,
+    /// The session the frame is of, unique in the process (0: none): a canvas
+    /// kept while the terminal it draws changes knows by this that it shows
+    /// another one now (and says again how it shows it, [`crate::msg::Msg::View`]).
+    pub session: u32,
 }
 
 impl Frame {
@@ -301,6 +309,7 @@ impl Frame {
         w.rgb(self.fg);
         w.rgb(self.selection);
         w.u32(self.modes);
+        w.u32(self.session);
         w.u64(self.scroll.total);
         w.u64(self.scroll.offset);
         w.u64(self.scroll.len);
@@ -406,6 +415,7 @@ impl Frame {
         f.fg = r.rgb()?;
         f.selection = r.rgb()?;
         f.modes = r.u32()?;
+        f.session = r.u32()?;
         f.scroll = ScrollInfo { total: r.u64()?, offset: r.u64()?, len: r.u64()? };
         if r.u8()? == 1 {
             let (col, row, bits) = (r.u16()?, r.u16()?, r.u8()?);
@@ -475,7 +485,7 @@ impl Frame {
     }
 }
 
-const MAGIC: &[u8] = b"RGF1";
+const MAGIC: &[u8] = b"RGF2";
 /// A frame larger than any phone grid is refused (500 x 500 cells).
 const MAX_CELLS: usize = 250_000;
 
@@ -716,6 +726,7 @@ mod tests {
             w.rgb(Rgb::new(0, 0, 0));
         }
         w.u32(0);
+        w.u32(0); // session
         for _ in 0..3 {
             w.u64(0);
         }

@@ -91,8 +91,10 @@ fn the_shader_draws_what_the_cpu_compositor_draws() {
 fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
     let mut t = Terminal::default();
     t.bind(&[Value::str(&frame_string()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")], None).unwrap();
-    // No size yet: nothing to tell. A size in points at a scale gives cells.
-    assert!(t.messages().is_empty());
+    // No size yet: nothing to tell but how the terminal is shown (COMPAT W7a:
+    // a terminal's first frame in a canvas hears it). A size in points at a
+    // scale gives cells.
+    assert_eq!(t.messages(), vec!["view 2".to_string()]);
     t.size(390.0, 600.0);
     t.set_scale(3.0);
     let msgs = t.messages();

@@ -102,6 +102,9 @@ struct Slot {
     regina_echo: bool,
     automatic_input: bool,
     closed: bool,
+    /// How the app shows the terminal now (`frame::VIEW_*`), for the core's
+    /// size policy (W7a); None until the app said (an attach says visible).
+    view: Option<u8>,
 }
 
 struct Shared {
@@ -315,6 +318,7 @@ impl Client {
                 regina_echo: false,
                 automatic_input: false,
                 closed: false,
+                view: None,
             },
         );
         match self.blocking(CALL_TIMEOUT, |reply| Cmd::Attach { id, reply }) {
@@ -536,6 +540,20 @@ impl Attachment for Attached {
         self.frame(frame::FOCUS, vec![u8::from(focused)])
     }
 
+    fn view(&self, state: u8) -> Result<()> {
+        if let Some(slot) = self.shared.slots.lock().unwrap().get_mut(&self.id) {
+            if slot.options.observe {
+                return Ok(());
+            }
+            // Kept for a reattach (it says how the app shows it then).
+            slot.view = Some(state);
+        }
+        if !self.shared.features().is_some_and(|f| f.size_policy) {
+            return Ok(());
+        }
+        self.frame(frame::VIEW, vec![state])
+    }
+
     fn detach(&self) {
         let _ = self.cmd.send(Cmd::Detach { id: self.id });
     }
@@ -750,6 +768,7 @@ fn features_of(hello: &Value, mixed: bool, per_channel_streams: bool) -> Feature
         automatic_input: has("automatic_input"),
         deferred_history: has("deferred_history"),
         resize_notifications: has("resize_notifications"),
+        size_policy: has("size_policy"),
         all,
     }
 }
@@ -1361,6 +1380,11 @@ impl<'a> Session<'a> {
         }
         if self.features.deferred_history {
             p["deferred_history"] = true.into();
+        }
+        // W7a: the size follows the viewer in use; this one says how it shows the terminal.
+        if self.features.size_policy && !o.observe {
+            p["size_policy"] = true.into();
+            p["view"] = frame::view_name(slot.view.unwrap_or(frame::VIEW_VISIBLE)).into();
         }
         if resumed {
             p["resumed"] = true.into();

@@ -215,6 +215,7 @@ fn wire_request(request: PortRequest) -> WireRequest {
         PortRequest::Automatic { terminal, bytes } => WireRequest::Automatic { terminal, bytes },
         PortRequest::Resize { terminal, cols, rows } => WireRequest::Resize { terminal, cols, rows },
         PortRequest::Focus { terminal, focused } => WireRequest::Focus { terminal, focused },
+        PortRequest::View { terminal, state } => WireRequest::View { terminal, state },
         PortRequest::Create { cwd, space, tab, cols, rows, on } => {
             WireRequest::Create { cwd, space, tab, cols, rows, on }
         }
@@ -375,6 +376,10 @@ impl Link for WireLink {
 
     fn focus(&mut self, focused: bool) {
         _ = self.wire.request(self.conn, PortRequest::Focus { terminal: self.terminal.clone(), focused });
+    }
+
+    fn view(&mut self, state: u8) {
+        _ = self.wire.request(self.conn, PortRequest::View { terminal: self.terminal.clone(), state });
     }
 }
 
