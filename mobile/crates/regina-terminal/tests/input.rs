@@ -308,6 +308,18 @@ fn sticky_shift_from_the_accessory_bar_in_legacy_mode() {
     s.text("c", now);
     assert_eq!(out(&mut s), b"\x03", "Ctrl+Shift+C in legacy mode is Ctrl+C");
     assert_eq!(s.frame().modes & (modes::CTRL | modes::SHIFT), 0, "both let go");
+    // The bar's Ctrl with a capital the soft keyboard typed (its own Shift) is Ctrl+C too.
+    s.accessory("ctrl", now);
+    s.text("C", now);
+    assert_eq!(out(&mut s), b"\x03", "bar Ctrl then a capital C");
+    // A hardware Ctrl+Shift+letter still sends nothing in legacy mode: on the
+    // desktop those chords are the app's (keys.json), and an unbound one or a
+    // held one's repeats must not reach the program as a control byte.
+    for (code, k) in [("KeyT", "T"), ("KeyT", "t"), ("KeyF", "F")] {
+        s.key(code, k, mods::CTRL | mods::SHIFT, KeyAction::Down, now);
+        s.key(code, k, mods::CTRL | mods::SHIFT, KeyAction::Repeat, now);
+        assert_eq!(out(&mut s), b"", "hardware Ctrl+Shift+{k}");
+    }
     // Shift+Enter in legacy mode is what Ghostty itself sends (xterm's
     // modifyOtherKeys form), so a program can tell it from Enter.
     s.accessory("shift", now);

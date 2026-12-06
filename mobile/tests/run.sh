@@ -61,13 +61,13 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 35 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 36 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls, search, typing trace" 0 "test result: ok. 56 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls, search, typing trace" 0 "test result: ok. 61 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
-  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 14 passed" -- \
+  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
-  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 42 passed" -- \
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 44 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find

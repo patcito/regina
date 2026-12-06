@@ -198,7 +198,7 @@ impl Gesture {
             (State::Idle, Phase::Down) => {
                 // A touch stops a fling where it is.
                 self.fling = None;
-                self.settle(cell_h, &mut out);
+                self.settle(view, &mut out);
                 let touch = Touch { id, x, y };
                 let grab = [(false, view.handles.0), (true, view.handles.1)].into_iter().find_map(|(end, h)| {
                     let (c, r) = h?;
@@ -241,7 +241,7 @@ impl Gesture {
             }
             (State::Pressed { touch, .. } | State::Panning { touch }, Phase::Down) if touch.id != id => {
                 self.fling = None;
-                self.settle(cell_h, &mut out);
+                self.settle(view, &mut out);
                 self.two(view, touch, Touch { id, x, y })
             }
             (State::Panning { touch }, Phase::Move) if touch.id == id => {
@@ -260,11 +260,8 @@ impl Gesture {
                 if speed.abs() >= MIN_FLING * 4.0 {
                     self.fling = Some((speed, at));
                     self.fling_at = (x, y);
-                } else if view.mouse {
-                    // A wheel has no part notch to round: the rest is dropped.
-                    self.pending = 0.0;
                 } else {
-                    self.settle(cell_h, &mut out);
+                    self.settle(view, &mut out);
                 }
                 State::Idle
             }
@@ -319,11 +316,7 @@ impl Gesture {
                 if pinching && let Some(z) = self.zoom.take() {
                     out.push(Msg::Font(z));
                 }
-                if view.mouse {
-                    self.pending = 0.0;
-                } else {
-                    self.settle(cell_h, &mut out);
-                }
+                self.settle(view, &mut out);
                 State::Draining { down: vec![if id == a.id { b.id } else { a.id }] }
             }
             (State::Draining { mut down }, Phase::Up | Phase::Cancel) => {
@@ -335,7 +328,7 @@ impl Gesture {
                 State::Draining { down }
             }
             (State::Pressed { touch, .. } | State::Panning { touch }, Phase::Cancel) if touch.id == id => {
-                self.settle(cell_h, &mut out);
+                self.settle(view, &mut out);
                 State::Idle
             }
             (s @ State::Selecting { .. } | s @ State::Handle { .. }, Phase::Down) => {
@@ -363,11 +356,7 @@ impl Gesture {
             self.pan(view, speed * dt, at, &mut out);
             if speed.abs() < MIN_FLING {
                 self.fling = None;
-                if view.mouse {
-                    self.pending = 0.0;
-                } else {
-                    self.settle(view.layout.cell_h, &mut out);
-                }
+                self.settle(view, &mut out);
             } else {
                 self.fling = Some((speed, now));
             }
@@ -583,10 +572,13 @@ impl Gesture {
         }
     }
 
-    /// Rounds a part-row shift to the nearer whole row.
-    fn settle(&mut self, cell_h: f32, out: &mut Vec<Msg>) {
-        let rows = (self.pending / cell_h).round();
-        if rows != 0.0 {
+    /// Rounds a part-row shift to the nearer whole row. With a program that
+    /// has the mouse the part is a wheel's part notch: it is dropped, never
+    /// sent as a scroll of the local scrollback (a touch catching a fling, a
+    /// cancelled drag).
+    fn settle(&mut self, view: &View, out: &mut Vec<Msg>) {
+        let rows = (self.pending / view.layout.cell_h).round();
+        if rows != 0.0 && !view.mouse {
             out.push(Msg::Scroll(-(rows as i32)));
         }
         self.pending = 0.0;
@@ -794,6 +786,21 @@ mod tests {
             }
         }
         assert!(!g.animating() && notches > 5, "{notches} notches");
+        assert_eq!(g.shift(), 0.0);
+        // A part notch is never a local scroll: not when the drag is cancelled
+        // (the system takes the touch), nor when a finger catches a fling.
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 30_000.0);
+        assert!(g.pointer(&v, 1, Phase::Move, 100.0, 315.0, 30_016.0).is_empty(), "under a row");
+        assert!(g.pointer(&v, 1, Phase::Cancel, 100.0, 315.0, 30_032.0).is_empty(), "a cancelled drag sends nothing");
+        assert_eq!(g.shift(), 0.0);
+        g.pointer(&v, 1, Phase::Down, 100.0, 600.0, 31_000.0);
+        for (i, y) in [570.0, 540.0, 510.0, 485.0].into_iter().enumerate() {
+            g.pointer(&v, 1, Phase::Move, 100.0, y, 31_000.0 + 16.0 * (i as f64 + 1.0));
+        }
+        g.pointer(&v, 1, Phase::Up, 100.0, 485.0, 31_070.0);
+        assert!(g.animating());
+        let caught = g.pointer(&v, 2, Phase::Down, 100.0, 485.0, 31_080.0);
+        assert!(!caught.iter().any(|m| matches!(m, Msg::Scroll(_))), "{caught:?}");
         assert_eq!(g.shift(), 0.0);
     }
 

@@ -906,6 +906,14 @@ impl<L: Link> TerminalSession<L> {
     /// `mods` are the [`msg::mods`] bits held; the accessory bar's sticky
     /// Ctrl and Alt are added and let go.
     pub fn key(&mut self, code: &str, key: &str, mods: u16, action: KeyAction, now: Instant) -> Changed {
+        self.key_from(code, key, mods, action, false, now)
+    }
+
+    /// [`Self::key`]; `soft`: a character the soft keyboard typed (its Shift is
+    /// the keyboard's own, never a hardware chord the app may also bind).
+    fn key_from(&mut self, code: &str, key: &str, mods: u16, action: KeyAction, soft: bool, now: Instant) -> Changed {
+        // The bar's Shift, before this key lets a latched one go.
+        let bar_shift = action != KeyAction::Up && self.sticky.shift.held();
         // The Linux host names the space bar `Space` (winit's named key) where the DOM says " ":
         // the encoder types nothing for a key with no text, so the space bar was dead.
         let key = if key == "Space" || key == "Spacebar" { " " } else { key };
@@ -984,13 +992,18 @@ impl<L: Link> TerminalSession<L> {
         let mut bytes = self.term.vt().encode_key_action(ghostty, mods, text, keys::unshifted(ghostty), vt_action);
         // The legacy encoder sends nothing for Ctrl+I and Ctrl+M (they are Tab
         // and Return in the Kitty protocol); a terminal sends their own bytes.
-        // Nor for Ctrl+Shift+letter (the bar's Shift with its Ctrl): xterm
-        // sends the letter's control byte, Shift or not.
+        // Nor for Ctrl+Shift+letter when the Shift is the bar's or the soft
+        // keyboard's (a capital letter): xterm sends the letter's control byte,
+        // Shift or not. A hardware Ctrl+Shift+letter keeps sending nothing: on
+        // the desktop those chords are the app's (keys.json), and one it does
+        // not bind, or a held one's repeats, must not reach the program as ^T.
         if bytes.is_empty() && action != KeyAction::Up && mods & msg::mods::CTRL != 0 && mods & msg::mods::SUPER == 0 {
             let control = match key {
                 "i" | "I" => Some(b'\t'),
                 "m" | "M" => Some(b'\r'),
-                k if mods & msg::mods::SHIFT != 0 && k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => Some(k.as_bytes()[0].to_ascii_uppercase() & 0x1f),
+                k if (bar_shift || soft) && mods & msg::mods::SHIFT != 0 && k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => {
+                    Some(k.as_bytes()[0].to_ascii_uppercase() & 0x1f)
+                }
                 _ => None,
             };
             if let Some(c) = control {
@@ -1016,7 +1029,7 @@ impl<L: Link> TerminalSession<L> {
                 Some((k, _)) => {
                     let code = keys::code_for_key(k).unwrap_or("");
                     let shift = if keys::key_for_char(ch).is_some_and(|(_, s)| s) { msg::mods::SHIFT } else { 0 };
-                    self.key(code, &s, shift, KeyAction::Down, now)
+                    self.key_from(code, &s, shift, KeyAction::Down, true, now)
                 }
                 None => {
                     let mods = self.sticky.mods();
