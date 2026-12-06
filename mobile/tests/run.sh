@@ -212,6 +212,51 @@ if group scripts; then
     "$S/build-native" android --dry-run --skip-preflight
   expect "build-native ios --variant dev --dry-run" 0 "ios --device --release --unsigned --archive dist/ios/regina-dev-" -- \
     "$S/build-native" ios --variant dev --dry-run --skip-preflight
+  # Every APK must carry the same certificate and a newer versionCode, or the
+  # next one installs only after an uninstall, which deletes the paired hosts.
+  expect "build-native android signs an APK with the machine's one local key when no key is given" 0 "sign with this machine's local key $T/k/android-local.keystore" -- \
+    env -u EXACT_KEYSTORE REGINA_ANDROID_LOCAL_KEY="$T/k/android-local.keystore" "$S/build-native" android --dry-run --skip-preflight
+  expect "build-native android with an upload key does not use the local key" 0 "" -- \
+    bash -c "! env EXACT_KEYSTORE=/nonexistent EXACT_KEYSTORE_PASSWORD=x EXACT_KEY_ALIAS=x EXACT_KEY_PASSWORD=x '$S/build-native' android --bundle --dry-run --skip-preflight 2>&1 | grep -q 'local key'"
+  if command -v keytool >/dev/null 2>&1 || [ -x "${JAVA_HOME:-/nonexistent}/bin/keytool" ]; then
+    expect "the local key is made once, 0600, and read back with the same certificate" 0 "^same [0-9a-f]{64} 600$" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k2/android-local.keystore" bash -c \
+      ". '$S/lib.sh' && local_android_key && a=\$(keystore_cert_sha256) && unset EXACT_KEYSTORE_PASSWORD && local_android_key && b=\$(keystore_cert_sha256) && [ \"\$a\" = \"\$b\" ] && echo same \$a \$(stat -c %a \"\$EXACT_KEYSTORE\")"
+    # Two first builds at once: without the lock each made a key and the last
+    # overwrote the first, so the first build's APK had a certificate of its own.
+    expect "builds that start at once on a machine with no key make one key, not one each" 0 "^one [0-9a-f]{64}$" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k3/android-local.keystore" bash -c \
+      ". '$S/lib.sh' && for i in 1 2 3 4; do (local_android_key && keystore_cert_sha256) >'$T/k3.cert.'\$i & done; wait; local_android_key && keystore_cert_sha256 >'$T/k3.cert.final' && for f in '$T'/k3.cert.*; do [ -s \"\$f\" ] || exit 1; done && [ \"\$(sort -u '$T'/k3.cert.* | wc -l)\" = 1 ] && ! ls '$T/k3' | grep -q tmp && echo one \$(cat '$T/k3.cert.final')"
+    mkdir -p "$T/k4" "$T/k5"
+    echo damaged >"$T/k4/android-local.keystore"; echo pw >"$T/k4/android-local.keystore.pass"
+    expect "a local key that cannot be read is refused and left as it is, never replaced" 1 "cannot be read with the password" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k4/android-local.keystore" bash -c \
+      ". '$S/lib.sh'; (local_android_key); s=\$?; grep -qx damaged '$T/k4/android-local.keystore' || s=0; exit \$s"
+    cp "$T/k2/android-local.keystore" "$T/k5/"
+    expect "a local key without its password file is refused" 1 "has no password file" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k5/android-local.keystore" bash -c ". '$S/lib.sh' && local_android_key"
+    # The certificate check after a build, against a stand-in apksigner.
+    mkdir -p "$T/sdk/build-tools/99.0.0"
+    cat >"$T/sdk/build-tools/99.0.0/apksigner" <<'FAKE'
+#!/bin/sh
+[ "$FAKE_DIGEST" = fail ] && { echo "DOES NOT VERIFY" >&2; exit 1; }
+echo "Signer #1 certificate SHA-256 digest: $FAKE_DIGEST"
+FAKE
+    chmod +x "$T/sdk/build-tools/99.0.0/apksigner"
+    check=(env -u BASH_ENV REGINA_NO_SAFEWRAP=1 ANDROID_HOME="$T/sdk" REGINA_ANDROID_LOCAL_KEY="$T/k2/android-local.keystore" bash -c)
+    expect "an APK signed with the key asked for passes the certificate check and is kept" 0 "^kept [0-9a-f]{64}$" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/a.apk' && d=\$(FAKE_DIGEST=\$(keystore_cert_sha256) check_apk_cert '$T/a.apk') && [ -f '$T/a.apk' ] && echo kept \$d"
+    expect "an APK signed with another key is refused and removed" 1 "removed $T/b.apk" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/b.apk' && (FAKE_DIGEST=$(printf '0%.0s' {1..64}) check_apk_cert '$T/b.apk'); s=\$?; [ -f '$T/b.apk' ] && s=0; exit \$s"
+    expect "an APK apksigner cannot verify is refused and removed, not passed as unchecked" 1 "none apksigner could verify.*removed $T/c.apk" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/c.apk' && (FAKE_DIGEST=fail check_apk_cert '$T/c.apk'); s=\$?; [ -f '$T/c.apk' ] && s=0; exit \$s"
+    expect "an APK is refused when the key asked for cannot be read" 1 "unreadable keystore.*removed $T/d.apk" -- \
+      "${check[@]}" ". '$S/lib.sh' && local_android_key && echo x >'$T/d.apk' && d=\$(keystore_cert_sha256) && (EXACT_KEYSTORE_PASSWORD=wrong FAKE_DIGEST=\$d check_apk_cert '$T/d.apk'); s=\$?; [ -f '$T/d.apk' ] && s=0; exit \$s"
+  fi
+  expect "the default build number grows with time and is never 1" 0 "^ok$" -- \
+    env -u EXACT_BUILD_NUMBER bash -c ". '$S/lib.sh' && n=\$(build_number) && [ \"\$n\" -gt 400000 ] && [ \"\$n\" -lt 2100000000 ] && echo ok"
+  expect "an explicit build number wins" 0 "^7$" -- \
+    env EXACT_BUILD_NUMBER=7 bash -c ". '$S/lib.sh' && build_number"
   # A stand-in safewrap that records its command line and clears the
   # environment like the real one: a password must reach the command, never
   # the command line (the process list is world-readable). BASH_ENV is unset
@@ -334,6 +379,8 @@ if group client; then
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
     expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
+    expect "regina-data: the one host store across restarts: a paired host (scanned code or link, cold start included) is listed again with its token and pin, a removed one stays removed, an older build's hosts file loads (real files on disk)" 0 "test result: ok. 4 passed" -- \
+      wrap bash -c 'cd regina/data && cargo test --test restart 2>&1'
     expect "regina-data: a space made on another machine lives in that machine's document, restores after a restart and shows in the overview (two real scratch cores)" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test machine_space 2>&1'
     expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \

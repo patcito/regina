@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the Regina mobile apps with Exact into mobile/dist/ (gitignored).
 #
-#   scripts/mobile/build-native android            # release APK (debug-key signed
-#                                                  # unless the EXACT_KEY* vars are set)
+#   scripts/mobile/build-native android            # release APK, signed with this machine's
+#                                                  # local key (lib.sh local_android_key)
+#                                                  # unless the EXACT_KEY* vars are set
 #   scripts/mobile/build-native android --bundle   # Play .aab, needs the upload key
 #   scripts/mobile/build-native ios                # unsigned device .ipa for sign-ios
 #   scripts/mobile/build-native <p> --variant dev  # com.patcito.regina.dev, "Regina Dev"
@@ -13,7 +14,10 @@
 #
 # Environment:
 #   EXACT_VERSION, EXACT_BUILD_NUMBER      versionName/CFBundleShortVersionString and
-#                                          versionCode/CFBundleVersion (0.1.0 and 1)
+#                                          versionCode/CFBundleVersion (0.1.0, and the
+#                                          minutes since 2026-01-01 UTC: each build newer)
+#   REGINA_ANDROID_LOCAL_KEY               the local signing keystore (default
+#                                          ~/.local/share/regina/android-local.keystore)
 #   ANDROID_HOME, JAVA_HOME                Android SDK (with the platform Exact pins) and JDK 17+
 #   REGINA_ANDROID_HOME                    wins over ANDROID_HOME (for machines whose profile forces it)
 #   EXACT_KEYSTORE, EXACT_KEYSTORE_PASSWORD,
@@ -73,6 +77,19 @@ for v in "${key_vars[@]}"; do [ -n "${!v:-}" ] && set_keys=$((set_keys + 1)); do
 if [ "$PLATFORM" = android ]; then
   if [ "$set_keys" -ne 0 ] && [ "$set_keys" -ne 4 ]; then need_env "${key_vars[@]}"; fi
   if [ "$BUNDLE" = 1 ]; then need_env "${key_vars[@]}"; fi
+  # An APK with no key given is signed with this machine's local key, the same
+  # one every time (local_android_key, lib.sh). Gradle's debug key would be made
+  # afresh in the sandbox's empty HOME for every build, and Android installs an
+  # update only over an app signed with the same key: every new APK had to
+  # uninstall the last one first, and the uninstall deleted the paired hosts.
+  LOCAL_KEY=0
+  if [ "$set_keys" = 0 ] && [ "$BUNDLE" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+    local_android_key
+    # The sandbox's copy of the key lives only as long as this build.
+    [ -z "$LOCAL_KEY_STAGED" ] || trap 'rm -f -- "$LOCAL_KEY_STAGED"' EXIT
+    LOCAL_KEY=1
+    set_keys=4
+  fi
   if [ "$set_keys" = 4 ]; then
     need_file EXACT_KEYSTORE
     EXACT_KEYSTORE="$(cd "$(dirname "$EXACT_KEYSTORE")" && pwd)/$(basename "$EXACT_KEYSTORE")"
@@ -101,6 +118,8 @@ case "$PLATFORM" in
 esac
 libs_csv="$(IFS=,; echo "${lib_targets[*]}")"
 
+# Fix the build number in this shell (it is exported to the build too).
+build_number >/dev/null
 name="regina${VARIANT:+-$VARIANT}-$(app_version)-$(build_number)-$(git_short)"
 out_dir="$DIST/$PLATFORM"
 
@@ -123,6 +142,9 @@ esac
 if [ "$DRY_RUN" = 1 ]; then
   echo "dry-run: lock $BUILD_LOCK, need ${MIN_FREE_GB} GB free"
   [ "$LIBS" = 1 ] && echo "dry-run: scripts/build-mobile-libs.sh --target $libs_csv (when not built)"
+  if [ "$PLATFORM" = android ] && [ "$set_keys" = 0 ] && [ "$BUNDLE" = 0 ]; then
+    echo "dry-run: sign with this machine's local key $(local_key_path) (made when missing)"
+  fi
   echo "dry-run: (cd mobile && bun regina/exact.mjs ${exact_args[*]})"
   echo "dry-run: -> $out_dir/$name.$ext"
   exit 0
@@ -197,6 +219,12 @@ case "$artifact" in /*) ;; *) artifact="$MOBILE/$artifact" ;; esac
 
 dest="$out_dir/$name.$ext"
 [ "$artifact" = "$dest" ] || cp -f "$artifact" "$dest"
+# An APK signed with any other key than the one asked for would not install
+# over the last build (see LOCAL_KEY above): refuse it rather than ship it.
+if [ "$PLATFORM" = android ] && [ "$BUNDLE" = 0 ]; then
+  got="$(check_apk_cert "$dest")" || exit 1
+  [ -z "$got" ] || note "signed with $([ "$LOCAL_KEY" = 1 ] && echo "this machine's local key" || echo "the given key") (certificate sha256 ${got:0:16}…)"
+fi
 receipt="${artifact%.ipa}.receipt.json"
 [ "$PLATFORM" = ios ] && [ -f "$receipt" ] && [ "$receipt" != "$out_dir/$name.receipt.json" ] && cp -f "$receipt" "$out_dir/$name.receipt.json"
 (cd "$out_dir" && sha256sum -- *.apk *.aab *.ipa 2>/dev/null >SHA256SUMS || true)
