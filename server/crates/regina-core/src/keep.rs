@@ -88,6 +88,7 @@ pub async fn replace_now(core: &Arc<Core>, t: &Arc<Term>) {
             return;
         }
     }
+    let used = t.lock().rec.resume.as_ref().map(crate::resume::Saved::mark);
     let (argv, cwd) = replacement(core, t);
     let (cols, rows, restore) = {
         let mut st = t.lock();
@@ -114,8 +115,10 @@ pub async fn replace_now(core: &Arc<Core>, t: &Arc<Term>) {
                 st.rec.signal = None;
                 st.lost = false;
                 st.replaced_at = Some(Instant::now());
-                if let Some(r) = st.rec.resume.as_mut() {
-                    r.clear_command();
+                // The resumed program may already have reported (its own
+                // token): only the record just used goes.
+                if let (Some(r), Some(used)) = (st.rec.resume.as_mut(), &used) {
+                    r.used(used);
                 }
             }
             t.emit("restarted", t.api());

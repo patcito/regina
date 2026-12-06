@@ -73,10 +73,12 @@ impl Saved {
     /// until it is used (or replaced by the new program's own record).
     pub fn set_token(&mut self, token: String) {
         let cmd = self.command();
-        *self = Saved { token: Some(token), ..Saved::default() };
+        *self = Saved { token: Some(token), pid: self.pid, ..Saved::default() };
         if let Some((argv, cwd)) = cmd {
             self.argv = Some(argv);
             self.cwd = cwd;
+        } else {
+            self.pid = None;
         }
     }
 
@@ -88,6 +90,19 @@ impl Saved {
         self.pid = Some(i64::from(pid));
     }
 
+    /// What [`Saved::used`] compares: the command and who reported it.
+    pub fn mark(&self) -> (Option<(Vec<String>, String)>, Option<i64>) {
+        (self.command(), self.pid)
+    }
+
+    /// The record `mark` named was used: forget it, unless the program it
+    /// started already reported its own since (that one stands).
+    pub fn used(&mut self, mark: &(Option<(Vec<String>, String)>, Option<i64>)) {
+        if self.mark() == *mark {
+            self.clear_command();
+        }
+    }
+
     /// The record was used (or its program is gone): forget it.
     pub fn clear_command(&mut self) {
         self.extra.clear();
@@ -95,6 +110,18 @@ impl Saved {
         self.cwd.clear();
         self.pid = None;
     }
+}
+
+/// A saved record is a command the next start runs as this user: keep the
+/// records of a registry only when no other user could have written it (the
+/// file and its folder are ours and not group/world-writable). Returns how
+/// many it dropped.
+pub fn drop_unless_private(file: &mut crate::record::RegistryFile, path: &std::path::Path) -> usize {
+    let private = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|md| crate::previous::check_owner(&md, p).is_ok());
+    if private(path) && path.parent().is_none_or(private) {
+        return 0;
+    }
+    file.terminals.values_mut().filter_map(|r| r.resume.take()).count()
 }
 
 /// The (argv, cwd, reporting pid) a valid record names.
@@ -276,6 +303,58 @@ mod tests {
         s.clear_command();
         assert_eq!(s.command(), None);
         assert_eq!(s.token.as_deref(), Some("t2"));
+    }
+
+    /// The used record goes, but not one the resumed program reported before
+    /// the core got to forget the used one.
+    #[test]
+    fn only_the_used_record_is_forgotten() {
+        let mut s = Saved::default();
+        s.set_token("t1".into());
+        s.set_command(vec!["claude".into(), "--resume".into(), "a".into()], "/w".into(), 7);
+        let mark = s.mark();
+        s.set_token("t2".into());
+        let mut quiet = s.clone();
+        quiet.used(&mark);
+        assert_eq!(quiet.command(), None, "used: gone");
+        s.set_command(vec!["claude".into(), "--resume".into(), "a".into()], "/w".into(), 9);
+        s.used(&mark);
+        assert_eq!(s.command().unwrap().0[2], "a", "the new program's own report stays");
+        assert_eq!(s.pid, Some(9));
+        // The previous server's record is used the same way.
+        let mut old = reg(json!({"token": "x", "words": {"1": {"offset": 1, "record": {"owner": 1, "ancestors": [], "argv": ["codex"]}}}})).terminals["1"].resume.clone().unwrap();
+        let mark = old.mark();
+        old.set_token("y".into());
+        old.used(&mark);
+        assert_eq!(old.command(), None);
+    }
+
+    /// A registry another user could have written never resumes anything.
+    #[cfg(unix)]
+    #[test]
+    fn records_of_a_registry_others_can_write_are_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("rgn-resume-trust-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("terminals.json");
+        let set = |path: &std::path::Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        crate::store::write_atomic(&p, b"{}").unwrap();
+        let load = || reg(json!({"token": "t", "argv": ["sh"], "pid": 3}));
+        set(&d, 0o700);
+        let mut f = load();
+        assert_eq!(super::drop_unless_private(&mut f, &p), 0);
+        assert!(f.terminals["1"].resume.as_ref().unwrap().command().is_some(), "private: kept");
+        set(&p, 0o620);
+        let mut f = load();
+        assert_eq!(super::drop_unless_private(&mut f, &p), 1, "group-writable file");
+        assert!(f.terminals["1"].resume.is_none());
+        set(&p, 0o600);
+        set(&d, 0o777);
+        let mut f = load();
+        assert_eq!(super::drop_unless_private(&mut f, &p), 1, "world-writable folder");
+        assert!(f.terminals["1"].resume.is_none());
+        set(&d, 0o700);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// The previous server's format (`rgn migrate`): the outermost, latest record.
