@@ -65,6 +65,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# GNU sha256sum, or macOS's shasum with the same output.
+command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256 "$@"; }
 OUT_DIR="${OUT_DIR:-$ROOT/mobile/libs}"
 WORK_DIR="${WORK_DIR:-$ROOT/mobile/.build}"
 GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT/shared/vendor/ghostty}"
@@ -436,7 +438,8 @@ verify_target() { # <target> <libdir>
         desc="$(file -b "$so")"
         echo "  shared: $desc"
         case "$desc" in
-          "Mach-O 64-bit $arch dynamically linked shared library"*) ;;
+          # GNU file, then Apple's wording.
+          "Mach-O 64-bit $arch dynamically linked shared library"* | "Mach-O 64-bit dynamically linked shared library $arch"*) ;;
           *) echo "  FAIL: $so is not a Mach-O $arch dylib"; return 1 ;;
         esac
       fi
@@ -447,7 +450,7 @@ verify_target() { # <target> <libdir>
     if [ -n "$OBJDUMP_TOOL" ]; then
       local one
       one="$(mktemp -d "$WORK_DIR/verify.XXXXXX")"
-      (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a")
+      (cd "$one" && "$AR_TOOL" x "$libdir/libghostty-vt.a" && chmod -R u+rw .)
       echo "  minos: $("$OBJDUMP_TOOL" --macho --private-headers "$(ls -1 "$one"/* | head -1)" | awk '$1 == "minos" { print $2; exit }')"
       rm -rf -- "$one"
     fi
