@@ -692,6 +692,21 @@ fn goMatches(s: GoSpace, t: TabItem, q: string): bool = q == "" or s.name.toLowe
 // The key keys.json binds to `command` with `n` (`tab.select` 3: Ctrl+3), as the shortcut editor writes it; "" for none.
 fn bindKey(bs: Bind[], command: string, n: number): string = match bs.filter(b => n > 0 and b.kind == "command" and b.command == command and b.arg != "" and numArg(b.arg) == n).at(0) { case some(b) => b.display, case none => "" }
 fn digitIdx(k: string): number =k == "1" ? 0 : k == "2" ? 1 : k == "3" ? 2 : k == "4" ? 3 : k == "5" ? 4 : k == "6" ? 5 : k == "7" ? 6 : k == "8" ? 7 : k == "9" ? 8 : -1
+// A theme set for one tab, one space or one host (regina-app's theme_scope.rs, which resolves them for the
+// terminals): `themeScopes` holds `kind|host|space|tab|theme` entries, `tab|h|s|t|`, `space|h|s||`, `host|h|||`.
+// A tab is drawn in its own theme, else its space's, else its host's, else the app's (Settings > Themes).
+fn scopeKey(kind: string, host: string, space: string, tab: string): string = kind == "tab" ? `tab|${host}|${space}|${tab}|` : (kind == "space" ? `space|${host}|${space}||` : `host|${host}|||`)
+fn scopeGet(xs: string[], kind: string, host: string, space: string, tab: string): string = match xs.filter(x => x.startsWith(scopeKey(kind, host, space, tab))).at(-1) { case some(x) => x.slice(scopeKey(kind, host, space, tab).length), case none => "" }
+fn scopeSet(xs: string[], kind: string, host: string, space: string, tab: string, theme: string): string[] = xs.filter(x => not x.startsWith(scopeKey(kind, host, space, tab))).concat(theme == "" ? [] : [`${scopeKey(kind, host, space, tab)}${theme}`])
+// What a scope falls back to when it has no theme of its own: the scope above it, else the app's theme.
+fn scopeInherited(xs: string[], kind: string, host: string, space: string, global: string): string = kind == "tab" and space != "" and scopeGet(xs, "space", host, space, "") != "" ? scopeGet(xs, "space", host, space, "") : (kind != "host" and scopeGet(xs, "host", host, "", "") != "" ? scopeGet(xs, "host", host, "", "") : global)
+fn themeNameOf(all: Theme[], id: string): string = match all.filter(t => t.id == id).at(0) { case some(t) => t.name, case none => id }
+fn themeMatches(t: Theme, q: string): bool = q == "" or t.name.toLowerCase().includes(q) or t.id.includes(q)
+fn hostNameIn(hs: HostRow[], id: string): string = match hs.filter(h => h.id == id).at(0) { case some(h) => h.name, case none => id }
+fn spaceNameIn(hs: HostBlock[], host: string, space: string): string = match hs.filter(h => h.id == host).map(h => h.sections).flat().filter(s => s.space == space).at(0) { case some(s) => s.name, case none => space }
+// Where a scope's Default comes from: "space", "host" or "app".
+fn scopeSource(xs: string[], kind: string, host: string, space: string): string = kind == "tab" and space != "" and scopeGet(xs, "space", host, space, "") != "" ? "space" : (kind != "host" and scopeGet(xs, "host", host, "", "") != "" ? "host" : "app")
+fn scopeWords(kind: string): string = kind == "tab" ? "This Tab" : (kind == "space" ? "This Space" : "This Host")
 
 component Regina
   // ---- persisted settings (root states, `persist`) ----
@@ -768,6 +783,17 @@ component Regina
   state cardOrder: string[] = [] persist
   // Tabs put away on this screen (tab.settle): ids, a view choice kept with the app, never in the host's document.
   state settledTabs: string[] = [] persist
+  // Themes set for one tab, one space or one host (see scopeKey): kept with the app on this device, never in a host's document.
+  state themeScopes: string[] = [] persist
+  // The theme picker (a tab's or a space's menu, Host Settings): the scope it sets ("" when closed), where, what
+  // it is called, the filter typed and the row the keyboard holds.
+  state pickKind = ""
+  state pickHost = ""
+  state pickSpace = ""
+  state pickTab = ""
+  state pickName = ""
+  state themeQuery = ""
+  state themeSel = 0
   // A tab being dragged to a new place (its id), "" when none.
   state tabDragging = ""
   // The previous (desktop) app's settings were applied (or it had none): done once.
@@ -929,7 +955,7 @@ component Regina
   // New Worktree / Open Worktree: the job the dialog shows (wtSeq, the data crate's number), its rows filtered by the field.
   resource wt = worktreeView(wtSeq, now, demoMode, wtText) when desktop and wtSeq != "" as shape Worktree else empty(seq=0, mode="", title="", detail="", loading=false, busy=false, ready=false, error="", first="", rows=[], count="", finished=false, openKey="") transient
   resource hostList = hosts(now, demoMode) as shape HostRow[] else empty() transient
-  resource term = terminal(termKey, now, demoMode, themeNow, settledTabs) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
+  resource term = terminal(termKey, now, demoMode, themeNow, settledTabs, themeScopes) when termKey != "" as shape Term else empty(exists=false, title="Terminal", background="#101114", foreground="#e4e4e8") transient
   // The canvas's frame, asked again on every tick while a terminal is open.
   resource tframe = terminalFrame(termKey, now) when termKey != "" as shape TermFrame else empty(frame="", title="", selection="", ended="", ctrl=false, alt=false, predicting=false, preview=true, generation=0, open="", reset="", restock="", copy="", findOpen=false, findText="", findCase=false, findRegex=false, findTotal=0, findIndex=0, findError="", ctxLink="", notice="", mouse=false) transient
   // The open tab's panes (desktop): their places and borders, and each pane's frame. The frame of the pane with
@@ -937,13 +963,13 @@ component Regina
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   // A file downloaded for the share sheet (a phone): its path, name and a stamp, once it is written.
   resource dlReady = downloadReady(now) when termKey != "" and not desktop as shape string[] else empty() transient
-  resource paneFrames = paneFrames(paneKeys, now, themeNow) when split as shape PaneFrame[] else empty() transient
+  resource paneFrames = paneFrames(paneKeys, now, themeNow, themeScopes) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
-  resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
+  resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs, themeScopes) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
   // Go to... (desktop, while open): every host's spaces and tabs, the active host first.
   resource goto = gotoList(activeHost, now, demoMode, settledTabs, termKey) when (desktop and switcherOpen) or onGoto as shape GoSpace[] else empty() transient
-  resource tabPic = tabPicture(previewKey, now, demoMode, themeNow) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
-  resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder) when onSwitcher as shape Switcher else empty() transient
+  resource tabPic = tabPicture(previewKey, now, demoMode, themeNow, themeScopes) when previewKey != "" and previewKey == hoverKey as shape OvTab else empty(id="", key="", label="", active=false, left="", right="", up="", down="", tiles=[]) transient
+  resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder, themeScopes) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
   // The desktop's files: keys.json and settings.json in the app's folder (regina-app's, so an old install's keep working).
@@ -973,6 +999,8 @@ component Regina
   // The files of themes/ in the app's folder, after the built-in ones.
   resource themeExtra = themeFiles(now) when desktop and now > 0 as shape Theme[] else empty()
   resource preview = themePreview(themeId) as shape Term else empty(background="#101114", foreground="#e4e4e8")
+  // The theme picker's preview: the row the keyboard holds (Default: the theme the scope falls back to).
+  resource pickPreview = themePreview(pickHi != "" ? pickHi : pickInherited) when pickKind != "" as shape Term else empty(background="#101114", foreground="#e4e4e8")
   resource hits = settingsSearch(settingsQuery) as shape Hit[] else empty()
   resource about = about() as shape About else empty()
   resource engine = engine() when onPage == "about" as shape string else empty()
@@ -1054,6 +1082,20 @@ component Regina
   derive activeSectionName = termKey != "" and term.workspace != "" ? term.workspace : ""
   derive activeHostLabel = termKey != "" and term.hostName != "" ? term.hostName : home.activeName
   derive themeNow = darkNow ? (themeDark != "" ? themeDark : themeId) : (themeLight != "" ? themeLight : themeId)
+  // The theme picker: the themes the filter leaves (Settings > Themes and the picker share it), the rows the
+  // keyboard walks (Default first while nothing is typed: the scope's own choice taken away), the one it holds,
+  // the scope's own choice and what it falls back to.
+  derive themeQ = themeQuery.trim().toLowerCase()
+  derive themeShown = themeAll.filter(t => themeMatches(t, themeQ))
+  derive pickIds = (themeQ == "" ? [""] : []).concat(themeShown.filter(t => not t.light).map(t => t.id)).concat(themeShown.filter(t => t.light).map(t => t.id))
+  derive pickSelIdx = pickIds.length == 0 ? 0 : min(themeSel, pickIds.length - 1)
+  derive pickHi = pickIds.length == 0 ? "" : nth(pickIds, pickSelIdx)
+  derive pickCurrent = pickKind == "" ? "" : scopeGet(themeScopes, pickKind, pickHost, pickSpace, pickTab)
+  derive pickInherited = scopeInherited(themeScopes, pickKind, pickHost, pickSpace, themeNow)
+  // A modal of the desktop's is open over the terminal (Go to..., the theme picker): its own field has the keys.
+  derive overlayOpen = switcherOpen or pickKind != ""
+  // The host Host Settings shows (its Theme section sets that host's theme).
+  derive hostRouteId = match stack(nav).filter(e => e.name == "host").at(-1) { case some(e) => e.params.id, case none => "" }
   derive current = top(nav)
   // The route's terminal names the open tab; the pane with the keyboard is the one the person chose in it.
   derive routeKey = match stack(nav).filter(e => e.name == "terminal").at(-1) { case some(e) => e.params.id, case none => "" }
@@ -1092,9 +1134,9 @@ component Regina
   // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
   // A terminal is open and the keyboard is on its canvas (Exact gives a canvas no Ctrl chord),
   // or on nothing at all (a removed element, a closed popover, or a late blur after tab return).
-  derive canvasKeys = desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and focusId == "term-canvas"
-  derive noFocusKeys = desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "none" or focusId == "")
-  derive typeToFocus = desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
+  derive canvasKeys = desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and focusId == "term-canvas"
+  derive noFocusKeys = desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "none" or focusId == "")
+  derive typeToFocus = desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
   derive selName = match palette.at(paletteSel) { case some(c) => c.name, case none => "" }
   derive selArg = match palette.at(paletteSel) { case some(c) => c.arg, case none => "" }
   // What the settings file would say about the app's own states, to write them back when one changes.
@@ -1283,7 +1325,7 @@ component Regina
   // It is also given back when the terminal's connection comes up (the field is disabled until then, so the
   // focus the first try asked for could not land), when the route returns to the terminal, and after a click
   // on a sidebar row or a tab (the click leaves the focus on the row: typing went nowhere).
-  task focusTerm when desktop and not switcherOpen and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" and focusId != "switcher-input" key=`${termKey}|${top(nav).id}|${focusTick}`
+  task focusTerm when desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" and focusId != "switcher-input" key=`${termKey}|${top(nav).id}|${focusTick}`
     after(120, focusTermInput)
   action focusTermInput
     focus("term-input")
@@ -1311,6 +1353,15 @@ component Regina
     after(20, focusSwitcherInput)
   action focusSwitcherInput
     focus("switcher-input")
+  // The theme picker's field takes the keyboard when it opens, and the row the keyboard holds stays in view.
+  task focusThemePick when desktop and pickKind != "" key=`${pickKind}|${pickHost}|${pickSpace}|${pickTab}`
+    after(20, focusThemePickInput)
+  action focusThemePickInput
+    focus("theme-pick-input")
+  task revealThemePick when desktop and pickKind != "" and pickIds.length > 0 key=`${pickSelIdx}|${pickIds.length}`
+    after(1, revealThemePickNow)
+  action revealThemePickNow
+    scrollIntoView(pickHi == "" ? "pick-row-inherit" : `pick-row-${pickHi}`, block="nearest")
 
   task noticeShow when tframe.notice != "" key=tframe.notice
     after(1, showNotice)
@@ -1479,6 +1530,11 @@ component Regina
         closeSwitcherMenu()
       else
         openSwitcherMenu()
+    else if desktop and pickKind != "" and not e.isComposing and k == "Escape" and not e.repeat
+      // The theme picker closes first, also over Host Settings (which Escape would close).
+      preventDefault()
+      stopPropagation()
+      closeThemePick()
     else if desktop and not e.isComposing and k == "Escape" and not e.repeat and isDialogRoute(top(nav).name)
       preventDefault()
       stopPropagation()
@@ -1905,6 +1961,80 @@ component Regina
       wsDo("tab.close", term.host, term.space, id, "")
     else
       askClose(key, title)
+
+  // ---- a theme for one tab, one space or one host (the tab's and the space's menus, Host Settings) ----
+  // The picker is Settings > Themes' list in a modal dialog with a filter: type to narrow, Up and Down to walk
+  // (Default first: the scope's own theme taken away), Enter to set, Escape to close.
+  action openThemePick(kind: string, host: string, space: string, tab: string, name: string)
+    if desktop and host != ""
+      pickKind = kind
+      pickHost = host
+      pickSpace = space
+      pickTab = tab
+      pickName = name
+      themeQuery = ""
+      themeSel = 0
+      showModal("theme-pick")
+  // A tab's menu: the tab (a terminal no tab holds is its own tab, by its key), its space or its host.
+  action pickForTab(kind: string)
+    openThemePick(kind, wsHost, kind == "host" ? "" : wsSpace, kind == "tab" ? (wsTab != "" ? wsTab : wsKey) : "", kind == "host" ? hostNameIn(hostList, wsHost) : (kind == "space" ? spaceNameIn(home.hosts, wsHost, wsSpace) : (wsSpace != "" ? `${spaceNameIn(home.hosts, wsHost, wsSpace)}, tab ${wsName}` : wsName)))
+  action closeThemePick
+    if pickKind != ""
+      close("theme-pick")
+    themePickClosed()
+  // The dialog closed (Escape, a pick, a click beside it): the terminal takes the keyboard back.
+  action themePickClosed
+    let was = pickKind != ""
+    pickKind = ""
+    themeQuery = ""
+    themeSel = 0
+    if was and desktop and termKey != "" and top(nav).name == "terminal"
+      if term.connected
+        focus("term-input")
+      focusTick = focusTick + 1
+  // Sets the picker's scope to a theme ("": takes its own away, so it falls back to the scope above).
+  action applyScoped(id: string)
+    if pickKind != ""
+      themeScopes = scopeSet(themeScopes, pickKind, pickHost, pickSpace, pickTab, id)
+      closeThemePick()
+  action themePickEdit(v: string)
+    themeQuery = v
+    themeSel = 0
+  action themePickHover(idx: number, on: bool)
+    if on
+      themeSel = idx
+  action themePickKey(k: string, e: KeyboardEvent)
+    if not e.isComposing
+      if k == "Escape"
+        preventDefault()
+        stopPropagation()
+        closeThemePick()
+      else if k == "ArrowDown"
+        preventDefault()
+        stopPropagation()
+        themeSel = pickIds.length == 0 ? 0 : (pickSelIdx + 1 >= pickIds.length ? 0 : pickSelIdx + 1)
+      else if k == "ArrowUp"
+        preventDefault()
+        stopPropagation()
+        themeSel = pickIds.length == 0 ? 0 : (pickSelIdx <= 0 ? pickIds.length - 1 : pickSelIdx - 1)
+      else if k == "Enter"
+        preventDefault()
+        stopPropagation()
+        if pickIds.length > 0
+          applyScoped(pickHi)
+  // Host Settings' Theme section ("": Default, the app's theme).
+  action setHostTheme(v: string)
+    if hostRouteId != ""
+      themeScopes = scopeSet(themeScopes, "host", hostRouteId, "", "", v)
+  action browseHostTheme
+    openThemePick("host", hostRouteId, "", "", hostNameIn(hostList, hostRouteId))
+  // Settings > Themes' filter (the picker's too).
+  // Settings > Themes holds no row: a pointer over one changes nothing (ThemeSection's onHover).
+  action noHover(idx: number, on: bool)
+    if on and idx < 0
+      themeSel = 0
+  action filterThemes(v: string)
+    themeQuery = v
 
   // ---- the palette ----
   action paletteEdit(v: string)
@@ -4048,15 +4178,16 @@ component Regina
                   row padding=0
                     TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures)
                 section
-                  header
-                    text "Dark"
-                  for t in themeAll.filter(t => not t.light) key=t.id
-                    ThemeRow(t=t, chosen=(themeId == t.id), pick=setTheme(t.id))
-                section
-                  header
-                    text "Light"
-                  for t in themeAll.filter(t => t.light) key=t.id
-                    ThemeRow(t=t, chosen=(themeId == t.id), pick=setTheme(t.id))
+                  row
+                    input type="search" value=themeQuery input=filterThemes placeholder="Filter Themes" aria-label="Filter Themes" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="themes-filter"
+                // The same list the theme picker of a tab, a space or a host shows (ThemeSection).
+                if themeShown.filter(t => not t.light).length > 0
+                  ThemeSection(title="Dark", themes=themeShown.filter(t => not t.light), chosen=themeId, hi="", prefix="theme-", first=0, onPick=setTheme, onHover=noHover)
+                if themeShown.filter(t => t.light).length > 0
+                  ThemeSection(title="Light", themes=themeShown.filter(t => t.light), chosen=themeId, hi="", prefix="theme-", first=0, onPick=setTheme, onHover=noHover)
+                if themeShown.length == 0
+                  section
+                    text `No themes match “${themeQuery.trim()}”.` color="-exact-secondary-label" testId="themes-no-match"
                 section
                   header
                     text "Light and Dark"
@@ -4369,6 +4500,21 @@ component Regina
                     text h.fingerprint font-family="ui-monospace, monospace" font="-exact-footnote" white-space="pre-wrap" flex=1 testId="hostdetail-fingerprint"
                   footer
                     text "Pinned when paired: a host presenting any other certificate is refused." testId="hostdetail-trust"
+                // The host's theme: every tab of the host is drawn in it, unless its space or the tab has one of its own.
+                section testId="hostdetail-theme"
+                  header
+                    text "Theme"
+                  row
+                    text "Terminal Theme" flex=1
+                    select value=scopeGet(themeScopes, "host", h.id, "", "") change=setHostTheme aria-label="Terminal theme for this host" testId="hostdetail-theme-select"
+                      option "Default" value=""
+                      for t in themeAll key=t.id
+                        option t.name value=t.id
+                  if desktop
+                    button press=browseHostTheme testId="hostdetail-theme-browse"
+                      text "Browse Themes…"
+                  footer
+                    text `Every tab of this host, unless its space or the tab has a theme of its own. Default: the app's theme (${themeNameOf(themeAll, themeNow)}).` testId="hostdetail-theme-hint"
                 if not h.demo
                   section
                     button press=startHostRename(h.id, h.name) testId="hostdetail-rename"
@@ -4431,6 +4577,38 @@ component Regina
                     text `Create space "${switcherQuery.trim()}"` font-size=13 color="-exact-label" flex=1 min-width=0 line-clamp=1 text-align="left"
                 else
                   text (switchQ == "" ? "No tabs yet" : "No matching tabs") font-size=12.5 color="-exact-tertiary-label" padding="10px 12px" testId="switcher-empty"
+      if desktop
+        // The theme picker of a tab, a space or a host (their menus, Host Settings): Settings > Themes' list
+        // (ThemeSection) with a filter and a preview, in a modal dialog as Go to... is. Default takes the scope's
+        // own theme away, so it falls back to the space's, the host's or the app's.
+        dialog id="theme-pick" aria-label=`Theme for ${scopeWords(pickKind)}` close=themePickClosed testId="theme-pick-dialog" position="absolute" inset=0 width="100%" height="100%" max-width="100%" max-height="100%" margin=0 box-sizing="border-box" padding="48px 24px 24px" border-width=0 background-color="transparent" display="flex" flex-direction="column" align-items="center"
+          button press=closeThemePick aria-label="Close Theme Picker" tabindex=-1 appearance="none" position="absolute" inset=0 background-color="transparent" testId="theme-pick-backdrop"
+          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=560 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color="-exact-label" box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="theme-pick-card"
+            row align-items="center" gap=8 padding="0 6px"
+              column flex=1 min-width=0 gap=1
+                text `Theme for ${scopeWords(pickKind)}` role="heading" aria-level=2 font-size=15 font-weight=600 color="-exact-label" testId="theme-pick-title"
+                text pickName font-size=11.5 color="-exact-tertiary-label" line-clamp=1 testId="theme-pick-name"
+              text "Esc" font-size=11 color="-exact-tertiary-label" flex-shrink=0
+            row align-items="center" gap=8 height=40 padding="0 12px" box-sizing="border-box" border-radius=10 border-width=1 border-style="solid" border-color=(focusId == "theme-pick-input" ? gotoRing : gotoEdge) background-color=gotoField flex-shrink=0
+              image "symbol:search" color="-exact-tertiary-label" width=14 height=14 flex-shrink=0 aria-hidden=true
+              input id="theme-pick-input" type="search" value=themeQuery input=themePickEdit key=themePickKey placeholder="Filter themes..." aria-label="Filter themes" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color="-exact-label" testId="theme-pick-input"
+            row padding=0 flex-shrink=0 border-radius=8 overflow="hidden" testId="theme-pick-preview"
+              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures)
+            list id="theme-pick-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 max-height=360 testId="theme-pick-list"
+              if themeQ == ""
+                section
+                  button id="pick-row-inherit" role="radio" aria-checked=(pickCurrent == "") press=applyScoped("") hover=themePickHover(0) background-color=(pickHi == "" ? "-exact-tertiary-fill" : "transparent") testId="pick-theme-inherit"
+                    text "Default" flex=1
+                    text `${scopeSource(themeScopes, pickKind, pickHost, pickSpace) == "space" ? "The space's" : (scopeSource(themeScopes, pickKind, pickHost, pickSpace) == "host" ? "The host's" : "The app's")}: ${themeNameOf(themeAll, pickInherited)}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId="pick-theme-inherit-name"
+                    if pickCurrent == ""
+                      image "symbol:checkmark"
+              if themeShown.filter(t => not t.light).length > 0
+                ThemeSection(title="Dark", themes=themeShown.filter(t => not t.light), chosen=pickCurrent, hi=pickHi, prefix="pick-theme-", first=(themeQ == "" ? 1 : 0), onPick=applyScoped, onHover=themePickHover)
+              if themeShown.filter(t => t.light).length > 0
+                ThemeSection(title="Light", themes=themeShown.filter(t => t.light), chosen=pickCurrent, hi=pickHi, prefix="pick-theme-", first=(themeQ == "" ? 1 : 0) + themeShown.filter(t => not t.light).length, onPick=applyScoped, onHover=themePickHover)
+              if themeShown.length == 0
+                section
+                  text `No themes match “${themeQuery.trim()}”.` color="-exact-secondary-label" testId="theme-pick-empty"
       if toast != ""
         text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color="-exact-secondary-background" color="-exact-label" testId="toast"
       // After a notification's click: stop this kind for this agent (Settings › General lists and undoes it).
@@ -4529,6 +4707,14 @@ component Regina
           button press=wtAsk("open") popovertarget="space-menu" popovertargetaction="hide" testId="smenu-open-worktree"
             image "symbol:icon.branch"
             text "Open Worktree"
+        // A theme for every tab of this space, or of its host (the picker: Settings > Themes' list with a filter).
+        if desktop
+          button press=pickForTab("space") popovertarget="space-menu" popovertargetaction="hide" testId="smenu-theme-space"
+            image "symbol:icon.set-themes"
+            text "Theme for This Space…"
+          button press=pickForTab("host") popovertarget="space-menu" popovertargetaction="hide" testId="smenu-theme-host"
+            image "symbol:icon.set-themes"
+            text "Theme for This Host…"
         hr
         button press=wsDo("space.move", wsHost, wsSpace, "", wsArg) popovertarget="space-menu" popovertargetaction="hide" disabled=(not wsCanUp) testId="smenu-up"
           image "symbol:icon.key-up"
@@ -4554,6 +4740,18 @@ component Regina
           button press=settleTab(wsTab) popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-settle"
             image "symbol:icon.chevron-down"
             text "Settle Tab"
+        // A theme for this tab, its space or its host (the picker: Settings > Themes' list with a filter).
+        if desktop
+          button press=pickForTab("tab") popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-theme-tab"
+            image "symbol:icon.set-themes"
+            text "Theme for This Tab…"
+          if wsSpace != ""
+            button press=pickForTab("space") popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-theme-space"
+              image "symbol:icon.set-themes"
+              text "Theme for This Space…"
+          button press=pickForTab("host") popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-theme-host"
+            image "symbol:icon.set-themes"
+            text "Theme for This Host…"
         button press=askWsClose destructive=true popovertarget="tab-menu" popovertargetaction="hide" testId="tmenu-tab-close"
           image "symbol:close"
           text (wsTab != "" ? "Close Tab" : "Close Session")
@@ -4962,13 +5160,37 @@ component DiagRow
       text label flex-shrink=0
       text value color="-exact-secondary-label" text-align="end" flex=1 min-width=0 overflow-wrap="break-word" testId=id
 
+// A group of themes (Dark or Light) as Settings > Themes lists them; the theme picker of a tab, a space or a
+// host shows the same list. `hi` is the row the picker's keyboard holds, `prefix` names the rows' testIds,
+// `first` is the first row's index among the picker's rows (Up, Down and a pointer over a row hold it).
+component ThemeSection
+  props
+    title: string
+    themes: Theme[]
+    chosen: string
+    hi: string
+    prefix: string
+    first: number
+    onPick: action
+    onHover: action
+  view
+    section testId=`${prefix}group-${title}`
+      header
+        text title
+      for t, i in themes key=t.id
+        ThemeRow(t=t, chosen=(chosen == t.id), hi=(hi == t.id), tid=`${prefix}${t.id}`, rid=`${prefix == "theme-" ? "theme-row" : "pick-row"}-${t.id}`, pick=onPick(t.id), hover=onHover(first + i))
+
 component ThemeRow
   props
     t: Theme
     chosen: bool
+    hi: bool
+    tid: string
+    rid: string
     pick: action
+    hover: action
   view
-    button role="radio" aria-checked=chosen press=pick testId=`theme-${t.id}`
+    button id=rid role="radio" aria-checked=chosen press=pick hover=hover background-color=(hi ? "-exact-tertiary-fill" : "transparent") testId=tid
       row gap=3 padding=4 border-radius=6 background-color=t.background aria-hidden=true
         for c, i in t.swatches key=`${i}`
           view width=8 height=16 border-radius=2 background-color=c

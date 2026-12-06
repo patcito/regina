@@ -3582,3 +3582,228 @@ test "notification kinds: all on but plain messages, and the agent's words can b
   tap "set-notify"
   clock settle
   expect state notifyKinds == []
+
+// A theme for one tab, one space or one host (regina-app's theme_scope.rs): a tab's beats its space's, which
+// beats its host's, which beats the app's (Settings > Themes). The picker is Settings > Themes' list with a
+// filter; Default takes a scope's own theme away and the scope above shows again.
+test "a tab's theme beats its space's, which beats its host's, which beats the app's, and Default falls back"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  // The host: from the space's right-click menu in the sidebar, the first theme the filter leaves on Enter.
+  tap "space-demostudio~storefront" contextmenu
+  clock settle
+  expect tree has "smenu-theme-space"
+  expect tree has "smenu-theme-host"
+  tap "smenu-theme-host"
+  clock settle
+  expect state pickKind == "host"
+  expect text "theme-pick-title" == "Theme for This Host"
+  type "theme-pick-input" "gruvbox d"
+  type "theme-pick-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect state pickKind == ""
+  expect state themeScopes == ["host|demostudio|||gruvbox-dark"]
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#282828"
+  // The space: from a tab's right-click menu.
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  expect tree has "tmenu-theme-tab"
+  expect tree has "tmenu-theme-space"
+  expect tree has "tmenu-theme-host"
+  tap "tmenu-theme-space"
+  clock settle
+  expect state pickKind == "space"
+  type "theme-pick-input" "solarized dark"
+  type "theme-pick-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#002b36"
+  // The tab: a click on a row of the list.
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-tab"
+  clock settle
+  expect state pickKind == "tab"
+  tap "pick-theme-nord"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#2e3440"
+  // Another tab of the space has no theme of its own: the space's.
+  tap "tab-demostudio~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#002b36"
+  // Back on the first tab: Default (the first row, the keyboard's at first) takes the tab's away.
+  tap "tab-demostudio~1"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#2e3440"
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-tab"
+  clock settle
+  expect text "pick-theme-inherit-name" == "The space's: Solarized Dark"
+  type "theme-pick-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#002b36"
+  // The space's taken away: the host's.
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-space"
+  clock settle
+  tap "pick-theme-inherit"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#282828"
+  // And the host's: the app's.
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-host"
+  clock settle
+  tap "pick-theme-inherit"
+  clock settle
+  clock +1000
+  clock data
+  expect state themeScopes == []
+  expect state term.background == "#101114"
+
+test "the theme picker narrows as typed, the arrows walk it, Enter sets the row held, Escape changes nothing, and the choice outlives a restart"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-tab"
+  clock settle
+  expect tree has "pick-theme-inherit"
+  expect tree has "pick-theme-nord"
+  expect tree has "pick-theme-paper"
+  expect tree has "theme-pick-preview"
+  type "theme-pick-input" "solarized"
+  clock settle
+  expect tree missing "pick-theme-inherit"
+  expect tree missing "pick-theme-nord"
+  expect tree has "pick-theme-solarized-dark"
+  expect tree has "pick-theme-solarized-light"
+  // Up from the first row wraps to the last: the light one.
+  type "theme-pick-input" key "ArrowDown"
+  type "theme-pick-input" key "ArrowDown"
+  type "theme-pick-input" key "ArrowUp"
+  expect state pickHi == "solarized-light"
+  type "theme-pick-input" "zzz no such theme"
+  clock settle
+  expect tree has "theme-pick-empty"
+  type "theme-pick-input" key "Escape"
+  clock settle
+  expect state pickKind == ""
+  expect state themeScopes == []
+  // Again, and Enter on the light one.
+  tap "tab-demostudio~1" contextmenu
+  clock settle
+  tap "tmenu-theme-tab"
+  clock settle
+  type "theme-pick-input" "solarized"
+  type "theme-pick-input" key "ArrowDown"
+  type "theme-pick-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#fdf6e3"
+  reload
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#fdf6e3"
+
+test "Host Settings has a Theme section that sets the host's theme, and Default takes it away"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "host-demostudio" contextmenu
+  clock settle
+  tap "hmenu-settings"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "hostdetail-theme"
+  expect tree has "hostdetail-theme-browse"
+  type "hostdetail-theme-select" "nord"
+  expect state themeScopes == ["host|demostudio|||nord"]
+  type "hostdetail-theme-select" ""
+  expect state themeScopes == []
+  // Browse Themes... opens the picker for the host.
+  tap "hostdetail-theme-browse"
+  clock settle
+  expect state pickKind == "host"
+  expect text "theme-pick-name" == "Studio"
+  // Escape closes the picker, not Host Settings under it.
+  type "theme-pick-input" key "Escape"
+  clock settle
+  expect state pickKind == ""
+  expect tree has "hostdetail-theme"
+  tap "hostdetail-theme-browse"
+  clock settle
+  type "theme-pick-input" "nord"
+  type "theme-pick-input" key "Enter"
+  clock settle
+  expect state themeScopes == ["host|demostudio|||nord"]
+  back
+  clock settle
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state term.background == "#2e3440"
+
+test "Settings > Themes has a filter, which narrows the list the theme picker shares"
+  stored demoMode true
+  clock +1000
+  clock data
+  tap "open-settings"
+  clock settle
+  tap "settings-themes"
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "theme-nord"
+  expect tree has "theme-paper"
+  type "themes-filter" "nor"
+  clock settle
+  expect tree has "theme-nord"
+  expect tree missing "theme-paper"
+  type "themes-filter" "zzz"
+  clock settle
+  expect tree has "themes-no-match"
+  type "themes-filter" ""
+  clock settle
+  tap "theme-paper"
+  expect state themeId == "paper"

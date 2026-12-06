@@ -38,6 +38,7 @@ pub mod screen;
 pub mod settings;
 pub mod theme_files;
 pub mod themes;
+pub mod theme_scope;
 pub mod transfer;
 
 pub use backend::{Attached, Backend, BackendError, BackendEvent, LayoutState, NewIn, Op, ServerInfo, TermStream};

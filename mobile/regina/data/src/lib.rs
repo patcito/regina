@@ -478,7 +478,7 @@ fn screen_or_session(key: &str, screen: Screen) -> Screen {
 }
 
 /// One tab of the overview as the view draws it: its card and its panes' pictures.
-fn ov_tab(t: OverviewTab, theme: &themes::TerminalTheme) -> OvTab {
+fn ov_tab(t: OverviewTab, theme_of: &dyn Fn(&str) -> themes::TerminalTheme) -> OvTab {
     OvTab {
         id: t.id,
         key: t.key,
@@ -494,6 +494,8 @@ fn ov_tab(t: OverviewTab, theme: &themes::TerminalTheme) -> OvTab {
             .into_iter()
             .map(|tile| {
                 let key = tile.key;
+                let theme = theme_of(&key);
+                let theme = &theme;
                 let screen = screen_or_session(&key, tile.screen);
                 OvTile {
                     key,
@@ -551,6 +553,22 @@ fn goto_value(core: &AppCore, active: &str, open: &str) -> Vec<GoSpace> {
             tabs: s.tabs.into_iter().map(|t| tab_item(t, open)).collect(),
         })
         .collect()
+}
+
+/// The theme `key` is drawn in: its tab's, its space's or its host's (`scopes`, the view's `themeScopes`), else
+/// the app's (`global`). See regina_app::theme_scope.
+fn scoped_theme(core: &AppCore, key: &str, global: &str, scopes: &[String]) -> themes::TerminalTheme {
+    if scopes.is_empty() || key.is_empty() {
+        return themes::by_id(global);
+    }
+    themes::by_id(&regina_app::theme_scope::resolve(scopes, &core.theme_place(key), global, themes::exists))
+}
+
+/// [`scoped_theme`], and the canvas session of `key` told when it differs from the app's.
+fn scoped_canvas_theme(core: &AppCore, key: &str, global: &themes::TerminalTheme, scopes: &[String]) -> themes::TerminalTheme {
+    let theme = scoped_theme(core, key, global.id, scopes);
+    terminal::set_key_theme(key, (theme.id != global.id).then_some(&theme));
+    theme
 }
 
 fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term {
@@ -1146,9 +1164,12 @@ impl Regina {
                 core.tick(number(args, 1));
                 // The tabs the app put away on this screen: its own record, passed with the request.
                 core.set_settled(&texts(args, 4));
-                let theme = themes::by_id(&text(args, 3));
-                terminal::set_theme(&theme);
-                term_value(core, &text(args, 0), &theme).to_value()
+                let global = themes::by_id(&text(args, 3));
+                terminal::set_theme(&global);
+                // The tab's, its space's or its host's theme (themeScopes), else the app's.
+                let key = text(args, 0);
+                let theme = scoped_canvas_theme(core, &key, &global, &texts(args, 5));
+                term_value(core, &key, &theme).to_value()
             }
             "gotoList" => {
                 // (activeHost, now, demoMode, settledTabs, open terminal key)
@@ -1173,7 +1194,8 @@ impl Regina {
             "switcher" => {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
-                let theme = themes::by_id(&text(args, 3));
+                let global = text(args, 3);
+                let scopes = texts(args, 5);
                 let order = texts(args, 4);
                 let v = core.switcher(&text(args, 0));
                 let mut cards: Vec<_> = v.cards;
@@ -1190,16 +1212,19 @@ impl Regina {
                     hosts: v.hosts.into_iter().map(|(id, name)| Choice { id, name }).collect(),
                     cards: cards
                         .into_iter()
-                        .map(|c| Card {
-                            key: c.key,
-                            title: c.title,
-                            cwd: c.cwd,
-                            icon: app_icon(c.app),
-                            tile: c.app.tile().into(),
-                            chip: chip(c.status),
-                            workspace: c.workspace,
-                            background: theme.bg.clone(),
-                            lines: lines(&c.screen, &theme, 28),
+                        .map(|c| {
+                            let theme = scoped_theme(core, &c.key, &global, &scopes);
+                            Card {
+                                key: c.key,
+                                title: c.title,
+                                cwd: c.cwd,
+                                icon: app_icon(c.app),
+                                tile: c.app.tile().into(),
+                                chip: chip(c.status),
+                                workspace: c.workspace,
+                                background: theme.bg.clone(),
+                                lines: lines(&c.screen, &theme, 28),
+                            }
                         })
                         .collect(),
                 }
@@ -1209,7 +1234,9 @@ impl Regina {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
                 core.set_settled(&texts(args, 6));
-                let theme = themes::by_id(&text(args, 3));
+                let global = text(args, 3);
+                let scopes = texts(args, 7);
+                let theme_of = |k: &str| scoped_theme(core, k, &global, &scopes);
                 let v = core.overview(&text(args, 0), &text(args, 4), number(args, 5) as usize);
                 Overview {
                     host: v.host,
@@ -1220,7 +1247,7 @@ impl Regina {
                         .map(|s| OvSpace {
                             id: s.id,
                             name: s.name,
-                            tabs: s.tabs.into_iter().map(|t| ov_tab(t, &theme)).collect(),
+                            tabs: s.tabs.into_iter().map(|t| ov_tab(t, &theme_of)).collect(),
                         })
                         .collect(),
                 }
@@ -1229,9 +1256,11 @@ impl Regina {
             "tabPicture" => {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
-                let theme = themes::by_id(&text(args, 3));
+                let global = text(args, 3);
+                let scopes = texts(args, 4);
+                let theme_of = |k: &str| scoped_theme(core, k, &global, &scopes);
                 match core.tab_picture(&text(args, 0)) {
-                    Some(t) => ov_tab(t, &theme).to_value(),
+                    Some(t) => ov_tab(t, &theme_of).to_value(),
                     // Nothing holds that terminal: an empty card.
                     None => OvTab {
                         id: String::new(),
@@ -2032,10 +2061,13 @@ impl Regina {
         store.observe_topic(wire::TOPIC_SCREEN);
         store.observe_topic(wire::TOPIC_NET);
         self.core.tick(number(args, 1));
-        let theme = themes::by_id(&text(args, 2));
+        let global = themes::by_id(&text(args, 2));
+        let scopes = texts(args, 3);
         let live = answers_live();
         let mut out = Vec::new();
         for key in texts(args, 0) {
+            // Each pane in its tab's, space's or host's theme (themeScopes), else the app's.
+            let theme = scoped_canvas_theme(&self.core, &key, &global, &scopes);
             self.sync_terminal(&key);
             let view = terminal::frame(&key).map_err(DataError::Unavailable)?;
             self.sync_terminal(&key);

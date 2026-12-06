@@ -2025,6 +2025,20 @@ impl AppCore {
         self.spaces(host).into_iter().find(|s| s.tabs.iter().any(|t| t.id == tab)).map(|s| s.id)
     }
 
+    /// Where a terminal sits for its theme ([`crate::theme_scope`]): its host, the space and the tab holding
+    /// it (a loose terminal is its own tab, by its key), or a terminal no space lists: no space, its key as its tab.
+    pub fn theme_place(&self, key_text: &str) -> crate::theme_scope::Place {
+        let Some(key) = TerminalKey::decode(key_text) else { return crate::theme_scope::Place::default() };
+        for s in self.spaces(&key.host) {
+            if let Some(t) = s.tabs.iter().find(|t| t.terminals.iter().any(|k| k == key_text)) {
+                // A loose terminal (no tab id) is its own tab, in the space that lists it.
+                let tab = if t.loose || t.id.is_empty() { key_text.to_string() } else { t.id.clone() };
+                return crate::theme_scope::Place { host: key.host.clone(), space: s.id.clone(), tab };
+            }
+        }
+        crate::theme_scope::Place { host: key.host.clone(), space: String::new(), tab: key_text.to_string() }
+    }
+
     /// A terminal as its core last reported it.
     fn terminal_of(&self, key: &TerminalKey) -> Option<crate::model::Terminal> {
         self.backend().workspaces(&key.host).into_iter().flat_map(|w| w.terminals).find(|t| t.id == key.terminal)

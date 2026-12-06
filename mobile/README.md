@@ -1093,6 +1093,26 @@ What the desktop adds (all of it also harmless on a phone):
   launcher opens the next window at it (`EXACT_SIZE` wins). Exact's hosts take a size and give an app no
   call to place or move its window (a Wayland client cannot place itself, and 0.1.27 centred it there too),
   so the position and the maximized state are not remembered, and macOS and Windows open at app.json's size.
+- **A theme per tab, per space or per host** (desktop). A tab's right-click menu has **Theme for This Tab…**,
+  **Theme for This Space…** and **Theme for This Host…**; a space's right-click menu in the sidebar has the last
+  two; Host Settings has a **Theme** section (a select, and **Browse Themes…** on the desktop). Each opens the
+  theme picker: Settings > Themes' own list (the `ThemeSection` component, shared, not a copy) in a modal dialog
+  with a filter field (type to narrow by name, Up and Down walk the rows and wrap, Enter sets the row held, a
+  click sets a row, Escape or a click beside it closes with no change) and a preview of the row held. Its first
+  row, **Default**, takes the scope's own theme away; it names what the scope then falls back to. Settings >
+  Themes has the same filter. A terminal is drawn in its tab's theme, else its space's, else its host's, else
+  the app's theme (Settings > Themes, or the light/dark pair): resolved every time a terminal is drawn
+  (`regina-app`'s `theme_scope.rs`, called by the data crate's `terminal`, `paneFrames`, `overview`,
+  `tabPicture` and `switcher` sources), so a new space or host theme reaches every tab under it that has none
+  of its own, and a theme file removed from `themes/` is passed over as if unset. Each terminal's canvas
+  session takes its own colours (`terminal.rs` `set_key_theme`, set only when it changes). The choices are one
+  persisted view state, `themeScopes` (kept with the app on this device, like the settled tabs: nothing is
+  written to a host's document and the protocol is unchanged, so another device keeps its own), entries
+  `tab|<host>|<space>|<tab id>|<theme>`, `space|<host>|<space>||<theme>` and `host|<host>|||<theme>`, keyed by
+  the host's id, the document's space id and tab id (a terminal no tab holds is its own tab, by its terminal
+  key). On the phone the Host Settings select works; the tab and space menu items and the picker dialog are
+  desktop only (the phone has no right-click, and the picker is a dialog with a field). The app's own colours
+  stay those of the app's theme: a scope changes its terminals' colours only.
 - **Opening a terminal is a view swap** (0.1.27 kept every tab's terminals attached; `regina/data/src/lib.rs`
   `warm_terminals`). The desktop attaches the terminals of every connected host before they are opened, a few
   per request, the most recently active first, at most 24 (about 2 MB each with 1000 lines of history), each at

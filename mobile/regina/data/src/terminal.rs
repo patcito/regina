@@ -185,6 +185,9 @@ struct Registry {
     behaviour_read: Option<Instant>,
     /// The id of the app theme the canvases were last given ([`set_theme`]).
     theme_id: String,
+    /// The terminals drawn in a theme of their own (a tab's, its space's or its host's, [`set_key_theme`]):
+    /// the theme's id and its colours, over the app's theme.
+    key_themes: HashMap<String, (String, regina_terminal::regina_frame::Theme)>,
 }
 
 /// What settings.json says about terminals: the settings behind the selection and clipboard.
@@ -245,10 +248,28 @@ fn apply_behaviour(r: &mut Registry) {
     if let Some(selection) = r.behaviour.selection {
         settings.theme.selection = selection;
     }
-    for e in r.sessions.values_mut() {
-        e.session.set_settings(settings.clone());
-    }
     r.settings = settings;
+    let keys: Vec<String> = r.sessions.keys().cloned().collect();
+    for key in keys {
+        let s = settings_for(r, &key);
+        if let Some(e) = r.sessions.get_mut(&key) {
+            e.session.set_settings(s);
+        }
+    }
+}
+
+/// What `key`'s session runs with: the app's settings, in the key's own theme when it has one.
+fn settings_for(r: &Registry, key: &str) -> Settings {
+    let mut s = r.settings.clone();
+    if let Some((_, theme)) = r.key_themes.get(key) {
+        let mut t = theme.clone();
+        t.minimum_contrast = r.behaviour.contrast;
+        if let Some(selection) = r.behaviour.selection {
+            t.selection = selection;
+        }
+        s.theme = t;
+    }
+    s
 }
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -261,6 +282,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
         behaviour: Behaviour::default(),
         behaviour_read: None,
         theme_id: String::new(),
+        key_themes: HashMap::new(),
     }));
     // A panic in one call must not take every terminal down with it.
     r.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -280,7 +302,7 @@ pub fn attach(key: &str, cols: u16, rows: u16, link: BoxedLink) -> Result<(), St
 pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> Result<(), String> {
     perf::mark("data.attach", || format!("{key} {cols}x{rows}"));
     let mut r = registry();
-    let settings = r.settings.clone();
+    let settings = settings_for(&r, key);
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
     r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false });
@@ -324,7 +346,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     if r.sessions.get(key).is_some_and(|e| !matches!(e.conn, Conn::Preview)) {
         return Ok(());
     }
-    let settings = r.settings.clone();
+    let settings = settings_for(&r, key);
     let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
@@ -428,6 +450,30 @@ pub fn set_theme(theme: &regina_app::themes::TerminalTheme) {
     apply_behaviour(&mut r);
 }
 
+/// The theme `key` is drawn in when it is not the app's (a tab's, its space's or its host's): `None` puts it
+/// back on the app's theme. A change reaches its session at once; the same theme again does nothing.
+pub fn set_key_theme(key: &str, theme: Option<&regina_app::themes::TerminalTheme>) {
+    let mut r = registry();
+    let now = r.key_themes.get(key).map(|(id, _)| id.clone());
+    let want = theme.map(|t| t.id.to_string());
+    if now == want {
+        return;
+    }
+    match theme {
+        Some(t) => {
+            let frame = if t.id == regina_app::themes::DEFAULT { regina_terminal::regina_frame::theme::GRAPHITE.clone() } else { frame_theme(t) };
+            r.key_themes.insert(key.to_string(), (t.id.to_string(), frame));
+        }
+        None => {
+            r.key_themes.remove(key);
+        }
+    }
+    let s = settings_for(&r, key);
+    if let Some(e) = r.sessions.get_mut(key) {
+        e.session.set_settings(s);
+    }
+}
+
 /// New settings for every session (theme, prediction).
 #[allow(dead_code)] // for the settings screen
 pub fn set_settings(settings: Settings) {
@@ -507,7 +553,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     if !r.sessions.contains_key(key) {
         // Nothing attached this key: the local preview.
         let lb = std::sync::Arc::new(Mutex::new(Loopback::default()));
-        let settings = r.settings.clone();
+        let settings = settings_for(&r, key);
         let link: BoxedLink = Box::new(Shared(lb.clone()));
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
@@ -579,7 +625,7 @@ pub fn waiting(key: &str) -> Result<(), String> {
     if r.sessions.get(key).is_some_and(|e| !matches!(e.conn, Conn::Preview)) {
         return Ok(());
     }
-    let settings = r.settings.clone();
+    let settings = settings_for(&r, key);
     perf::mark("data.waiting", || key.to_string());
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
