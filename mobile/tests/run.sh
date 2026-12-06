@@ -212,6 +212,21 @@ if group scripts; then
     "$S/build-native" android --dry-run --skip-preflight
   expect "build-native ios --variant dev --dry-run" 0 "ios --device --release --unsigned --archive dist/ios/regina-dev-" -- \
     "$S/build-native" ios --variant dev --dry-run --skip-preflight
+  # Every APK must carry the same certificate and a newer versionCode, or the
+  # next one installs only after an uninstall, which deletes the paired hosts.
+  expect "build-native android signs an APK with the machine's one local key when no key is given" 0 "sign with this machine's local key $T/k/android-local.keystore" -- \
+    env -u EXACT_KEYSTORE REGINA_ANDROID_LOCAL_KEY="$T/k/android-local.keystore" "$S/build-native" android --dry-run --skip-preflight
+  expect "build-native android with an upload key does not use the local key" 0 "" -- \
+    bash -c "! env EXACT_KEYSTORE=/nonexistent EXACT_KEYSTORE_PASSWORD=x EXACT_KEY_ALIAS=x EXACT_KEY_PASSWORD=x '$S/build-native' android --bundle --dry-run --skip-preflight 2>&1 | grep -q 'local key'"
+  if command -v keytool >/dev/null 2>&1 || [ -x "${JAVA_HOME:-/nonexistent}/bin/keytool" ]; then
+    expect "the local key is made once, 0600, and read back with the same certificate" 0 "^same [0-9a-f]{64} 600$" -- \
+      env -u BASH_ENV REGINA_NO_SAFEWRAP=1 REGINA_ANDROID_LOCAL_KEY="$T/k2/android-local.keystore" bash -c \
+      ". '$S/lib.sh' && local_android_key && a=\$(keystore_cert_sha256) && unset EXACT_KEYSTORE_PASSWORD && local_android_key && b=\$(keystore_cert_sha256) && [ \"\$a\" = \"\$b\" ] && echo same \$a \$(stat -c %a \"\$EXACT_KEYSTORE\")"
+  fi
+  expect "the default build number grows with time and is never 1" 0 "^ok$" -- \
+    env -u EXACT_BUILD_NUMBER bash -c ". '$S/lib.sh' && n=\$(build_number) && [ \"\$n\" -gt 400000 ] && [ \"\$n\" -lt 2100000000 ] && echo ok"
+  expect "an explicit build number wins" 0 "^7$" -- \
+    env EXACT_BUILD_NUMBER=7 bash -c ". '$S/lib.sh' && build_number"
   # A stand-in safewrap that records its command line and clears the
   # environment like the real one: a password must reach the command, never
   # the command line (the process list is world-readable). BASH_ENV is unset
@@ -334,6 +349,8 @@ if group client; then
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
     expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
+    expect "regina-data: the one host store across restarts: a paired host (scanned code or link, cold start included) is listed again with its token and pin, a removed one stays removed, an older build's hosts file loads (real files on disk)" 0 "test result: ok. 4 passed" -- \
+      wrap bash -c 'cd regina/data && cargo test --test restart 2>&1'
     expect "regina-data: a space made on another machine lives in that machine's document, restores after a restart and shows in the overview (two real scratch cores)" 0 "test result: ok. 1 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test machine_space 2>&1'
     expect "regina-data: zero config, no pairing: a core with no listener and the old ssh machine both online on a first launch, a shell on each takes typing" 0 "test result: ok. 1 passed" -- \

@@ -74,8 +74,89 @@ in_mobile() {
   fi
 }
 
+# This machine's local Android signing key: one PKCS12 keystore kept outside
+# every checkout, so the APKs of every worktree and every build on this machine
+# carry the same certificate and install over each other (an update keeps the
+# app's data: its paired hosts). Made on first use, with a random password in
+# `<keystore>.pass` beside it (both 0600). It signs test and side-loaded builds
+# only: a store upload takes the upload key (EXACT_KEYSTORE...), which wins.
+# REGINA_ANDROID_LOCAL_KEY names another keystore (its `.pass` beside it).
+local_key_path() { echo "${REGINA_ANDROID_LOCAL_KEY:-${XDG_DATA_HOME:-$HOME/.local/share}/regina/android-local.keystore}"; }
+LOCAL_KEY_ALIAS="regina-local"
+
+keytool_bin() {
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/keytool" ]; then echo "$JAVA_HOME/bin/keytool"; return; fi
+  command -v keytool || die "keytool not found (JAVA_HOME or PATH): it makes and reads the local signing key"
+}
+
+# Sets EXACT_KEYSTORE, EXACT_KEYSTORE_PASSWORD, EXACT_KEY_ALIAS and
+# EXACT_KEY_PASSWORD to the local key, making it first when there is none. A
+# sandbox sees only mobile/, so it gets a copy under mobile/.build/signing
+# (gitignored). The password goes to keytool through the environment, never on
+# a command line.
+local_android_key() {
+  local ks pass dir keytool staged
+  ks="$(local_key_path)"
+  pass="$ks.pass"
+  keytool="$(keytool_bin)"
+  if [ ! -s "$ks" ]; then
+    dir="$(dirname "$ks")"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    [ -s "$pass" ] || (umask 077 && od -An -tx1 -N24 /dev/urandom | tr -d ' \n' >"$pass")
+    note "making this machine's Android signing key for local builds: $ks"
+    REGINA_KS_PASS="$(cat "$pass")" "$keytool" -genkeypair -keystore "$ks" -storetype PKCS12 \
+      -alias "$LOCAL_KEY_ALIAS" -keyalg RSA -keysize 3072 -validity 18250 -dname "CN=Regina local build" \
+      -storepass:env REGINA_KS_PASS -keypass:env REGINA_KS_PASS >/dev/null 2>&1 || die "keytool could not make $ks"
+    chmod 600 "$ks"
+  fi
+  [ -s "$pass" ] || die "$ks has no password file ($pass)"
+  EXACT_KEYSTORE="$ks"
+  if use_safewrap && [ "${ks#"$MOBILE"/}" = "$ks" ]; then
+    staged="$MOBILE/.build/signing/android-local.keystore"
+    mkdir -p "$(dirname "$staged")"
+    chmod 700 "$(dirname "$staged")"
+    cp -f "$ks" "$staged"
+    chmod 600 "$staged"
+    EXACT_KEYSTORE="$staged"
+  fi
+  EXACT_KEYSTORE_PASSWORD="$(cat "$pass")"
+  EXACT_KEY_PASSWORD="$EXACT_KEYSTORE_PASSWORD"
+  EXACT_KEY_ALIAS="$LOCAL_KEY_ALIAS"
+  export EXACT_KEYSTORE EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD
+}
+
+# The SHA-256 of the certificate in EXACT_KEYSTORE under EXACT_KEY_ALIAS,
+# lowercase hex without colons (apksigner's spelling).
+keystore_cert_sha256() {
+  REGINA_KS_PASS="$EXACT_KEYSTORE_PASSWORD" "$(keytool_bin)" -list -v -keystore "$EXACT_KEYSTORE" \
+    -alias "$EXACT_KEY_ALIAS" -storepass:env REGINA_KS_PASS 2>/dev/null |
+    sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -1 | tr -d ':' | tr 'A-F' 'a-f'
+}
+
+# The SHA-256 of an APK's signing certificate, or nothing when no apksigner is found.
+apk_cert_sha256() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" apksigner
+  apksigner="$(ls -1 "$sdk"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)"
+  [ -n "$apksigner" ] || apksigner="$(command -v apksigner || true)"
+  [ -n "$apksigner" ] || return 0
+  "$apksigner" verify --print-certs "$1" 2>/dev/null | sed -n 's/.*certificate SHA-256 digest: //p' | head -1
+}
+
 app_version() { echo "${EXACT_VERSION:-0.1.0}"; }
-build_number() { echo "${EXACT_BUILD_NUMBER:-1}"; }
+# The build number (Android versionCode, iOS CFBundleVersion). Unset, it is the
+# minutes since 2026-01-01 UTC, so each build is newer than the last one on the
+# phone: Android refuses to update an app with a lower versionCode, and the only
+# way past that refusal is an uninstall, which deletes the paired hosts. A fixed
+# default (it was 1) made a build after one with a raised number a "downgrade".
+# Computed once per run, so the file name and the binary agree.
+build_number() {
+  if [ -z "${EXACT_BUILD_NUMBER:-}" ]; then
+    EXACT_BUILD_NUMBER="$(( ($(date -u +%s) - 1767225600) / 60 ))"
+    export EXACT_BUILD_NUMBER
+  fi
+  echo "$EXACT_BUILD_NUMBER"
+}
 git_short() { git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo nogit; }
 
 # The commit baked into the app (REGINA_GIT_SHA, the device log's first line:

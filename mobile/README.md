@@ -1330,14 +1330,27 @@ key, profile and token is a path or a value in the environment.
 | Step | Command | Needs |
 |---|---|---|
 | 0. preflight | `scripts/mobile/preflight --platform android\|ios` | toolchain only |
-| 1. build | `scripts/mobile/build-native android` (APK) / `android --bundle` (AAB) / `ios` (unsigned IPA); `--variant dev` for the dev app | Android: none for an APK (debug key), the upload key for `--bundle`. iOS: none |
+| 1. build | `scripts/mobile/build-native android` (APK) / `android --bundle` (AAB) / `ios` (unsigned IPA); `--variant dev` for the dev app | Android: none for an APK (this machine's local key, below), the upload key for `--bundle`. iOS: none |
 | 2. sign (iOS) | `scripts/mobile/sign-ios mobile/dist/ios/<name>.ipa` | `REGINA_IOS_P12`, `REGINA_IOS_P12_PASSWORD_FILE`, `REGINA_IOS_PROFILE` |
 | 3. upload | `scripts/mobile/upload ios <name>-signed.ipa` (share link) or `--submit` (TestFlight); `upload android <file>` or `--submit` with an `.aab` (Play internal) | `EXPO_TOKEN`, `REGINA_EAS_PROJECT_ID`, `REGINA_EAS_OWNER`; for `--submit`: `REGINA_ASC_APP_ID` / `REGINA_PLAY_SERVICE_ACCOUNT` |
 
 Android signing (build step): `EXACT_KEYSTORE` (path), `EXACT_KEYSTORE_PASSWORD`,
-`EXACT_KEY_ALIAS`, `EXACT_KEY_PASSWORD`, all four or none. Versions:
-`EXACT_VERSION` (0.1.0) and `EXACT_BUILD_NUMBER` (1; raise it for every store
-upload).
+`EXACT_KEY_ALIAS`, `EXACT_KEY_PASSWORD`, all four or none. With none, an APK is
+signed with this machine's local key: one PKCS12 keystore outside every checkout
+(`~/.local/share/regina/android-local.keystore`, its random password in
+`android-local.keystore.pass` beside it, both `0600`; `REGINA_ANDROID_LOCAL_KEY`
+names another), made on the first build and copied into `mobile/.build/signing`
+for the sandbox. Every APK built on the machine, from any worktree, carries the
+same certificate, so a new one installs over the last as an update and the app
+keeps its data (paired hosts, settings). Gradle's own debug key was made afresh
+in the sandbox's empty home for every build: no APK could update the previous
+one, the only way to install it was to uninstall the app first, and that
+deleted the paired hosts. `build-native` checks the APK's certificate against
+the key it asked for and refuses one that differs. The phone that has a build
+signed the old way needs one last uninstall. Versions: `EXACT_VERSION` (0.1.0)
+and `EXACT_BUILD_NUMBER` (the minutes since 2026-01-01 UTC, so each build is
+newer than the one installed: Android refuses a lower versionCode, which also
+only an uninstall gets past; set it for a store upload).
 
 Every build takes `/tmp/exact-rust-build.lock` and needs 25 GB free
 (`REGINA_BUILD_LOCK`, `REGINA_MIN_FREE_GB`); output lands in
