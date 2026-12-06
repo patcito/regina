@@ -1860,11 +1860,24 @@ The import:
    previous app's folder (`<config home>/<prefix>-app`) gives its files to
    `<config home>/regina-app` where that has none yet (not with
    `REGINA_APP_HOME`).
-6. `<state>/adopt.json` `{"holders": [socket paths beside the old socket]}` and
+6. The app's host list (`$XDG_DATA_HOME/exact/com.patcito.regina/data/hosts.json`,
+   `~/.local/share` when unset; same trust checks) loses the host for the
+   previous core at its old socket, once the import is recorded: an entry
+   with an absolute `local_socket` and no other route (address, ssh, or
+   candidates), whose socket is the one the previous `core.lock` named or is
+   `<run dir>/<prefix>-core/<session>.sock` (the run dir this session's socket
+   is in), is not this session's socket (symlinked folders resolved), and has
+   no core answering (the socket is gone or refuses; any other connect error
+   keeps it). Every other entry and field is kept, and a file with no such
+   entry is not rewritten. Run again after an import from the same folder
+   (which still refuses to import), it removes that host too and says so in
+   the error's hint.
+7. `<state>/adopt.json` `{"holders": [socket paths beside the old socket]}` and
    `<state>/imported.json` `{"from", "ms"}` are written, and a core starts at
    once. The output is the `server.status` result plus `migrated` `{from,
    holders, screens, layout_renamed, labels_renamed, config:
-   copied|kept|skipped|none, app_files, left_out: [reasons]}`.
+   copied|kept|skipped|none, app_files, left_out: [reasons],
+   stale_hosts_removed: ["<name> (<socket>)"]}`.
 
 The core reads and deletes `adopt.json` at start and adopts those holders with
 the H2 protocol, within their 3 s grace; an entry that is not an absolute path
