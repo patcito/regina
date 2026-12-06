@@ -1235,6 +1235,139 @@ test "Enter on a space row after Ctrl+Tab keeps the tab Ctrl+Tab chose"
   clock data
   expect state termKey == "demostudio~3"
 
+// Pat: Next Space and Previous Space stopped at the open host's spaces. They now walk every host's spaces in the
+// sidebar's order (Studio, MacBook Air, staging-1, each host's spaces as listed) and wrap round after the last.
+test "Next Space and Previous Space go on to the next and the previous host, and wrap round"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~design-system"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~5"
+  // The last space of Studio: Next Space opens the first space of MacBook Air, with the keyboard on its terminal.
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+  expect focused "terminal-input"
+  // Its first space: Previous Space opens the last space of Studio.
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~5"
+  expect focused "terminal-input"
+  // A space on another host opens on the tab it showed last.
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  tap "tab-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~5"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~2"
+  expect focused "terminal-input"
+  // On through staging-1's spaces in the sidebar's order (the tls-rotation worktree drawn under api), then round to
+  // Studio's first space.
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demostaging~1"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demostaging~3"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demostaging~2"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demostaging~4"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  expect focused "terminal-input"
+  // And back: Previous Space on the very first space opens the very last one.
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
+  expect state termKey == "demostaging~4"
+  // The palette's Next Space takes the same walk.
+  type "terminal-input" key "Control+Shift+P"
+  clock settle
+  type "palette-input" "Show the next space"
+  clock settle
+  type "palette-input" key "Enter"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+
+// A host that is not connected has no spaces to show: Next Space and Previous Space pass over it instead of stopping.
+test "Next Space and Previous Space pass over a host with no spaces"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demoair~marketing-site"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+  // staging-1 (the flaky demo host) drops its connection after 45 s and has no spaces for 3 s.
+  clock +43000
+  clock data
+  expect tree has "host-state-demostaging"
+  expect tree has "host-empty-demostaging"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demostudio~1"
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
+  expect state termKey == "demoair~1"
+
+// A search that hides the open terminal's space: Next Space walks that host's spaces as the core lists them, and the
+// keyboard goes to the terminal it opens.
+test "Next Space from a space the search hides goes on in its own host"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  tap "toggle-search"
+  type "search" "pricing"
+  clock data
+  expect tree missing "row-demostudio~1"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~5"
+  expect focused "terminal-input"
+
 // Spaces and tabs: the host's regina-app document (the previous desktop app's), here the demo
 // hosts' in-memory one. The studio's "storefront" space has four terminals, one tab each.
 test "a terminal's space shows its tabs, Ctrl+Shift+T adds one and Ctrl+1, Ctrl+Tab and Ctrl+Shift+W switch and close"
