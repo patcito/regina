@@ -263,10 +263,13 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     }
     swap_in(&staged, &exe)?;
     cleanup();
-    // A running core takes it with a planned restart.
-    let paths = ctx.paths()?;
+    // A running core takes it with a planned restart. The binary is already
+    // swapped: a session whose paths do not resolve here (a socket path over
+    // the OS limit) has no core to restart, and the update stands.
     let (mut restarted, mut pid) = (false, Value::Null);
-    if crate::autostart::connect_existing(&paths).is_some() {
+    if let Ok(paths) = ctx.paths()
+        && crate::autostart::connect_existing(&paths).is_some()
+    {
         let o = Command::new(&exe).args(["server", "restart", "--json"]).stdin(Stdio::null()).stderr(Stdio::inherit()).output().map_err(io)?;
         if o.status.success() {
             restarted = true;

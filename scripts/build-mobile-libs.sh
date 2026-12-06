@@ -324,9 +324,18 @@ verify_archive() { # <target> <archive>
     [ -f "$f" ] || continue
     n=$((n + 1))
     desc="$(file -b "$f")"
+    # GNU file says "Mach-O 64-bit arm64 object", Apple's "Mach-O 64-bit object arm64".
+    apple_file=""
+    case "$want_file" in
+      "Mach-O 64-bit "*" object") apple_file="${want_file#Mach-O 64-bit }"; apple_file="Mach-O 64-bit object ${apple_file% object}" ;;
+    esac
     case "$desc" in
       "$want_file"*) ;;
-      *) echo "  FAIL: member $(basename "$f") is '$desc', expected '$want_file'"; bad=1; continue ;;
+      *)
+        if [ -z "$apple_file" ] || [ "${desc#"$apple_file"}" = "$desc" ]; then
+          echo "  FAIL: member $(basename "$f") is '$desc', expected '$want_file'"; bad=1; continue
+        fi
+        ;;
     esac
     if [ -n "${want_platform:-}" ]; then
       if [ -z "$OBJDUMP_TOOL" ]; then
