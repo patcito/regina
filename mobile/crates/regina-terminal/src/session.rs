@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use regina_echo::input::{Overflowed, TerminalInput};
-use regina_echo::{Overlay, PredictContext, Predictor};
+use regina_echo::{Overlay, PredictContext, PredictionMode, Predictor};
 use regina_frame::frame::modes;
 use regina_frame::msg::{self, Button, KeyAction, MouseAction, Msg, SelectUnit};
 use regina_frame::{Attrs, CursorShape, Frame, FrameCell, FrameCursor, Link as FrameLink, Rgb, ScrollInfo, SelectionMarks, Theme};
@@ -46,6 +46,9 @@ pub struct Settings {
     pub echo_prediction: bool,
     /// Underline predicted keys until the echo confirms them (`echo_prediction_underline`, off).
     pub echo_prediction_underline: bool,
+    /// How aggressively to predict when `echo_prediction` is on (Settings: "Instant typing
+    /// prediction", `prediction_mode`): agents' input at once by default.
+    pub prediction_mode: PredictionMode,
     /// The terminal's colours.
     pub theme: Theme,
     /// Scrollback kept, in bytes of libghostty pages.
@@ -57,6 +60,7 @@ impl Default for Settings {
         Settings {
             echo_prediction: true,
             echo_prediction_underline: false,
+            prediction_mode: PredictionMode::Agents,
             theme: regina_frame::theme::GRAPHITE.clone(),
             scrollback_bytes: regina_vt::DEFAULT_SCROLLBACK_BYTES,
         }
@@ -223,6 +227,7 @@ impl<L: Link> TerminalSession<L> {
         self.input.new_attachment();
         self.link.new_attachment();
         let predict = self.settings.echo_prediction && self.link.supports_echo();
+        self.predictor.set_mode(self.mode());
         self.predictor.attach(predict);
         if !self.link.supports_complete() {
             // Older cores (regina 0.1.19, Regina before terminal.complete) are never asked.
@@ -296,7 +301,8 @@ impl<L: Link> TerminalSession<L> {
     /// New settings: theme and prediction apply at once.
     pub fn set_settings(&mut self, settings: Settings) -> Changed {
         let theme_changed = settings.theme != self.settings.theme;
-        let predict_changed = settings.echo_prediction != self.settings.echo_prediction;
+        let predict_changed =
+            settings.echo_prediction != self.settings.echo_prediction || settings.prediction_mode != self.settings.prediction_mode;
         self.settings = settings;
         if theme_changed {
             apply_theme(self.term.vt_mut(), &self.settings.theme, Some(self.cell_px));
@@ -304,15 +310,73 @@ impl<L: Link> TerminalSession<L> {
             self.link.facts(&self.facts());
         }
         if predict_changed {
+            self.predictor.set_mode(self.mode());
             self.predictor.attach(self.settings.echo_prediction && self.link.supports_echo());
         }
         self.bump()
+    }
+
+    /// The prediction mode in effect (`Off` when `echo_prediction` is off).
+    fn mode(&self) -> PredictionMode {
+        if self.settings.echo_prediction { self.settings.prediction_mode } else { PredictionMode::Off }
+    }
+
+    /// The app knows this terminal runs an agent (the core's report of its program, or the person's
+    /// per-terminal choice): its input is drawn at once in the `agents` mode. Programs that report
+    /// an agent status (OSC 7501) or name an agent in their title are found without it.
+    pub fn set_agent(&mut self, agent: bool) {
+        self.predictor.set_agent(agent);
+    }
+
+    /// The caret a program draws while it hides the cursor: the inverse cell under the cursor, or
+    /// the only inverse cell on the screen (an Ink program parks its hidden cursor below its
+    /// output). Only looked for where instant typing may use it.
+    fn drawn_caret(&self) -> Option<(u16, u16)> {
+        let vt = self.term.vt();
+        if vt.cursor_visible() || !(self.predictor.is_agent() || self.settings.prediction_mode == PredictionMode::Everywhere) {
+            return None;
+        }
+        let (cx, cy) = vt.cursor_xy();
+        let inverse = |c: u16, r: u16| self.term.prediction_style(c, r).is_some_and(|(_, inv)| inv);
+        if inverse(cx, cy) {
+            return Some((cx, cy));
+        }
+        let (cols, rows) = vt.size();
+        let mut found = None;
+        for r in 0..rows {
+            for c in 0..cols {
+                if inverse(c, r) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((c, r));
+                }
+            }
+        }
+        found
+    }
+
+    /// The text right of the caret is all faint (a placeholder).
+    fn tail_faint(&self, (col, row): (u16, u16)) -> bool {
+        let (cols, _) = self.term.vt().size();
+        let mut any = false;
+        for c in col..cols {
+            if self.term.prediction_char(c, row) == Some(' ') {
+                continue;
+            }
+            any = true;
+            if !self.term.prediction_style(c, row).is_some_and(|(faint, _)| faint) {
+                return false;
+            }
+        }
+        any
     }
 
     fn predict_context(&self) -> PredictContext {
         let vt = self.term.vt();
         let sb = vt.scrollbar();
         let (cols, rows) = vt.size();
+        let caret = self.drawn_caret();
         PredictContext {
             alt_screen: vt.alt_screen(),
             mouse_tracking: vt.mouse_tracking(),
@@ -327,6 +391,8 @@ impl<L: Link> TerminalSession<L> {
             cursor: vt.cursor_xy(),
             cols,
             rows,
+            caret,
+            tail_faint: self.predictor.mode() != PredictionMode::Conservative && self.tail_faint(caret.unwrap_or(vt.cursor_xy())),
         }
     }
 
@@ -363,6 +429,7 @@ impl<L: Link> TerminalSession<L> {
                 }
                 if self.term.vt_mut().take_title_changed() {
                     self.title = self.term.vt().title();
+                    self.predictor.set_title(&self.title);
                     changed.title = true;
                 }
                 changed = changed.or(self.bump());
@@ -615,6 +682,24 @@ impl<L: Link> TerminalSession<L> {
             self.predictor.on_unpredicted_input(seq, bytes);
         }
         if showing { self.bump() } else { Changed::default() }
+    }
+
+    /// Input that types nothing (a mouse move, a wheel notch to a program that asked for the
+    /// mouse): an agent's predicted keys stay drawn, elsewhere it ends the prediction as
+    /// [`TerminalSession::send_unpredicted`] does.
+    fn send_passive(&mut self, bytes: &[u8]) -> Changed {
+        if bytes.is_empty() || !self.attached {
+            return Changed::default();
+        }
+        let showing = self.predictor.is_showing();
+        if let Ok(seq) = self.link.send_input(bytes) {
+            if seq > 0 {
+                self.predictor.on_passive_input(seq, bytes);
+            } else {
+                self.predictor.invalidate();
+            }
+        }
+        if showing != self.predictor.is_showing() { self.bump() } else { Changed::default() }
     }
 
     /// A key the page's `keydown` handlers heard (the input field, the app's key
@@ -947,7 +1032,8 @@ impl<L: Link> TerminalSession<L> {
                     out.extend(vt.encode_key(key, 0, "", 0));
                 }
             }
-            return self.send_unpredicted(&out);
+            // Wheel reports scroll the program's transcript; arrow keys may recall its history.
+            return if vt.mouse_tracking() { self.send_passive(&out) } else { self.send_unpredicted(&out) };
         }
         let before = self.term.scrollbar().offset;
         self.term.scroll(ScrollTo::Delta(rows as isize));
@@ -985,7 +1071,7 @@ impl<L: Link> TerminalSession<L> {
                     let at = Mouse { action: VtMouseAction::Press, button: Some(if *up { 4 } else { 5 }), mods: 0, pressed: false };
                     out.extend(self.term.vt().encode_mouse(at, *col, *row));
                 }
-                self.send_unpredicted(&out)
+                self.send_passive(&out)
             }
             Msg::Mouse { action, button, col, row, mods } => {
                 let button_code = match button {
@@ -1001,6 +1087,10 @@ impl<L: Link> TerminalSession<L> {
                 };
                 let at = Mouse { action, button: button_code, mods: *mods, pressed };
                 let bytes = self.term.vt().encode_mouse(at, *col, *row);
+                if action == VtMouseAction::Motion && button_code.is_none() {
+                    // A hover: nothing typed, nothing clicked.
+                    return self.send_passive(&bytes);
+                }
                 self.send_unpredicted(&bytes)
             }
             Msg::Tap { .. } | Msg::SelectClear => {
@@ -1242,6 +1332,18 @@ impl<L: Link> TerminalSession<L> {
             f.generation = self.generation;
             f.preedit = self.field.preedit().to_string();
             f.modes = (f.modes & !CHROME_MODES) | self.chrome_modes();
+            // An agent's keys show in the frame they are typed in, whatever the program is
+            // redrawing: drawn over the frame kept for the hold (the program's caret is a cell
+            // painted in the theme's foreground).
+            if let Some(overlay) = self.prediction(true, true).filter(|o| o.instant) {
+                let theme = self.settings.theme.clone();
+                let fg = theme.fg;
+                let cells = f.cells.clone();
+                let cols = f.cols as usize;
+                paint_overlay(&mut f, &overlay, &theme, self.settings.echo_prediction_underline, |c, r| {
+                    cells.get(r as usize * cols + c as usize).is_some_and(|cell| cell.bg == fg)
+                });
+            }
             return f;
         }
         self.live_frame(true)
@@ -1327,58 +1429,15 @@ impl<L: Link> TerminalSession<L> {
         // Predicted keys, drawn over the remote's cells until its echo replaces them.
         // A program that hides the cursor gets the predicted caret only when its own caret
         // (an inverse cell, Claude Code's) is under the overlay: one with no caret, or a caret
-        // drawn otherwise, would show one the program never draws.
+        // drawn otherwise, would show one the program never draws. An agent's instant overlay
+        // always draws its caret.
         let own_caret = |o: &Overlay| o.cells.iter().any(|p| grid.cell(p.col, p.row).is_some_and(|c| c.inverse));
-        if let Some(overlay) =
-            self.prediction(predictions, frame.cursor.is_some()).filter(|o| !o.caret || frame.cursor.is_some() || own_caret(o))
+        if let Some(overlay) = self
+            .prediction(predictions, frame.cursor.is_some())
+            .filter(|o| o.instant || !o.caret || frame.cursor.is_some() || own_caret(o))
         {
-            if overlay.scroll && rows > 0 {
-                let w = cols as usize;
-                frame.cells.drain(..w);
-                let blank = FrameCell { fg: theme.fg, bg: theme.bg, underline_color: theme.fg, ..Default::default() };
-                frame.cells.extend(std::iter::repeat_n(blank, w));
-            }
-            for p in &overlay.cells {
-                let row = if overlay.scroll { p.row.saturating_sub(1) } else { p.row };
-                if p.col >= cols || row >= rows {
-                    continue;
-                }
-                let i = row as usize * cols as usize + p.col as usize;
-                // A program's own caret (an inverse cell) under a predicted key: the key is
-                // drawn plain, the caret moves with the overlay's.
-                let inverse = !overlay.scroll && grid.cell(p.col, row).is_some_and(|c| c.inverse);
-                let cell = &mut frame.cells[i];
-                if inverse {
-                    cell.bg = theme.bg;
-                }
-                cell.text = p.ch.to_string();
-                cell.fg = theme.fg;
-                cell.underline_color = theme.fg;
-                cell.link = 0;
-                let mut attrs = Attrs::default();
-                attrs.set(Attrs::PREDICTED, true);
-                if self.settings.echo_prediction_underline && p.ch != ' ' {
-                    attrs.set_underline(1);
-                }
-                cell.attrs = attrs;
-            }
-            if overlay.caret && frame.cursor.is_none() {
-                // The program draws its own caret (Claude Code's inverse cell): so does the overlay.
-                let (col, row) = overlay.cursor;
-                if col < cols && row < rows {
-                    let cell = &mut frame.cells[row as usize * cols as usize + col as usize];
-                    cell.fg = theme.bg;
-                    cell.bg = theme.fg;
-                }
-            }
-            if let Some(cur) = frame.cursor.as_mut() {
-                cur.col = overlay.cursor.0.min(cols.saturating_sub(1));
-                cur.row = overlay.cursor.1.min(rows.saturating_sub(1));
-                let under = frame.cells[cur.row as usize * cols as usize + cur.col as usize].clone();
-                cur.text_color = under.bg;
-                cur.wide = under.attrs.has(Attrs::WIDE);
-            }
-            frame.modes |= modes::PREDICTING;
+            let underline = self.settings.echo_prediction_underline;
+            paint_overlay(&mut frame, &overlay, &theme, underline, |c, r| grid.cell(c, r).is_some_and(|c| c.inverse));
         }
         if let (Some((a, b)), Some(sel)) = (selection, self.selection.as_ref()) {
             let view = |p: Point| -> Option<(u16, u16)> {
@@ -1435,6 +1494,10 @@ impl<L: Link> TerminalSession<L> {
             return None;
         }
         let overlay = self.predictor.overlay(&self.predict_context())?;
+        if overlay.instant {
+            // Checked against the program's frames by the predictor itself, over any cells.
+            return Some(overlay);
+        }
         if !cursor_shown && !overlay.caret {
             return None;
         }
@@ -1557,4 +1620,59 @@ fn apply_theme(vt: &mut ghostty_vt::Terminal, theme: &Theme, cell: Option<(u32, 
     let palette: Vec<[u8; 3]> = theme.palette().iter().map(|p| c(*p)).collect();
     let palette: [[u8; 3]; 256] = palette.try_into().expect("256 colours");
     vt.set_palette(Some(&palette));
+}
+
+/// Draws predicted keys over a frame: the live one, or the one kept while a program holds the
+/// screen (an agent's instant overlay is drawn over that too, so a key shows in the frame it is
+/// typed in whatever the program is redrawing). `inverse(col, row)`: the program's own caret.
+fn paint_overlay(frame: &mut Frame, overlay: &Overlay, theme: &Theme, underline: bool, inverse: impl Fn(u16, u16) -> bool) {
+    let (cols, rows) = (frame.cols, frame.rows);
+    if overlay.scroll && rows > 0 {
+        let w = cols as usize;
+        frame.cells.drain(..w);
+        let blank = FrameCell { fg: theme.fg, bg: theme.bg, underline_color: theme.fg, ..Default::default() };
+        frame.cells.extend(std::iter::repeat_n(blank, w));
+    }
+    for p in &overlay.cells {
+        let row = if overlay.scroll { p.row.saturating_sub(1) } else { p.row };
+        if p.col >= cols || row >= rows {
+            continue;
+        }
+        let i = row as usize * cols as usize + p.col as usize;
+        // A program's own caret (an inverse cell) under a predicted key: the key is
+        // drawn plain, the caret moves with the overlay's.
+        let inverse = !overlay.scroll && inverse(p.col, row);
+        let cell = &mut frame.cells[i];
+        if inverse {
+            cell.bg = theme.bg;
+        }
+        cell.text = p.ch.to_string();
+        cell.fg = theme.fg;
+        cell.underline_color = theme.fg;
+        cell.link = 0;
+        let mut attrs = Attrs::default();
+        attrs.set(Attrs::PREDICTED, true);
+        if underline && p.ch != ' ' {
+            attrs.set_underline(1);
+        }
+        cell.attrs = attrs;
+    }
+    if overlay.caret && frame.cursor.is_none() {
+        // The program draws its own caret (Claude Code's inverse cell), or hides its cursor
+        // while it redraws: the overlay draws one.
+        let (col, row) = overlay.cursor;
+        if col < cols && row < rows {
+            let cell = &mut frame.cells[row as usize * cols as usize + col as usize];
+            cell.fg = theme.bg;
+            cell.bg = theme.fg;
+        }
+    }
+    if let Some(cur) = frame.cursor.as_mut() {
+        cur.col = overlay.cursor.0.min(cols.saturating_sub(1));
+        cur.row = overlay.cursor.1.min(rows.saturating_sub(1));
+        let under = frame.cells[cur.row as usize * cols as usize + cur.col as usize].clone();
+        cur.text_color = under.bg;
+        cur.wide = under.attrs.has(Attrs::WIDE);
+    }
+    frame.modes |= modes::PREDICTING;
 }

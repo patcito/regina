@@ -630,6 +630,14 @@ impl Terminal {
         (rc == ffi::SUCCESS && len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
     }
 
+    /// Whether an active-screen cell is (faint, inverse): what instant typing reads to find a
+    /// placeholder and a caret a program draws itself.
+    pub fn prediction_style(&self, col: u16, row: u16) -> Option<(bool, bool)> {
+        let r = self.grid_ref(ffi::POINT_ACTIVE, col, row as u32)?;
+        let mut style = ffi::Style { size: std::mem::size_of::<ffi::Style>(), ..Default::default() };
+        (unsafe { ffi::ghostty_grid_ref_style(&r, &mut style) } == ffi::SUCCESS).then_some((style.faint, style.inverse))
+    }
+
     /// A single visible, narrow character at an active-screen cell, or a
     /// blank: what echo prediction may compare a key with. `None` for a wide
     /// character or its tail, a combining sequence, a concealed cell, or a

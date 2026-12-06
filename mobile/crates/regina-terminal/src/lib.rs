@@ -22,6 +22,7 @@ mod session;
 pub mod urls;
 
 pub use link::{Link, LinkDown, RecordingLink, Sent, StreamEvent};
+pub use regina_echo::PredictionMode;
 pub use regina_frame;
 pub use serde_json;
 pub use session::{Changed, MAX_HOLD, MAX_SELECTION_TEXT, Settings, TerminalSession};
