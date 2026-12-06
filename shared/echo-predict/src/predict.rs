@@ -69,6 +69,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+#[path = "agent.rs"]
+mod agent;
+use agent::{Fast, Gate, Snap};
+pub use agent::{AGENT_UNECHOED, NO_PREDICT_OFF, NO_PREDICT_ON, PredictionMode, looks_secret};
+
 /// Termios flag bit 0: `ECHO` is enabled on the remote PTY.
 pub const FLAG_ECHO: u8 = 1;
 /// Termios flag bit 1: `ICANON` is enabled on the remote PTY.
@@ -139,6 +144,13 @@ pub struct PredictContext {
     pub cursor: (u16, u16),
     pub cols: u16,
     pub rows: u16,
+    /// The caret a program draws while it hides the cursor: the inverse cell under the cursor
+    /// (Claude Code), or the one inverse cell on the screen when the hidden cursor is parked
+    /// elsewhere (Ink programs). `None`: the cursor is visible (it is the caret), or no caret is
+    /// drawn.
+    pub caret: Option<(u16, u16)>,
+    /// The text right of the caret on its row is all faint (SGR 2): a placeholder.
+    pub tail_faint: bool,
 }
 
 impl PredictContext {
@@ -676,11 +688,33 @@ pub struct Overlay {
     /// though the terminal's cursor is hidden. The program's caret where the text was
     /// is among `cells`, as a blank.
     pub caret: bool,
+    /// An agent's input drawn at once (the instant model): draw it over any frame, also the one
+    /// kept while the program holds the screen, with the caret even where the program hides
+    /// its cursor, and never check it against the cells under it.
+    pub instant: bool,
 }
 
 #[derive(Debug)]
 pub struct Predictor {
     enabled: bool,
+    /// How aggressively to predict (kept across attachments).
+    pmode: PredictionMode,
+    /// The app says the program is an agent (kept across attachments).
+    agent_hint: bool,
+    /// The program reported an agent status (OSC 7501) or named an agent in its title.
+    agent_seen: bool,
+    /// The program asked for no prediction (`CSI ? 7578 h`).
+    opt_out: bool,
+    /// The last output bytes, for signals split across chunks.
+    signal_tail: Vec<u8>,
+    /// The last finished frame at the caret (instant model).
+    snap: Option<Snap>,
+    /// An agent's input drawn at once (never with `run` or `tui`).
+    fast: Option<Fast>,
+    /// After a key that can change the input non-locally, no run starts before the program reacted.
+    gate: Option<Gate>,
+    /// The program masked a key on this row (a secret field): no instant run here until Enter.
+    masked_row: Option<u16>,
     mode: EchoMode,
     ack_seq: u64,
     sent_seq: u64,
@@ -756,6 +790,15 @@ impl Predictor {
     pub fn new() -> Self {
         Self {
             enabled: false,
+            pmode: PredictionMode::default(),
+            agent_hint: false,
+            agent_seen: false,
+            opt_out: false,
+            signal_tail: Vec::new(),
+            snap: None,
+            fast: None,
+            gate: None,
+            masked_row: None,
             mode: EchoMode::Unknown,
             ack_seq: 0,
             sent_seq: 0,
@@ -789,7 +832,7 @@ impl Predictor {
     /// A new attachment: sequences restart at 1, nothing reported is trusted.
     /// `enabled`: the setting is on, the terminal is remote and the core speaks `regina_echo`.
     pub fn attach(&mut self, enabled: bool) {
-        *self = Self { enabled, ..Self::new() };
+        *self = Self { enabled, pmode: self.pmode, agent_hint: self.agent_hint, ..Self::new() };
     }
 
     /// The line to the core dropped: nothing more is known about the remote PTY.
@@ -802,12 +845,13 @@ impl Predictor {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.enabled && self.pmode != PredictionMode::Off
     }
 
     /// Something is drawn early right now (given a context that allows it).
     pub fn is_showing(&self) -> bool {
-        self.confirmed
+        self.fast.as_ref().is_some_and(|f| f.matched < f.ops.len())
+            || self.confirmed
             && (self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.settled())
                 || self.tui.as_ref().is_some_and(|t| t.matched < t.ops.len()))
     }
@@ -832,6 +876,7 @@ impl Predictor {
         }
         self.run = None;
         self.tui = None;
+        self.fast = None;
         self.confirmed = false;
         self.trust_only = false;
         self.proof_seq = None;
@@ -986,8 +1031,11 @@ impl Predictor {
     }
 
     pub fn on_unpredicted_input(&mut self, seq: u64, bytes: &[u8]) {
-        if self.enabled {
+        if self.is_enabled() {
             self.sent_seq = self.sent_seq.max(seq);
+            if self.fast.is_some() || self.gate.is_some() || self.fast_eligible_any() {
+                self.end_fast(seq, Instant::now(), bytes);
+            }
             if self.closing {
                 self.type_ahead(bytes);
                 self.invalidate();
@@ -1006,7 +1054,7 @@ impl Predictor {
     /// Records human input sent as `INPUT_SEQ` number `seq`. `cell_at(col, row)`
     /// reads the authoritative screen (`None`: a cell the predictor cannot read).
     pub fn on_input(&mut self, seq: u64, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: impl Fn(u16, u16) -> Option<char>) {
-        if !self.enabled || bytes.is_empty() {
+        if !self.is_enabled() || bytes.is_empty() {
             return;
         }
         if seq <= self.sent_seq {
@@ -1015,6 +1063,10 @@ impl Predictor {
             return;
         }
         self.sent_seq = seq;
+        if self.fast_eligible(ctx) {
+            self.fast_input(seq, bytes, ctx, now, &cell_at);
+            return;
+        }
         if self.tui_input(seq, bytes, ctx, now, &cell_at) {
             return;
         }
@@ -1446,7 +1498,7 @@ impl Predictor {
 
     /// `PTY_STATE`: sampled termios flags and the cumulative input ACK.
     pub fn on_pty_state(&mut self, flags: u8, ack_seq: u64, now: Instant) {
-        if !self.enabled {
+        if !self.is_enabled() {
             return;
         }
         if ack_seq > self.sent_seq || flags & !(FLAG_ECHO | FLAG_ICANON) != 0 || (flags == 0 && ack_seq == 0) {
@@ -1493,8 +1545,12 @@ impl Predictor {
     /// any output while nothing is predicted, drop the predictions. This runs on
     /// receipt, even if the pane is never painted.
     pub fn on_output(&mut self, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: impl Fn(u16, u16) -> Option<char>) -> bool {
-        if !self.enabled || bytes.is_empty() {
+        if !self.is_enabled() || bytes.is_empty() {
             return false;
+        }
+        self.scan_signals(bytes);
+        if self.fast.is_some() || self.fast_eligible(ctx) {
+            return self.fast_output(ctx, now, &cell_at);
         }
         if self.tui.is_some() {
             return self.tui_output(ctx, now, &cell_at);
@@ -1615,6 +1671,9 @@ impl Predictor {
 
     /// Drops predictions whose echo is overdue. Returns whether anything was dropped.
     pub fn expire(&mut self, now: Instant) -> bool {
+        if self.fast_expire(now) {
+            return true;
+        }
         let wait = self.unechoed_wait();
         let late = |p: &Pending| {
             now.saturating_duration_since(p.sent_at) >= wait || p.acked_at.is_some_and(|at| now.saturating_duration_since(at) >= UNMATCHED_AFTER_ACK)
@@ -1645,6 +1704,9 @@ impl Predictor {
 
     /// When `expire` may next drop something.
     pub fn next_deadline(&self) -> Option<Instant> {
+        if self.fast.is_some() {
+            return self.fast_deadline();
+        }
         let pending = match (&self.run, &self.tui) {
             (Some(run), _) => run.ops.iter().skip(run.matched),
             (None, Some(t)) => t.ops.iter().skip(t.matched),
@@ -1656,6 +1718,9 @@ impl Predictor {
 
     /// What to draw over the authoritative grid: predicted cells and the predicted cursor.
     pub fn overlay(&self, ctx: &PredictContext) -> Option<Overlay> {
+        if let Some(f) = &self.fast {
+            return (f.matched < f.ops.len() && f.cols == ctx.cols && !ctx.scrolled).then(|| f.overlay());
+        }
         if let Some(t) = &self.tui {
             return self.tui_overlay(t, ctx);
         }
@@ -1675,9 +1740,9 @@ impl Predictor {
             .collect();
         if run.entering() {
             let scroll = row + 1 >= ctx.rows;
-            return Some(Overlay { cells, cursor: (0, if scroll { row } else { row + 1 }), scroll, caret: false });
+            return Some(Overlay { cells, cursor: (0, if scroll { row } else { row + 1 }), scroll, caret: false, instant: false });
         }
-        Some(Overlay { cells, cursor: (col0 + full.point as u16, row), scroll: false, caret: false })
+        Some(Overlay { cells, cursor: (col0 + full.point as u16, row), scroll: false, caret: false, instant: false })
     }
 
     /// A full-screen program's run: the predicted text over the confirmed one, the caret
@@ -1692,7 +1757,7 @@ impl Predictor {
             .filter(|&i| full.get(i) != shown.get(i) || (t.own_caret && i == shown.len()))
             .map(|i| PredictedCell { col: t.start + i as u16, row: t.row, ch: full.get(i).copied().unwrap_or(' ') })
             .collect();
-        Some(Overlay { cells, cursor: (t.start + full.len() as u16, t.row), scroll: false, caret: t.own_caret })
+        Some(Overlay { cells, cursor: (t.start + full.len() as u16, t.row), scroll: false, caret: t.own_caret, instant: false })
     }
 }
 
@@ -1721,6 +1786,8 @@ mod tests {
             cursor: (col, row),
             cols: 80,
             rows: 24,
+            caret: None,
+            tail_faint: false,
         }
     }
 
@@ -2837,6 +2904,8 @@ mod tests {
             cursor: vt.cursor_xy(),
             cols: vt.cols,
             rows: vt.rows,
+            caret: None,
+            tail_faint: vt.tail_faint(),
         };
         let mut p = Predictor::new();
         p.attach(true);
@@ -3040,6 +3109,8 @@ mod tests {
             cursor: vt.cursor_xy(),
             cols: vt.cols,
             rows: vt.rows,
+            caret: None,
+            tail_faint: vt.tail_faint(),
         };
         let mut p = Predictor::new();
         p.attach(true);
@@ -3560,6 +3631,8 @@ mod tests {
             cursor: vt.cursor_xy(),
             cols: vt.cols,
             rows: vt.rows,
+            caret: None,
+            tail_faint: vt.tail_faint(),
         }
     }
 
@@ -3586,6 +3659,7 @@ mod tests {
         let mut vt = Vt::new(80, 24);
         let now = Instant::now();
         let mut p = Predictor::new();
+        p.set_mode(PredictionMode::Conservative);
         p.attach(true);
         vt.write(start);
         p.on_pty_state(RAW, 0, now);
@@ -3632,12 +3706,13 @@ mod tests {
     /// round trip later, the program's recorded reply `proc` after that. Every displayed
     /// state of the input row (terminal plus overlay) must be one the program really went
     /// through; returns each key's display latency.
-    fn simulate(start: &[u8], steps: &[(&[u8], &[&[u8]])], predict: bool, rtt: Duration, gap: Duration) -> Vec<Duration> {
+    fn simulate(start: &[u8], steps: &[(&[u8], &[&[u8]])], predict: bool, mode: PredictionMode, rtt: Duration, gap: Duration) -> Vec<Duration> {
         use crate::vt::Vt;
         const PROC: Duration = Duration::from_millis(15);
         let mut vt = Vt::new(80, 24);
         let t0 = Instant::now();
         let mut p = Predictor::new();
+        p.set_mode(mode);
         p.attach(predict);
         vt.write(start);
         p.on_pty_state(RAW, 0, t0);
@@ -3717,8 +3792,8 @@ mod tests {
         let rtt = Duration::from_millis(100);
         let gap = Duration::from_millis(150);
         for (name, start, steps) in [("Claude Code", CLAUDE_START, CLAUDE), ("Codex", CODEX_START, CODEX)] {
-            let off = simulate(start, steps, false, rtt, gap);
-            let on = simulate(start, steps, true, rtt, gap);
+            let off = simulate(start, steps, false, PredictionMode::Conservative, rtt, gap);
+            let on = simulate(start, steps, true, PredictionMode::Conservative, rtt, gap);
             let ms = |v: &[Duration]| v.iter().map(|d| d.as_millis()).collect::<Vec<_>>();
             eprintln!("{name}: rtt {rtt:?}, a key every {gap:?}");
             eprintln!("  without prediction: median {:?}, per key (ms) {:?}", median(&off), ms(&off));

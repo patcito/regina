@@ -92,6 +92,48 @@ impl Vt {
         (unsafe { ghostty_terminal_grid_ref(self.term, p, &mut r) } == GHOSTTY_SUCCESS).then_some(r)
     }
 
+    /// (faint, inverse) of an active-screen cell.
+    pub fn style_flags(&self, col: u16, row: u16) -> Option<(bool, bool)> {
+        let reference = self.grid_ref(GHOSTTY_POINT_TAG_ACTIVE, col, row.into())?;
+        let mut style = GhosttyStyle { size: std::mem::size_of::<GhosttyStyle>(), ..Default::default() };
+        (unsafe { ghostty_grid_ref_style(&reference, &mut style) } == GHOSTTY_SUCCESS).then_some((style.faint, style.inverse))
+    }
+
+    /// Where a program that hides the cursor draws its caret when the cursor is not on it:
+    /// the inverse cell under the hidden cursor (Claude Code), else the one inverse cell on the
+    /// screen (Ink's caret), as the app finds it. `None`: the cursor is visible, or no caret.
+    pub fn drawn_caret(&self) -> Option<(u16, u16)> {
+        if self.cursor_visible() {
+            return None;
+        }
+        let (cx, cy) = self.cursor_xy();
+        if self.style_flags(cx, cy).is_some_and(|(_, inverse)| inverse) {
+            return Some((cx, cy));
+        }
+        let mut found = None;
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                if self.style_flags(col, row).is_some_and(|(_, inverse)| inverse) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((col, row));
+                }
+            }
+        }
+        found
+    }
+
+    /// Every non-blank cell right of the cursor on its row is faint (and there is one).
+    pub fn tail_faint(&self) -> bool {
+        self.tail_faint_at(self.drawn_caret().unwrap_or(self.cursor_xy()))
+    }
+
+    pub fn tail_faint_at(&self, (col, row): (u16, u16)) -> bool {
+        let cells: Vec<u16> = (col..self.cols).filter(|&c| self.prediction_char(c, row) != Some(' ')).collect();
+        !cells.is_empty() && cells.iter().all(|&c| self.style_flags(c, row).is_some_and(|(faint, _)| faint))
+    }
+
     /// A single visible, narrow character at an active-screen cell, or a blank.
     pub fn prediction_char(&self, col: u16, row: u16) -> Option<char> {
         let reference = self.grid_ref(GHOSTTY_POINT_TAG_ACTIVE, col, row.into())?;

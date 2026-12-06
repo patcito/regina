@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use regina_echo::recorded::{BASH, BASH_START, BASH2, BASH2_START, CLAUDE, CLAUDE_START, CODEX, CODEX_START, HIST, HIST_START, TAB, TAB_START};
-use regina_echo::{FLAG_ECHO, FLAG_ICANON};
+use regina_echo::{FLAG_ECHO, FLAG_ICANON, PredictionMode};
 use regina_frame::frame::modes;
 use regina_frame::msg::{KeyAction, Msg, SelectUnit, mods};
 use regina_frame::{Attrs, CursorShape, Frame, Rgb};
@@ -137,8 +137,9 @@ fn no_listing(_: &str) -> Option<serde_json::Value> {
 /// ACK, then the program's reply chunk by chunk. Whatever the frame predicts (text, and
 /// the caret: the cursor, or the program's own inverse cell) must be what the program
 /// then drew. Returns which keys were drawn before their echo.
-fn replay_tui(start: &[u8], steps: &[(&[u8], &[&[u8]])]) -> Vec<bool> {
-    let mut s = session(80, 24);
+fn replay_tui(start: &[u8], steps: &[(&[u8], &[&[u8]])], mode: PredictionMode) -> Vec<bool> {
+    let mut s = TerminalSession::new(80, 24, RecordingLink::new(true), Settings { prediction_mode: mode, ..Settings::default() }).unwrap();
+    s.link_mut().take();
     let now = Instant::now();
     data(&mut s, start, now);
     pty(&mut s, RAW, 0, now);
@@ -198,10 +199,21 @@ fn replay_tui(start: &[u8], steps: &[(&[u8], &[&[u8]])]) -> Vec<bool> {
 
 #[test]
 fn recorded_claude_code_and_codex_prompts_predict_after_their_first_echoes() {
-    let claude = replay_tui(CLAUDE_START, CLAUDE);
+    // The conservative mode: the first key waits for the attachment's first ACK, the second proves the echo.
+    let claude = replay_tui(CLAUDE_START, CLAUDE, PredictionMode::Conservative);
     assert!(!claude[0] && !claude[1] && claude[2..].iter().all(|s| *s), "{claude:?}");
-    let codex = replay_tui(CODEX_START, CODEX);
+    let codex = replay_tui(CODEX_START, CODEX, PredictionMode::Conservative);
     assert!(!codex[0] && !codex[1] && codex[2..].iter().all(|s| *s), "{codex:?}");
+}
+
+#[test]
+fn recorded_claude_code_and_codex_prompts_draw_every_key_at_once_in_the_default_mode() {
+    // Claude Code names itself in its title, Codex in its status report. Only the first key after
+    // the attach waits: a raw PTY's attach PTY_STATE (0, 0) reads as unknown until an ACK.
+    for (start, steps) in [(CLAUDE_START, CLAUDE), (CODEX_START, CODEX)] {
+        let shown = replay_tui(start, steps, PredictionMode::default());
+        assert!(!shown[0] && shown[1..].iter().all(|s| *s), "{shown:?}");
+    }
 }
 
 #[test]
@@ -964,4 +976,60 @@ fn the_space_bar_named_space_types_a_space() {
     assert_eq!(sent_by("Space", "Space", mods::SHIFT), b" ");
     assert_eq!(sent_by("Space", "Space", mods::CTRL), b"\0", "Ctrl+Space is NUL");
     assert_eq!(sent_by("Space", "Space", mods::ALT), b"\x1b ");
+}
+
+/// An agent prompt like Claude Code's on row 20 (alternate screen, hidden cursor, an inverse caret,
+/// mouse tracking), its first ACK in.
+fn agent_prompt() -> S {
+    let mut s = session(80, 24);
+    let now = Instant::now();
+    s.set_agent(true);
+    data(&mut s, b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?25l\x1b[21;1H\xe2\x9d\xaf \x1b[7m \x1b[27m\x1b[21;3H", now);
+    // The first key of the attachment (a focus report here) brings the first ACK, and with it the mode.
+    s.focus(false);
+    s.focus(true);
+    pty(&mut s, RAW, 0, now);
+    s.send_bytes(b"\x1b[I", now);
+    pty(&mut s, RAW, 1, now);
+    s.link_mut().take();
+    s
+}
+
+#[test]
+fn an_agents_first_key_shows_at_once_and_stays_over_a_redraw_in_progress() {
+    let mut s = agent_prompt();
+    let now = Instant::now();
+    press(&mut s, b"a", now);
+    let f = s.frame();
+    assert_eq!(predicted(&f).first().map(|p| (p.0, p.1, p.2.as_str())), Some((2, 20, "a")), "drawn in the frame of the key");
+    assert!(f.modes & modes::PREDICTING != 0);
+    let caret = f.cell(3, 20).unwrap();
+    assert_eq!((caret.fg, caret.bg), (f.bg, Settings::default().theme.fg), "the caret moved with the key");
+    // The program starts a synchronized redraw (a spinner tick) and is not done yet: the frame kept
+    // for the hold still carries the key.
+    data(&mut s, b"\x1b[?2026h\x1b[1;1Hthinking", now);
+    let held = s.frame();
+    assert_eq!(predicted(&held).first().map(|p| p.2.clone()), Some("a".to_string()), "over the held frame");
+    // A mouse moving over the window types nothing: the key stays.
+    s.msg(&Msg::Mouse { action: regina_frame::msg::MouseAction::Motion, button: regina_frame::msg::Button::None, col: 5, row: 5, mods: 0 }, now);
+    assert!(!predicted(&s.frame()).is_empty(), "a hover keeps the prediction");
+    // The program's frame, with the key in it, confirms it.
+    data(&mut s, b"\x1b[21;3Ha\x1b[7m \x1b[27m\x1b[21;4H\x1b[?2026l", now);
+    assert!(predicted(&s.frame()).is_empty());
+    assert_eq!(s.frame().cell(2, 20).unwrap().text, "a");
+}
+
+#[test]
+fn an_agents_keys_wait_in_the_conservative_mode_and_never_when_off() {
+    for (mode, on, first) in [(PredictionMode::Conservative, true, false), (PredictionMode::Agents, false, false), (PredictionMode::Everywhere, true, true)] {
+        let mut s = agent_prompt();
+        let set = Settings { prediction_mode: mode, echo_prediction: on, ..Settings::default() };
+        s.set_settings(set);
+        let now = Instant::now();
+        // A new mode is a new attachment for the predictor: its next ACK gives the mode again.
+        s.send_bytes(b"\x1b[O", now);
+        pty(&mut s, RAW, 2, now);
+        press(&mut s, b"a", now);
+        assert_eq!(!predicted(&s.frame()).is_empty(), first, "{mode:?} on={on}");
+    }
 }

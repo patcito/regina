@@ -201,11 +201,21 @@ struct Behaviour {
     contrast: f32,
     /// The selection's colour (`colors.selection`), else the theme's.
     selection: Option<regina_terminal::regina_frame::Rgb>,
+    /// `echo_prediction` and `prediction_mode` (docs/instant-typing.md).
+    echo_prediction: bool,
+    prediction_mode: regina_terminal::PredictionMode,
 }
 
 impl Default for Behaviour {
     fn default() -> Self {
-        Behaviour { copy_on_select: true, clipboard_write: true, contrast: 1.0, selection: None }
+        Behaviour {
+            copy_on_select: true,
+            clipboard_write: true,
+            contrast: 1.0,
+            selection: None,
+            echo_prediction: true,
+            prediction_mode: regina_terminal::PredictionMode::default(),
+        }
     }
 }
 
@@ -231,6 +241,10 @@ fn refresh_behaviour(r: &mut Registry) {
             contrast: loaded.prefs.minimum_contrast as f32,
             selection: regina_app::settings_file::color_override(&dir, "selection")
                 .map(|(r, g, b)| regina_terminal::regina_frame::Rgb::new(r, g, b)),
+            echo_prediction: loaded.prefs.echo_prediction,
+            prediction_mode: regina_app::settings_file::prediction_mode(&dir)
+                .and_then(|m| regina_terminal::PredictionMode::parse(&m))
+                .unwrap_or_default(),
         }
     } else {
         Behaviour::default()
@@ -245,6 +259,8 @@ fn refresh_behaviour(r: &mut Registry) {
 fn apply_behaviour(r: &mut Registry) {
     let mut settings = r.plain.clone();
     settings.theme.minimum_contrast = r.behaviour.contrast;
+    settings.echo_prediction = r.behaviour.echo_prediction;
+    settings.prediction_mode = r.behaviour.prediction_mode;
     if let Some(selection) = r.behaviour.selection {
         settings.theme.selection = selection;
     }

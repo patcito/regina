@@ -245,6 +245,17 @@ pub fn color_override(dir: &Path, name: &str) -> Option<(u8, u8, u8)> {
     Some((part(0)?, part(2)?, part(4)?))
 }
 
+/// `prediction_mode` of settings.json: how aggressively typing is predicted (`off`, `conservative`,
+/// `agents`, `everywhere`; docs/instant-typing.md). Read on its own, so the settings screens' save
+/// (which writes the fields of [`Prefs`]) leaves it as the person wrote it. `None`: absent or not
+/// one of those words (the default, `agents`).
+pub fn prediction_mode(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path(dir)).ok()?;
+    let object = serde_json::from_str::<Value>(&text).ok()?;
+    let mode = object.get("prediction_mode")?.as_str()?;
+    matches!(mode, "off" | "conservative" | "agents" | "everywhere").then(|| mode.to_string())
+}
+
 /// Writes `prefs` into settings.json in `dir`, changing only what differs from
 /// what the file already means, and leaving every other key as it was. Returns
 /// whether it wrote. A file that exists but is not a JSON object is never
@@ -611,6 +622,18 @@ mod tests {
         fn json(&self) -> Value {
             serde_json::from_str(&self.text()).unwrap()
         }
+    }
+
+    #[test]
+    fn the_prediction_mode_is_read_on_its_own_and_kept_by_a_save() {
+        let d = TempDir::new("prediction-mode");
+        assert_eq!(prediction_mode(&d.0), None, "no file: the default");
+        d.write(r#"{"prediction_mode": "everywhere", "font_size": 15}"#);
+        assert_eq!(prediction_mode(&d.0).as_deref(), Some("everywhere"));
+        save(&d.0, &Prefs { font_size: 16.0, ..load(&d.0).prefs }).unwrap();
+        assert_eq!(d.json()["prediction_mode"], "everywhere", "the screens' save leaves it as written");
+        d.write(r#"{"prediction_mode": "fast"}"#);
+        assert_eq!(prediction_mode(&d.0), None, "an unknown word is the default");
     }
 
     impl Drop for TempDir {
