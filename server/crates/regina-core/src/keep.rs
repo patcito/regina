@@ -34,9 +34,12 @@ fn replacement(core: &Core, t: &Term) -> (Vec<String>, String) {
             let h = crate::paths::home();
             if h.is_dir() { h.to_string_lossy().into_owned() } else { "/".into() }
         });
-    let lost_argv = st.resume_cmd.as_ref().map(|r| r.0.clone()).or_else(|| st.rec.last_foreground_argv.clone()).unwrap_or_default();
+    // Kept in terminals.json, so a record from before a core restart or a
+    // reboot still counts.
+    let saved = st.rec.resume.as_ref().and_then(crate::resume::Saved::command);
+    let lost_argv = saved.as_ref().map(|r| r.0.clone()).or_else(|| st.rec.last_foreground_argv.clone()).unwrap_or_default();
     let rule = core.config.resume_rules.iter().find(|r| rule_matches(r, &lost_argv, &cwd));
-    let resumed = match (rule, &st.resume_cmd) {
+    let resumed = match (rule, &saved) {
         (Some(r), _) if r.allow == Some(false) => None,
         (Some(r), _) if r.command.is_some() => Some((r.command.clone().unwrap(), cwd.clone())),
         (Some(r), Some(cmd)) if r.allow != Some(false) => Some((cmd.0.clone(), if cmd.1.is_empty() { cwd.clone() } else { cmd.1.clone() })),
@@ -44,7 +47,9 @@ fn replacement(core: &Core, t: &Term) -> (Vec<String>, String) {
         _ => None,
     };
     drop(st);
-    let Some((argv, rcwd)) = resumed else { return (shell, cwd) };
+    // A folder gone since (a reboot clears /tmp): a shell, not a start that
+    // fails on every step of the ladder.
+    let Some((argv, rcwd)) = resumed.filter(|(_, c)| Path::new(c).is_dir()) else { return (shell, cwd) };
     // Run it through `__resume`, which ends in the shell.
     let file = core.paths.state.join(format!("resume-{}-{}.json", t.addr, crate::store::random_hex(16)));
     let body = serde_json::to_vec(&json!({"argv": argv, "cwd": rcwd, "shell": shell})).unwrap();
@@ -109,7 +114,9 @@ pub async fn replace_now(core: &Arc<Core>, t: &Arc<Term>) {
                 st.rec.signal = None;
                 st.lost = false;
                 st.replaced_at = Some(Instant::now());
-                st.resume_cmd = None;
+                if let Some(r) = st.rec.resume.as_mut() {
+                    r.clear_command();
+                }
             }
             t.emit("restarted", t.api());
             t.bump();

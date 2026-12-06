@@ -178,7 +178,9 @@ pub async fn spawn_program(core: &Arc<Core>, t: &Arc<Term>, l: Launch) -> Result
         let mut st = t.lock();
         st.rec.scope = Some(scope);
         st.rec.identity = identity;
-        st.resume_token = Some(token.clone());
+        // Kept with the record: after a core restart the program still has
+        // this token and may report again.
+        st.rec.resume.get_or_insert_default().set_token(token.clone());
         st.holder = Some(holder.clone());
         st.rec.holder = Some(holder.instance.clone());
         st.flags = None;

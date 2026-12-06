@@ -938,10 +938,11 @@ reason. A replacement shell starts after 1.5, 3, 6, 12, 30, then 60 s forever;
 a replacement that ran ≥ 10 s resets the ladder to 1.5 s. Replacement: the
 configured shell, unless `resume_rules` (first match on `program`, `path`,
 `cwd_prefix`, `args_contains`) deny it, give a `command`, or allow an
-authenticated OSC 7577 record (T8). Its cwd: the last observed folder, else
-the start folder, else home, else `/`. `restarted` is emitted with the whole
-record. An exit with a code and an explicit kill are final. Server stop parks
-kept terminals; the next start gives them fresh shells
+authenticated OSC 7577 record (T8, kept on disk, so also after a reboot).
+Its cwd: the last observed folder, else the start folder, else home, else
+`/`. `restarted` is emitted with the whole record. An exit with a code and
+an explicit kill are final. Server stop parks kept terminals; the next start
+gives them fresh shells (or their recorded OSC 7577 command)
 [T: s5_stop_ends_programs_but_parks_kept_terminals]. `restore_screen=true`
 replays the old screen above the new shell with a dim separator line. MUST.
 
@@ -1007,6 +1008,11 @@ program gets two answers). Answers:
   `time=` within ±60 s, owner process alive, same user, descendant of the root)
   name the command to resume a kept terminal (`argv` base64 list, `cwd`).
   Never shown in any reply; passes through to viewers unchanged.
+  The newest record and the token are saved with the terminal (S3): they
+  survive a core restart and a reboot, and a record is used once (the
+  resumed program reports again). A record whose reporting process is gone
+  while the terminal still prints output 2 s later is forgotten; a record
+  whose folder is gone at resume time gives a shell [T: s9, s10, s11].
   `scripts/agent-resume` (Claude Code / Codex hooks) emits them. MUST [Q-5].
   The MAC stays SHA-256 over body and token (not HMAC): it is the Program
   Resume Protocol other terminals and the shell hook speak, a token-suffixed
@@ -1425,8 +1431,12 @@ id>": record}, "drafts"?: {...}, "replies"?: {...}}`. Record fields (see
 `notify`, `die_with_parent`, `rm`, `news`, `seen`, `noted`, `seen_ms`,
 `template`, and (omitted when empty) `last_cwd`, `last_foreground_argv`,
 `restart_env`, `records`, `first_task_turn`, `told_parent`, `printed`,
-`full_screen`, `win32_input`, `scope` (sweep token), `resume` (OSC 7577 state:
-`{token, user, root, words, launch, rearmed}`), `first_message`, `holder`
+`full_screen`, `win32_input`, `scope` (sweep token), `resume` (OSC 7577 state
+`{token, argv?, cwd?, pid?}`: the token the running program was given and its
+last verified record, kept so a core restart and a reboot both still resume
+it; never in an API reply. The legacy server wrote
+`{token, user, root, words, launch, rearmed}`: its latest outermost
+`words[].record` is read as the record), `first_message`, `holder`
 (holder instance), `submit`, `stop`, `paste_gap_ms`, `foreground`, `afar`
 (machine ids), `login`. `drafts`/`replies` are only written for a planned
 handover. Saved within 2 s of a change; acknowledged API mutations wait for

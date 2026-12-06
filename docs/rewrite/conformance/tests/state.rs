@@ -240,3 +240,163 @@ async fn capture_state(dir: &std::path::Path) {
         }
     }
 }
+
+/// What the agent-resume hook does, as shell the terminal's own shell
+/// sources (so `$$` is the terminal's root, alive while the core checks it):
+/// an OSC 7577 record naming `sh -c 'echo resumed-<tag> >> <log>'` in the
+/// folder `$F` (tag `$T`), authenticated with the terminal's token.
+const REPORT_SH: &str = r#"b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+rcmd="echo resumed-$T >> $PWD/resumed.log"
+body="pid=$$:time=$(date +%s):argv=$(b64 sh),$(b64 -c),$(b64 "$rcmd"):cwd=$(b64 "$F")"
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | sha256sum | cut -c1-64)
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+echo reported-$T
+"#;
+
+fn saved_resume(s: &Server, name: &str) -> Value {
+    let reg = read_json(&s.state_dir().join("terminals.json"));
+    reg["terminals"].as_object().unwrap().values().find(|t| t["name"] == name).map(|t| t["resume"].clone()).unwrap_or(Value::Null)
+}
+
+fn report(s: &Server, name: &str, folder: &str, tag: &str) {
+    s.cli_json(&["send", name, &format!("F={folder} T={tag}; . ./report.sh")]);
+    eventually(15, "the record on disk", || {
+        let argv = saved_resume(s, name)["argv"].clone();
+        argv.to_string().contains(&format!("resumed-{tag}")).then_some(())
+    });
+}
+
+/// Everything a reboot ends: the core, its holders and their programs, all
+/// at once and without a word (SIGKILL), only processes this test started.
+fn power_cut(s: &Server, pids: &[i64]) {
+    for &p in pids {
+        unsafe { libc::kill(p as i32, libc::SIGKILL) };
+    }
+    for &p in pids {
+        eventually(10, "a killed process to go", || (!alive(p as i32)).then_some(()));
+    }
+    let _ = std::fs::remove_file(s.socket());
+}
+
+async fn status_pids(s: &Server, name: &str) -> Vec<i64> {
+    let st = s.cli_json(&["server", "status"]);
+    let mut pids: Vec<i64> = st["holders"].as_array().into_iter().flatten().filter_map(|h| h["pid"].as_i64()).collect();
+    pids.extend(st["pid"].as_i64());
+    let mut p = Plain::unix(&s.socket()).await;
+    pids.extend(p.call("terminal.get", json!({"terminal": name})).await["pid"].as_i64());
+    pids
+}
+
+/// T5/T8 across a core restart and a reboot: the OSC 7577 record and the
+/// token live in `terminals.json`, so a program still running after a planned
+/// restart can report again, and after a reboot the kept terminal starts the
+/// recorded command, not a plain shell.
+#[tokio::test(flavor = "multi_thread")]
+async fn s9_a_resume_record_survives_a_restart_and_a_reboot() {
+    let s = Server::new();
+    s.start();
+    std::fs::write(s.work().join("report.sh"), REPORT_SH).unwrap();
+    let work = s.work().to_string_lossy().into_owned();
+    s.cli_json(&["run", "--bg", "--keep", "--name", "agent", "--", "sh"]);
+    report(&s, "agent", &work, "one");
+    let token = saved_resume(&s, "agent")["token"].clone();
+    assert!(token.as_str().is_some_and(|t| t.len() == 32), "the token is kept with the record");
+    let mut p = Plain::unix(&s.socket()).await;
+    let g = p.call("terminal.get", json!({"terminal": "agent"})).await;
+    assert!(g.get("resume").is_none() && !g.to_string().contains(token.as_str().unwrap()), "never in a reply: {g}");
+    drop(p);
+
+    // A planned restart: the program keeps running, with the same token.
+    let out = s.cli(&["server", "restart"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    s.remember(&serde_json::from_slice(&out.stdout).unwrap());
+    assert_eq!(saved_resume(&s, "agent")["argv"][2], format!("echo resumed-one >> {work}/resumed.log"), "kept across the restart");
+    report(&s, "agent", &work, "two");
+    assert_eq!(saved_resume(&s, "agent")["token"], token, "the running program's token still counts");
+
+    // A reboot: nothing survives but the disk.
+    let pids = status_pids(&s, "agent").await;
+    power_cut(&s, &pids);
+    s.start();
+    let log = s.work().join("resumed.log");
+    let text = eventually(20, "the recorded command to run", || std::fs::read_to_string(&log).ok().filter(|t| t.contains("resumed-")));
+    assert_eq!(text.trim(), "resumed-two", "the latest record ran, once");
+    let mut p = Plain::unix(&s.socket()).await;
+    let g = p.call("terminal.get", json!({"terminal": "agent"})).await;
+    assert_eq!(g["state"], "live");
+    assert_eq!(g["keep"], true);
+    assert!(g["pid"].is_number(), "{g}");
+    eventually(10, "the used record to go", || saved_resume(&s, "agent")["argv"].is_null().then_some(()));
+    let fresh = saved_resume(&s, "agent")["token"].clone();
+    assert!(fresh.is_string() && fresh != token, "the new program has its own token");
+}
+
+/// A recorded folder that is gone after the reboot: a shell there instead,
+/// never a start that fails forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn s10_a_resume_into_a_folder_gone_since_is_a_shell() {
+    let s = Server::new();
+    s.start();
+    std::fs::write(s.work().join("report.sh"), REPORT_SH).unwrap();
+    let gone = s.work().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    s.cli_json(&["run", "--bg", "--keep", "--name", "agent", "--", "sh"]);
+    report(&s, "agent", &gone.to_string_lossy(), "gone");
+    let pids = status_pids(&s, "agent").await;
+    power_cut(&s, &pids);
+    std::fs::remove_dir(&gone).unwrap();
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    let mut g = p.call("terminal.get", json!({"terminal": "agent"})).await;
+    for _ in 0..200 {
+        if g["pid"].is_number() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        g = p.call("terminal.get", json!({"terminal": "agent"})).await;
+    }
+    assert!(g["pid"].is_number(), "a new shell: {g}");
+    assert_eq!(g["state"], "live");
+    s.cli_json(&["send", "agent", "echo shell-$((20+1))"]);
+    eventually(15, "the shell to answer", || String::from_utf8_lossy(&s.cli(&["read", "agent"]).stdout).contains("shell-21").then_some(()));
+    assert!(!s.work().join("resumed.log").exists(), "the recorded command did not run");
+}
+
+/// An agent that exited while its terminal went on leaves nothing to resume:
+/// its record is forgotten (after a short grace) and a later reboot gives
+/// the terminal a shell, not the agent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn s11_an_agent_that_exited_is_not_resumed() {
+    let s = Server::new();
+    s.start();
+    std::fs::write(s.work().join("report.sh"), REPORT_SH).unwrap();
+    let work = s.work().to_string_lossy().into_owned();
+    s.cli_json(&["run", "--bg", "--keep", "--name", "agent", "--", "sh"]);
+    // The reporter is a child that lives two seconds, as an agent would.
+    s.cli_json(&["send", "agent", &format!("sh -c 'F={work} T=quit; . ./report.sh; sleep 2'")]);
+    eventually(15, "the record on disk", || saved_resume(&s, "agent")["argv"].to_string().contains("resumed-quit").then_some(()));
+    let mut n = 0;
+    eventually(30, "the record of the exited agent to go", || {
+        n += 1;
+        if n % 10 == 0 {
+            s.cli_json(&["send", "agent", "echo still-here"]);
+        }
+        saved_resume(&s, "agent")["argv"].is_null().then_some(())
+    });
+    let pids = status_pids(&s, "agent").await;
+    power_cut(&s, &pids);
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    let mut g = p.call("terminal.get", json!({"terminal": "agent"})).await;
+    for _ in 0..200 {
+        if g["pid"].is_number() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        g = p.call("terminal.get", json!({"terminal": "agent"})).await;
+    }
+    assert!(g["pid"].is_number(), "a new shell: {g}");
+    s.cli_json(&["send", "agent", "echo shell-$((30+1))"]);
+    eventually(15, "the shell to answer", || String::from_utf8_lossy(&s.cli(&["read", "agent"]).stdout).contains("shell-31").then_some(()));
+    assert!(!s.work().join("resumed.log").exists(), "the exited agent did not come back");
+}

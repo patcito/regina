@@ -95,10 +95,10 @@ pub struct TermState {
     pub ever_viewed: bool,
     /// The size a terminal had before any viewer.
     pub base_size: (u16, u16),
-    /// The OSC 7577 token programs were given.
-    pub resume_token: Option<String>,
-    /// A verified resume record (argv, cwd) from the program.
-    pub resume_cmd: Option<(Vec<String>, String)>,
+    /// When the process behind the saved resume record was first seen gone,
+    /// and when it was last looked for (`resume::owner_gone`).
+    pub resume_gone: Option<Instant>,
+    pub resume_looked: Option<Instant>,
     /// Kept terminals: when the replacement started (resets the ladder).
     pub replaced_at: Option<Instant>,
     pub ladder: usize,
@@ -143,8 +143,8 @@ impl Term {
                 strip: Strip::default(),
                 ever_viewed: false,
                 base_size: size,
-                resume_token: None,
-                resume_cmd: None,
+                resume_gone: None,
+                resume_looked: None,
                 replaced_at: None,
                 ladder: 0,
                 lost: false,
@@ -217,6 +217,7 @@ impl Term {
         let signals = self.core().is_none_or(|c| c.config.agent_signals);
         // When a gate held an event back: send the newest after this long.
         let mut later: Option<Duration> = None;
+        let mut resumed = false;
         {
             let mut st = self.lock();
             let st = &mut *st;
@@ -294,12 +295,35 @@ impl Term {
                 st.rec.win32_input = s.win32();
             }
             for body in fed.resume {
-                if let Some(cmd) = crate::resume::verify(&body, st.resume_token.as_deref(), st.rec.pid) {
-                    st.resume_cmd = Some(cmd);
+                let token = st.rec.resume.as_ref().and_then(|r| r.token.as_deref());
+                if let Some((argv, cwd, pid)) = crate::resume::verify(&body, token, st.rec.pid) {
+                    let saved = st.rec.resume.get_or_insert_default();
+                    let before = saved.clone();
+                    saved.set_command(argv, cwd, pid);
+                    st.resume_gone = None;
+                    // Saved with the registry: a reboot must still find it.
+                    resumed |= *saved != before;
+                }
+            }
+            // The agent that reported it exited and the terminal goes on (its
+            // shell printed a prompt): nothing to resume any more. Looked at
+            // on output, at most once a second.
+            if let (Some(owner), Some(root)) = (st.rec.resume.as_ref().filter(|r| r.argv.is_some()).and_then(|r| r.pid), st.rec.pid)
+                && st.resume_looked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            {
+                let now = Instant::now();
+                st.resume_looked = Some(now);
+                let alive = i32::try_from(owner).is_ok_and(|o| crate::resume::owned_descendant(o, root));
+                if crate::resume::owner_gone(&mut st.resume_gone, alive, now) {
+                    if let Some(r) = st.rec.resume.as_mut() {
+                        r.clear_command();
+                    }
+                    st.resume_gone = None;
+                    resumed = true;
                 }
             }
         }
-        let persist = !events.is_empty() || later.is_some();
+        let persist = !events.is_empty() || later.is_some() || resumed;
         for (ty, d) in events {
             self.emit(ty, d);
         }
