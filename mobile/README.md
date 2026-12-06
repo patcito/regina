@@ -1308,7 +1308,7 @@ unreliable).
 
 ```sh
 scripts/mobile/fetch-exact                      # SDK at the pin, plus the patch
-rustup target add --toolchain 1.99.1 aarch64-apple-darwin x86_64-apple-darwin   # not under safewrap
+rustup target add --toolchain 1.100.1 aarch64-apple-darwin x86_64-apple-darwin  # the SDK's rust-toolchain.toml; not under safewrap
 scripts/mobile/package-macos                    # Apple silicon -> ~/apk-outbox/regina-exact-macos-<sha8>.tar.gz
 scripts/mobile/package-macos --arch x86_64      # Intel Macs     -> regina-exact-macos-x86_64-<sha8>.tar.gz
 ```

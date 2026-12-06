@@ -1,1 +1,1 @@
-098328b1d0bb778a005eff2f6bf88e6a6c7aff17 expo/exact 2026-11-29 "Android: retire idle HTTP keep-alive pools on resume/network switch"
+6ccf4752c139e2206053f09235e562a8748d6a10 expo/exact 2026-12-06 "Cause input evidence carries kinds and expires timed inputs after five seconds"

@@ -10,7 +10,7 @@ keyboard, and typed the character into the program instead. Alt+character types
 nothing on Linux (macOS's Option does, so this is Linux only).
 
 diff --git a/host/painted/src/surface_controls.rs b/host/painted/src/surface_controls.rs
-index 1e8a18b9..e5831c5b 100644
+index 191e50624..8692e7bd4 100644
 --- a/host/painted/src/surface_controls.rs
 +++ b/host/painted/src/surface_controls.rs
 @@ -422,7 +422,10 @@ impl<D: DataSource> Presenter<D> {

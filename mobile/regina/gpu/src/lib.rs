@@ -1105,7 +1105,13 @@ fn terminal() -> Box<dyn Surface> {
 }
 
 /// The module's surfaces.
-pub static REGISTRY: Registry = Registry { surfaces: &[("terminal", 4, terminal)], shaders: &[] };
+/// The terminal surface's arity: every argument `Terminal::arguments` declares. Exact
+/// checks it against that list on each bind (expo/exact f5da9e75b): a mismatch fails the
+/// bind, the surface never renders, the canvas never reports its size and the terminal
+/// never attaches (it stayed blank on Android).
+const TERMINAL_ARITY: usize = 13;
+
+pub static REGISTRY: Registry = Registry { surfaces: &[("terminal", TERMINAL_ARITY, terminal)], shaders: &[] };
 
 exact_gpu::module!(REGISTRY);
 
@@ -1408,6 +1414,15 @@ mod tests {
         f.scroll.offset = 900;
         bind_frame(&mut t, &f);
         assert_eq!(t.scrolled_at, 10_000.0, "a scroll shows the indicator");
+    }
+
+    #[test]
+    fn the_registered_arity_is_every_declared_argument() {
+        // Exact refuses a bind whose registered arity differs from `arguments()`.
+        let (name, arity, make) = REGISTRY.surfaces[0];
+        assert_eq!(name, "terminal");
+        assert_eq!(arity, Terminal::default().arguments().len());
+        assert_eq!(arity, make().arguments().len());
     }
 
     #[test]

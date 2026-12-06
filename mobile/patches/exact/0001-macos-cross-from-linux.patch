@@ -13,10 +13,10 @@ Linux only (a Mac runs the unpatched paths):
   - host/apple/iconutil.mjs   builds the .icns from the iconset's PNGs
 
 diff --git a/host/apple/build.mjs b/host/apple/build.mjs
-index f5bf3f5b..0a2c18a9 100644
+index 7c168e8a0..e7160e61b 100644
 --- a/host/apple/build.mjs
 +++ b/host/apple/build.mjs
-@@ -138,7 +138,7 @@ export { compiledTargets, deploymentTargets };
+@@ -139,7 +139,7 @@ export { compiledTargets, deploymentTargets };
  /** The Swift triple for an app's iOS build, at its `minimumOS` or at `os`. */
  export const iosTripleFor = (app, device, tv = false, os = deploymentTargets(app).ios) =>
    tv ? `arm64-apple-tvos${os}${device ? '' : '-simulator'}` : device ? `arm64-apple-ios${os}` : `${iosTriple.split('-')[0]}-apple-ios${os}-simulator`;
@@ -27,7 +27,7 @@ index f5bf3f5b..0a2c18a9 100644
  /** App-owned Apple paths, shared by builder and launchers. @ref LLP 1036.000 §2 */
 diff --git a/host/apple/iconutil.mjs b/host/apple/iconutil.mjs
 new file mode 100644
-index 00000000..ce30393f
+index 000000000..ce30393f9
 --- /dev/null
 +++ b/host/apple/iconutil.mjs
 @@ -0,0 +1,29 @@
@@ -61,10 +61,10 @@ index 00000000..ce30393f
 +  writeFileSync(out, icns(set));
 +}
 diff --git a/host/apple/toolchain.mjs b/host/apple/toolchain.mjs
-index b52dd2b9..3c713248 100644
+index 631b9f19a..d7bd7ae74 100644
 --- a/host/apple/toolchain.mjs
 +++ b/host/apple/toolchain.mjs
-@@ -205,6 +205,8 @@ export function appleCommand(command, args, { macDevelopmentSign, ...options } =
+@@ -227,6 +227,8 @@ export function appleCommand(command, args, { macDevelopmentSign, ...options } =
      if (basename(source) !== 'Payload') throw new Error('host/apple: portable IPA archives require a Payload directory');
      return ['zip', ['-q', '-r', '-y', output, 'Payload'], { ...options, cwd: dirname(source) }];
    }
@@ -73,7 +73,7 @@ index b52dd2b9..3c713248 100644
    if (command === 'codesign' && args.includes('--sign')) return [...portableSigning(args, env), options];
    if (command === 'plutil') return [...plistCommand(args), options];
    if (command === 'swift' && args[0] === 'build') {
-@@ -253,6 +255,7 @@ export function appleCommand(command, args, { macDevelopmentSign, ...options } =
+@@ -275,6 +277,7 @@ export function appleCommand(command, args, { macDevelopmentSign, ...options } =
    }
    if (command === 'actool') return [process.execPath, [fileURLToPath(new URL('./car.mjs', import.meta.url)), ...args], options];
    if (command === 'assetutil' && args[0] === '--info' && args.length === 2) return [process.execPath, [fileURLToPath(new URL('./car.mjs', import.meta.url)), ...args], options];
@@ -82,10 +82,10 @@ index b52dd2b9..3c713248 100644
    const llvm = { dsymutil: 'dsymutil', lipo: 'llvm-lipo', otool: 'llvm-otool', nm: 'llvm-nm', size: 'llvm-size', strip: 'llvm-strip', install_name_tool: 'llvm-install-name-tool' };
    if (Object.hasOwn(llvm, command)) command = appleLLVMTool(llvm[command], env);
 diff --git a/scripts/app.mjs b/scripts/app.mjs
-index 5ec39b70..decccf09 100644
+index af5f7600f..a4192c2b5 100644
 --- a/scripts/app.mjs
 +++ b/scripts/app.mjs
-@@ -904,6 +904,8 @@ export const windowsFile = (app, path) => basename(path) === `${app.crate('windo
+@@ -868,6 +868,8 @@ export const windowsFile = (app, path) => basename(path) === `${app.crate('windo
  export function bakeTarget(platform) {
    if (platform === 'web') return 'wasm32-unknown-unknown';
    if (platform === 'ios') return 'aarch64-apple-ios';

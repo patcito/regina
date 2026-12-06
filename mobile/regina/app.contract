@@ -3558,7 +3558,9 @@ component Regina
                 button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher"
                   image "symbol:layers"
         if e.name == "terminal"
-          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg drop=termDropped testId="route-terminal"
+          // Its header and key bar pad by the safe area themselves, so the host does not clear those
+          // edges as well (that doubled them on Android); overview and switcher below are the same.
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg drop=termDropped testId="route-terminal"
             // The desktop has no header: its tab strip is the top of the terminal (Pat's reference), and says where
             // the terminal is in its tabs' titles and the hover card (space, machine and host).
             if desktop
@@ -3788,7 +3790,7 @@ component Regina
                     text t.program font-size=11.5 color=ui.muted line-clamp=1
                 text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font-size=11.5 color=ui.faint line-clamp=1 testId="terminal-workspace"
         if e.name == "overview"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=back aria-label="Close Overview" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="overview-close"
                 image "symbol:close" color=ui.fg
@@ -3813,7 +3815,7 @@ component Regina
                             else if t.settled
                               text "Settled" font="-exact-caption2" color=ui.muted flex-shrink=0 testId=`ov-settled-${t.key}`
         if e.name == "switcher"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-switcher"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-switcher"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="switcher-close"
                 image "symbol:close" color=ui.fg

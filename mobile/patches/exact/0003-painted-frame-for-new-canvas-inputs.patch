@@ -10,10 +10,10 @@ other redraw (the next keystroke, a timer). Android draws canvases from its
 own per-canvas `frame_dirty` and is not affected.
 
 diff --git a/host/painted/src/presenter.rs b/host/painted/src/presenter.rs
-index 6e40cdf6..eb7da3d7 100644
+index 183d825b6..7fb94908e 100644
 --- a/host/painted/src/presenter.rs
 +++ b/host/painted/src/presenter.rs
-@@ -900,6 +900,9 @@ impl<D: DataSource> Presenter<D> {
+@@ -918,6 +918,9 @@ impl<D: DataSource> Presenter<D> {
              || self.host.holds_uncarried()
              || self.host.press_picture_owed()
              || self.host.runner().canvas_owed(&|_| true)
@@ -24,10 +24,10 @@ index 6e40cdf6..eb7da3d7 100644
  
      /// Where the pointer is drawn (`None` draws none).
 diff --git a/runner/src/runner.rs b/runner/src/runner.rs
-index 1b00d138..ab3ea709 100644
+index 03fa5b516..c9775b75c 100644
 --- a/runner/src/runner.rs
 +++ b/runner/src/runner.rs
-@@ -1404,6 +1404,13 @@ impl<D: DataSource> Runner<D> {
+@@ -1377,6 +1377,13 @@ impl<D: DataSource> Runner<D> {
          std::mem::take(&mut self.surfaces)
      }
  
@@ -42,12 +42,12 @@ index 1b00d138..ab3ea709 100644
      /// own scroll to a fragment once its route's content has arrived.
      pub fn take_commands(&mut self) -> Vec<Command> {
 diff --git a/runner/src/runner/theme_tests.rs b/runner/src/runner/theme_tests.rs
-index 833cad8e..f308a1da 100644
+index e757f37c2..2e8f475c7 100644
 --- a/runner/src/runner/theme_tests.rs
 +++ b/runner/src/runner/theme_tests.rs
-@@ -573,3 +573,23 @@ fn an_unresolved_surface_retries_at_the_same_place() {
-     runner.refresh_surface_colors();
-     assert!(runner.take_surface_updates().is_empty());
+@@ -729,3 +729,23 @@ theme
+         exact_kernel::ColorValue::parse_light_dark("light-dark(#444444, #cccccc)").unwrap()
+     );
  }
 +
 +/// A canvas's changed arguments are owed to the host until it takes them, so
