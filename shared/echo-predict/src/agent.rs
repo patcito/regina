@@ -680,8 +680,6 @@ impl Predictor {
             // The program left the alternate screen: it may be gone.
             self.agent_seen = false;
         }
-        // A hidden cursor with no caret drawn anywhere: the program is between frames of its own or
-        // its input has no focus. Nothing starts from such a screen.
         self.snap = Snap::take(ctx, cell_at);
         let Some(f) = self.fast.as_mut() else { return false };
         let showing = f.matched < f.ops.len();
