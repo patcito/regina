@@ -2447,19 +2447,43 @@ impl AppCore {
                 let here = tab_keys.iter().position(|k| *k == all[at].tabs[tab_at].key).unwrap_or(0);
                 v.tab_prev = around(&tab_keys, here, -1);
                 v.tab_next = around(&tab_keys, here, 1);
-                let live: Vec<usize> = (0..all.len()).filter(|i| !all[*i].tabs.is_empty()).collect();
-                let space_keys: Vec<String> = live.iter().map(|i| all[*i].tabs[0].key.clone()).collect();
-                if let Some(here) = live.iter().position(|i| *i == at) {
-                    v.space_prev = around(&space_keys, here, -1);
-                    v.space_next = around(&space_keys, here, 1);
-                }
                 let s = &all[at];
                 v.machine = s.machine.clone();
                 v.space = s.id.clone();
                 v.tabs = s.tabs.clone();
             }
+            (v.space_prev, v.space_next) = self.space_neighbours(&key.host, key_text);
         }
         v
+    }
+
+    /// Where Space Next and Previous go from `key_text` among its host's rows, as the sidebar lists them
+    /// (`""` when nowhere), wrapping round: a space is one stop (its first terminal named), and each terminal
+    /// of a folder group (one no space holds) a stop of its own, as a click on its row opens it. The app walks
+    /// every host's rows; this is its walk for a terminal the sidebar does not show (a search hides it).
+    fn space_neighbours(&self, host: &str, key_text: &str) -> (String, String) {
+        let home = self.home(&HomeQuery { host: host.to_string(), ..Default::default() });
+        let stops: Vec<Vec<String>> = home
+            .hosts
+            .iter()
+            .flat_map(|h| &h.workspaces)
+            .filter(|w| !w.rows.is_empty())
+            .flat_map(|w| {
+                if w.space.is_empty() {
+                    w.rows.iter().map(|r| vec![r.key.clone()]).collect::<Vec<_>>()
+                } else {
+                    vec![w.rows.iter().map(|r| r.key.clone()).collect()]
+                }
+            })
+            .collect();
+        let n = stops.len() as isize;
+        match stops.iter().position(|keys| keys.iter().any(|k| k == key_text)) {
+            Some(at) if n > 1 => {
+                let first = |by: isize| stops[(at as isize + by).rem_euclid(n) as usize][0].clone();
+                (first(-1), first(1))
+            }
+            _ => (String::new(), String::new()),
+        }
     }
 
     fn terminal_base(&self, key_text: &str) -> TerminalView {
@@ -3303,6 +3327,23 @@ mod tests {
     // The owner's screenshot: this computer's core links to a server the app is also connected to, so the server's
     // agent was listed twice, once under the server and once as a folder group of this computer. The demo has the
     // same: MacBook Air's core lists `studio/1`, a copy of Studio's terminal 1.
+    // The owner's screenshot: Next Space went from a host's last space straight to the next host and skipped the shell
+    // listed under the grey folder group. A folder group's terminal is a stop of its own, in the sidebar's order.
+    #[test]
+    fn space_next_and_prev_stop_at_a_folder_groups_terminal() {
+        let mut a = demo_app();
+        settle_machines(&mut a, 8_000.0);
+        // MacBook Air: the space marketing-site (terminals 1 and 2), then the folder group notes (its shell, 3).
+        let air = a.terminal("demoair~1");
+        assert_eq!((air.space_prev.as_str(), air.space_next.as_str()), ("demoair~3", "demoair~3"));
+        let shell = a.terminal("demoair~3");
+        assert_eq!((shell.space_prev.as_str(), shell.space_next.as_str()), ("demoair~1", "demoair~1"));
+        assert_eq!(a.terminal("demoair~2").space_next, "demoair~3", "from any terminal of the space");
+        // Studio has no folder group: its two spaces, round and round.
+        let studio = a.terminal("demostudio~5");
+        assert_eq!((studio.space_prev.as_str(), studio.space_next.as_str()), ("demostudio~1", "demostudio~1"));
+    }
+
     #[test]
     fn a_copy_of_a_connected_hosts_terminal_is_listed_once_under_that_host() {
         let mut a = demo_app();

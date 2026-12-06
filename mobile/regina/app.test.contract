@@ -1283,6 +1283,10 @@ test "Next Space and Previous Space go on to the next and the previous host, and
   clock data
   expect state termKey == "demoair~2"
   expect focused "terminal-input"
+  // MacBook Air's shell in the notes folder group (no space holds it) is a stop of its own.
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demoair~3"
   // On through staging-1's spaces in the sidebar's order (the tls-rotation worktree drawn under api), then round to
   // Studio's first space.
   type "terminal-input" key "Control+Shift+PageDown"
@@ -1338,10 +1342,99 @@ test "Next Space and Previous Space pass over a host with no spaces"
   expect tree has "host-empty-demostaging"
   type "terminal-input" key "Control+Shift+PageDown"
   clock settle
+  expect state termKey == "demoair~3"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
   expect state termKey == "demostudio~1"
   type "terminal-input" key "Control+Shift+PageUp"
   clock settle
+  expect state termKey == "demoair~3"
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
   expect state termKey == "demoair~1"
+
+// The owner's screenshot: from a host's last space Next Space jumped to the next host and missed the shell listed under
+// the grey folder group. The walk now stops at every row that opens a terminal, as a click on it does: space, space,
+// (next host) space, the folder group's shell, then the next host's spaces; and back the same way.
+test "Next Space and Previous Space stop at a folder group's terminal"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostudio~1"
+  expect tree has "row-demoair~3"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  expect state termKey == "demostudio~5"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~3"
+  expect focused "terminal-input"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostaging~1"
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~3"
+  type "terminal-input" key "Control+Shift+PageUp"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~1"
+  // A click on the folder group's row opens the same terminal the walk stops at, and the walk goes on from there.
+  tap "row-demoair~3"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demoair~3"
+  type "terminal-input" key "Control+Shift+PageDown"
+  clock settle
+  clock +1000
+  clock data
+  expect state termKey == "demostaging~1"
+
+// The owner's screenshot: this computer's core links to a server the app is also connected to, and the server's agent
+// was listed twice. MacBook Air's core lists a copy of Studio's agent (studio/1): it is listed once, under Studio, and
+// comes back under MacBook Air while Studio is disconnected.
+test "a terminal copied through a core's link is listed once, under its own host"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "row-demoair~3"
+  expect tree missing "row-demoair~studio/1"
+  expect tree missing "agent-demoair~studio/1"
+  expect tree has "space-demostudio~storefront"
+  tap "host-demostudio" contextmenu
+  clock settle
+  tap "hmenu-connect"
+  clock settle
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect tree has "row-demoair~studio/1"
 
 // A search that hides the open terminal's space: Next Space walks that host's spaces as the core lists them, and the
 // keyboard goes to the terminal it opens.
