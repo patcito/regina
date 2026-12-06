@@ -115,13 +115,14 @@ pub fn is_tailnet(ip: &IpAddr) -> bool {
 }
 
 /// This computer's Tailscale addresses: those in 100.64.0.0/10 on an
-/// interface named like Tailscale's (`tailscale0`), else on any interface
-/// (macOS names it `utunN`, Windows has no names here).
+/// interface named like Tailscale's (`tailscale0`), else on a tunnel that
+/// may be Tailscale's (macOS names it `utunN`, Windows has no names here).
+/// 100.64.0.0/10 is also carrier-grade NAT: an address in it on a physical
+/// interface (`eth0`, `wlan0`, `en0`) is the ISP's network, never picked.
 pub fn tailnet_addresses(net: &dyn Net) -> Vec<IpAddr> {
     let all: Vec<(String, IpAddr)> = net.interfaces().into_iter().filter(|(_, ip)| is_tailnet(ip)).collect();
     let named: Vec<IpAddr> = all.iter().filter(|(n, _)| n.to_ascii_lowercase().starts_with("tailscale")).map(|(_, ip)| *ip).collect();
-    let mut out = if named.is_empty() { all.into_iter().map(|(_, ip)| ip).collect() } else { named };
-    out.dedup();
+    let mut out = if named.is_empty() { all.into_iter().filter(|(n, _)| n.is_empty() || n.starts_with("utun")).map(|(_, ip)| ip).collect() } else { named };
     out.sort();
     out.dedup();
     out
@@ -146,7 +147,8 @@ impl Plan {
         if self.add.is_empty() {
             s.push_str(&format!("  - keep {} as it is (it already sets quic_listen and quic_auth_token)\n", self.path.display()));
         } else {
-            s.push_str(&format!("  - write to {} (mode 0600, every other line kept):\n", self.path.display()));
+            let private = if cfg!(windows) { "private to you in your user profile" } else { "mode 0600" };
+            s.push_str(&format!("  - write to {} ({private}, every other line kept):\n", self.path.display()));
             if let Some(l) = &self.add.quic_listen {
                 s.push_str(&format!("      quic_listen = \"{l}\"\n"));
             }
@@ -327,6 +329,9 @@ pub fn ensure(ctx: &mut Ctx, p: &Parsed) -> RpcResult<Outcome> {
             eprintln!("Nothing was changed.");
             return Err(no_listener(&path));
         }
+    } else if let Some(n) = plan.note.as_ref().filter(|_| !ctx.json) {
+        // No prompt showed it: a wildcard, public or loopback bind is said anyway.
+        eprintln!("Note: {n}");
     }
     if !plan.add.is_empty() {
         let text = match std::fs::read_to_string(&path) {
@@ -344,7 +349,13 @@ pub fn ensure(ctx: &mut Ctx, p: &Parsed) -> RpcResult<Outcome> {
         listener::write(&path, &edited).map_err(|e| refuse(format!("{}: {e}", path.display())))?;
     }
     ctx.config = Config::load(&path)?;
-    restart(ctx)?;
+    // config.toml is written by now: a failed restart says so, and running
+    // rgn pair --setup again only restarts (it adds nothing twice).
+    restart(ctx).map_err(|e| {
+        let h = format!("{} now sets the direct listener but the core did not restart: rgn server restart (or rgn pair --setup again) binds it", path.display());
+        let hint = if e.hint.is_empty() { h } else { format!("{}; {h}", e.hint) };
+        e.hint(hint)
+    })?;
     let paths = ctx.paths()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let st = loop {
@@ -449,6 +460,10 @@ mod tests {
     fn prefers_the_tailscale_interface_and_asks_between_several() {
         let n = net(vec![("eth0", "100.64.9.9"), ("tailscale0", "100.100.1.1")]);
         assert_eq!(tailnet_addresses(&n), vec!["100.100.1.1".parse::<IpAddr>().unwrap()], "a carrier-grade NAT address on eth0 is not Tailscale's");
+        // Carrier-grade NAT alone (no Tailscale running): nothing is picked.
+        assert!(tailnet_addresses(&net(vec![("eth0", "100.64.9.9"), ("wlan0", "100.70.0.3"), ("en0", "100.80.0.4")])).is_empty());
+        assert!(plan(&cfg(""), Path::new(PATH), None, &net(vec![("eth0", "100.64.9.9")]), None).unwrap_err().hint.contains("no Tailscale address"));
+        assert_eq!(tailnet_addresses(&net(vec![("", "100.90.0.5")])).len(), 1, "Windows: no names, the range alone");
         // utunN (macOS) and Windows (no names): the range alone.
         assert_eq!(tailnet_addresses(&net(vec![("utun4", "100.80.0.2"), ("en0", "10.0.0.2")])).len(), 1);
         let two = net(vec![("tailscale0", "100.100.1.1"), ("tailscale1", "100.100.1.2")]);

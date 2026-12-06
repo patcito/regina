@@ -842,15 +842,18 @@ busy loop.
   question says it writes config.toml, restarts the core and binds a UDP port.
   The setup never overwrites a value config.toml has: `quic_listen` is added
   when absent (`--listen IP[:port]`, else this computer's Tailscale address,
-  100.64.0.0/10, the `tailscale*` interface first, a choice asked when there
-  are several; port 4433 or the next free of 4433-4442; anything outside
+  100.64.0.0/10 on the `tailscale*` interface, else on a `utun*` tunnel or a
+  nameless Windows adapter, never on another interface since that range is
+  also carrier-grade NAT; a choice asked when there are several; port 4433 or the next free of 4433-4442; anything outside
   100.64.0.0/10 must be named with `--listen`, an IP literal), and
   `quic_auth_token` (32 bytes from the OS CSPRNG, hex) when absent; an
   existing token under 16 characters or a `quic_listen` that is not an
   IP:port is an error to fix by hand. The keys go in before the first table
   (every other line and comment kept, the result checked to parse to the same
-  settings plus the new keys), the file is replaced atomically, mode 0600,
-  its folder created 0700. Then the core restarts (`server.restart`, programs
+  settings plus the new keys), the file is replaced atomically (a 0600
+  temporary file, fsynced, renamed, the folder fsynced; removed when the
+  write fails), mode 0600, its folder created 0700 (on Windows it keeps the
+  permissions of the user profile it is in). Then the core restarts (`server.restart`, programs
   keep running), `rgn pair` waits up to 15 s for the listener and prints as
   usual. A config.toml that is a symlink (or in a symlinked folder), carries a
   `managed by` / `do not edit` comment, is read-only, another user's, or in a

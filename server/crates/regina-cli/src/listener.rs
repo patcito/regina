@@ -294,12 +294,21 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         regina_core::paths::mkdir_private(dir)?;
     }
+    // The temporary file is created 0600 before anything is written to it.
     regina_core::store::write_atomic(path, text.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        // The rename itself survives a crash.
+        if let Some(dir) = path.parent()
+            && let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+        {
+            let _ = d.sync_all();
+        }
     }
+    // Windows has no mode: the file keeps the permissions of its folder in
+    // the user's profile (%APPDATA%), which only that user can read.
     Ok(())
 }
 
