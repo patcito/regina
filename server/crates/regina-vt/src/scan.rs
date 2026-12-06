@@ -315,6 +315,28 @@ mod tests {
         let mut s = Scanner::default();
         assert_eq!(s.feed(bytes, &mut Seen::default()), [Piece::Plain(bytes.to_vec())]);
         assert!(s.agent.is_empty());
+        // `[` or `]` after an intermediate is a final byte: it neither opens a CSI
+        // (`ESC SP [$p` would read as a DECRQM query) nor a string that would
+        // swallow the query after it.
+        let cases: [(&[u8], &[Piece]); 2] = [
+            (b"\x1b [$p", &[Piece::Plain(b"\x1b [$p".to_vec())]),
+            (b"\x1b ]\x1b[5n", &[Piece::Plain(b"\x1b ]".to_vec()), Piece::Query(b"\x1b[5n".to_vec())]),
+        ];
+        for (bytes, want) in cases {
+            for split in 0..=bytes.len() {
+                let mut s = Scanner::default();
+                let mut seen = Seen::default();
+                // Plain bytes from separate reads are separate pieces; join them.
+                let mut pieces = Vec::new();
+                for piece in s.feed(&bytes[..split], &mut seen).into_iter().chain(s.feed(&bytes[split..], &mut seen)) {
+                    match (pieces.last_mut(), piece) {
+                        (Some(Piece::Plain(p)), Piece::Plain(q)) => p.extend_from_slice(&q),
+                        (_, piece) => pieces.push(piece),
+                    }
+                }
+                assert_eq!(pieces, want, "split at {split}");
+            }
+        }
     }
 
     fn run(chunks: &[&[u8]]) -> (Vec<Piece>, Seen, Vec<Vec<u8>>) {

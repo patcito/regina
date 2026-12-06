@@ -1,5 +1,5 @@
 3ff224d4f4ae01b8bed5ee79721820547a38d4042959e1c567933c794652602f  server/crates/regina-core/src/direct/gate.rs
-fa24e559cc2aeb5f631a163936c497ba27a8b50c1d92fd0bf1da68e90b45bdfa  server/crates/regina-vt/src/scan.rs
+631d3518f4885525e4923795ec29e1dda01ee50aa761a976546aa72338549ab7  server/crates/regina-vt/src/scan.rs
 c05d9a37586f6f2c8864b9b3dc72cd7a3bc24fed5fcedaa962f9d18b22b8991b  server/crates/regina-proto/src/frame.rs
 56a27494b764418444a1ea799a595c9b55bf39e2501ccc3d8ce51a935104c01f  server/crates/regina-proto/src/ids.rs
 ba7e792b653ecd9052a705bd51549a32460cedfcf1f3d245ceecd42b5e9f84fb  shared/regina-wire/src/frame.rs
