@@ -1104,6 +1104,11 @@ component Regina
   derive activeTabKey = match first(term.tabs.filter(t => t.active)) { case some(t) => t.key, case none => "" }
   derive hostSections = match first(home.hosts.filter(h => h.active)) { case some(h) => h.sections, case none => [] }
   derive spaceSections = hostSections.filter(s => s.space != "" and s.rows.length > 0)
+  // space.next and space.prev walk every space the sidebar lists, host after host in the sidebar's order and each
+  // host's spaces in theirs, and wrap round after the last. A host that is not online has no spaces to show and is
+  // passed over (the open terminal's own host is kept, so the walk knows where it stands); a space without a
+  // terminal has nothing to open.
+  derive spaceWalk = home.hosts.filter(h => h.stateKind == "online" or h.sections.filter(s => s.rows.map(r => r.key).includes(termKey)).length > 0).map(h => h.sections).flat().filter(s => s.space != "" and s.rows.length > 0)
   // The desktop sidebar: the column's width (the layout file's, as the old app's sidebar.width), and every agent terminal (Claude, Codex, Gemini) of every host for its Agents panel.
   derive sideSplit = `${sidePx}`
   derive agentRows = home.hosts.map(h => h.sections).flat().map(s => s.rows).flat().filter(r => r.agent)
@@ -1671,10 +1676,8 @@ component Regina
             showKey(t.key)
           case none
             toast = `No tab ${arg}`
-    else if name == "space.next" and term.spaceNext != ""
-      showSpaceOf(term.spaceNext)
-    else if name == "space.prev" and term.spacePrev != ""
-      showSpaceOf(term.spacePrev)
+    else if name == "space.next" or name == "space.prev"
+      spaceStep(name == "space.next")
     else if name == "space.select"
       let wasOpen = switcherOpen
       let list = home.hosts.map(h => h.sections).flat()
@@ -2224,7 +2227,18 @@ component Regina
   action rememberShownNow
     if termKey != "" and nth(recentTerms, 0) != termKey
       recentTerms = [termKey].concat(recentTerms.filter(k => k != termKey)).slice(0, 200)
-  // The terminal a space opens on, for a key of any of its terminals (space.next and space.prev name its first).
+  // space.next and space.prev: the neighbouring space in spaceWalk, on another host when the open one is the first or
+  // the last of its host's, opened on the tab it showed last. A terminal the sidebar does not list (a search hides
+  // it) walks its own host's spaces, as the core lists them.
+  action spaceStep(forward: bool)
+    let n = spaceWalk.length
+    let i = spaceWalk.map(s => s.key).indexOf(nth(spaceWalk.filter(s => s.rows.map(r => r.key).includes(termKey)).map(s => s.key), 0))
+    if i < 0
+      showSpaceOf(forward ? term.spaceNext : term.spacePrev)
+    else if n > 1
+      showKey(nth(spaceWalk.map(s => spaceOpenKey(recentTerms, s.rows.map(r => r.key))), forward ? (i + 1 >= n ? 0 : i + 1) : (i <= 0 ? n - 1 : i - 1)))
+      focusTick = focusTick + 1
+  // The terminal a space opens on, for a key of any of its terminals (the core's spaceNext and spacePrev name its first).
   action showSpaceOf(key: string)
     showKey(nth(home.hosts.map(h => h.sections).flat().filter(sec => sec.rows.map(r => r.key).includes(key)).map(sec => spaceOpenKey(recentTerms, sec.rows.map(r => r.key))).concat([key]), 0))
   task unsettleShown when desktop and activeTabId != "" and settledTabs.includes(activeTabId) key=activeTabId

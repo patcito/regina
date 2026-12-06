@@ -53,8 +53,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("terminal.kill", &[req("terminal")], "End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or a regina.space label. Core still applies parent-lifetime rules."),
     // What you see.
     cmd("space.select", &[opt("index"), opt("id")], "Show a space (by position or id)."),
-    cmd("space.next", &[], "Show the next space."),
-    cmd("space.prev", &[], "Show the previous space."),
+    cmd("space.next", &[], "Show the next space. Spaces follow the sidebar's order across hosts: after a host's last space comes the next connected host's first, and after the very last space the first again. A host that is not connected has no spaces and is passed over."),
+    cmd("space.prev", &[], "Show the previous space. Spaces follow the sidebar's order across hosts: before a host's first space comes the previous connected host's last, and before the very first space the last again. A host that is not connected has no spaces and is passed over."),
     cmd("tab.select", &[opt("index"), opt("id")], "Show a tab (by position in the space, or id)."),
     cmd("tab.settle", &[opt("id")], "Put a tab away on this screen (default: the shown one): out of the lists, still running. It comes back when shown or when an agent in it needs you."),
     cmd("tab.unsettle", &[opt("id")], "Bring a settled tab back to the lists."),
