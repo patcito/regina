@@ -2880,7 +2880,7 @@ test "Go to... opens from Ctrl+K, the strip's search and the sidebar's head, lis
   expect tree has "goto-space-demostudio~storefront"
   expect tree has "goto-space-demostudio~design-system"
   expect tree has "goto-space-demoair~marketing-site"
-  expect text "goto-text-demostudio~1" == "1"
+  expect text "goto-text-demostudio~1" == "Claude Code"
   expect tree has "goto-status-demostudio~1-running"
   expect tree has "goto-status-demostudio~2-blocked"
   expect text "goto-agent-demostudio~1" == "Claude Code"
@@ -2961,6 +2961,103 @@ test "Go to... opens from Ctrl+K, the strip's search and the sidebar's head, lis
   clock settle
   expect tree has "switcher-create"
   expect tree missing "goto-row-demostudio~1"
+
+test "Go to... names each tab as the sidebar does, finds it by what it is doing, and ends each row with the key keys.json gives it"
+  size 1100x720
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  // The sidebar's words for an agent: its title, and what it is doing under it.
+  expect text "agent-title-demostudio~1" == "Claude Code"
+  expect text "agent-detail-demostudio~1" == "Adding Apple Pay to checkout"
+  type "terminal-input" key "Control+k"
+  clock settle
+  clock data
+  expect state switcherOpen == true
+  // Each row says what the sidebar says, not the tab's number: an agent, and plain programs.
+  expect text "goto-text-demostudio~1" == "Claude Code"
+  expect text "goto-detail-demostudio~1" == "Adding Apple Pay to checkout"
+  expect text "goto-agent-demostudio~1" == "Claude Code"
+  expect text "goto-text-demostudio~3" == "Git"
+  expect text "goto-text-demostudio~4" == "Neovim"
+  expect text "goto-text-demostudio~6" == "Turborepo"
+  // The key that goes to a row while Go to... is open, the last thing on it (tab.select N picks row N).
+  expect text "goto-key-demostudio~1" == "Ctrl+1"
+  expect text "goto-key-demostudio~2" == "Ctrl+2"
+  expect text "goto-key-demostudio~6" == "Ctrl+6"
+  // The ninth row is the last keys.json gives a key; past it, none is shown.
+  expect text "goto-key-demoair~2" == "Ctrl+8"
+  expect text "goto-key-demostaging~1" == "Ctrl+9"
+  expect tree has "goto-row-demostaging~3"
+  expect tree missing "goto-key-demostaging~3"
+  // Typing finds a row by what it is doing; the rows that are left are numbered again.
+  type "switcher-input" "apple pay"
+  clock settle
+  expect tree has "goto-row-demostudio~1"
+  expect tree missing "goto-row-demostudio~3"
+  expect text "goto-key-demostudio~1" == "Ctrl+1"
+  type "switcher-input" "turborepo"
+  clock settle
+  expect tree has "goto-row-demostudio~6"
+  expect tree missing "goto-row-demostudio~1"
+  expect text "goto-key-demostudio~6" == "Ctrl+1"
+  type "switcher-input" key "Escape"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  // A key the person gives tab.select 2 in Settings > Keyboard (keys.json) is the one shown, and it goes there.
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  tap "sc-tab.select:2"
+  clock settle
+  type "sc-capture" key "Control+Shift+F5"
+  clock settle
+  clock data
+  tap "sc-save"
+  clock settle
+  clock data
+  expect text "sc-key-tab.select:2-global|ctrl-shift-f5" == "Ctrl+Shift+F5"
+  clock +1000
+  clock data
+  back
+  clock settle
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+k"
+  clock settle
+  clock data
+  expect text "goto-key-demostudio~2" == "Ctrl+Shift+F5"
+  expect text "goto-key-demostudio~1" == "Ctrl+1"
+  type "switcher-input" key "Control+Shift+F5"
+  clock settle
+  clock +200
+  clock settle
+  expect state switcherOpen == false
+  expect state termKey == "demostudio~2"
+  // Put the shipped key back for the next tests.
+  tap "open-settings"
+  clock settle
+  tap "settings-keyboard"
+  clock settle
+  clock data
+  tap "sc-tab.select:2"
+  clock settle
+  tap "sc-reset"
+  clock settle
+  clock data
+  expect text "sc-key-tab.select:2-global|ctrl-2" == "Ctrl+2"
 
 // ---- the phone's parity with the desktop: the agents by status, Go to..., a tab's status, find ----
 test "the phone Home shows the agents by status: a blocked one with what it waits for and its prompt, a working one with its activity"

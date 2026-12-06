@@ -526,6 +526,7 @@ fn tab_item(t: regina_app::core::TabView, open: &str) -> TabItem {
         status: t.status.id().into(),
         cwd: t.cwd,
         title: t.title,
+        detail: t.detail,
         icon: app_icon(t.app),
         tile: t.app.tile().into(),
         // What it is called when it is not a plain shell (Claude Code, Antigravity, vim ...).
