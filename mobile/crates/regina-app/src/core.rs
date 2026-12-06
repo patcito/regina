@@ -347,8 +347,11 @@ pub struct TabView {
     pub status: Status,
     /// Its lead terminal (the first agent among its live terminals, else the
     /// first): where it is (`~` for the home directory), its title, and how it shows.
+    /// `title` and `detail` are the sidebar rows' own ([`SessionRow::title`] and
+    /// [`SessionRow::status_detail`], the same functions), so Go to... says what the sidebar says.
     pub cwd: String,
     pub title: String,
+    pub detail: String,
     pub app: AppKind,
     pub program: crate::programs::Program,
     /// The lead terminal runs an agent (Claude Code, Antigravity, ...).
@@ -2894,8 +2897,8 @@ impl AppCore {
                 .unwrap_or(Status::Idle);
             let lead = ts.iter().find(|t| t.is_agent()).or(ts.first()).copied();
             match lead {
-                Some(t) => (status, short_cwd(&t.cwd, &home), t.display_title(), t.app(), t.shown(), t.is_agent()),
-                None => (status, String::new(), String::new(), AppKind::Generic, crate::programs::Program::default(), false),
+                Some(t) => (status, short_cwd(&t.cwd, &home), t.display_title(), t.status_detail(), t.app(), t.shown(), t.is_agent()),
+                None => (status, String::new(), String::new(), String::new(), AppKind::Generic, crate::programs::Program::default(), false),
             }
         };
         let key = |t: &str| TerminalKey::new(host, t).encode();
@@ -2912,11 +2915,12 @@ impl AppCore {
                     continue;
                 }
                 let blocked = live_terms.iter().any(|t| statuses.get(t.as_str()) == Some(&Status::Blocked));
-                let (status, cwd, title, app, program, agent) = look(&live_terms);
+                let (status, cwd, title, detail, app, program, agent) = look(&live_terms);
                 tabs.push(TabView {
                     status,
                     cwd,
                     title,
+                    detail,
                     app,
                     program,
                     agent,
@@ -2936,11 +2940,12 @@ impl AppCore {
             }
             for t in &w.terminals {
                 if !held.contains(&t.id) {
-                    let (status, cwd, title, app, program, agent) = look(&[&t.id]);
+                    let (status, cwd, title, detail, app, program, agent) = look(&[&t.id]);
                     tabs.push(TabView {
                         status,
                         cwd,
                         title,
+                        detail,
                         app,
                         program,
                         agent,
@@ -2994,6 +2999,7 @@ impl AppCore {
                             status: t.status,
                             cwd: short_cwd(&t.cwd, &home),
                             title: t.display_title(),
+                            detail: t.status_detail(),
                             app: t.app(),
                             program: t.shown(),
                             agent: t.is_agent(),
@@ -3228,6 +3234,8 @@ mod tests {
                 // The look is the lead terminal's: the first agent, else the first terminal.
                 let lead = rows.iter().find(|r| r.agent).unwrap_or(&rows[0]);
                 assert_eq!((&t.cwd, &t.title, t.agent), (&lead.cwd, &lead.title, lead.agent), "{t:?}");
+                // What it is doing is the sidebar row's second line, word for word (Go to... shows it).
+                assert_eq!(t.detail, lead.status_detail, "{t:?}");
                 assert_eq!(t.program, lead.program);
             }
         }
@@ -3247,7 +3255,12 @@ mod tests {
             assert_eq!(gs.key, format!("demostudio{}{}", crate::model::KEY_SEP, s.id));
             assert_eq!(gs.tabs.iter().map(|t| &t.key).collect::<Vec<_>>(), s.tabs.iter().map(|t| &t.key).collect::<Vec<_>>());
             assert_eq!(gs.host_name, "Studio");
+            // A row says what the sidebar's row for its terminal says.
+            for (gt, st) in gs.tabs.iter().zip(&s.tabs) {
+                assert_eq!((&gt.title, &gt.detail), (&st.title, &st.detail), "{gt:?}");
+            }
         }
+        assert!(studio.iter().flat_map(|s| s.tabs.iter()).any(|t| t.agent && !t.detail.is_empty()), "an agent says what it is doing");
         // A settled tab leaves the list, as it leaves the tab bar.
         let tab = spaces[0].tabs[0].id.clone();
         a.set_settled(std::slice::from_ref(&tab));

@@ -426,7 +426,9 @@ fn bind(b: &Binding, chord: &str) -> Bind {
     Bind {
         section: b.section.clone(),
         chord: chord.into(),
-        display: b.display.clone(),
+        // The file's key as the shortcut editor writes it (keyedit's `display_platform`: Super, or Win, where
+        // macOS says Cmd), for Go to...'s hints; an alias shows the key the file names.
+        display: Chord::parse(&b.chord).map(|c| c.display_platform()).unwrap_or_else(|_| b.display.clone()),
         label,
         kind: kind.into(),
         command,
@@ -463,7 +465,7 @@ pub fn binds(map: &keymap::Keymap) -> Vec<Bind> {
     out.push(Bind {
         section: "global".into(),
         chord: keymap::ESCAPE_HATCH.into(),
-        display: Chord::parse(keymap::ESCAPE_HATCH).map(|c| c.display()).unwrap_or_default(),
+        display: Chord::parse(keymap::ESCAPE_HATCH).map(|c| c.display_platform()).unwrap_or_default(),
         label: "Set keys.json aside and restore the default keys".into(),
         kind: "command".into(),
         command: "app.reset".into(),
