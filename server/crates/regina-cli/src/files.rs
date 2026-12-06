@@ -223,11 +223,17 @@ fn forward(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     let sub = rest.first().map(String::as_str).unwrap_or("");
     let rest = rest.get(1..).unwrap_or(&[]);
     let line = |f: &Value| {
-        format!("{}  ->  {} port {}  ({} connections)", f["url"].as_str().unwrap_or(""), f["machine"].as_str().unwrap_or(""), f["port"], f["connections"])
+        let state = match (f["state"].as_str(), f["reason"].as_str()) {
+            (Some(s), Some(r)) => format!("  {s}: {r}"),
+            (Some(s), None) => format!("  {s}"),
+            _ => String::new(),
+        };
+        let saved = if f["persist"] == false { "  (not saved)" } else { "" };
+        format!("{}  ->  {} port {}  ({} connections){state}{saved}", f["url"].as_str().unwrap_or(""), f["machine"].as_str().unwrap_or(""), f["port"], f["connections"])
     };
     match sub {
         "add" => {
-            let p = args::parse(rest, &[("on", None, Value), ("host", None, Value), ("local", None, Value)], false)?;
+            let p = args::parse(rest, &[("on", None, Value), ("host", None, Value), ("local", None, Value), ("no-persist", None, Flag)], false)?;
             no_extra(&p.pos, 1)?;
             let (Some(on), Some(port)) = (p.value("on"), p.pos(0)) else {
                 return Err(usage("the following required arguments were not provided: --on <MACHINE> <PORT>"));
@@ -237,8 +243,12 @@ fn forward(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
             if let Some(h) = p.value("host") {
                 params["host"] = h.into();
             }
-            if let Some(l) = p.num::<u16>("local")? {
+            // The local address (127.0.0.1, ::1 or localhost), as the API takes it.
+            if let Some(l) = p.value("local") {
                 params["local"] = l.into();
+            }
+            if p.has("no-persist") {
+                params["persist"] = false.into();
             }
             let v = ctx.call("forward.add", params)?;
             ctx.print(&v, |v| v["url"].as_str().unwrap_or("").to_string());

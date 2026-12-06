@@ -205,6 +205,8 @@ pub fn start(core: &Arc<Core>) {
         core.machines.list.lock().unwrap().push(m.clone());
         tokio::spawn(supervise(core.clone(), m, None));
     }
+    // Saved forwards listen again at once; connections wait for the lines.
+    forward::restore(core);
 }
 
 fn dial_of(m: &Machine) -> line::Dial {
@@ -563,6 +565,7 @@ async fn rename(ctx: &Ctx, p: &Value) -> RpcResult {
     mirror::forget(&ctx.core, &m);
     m.rec.lock().unwrap().name = new.to_string();
     ctx.core.machines.save();
+    forward::renamed(&ctx.core);
     if let Some(l) = m.line() {
         mirror::subscribe(&ctx.core, &m, &l).await;
     }
@@ -578,7 +581,7 @@ async fn rm(ctx: &Ctx, p: &Value) -> RpcResult {
         l.close();
     }
     mirror::forget(&ctx.core, &m);
-    forward::drop_machine(&ctx.core, &m.name());
+    forward::drop_machine(&ctx.core, &m);
     ctx.core.machines.save();
     Ok(json!({"removed": m.name()}))
 }

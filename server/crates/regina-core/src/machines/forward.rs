@@ -11,7 +11,8 @@ use bytes::Bytes;
 use regina_proto::frame;
 use regina_proto::{RpcError, RpcResult};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,17 +23,37 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 const WINDOW: i64 = 256 * 1024;
 const PIECE: usize = 16 * 1024;
 
+/// Forwards one core keeps at most (saved or not): `forward.add` refuses more,
+/// and a saved list longer than this restores only the first ones.
+pub const MAX_FORWARDS: usize = 64;
+/// The saved forwards (COMPAT M8, S6).
+const FILE: &str = "forwards.json";
+/// Retry delays of a saved forward whose port could not be bound again.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
 pub struct Forward {
     pub local: u16,
     pub url: String,
+    /// The machine's name when the forward was made (the view shows its current one).
     pub machine: String,
+    machine_id: String,
+    m: Weak<Machine>,
     pub port: u16,
     pub host: Option<String>,
+    /// The local address asked for: `127.0.0.1`, `::1` or `localhost` (both).
+    bind: &'static str,
     pub connections: AtomicU32,
     pub created_ms: u64,
-    /// The accept loops (one per listener). Removing the forward aborts
-    /// them: an abort is kept until the task next yields, so it is never lost
-    /// the way a `notify_waiters` sent while a loop is between two accepts is.
+    /// Kept in forwards.json and made again when the core starts.
+    persist: AtomicBool,
+    /// Why the local port is not listening (a saved forward whose port is
+    /// taken); retried until it binds or the forward is removed.
+    error: Mutex<Option<String>>,
+    /// The accept loops (one per listener) and a pending retry. Removing the
+    /// forward aborts them: an abort is kept until the task next yields, so it
+    /// is never lost the way a `notify_waiters` sent while a loop is between
+    /// two accepts is.
     listeners: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -47,16 +68,69 @@ impl Forward {
         hs
     }
 
+    fn machine_name(&self) -> String {
+        self.m.upgrade().map(|m| m.name()).unwrap_or_else(|| self.machine.clone())
+    }
+
+    /// `active` (listening, the machine's line is up), `waiting` (listening,
+    /// the line is down: a new connection waits for the redial) or `failed`
+    /// (the local port cannot be listened on; retried), with the reason.
+    fn state(&self) -> (&'static str, Option<String>) {
+        if let Some(e) = self.error.lock().unwrap().clone() {
+            return ("failed", Some(e));
+        }
+        match self.m.upgrade().map(|m| m.line().is_some()) {
+            Some(true) => ("active", None),
+            _ => ("waiting", Some("link down".into())),
+        }
+    }
+
     fn view(&self) -> Value {
+        let (state, reason) = self.state();
         let mut v = json!({
-            "local": self.local, "url": self.url, "machine": self.machine, "port": self.port,
+            "local": self.local, "url": self.url, "machine": self.machine_name(), "port": self.port,
             "connections": self.connections.load(Ordering::Relaxed), "created_ms": self.created_ms,
+            "persist": self.persist.load(Ordering::Relaxed), "state": state, "reason": reason,
         });
         if let Some(h) = &self.host {
             v["host"] = json!(h);
         }
         v
     }
+
+    fn saved(&self) -> Saved {
+        Saved {
+            machine: self.machine_name(),
+            machine_id: self.machine_id.clone(),
+            port: self.port,
+            host: self.host.clone(),
+            local_addr: self.bind.to_string(),
+            local: self.local,
+            created_ms: self.created_ms,
+        }
+    }
+}
+
+/// One saved forward (forwards.json).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Saved {
+    machine: String,
+    #[serde(default)]
+    machine_id: String,
+    port: u16,
+    #[serde(default)]
+    host: Option<String>,
+    /// `127.0.0.1`, `::1` or `localhost`: never anything else (checked on load).
+    local_addr: String,
+    local: u16,
+    #[serde(default)]
+    created_ms: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedFile {
+    version: u32,
+    forwards: Vec<Saved>,
 }
 
 fn event(core: &Core, change: &str, f: &Forward) {
@@ -74,6 +148,37 @@ fn far_host(h: Option<&str>) -> Result<Option<String>, RpcError> {
     }
 }
 
+/// The local address asked for: what to bind, how the URL names it. Loopback only.
+fn local_addr(local: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match local {
+        "127.0.0.1" => Some(("127.0.0.1", "127.0.0.1", "127.0.0.1")),
+        "::1" | "[::1]" => Some(("::1", "::1", "[::1]")),
+        "localhost" => Some(("localhost", "127.0.0.1", "localhost")),
+        _ => None,
+    }
+}
+
+/// Listens on `bind` port `port` (0: any); `localhost` also on ::1 at the same port.
+async fn listen(bind: &str, ip: &str, port: u16) -> std::io::Result<Vec<tokio::net::TcpListener>> {
+    let first = tokio::net::TcpListener::bind((ip, port)).await?;
+    let lport = first.local_addr()?.port();
+    let mut out = vec![first];
+    if bind == "localhost"
+        && let Ok(l) = tokio::net::TcpListener::bind(("::1", lport)).await
+    {
+        out.push(l);
+    }
+    Ok(out)
+}
+
+fn spawn_accepts(core: &Arc<Core>, f: &Arc<Forward>, ls: Vec<tokio::net::TcpListener>) {
+    // Spawned under the lock: a stop() cannot run between two spawns and miss one.
+    let mut hs = f.listeners.lock().unwrap();
+    for lst in ls {
+        hs.push(tokio::spawn(accept_loop(Arc::downgrade(core), f.m.clone(), f.clone(), lst)));
+    }
+}
+
 pub async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
     if ctx.peer().is_some() {
         return Err(RpcError::new("denied", "a core that dialed in cannot add forwards here"));
@@ -82,6 +187,12 @@ pub async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
     let on = need_str(p, "on")?;
     let port = u64_param(p, "port")?.filter(|p| (1..=65535).contains(p)).ok_or_else(|| RpcError::invalid("port must be 1-65535"))? as u16;
     let host = far_host(str_param(p, "host")?)?;
+    // Saved and made again at the next start unless asked not to (feature forward_persist).
+    let persist = match p.get("persist") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::invalid("persist must be true or false")),
+    };
     if host.is_some() && let Some(m) = core.machines.find(on) && let Some(l) = m.line() && !l.has("forward_loopback_host") {
         let n = m.name();
         return Err(RpcError::new("needs_update", format!("{n}'s rgn is older and has no forward host")).hint(format!("rgn machine update {n}")));
@@ -90,52 +201,54 @@ pub async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
         return Err(RpcError::refused("a forward onto this core itself would loop").hint("forward a port of another machine"));
     }
     let m = core.machines.find(on).ok_or_else(|| super::route::unknown(&core.machines, on))?;
-    let name = m.name();
-    if let Some(f) = core.machines.forwards.lock().unwrap().iter().find(|f| f.machine == name && f.port == port && f.host == host) {
+    // A temporary machine is not saved, so neither are its forwards.
+    let persist = persist && !m.rec.lock().unwrap().temporary;
+    let existing = core.machines.forwards.lock().unwrap().iter().find(|f| Weak::ptr_eq(&f.m, &Arc::downgrade(&m)) && f.port == port && f.host == host).cloned();
+    if let Some(f) = existing {
+        // Asked again to keep it: from now on it is saved.
+        if persist && !f.persist.swap(true, Ordering::Relaxed) {
+            save(core);
+        }
         let mut v = f.view();
         v["created"] = json!(false);
         return Ok(v);
     }
+    if core.machines.forwards.lock().unwrap().len() >= MAX_FORWARDS {
+        return Err(RpcError::new("too_many", format!("at most {MAX_FORWARDS} forwards")).hint("rgn forward rm <local> first"));
+    }
     let l = m.wait_line(Duration::from_millis(core.config.machine_timeout_ms)).await?;
     let same_host = l.hello["host_id"].as_str() == Some(core.host_id.as_str());
     let local = str_param(p, "local")?.unwrap_or("127.0.0.1");
-    let (bind, url_host) = match local {
-        "127.0.0.1" => ("127.0.0.1", "127.0.0.1"),
-        "::1" | "[::1]" => ("::1", "[::1]"),
-        "localhost" => ("127.0.0.1", "localhost"),
-        x => return Err(RpcError::invalid(format!("local must be 127.0.0.1, ::1 or localhost, not {x:?}"))),
-    };
-    let mut listener = None;
+    let (bind, ip, url_host) = local_addr(local).ok_or_else(|| RpcError::invalid(format!("local must be 127.0.0.1, ::1 or localhost, not {local:?}")))?;
+    let mut ls = None;
     if !same_host {
-        listener = tokio::net::TcpListener::bind((bind, port)).await.ok();
+        ls = listen(bind, ip, port).await.ok();
     }
-    let listener = match listener {
+    let ls = match ls {
         Some(l) => l,
-        None => tokio::net::TcpListener::bind((bind, 0)).await.map_err(|e| RpcError::new("io", format!("cannot listen: {e}")))?,
+        None => listen(bind, ip, 0).await.map_err(|e| RpcError::new("io", format!("cannot listen: {e}")))?,
     };
-    let lport = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    let mut extra = None;
-    if local == "localhost" {
-        extra = tokio::net::TcpListener::bind(("::1", lport)).await.ok();
-    }
+    let lport = ls[0].local_addr().map(|a| a.port()).unwrap_or(0);
     let f = Arc::new(Forward {
         local: lport,
         url: format!("http://{url_host}:{lport}"),
-        machine: name,
+        machine: m.name(),
+        machine_id: m.id(),
+        m: Arc::downgrade(&m),
         port,
         host: host.clone(),
+        bind,
         connections: AtomicU32::new(0),
         created_ms: crate::store::now_ms(),
+        persist: AtomicBool::new(persist),
+        error: Mutex::new(None),
         listeners: Mutex::new(Vec::new()),
     });
-    {
-        // Spawned under the lock: a stop() cannot run between two spawns and miss one.
-        let mut hs = f.listeners.lock().unwrap();
-        for lst in std::iter::once(listener).chain(extra) {
-            hs.push(tokio::spawn(accept_loop(Arc::downgrade(core), Arc::downgrade(&m), f.clone(), lst)));
-        }
-    }
+    spawn_accepts(core, &f, ls);
     core.machines.forwards.lock().unwrap().push(f.clone());
+    if persist {
+        save(core);
+    }
     event(core, "added", &f);
     let mut v = f.view();
     v["created"] = json!(true);
@@ -146,19 +259,168 @@ async fn accept_loop(core: Weak<Core>, m: Weak<Machine>, f: Arc<Forward>, l: tok
     loop {
         let s = match l.accept().await {
             Ok((s, _)) => s,
-            Err(_) => continue,
+            Err(_) => {
+                // EMFILE and the like: do not spin.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
         };
         let (Some(core), Some(m)) = (core.upgrade(), m.upgrade()) else { return };
         let f2 = f.clone();
         tokio::spawn(async move {
             f2.connections.fetch_add(1, Ordering::Relaxed);
             event(&core, "connections", &f2);
+            // The line may be down (a Wi-Fi switch): the listener stays bound and
+            // this connection waits for the redial, up to the machine timeout.
             if let Ok(line) = m.wait_line(Duration::from_millis(core.config.machine_timeout_ms)).await {
                 dial_tunnel(&line, s, f2.port, f2.host.clone()).await;
             }
             f2.connections.fetch_sub(1, Ordering::Relaxed);
             event(&core, "connections", &f2);
         });
+    }
+}
+
+// ------------------------------------------------------ saved forwards
+
+/// Writes forwards.json (atomic, 0600, in the private state folder): the
+/// forwards made with `persist`, under their machine's current name and id.
+fn save(core: &Core) {
+    let forwards: Vec<Saved> = core.machines.forwards.lock().unwrap().iter().filter(|f| f.persist.load(Ordering::Relaxed)).map(|f| f.saved()).collect();
+    let bytes = serde_json::to_vec_pretty(&SavedFile { version: 1, forwards }).unwrap_or_default();
+    if let Err(e) = crate::store::write_atomic(&core.paths.state.join(FILE), &bytes) {
+        crate::log(&format!("cannot save {FILE}: {e}"));
+    }
+}
+
+/// forwards.json, when it is safe to read: a regular file (not a link) owned
+/// by this user and writable by no one else, that parses. Else a warning and
+/// nothing (a damaged file is set aside as `.bad`).
+fn load_saved(path: &std::path::Path) -> Vec<Saved> {
+    let Ok(md) = std::fs::symlink_metadata(path) else { return Vec::new() };
+    if !md.file_type().is_file() {
+        crate::log(&format!("{}: not a regular file, ignored (forwards not restored)", path.display()));
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::getuid() };
+        if md.uid() != uid || md.mode() & 0o022 != 0 {
+            crate::log(&format!("{}: owned by another user or writable by others, ignored (forwards not restored)", path.display()));
+            return Vec::new();
+        }
+    }
+    crate::store::read_json_or_quarantine::<SavedFile>(path).map(|f| f.forwards).unwrap_or_default()
+}
+
+/// At start: makes the saved forwards again, on the same local port. A port
+/// that is taken (or any bind error) leaves the forward `failed` with the
+/// reason, retried with a back-off until it binds or is removed. Entries that
+/// are not loopback, name a machine that is gone, or repeat one are dropped
+/// with a log line.
+pub fn restore(core: &Arc<Core>) {
+    let saved = load_saved(&core.paths.state.join(FILE));
+    if saved.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        let mut dropped = false;
+        for (i, s) in saved.into_iter().enumerate() {
+            if i >= MAX_FORWARDS {
+                crate::log(&format!("{FILE}: more than {MAX_FORWARDS} forwards, the rest are not restored"));
+                dropped = true;
+                break;
+            }
+            let Some((bind, ip, url_host)) = local_addr(&s.local_addr) else {
+                crate::log(&format!("{FILE}: forward with local address {:?} is not loopback, dropped", s.local_addr));
+                dropped = true;
+                continue;
+            };
+            let host = match far_host(s.host.as_deref()) {
+                Ok(h) => h,
+                Err(_) => {
+                    crate::log(&format!("{FILE}: forward with host {:?} dropped", s.host));
+                    dropped = true;
+                    continue;
+                }
+            };
+            if s.port == 0 || s.local == 0 {
+                dropped = true;
+                continue;
+            }
+            let m = (!s.machine_id.is_empty()).then(|| core.machines.find(&s.machine_id)).flatten().or_else(|| core.machines.find(&s.machine));
+            let Some(m) = m else {
+                crate::log(&format!("{FILE}: machine {:?} is gone, its forward of port {} dropped", s.machine, s.port));
+                dropped = true;
+                continue;
+            };
+            let dup = core.machines.forwards.lock().unwrap().iter().any(|f| f.local == s.local || (Weak::ptr_eq(&f.m, &Arc::downgrade(&m)) && f.port == s.port && f.host == host));
+            if dup {
+                dropped = true;
+                continue;
+            }
+            let f = Arc::new(Forward {
+                local: s.local,
+                url: format!("http://{url_host}:{}", s.local),
+                machine: m.name(),
+                machine_id: m.id(),
+                m: Arc::downgrade(&m),
+                port: s.port,
+                host,
+                bind,
+                connections: AtomicU32::new(0),
+                created_ms: s.created_ms,
+                persist: AtomicBool::new(true),
+                error: Mutex::new(None),
+                listeners: Mutex::new(Vec::new()),
+            });
+            core.machines.forwards.lock().unwrap().push(f.clone());
+            match listen(bind, ip, s.local).await {
+                Ok(ls) => spawn_accepts(&core, &f, ls),
+                Err(e) => {
+                    crate::log(&format!("forward {} -> {} port {}: cannot listen again: {e}; retrying", f.url, f.machine, f.port));
+                    *f.error.lock().unwrap() = Some(bind_reason(&e, s.local));
+                    let h = tokio::spawn(retry(Arc::downgrade(&core), f.clone(), ip));
+                    f.listeners.lock().unwrap().push(h);
+                }
+            }
+            event(&core, "added", &f);
+        }
+        if dropped {
+            save(&core);
+        }
+    });
+}
+
+fn bind_reason(e: &std::io::Error, port: u16) -> String {
+    if e.kind() == std::io::ErrorKind::AddrInUse { format!("port {port} is in use here") } else { format!("cannot listen on port {port}: {e}") }
+}
+
+/// Binds a saved forward's port again, 1 s, 2 s, ... up to 30 s apart.
+async fn retry(core: Weak<Core>, f: Arc<Forward>, ip: &'static str) {
+    let mut wait = RETRY_FIRST;
+    loop {
+        tokio::time::sleep(wait).await;
+        let Some(core) = core.upgrade() else { return };
+        match listen(f.bind, ip, f.local).await {
+            Ok(ls) => {
+                *f.error.lock().unwrap() = None;
+                crate::log(&format!("forward {} listens again", f.url));
+                spawn_accepts(&core, &f, ls);
+                event(&core, "state", &f);
+                return;
+            }
+            Err(e) => {
+                let reason = bind_reason(&e, f.local);
+                let changed = f.error.lock().unwrap().replace(reason.clone()).as_deref() != Some(reason.as_str());
+                if changed {
+                    event(&core, "state", &f);
+                }
+            }
+        }
+        wait = (wait * 2).min(RETRY_MAX);
     }
 }
 
@@ -255,20 +517,35 @@ pub async fn rm(ctx: &Ctx, p: &Value) -> RpcResult {
     for h in f.stop() {
         let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
     }
+    if f.persist.load(Ordering::Relaxed) {
+        save(&ctx.core);
+    }
     event(&ctx.core, "removed", &f);
     Ok(f.view())
 }
 
-pub fn drop_machine(core: &Core, name: &str) {
+/// A machine was removed: its forwards stop and are no longer saved.
+pub fn drop_machine(core: &Core, m: &Arc<Machine>) {
     let gone: Vec<Arc<Forward>> = {
         let mut fs = core.machines.forwards.lock().unwrap();
-        let (gone, keep) = std::mem::take(&mut *fs).into_iter().partition(|f| f.machine == name);
+        let (gone, keep) = std::mem::take(&mut *fs).into_iter().partition(|f| Weak::ptr_eq(&f.m, &Arc::downgrade(m)));
         *fs = keep;
         gone
     };
-    for f in gone {
+    let saved = gone.iter().any(|f| f.persist.load(Ordering::Relaxed));
+    for f in &gone {
         f.stop();
-        event(core, "removed", &f);
+        event(core, "removed", f);
+    }
+    if saved {
+        save(core);
+    }
+}
+
+/// A machine was renamed: saved forwards follow its new name.
+pub fn renamed(core: &Core) {
+    if core.machines.forwards.lock().unwrap().iter().any(|f| f.persist.load(Ordering::Relaxed)) {
+        save(core);
     }
 }
 

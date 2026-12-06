@@ -198,3 +198,167 @@ async fn m5_agent_theme_runs_on_the_machine() {
     let e = p.call_raw("agent.theme", json!({"on": "nowhere", "scheme": "dark"})).await;
     assert_eq!(e["error"]["data"]["kind"], "machine_unknown");
 }
+
+/// A loopback server that answers every connection: it echoes what it reads.
+async fn echo_server() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = c.read(&mut buf).await {
+                    if n == 0 || c.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// One round trip through a forward's local port.
+async fn round_trip(local: u16, what: &[u8]) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.map_err(|e| e.to_string())?;
+    c.write_all(what).await.map_err(|e| e.to_string())?;
+    let mut back = vec![0u8; what.len()];
+    tokio::time::timeout(T, c.read_exact(&mut back)).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+    (back == what).then_some(()).ok_or_else(|| "different bytes".into())
+}
+
+async fn forwards(p: &mut Plain) -> Vec<Value> {
+    p.call("forward.list", json!({})).await["forwards"].as_array().cloned().unwrap_or_default()
+}
+
+/// Polls forward.list until the forward on `local` is in `state`.
+async fn forward_state(s: &Server, local: u64, state: &str) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let mut p = Plain::unix(&s.socket()).await;
+        if let Some(f) = forwards(&mut p).await.into_iter().find(|f| f["local"] == local) {
+            if f["state"] == state {
+                return f;
+            }
+            last = f;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("forward {local} never {state}: {last}");
+}
+
+/// M8 with `forward_persist`: a forward is saved (0600, loopback only), made again on the same local
+/// port after a core restart, keeps listening while the line is down and serves again after the
+/// redial (an open connection ends cleanly), waits as `failed` while its port is taken and binds
+/// once it is free; `persist:false` forwards are not saved; a damaged, tampered or non-loopback
+/// file restores nothing it should not; removing the machine drops its saved forwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_saved_forwards_come_back() {
+    let (s, mut p) = two_cores().await;
+    let h = p.call("hello", regina_conformance::hello_params()).await;
+    assert!(h["features"].as_array().unwrap().iter().any(|f| f == "forward_persist"), "{h}");
+    let (port, port2) = (echo_server().await, echo_server().await);
+    // The temporary one first: the saved one's write must still leave it out.
+    let tmp = p.call("forward.add", json!({"on": "loop", "port": port2, "persist": false})).await;
+    assert_eq!(tmp["persist"], false);
+    let tmp_local = tmp["local"].as_u64().unwrap();
+    let fw = p.call("forward.add", json!({"on": "loop", "port": port})).await;
+    assert_eq!((fw["persist"].clone(), fw["state"].clone()), (json!(true), json!("active")), "{fw}");
+    let local = fw["local"].as_u64().unwrap();
+    let file = s.state_dir().join("forwards.json");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["forwards"].as_array().unwrap().len(), 1, "only the saved one: {saved}");
+    assert_eq!((saved["forwards"][0]["local"].clone(), saved["forwards"][0]["local_addr"].clone()), (json!(local), json!("127.0.0.1")));
+    let e = p.call_raw("forward.add", json!({"on": "loop", "port": port, "persist": "yes"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params");
+
+    // A core restart: the saved one listens on the same port again, the other one is gone.
+    drop(p);
+    let out = s.cli(&["server", "restart"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    s.remember(&serde_json::from_slice(&out.stdout).unwrap());
+    let f = forward_state(&s, local, "active").await;
+    assert_eq!((f["persist"].clone(), f["port"].clone(), f["machine"].clone()), (json!(true), json!(port), json!("loop")), "{f}");
+    let mut p = Plain::unix(&s.socket()).await;
+    assert!(!forwards(&mut p).await.iter().any(|f| f["local"] == tmp_local), "a persist:false forward is not made again");
+    round_trip(local as u16, b"after-restart").await.unwrap();
+
+    // The line drops (the far core stops, as on a network change): an open connection ends, the
+    // listener stays bound, and after the redial a new connection works.
+    let mut open = tokio::net::TcpStream::connect(("127.0.0.1", local as u16)).await.unwrap();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        open.write_all(b"x").await.unwrap();
+        let mut b = [0u8; 1];
+        open.read_exact(&mut b).await.unwrap();
+        s.session("m2").stop();
+        let r = tokio::time::timeout(T, open.read(&mut b)).await.expect("an open connection ends, it does not hang");
+        assert!(matches!(r, Ok(0) | Err(_)), "{r:?}");
+    }
+    let mut ok = false;
+    for _ in 0..100 {
+        if round_trip(local as u16, b"after-redial").await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the forward serves again after the redial");
+    forward_state(&s, local, "active").await;
+
+    // Its port is taken when the core starts: failed with the reason, then it binds once free.
+    drop(p);
+    s.stop();
+    let squat = std::net::TcpListener::bind(("127.0.0.1", local as u16)).unwrap();
+    s.start();
+    let f = forward_state(&s, local, "failed").await;
+    assert!(f["reason"].as_str().unwrap().contains("in use"), "{f}");
+    drop(squat);
+    forward_state(&s, local, "active").await;
+    round_trip(local as u16, b"after-busy").await.unwrap();
+
+    // A damaged file restores nothing and is set aside.
+    s.stop();
+    std::fs::write(&file, b"{not json").unwrap();
+    s.start();
+    let mut p = Plain::unix(&s.socket()).await;
+    assert!(forwards(&mut p).await.is_empty());
+    assert!(s.state_dir().join("forwards.json.bad").exists());
+
+    // Writable by others: ignored. A non-loopback local address: dropped.
+    let entry = |addr: &str, l: u64| json!({"machine": "loop", "port": port, "local_addr": addr, "local": l, "created_ms": 1});
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as u64;
+    for (mode, body, want) in [
+        (0o666, json!({"version": 1, "forwards": [entry("127.0.0.1", free)]}), 0),
+        (0o600, json!({"version": 1, "forwards": [entry("0.0.0.0", free), entry("127.0.0.1", free)]}), 1),
+    ] {
+        drop(p);
+        s.stop();
+        std::fs::write(&file, body.to_string()).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        s.start();
+        p = Plain::unix(&s.socket()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let fs = forwards(&mut p).await;
+        assert_eq!(fs.len(), want, "mode {mode:o} {body}: {fs:?}");
+        for f in &fs {
+            assert_eq!(f["url"], format!("http://127.0.0.1:{free}"), "{f}");
+        }
+    }
+    assert!(s.core_log().contains("writable by others"), "the reason is logged");
+    assert!(s.core_log().contains("is not loopback"), "the reason is logged");
+
+    // Removing the machine drops its saved forwards.
+    p.call("machine.rm", json!({"machine": "loop"})).await;
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["forwards"], json!([]), "{saved}");
+}
