@@ -128,6 +128,7 @@ pub fn wait_line(w: &Value) -> String {
             let n = &w["command"];
             let secs = w["duration_ms"].as_u64().map(|ms| format!(", {:.1} s", ms as f64 / 1000.0)).unwrap_or_default();
             match w["exit_code"].as_i64() {
+                Some(c) if w["end"] == "not_run" => format!("{t}#{n} did not run: the shell gave the prompt back without starting it (exit {c})"),
                 Some(c) => format!("{t}#{n} ended (exit {c}{secs})"),
                 None => format!("{t}#{n} ended, no exit code (the prompt came back{secs})"),
             }
@@ -246,6 +247,10 @@ mod tests {
         assert_eq!(wait_exit_code(&c(json!(143))), 143);
         assert_eq!(wait_exit_code(&c(Value::Null)), 1);
         assert_eq!(wait_line(&c(json!(2))), "t1#3 ended (exit 2, 1.5 s)");
+        let mut nr = c(json!(2));
+        nr["end"] = json!("not_run");
+        assert_eq!(wait_line(&nr), "t1#3 did not run: the shell gave the prompt back without starting it (exit 2)");
+        assert_eq!(wait_exit_code(&nr), 2);
         // The shell ended first: its own code; a timeout: 124.
         let w = |reason: &str, code: Value| json!({"terminal":"t1","reason":reason,"exit_code":code,"signal":null,"turn":0});
         assert_eq!(wait_exit_code(&w("exit", json!(3))), 3);

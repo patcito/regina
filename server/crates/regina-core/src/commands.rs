@@ -28,8 +28,10 @@ pub struct Command {
     /// `$?` as the shell reported it (a signal is 128 + its number).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
-    /// How it ended: `exit` (a D mark) or `prompt` (a prompt came back
-    /// without a D: no exit code is known).
+    /// How it ended: `exit` (a D mark), `prompt` (a prompt came back
+    /// without a D: no exit code is known) or `not_run` (a line typed by
+    /// `terminal.command` that the shell did not start, e.g. a syntax error:
+    /// the code is the shell's `$?` then).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub end: String,
 }
@@ -63,6 +65,13 @@ pub struct Commands {
     /// The last [`KEEP`] that ended, oldest first.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub done: VecDeque<Command>,
+    /// The id `terminal.command` gave the line it typed, until the shell
+    /// answers it: a C mark (it started), a D with nothing running (the
+    /// shell did not start it: a syntax error, a comment) or a prompt. While
+    /// set, the line may still sit at a continuation prompt (`PS2`), so no
+    /// other line is typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<u64>,
 }
 
 /// What a mark changed (for events).
@@ -85,6 +94,7 @@ impl Commands {
     pub fn reset(&mut self) {
         self.marks = false;
         self.running = None;
+        self.typed = None;
     }
 
     pub fn find(&self, id: u64) -> Option<&Command> {
@@ -113,28 +123,41 @@ impl Commands {
         self.marks = true;
         let change = match rest.first() {
             // A prompt: whatever ran is over (a missed D, a Ctrl+C some shells do not report).
-            Some(b'A') => match self.running.take() {
-                Some(c) => self.finish(c, None, "prompt", now),
-                None => Change::None,
-            },
+            Some(b'A') => {
+                // A prompt (also a repaint) after a typed line: no longer waiting on it.
+                self.typed = None;
+                match self.running.take() {
+                    Some(c) => self.finish(c, None, "prompt", now),
+                    None => Change::None,
+                }
+            }
             Some(b'C') => {
                 // A command still in flight ended unseen: it goes to `done` (a wait finds it there).
                 if let Some(c) = self.running.take() {
                     self.finish(c, None, "prompt", now);
                 }
+                self.typed = None;
                 self.count += 1;
                 let c = Command { id: self.count, cmdline: cmdline(rest.get(1..).unwrap_or_default()), started_ms: now, ..Command::default() };
                 self.running = Some(c.clone());
                 Change::Started(c)
             }
-            // `D` alone or `D;<exit>[;…]`. A D with nothing running (the first prompt) is nothing.
-            Some(b'D') => match self.running.take() {
-                Some(c) => {
-                    let exit = rest.get(2..).and_then(|r| String::from_utf8_lossy(r).split(';').next().and_then(|x| x.trim().parse::<i64>().ok()));
-                    self.finish(c, exit, "exit", now)
+            // `D` alone or `D;<exit>[;…]`. A D with nothing running (the first prompt) is nothing,
+            // unless a typed line waits for an answer: the shell gave the prompt back without
+            // starting it (a syntax error, a comment), so a wait on its id ends instead of
+            // catching the next command.
+            Some(b'D') => {
+                let exit = rest.get(2..).and_then(|r| String::from_utf8_lossy(r).split(';').next().and_then(|x| x.trim().parse::<i64>().ok()));
+                match (self.running.take(), self.typed.take()) {
+                    (Some(c), _) => self.finish(c, exit, "exit", now),
+                    (None, Some(id)) if id == self.count + 1 => {
+                        self.count = id;
+                        let c = Command { id, started_ms: now, ..Command::default() };
+                        self.finish(c, exit, "not_run", now)
+                    }
+                    (None, _) => Change::None,
                 }
-                None => Change::None,
-            },
+            }
             _ => Change::None,
         };
         if change == Change::None && first { Change::Marks } else { change }
@@ -236,6 +259,27 @@ mod tests {
         c.reset();
         assert!(!c.marks && c.running.is_none());
         assert_eq!(c.current(), KEEP as u64 + 7);
+    }
+
+    #[test]
+    fn a_typed_line_the_shell_did_not_start_ends_as_not_run() {
+        let mut c = Commands::default();
+        c.on_mark(b"D;0", 1);
+        c.on_mark(b"A", 1);
+        // Typed as id 1; bash answers a syntax error with D;2 and a prompt, no C.
+        c.typed = Some(c.count + 1);
+        let Change::Finished(f) = c.on_mark(b"D;2", 5) else { panic!() };
+        assert_eq!((f.id, f.exit_code, f.end.as_str()), (1, Some(2), "not_run"));
+        assert_eq!((c.typed, c.current()), (None, 2));
+        // Typed and started: a C answers it, the id is the one given.
+        c.typed = Some(2);
+        assert!(matches!(c.on_mark(b"C", 6), Change::Started(_)));
+        assert_eq!((c.typed, c.current()), (None, 2));
+        // A prompt alone (a repaint) clears it without an entry.
+        c.on_mark(b"D;0", 7);
+        c.typed = Some(3);
+        c.on_mark(b"A", 8);
+        assert_eq!((c.typed, c.current(), c.done.len()), (None, 3, 2));
     }
 
     #[test]

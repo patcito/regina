@@ -758,6 +758,39 @@ async fn a20_wait_for_a_command_in_a_shell_that_stays_open() {
     }
     let e = p.call_raw("terminal.command", json!({"terminal": "sh", "command": "echo a\necho b"})).await;
     assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+    // A tab completes when typed without bracketed paste: refused like every control character.
+    let e = p.call_raw("terminal.command", json!({"terminal": "sh", "command": "echo a\tb"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+
+    // A line the shell does not start (a syntax error): its id ends as not_run with the shell's $?,
+    // instead of a wait catching the next command.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "if then fi"})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
+    assert_eq!((w["reason"].clone(), w["finished"].clone(), w["end"].clone(), w["exit_code"].clone()), (json!("command"), json!(false), json!("not_run"), json!(2)), "{w}");
+    // A line left at a continuation prompt (an open quote): the next line is refused, not appended.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "echo 'open"})).await;
+    let e = p.call_raw("terminal.command", json!({"terminal": "sh", "command": "true"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "busy", "{e}");
+    p.call("terminal.keys", json!({"terminal": "sh", "keys": ["ctrl+c"]})).await;
+    let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
+    assert_eq!((w["end"].clone(), w["exit_code"].clone()), (json!("not_run"), json!(130)), "{w}");
+
+    // Forged marks (a program printing D and A while it runs) make the shell look idle; the
+    // foreground check still refuses to type into the program in front.
+    let c = p.call("terminal.command", json!({"terminal": "sh", "command": "printf '\\033]133;D;0\\007\\033]133;A\\007'; sleep 30"})).await;
+    let forged = c["command"].as_u64().unwrap();
+    let mut e = Value::Null;
+    for _ in 0..50 {
+        let g = p.call("terminal.get", json!({"terminal": "sh"})).await;
+        if g.get("running_command").is_none() && g["last_command"]["id"] == forged {
+            e = p.call_raw("terminal.command", json!({"terminal": "sh", "command": "true"})).await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(e["error"]["data"]["kind"], "busy", "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("in front of its shell"), "{e}");
+    p.call("terminal.keys", json!({"terminal": "sh", "keys": ["ctrl+c"]})).await;
 
     // The shell itself ends first: reason exit, with the shell's own code.
     let c = p.call("terminal.command", json!({"terminal": "sh", "command": "exit 7"})).await;

@@ -294,8 +294,8 @@ async fn plain(core: Arc<Core>, conn: Arc<Conn>, mut read: BoxRead, mut write: B
                     }
                     let ctx = api::Ctx::new(core.clone(), conn.clone(), id.clone());
                     // Watch the read side while the call runs: a client that
-                    // goes away cancels exec and send (A1).
-                    let cancellable = matches!(method.as_str(), "machine.exec" | "terminal.send");
+                    // goes away cancels exec, send and command (A1).
+                    let cancellable = matches!(method.as_str(), "machine.exec" | "terminal.send" | "terminal.command");
                     let result = {
                         let fut = api::dispatch(&ctx, &method, params);
                         tokio::pin!(fut);

@@ -245,7 +245,9 @@ timeout). Waiting is reading, so a read-only key may wait; `rgn run --in`
 types, so it may not.
 
 This needs the shell's OSC 133 marks: C when a command starts, `D;<exit>`
-when it ends. Shells do not send them by themselves (fish 4 does), so load
+when it ends. bash and zsh do not send them by themselves; fish 4.0 and newer
+does (C with the command line, `D;<status>`, A), unless its prompt marking is
+turned off. So load
 Regina's shell integration in the shell's rc file and open a new shell:
 
 ```sh
@@ -255,6 +257,13 @@ rgn shell-integration fish | source     # ~/.config/fish/config.fish, before fis
 ```
 
 The snippets are in `scripts/shell-integration/`. Other terminals ignore the
-marks or use them the same way. Without them `rgn wait --command` and
+marks or use them the same way. Load Regina's snippet after other prompt
+tools (bash-preexec, starship) so its prompt hook runs first and sees the
+command's `$?`. The marks are program output: a program that prints them
+(`cat` of a file holding them) can make a wait report a wrong status for that
+terminal, nothing more; `rgn run --in` also checks that the shell itself is in
+front before it types, and refuses (`busy`) while its previous line sits at a
+continuation prompt or a person has a half-typed line there. A line the shell
+does not start (a syntax error) ends its wait with `end: "not_run"`. Without the marks `rgn wait --command` and
 `rgn run --in` stop at once with `no_shell_integration` and this hint; there
 is no guessing from the prompt, which would report commands that did not end.

@@ -313,7 +313,9 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
     with a prompt and no D), `duration_ms` (C to D, the core's clock),
     `cmdline` (from `133;C;cmdline=` or `cmdline_url=`, else null; never
     written to disk, so null after a core restart) and `end`
-    (`exit`|`prompt`); reason `command`. An id that already ended answers at
+    (`exit`|`prompt`|`not_run`: a line `terminal.command` typed that the
+    shell gave the prompt back on without starting, such as a syntax error;
+    `finished:false`, `exit_code` the shell's `$?` then); reason `command`. An id that already ended answers at
     once, to any number of waiters. The shell itself ending first (`exit`,
     killed, closed, lost): reason `exit`, `finished:false`, `exit_code` and
     `signal` the shell's. Timeout: reason `timeout`, `ended:false`,
@@ -325,13 +327,20 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
     it, or the caller's own terminal. Allowed for read-only keys (D8).
     [T: a20, a21, d8]
 - **terminal.command** `{terminal, command, caller?}` → `{terminal, command}`
-  (feature `wait_command`): types `command` (one line, no control characters
-  but tab) and Enter into an interactive shell that sends OSC 133 marks,
+  (feature `wait_command`): types `command` (one line, no control characters,
+  tab included) and Enter into an interactive shell that sends OSC 133 marks,
   through the same typing gates as `terminal.send` (T9), and returns the id it
   will have (the shell's next command; a command someone else starts at the
   same instant takes it). Refused: `no_shell_integration` (no marks since it
-  started), `busy` (a command runs there; hint names its id), `finished`,
-  `forbidden` for read-only keys. Routed to machines like every terminal
+  started), `busy` (a command runs there, hint names its id; the line typed
+  before has not been answered by a C, a D or a prompt yet, e.g. it sits at a
+  continuation prompt; another process group than the shell is in front of
+  the terminal, where the platform tells; a person's unfinished line at the
+  prompt), `finished`, `forbidden` for read-only keys. Marks are output and
+  any program can print them: a forged mark can make a wait report a wrong
+  status or id for that terminal, never more, and the foreground check keeps
+  a forged "idle" from typing into another program. The client going away
+  before the line is typed cancels it (as `terminal.send`). Routed to machines like every terminal
   method. Records gain `shell_marks: true` once marks were seen,
   `running_command` and `last_command` (`ShellCommand`: `id`, `cmdline`,
   `started_ms`, `finished_ms`, `exit_code`, `duration_ms`, `end`), each

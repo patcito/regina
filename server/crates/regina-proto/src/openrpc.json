@@ -3036,7 +3036,7 @@
             ]
           },
           "end": {
-            "description": "With `until: \"command\"`: `exit` (a D mark with its code) or `prompt` (the prompt came back without one: no code).",
+            "description": "With `until: \"command\"`: `exit` (a D mark with its code), `prompt` (the prompt came back without one: no code) or `not_run` (a line terminal.command typed that the shell did not start, e.g. a syntax error: the shell's $?).",
             "type": "string"
           },
           "running": {
@@ -3456,7 +3456,7 @@
             ]
           },
           "end": {
-            "description": "`exit` or `prompt`; null while it runs.",
+            "description": "`exit`, `prompt` or `not_run`; null while it runs.",
             "type": [
               "string",
               "null"
@@ -8677,11 +8677,11 @@
           }
         },
         {
-          "description": "One line (no control characters), typed then submitted with Enter.",
+          "description": "One line (no control characters, tab included), typed then submitted with Enter.",
           "name": "command",
           "required": true,
           "schema": {
-            "description": "One line (no control characters), typed then submitted with Enter.",
+            "description": "One line (no control characters, tab included), typed then submitted with Enter.",
             "type": "string"
           }
         },

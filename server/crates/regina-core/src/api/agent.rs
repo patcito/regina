@@ -453,7 +453,8 @@ async fn wait_command(ctx: &Ctx, t: &Arc<Term>, p: &Value) -> RpcResult {
                 })
             };
             if let Some(done) = c.find(id) {
-                let mut r = base(true, "command", true);
+                // `not_run`: the shell gave the prompt back without starting the typed line.
+                let mut r = base(true, "command", done.end != "not_run");
                 r["exit_code"] = json!(done.exit_code);
                 r["signal"] = Value::Null;
                 r["duration_ms"] = json!(done.duration_ms());
@@ -497,9 +498,23 @@ pub async fn command(ctx: &Ctx, p: &Value) -> RpcResult {
     if line.trim().is_empty() {
         return Err(RpcError::invalid("command is empty"));
     }
-    if line.chars().any(|c| c.is_control() && c != '\t') {
-        return Err(RpcError::invalid("command must be one line without control characters"));
+    // No control character at all, tab included: typed without bracketed paste a tab
+    // completes, a newline or ESC would run or edit more than this one line.
+    if line.chars().any(char::is_control) {
+        return Err(RpcError::invalid("command must be one line without control characters (tabs included)"));
     }
+    let busy = |st: &crate::term::TermState| -> Option<RpcError> {
+        if let Some(r) = &st.rec.commands.running {
+            return Some(RpcError::new("busy", format!("{} is running command {} still", t.addr, r.id)).hint(format!("wait for it: rgn wait {}#{}", t.addr, r.id)));
+        }
+        if let Some(id) = st.rec.commands.typed {
+            return Some(
+                RpcError::new("busy", format!("{} has not started the line typed as command {id} yet (a continuation prompt?)", t.addr))
+                    .hint(format!("rgn read {}; rgn keys {} ctrl+c clears it", t.addr, t.addr)),
+            );
+        }
+        None
+    };
     {
         let st = t.lock();
         if !st.rec.live() || st.rec.pid.is_none() {
@@ -508,19 +523,39 @@ pub async fn command(ctx: &Ctx, p: &Value) -> RpcResult {
         if !st.rec.commands.marks {
             return Err(no_integration(&t));
         }
-        if let Some(r) = &st.rec.commands.running {
-            return Err(RpcError::new("busy", format!("{} is running command {} still", t.addr, r.id))
-                .hint(format!("wait for it: rgn wait {}#{}", t.addr, r.id)));
+        if let Some(e) = busy(&st) {
+            return Err(e);
         }
     }
     gate(Some(ctx), &ctx.core, &t).await?;
+    // The marks can be forged by any program's output (a `cat` of a file holding them):
+    // where the foreground process group is known, the shell itself must be in front,
+    // so a line meant for the shell is never typed into vim, ssh, a password prompt or
+    // an agent. Unknown (-1: no holder answer, Windows): the marks alone decide.
+    let (holder, shell) = {
+        let st = t.lock();
+        (st.holder.clone(), st.rec.pid)
+    };
+    if let (Some(h), Some(shell)) = (holder, shell) {
+        let pg = h.foreground(t.num).await;
+        if pg > 0 && i64::from(pg) != shell {
+            let name = crate::platform::process_facts(pg).and_then(|f| f["name"].as_str().map(String::from)).unwrap_or_else(|| format!("pid {pg}"));
+            return Err(RpcError::new("busy", format!("{} runs {name} in front of its shell", t.addr)).hint("wait for it to end, or rgn read it"));
+        }
+    }
     let id = {
         let mut st = t.lock();
-        if let Some(r) = &st.rec.commands.running {
-            return Err(RpcError::new("busy", format!("{} started command {} meanwhile", t.addr, r.id)).hint(format!("wait for it: rgn wait {}#{}", t.addr, r.id)));
+        if let Some(e) = busy(&st) {
+            return Err(e);
+        }
+        // A person's unfinished line at the prompt: typing would append this command to it.
+        if st.human.draft > 0 {
+            return Err(RpcError::new("busy", format!("{} has a line a person started typing at its prompt", t.addr)).hint("finish or clear it, then retry"));
         }
         st.rec.touch();
-        st.rec.commands.count + 1
+        let id = st.rec.commands.count + 1;
+        st.rec.commands.typed = Some(id);
+        id
     };
     deliver(&t, line).await?;
     Ok(json!({"terminal": t.addr, "command": id}))
