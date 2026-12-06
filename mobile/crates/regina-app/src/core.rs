@@ -1493,8 +1493,7 @@ impl AppCore {
                         self.transfer_answer(&host, token, result);
                     } else if self.git_calls.contains_key(&(host.clone(), token)) {
                         self.git_answer(&host, token, result);
-                    } else if self.icon_answer(&host, token, &result) {
-                    } else if self.agent_theme_answer(&host, token, &result) {
+                    } else if self.icon_answer(&host, token, &result) || self.agent_theme_answer(&host, token, &result) {
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
                     } else if self.previous_answer(&host, token, &result) {

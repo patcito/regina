@@ -16,8 +16,8 @@ pub(super) struct AgentTheme {
     wants: BTreeMap<HostId, Want>,
     /// What each host's core was last told, on this connection.
     told: BTreeMap<HostId, Want>,
-    /// The calls in flight.
-    calls: BTreeMap<(HostId, u64), Want>,
+    /// The calls in flight, and when each was sent.
+    calls: BTreeMap<(HostId, u64), (Want, f64)>,
     /// A host whose call failed: when it may be asked again.
     retry: BTreeMap<HostId, f64>,
     /// Each host's agents as its core last said (for Settings).
@@ -53,29 +53,33 @@ impl AppCore {
         for h in self.all_configs() {
             let host = h.id;
             if !self.backend().state(&host).is_connected() {
-                // A new connection is told again (the theme may have changed meanwhile).
+                // A new connection is told again (the theme may have changed meanwhile). A call in flight
+                // on the old one is never answered (the backend drops it with the line).
                 self.agent_theme.told.remove(&host);
                 self.agent_theme.retry.remove(&host);
+                self.agent_theme.calls.retain(|(h, _), _| *h != host);
                 continue;
             }
             if !self.agent_theme_offered(&host) {
                 continue;
             }
             let want = *self.agent_theme.wants.entry(host.clone()).or_insert_with(|| agent_theme::host_want(on, &global, &scopes, &host));
+            // A call unanswered for RETRY_MS is lost (a line re-dialled under it): asked again.
+            self.agent_theme.calls.retain(|(h, _), (_, at)| *h != host || now < *at + agent_theme::RETRY_MS);
             let busy = self.agent_theme.calls.keys().any(|(h, _)| *h == host);
             let waiting = self.agent_theme.retry.get(&host).is_some_and(|at| now < *at);
             if busy || waiting || self.agent_theme.told.get(&host) == Some(&want) {
                 continue;
             }
             if let Ok(token) = self.backend_mut().rpc(&host, agent_theme::METHOD, want.params()) {
-                self.agent_theme.calls.insert((host, token), want);
+                self.agent_theme.calls.insert((host, token), (want, now));
             }
         }
     }
 
     /// Whether an rpc answer is one of these calls; it is handled if so.
     pub(super) fn agent_theme_answer(&mut self, host: &str, token: u64, result: &Result<String, String>) -> bool {
-        let Some(want) = self.agent_theme.calls.remove(&(host.to_string(), token)) else { return false };
+        let Some((want, _)) = self.agent_theme.calls.remove(&(host.to_string(), token)) else { return false };
         match result.as_deref().map_err(|e| e.to_string()).and_then(agent_theme::from_answer) {
             Ok(agents) => {
                 self.agent_theme.told.insert(host.to_string(), want);
@@ -181,7 +185,7 @@ mod tests {
         let host = told(&app)[0].0.clone();
         // The core refused: told nothing, asked again after RETRY_MS, not before.
         app.agent_theme.told.remove(&host);
-        app.agent_theme.calls.insert((host.clone(), 999), Want::Light);
+        app.agent_theme.calls.insert((host.clone(), 999), (Want::Light, t));
         assert!(app.agent_theme_answer(&host, 999, &Err("unavailable: lost the line".into())));
         let n = told(&app).len();
         let t = settle(&mut app, t);
@@ -189,5 +193,26 @@ mod tests {
         settle(&mut app, t + agent_theme::RETRY_MS);
         assert_eq!(told(&app).len(), n + 1);
         assert!(!app.agent_theme_answer(&host, 12345, &Ok("{}".into())));
+    }
+
+    #[test]
+    fn a_call_the_line_dropped_does_not_stop_the_host_being_told() {
+        let mut app = demo(false);
+        app.set_agent_theme(true, light(), &[]);
+        let t = settle(&mut app, T0 + 1_000.0);
+        let host = told(&app)[0].0.clone();
+        // A call whose line was re-dialled under it: never answered.
+        app.agent_theme.told.remove(&host);
+        app.agent_theme.calls.insert((host.clone(), 999), (Want::Light, t));
+        let n = told(&app).len();
+        let t = settle(&mut app, t);
+        assert_eq!(told(&app).len(), n, "still waiting for it");
+        settle(&mut app, t + agent_theme::RETRY_MS);
+        assert_eq!(told(&app).len(), n + 1, "given up on and asked again");
+        // A host that went away: its call in flight is forgotten with the connection.
+        app.agent_theme.calls.insert((host.clone(), 998), (Want::Light, t));
+        app.mock.disconnect(&host);
+        app.poll_agent_theme(t + 1.0);
+        assert!(!app.agent_theme.calls.keys().any(|(h, _)| *h == host));
     }
 }
