@@ -34,6 +34,10 @@ pub struct Config {
     pub notes_quiet_ms: u64,
     pub draft_wait_ms: u64,
     pub headless: (u16, u16),
+    /// COMPAT W7a: how long a size-policy viewer that has the size keeps it
+    /// while `hidden` (its window covered or minimised, its app in the
+    /// background). Past it another viewer in use takes the size.
+    pub size_away_ms: u64,
     pub history_mb: f64,
     pub park_after_ms: u64,
     pub restore_screen: bool,
@@ -71,6 +75,7 @@ impl Default for Config {
             notes_quiet_ms: env_ms("REGINA_QUIET_MS", 3000),
             draft_wait_ms: env_ms("REGINA_DRAFT_MS", 60_000),
             headless: (200, 120),
+            size_away_ms: env_ms("REGINA_SIZE_AWAY_MS", 300_000),
             history_mb: 5.0,
             park_after_ms: 60_000,
             restore_screen: false,
@@ -201,6 +206,9 @@ impl Config {
         }
         if let Some(v) = secs_of("draft_wait")? {
             c.draft_wait_ms = v;
+        }
+        if let Some(v) = secs_of("size_away")? {
+            c.size_away_ms = v;
         }
         if let Some(v) = str_of("headless")? {
             c.headless = parse_size(&v).ok_or_else(|| bad("headless"))?;
@@ -336,6 +344,8 @@ mod tests {
         assert_eq!(c.headless, (80, 24));
         assert_eq!(c.wait_timeout_ms, 2500);
         assert_eq!(c.quic_clients, vec![Ok(("a".into(), "x".into(), false))]);
+        assert_eq!(Config::parse("size_away = 0.5\n", p).unwrap().size_away_ms, 500, "W7a size_away, seconds");
+        assert!(Config::parse("size_away = \"long\"\n", p).is_err());
         let e = Config::parse("this is = = not toml [", p).unwrap_err();
         assert_eq!(e.kind, "config");
         assert!(e.message.starts_with("/c/config.toml: invalid configuration at line 1, column "), "{}", e.message);

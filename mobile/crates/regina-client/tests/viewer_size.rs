@@ -1,10 +1,10 @@
 //! COMPAT W7a through regina-client against a real regina-core: the desktop
 //! and the phone (two clients) on one terminal. The phone opening it, sizing
-//! its canvas and focusing it never narrows the desktop; the phone in front
-//! (VIEW focused) once the desktop is not takes the size like a local
-//! terminal, and the phone put away (VIEW hidden) gives the desktop its size
-//! back. Both in front and used in turn, neither reflows the other. Every
-//! viewer is told the grid (RESIZE) to draw it.
+//! its canvas, coming to the front and typing never changes the desktop's
+//! size while the desktop shows the terminal (in front, behind another
+//! window, or covered for less than the core's `size_away`). Once the
+//! desktop closes it, the phone in use lays it out like a local terminal.
+//! Every viewer is told the grid (RESIZE) to draw it.
 
 mod common;
 
@@ -32,7 +32,7 @@ fn grid_told(screen: &Screen) -> Option<(u16, u16)> {
 }
 
 #[test]
-fn the_phone_never_narrows_the_desktop_and_takes_the_size_only_in_front() {
+fn the_phone_never_narrows_the_desktop_and_takes_the_size_once_it_is_gone() {
     let core = Core::start();
     let desk = Client::connect(core.host(), quick());
     assert!(connected(&desk).size_policy, "the core lists size_policy");
@@ -45,6 +45,7 @@ fn the_phone_never_narrows_the_desktop_and_takes_the_size_only_in_front() {
         ds.pump(&d, Duration::from_millis(50));
         (size_of(&desk, &address) == (190, 48)).then_some(())
     });
+    ds.events.clear();
 
     // The phone opens it: attach at its size, its canvas's RESIZE and FOCUS.
     let phone = Client::connect(core.host(), quick());
@@ -57,31 +58,40 @@ fn the_phone_never_narrows_the_desktop_and_takes_the_size_only_in_front() {
     assert_eq!(size_of(&desk, &address), (190, 48), "the screenshots' bug: the phone narrowed the desktop");
     assert_eq!(grid_told(&ps), Some((190, 48)), "the phone is told the desktop's grid and draws it");
 
-    // The desktop leaves the front (its window lost the focus): while it is
-    // in front it keeps the size, however much the phone is used.
-    d.view(VIEW_VISIBLE).unwrap();
-    ds.pump(&d, Duration::from_millis(400));
-    assert_eq!(size_of(&desk, &address), (190, 48), "nothing used since");
-    // Picked up: its app in front, showing the terminal.
-    p.view(VIEW_FOCUSED).unwrap();
+    // The person picks the phone up: the desktop's window behind another one,
+    // then covered; the phone in front and typed into. The desktop keeps it.
+    for view in [VIEW_VISIBLE, VIEW_HIDDEN] {
+        d.view(view).unwrap();
+        p.view(VIEW_FOCUSED).unwrap();
+        type_keys(&p, ":\r");
+        ps.pump(&p, Duration::from_millis(700));
+        ds.pump(&d, Duration::from_millis(50));
+        assert_eq!(size_of(&desk, &address), (190, 48), "view {view}: the phone in use leaves the desktop's size");
+    }
+    assert_eq!(grid_told(&ds), None, "the desktop was never told another grid");
+
+    // The desktop closes it: the phone in use lays it out at once, and its
+    // keyboard moves it like a local terminal.
+    drop(d);
     until("the phone's size", LONG, || {
         ps.pump(&p, Duration::from_millis(50));
         (size_of(&desk, &address) == (55, 22)).then_some(())
     });
+    p.resize(55, 30).unwrap();
+    until("the phone's keyboard", LONG, || {
+        ps.pump(&p, Duration::from_millis(50));
+        (size_of(&desk, &address) == (55, 30)).then_some(())
+    });
+    // The desktop opens it again: it draws the phone's grid, fitted.
+    let d = desk.attach_terminal(&address, opts(190, 48)).unwrap();
+    d.view(VIEW_FOCUSED).unwrap();
+    let mut ds = Screen::new();
     until("the desktop told the phone's grid", LONG, || {
         ds.pump(&d, Duration::from_millis(50));
-        (grid_told(&ds) == Some((55, 22))).then_some(())
+        (grid_told(&ds) == Some((55, 30))).then_some(())
     });
-
-    // Put away: the desktop's size again, and the desktop draws it.
-    p.view(VIEW_HIDDEN).unwrap();
-    until("the desktop's size back", LONG, || {
-        ds.pump(&d, Duration::from_millis(50));
-        (size_of(&desk, &address) == (190, 48) && grid_told(&ds) == Some((190, 48))).then_some(())
-    });
-    // The shell sees it.
     type_keys(&d, "stty size\r");
-    ds.until(&d, "48 190", LONG);
+    ds.until(&d, "30 55", LONG);
 }
 
 /// The 0.1.44 report: the desktop and the phone attached and in front at the

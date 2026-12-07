@@ -620,9 +620,11 @@ mode [Q-4].
 A PTY has one size, and the program in it lays itself out for that size. Under
 W7 every viewer that attaches, resizes or focuses takes it, so a phone opening
 a terminal to read it narrowed the desktop's to the phone's width. With
-`size_policy` the size follows the viewer the person is **using**, and every
-other viewer draws the PTY's grid at its own scale. Opt-in per attach; a
-legacy attach keeps W7 exactly, and both kinds can view one terminal.
+`size_policy` the screen that lays the terminal out keeps the size while it
+shows the terminal, and every other viewer draws the PTY's grid at its own
+scale: opening, using or resizing a second screen never changes the first
+one's grid. Opt-in per attach; a legacy attach keeps W7 exactly, and both
+kinds can view one terminal.
 
 - A size-policy viewer has a **view state**: `hidden` (not on any screen: the
   app in the background, another terminal shown, a headless bridge),
@@ -636,34 +638,36 @@ legacy attach keeps W7 exactly, and both kinds can view one terminal.
   Attaching otherwise, RESIZE, FOCUS, FACTS, AUTOMATIC_INPUT, SCHED_FOCUS and
   VIEW `visible`/`hidden` are not use. MUST.
 - **The size owner**: the viewer that has the size (the holder) keeps it
-  while it is `focused`, whatever other viewers do (input from another viewer
-  reaches the program and changes nothing else). A `visible` holder keeps it
-  until a viewer in tier 2 is used after the holder left `focused` (a use up
-  to 200 ms before that counts: a click in another window comes just before
-  this one's blur). A `hidden` or detached holder, a legacy holder, or no
-  holder: the newest used viewer in the highest tier, where tier 2 is a
-  `focused` size-policy viewer and any legacy non-observer once active (W7),
-  tier 1 a `visible` size-policy viewer; a `hidden` viewer, an observer and a
-  viewer never used own nothing. A viewer given the size while not `focused`
-  counts as having left the front then. The PTY takes the owner's last size.
-  With no owner the size stays as it is (a viewer only looking never shrinks
-  it); with no non-observer at all the headless rule of W7 applies. MUST
+  while it is attached and `focused` or `visible`, whatever other viewers do:
+  their attach, VIEW, input, RESIZE, FOCUS and detach reach the program (input)
+  or are remembered (their size) and change nothing else; the holder is sent
+  no RESIZE and no repaint for them. A `hidden` holder keeps it for the core's
+  `size_away` (S1, default 300 s) after it became `hidden`. A detached holder,
+  a `hidden` one past `size_away`, a legacy holder, or no holder: the newest
+  used viewer in the highest tier, where tier 2 is a `focused` size-policy
+  viewer and any legacy non-observer once active (W7), tier 1 a `visible`
+  size-policy viewer; a `hidden` viewer, an observer and a viewer never used
+  own nothing. A size-policy viewer attaching `focused` or `visible` while no
+  holder keeps the size is used (the first screen that shows a terminal lays
+  it out). The PTY takes the owner's last size. With no owner the size stays
+  as it is (a viewer only looking never shrinks it); with no non-observer at
+  all the headless rule of W7 applies. MUST
   [T: w7a_a_viewer_that_only_looks_never_sets_the_size,
-  w7a_the_phone_in_front_takes_the_size_and_gives_it_back,
-  w7a_two_screens_used_in_turn_keep_each_ones_ratio,
-  w7a_a_click_just_before_the_holders_blur_takes_the_size].
-- When it applies: input and a focused attach at once, and the owner's own
-  RESIZE at once (a window drag, a phone keyboard), except while a VIEW change
-  is settling: then the settle decides, with the owner's latest size (a key
-  while the holder's focus bounces moves nothing); a detach at once
-  (the next owner, W7); a VIEW change after **200 ms** without a newer VIEW for
-  that terminal, so focus bouncing between windows or a phone woken and locked
-  again (even one that reported its size meanwhile) never reflows the program.
-  Two viewers in front at once: the holder keeps the size, used in turn or
-  not (no ping-pong). MUST (the rules), SHOULD (200 ms)
-  [T: w7a_two_viewers_in_front_never_ping_pong,
-  w7a_typing_takes_the_size_and_a_detach_falls_back,
-  w7a_a_resize_during_the_settle_waits_for_it,
+  w7a_a_second_screen_never_changes_the_first_ones_grid,
+  w7a_the_size_moves_only_when_its_screen_goes_away,
+  w7a_the_first_screen_that_shows_it_lays_it_out].
+- When it applies: input and an attach at once, and the owner's own RESIZE
+  at once (a window drag, a phone keyboard; an owner that was not the holder,
+  a viewer in front while the holder is `hidden` past `size_away`, becomes the
+  holder), except while a VIEW change is settling: then the settle decides,
+  with the owner's latest size; a detach
+  at once (the next owner, W7); a VIEW change after **200 ms** without a
+  newer VIEW for that terminal, so focus bouncing between windows or a phone
+  woken and locked again (even one that reported its size meanwhile) never
+  reflows the program. Nothing re-evaluates the owner when `size_away`
+  passes: the next use does. MUST (the rules), SHOULD (200 ms, 300 s)
+  [T: w7a_a_resize_during_the_settle_waits_for_it,
+  w7a_the_owners_resize_makes_it_the_holder,
   w7a_a_key_during_the_holders_focus_bounce_moves_nothing].
 - **Told the grid**: a size-policy viewer gets RESIZE with the grid before its
   first paint (W4), and on every later grid change RESIZE then an
@@ -680,7 +684,8 @@ legacy attach keeps W7 exactly, and both kinds can view one terminal.
   still narrow the desktop; a new one never does. MUST
   [T: w7a_legacy_viewers_keep_the_last_active_rule, w15].
 - After a reconnect a viewer reattaches `resumed` with its current `view`; it
-  owns nothing until it is used again, and the size stays meanwhile (kept
+  owns nothing until it is used again, unless no holder keeps the size (then
+  it is used as on a first attach), and the size stays meanwhile (kept
   terminals keep their size across core restarts the same way). MUST.
 
 ### W8. Observers and resize notifications
@@ -1670,6 +1675,7 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `telegram` | bool | true | the Telegram bridge (`docs/telegram-bridge.md`); `false`: no bot is polled and every `telegram.*` method answers `disabled` | SHOULD |
 | `draft_wait` | seconds | 60 (`REGINA_DRAFT_MS`) | draft hold; 0 off | MUST |
 | `headless` | `"COLSxROWS"` | `200x120` | size with no viewer | MUST |
+| `size_away` | seconds | 300 (`REGINA_SIZE_AWAY_MS`) | how long a `hidden` size-policy holder keeps the size (W7a) | SHOULD |
 | `history_mb` | float | 5 | scrollback per terminal (MiB) | MUST |
 | `raw_ring_mb` | float | max(4, history_mb) | legacy raw output ring | MAY |
 | `park_after` | seconds | 60 | idle before parking; 0 off | MAY |
