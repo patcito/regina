@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **The desktop and the phone on one terminal no longer change each other's ratio.** In 0.1.44, with a terminal open on the desktop and on the phone at the same time, using one (a key, a tap, the phone's app coming to the front) moved the program to that screen's size, so the other screen jumped to a different number of columns and rows each time, and the desktop showed the phone's narrow grid in a corner of an empty window. Now the screen that has the size keeps it while it stays in front: you can type on either one at the same time, nothing to tap to take over, and the other screen draws the same grid scaled with its own proportions and centred in its own window, never reflowed. The size moves to another screen only when the one that has it leaves the front (its window loses the focus, is minimised, the screen locks, the phone goes to the background) and you then use the other one. Update the core and the apps (docs/viewer-size.md).
+
 ## [0.1.44] - 2026-12-07
 
 ### Read this first (one time)

@@ -15,23 +15,34 @@ with the rest of its window empty.
 
 ## The rule now (COMPAT W7a)
 
-The size follows the screen you are **using**. Every other screen shows the
-terminal at the size the program has, scaled to fit, and never changes it.
+The size follows the screen you are **using**, and stays with it while it is
+in front. Every other screen shows the terminal at the size the program has,
+scaled to fit its own window, and never changes it. Two screens in front at
+once both work: you can type on either, and neither one reflows the other.
 
 | What happens | The program's size |
 |---|---|
 | You work at the desktop | the desktop's window |
-| You open the terminal on the phone, the app in front | the phone's screen, after 200 ms (like a terminal on the phone) |
-| The phone's keyboard comes up or it rotates | follows the phone at once |
+| You open the terminal on the phone, the app in front, the desktop window not in front (unfocused, minimised, the screen locked) | the phone's screen, after 200 ms (like a terminal on the phone) |
+| The same with the desktop window in front | unchanged: the phone shows the desktop's grid fitted to its screen |
+| You type or tap on the phone while the desktop window is in front | unchanged: the keys reach the program, the phone keeps drawing the desktop's grid |
+| You type or click at the desktop while the phone has the size and is in front | unchanged: the keys reach the program, the desktop draws the phone's grid, centred and scaled |
+| The phone's keyboard comes up or it rotates, while it has the size | follows the phone at once |
 | The phone goes to the background, locks, or opens another terminal | back to the desktop's (after 200 ms) |
-| You click, scroll or type at the desktop again, or its window gets the focus | the desktop's |
+| The screen that has the size leaves the front (its window loses the focus), and you then use another one in front | the one you use, after 200 ms (a key: at once) |
+| The screen that has the size leaves the front and nothing else is used | unchanged |
 | A screen only shows it (an unfocused window, a pane without focus) | unchanged |
 | A headless viewer (a bridge, a bot) | unchanged, always |
-| Two screens in front at once (two desktops, a phone on the desk) | the one used last; nothing moves while both only display |
-| The screen in use closes or loses its connection | the one used before it, if it is still open; else unchanged |
+| The screen that has the size is hidden, closes or loses its connection | the one used last that is still in front, else on screen; else unchanged |
 
-Nothing to press, no prompt: the app tells the core how it shows each
-terminal, and the core decides.
+Nothing to press, no prompt, no take-over: the app tells the core how it shows
+each terminal, and the core decides.
+
+"Used" is a key, a click, a tap or a scroll in the terminal, or the screen
+coming to the front (the phone's app opened on it, the desktop's window
+getting the focus). A use that comes up to 200 ms before the screen with the
+size leaves the front counts as after it: clicking another window on the same
+desktop moves the focus there just after the click.
 
 ## How it works
 
@@ -45,18 +56,25 @@ terminal, and the core decides.
   one window: when one canvas is hidden every terminal is, and only one
   terminal is in use at a time (another one in use before is only visible on
   the desktop, hidden on the phone).
-- **The core picks the owner**: the most recently used viewer that is in
-  front (focused, or a legacy viewer); else one that is on screen; never a
-  hidden one. Typing and a press are use. A change of view takes effect after
-  200 ms without a newer one, so focus bouncing never reflows the program.
+- **The core picks the owner**: the viewer that has the size keeps it while
+  it is in front (focused), whatever the other viewers do. When it is only on
+  screen (visible) it keeps it until another viewer in front is used after it
+  left the front. When it is hidden or gone, the size goes to the most
+  recently used viewer in front (focused, or a legacy viewer); else one that
+  is on screen; never a hidden one. Typing and a press are use. A change of
+  view takes effect after 200 ms without a newer one, so focus bouncing never
+  reflows the program.
 - **Every viewer draws the PTY's grid.** The core tells each one the grid
   (RESIZE, then a repaint) whenever it changes. The canvas draws a grid that
-  is not its own whole: scaled down to fit (a desktop-wide grid on a phone,
-  down to 3 pt) or at its own font size with the rest of the area empty (the
-  phone's grid on the desktop), never scaled up and never reflowed. It still
-  tells the core its own size, which the core uses when that screen is the
-  one in use again. Programs that redraw on SIGWINCH (Claude Code, Gemini CLI,
-  Codex, vim) redraw at each owner change, as in any terminal resized.
+  is not its own whole, with its cells' own proportions, never stretched and
+  never reflowed: scaled until it fills the canvas one way (down to 3 pt for a
+  desktop-wide grid on a phone, up to twice the font for the phone's grid on
+  a desktop window) and centred the other way, so the canvas keeps its own
+  size and ratio and the grid sits in the middle with bars beside or above
+  it. It still tells the core its own size, which the core uses when that
+  screen is the one in use again. Programs that redraw on SIGWINCH (Claude
+  Code, Gemini CLI, Codex, vim) redraw at each owner change, as in any
+  terminal resized.
 
 ## Compatibility
 
@@ -85,8 +103,15 @@ the same agent delivery.
 - The phone's keyboard or a rotation changes the phone's canvas before the
   core has resized: for one round trip the phone draws the old grid scaled
   to the new area, then the program redraws at the new size.
-- macOS's host does not report the window's focus to canvases: there a click,
-  a scroll or a key in the terminal says the desktop is in use again.
-- There is no pinch-zoom or pan of a fitted grid yet; the phone shows a
-  desktop grid scaled to its width only while the phone is not the one in
-  use, which with this rule is rare.
+- There is no pinch-zoom or pan of a fitted grid yet: a desktop-wide grid on
+  a phone, while the desktop window is in front, is small. Typing on the
+  phone works meanwhile; the phone gets its own size once the desktop window
+  is no longer in front (another window focused, minimised, the screen
+  locked) and the phone is used.
+- A screen that has the size and loses its connection gives it to the one in
+  front at once; reconnected, it gets it back only once that one leaves the
+  front, as any other screen would.
+- macOS's host does not report the window's focus to canvases, so a Mac
+  desktop window showing the terminal in its focused pane stays in front
+  until it is minimised or another pane or tab is focused: until then the
+  phone draws the Mac's grid fitted instead of taking the size.
