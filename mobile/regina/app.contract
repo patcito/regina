@@ -3082,7 +3082,7 @@ component Regina
   action onPaneCanvas(key: string, t: string)
     if key == termKey
       onCanvas(t)
-    else
+    else if t != "select-menu"
       send paneSent = terminalMessage(key, t)
   action openContextLink
     send termSent = terminalMessage(termKey, "open-context")
@@ -3155,14 +3155,19 @@ component Regina
   // session (data/src/terminal.rs), which encodes keys for the terminal's
   // modes and hands them to AppCore; each send answers the new frame.
   action onCanvas(t: string)
-    if t.startsWith("font ")
-      fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
-    // The terminal has no visible field to tap: a tap on the grid focuses the
-    // invisible one, which is what brings the soft keyboard up (Exact hands
-    // Android keys only to a focused field).
-    if t.startsWith("tap ")
-      focus("term-input")
-    send termSent = terminalMessage(termKey, t)
+    // A double tap selected a word or a whole URL (every row it wraps over): the terminal's menu opens
+    // with Copy, as a long press has the system open it. The terminal itself has nothing to do with it.
+    if t == "select-menu"
+      showPopover("term-ctx")
+    else
+      if t.startsWith("font ")
+        fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
+      // The terminal has no visible field to tap: a tap on the grid focuses the
+      // invisible one, which is what brings the soft keyboard up (Exact hands
+      // Android keys only to a focused field).
+      if t.startsWith("tap ")
+        focus("term-input")
+      send termSent = terminalMessage(termKey, t)
   // The field is written back after each answer (`afterTerm`), with the
   // sentinels the session asks for: Exact drops a value that does not answer
   // the field's newest edit, and the session tells which one the field holds
@@ -5187,7 +5192,7 @@ component Regina
             image "symbol:copy"
             text "Copy Link"
           hr
-        if tframe.selection != ""
+        if tf.selection != ""
           button press=copySelection popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy"
             image "symbol:copy"
             text "Copy"

@@ -1346,7 +1346,7 @@ impl<L: Link> TerminalSession<L> {
     pub fn msg(&mut self, m: &Msg, now: Instant) -> Changed {
         match m {
             Msg::Size { cols, rows, cell_w, cell_h } => self.resize(*cols, *rows, (*cell_w, *cell_h)),
-            Msg::Font(_) | Msg::Open(_) => Changed::default(),
+            Msg::Font(_) | Msg::Open(_) | Msg::SelectMenu => Changed::default(),
             Msg::Scroll(n) => self.scroll(*n),
             Msg::ScrollBottom => {
                 if self.term.scrollbar().from_bottom() > 0 {

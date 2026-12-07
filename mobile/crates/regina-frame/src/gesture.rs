@@ -3,9 +3,12 @@
 //! display clock, producing [`Msg`]s for the terminal.
 //!
 //! One finger:
-//! - **tap**: opens a link under it, or (a program that asked for the mouse)
-//!   clicks there, or else is a plain [`Msg::Tap`] (the view shows the
-//!   keyboard). Two taps select a word, three a line.
+//! - **tap**: opens a link under it (once no second tap follows, within
+//!   [`MULTI_TAP_MS`]), or (a program that asked for the mouse) clicks there,
+//!   or else is a plain [`Msg::Tap`] (the view shows the keyboard). Two taps
+//!   select a word, or the whole URL under them, wrapped rows and all (on a
+//!   link even when the program has the mouse); three a line. Either then asks
+//!   the view for its menu ([`Msg::SelectMenu`]: Copy).
 //! - **long press** (held still for [`LONG_PRESS_MS`]): selects the word,
 //!   and the drag that follows extends the selection; lifting sets it.
 //! - **drag**: scrolls the scrollback smoothly, with momentum after a fling.
@@ -107,6 +110,9 @@ pub struct Gesture {
     fling_at: (f32, f32),
     /// Recent taps (time, cell) for double and triple taps.
     taps: Vec<(f64, (u16, u16))>,
+    /// A tap on a link, opened once no second tap follows ([`MULTI_TAP_MS`]):
+    /// a double tap on a link selects it instead of leaving for the browser.
+    open_after: Option<(f64, String)>,
     /// The pinch's scale against the font when it began.
     zoom: Option<f32>,
     zoom_base: f32,
@@ -146,6 +152,7 @@ impl Gesture {
             fling: None,
             fling_at: (0.0, 0.0),
             taps: Vec::new(),
+            open_after: None,
             zoom: None,
             zoom_base: 0.0,
             buttons: 0,
@@ -169,7 +176,8 @@ impl Gesture {
         // A finger held still is waiting for its long press: the canvas ticks
         // at its full rate so the press starts on time (an idle canvas draws a
         // few frames a second, which put the selection after Android's menu).
-        self.fling.is_some() || matches!(self.state, State::Pressed { .. })
+        // A tap on a link waits for a second one: ticking opens it on time.
+        self.fling.is_some() || self.open_after.is_some() || matches!(self.state, State::Pressed { .. })
     }
 
     /// The canvas went away or lost the pointer: forget everything in flight.
@@ -182,6 +190,7 @@ impl Gesture {
         }
         self.buttons = 0;
         self.fling = None;
+        self.open_after = None;
         self.zoom = None;
         self.pending = 0.0;
         self.wheeled = 0.0;
@@ -223,6 +232,7 @@ impl Gesture {
                         State::Pressed { touch: Touch { id, x, y }, start, at: t0 }
                     }
                 } else {
+                    self.open_after = None;
                     self.samples.push((at, y));
                     self.pan(view, y - start.1, (x, y), &mut out);
                     State::Panning { touch: Touch { id, x, y } }
@@ -235,7 +245,7 @@ impl Gesture {
                         out.push(Msg::SelectDone);
                     }
                 } else {
-                    self.tap(view, cell(touch.x, touch.y), at, &mut out);
+                    self.tap(view, cell(touch.x, touch.y), t0, at, &mut out);
                 }
                 State::Idle
             }
@@ -344,6 +354,13 @@ impl Gesture {
     /// begins, and a fling advances.
     pub fn tick(&mut self, view: &View, now: f64) -> Vec<Msg> {
         let mut out = Vec::new();
+        // Not while a finger is down: it may be the second tap, which [`Gesture::tap`] counts from its press.
+        if !matches!(self.state, State::Pressed { .. })
+            && self.open_after.as_ref().is_some_and(|(t, _)| now - t > MULTI_TAP_MS)
+            && let Some((_, uri)) = self.open_after.take()
+        {
+            out.push(Msg::Open(uri));
+        }
         if let State::Pressed { touch, at, .. } = self.state.clone()
             && now - at >= LONG_PRESS_MS
         {
@@ -492,6 +509,8 @@ impl Gesture {
     }
 
     fn long_press(&mut self, view: &View, touch: Touch, out: &mut Vec<Msg>) -> State {
+        // A press held on (or a drag) after a tap on a link is something else: the link stays shut.
+        self.open_after = None;
         // Selects even where the program has the mouse: a finger cannot hold
         // Shift, and a drag there turns the wheel, so this is the one way a
         // phone selects in tmux, vim or less (it was the program's right click).
@@ -500,20 +519,26 @@ impl Gesture {
         State::Selecting { touch, cell: c }
     }
 
-    fn tap(&mut self, view: &View, c: (u16, u16), at: f64, out: &mut Vec<Msg>) {
-        // A tap continues the series when it follows the previous one closely, at the same place.
+    /// A tap pressed at `down` and lifted at `at`.
+    fn tap(&mut self, view: &View, c: (u16, u16), down: f64, at: f64, out: &mut Vec<Msg>) {
+        // A tap continues the series when it is pressed soon after the previous one lifted, at the same
+        // place. Timed from the press, as the link's open is ([`Gesture::tick`] waits while a finger is
+        // down): a second tap that is slow to lift still selects, and never also opens the link.
         let follows = self
             .taps
             .last()
-            .is_some_and(|(t, tc)| at - t <= MULTI_TAP_MS && tc.0.abs_diff(c.0) <= 1 && tc.1 == c.1);
+            .is_some_and(|(t, tc)| down - t <= MULTI_TAP_MS && tc.0.abs_diff(c.0) <= 1 && tc.1 == c.1);
         if !follows {
             self.taps.clear();
+        } else {
+            // A second or third tap: never the link's open, whatever the tap then does.
+            self.open_after = None;
         }
         self.taps.push((at, c));
         match self.taps.len() {
             1 => {
                 if let Some(uri) = (view.link_at)(c.0, c.1) {
-                    out.push(Msg::Open(uri));
+                    self.open_after = Some((at, uri));
                 } else if view.mouse {
                     out.push(mouse(MouseAction::Press, Button::Left, c));
                     out.push(mouse(MouseAction::Release, Button::Left, c));
@@ -521,10 +546,14 @@ impl Gesture {
                     out.push(Msg::Tap { col: c.0, row: c.1 });
                 }
             }
-            n if !view.mouse => {
+            // A link selects even where the program has the mouse: its first tap
+            // sent the program nothing, and a link is what a double tap is for.
+            n if !view.mouse || (view.link_at)(c.0, c.1).is_some() => {
+                self.open_after = None;
                 let unit = if n == 2 { SelectUnit::Word } else { SelectUnit::Line };
                 out.push(Msg::SelectStart { col: c.0, row: c.1, unit });
                 out.push(Msg::SelectDone);
+                out.push(Msg::SelectMenu);
                 if n >= 3 {
                     self.taps.clear();
                 }
@@ -619,7 +648,12 @@ mod tests {
         assert_eq!(g.pointer(&v, 1, Phase::Up, 36.0, 46.0, 80.0), vec![Msg::Tap { col: 3, row: 2 }]);
         let v = view(false, &link);
         g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 1000.0);
-        assert_eq!(g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 1050.0), vec![Msg::Open("https://regina.example".into())]);
+        // A link opens once no second tap follows: the canvas ticks until then.
+        assert!(g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 1050.0).is_empty());
+        assert!(g.animating(), "waiting to see whether a second tap follows");
+        assert!(g.tick(&v, 1050.0 + MULTI_TAP_MS).is_empty(), "not yet");
+        assert_eq!(g.tick(&v, 1051.0 + MULTI_TAP_MS), vec![Msg::Open("https://regina.example".into())]);
+        assert!(!g.animating());
         let v = view(true, &no_link);
         g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 2000.0);
         assert_eq!(
@@ -639,14 +673,97 @@ mod tests {
         assert_eq!(tap(&mut g, 0.0), vec![Msg::Tap { col: 5, row: 1 }]);
         assert_eq!(
             tap(&mut g, 200.0),
-            vec![Msg::SelectStart { col: 5, row: 1, unit: SelectUnit::Word }, Msg::SelectDone]
+            vec![Msg::SelectStart { col: 5, row: 1, unit: SelectUnit::Word }, Msg::SelectDone, Msg::SelectMenu]
         );
         assert_eq!(
             tap(&mut g, 400.0),
-            vec![Msg::SelectStart { col: 5, row: 1, unit: SelectUnit::Line }, Msg::SelectDone]
+            vec![Msg::SelectStart { col: 5, row: 1, unit: SelectUnit::Line }, Msg::SelectDone, Msg::SelectMenu]
         );
         // Long after: a fresh single tap.
         assert_eq!(tap(&mut g, 2000.0), vec![Msg::Tap { col: 5, row: 1 }]);
+    }
+
+    /// The owner: a double tap on a long URL (a sign-in link) must select it to copy, not open it on
+    /// the first tap. The selection is the session's (a word, which on a URL is the whole URL); the
+    /// menu (Copy) is asked for after it. With a program that has the mouse, a link still selects.
+    #[test]
+    fn a_double_tap_on_a_link_selects_it_and_never_opens_it() {
+        for mouse_mode in [false, true] {
+            let mut g = Gesture::new();
+            let v = view(mouse_mode, &link);
+            g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0);
+            assert!(g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 40.0).is_empty(), "mouse={mouse_mode}: nothing yet");
+            assert!(g.tick(&v, 100.0).is_empty());
+            g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 150.0);
+            assert_eq!(
+                g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 190.0),
+                vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Word }, Msg::SelectDone, Msg::SelectMenu],
+                "mouse={mouse_mode}"
+            );
+            // Long after: the link never opened.
+            assert!(g.tick(&v, 2000.0).is_empty(), "mouse={mouse_mode}");
+            assert!(!g.animating());
+        }
+        // A drag after a tap on a link scrolls, and the link stays shut.
+        let mut g = Gesture::new();
+        let v = view(false, &link);
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0);
+        g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 40.0);
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 100.0);
+        g.pointer(&v, 1, Phase::Move, 35.0, 105.0, 120.0);
+        assert!(!g.tick(&v, 1000.0).iter().any(|m| matches!(m, Msg::Open(_))));
+        // Off a link, with the mouse, a double tap is still two clicks.
+        let mut g = Gesture::new();
+        let v = view(true, &no_link);
+        let click = vec![mouse(MouseAction::Press, Button::Left, (5, 1)), mouse(MouseAction::Release, Button::Left, (5, 1))];
+        g.pointer(&v, 1, Phase::Down, 55.0, 25.0, 0.0);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 55.0, 25.0, 40.0), click);
+        g.pointer(&v, 1, Phase::Down, 55.0, 25.0, 100.0);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 55.0, 25.0, 140.0), click);
+    }
+
+    /// A second tap pressed in time but slow to lift: the display ticks past the wait while the
+    /// finger is down, and the link must not open then (it would leave for the browser on a double
+    /// tap, and open a second time after it). The series is timed from the second press.
+    #[test]
+    fn a_slow_second_tap_on_a_link_still_selects_and_never_opens_it() {
+        for mouse_mode in [false, true] {
+            let mut g = Gesture::new();
+            let v = view(mouse_mode, &link);
+            g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0);
+            assert!(g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 40.0).is_empty());
+            // Pressed 300 ms after the first lift, lifted 380 ms after it.
+            g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 340.0);
+            assert!(g.tick(&v, 40.0 + MULTI_TAP_MS + 10.0).is_empty(), "mouse={mouse_mode}: a finger is down");
+            assert_eq!(
+                g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 420.0),
+                vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Word }, Msg::SelectDone, Msg::SelectMenu],
+                "mouse={mouse_mode}"
+            );
+            assert!(g.tick(&v, 3000.0).is_empty(), "mouse={mouse_mode}: never opened");
+        }
+        // Pressed too late: two single taps, and the link opens once (the second tap's).
+        let mut g = Gesture::new();
+        let v = view(false, &link);
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0);
+        g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 40.0);
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 40.0 + MULTI_TAP_MS + 1.0);
+        assert!(g.tick(&v, 40.0 + MULTI_TAP_MS + 5.0).is_empty(), "a finger is down");
+        assert!(g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 400.0).is_empty());
+        let mut opened = g.tick(&v, 500.0);
+        opened.extend(g.tick(&v, 3000.0));
+        assert_eq!(opened, vec![Msg::Open("https://regina.example".into())]);
+        // With the mouse, a second tap beside the link (off it) clicks, and the link stays shut.
+        let mut g = Gesture::new();
+        let v = view(true, &link);
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0);
+        g.pointer(&v, 1, Phase::Up, 35.0, 45.0, 40.0);
+        g.pointer(&v, 1, Phase::Down, 45.0, 45.0, 100.0);
+        assert_eq!(
+            g.pointer(&v, 1, Phase::Up, 45.0, 45.0, 140.0),
+            vec![mouse(MouseAction::Press, Button::Left, (4, 2)), mouse(MouseAction::Release, Button::Left, (4, 2))]
+        );
+        assert!(g.tick(&v, 3000.0).is_empty());
     }
 
     #[test]

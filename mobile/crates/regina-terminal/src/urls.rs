@@ -37,15 +37,20 @@ static PATHS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("{rooted_path}|{bare_path}|{bare_undotted}")).expect("path pattern")
 });
 
+/// Whether `text` begins with a URL scheme this module recognizes.
+pub(crate) fn starts_with_scheme(text: &str) -> bool {
+    SCHEMES.iter().any(|s| text.starts_with(s))
+}
+
 /// The row's text with each character's column, in one pass. A blank and a
 /// wide character's tail each stand for one column, so columns stay true.
-fn row(cells: &[&str]) -> (String, Vec<u16>) {
+fn row(cells: &[&str]) -> (String, Vec<usize>) {
     let mut text = String::new();
-    let mut cols: Vec<u16> = Vec::new();
+    let mut cols: Vec<usize> = Vec::new();
     for (i, c) in cells.iter().enumerate() {
         let s = if c.is_empty() { " " } else { c };
         for _ in s.char_indices() {
-            cols.push(i as u16);
+            cols.push(i);
         }
         text.push_str(s);
     }
@@ -55,6 +60,12 @@ fn row(cells: &[&str]) -> (String, Vec<u16>) {
 /// The URLs in one row, as (first column, last column, URL). `cells` is the
 /// row's cells (empty for blanks and wide tails), as the frame has them.
 pub fn find(cells: &[&str]) -> Vec<(u16, u16, String)> {
+    find_spans(cells).into_iter().map(|(a, b, url)| (a as u16, b as u16, url)).collect()
+}
+
+/// The same over any number of cells (a line soft-wrapped over many rows,
+/// joined): (first cell, last cell, URL) as indexes into `cells`.
+pub fn find_spans(cells: &[&str]) -> Vec<(usize, usize, String)> {
     let (text, cols) = row(cells);
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -144,7 +155,7 @@ pub fn find_paths(cells: &[&str]) -> Vec<(u16, u16, String)> {
         if without_line_suffix(&matched).chars().all(|c| c == '/' || c == '.') {
             continue;
         }
-        out.push((cols[start], cols[end - 1], matched));
+        out.push((cols[start] as u16, cols[end - 1] as u16, matched));
     }
     out
 }
@@ -163,7 +174,8 @@ pub fn find_all(cells: &[&str]) -> Vec<(u16, u16, String)> {
     out
 }
 
-fn is_url_char(c: char) -> bool {
+/// Whether a character can be part of a URL.
+pub(crate) fn is_url_char(c: char) -> bool {
     c.is_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
 }
 

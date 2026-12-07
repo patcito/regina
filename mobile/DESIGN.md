@@ -135,7 +135,8 @@ connect or disconnect, the pinned fingerprint and how it was pinned, remove.
 - **Grid:** the libghostty-vt grid, monospace, the terminal's own palette
   (diff greens and reds, bold, dim) exactly as the program wrote it. Wide
   characters take two cells. Scrolls into scrollback with one finger;
-  selection by long press, extended with handles; two fingers scroll the
+  selection by long press, extended with handles; a double tap selects a
+  word, or a whole URL across its wrapped rows, and opens the menu with Copy; two fingers scroll the
   program (mouse reporting) when it asks for the mouse.
 - **Input:** there is **no visible input field**: text goes straight into
   the grid, as in the desktop app and every native terminal. The soft

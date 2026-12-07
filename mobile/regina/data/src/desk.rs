@@ -248,6 +248,9 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
         }
         // keyEdit(op, row, entry, chord, force): op is bind, unbind or reset; force is "replace",
         // "risky" or both (comma between), what the person already said yes to.
+        // No edit named (the bake, a first frame): nothing is read or written, and the answer is the placeholder's.
+        // Reading the table here wrote the default keys.json and answered "unknown edit".
+        "keyEdit" if text(args, 0).is_empty() => return placeholder(source).map(Ok),
         "keyEdit" => key_edit(&dir, &text(args, 0), &text(args, 1), &text(args, 2), &text(args, 3), &text(args, 4)),
         "keysReset" => match keymap::reset(&dir) {
             Ok(()) => reply(true, ""),

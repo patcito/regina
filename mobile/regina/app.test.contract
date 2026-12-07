@@ -1926,6 +1926,154 @@ test "a secondary click on a terminal opens its menu, whose Find opens the bar a
   clock settle
   expect tree has "pane-area"
 
+// The owner: a sign-in link a program prints (`aws login`) runs over many rows, and a double tap on it must select
+// all of it, to copy, not only its part on that row. The phone's canvas posts the same messages as this text-only
+// grid's double click (regina-frame's gesture: `select <col> <row> word`, `select-done`, `select-menu`); the demo
+// shell's terminal is 80 columns wide, so a long command wraps over several rows the terminal marks as wrapped.
+// The link is a fake one. A double tap selects the whole URL whichever of its rows it lands on, leaves the
+// punctuation after it out, copies it on one line, and opens the terminal's menu with Copy.
+test "a double tap on a URL wrapped over several rows selects all of it, without the punctuation after it, and offers Copy"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  // 268 characters on the prompt's line: rows 0 to 3, the URL from column 36 of row 0.
+  type "terminal-input" "echo (sign in at https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef0123456789abcdef&client_id=regina-test-client&code_challenge=FAKEchallengeFAKEchallengeFAKE&state=x%2Fy)." append
+  clock data
+  clock +1000
+  clock data
+  tap "line-demoair~2-0" at 315 8
+  tap "line-demoair~2-0" at 315 8
+  clock data
+  clock settle
+  expect state tf.selection == "https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef0123456789abcdef&client_id=regina-test-client&code_challenge=FAKEchallengeFAKEchallengeFAKE&state=x%2Fy"
+  expect tree has "ctx-copy"
+  tap "ctx-copy"
+  clock data
+  clock settle
+  expect state toast == "Copied"
+  // Off the URL, a double tap takes the word under it, and the menu opens again.
+  tap "line-demoair~2-0" at 27 8
+  tap "line-demoair~2-0" at 27 8
+  clock data
+  clock settle
+  expect state tf.selection == "~/code/marketing"
+  expect tree has "ctx-copy"
+
+test "a double tap on a URL that ends on the screen's last row selects all of it"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  // The prompt is on row 20 of 24; the command runs over rows 20 to 23, the last, with nothing after it.
+  type "terminal-input" "echo https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef0123456789abcdef&client_id=regina-test-client&code_challenge=FAKEchallengeFAKEchallengeFAKE&state=x%2Fy" append
+  clock data
+  clock +1000
+  clock data
+  tap "line-demoair~2-20" at 237 8
+  tap "line-demoair~2-20" at 237 8
+  clock data
+  clock settle
+  expect state tf.selection == "https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef0123456789abcdef&client_id=regina-test-client&code_challenge=FAKEchallengeFAKEchallengeFAKE&state=x%2Fy"
+  expect tree has "ctx-copy"
+
+test "two URLs on rows next to each other are selected one at a time"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo https://one.example/a" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo https://two.example/b" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "https://one.example/a"
+  tap "line-demoair~2-1" at 42 8
+  tap "line-demoair~2-1" at 42 8
+  clock data
+  clock settle
+  expect state tf.selection == "https://one.example/a"
+  // The menu is open over the terminal: Copy closes it (a tap elsewhere would only dismiss it).
+  expect tree has "ctx-copy"
+  tap "ctx-copy"
+  clock settle
+  tap "line-demoair~2-2" at 237 8
+  tap "line-demoair~2-2" at 237 8
+  clock data
+  clock settle
+  expect state tf.selection == "https://two.example/b"
+
 test "Settings > Terminal has the selection, clipboard and screen settings, which are kept and found by search"
   stored demoMode true
   clock +1000
