@@ -165,6 +165,10 @@ pub struct SelectionMarks {
     pub end: Option<(u16, u16)>,
 }
 
+/// A cell of the whole screen: its row from the top of the scrollback (row 0
+/// the oldest row held), and its column.
+pub type Abs = (u64, u16);
+
 /// A link a cell belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Link {
@@ -237,6 +241,20 @@ pub struct Frame {
     pub scroll: ScrollInfo,
     /// The selection's ends.
     pub marks: SelectionMarks,
+    /// The selection's first and last cells on the whole screen, when there is
+    /// one. The producer leaves the cells in their own colours and the canvas
+    /// paints the selection over them ([`Frame::paint_selection`]), so it can
+    /// draw one it moved itself before the terminal's answer comes back.
+    pub sel: Option<(Abs, Abs)>,
+    /// What turns a row of this frame's scrollback into a row id that stays
+    /// with its text: `id = row + row_base`. The producer moves it when rows
+    /// are dropped off the top of a full scrollback (up) or history is put in
+    /// above it (down), so an id names the same text across frames.
+    pub row_base: i64,
+    /// The number of the last canvas message the producer applied
+    /// ([`crate::msg::with_origin`]): the canvas keeps drawing its own
+    /// selection until the terminal has caught up with it.
+    pub sel_ack: u32,
     /// The selected text, when there is a selection (capped by the producer).
     pub selection_text: String,
     /// The links cells point into.
@@ -297,6 +315,48 @@ impl Frame {
         (c.link > 0).then(|| self.links.get(c.link as usize - 1)).flatten()
     }
 
+    /// The selection `range` (whole-screen cells, in order) painted over the
+    /// cells in the frame's selection colour, with its handles' marks; `None`
+    /// leaves every cell in its own colours and no marks. The rows just above
+    /// and below the viewport are painted too.
+    pub fn paint_selection(&mut self, range: Option<(Abs, Abs)>) {
+        let (offset, rows, cols, colour) = (self.scroll.offset, self.rows, self.cols, self.selection);
+        self.marks = SelectionMarks::default();
+        let Some((a, b)) = range else { return };
+        let paint = |cells: &mut [FrameCell], abs: u64| {
+            if abs < a.0 || abs > b.0 {
+                return;
+            }
+            for (col, c) in cells.iter_mut().enumerate() {
+                let p = (abs, col as u16);
+                if a <= p && p <= b {
+                    c.bg = colour;
+                    c.attrs.set(Attrs::SELECTED, true);
+                }
+            }
+        };
+        let w = cols as usize;
+        if w > 0 {
+            for (r, row) in self.cells.chunks_mut(w).enumerate() {
+                paint(row, offset + r as u64);
+            }
+        }
+        if let (Some(row), Some(abs)) = (self.above.as_mut(), offset.checked_sub(1)) {
+            paint(row, abs);
+        }
+        if let Some(row) = self.below.as_mut() {
+            paint(row, offset + rows as u64);
+        }
+        if let Some(c) = self.cursor.as_mut() {
+            let p = (offset + c.row as u64, c.col);
+            if a <= p && p <= b {
+                c.text_color = colour;
+            }
+        }
+        let view = |p: Abs| (p.0 >= offset && p.0 < offset + rows as u64).then(|| (p.1, (p.0 - offset) as u16));
+        self.marks = SelectionMarks { start: view(a), end: view(b) };
+    }
+
     /// Whether a [`modes`] bit is set.
     pub fn mode(&self, bit: u32) -> bool {
         self.modes & bit != 0
@@ -338,6 +398,18 @@ impl Frame {
                 }
             }
         }
+        match self.sel {
+            None => w.u8(0),
+            Some((a, b)) => {
+                w.u8(1);
+                for (row, col) in [a, b] {
+                    w.u64(row);
+                    w.u16(col);
+                }
+            }
+        }
+        w.u64(self.row_base as u64);
+        w.u32(self.sel_ack);
         w.str(&self.preedit);
         w.str(&self.selection_text);
         w.u16(self.links.len() as u16);
@@ -438,6 +510,13 @@ impl Frame {
             Ok(if r.u8()? == 1 { Some((r.u16()?, r.u16()?)) } else { None })
         };
         f.marks = SelectionMarks { start: mark(&mut r)?, end: mark(&mut r)? };
+        if r.u8()? == 1 {
+            let a = (r.u64()?, r.u16()?);
+            let b = (r.u64()?, r.u16()?);
+            f.sel = Some((a, b));
+        }
+        f.row_base = r.u64()? as i64;
+        f.sel_ack = r.u32()?;
         f.preedit = r.str()?;
         f.selection_text = r.str()?;
         let links = r.u16()?;
@@ -489,7 +568,7 @@ impl Frame {
     }
 }
 
-const MAGIC: &[u8] = b"RGF2";
+const MAGIC: &[u8] = b"RGF3";
 /// A frame larger than any phone grid is refused (500 x 500 cells).
 const MAX_CELLS: usize = 250_000;
 
@@ -666,6 +745,9 @@ mod tests {
         });
         f.scroll = ScrollInfo { total: 100, offset: 40, len: 2 };
         f.marks = SelectionMarks { start: Some((0, 0)), end: None };
+        f.sel = Some(((40, 0), (41, 2)));
+        f.row_base = -7;
+        f.sel_ack = 9;
         f.selection_text = "ab中".into();
         f.preedit = "にほ".into();
         f.modes = modes::MOUSE | modes::CTRL;
@@ -681,6 +763,25 @@ mod tests {
         assert_eq!(Frame::decode(&s).unwrap(), f);
         let blank = Frame::blank(80, 24, Rgb::default(), Rgb::new(1, 2, 3));
         assert_eq!(Frame::decode(&blank.encode()).unwrap(), blank);
+    }
+
+    #[test]
+    fn the_canvas_paints_a_selection_over_cells_in_their_own_colours() {
+        let mut f = sample();
+        f.marks = SelectionMarks::default();
+        let own = f.cells[1].bg;
+        // Scrollback rows 40 and 41 are the viewport; 39 the row above it.
+        f.paint_selection(Some(((39, 3), (40, 1))));
+        assert!(f.cells[0].attrs.has(Attrs::SELECTED) && f.cells[1].attrs.has(Attrs::SELECTED));
+        assert_eq!(f.cells[1].bg, f.selection);
+        assert!(!f.cells[2].attrs.has(Attrs::SELECTED) && f.cells[2].bg == own);
+        let above = f.above.as_ref().unwrap();
+        assert!(!above[2].attrs.has(Attrs::SELECTED) && above[3].attrs.has(Attrs::SELECTED) && above[5].bg == f.selection);
+        assert_eq!(f.marks, SelectionMarks { start: None, end: Some((1, 0)) }, "the start is off the viewport");
+        let mut g = sample();
+        g.paint_selection(None);
+        assert_eq!(g.marks, SelectionMarks::default());
+        assert!(g.cells.iter().all(|c| !c.attrs.has(Attrs::SELECTED)));
     }
 
     #[test]
@@ -737,6 +838,9 @@ mod tests {
         w.u8(0); // no cursor
         w.u8(0);
         w.u8(0); // no marks
+        w.u8(0); // no selection
+        w.u64(0); // row base
+        w.u32(0); // ack
         w.str("");
         w.str("");
         w.u16(0); // links

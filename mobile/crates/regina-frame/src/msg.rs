@@ -180,6 +180,37 @@ pub mod view {
     pub const FOCUSED: u8 = 2;
 }
 
+/// A canvas's selection message with where it was made: `top`, the row id
+/// ([`crate::Frame::row_base`] plus the scrollback row) of the first row the
+/// canvas showed, so the terminal puts the cell on the text that was under
+/// the finger even when output moved the view since; and `seq`, the number the
+/// terminal reports back in [`crate::Frame::sel_ack`] once it applied it.
+/// Only [`Msg::SelectStart`], [`Msg::SelectTo`], [`Msg::SelectHandle`],
+/// [`Msg::SelectDone`], [`Msg::SelectClear`] and [`Msg::Tap`] carry one.
+pub fn with_origin(m: &Msg, top: i64, seq: u32) -> String {
+    let text = m.to_text();
+    if carries_origin(m) { format!("{text} @{top}:{seq}") } else { text }
+}
+
+/// Whether a message is one [`with_origin`] marks.
+pub fn carries_origin(m: &Msg) -> bool {
+    matches!(m, Msg::SelectStart { .. } | Msg::SelectTo { .. } | Msg::SelectHandle { .. } | Msg::SelectDone | Msg::SelectClear | Msg::Tap { .. })
+}
+
+/// [`with_origin`]'s text back to the message's own text and its (top, seq).
+/// Text without one, or whose message carries none, is returned as it is.
+pub fn split_origin(text: &str) -> (&str, Option<(i64, u32)>) {
+    let Some((head, tail)) = text.rsplit_once(" @") else { return (text, None) };
+    let verb = head.split(' ').next().unwrap_or("");
+    if !matches!(verb, "select" | "select-to" | "handle" | "select-done" | "select-clear" | "tap") {
+        return (text, None);
+    }
+    match tail.split_once(':').and_then(|(t, s)| Some((t.parse::<i64>().ok()?, s.parse::<u32>().ok()?))) {
+        Some(origin) => (head, Some(origin)),
+        None => (text, None),
+    }
+}
+
 /// What a selection grows by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectUnit {
@@ -446,5 +477,21 @@ mod tests {
         ] {
             assert_eq!(Msg::parse(bad), None, "{bad:?} parsed");
         }
+    }
+
+    #[test]
+    fn a_selection_message_carries_where_it_was_made_and_comes_back_whole() {
+        let m = Msg::SelectTo { col: 4, row: 2 };
+        let t = with_origin(&m, 120, 7);
+        assert_eq!(t, "select-to 4 2 @120:7");
+        assert_eq!(split_origin(&t), ("select-to 4 2", Some((120, 7))));
+        assert_eq!(Msg::parse(split_origin(&t).0), Some(m));
+        // A row id below zero (history was put in above the first row it named).
+        assert_eq!(split_origin("tap 1 1 @-3:2"), ("tap 1 1", Some((-3, 2))));
+        // Other messages are never marked, and never mistaken for marked ones.
+        assert_eq!(with_origin(&Msg::Scroll(-2), 1, 1), "scroll -2");
+        assert_eq!(split_origin("open @1:2"), ("open @1:2", None));
+        assert_eq!(split_origin("select-done"), ("select-done", None));
+        assert_eq!(split_origin("select-done @x:1"), ("select-done @x:1", None));
     }
 }

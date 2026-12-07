@@ -504,8 +504,14 @@ fn selection_selects_copies_and_shows_handles() {
     assert_eq!(f.selection_text, "~/notes/today.md");
     assert_eq!(f.marks.start, Some((6, 0)));
     assert_eq!(f.marks.end, Some((21, 0)));
-    assert!(f.cell(10, 0).unwrap().attrs.has(Attrs::SELECTED));
-    assert_eq!(f.cell(10, 0).unwrap().bg, Settings::default().theme.selection);
+    // The cells keep their own colours: the canvas paints the selection over them.
+    assert_eq!(f.sel, Some(((0, 6), (0, 21))));
+    assert!(!f.cell(10, 0).unwrap().attrs.has(Attrs::SELECTED));
+    let mut painted = f.clone();
+    painted.paint_selection(f.sel);
+    assert!(painted.cell(10, 0).unwrap().attrs.has(Attrs::SELECTED));
+    assert_eq!(painted.cell(10, 0).unwrap().bg, Settings::default().theme.selection);
+    assert_eq!(painted.marks, f.marks);
     s.msg(&Msg::SelectTo { col: 4, row: 1 }, now);
     assert_eq!(s.frame().selection_text, "~/notes/today.md\nfirst");
     s.msg(&Msg::SelectDone, now);
@@ -1288,4 +1294,127 @@ fn a_late_echo_of_keys_drawn_at_once_changes_no_cell_and_is_no_correction() {
     assert!(report.contains("predictions dropped: 0"), "{report}");
     assert!(report.contains("key to local paint"), "{report}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_selection_follows_the_finger_while_a_program_holds_its_redraw() {
+    // An agent animating at the line's pace (Claude Code's spinner) leaves a
+    // synchronized redraw open at the end of nearly every chunk. The frame the
+    // canvas draws is the one kept for the hold, and the selection must move in
+    // it at once, not when the next chunk of output arrives.
+    let mut s = session(30, 4);
+    let t0 = Instant::now();
+    data(&mut s, b"$ cat ~/notes/today.md\r\nfirst line\r\nsecond", t0);
+    data(&mut s, b"\x1b[?2026h\x1b[4;1Hspin-", t0);
+    assert!(s.next_deadline().is_some(), "a redraw is held");
+    s.msg(&Msg::SelectStart { col: 8, row: 0, unit: SelectUnit::Word }, t0);
+    let f = s.frame();
+    assert_eq!(f.selection_text, "~/notes/today.md", "the selection shows in the held frame");
+    assert_eq!(f.marks.start, Some((6, 0)));
+    s.msg(&Msg::SelectTo { col: 4, row: 1 }, t0);
+    let f = s.frame();
+    assert_eq!(f.selection_text, "~/notes/today.md\nfirst");
+    assert_eq!(f.marks.end, Some((4, 1)), "the moving end follows during the hold");
+    s.msg(&Msg::Tap { col: 0, row: 3 }, t0);
+    assert!(s.frame().selection_text.is_empty() && s.frame().marks.start.is_none(), "a tap clears it during the hold too");
+}
+
+#[test]
+fn a_selection_stays_on_its_text_while_output_scrolls_and_old_rows_are_dropped() {
+    // A small scrollback fills: the oldest rows are dropped and every row moves up. The selection
+    // (and the row ids the canvas draws by) move with the text, until the selected rows are dropped.
+    let settings = Settings { scrollback_bytes: 20_000, ..Settings::default() };
+    let mut s = TerminalSession::new(30, 4, RecordingLink::new(true), settings).unwrap();
+    let t0 = Instant::now();
+    // Filled close to where the first rows are dropped, so the selected row is not among them.
+    let mut filled = 0;
+    while s.frame().scroll.total < 2_700 {
+        data(&mut s, format!("filler {filled} xxxxxxxxxxxxxxxxxxxx\r\n").as_bytes(), t0);
+        filled += 1;
+    }
+    data(&mut s, b"target-word here\r\n", t0);
+    s.msg(&Msg::SelectStart { col: 2, row: 2, unit: SelectUnit::Word }, t0);
+    assert_eq!(s.selection_text().as_deref(), Some("target-word"));
+    let first = s.frame();
+    // Output below the scrollback's limit: the rows keep their numbers.
+    for i in 0..20 {
+        data(&mut s, format!("more {i}\r\n").as_bytes(), t0);
+    }
+    assert_eq!(s.selection_text().as_deref(), Some("target-word"));
+    assert_eq!(s.frame().sel, first.sel, "nothing dropped: the same rows");
+    // Past it: rows are dropped off the top and the selection follows its text.
+    let mut dropped = false;
+    for i in 0..20_000 {
+        data(&mut s, format!("output {i} xxxxxxxxxxxxxxxxxxxx\r\n").as_bytes(), t0);
+        let f = s.frame();
+        if f.row_base != 0 && !dropped {
+            dropped = true;
+            assert_eq!(s.selection_text().as_deref(), Some("target-word"), "chunk {i}: the selection kept its text");
+            let ((row, _), _) = f.sel.unwrap();
+            let ((was, _), _) = first.sel.unwrap();
+            assert_eq!(row as i64 + f.row_base, was as i64, "the row id is the one the canvas drew it at");
+        }
+        if s.selection_text().is_none() {
+            break;
+        }
+        assert_eq!(s.selection_text().as_deref(), Some("target-word"), "chunk {i}");
+    }
+    assert!(dropped, "the scrollback never dropped a row");
+    // In the end its own rows were dropped: nothing is selected, never another text.
+    assert_eq!(s.selection_text(), None);
+}
+
+#[test]
+fn a_press_made_before_old_rows_were_dropped_lands_on_the_text_under_the_finger() {
+    // No selection yet: the canvas pressed a row of the view it drew, then the program's output filled
+    // the scrollback and its oldest rows were dropped before the press arrived. The row id the canvas
+    // sent still names the text it showed.
+    let settings = Settings { scrollback_bytes: 20_000, ..Settings::default() };
+    let mut s = TerminalSession::new(30, 4, RecordingLink::new(true), settings).unwrap();
+    let t0 = Instant::now();
+    let mut i = 0;
+    while s.frame().scroll.total < 2_700 {
+        data(&mut s, format!("filler {i} xxxxxxxxxxxxxxxxxxxx\r\n").as_bytes(), t0);
+        i += 1;
+    }
+    data(&mut s, b"pressed-word\r\nnext\r\n", t0);
+    let shown = s.frame();
+    assert_eq!(shown.row_text(1), "pressed-word");
+    let top = shown.scroll.offset as i64 + shown.row_base;
+    // Output until rows are dropped, with the press still on its way.
+    let mut more = 0;
+    while s.frame().row_base == shown.row_base {
+        data(&mut s, format!("output {more} xxxxxxxxxxxxxxxxxxxx\r\n").as_bytes(), t0);
+        more += 1;
+        assert!(more < 20_000, "no row was ever dropped");
+    }
+    s.msg_from(&Msg::SelectStart { col: 3, row: 1, unit: SelectUnit::Word }, Some((top, 1)), t0);
+    assert_eq!(s.selection_text().as_deref(), Some("pressed-word"));
+}
+
+#[test]
+fn a_canvas_message_selects_what_the_canvas_showed_and_is_acknowledged() {
+    // The canvas pressed row 1 of the view it drew; output scrolled the view by two rows before the
+    // message arrived. The cell is the one under the finger, by the row id the canvas sent.
+    let mut s = session(20, 4);
+    let t0 = Instant::now();
+    for i in 0..8 {
+        data(&mut s, format!("row-{i}\r\n").as_bytes(), t0);
+    }
+    let shown = s.frame();
+    let top = shown.scroll.offset as i64 + shown.row_base;
+    assert_eq!(shown.row_text(1), "row-6");
+    data(&mut s, b"row-8\r\nrow-9\r\n", t0);
+    assert_eq!(s.frame().row_text(1), "row-8", "the view moved on");
+    s.msg_from(&Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }, Some((top, 7)), t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-6"));
+    assert_eq!(s.frame().sel_ack, 7);
+    s.msg_from(&Msg::SelectTo { col: 4, row: 2 }, Some((top, 8)), t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-6\nrow-7"));
+    s.msg_from(&Msg::SelectDone, Some((top, 9)), t0);
+    assert_eq!(s.frame().sel_ack, 9);
+    // A message without one (the view's own, the text grid's) uses the view as it is.
+    s.msg(&Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }, t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-8"));
+    assert_eq!(s.frame().sel_ack, 9);
 }

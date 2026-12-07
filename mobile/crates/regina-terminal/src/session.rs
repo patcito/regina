@@ -217,6 +217,14 @@ pub struct TerminalSession<L: Link> {
     view: Option<u8>,
     /// This session's [`Frame::session`].
     id: u32,
+    /// [`Frame::row_base`]: moved when rows are dropped off the top of a full
+    /// scrollback or history is put in above, so a row id names the same text.
+    row_base: i64,
+    /// The row id of the first row the canvas showed when it made the
+    /// selection message being applied ([`regina_frame::msg::with_origin`]).
+    origin_top: Option<i64>,
+    /// [`Frame::sel_ack`]: the number of the last canvas message applied.
+    sel_ack: u32,
 }
 
 impl<L: Link> TerminalSession<L> {
@@ -254,6 +262,9 @@ impl<L: Link> TerminalSession<L> {
             own: Some((cols, rows)),
             view: None,
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1),
+            row_base: 0,
+            origin_top: None,
+            sel_ack: 0,
         };
         s.start_attachment();
         Ok(s)
@@ -561,7 +572,7 @@ impl<L: Link> TerminalSession<L> {
             }
             StreamEvent::Data(bytes) => {
                 let (drops, agent) = (self.predictor.drop_count(), self.predictor.is_agent());
-                self.write_output(&bytes, now);
+                self.write_keeping_selection(&bytes, now);
                 self.find.dirty = true;
                 if self.predictor.is_enabled() {
                     let ctx = self.predict_context();
@@ -668,6 +679,33 @@ impl<L: Link> TerminalSession<L> {
         changed.or(self.put_in_history())
     }
 
+    /// [`Self::write_output`], counting the rows the output drops off the top
+    /// of a full scrollback: every row moves up by that many, so the selection
+    /// and [`Self::row_base`] move with them, and a selection whose own rows
+    /// were dropped ends (it never moves onto other text). libghostty counts
+    /// them: a tracked row at the newest scrollback row, which it moves along
+    /// and forgets once dropped.
+    fn write_keeping_selection(&mut self, bytes: &[u8], now: Instant) {
+        let sb = self.term.scrollbar();
+        let rows = self.term.size().1 as u64;
+        let history = if self.term.vt().alt_screen() { 0 } else { sb.total.saturating_sub(rows) };
+        let newest = history.checked_sub(1).and_then(|y| u32::try_from(y).ok());
+        let anchor = newest.and_then(|y| self.term.vt().anchor(y));
+        self.write_output(bytes, now);
+        let (Some(y), Some(anchor)) = (newest, anchor) else { return };
+        // Gone: every row the scrollback held was dropped (or cleared).
+        let dropped = anchor.history_row().map_or(history, |now| (y as u64).saturating_sub(now as u64));
+        if dropped == 0 {
+            return;
+        }
+        self.row_base += dropped as i64;
+        match self.selection.as_mut() {
+            Some(sel) if sel.top() >= dropped => sel.unshift(dropped),
+            Some(_) => self.selection = None,
+            None => {}
+        }
+    }
+
     /// Writes the core's output to the terminal, keeping the frame from before a
     /// synchronized redraw until the redraw is done (the desktop captures its
     /// render state when the hold begins, `on_render_hold`).
@@ -742,6 +780,7 @@ impl<L: Link> TerminalSession<L> {
                 if let Some(sel) = self.selection.as_mut() {
                     sel.shift(added);
                 }
+                self.row_base -= added as i64;
                 self.term = term;
                 changed = self.bump();
             }
@@ -1307,8 +1346,31 @@ impl<L: Link> TerminalSession<L> {
         self.bump()
     }
 
+    /// A cell of the viewport the canvas showed: under the row id it says
+    /// its first row was ([`Self::msg_from`]), else the viewport now.
     fn screen_point(&self, col: u16, row: u16) -> Point {
-        Point::new(self.term.scrollbar().offset + row as u64, col)
+        let sb = self.term.scrollbar();
+        let top = match self.origin_top {
+            Some(id) => (id - self.row_base).max(0) as u64,
+            None => sb.offset,
+        };
+        Point::new((top + row as u64).min(sb.total.saturating_sub(1)), col)
+    }
+
+    /// [`Self::msg`] for a canvas message that says where it was made
+    /// ([`regina_frame::msg::split_origin`]): its cells are the ones the canvas
+    /// showed, and its number is reported back in [`Frame::sel_ack`].
+    pub fn msg_from(&mut self, m: &Msg, origin: Option<(i64, u32)>, now: Instant) -> Changed {
+        self.origin_top = origin.map(|(top, _)| top);
+        let mut changed = self.msg(m, now);
+        self.origin_top = None;
+        if let Some((_, seq)) = origin
+            && seq != self.sel_ack
+        {
+            self.sel_ack = seq;
+            changed = changed.or(self.bump());
+        }
+        changed
     }
 
     /// Scrolls the scrollback by `rows` (negative toward older output). A
@@ -1633,6 +1695,9 @@ impl<L: Link> TerminalSession<L> {
         {
             let mut f = held.clone();
             f.generation = self.generation;
+            // The selection moves over a held frame as over a live one: a finger never waits for the
+            // program to finish a redraw (an agent animating leaves one open at nearly every chunk).
+            self.put_selection(&mut f);
             f.preedit = self.field.preedit().to_string();
             f.modes = (f.modes & !CHROME_MODES) | self.chrome_modes();
             // An agent's keys show in the frame they are typed in, whatever the program is
@@ -1707,6 +1772,9 @@ impl<L: Link> TerminalSession<L> {
             cursor: None,
             scroll: ScrollInfo { total: sb.total, offset: sb.offset, len: sb.len },
             marks: SelectionMarks::default(),
+            sel: None,
+            row_base: self.row_base,
+            sel_ack: self.sel_ack,
             selection_text: String::new(),
             links,
             preedit: self.field.preedit().to_string(),
@@ -1746,21 +1814,7 @@ impl<L: Link> TerminalSession<L> {
             let underline = self.settings.echo_prediction_underline;
             paint_overlay(&mut frame, &overlay, &theme, underline, |c, r| grid.cell(c, r).is_some_and(|c| c.inverse));
         }
-        if let (Some((a, b)), Some(sel)) = (selection, self.selection.as_ref()) {
-            let view = |p: Point| -> Option<(u16, u16)> {
-                (p.row >= sb.offset && p.row < sb.offset + rows as u64).then(|| (p.col, (p.row - sb.offset) as u16))
-            };
-            frame.marks = SelectionMarks { start: view(a), end: view(b) };
-            let mut text = sel.text_up_to(&self.term, MAX_SELECTION_TEXT + 1);
-            if text.len() > MAX_SELECTION_TEXT {
-                let mut end = MAX_SELECTION_TEXT;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-            }
-            frame.selection_text = text;
-        }
+        self.put_selection(&mut frame);
         let vt = self.term.vt();
         let bit = |on: bool, b: u32| if on { b } else { 0 };
         frame.modes |= bit(vt.mouse_tracking(), modes::MOUSE)
@@ -1770,6 +1824,33 @@ impl<L: Link> TerminalSession<L> {
             | bit(vt.kitty_flags() != 0, modes::KITTY_KEYBOARD)
             | self.chrome_modes();
         frame
+    }
+
+    /// The selection into `frame`: its range on the whole screen
+    /// ([`Frame::sel`], which the canvas paints over the cells), the handles'
+    /// marks on the frame's viewport, a bounded preview of its text, the row
+    /// ids' base and the last canvas message applied.
+    fn put_selection(&self, frame: &mut Frame) {
+        frame.row_base = self.row_base;
+        frame.sel_ack = self.sel_ack;
+        frame.marks = SelectionMarks::default();
+        frame.sel = None;
+        frame.selection_text = String::new();
+        let Some(sel) = self.selection.as_ref() else { return };
+        let (a, b) = sel.range(&self.term);
+        let (offset, rows) = (frame.scroll.offset, frame.rows as u64);
+        let view = |p: Point| -> Option<(u16, u16)> { (p.row >= offset && p.row < offset + rows).then(|| (p.col, (p.row - offset) as u16)) };
+        frame.marks = SelectionMarks { start: view(a), end: view(b) };
+        frame.sel = Some(((a.row, a.col), (b.row, b.col)));
+        let mut text = sel.text_up_to(&self.term, MAX_SELECTION_TEXT + 1);
+        if text.len() > MAX_SELECTION_TEXT {
+            let mut end = MAX_SELECTION_TEXT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        frame.selection_text = text;
     }
 
     /// The matches on one row of the whole screen, as (first column, last
@@ -1843,10 +1924,11 @@ impl<L: Link> TerminalSession<L> {
                 if c.faint {
                     fg = fg.mix(bg, 0.5);
                 }
-                let sel = selected(col);
-                if sel {
-                    bg = theme.selection;
-                } else if let Some(current) = found(col) {
+                // The selection is painted over the cells by the canvas (Frame::sel); a find match under it is
+                // not coloured, so the selection reads as one.
+                if !selected(col)
+                    && let Some(current) = found(col)
+                {
                     bg = if current { FIND_CURRENT_BG } else { FIND_MATCH_BG };
                     fg = FIND_FG;
                 }
@@ -1860,7 +1942,6 @@ impl<L: Link> TerminalSession<L> {
                 attrs.set(Attrs::FAINT, c.faint);
                 attrs.set(Attrs::WIDE, c.width == Width::Wide);
                 attrs.set(Attrs::WIDE_TAIL, c.width == Width::SpacerTail);
-                attrs.set(Attrs::SELECTED, sel);
                 attrs.set_underline(match c.underline_style {
                     Underline::None => 0,
                     Underline::Single => 1,

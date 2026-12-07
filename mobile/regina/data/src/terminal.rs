@@ -813,6 +813,9 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         let direction = direction.to_string();
         return with(key, |s, _| s.adjust_selection(&direction)).map(|(_, v)| (v, None));
     }
+    // A canvas's selection message says where it was made: the view it showed, and its number,
+    // reported back so the canvas stops drawing its own copy once the session caught up.
+    let (text, origin) = regina_terminal::regina_frame::msg::split_origin(text);
     // Not the text itself: a key message carries what was typed.
     let msg = Msg::parse(text)
         .ok_or_else(|| format!("not a canvas message ({:?}...)", text.split(' ').next().unwrap_or_default()))?;
@@ -832,7 +835,7 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
     let sized = matches!(msg, Msg::Size { .. });
     let selected = matches!(msg, Msg::SelectDone);
     let out = with(key, |s, now| {
-        s.msg(&msg, now);
+        s.msg_from(&msg, origin, now);
     });
     if let Msg::View(state) = msg {
         others_view(key, state);
@@ -1130,6 +1133,25 @@ mod tests {
         // OSC 52 from the program: the clipboard has it (base64 of "from the program").
         ingest(key, StreamEvent::Data(b"\x1b]52;c;ZnJvbSB0aGUgcHJvZ3JhbQ==\x07".to_vec()));
         assert_eq!(crate::clipboard::paste().as_deref(), Some("from the program"));
+        detach(key);
+    }
+
+    #[test]
+    fn a_canvas_selection_message_carries_its_view_and_is_acknowledged() {
+        // The GPU canvas draws its own copy of a selection it is placing and marks each message with the
+        // view it showed and a number; the frame says which number the session applied last.
+        let key = "test-select-origin";
+        session_with(key, "alpha beta-9 gamma\r\n");
+        let v = message(key, "select 7 0 word @0:5").unwrap().0;
+        assert_eq!(v.selection, "beta-9");
+        let f = regina_terminal::regina_frame::Frame::decode(&v.frame).unwrap();
+        assert_eq!((f.sel, f.sel_ack), (Some(((0, 6), (0, 11))), 5));
+        let v = message(key, "select-to 15 0 @0:6").unwrap().0;
+        assert_eq!(v.selection, "beta-9 gamma");
+        let f = regina_terminal::regina_frame::Frame::decode(&message(key, "tap 0 0 @0:7").unwrap().0.frame).unwrap();
+        assert_eq!((f.sel, f.sel_ack), (None, 7));
+        // An origin on a message that never carries one is not taken off it.
+        assert!(message(key, "scroll -1 @0:8").is_err());
         detach(key);
     }
 
