@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Opening a terminal on the phone no longer changes how the desktop shows it.** In 0.1.45 and 0.1.46, with a space open on the desktop, opening the same space on the phone moved the program to the phone's size as soon as the desktop window was not the focused one (you were holding the phone), or was covered, or the terminal was a pane that had not been clicked: the desktop then drew the phone's narrow grid, rewrapped, in the middle of its window. Now the screen that lays a terminal out keeps its size for as long as it shows it. Another screen opening it, coming to the front, typing, its keyboard coming up, rotating or closing changes nothing on the first one: the core sends it no new grid and no repaint. The phone draws the desktop's grid itself, scaled to fit its screen. The size moves only when the screen that has it closes the terminal, or stays hidden (minimised, covered, on another workspace) for 5 minutes (`size_away` in the core's `config.toml`) and the other screen is then used. The limit: a program draws for one size, so the phone shows a desktop-wide grid small while the desktop shows it; zoom and pan on the phone come next (docs/viewer-size.md). Update the core where the terminal runs.
+
 ## [0.1.46] - 2026-12-07
 
 ### Improved

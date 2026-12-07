@@ -46,8 +46,6 @@ struct State {
     size: (u16, u16),
     focused: bool,
     active: u64,
-    /// When it was last used (`set_active`), for the W7a handover.
-    used_at: Option<std::time::Instant>,
     /// Highest accepted input sequence (the ACK watermark).
     ack: u64,
     last_pty: Option<(u8, u64)>,
@@ -101,7 +99,6 @@ impl Viewer {
                 size: crate::term::clamp_size(size.0, size.1),
                 focused: false,
                 active: 0,
-                used_at: None,
                 ack: 0,
                 last_pty: None,
                 display: json!({}),
@@ -127,13 +124,7 @@ impl Viewer {
     }
     /// It was used now: it is the newest (`n`, the core's activity stamp).
     pub fn set_active(&self, n: u64) {
-        let mut st = self.st.lock().unwrap();
-        st.active = n;
-        st.used_at = Some(std::time::Instant::now());
-    }
-    /// When it was last used, if ever.
-    pub fn used_at(&self) -> Option<std::time::Instant> {
-        self.st.lock().unwrap().used_at
+        self.st.lock().unwrap().active = n;
     }
     pub fn size(&self) -> (u16, u16) {
         self.st.lock().unwrap().size

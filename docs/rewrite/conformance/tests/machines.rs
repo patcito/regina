@@ -390,19 +390,23 @@ async fn m7a_viewer_size_policy_through_the_relay() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     desk.send(d, DATA, b"stty size\r");
     desk.data_until(d, b"48 190", T).await.expect("a viewer that only looks leaves the size");
-    // The desktop leaves the front (while it is in front it keeps the size,
-    // however much the phone is used).
+    // The desktop only on screen, the phone in front and typed into: the
+    // desktop keeps its size through the hop too.
     desk.send(d, VIEW, &[1]);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    phone.send(ph, VIEW, &[2]);
+    phone.send(ph, DATA, b":\r");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    desk.send(d, DATA, b"stty size\r");
+    desk.data_until(d, b"48 190", T).await.expect("the phone never takes it from a screen showing it");
+    // The desktop closes: the phone in use lays it out.
+    desk.send(d, CLOSE, b"");
     phone.send(ph, VIEW, &[2]);
     tokio::time::sleep(Duration::from_millis(700)).await;
-    phone.send(ph, VIEW, &[0]);
-    // While the phone was in front the PTY was the phone's; it went to the
-    // background, and the desktop's size is back (the desktop typing also
-    // makes it the newest, so check after the settle).
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let got = desk.frame_where(T, |fr| fr.channel == d && fr.kind == RESIZE && fr.payload == resize(50, 30)).await;
+    phone.send(ph, DATA, b"stty size\r");
+    phone.data_until(ph, b"30 50", T).await.expect("the phone's size once the desktop left");
+    // The desktop opens it again: it is told the phone's grid through the relay.
+    let a2 = desk.call("terminal.attach", attach(190, 48, "focused")).await;
+    let d2 = a2["channel"].as_u64().unwrap() as u32;
+    let got = desk.frame_where(T, |fr| fr.channel == d2 && fr.kind == RESIZE && fr.payload == resize(50, 30)).await;
     assert!(got.is_some(), "the desktop was told the phone's grid through the relay");
-    desk.send(d, DATA, b"stty size\r");
-    desk.data_until(d, b"48 190", T).await.expect("back to the desktop's size");
 }
