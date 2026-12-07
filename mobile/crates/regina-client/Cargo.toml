@@ -28,4 +28,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 
 [dev-dependencies]
 rcgen = "0.13"
+# tests/two_screens.rs: what each screen draws (the app's own VT session and
+# frame), fed by two real attachments of one terminal.
+regina-terminal = { path = "../regina-terminal" }
+regina-frame = { path = "../regina-frame" }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "sync", "macros", "process"] }

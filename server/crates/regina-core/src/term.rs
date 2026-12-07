@@ -104,14 +104,15 @@ pub struct TermState {
     /// W7a: the size-policy viewer whose display facts answer queries now
     /// (connection, channel), so they are applied once per owner change.
     pub display_owner: Option<(u64, u32)>,
-    /// W7a: the viewer the size was last given to. While it stays in front it
-    /// keeps the size, whoever else is used meanwhile ([`Term::owner`]).
+    /// W7a: the viewer the size was given to. While it is on screen (focused
+    /// or visible) it keeps the size, whatever the other viewers do: another
+    /// screen opening, focusing, resizing or typing into the terminal never
+    /// changes the grid the first one lays out ([`Term::owner`]).
     pub size_holder: Option<Weak<Viewer>>,
-    /// W7a: when the holder last left the front (or got the size without
-    /// being in front): only a viewer used after it ([`VIEW_SETTLE`] before
-    /// it at most: a click in another window comes just before this one's
-    /// blur) takes the size from a holder that is still on screen.
-    pub holder_left: Option<Instant>,
+    /// W7a: since when the holder is hidden (its window covered or minimised,
+    /// its app in the background). It keeps the size for the core's
+    /// `size_away` after that; past it, another viewer in use takes it.
+    pub holder_hidden: Option<Instant>,
     /// The size a terminal had before any viewer.
     pub base_size: (u16, u16),
     /// When the process behind the saved resume record was first seen gone,
@@ -164,7 +165,7 @@ impl Term {
                 settle_due: None,
                 display_owner: None,
                 size_holder: None,
-                holder_left: None,
+                holder_hidden: None,
                 base_size: size,
                 resume_gone: None,
                 resume_looked: None,
@@ -536,10 +537,17 @@ impl Term {
         let mut st = self.lock();
         let was = v.view_state();
         v.set_view_state(state);
-        if was == frame::VIEW_FOCUSED && state != frame::VIEW_FOCUSED && self.is_holder(&st, v) {
-            // The screen that has the size left the front: from now on another
-            // one used takes it ([`Term::owner`]).
-            st.holder_left = Some(Instant::now());
+        if self.is_holder(&st, v) {
+            // The screen that has the size went away (hidden): it keeps the
+            // size for `size_away`, then another one in use may take it
+            // ([`Term::owner`]). Back on screen, it simply keeps it.
+            if state == frame::VIEW_HIDDEN {
+                if was != frame::VIEW_HIDDEN {
+                    st.holder_hidden = Some(Instant::now());
+                }
+            } else {
+                st.holder_hidden = None;
+            }
         }
         if state == frame::VIEW_FOCUSED {
             let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
@@ -618,48 +626,42 @@ impl Term {
 
     /// The viewer the size follows (W7, W7a).
     ///
-    /// A size-policy viewer that has the size keeps it while it is in front
-    /// (focused), however much another one is used: two screens in front at
-    /// once both type into the terminal, and the other one draws the grid
-    /// fitted to its own canvas instead of reflowing the program to its
-    /// ratio. Once the holder is only on screen (its window lost the focus,
-    /// the screen locked) the size goes to a viewer in front used after that;
-    /// until one is, it stays. A hidden or detached holder keeps nothing.
+    /// A size-policy viewer that has the size (the holder) keeps it while it
+    /// is attached and on screen (focused or visible), whatever the other
+    /// viewers do: another screen attaching, coming to the front, resizing or
+    /// typing reaches the program and changes nothing else, so the grid the
+    /// first screen lays out never moves under it. Every other viewer draws
+    /// that grid fitted to its own canvas. A hidden holder keeps it for the
+    /// core's `size_away` (a window covered for a moment, a desktop on
+    /// another workspace while the phone is in use); past it, or once the
+    /// holder detached, the size goes to the next owner below.
     ///
-    /// Without a holder in front: the most recently used viewer in the
+    /// Without a holder that keeps it: the most recently used viewer in the
     /// highest tier ([`Viewer::size_tier`]): one in use now (a focused
     /// size-policy viewer, or a legacy viewer once active) before one that is
     /// only on screen. Hidden viewers, observers and viewers never used own
     /// nothing. With only legacy viewers this is the last-active rule of W7.
     pub fn owner(&self, st: &TermState) -> Option<Arc<Viewer>> {
-        let best = || {
-            st.viewers
-                .iter()
-                .map(|v| (v.size_tier(), v))
-                .filter(|(tier, _)| *tier > 0)
-                .max_by_key(|(tier, v)| (*tier, v.active()))
-                .map(|(_, v)| v.clone())
-        };
-        let Some(h) = self.holder(st).filter(|h| h.size_policy) else { return best() };
-        match h.size_tier() {
-            2 => Some(h),
-            1 => {
-                let since = st.holder_left.map(|t| t.checked_sub(VIEW_SETTLE).unwrap_or(t));
-                let used_since = |v: &Arc<Viewer>| match (v.used_at(), since) {
-                    (Some(u), Some(s)) => u >= s,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-                let used_since = st
-                    .viewers
-                    .iter()
-                    .filter(|v| !Arc::ptr_eq(v, &h) && v.size_tier() == 2 && used_since(v))
-                    .max_by_key(|v| v.active())
-                    .cloned();
-                Some(used_since.unwrap_or(h))
-            }
-            _ => best(),
+        if let Some(h) = self.keeping_holder(st) {
+            return Some(h);
         }
+        st.viewers
+            .iter()
+            .map(|v| (v.size_tier(), v))
+            .filter(|(tier, _)| *tier > 0)
+            .max_by_key(|(tier, v)| (*tier, v.active()))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// The size-policy holder while it keeps the size: attached, on screen,
+    /// or hidden for less than `size_away`.
+    fn keeping_holder(&self, st: &TermState) -> Option<Arc<Viewer>> {
+        let h = self.holder(st).filter(|h| h.size_policy && !h.observe)?;
+        if h.view_state() != frame::VIEW_HIDDEN {
+            return Some(h);
+        }
+        let away = Duration::from_millis(self.core().map(|c| c.config.size_away_ms).unwrap_or(300_000));
+        st.holder_hidden.is_some_and(|t| t.elapsed() < away).then_some(h)
     }
 
     /// The viewer the size was last given to, while it is still attached.
@@ -672,16 +674,13 @@ impl Term {
         self.holder(st).is_some_and(|h| Arc::ptr_eq(&h, v))
     }
 
-    /// Records who has the size now. One given it while not in front (the
-    /// one in front went away) keeps it only until another one is used.
+    /// Records who has the size now.
     fn set_holder(&self, st: &mut TermState, v: &Arc<Viewer>) {
         if self.is_holder(st, v) {
             return;
         }
         st.size_holder = Some(Arc::downgrade(v));
-        if v.size_tier() < 2 {
-            st.holder_left = Some(Instant::now());
-        }
+        st.holder_hidden = (v.view_state() == frame::VIEW_HIDDEN).then(Instant::now);
     }
 
     /// Makes `v` the last active viewer and applies its size.
@@ -783,10 +782,18 @@ impl Term {
         st.ever_viewed |= !v.observe;
         st.viewers.push(v.clone());
         if v.size_policy {
-            // W7a: attaching is not use. Only a viewer opened where the person
-            // is working (focused) takes the size, at once; a hidden or merely
-            // visible one draws the grid as it is.
-            if !resumed && v.view_state() == frame::VIEW_FOCUSED {
+            // W7a: a screen that has the size keeps it: one more viewer
+            // attaching (a phone opening the space) changes nothing for it,
+            // and draws the grid as it is. With nobody keeping the size, the
+            // first screen that shows the terminal (focused, or visible: a
+            // pane next to the focused one) lays it out, at once.
+            let free = self.keeping_holder(st).is_none();
+            let lays_out = match v.view_state() {
+                frame::VIEW_FOCUSED => free || !resumed,
+                frame::VIEW_VISIBLE => free,
+                _ => false,
+            };
+            if lays_out {
                 self.engage(st, &v);
             }
         } else if !v.observe && !resumed {
