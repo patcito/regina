@@ -135,6 +135,9 @@ pub enum Msg {
     SelectDone,
     /// Drop the selection.
     SelectClear,
+    /// A double or triple tap set a selection: the view opens its menu over it
+    /// (Copy), as a long press has the system do. The terminal ignores it.
+    SelectMenu,
     /// A secondary click on a cell that is not a mouse report (no program asked
     /// for the mouse, or Shift was held): the view opens its context menu, and
     /// the session notes the link under the pointer.
@@ -256,6 +259,7 @@ impl Msg {
             Msg::SelectHandle { end, col, row } => format!("handle {} {col} {row}", if *end { "end" } else { "start" }),
             Msg::SelectDone => "select-done".into(),
             Msg::SelectClear => "select-clear".into(),
+            Msg::SelectMenu => "select-menu".into(),
             Msg::Context { col, row } => format!("context {col} {row}"),
             Msg::Open(uri) => format!("open {}", enc(uri)),
             Msg::Key { code, key, mods, action } => {
@@ -335,6 +339,7 @@ impl Msg {
             },
             "select-done" if want(0) => Msg::SelectDone,
             "select-clear" if want(0) => Msg::SelectClear,
+            "select-menu" if want(0) => Msg::SelectMenu,
             "context" if want(2) => Msg::Context { col: n(0)?, row: n(1)? },
             "open" if want(1) => Msg::Open(dec(f[0])?),
             "key" if want(4) => Msg::Key {
@@ -389,6 +394,7 @@ mod tests {
             Msg::SelectHandle { end: false, col: 0, row: 6 },
             Msg::SelectDone,
             Msg::SelectClear,
+            Msg::SelectMenu,
             Msg::Open("https://example.com/a b?c=d&e=%f".into()),
             Msg::Open(String::new()),
             Msg::Context { col: 12, row: 3 },

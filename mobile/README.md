@@ -493,8 +493,11 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   while something moves (a fling, a pinch, the scroll indicator fading, a
   blinking cursor at 5 fps) and is `opaque`, so Android gives it a
   `SurfaceView` of its own.
-- **Touch** (`regina-frame::gesture`): tap (a link opens, a program with the
-  mouse gets a click, else the keyboard), double tap a word, triple tap a
+- **Touch** (`regina-frame::gesture`): tap (a link opens once no second
+  tap follows, a program with the mouse gets a click, else the keyboard),
+  double tap a word or a whole URL (every row it wraps over, read as one
+  line, the punctuation after it left out; on a link even when the program
+  has the mouse) and then the terminal's menu with Copy, triple tap a
   line, long press then drag to select, the selection's handles, one-finger
   drag scrolls the scrollback smoothly (part-rows drawn from overscan rows)
   with momentum, two fingers pinch the font (7 to 36 pt) or scroll; a

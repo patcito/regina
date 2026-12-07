@@ -122,9 +122,16 @@ fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
     t.input(&tap(PointerPhase::Up, 1050.0));
     let msgs = t.messages();
     assert!(msgs.iter().any(|m| m.starts_with("tap ")), "{msgs:?}");
+    // A second tap there at once: the word (on a URL, all of it) is selected, then the menu (Copy) is asked for.
+    t.input(&tap(PointerPhase::Down, 1100.0));
+    t.input(&tap(PointerPhase::Up, 1140.0));
+    let msgs = t.messages();
+    let at = |m: &str| msgs.iter().position(|x| x == m);
+    assert!(msgs.iter().any(|m| m.starts_with("select ") && m.ends_with(" word")), "{msgs:?}");
+    assert!(at("select-done").is_some() && at("select-done") < at("select-menu"), "{msgs:?}");
     // A hardware key with Ctrl held.
-    t.input(&InputEvent::Key { code: "ControlLeft".into(), key: "Control".into(), down: true, repeat: false, at_ms: 1100.0 });
-    t.input(&InputEvent::Key { code: "KeyC".into(), key: "c".into(), down: true, repeat: false, at_ms: 1101.0 });
+    t.input(&InputEvent::Key { code: "ControlLeft".into(), key: "Control".into(), down: true, repeat: false, at_ms: 1200.0 });
+    t.input(&InputEvent::Key { code: "KeyC".into(), key: "c".into(), down: true, repeat: false, at_ms: 1201.0 });
     let msgs = t.messages();
     assert!(msgs.contains(&"key KeyC c 2 down".to_string()), "{msgs:?}");
 }

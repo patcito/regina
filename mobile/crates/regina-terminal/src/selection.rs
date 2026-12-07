@@ -6,6 +6,12 @@
 
 use regina_frame::msg::SelectUnit;
 
+use crate::urls;
+
+/// How many rows a URL is followed over, each way from the one pressed: far
+/// more than any sign-in link, and a bound on what a press reads.
+const URL_ROWS: u64 = 64;
+
 /// A cell on the whole screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Point {
@@ -115,6 +121,9 @@ impl Selection {
     /// span the whole scrollback, and reads no more rows than that needs.
     pub fn text_up_to(&self, rows: &dyn Rows, max: usize) -> String {
         let (a, b) = self.range(rows);
+        // A URL selected whole copies as one line, also where the program
+        // broke it over rows itself (no soft-wrap mark, see [`url_span`]).
+        let joined = self.unit == SelectUnit::Word && a.row != b.row && url_span(rows, a) == Some((a, b));
         let mut out = String::new();
         let cols = rows.cols();
         for r in a.row..=b.row {
@@ -133,7 +142,7 @@ impl Selection {
                 }
                 line.push_str(if c.is_empty() { " " } else { c });
             }
-            let soft = wrapped && r != b.row;
+            let soft = (wrapped || joined) && r != b.row;
             if !soft {
                 line.truncate(line.trim_end().len());
             }
@@ -183,6 +192,11 @@ fn expand(rows: &dyn Rows, at: Point, unit: SelectUnit) -> (Point, Point) {
                     2
                 }
             };
+            // On a URL: all of it, over the rows it wraps across (a sign-in link
+            // a program printed runs over many), without the punctuation after it.
+            if let Some(span) = url_span(rows, Point::new(at.row, col as u16)) {
+                return span;
+            }
             let want = class(cells.get(col).map_or("", String::as_str));
             if want == 2 {
                 return (Point::new(at.row, col as u16), Point::new(at.row, col as u16));
@@ -203,6 +217,56 @@ fn expand(rows: &dyn Rows, at: Point, unit: SelectUnit) -> (Point, Point) {
             (Point::new(at.row, a as u16), Point::new(at.row, b as u16))
         }
     }
+}
+
+/// Whether row `r` runs on into the next as far as a URL goes: the terminal
+/// marked it soft-wrapped, or it is full to its right edge with URL
+/// characters and the next row goes on with them rather than starting a URL
+/// of its own (a program that moves the cursor itself, tmux for one, leaves
+/// no soft-wrap mark).
+fn url_continues(rows: &dyn Rows, r: u64) -> bool {
+    let Some((cells, wrapped)) = rows.row(r) else { return false };
+    if wrapped {
+        return true;
+    }
+    let url_cell = |s: Option<&String>| s.is_some_and(|s| s.chars().count() == 1 && s.chars().all(urls::is_url_char));
+    if !url_cell(cells.get(rows.cols().max(1) as usize - 1)) {
+        return false;
+    }
+    let Some((next, _)) = rows.row(r + 1) else { return false };
+    let head: String = next.iter().take(10).map(|c| if c.is_empty() { " " } else { c.as_str() }).collect();
+    url_cell(next.first()) && !urls::starts_with_scheme(&head)
+}
+
+/// The URL that covers `at`, from its first cell to its last, followed over
+/// the rows it wraps across ([`url_continues`]); `None` when `at` is on none.
+fn url_span(rows: &dyn Rows, at: Point) -> Option<(Point, Point)> {
+    let (cells, _) = rows.row(at.row)?;
+    if !cells.get(at.col as usize).is_some_and(|s| s.chars().next().is_some_and(urls::is_url_char)) {
+        return None;
+    }
+    let mut first = at.row;
+    while first > 0 && at.row - first < URL_ROWS && url_continues(rows, first - 1) {
+        first -= 1;
+    }
+    let mut last = at.row;
+    while last - at.row < URL_ROWS && url_continues(rows, last) {
+        last += 1;
+    }
+    let cols = rows.cols().max(1) as usize;
+    let mut text: Vec<String> = Vec::new();
+    let mut points: Vec<Point> = Vec::new();
+    for r in first..=last {
+        let Some((row, _)) = rows.row(r) else { break };
+        for (c, s) in row.into_iter().take(cols).enumerate() {
+            points.push(Point::new(r, c as u16));
+            text.push(s);
+        }
+    }
+    let i = points.iter().position(|p| *p == at)?;
+    let refs: Vec<&str> = text.iter().map(String::as_str).collect();
+    let (a, b, _) = urls::find_spans(&refs).into_iter().find(|(a, b, _)| *a <= i && i <= *b)?;
+    Some((points[a], points[b]))
 }
 
 /// Whether a cell's text is a double-width character (its tail follows).
@@ -321,6 +385,105 @@ mod tests {
         // Columns: a b ' ' 中 _ 文 _ 字 _ ' ' c d; a press on 文's tail takes the word.
         let s = Selection::start(&t, Point::new(0, 6), SelectUnit::Word);
         assert_eq!(s.text(&t), "中文字");
+    }
+
+
+    /// `text` cut into rows of `cols`, each but the last marked soft-wrapped
+    /// when `marked` (a terminal's own wrap), else left unmarked (a program that
+    /// broke the line itself).
+    fn wrapped(cols: usize, text: &str, marked: bool) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let rows: Vec<String> = chars.chunks(cols).map(|c| c.iter().collect()).collect();
+        let n = rows.len();
+        rows.into_iter().enumerate().map(|(i, r)| if marked && i + 1 < n { format!("{r}\\") } else { r }).collect()
+    }
+
+    /// An obviously fake sign-in link, long enough to wrap: percent-encoding, a query, a fragment.
+    const LONG: &str = "https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef&client_id=regina-test&state=x%2Fy#done";
+
+    fn lines(cols: usize, before: &str, url_line: &str, marked: bool, after: &[&str]) -> Vec<String> {
+        let mut out = vec![before.to_string()];
+        out.extend(wrapped(cols, url_line, marked));
+        out.extend(after.iter().map(|s| s.to_string()));
+        out
+    }
+
+    #[test]
+    fn a_double_tap_on_a_wrapped_url_takes_it_whole_over_every_row() {
+        for marked in [true, false] {
+            let rows = lines(40, "$ aws login", &format!("Open {LONG}"), marked, &["$ "]);
+            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+            let t = Text::new(40, &refs);
+            let n = (5 + LONG.len()).div_ceil(40) as u64;
+            assert!(n >= 4, "the link wraps over {n} rows");
+            // Pressed on any of its rows: the first, a middle one, the last.
+            for row in [1, 2, n] {
+                let s = Selection::start(&t, Point::new(row, if row == 1 { 10 } else { 0 }), SelectUnit::Word);
+                let (a, b) = s.range(&t);
+                assert_eq!(a, Point::new(1, 5), "marked={marked} row={row}: starts at the scheme");
+                assert_eq!(b.row, n, "marked={marked} row={row}: ends on the last row");
+                assert_eq!(s.text(&t), LONG, "marked={marked} row={row}: one line, no break inside");
+                assert!(!s.text(&t).contains('\n'));
+                // Every row in between is selected, edge to edge.
+                for r in 2..n {
+                    assert!(s.contains(&t, Point::new(r, 0)) && s.contains(&t, Point::new(r, 39)), "row {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_on_the_last_row_of_the_screen_is_taken_whole() {
+        let rows = lines(32, "output", LONG, true, &[]);
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let t = Text::new(32, &refs);
+        let last = rows.len() as u64 - 1;
+        let s = Selection::start(&t, Point::new(last, 0), SelectUnit::Word);
+        assert_eq!(s.text(&t), LONG);
+        assert_eq!(s.range(&t).0, Point::new(1, 0));
+    }
+
+    #[test]
+    fn punctuation_after_a_url_is_left_out() {
+        let rows = lines(30, "see", &format!("(go to {LONG}).,; then"), true, &[]);
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let t = Text::new(30, &refs);
+        let s = Selection::start(&t, Point::new(2, 4), SelectUnit::Word);
+        assert_eq!(s.text(&t), LONG);
+        for tail in [")", ".", ",", ";", ":", "!"] {
+            let t = Text::new(80, &[&format!("at https://x.example/a?b=1{tail} next")]);
+            assert_eq!(Selection::start(&t, Point::new(0, 8), SelectUnit::Word).text(&t), "https://x.example/a?b=1", "{tail}");
+        }
+        // A bracket the URL opened stays.
+        let t = Text::new(80, &["see https://x.example/wiki/A_(b) now"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 8), SelectUnit::Word).text(&t), "https://x.example/wiki/A_(b)");
+    }
+
+    #[test]
+    fn off_a_url_a_double_tap_still_takes_the_word() {
+        let t = Text::new(20, &["abcdefghij klmnopqrs\\", "tuv https://x.exampl\\", "e/a"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 3), SelectUnit::Word).text(&t), "abcdefghij");
+        assert_eq!(Selection::start(&t, Point::new(1, 1), SelectUnit::Word).text(&t), "tuv");
+        // The word path's own wide characters and blanks are untouched.
+        let t = Text::new(20, &["ab 中文字 cd"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 6), SelectUnit::Word).text(&t), "中文字");
+    }
+
+    #[test]
+    fn urls_on_rows_next_to_each_other_stay_apart_unless_wrapped() {
+        // Short rows, unmarked: two URLs.
+        let t = Text::new(40, &["https://one.example/a", "https://two.example/b"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 10), SelectUnit::Word).text(&t), "https://one.example/a");
+        assert_eq!(Selection::start(&t, Point::new(1, 10), SelectUnit::Word).text(&t), "https://two.example/b");
+        // The first full to the right edge, unmarked, the next starting a URL of its own: still two.
+        let first = format!("https://one.example/{}", "a".repeat(20));
+        assert_eq!(first.len(), 40);
+        let t = Text::new(40, &[&first, "https://two.example/b"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 10), SelectUnit::Word).text(&t), first);
+        assert_eq!(Selection::start(&t, Point::new(1, 3), SelectUnit::Word).text(&t), "https://two.example/b");
+        // A row that ends in a blank never runs on, even full of URL characters before it.
+        let t = Text::new(24, &["https://one.example/a b", "c/d"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 3), SelectUnit::Word).text(&t), "https://one.example/a");
     }
 
     /// Rows that count how many were read.

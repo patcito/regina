@@ -104,19 +104,34 @@ component TerminalCanvas
     bgImage: string
     bgOpacity: number
     bgFit: string
+  // The text-only grid's last press: its row and when (a double press selects).
+  state pressRow = -1
+  state pressAt = -1000
   action heard(t: string)
     onMessage(t)
   // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
   action menu(e: PointerEvent)
     if programMouse and not e.shiftKey
       preventDefault()
+  // The text-only grid (a host that draws no canvas: the headless one) selects as the canvas's double tap does: the
+  // word, or the whole URL over every row it wraps across, then the menu with Copy. A cell is as wide as the cursor.
+  action linePressed(row: number, e: MouseEvent)
+    // A host that counts no clicks (the headless one says 1 each time) is told a second press by the time, as the canvas tells it.
+    let second = e.detail == 2 or (row == pressRow and performanceNow() - pressAt <= 320)
+    pressRow = row
+    pressAt = second ? -1000 : performanceNow()
+    // The Settings previews draw sample lines of no terminal: nothing to select there.
+    if second and terminalKey != "preview" and terminalKey != "pick-preview"
+      onMessage(`select ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row} word`)
+      onMessage("select-done")
+      onMessage("select-menu")
   view
     if frame != ""
       canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
       scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row
-          row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
+          row white-space="pre" min-height=(fontSize * lineHeight) id=`tline-${terminalKey}-${l.row}` press=linePressed(l.row) testId=`line-${terminalKey}-${l.row}`
             for sp in l.spans key=sp.col
               text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
             if l.row == cursorRow
