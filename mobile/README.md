@@ -475,12 +475,13 @@ regina-client attach stream ──StreamEvent──▶ TerminalSession (data cra
   predicts nothing until it ends or 1 s passes, as the desktop's render
   hold does.
 - **Frame** (`regina-frame`): every colour final (16, 256 and true colour,
-  the theme's palette, inverse, faint, concealed, selection, an optional
-  minimum contrast), every attribute (bold, italic, five underline styles
+  the theme's palette, inverse, faint, concealed, an optional minimum
+  contrast; the selection is sent as its range and painted over the cells by
+  the canvas), every attribute (bold, italic, five underline styles
   with their colour, strikethrough, overline, blink, wide and combining
   characters, OSC 8 links and URLs found in the text), the cursor (block,
   bar, underline, hollow when unfocused; DECSCUSR blink), the selection's
-  handles, the scroll position, the IME's composing text, the modes the
+  range (by row id) and handles, the scroll position, the IME's composing text, the modes the
   canvas needs. One versioned string (about 10 KB for a busy phone screen),
   refused whole when malformed.
 - **Canvas** (`mobile/regina/gpu`, `regina-render`): JetBrains Mono (the
@@ -909,10 +910,18 @@ What the desktop adds (all of it also harmless on a phone):
 - **Mouse** (`regina-frame::gesture::Gesture::mouse`, used when Exact's
   `InputEvent::Pointer` says `PointerKind::Mouse`): left drag selects cells,
   double click a word, triple click a line (a drag after either extends by
-  that unit), a click drops the selection, Ctrl+click opens a link. A program
+  that unit), a click drops the selection, Ctrl+click opens a link. A drag
+  past the grid's top or bottom scrolls the scrollback (a row every 50 ms, up
+  to 6 the further out it goes) and takes the rows in. A program
   that asked for the mouse gets every button's press, motion and release
   (with Ctrl/Alt/Shift in the report); Shift hands the mouse back to the
   terminal's selection, as in other terminals. Touch keeps its own gestures.
+- **Selection is drawn by the canvas** ([docs/selection.md](../docs/selection.md)):
+  a drag, a handle, a long press, a double tap or click move the canvas's own
+  copy of the selection (`regina-frame::select`) and are painted in the same
+  input event's frame, by row ids that stay with the text while output
+  scrolls. The terminal's session applies the same messages and takes over
+  once its frame says it has (`Frame::sel_ack`); Copy reads its text.
 - **Wheel** scrolls the scrollback (or reaches a program with the mouse);
   Ctrl+wheel and Ctrl+plus, Ctrl+minus, Ctrl+0 change the font size.
 - **Keys**: every hardware key goes through libghostty's key encoder (the

@@ -180,6 +180,17 @@ impl Gesture {
         self.fling.is_some() || self.open_after.is_some() || matches!(self.state, State::Pressed { .. })
     }
 
+    /// A finger or the mouse is placing a selection: `Some(None)` when it
+    /// moves the selection's end (a drag after a long press, a mouse drag),
+    /// `Some(Some(end))` when it drags a handle (the end one, else the start).
+    pub fn placing(&self) -> Option<Option<bool>> {
+        match self.state {
+            State::Selecting { .. } => Some(None),
+            State::Handle { end, .. } => Some(Some(end)),
+            _ => None,
+        }
+    }
+
     /// The canvas went away or lost the pointer: forget everything in flight.
     pub fn reset(&mut self) -> Vec<Msg> {
         let mut out = Vec::new();
@@ -870,7 +881,7 @@ mod tests {
         assert!(g.animating(), "waiting for the long press");
         assert_eq!(g.tick(&v, 5040.0 + LONG_PRESS_MS), vec![Msg::SelectStart { col: 10, row: 30, unit: SelectUnit::Word }]);
         assert!(!g.animating());
-        assert!(LONG_PRESS_MS < 400.0, "under Android's long press, when Exact opens the menu");
+        const { assert!(LONG_PRESS_MS < 400.0, "under Android's long press, when Exact opens the menu") };
     }
 
     #[test]
@@ -964,11 +975,13 @@ mod tests {
         v.handles = (Some((2, 1)), Some((6, 3)));
         // The end handle hangs below the last selected cell's right edge: (70, 80).
         assert!(g.pointer(&v, 1, Phase::Down, 72.0, 85.0, 0.0).is_empty());
+        assert_eq!(g.placing(), Some(Some(true)), "the end handle is held");
         assert_eq!(
             g.pointer(&v, 1, Phase::Move, 95.0, 85.0, 20.0),
             vec![Msg::SelectHandle { end: true, col: 9, row: 4 }]
         );
         assert_eq!(g.pointer(&v, 1, Phase::Up, 95.0, 85.0, 30.0), vec![Msg::SelectDone]);
+        assert_eq!(g.placing(), None);
         // The start handle hangs below the first cell's left edge: (20, 40).
         g.pointer(&v, 1, Phase::Down, 21.0, 42.0, 100.0);
         assert_eq!(

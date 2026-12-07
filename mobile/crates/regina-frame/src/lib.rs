@@ -17,6 +17,8 @@
 //! - [`gesture`]: the canvas's touch recognizer (tap, long press, drag to
 //!   scroll with momentum, pinch, two-finger scroll, selection handles).
 //! - [`metrics`]: font size to cell size to the grid that fits.
+//! - [`select`]: the canvas's own copy of a selection while it is placed, so
+//!   the highlight follows the finger in the frame it moves in.
 
 #![deny(missing_docs)]
 
@@ -25,9 +27,10 @@ pub mod gesture;
 pub mod metrics;
 pub mod msg;
 pub mod perf;
+pub mod select;
 pub mod theme;
 
-pub use frame::{Attrs, CursorShape, Frame, FrameCell, FrameCursor, Link, ScrollInfo, SelectionMarks};
+pub use frame::{Abs, Attrs, CursorShape, Frame, FrameCell, FrameCursor, Link, ScrollInfo, SelectionMarks};
 pub use msg::Msg;
 pub use theme::Theme;
 

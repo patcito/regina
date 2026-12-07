@@ -83,6 +83,23 @@ impl Selection {
         self.head.row += rows;
     }
 
+    /// The first row it touches.
+    pub fn top(&self) -> u64 {
+        self.anchor.0.row.min(self.head.row)
+    }
+
+    /// The last row it touches.
+    pub fn bottom(&self) -> u64 {
+        self.anchor.1.row.max(self.head.row)
+    }
+
+    /// Rows were dropped off the top of the scrollback: the text moved up by `rows`.
+    pub fn unshift(&mut self, rows: u64) {
+        self.anchor.0.row = self.anchor.0.row.saturating_sub(rows);
+        self.anchor.1.row = self.anchor.1.row.saturating_sub(rows);
+        self.head.row = self.head.row.saturating_sub(rows);
+    }
+
     /// Moves the moving end to `to`.
     pub fn extend(&mut self, to: Point) {
         self.head = to;

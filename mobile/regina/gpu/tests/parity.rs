@@ -125,7 +125,8 @@ fn the_canvas_sizes_the_grid_and_turns_touches_into_messages() {
     // A second tap there at once: the word (on a URL, all of it) is selected, then the menu (Copy) is asked for.
     t.input(&tap(PointerPhase::Down, 1100.0));
     t.input(&tap(PointerPhase::Up, 1140.0));
-    let msgs = t.messages();
+    // Selection messages say where the canvas made them (`@top:seq`, regina-frame's `msg::with_origin`).
+    let msgs: Vec<String> = t.messages().iter().map(|m| regina_frame::msg::split_origin(m).0.to_string()).collect();
     let at = |m: &str| msgs.iter().position(|x| x == m);
     assert!(msgs.iter().any(|m| m.starts_with("select ") && m.ends_with(" word")), "{msgs:?}");
     assert!(at("select-done").is_some() && at("select-done") < at("select-menu"), "{msgs:?}");
@@ -164,7 +165,7 @@ fn a_desktop_mouse_selects_and_the_keyboard_zooms() {
     t.input(&mouse(PointerPhase::Down, 10.0, 1, 100.0));
     t.input(&mouse(PointerPhase::Move, 80.0, 1, 120.0));
     t.input(&mouse(PointerPhase::Up, 80.0, 0, 140.0));
-    let msgs = t.messages();
+    let msgs: Vec<String> = t.messages().iter().map(|m| regina_frame::msg::split_origin(m).0.to_string()).collect();
     assert!(msgs.iter().any(|m| m.starts_with("select ")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.starts_with("select-to ")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m == "select-done"), "{msgs:?}");

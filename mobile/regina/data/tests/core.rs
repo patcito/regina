@@ -157,7 +157,8 @@ impl App {
                 Answer::Now(v) => {
                     if source.starts_with("terminal") && source != "terminal" {
                         if let Value::Record(items) = &v {
-                            if let Some(r) = items.get(10).and_then(Value::as_str).filter(|r| !r.is_empty()) {
+                            assert_eq!(items.len(), TERM_FRAME.len(), "the TermFrame shape changed: update TERM_FRAME");
+                            if let Some(r) = items.get(term_index("reset")).and_then(Value::as_str).filter(|r| !r.is_empty()) {
                                 self.field = r.to_string();
                             }
                         }
@@ -183,10 +184,20 @@ impl App {
         panic!("{source} kept answering later");
     }
 
-    /// Text typed into the terminal's input field, on top of what the view holds.
+    /// Text typed into the terminal's input field, on top of what the view holds. A line break at its end is
+    /// the person's Enter, a key of its own: text and a line break in one edit is a paste
+    /// (`regina_terminal::field::is_paste`), which a shell with bracketed paste holds without running it.
     fn type_text(&mut self, key: &str, text: &str) -> Value {
-        let value = format!("{}{text}", self.field);
-        self.ask("terminalField", &[s(key), s(&value), Value::Bool(false)])
+        let (line, enter) = match text.strip_suffix('\n') {
+            Some(line) => (line, true),
+            None => (text, false),
+        };
+        let value = format!("{}{line}", self.field);
+        let typed = self.ask("terminalField", &[s(key), s(&value), Value::Bool(false)]);
+        if !enter {
+            return typed;
+        }
+        self.ask("terminalKey", &[s(key), s("Enter"), s("Enter"), Value::Bool(false), Value::Bool(false), Value::Bool(false), Value::Bool(false)])
     }
 
     fn home(&mut self, now: f64) -> Value {
@@ -564,7 +575,13 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
         // and none of the others'
         let rows = pane_rows(&mut app, &keys, k);
         assert!(!rows.iter().any(|l| l.contains(&format!("pane-{}-42", (i + 1) % 3)) && !l.contains("echo")), "{rows:?}");
-        // Each canvas's size reached its own terminal.
+        // Each canvas's size reached its own terminal. The core resizes the PTY and says so (the frame's
+        // grid follows its RESIZE) a moment after the attach: asked before that, `stty` reads the old size.
+        until("the core sized the pane", || {
+            let f = app.ask("terminalFrame", &[s(k), Value::Number(now())]);
+            let f = regina_terminal::regina_frame::Frame::decode(&text(field(&f, 0))).expect("a decodable frame");
+            ((f.cols, f.rows) == (40 + i as u16, 20)).then_some(())
+        });
         app.type_text(k, "stty size\n");
         until("its own size reached its terminal", || {
             let rows = pane_rows(&mut app, &keys, k);
@@ -643,13 +660,20 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
     }
 }
 
-/// A terminal view's field by name (the `TermFrame` record, in the contract's order).
+/// The `TermFrame` record's fields, in terminal.contract's order (a field added there moves the ones after it).
+const TERM_FRAME: &[&str] = &[
+    "frame", "title", "selection", "ended", "ctrl", "alt", "shift", "shiftLock", "predicting", "preview", "generation", "open", "reset", "restock",
+    "copy", "findOpen", "findText", "findCase", "findRegex", "findTotal", "findIndex", "findError", "notice", "ctxLink", "mouse",
+];
+
+/// Where a `TermFrame` field is in the record.
+fn term_index(name: &str) -> usize {
+    TERM_FRAME.iter().position(|f| *f == name).unwrap_or_else(|| panic!("no TermFrame field {name}"))
+}
+
+/// A terminal view's field by name (the `TermFrame` record).
 fn term_field(v: &Value, name: &str) -> Value {
-    const FIELDS: &[&str] = &[
-        "frame", "title", "selection", "ended", "ctrl", "alt", "predicting", "preview", "generation", "open", "reset", "restock", "copy",
-        "findOpen", "findText", "findCase", "findRegex", "findTotal", "findIndex", "findError", "ctxLink", "mouse",
-    ];
-    field(v, FIELDS.iter().position(|f| *f == name).unwrap_or_else(|| panic!("no TermFrame field {name}"))).clone()
+    field(v, term_index(name)).clone()
 }
 
 /// The columns of a frame row whose background is one of the find colours.

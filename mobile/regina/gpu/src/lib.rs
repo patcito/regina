@@ -22,7 +22,8 @@ use exact_gpu::wgpu;
 use exact_gpu::{Frame as GpuFrame, InputEvent, Lifecycle, PointerKind, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
 use regina_frame::gesture::{Gesture, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
-use regina_frame::msg::{KeyAction, Msg, mods, view};
+use regina_frame::msg::{self as msgs, KeyAction, Msg, mods, view};
+use regina_frame::select::{self, Local};
 use regina_frame::{Frame, Rgb, perf};
 use regina_render::{Quad, Renderer, View};
 use regina_render::fonts::Fonts;
@@ -48,6 +49,13 @@ const MIN_FIT_FONT: f32 = 3.0;
 const MAX_FIT_GROWTH: f32 = 2.0;
 /// A press posts "focused" again at most this often (it is use, W7a).
 const ENGAGE_EVERY_MS: f64 = 1000.0;
+/// A selection let go is drawn from the canvas's own copy until the frame says the terminal applied it
+/// (`Frame::sel_ack`), or for this long at most (a terminal that went away never says so).
+const LOCAL_SELECTION_MS: f64 = 3000.0;
+/// A selection dragged past the grid's top or bottom scrolls the scrollback one step this often...
+const EDGE_EVERY_MS: f64 = 50.0;
+/// ...by a row, plus a row for each row's height further out, at most this many.
+const EDGE_MAX_ROWS: i32 = 6;
 
 /// The strip at the canvas's right edge that takes a press as a grab of the scroll thumb, in points.
 const SCROLL_STRIP: f32 = 14.0;
@@ -143,6 +151,24 @@ pub struct Terminal {
     /// The session of the last frame ([`Frame::session`]): another one means
     /// this canvas shows another terminal now, which hears the view state.
     session: u32,
+    /// The selection this canvas is placing, ahead of the terminal (regina-frame's `select`): drawn instead of
+    /// the frame's from the input event that moved it, until a frame says the terminal applied the last
+    /// message that moved it ([`Frame::sel_ack`]). The highlight never waits for the view, the data crate or
+    /// the program's output.
+    local: Option<Local>,
+    /// The number of the last selection message posted ([`msgs::with_origin`]).
+    sel_seq: u32,
+    /// The frame as drawn: `frame` with the selection painted over its cells (the canvas's own copy while it
+    /// is ahead). `None` when there is nothing to paint.
+    drawn: Option<Frame>,
+    /// The row id of the view's first row once the scrolls this canvas posted while a selection was dragged
+    /// to an edge are applied (the frames catch up a moment later), and the number of the selection message
+    /// posted after the last of them: a frame that acknowledges it shows that view.
+    pending_top: Option<(i64, u32)>,
+    /// A selection's pointer (x, y, a mouse) while a finger or the mouse places it.
+    drag: Option<(f32, f32, bool)>,
+    /// When a selection dragged to an edge last scrolled.
+    edge_at: f64,
 }
 
 impl Default for Terminal {
@@ -186,6 +212,12 @@ impl Default for Terminal {
             view_sent: None,
             engaged_at: f64::NEG_INFINITY,
             session: 0,
+            local: None,
+            sel_seq: 0,
+            drawn: None,
+            pending_top: None,
+            drag: None,
+            edge_at: f64::NEG_INFINITY,
         }
     }
 }
@@ -344,10 +376,135 @@ impl Terminal {
             }
             _ => {}
         }
-        self.out.push_back(m.to_text());
+        let text = if msgs::carries_origin(&m) { self.place(&m) } else { m.to_text() };
+        // A move of the selection's end the view has not taken yet is replaced by the newer one: the
+        // terminal needs only the last (the highlight already shows it), and the view's queue stays short.
+        if matches!(m, Msg::SelectTo { .. }) && self.out.back().is_some_and(|t| t.starts_with("select-to ")) {
+            self.out.pop_back();
+        }
+        self.out.push_back(text);
         if let Some(w) = &self.waker {
             w.wake();
         }
+    }
+
+    /// The row id of the first row of the view the canvas shows (or is scrolling to).
+    fn top_id(&self) -> i64 {
+        match self.pending_top {
+            // Past the edge the pointer is on the row the scroll brings in; back over the grid it is on the
+            // text drawn under it.
+            Some((top, _)) if self.at_edge().is_some() => top,
+            _ => self.frame.scroll.offset as i64 + self.frame.row_base,
+        }
+    }
+
+    /// The selection as drawn now, by row id: the canvas's own copy while it is ahead, else the frame's.
+    fn selection_now(&self) -> Option<(select::Id, select::Id)> {
+        match &self.local {
+            Some(l) => l.range(&self.frame),
+            None => self.frame.sel.map(|(a, b)| (select::id(&self.frame, a), select::id(&self.frame, b))),
+        }
+    }
+
+    /// A selection message (or a tap, which drops the selection) moves the canvas's own copy at once and
+    /// is repainted in this input event's frame; the text sent says where it was made and its number.
+    fn place(&mut self, m: &Msg) -> String {
+        self.sel_seq = self.sel_seq.max(self.frame.sel_ack).wrapping_add(1);
+        let (seq, top) = (self.sel_seq, self.top_id());
+        let at = |col: u16, row: u16| (top + row as i64, col);
+        let current = self.selection_now();
+        match *m {
+            Msg::SelectStart { col, row, unit } => self.local = Some(Local::start(&self.frame, at(col, row), unit, seq)),
+            Msg::SelectTo { col, row } => {
+                let mut l = self.local.take().unwrap_or_else(|| Local::handle(None, true, at(col, row), seq));
+                l.extend(current, at(col, row), seq);
+                l.placing = true;
+                self.local = Some(l);
+            }
+            Msg::SelectHandle { end, col, row } => self.local = Some(Local::handle(current, end, at(col, row), seq)),
+            Msg::SelectDone => {
+                if let Some(l) = self.local.as_mut() {
+                    l.placing = false;
+                    l.seq = seq;
+                    l.done_at = self.now_ms;
+                }
+            }
+            _ => {
+                // A tap or Clear: nothing is selected, from now.
+                let mut l = Local::cleared(seq);
+                l.done_at = self.now_ms;
+                self.local = Some(l);
+            }
+        }
+        self.repaint();
+        self.fresh = true;
+        msgs::with_origin(m, top, seq)
+    }
+
+    /// Paints the selection (the canvas's own while it is ahead, else the frame's) over a copy of the frame.
+    fn repaint(&mut self) {
+        let f = &self.frame;
+        let range = match &self.local {
+            Some(l) => l.range(f).and_then(|r| select::abs_range(f, r)),
+            None => f.sel,
+        };
+        self.drawn = if self.local.is_none() && f.sel.is_none() {
+            None
+        } else {
+            let mut d = f.clone();
+            d.paint_selection(range);
+            Some(d)
+        };
+    }
+
+    /// The frame the canvas draws: the terminal's, with the selection painted over it.
+    pub fn drawn(&self) -> &Frame {
+        self.drawn.as_ref().unwrap_or(&self.frame)
+    }
+
+    /// A selection being placed by a pointer past the grid's top or bottom (a finger near it: there is no
+    /// past on a phone's screen): the rows to scroll toward it, negative toward older output.
+    fn at_edge(&self) -> Option<i32> {
+        let (_, y, mouse) = self.drag?;
+        let l = self.layout?;
+        let f = &self.frame;
+        if f.mode(regina_frame::frame::modes::ALT_SCREEN) || f.scroll.total <= f.scroll.len {
+            return None;
+        }
+        // A finger cannot go past a phone's screen: the outer part of the first and the last row counts.
+        let zone = if mouse { 0.0 } else { l.cell_h * 0.3 };
+        let (top, bottom) = (l.origin.1 + zone, l.origin.1 + l.rows as f32 * l.cell_h - zone);
+        let past = if y < top { y - top } else if y > bottom { y - bottom } else { return None };
+        let rows = (1 + (past.abs() / l.cell_h.max(1.0)) as i32).min(EDGE_MAX_ROWS);
+        Some(if past < 0.0 { -rows } else { rows })
+    }
+
+    /// A selection dragged to an edge scrolls the scrollback under it and takes in the row it brought in, as
+    /// a desktop terminal does: the canvas's own copy moves at once, the terminal follows the same messages.
+    fn edge_scroll(&mut self, now: f64) {
+        let (Some(step), Some((x, y, _)), Some(l), Some(placing)) = (self.at_edge(), self.drag, self.layout, self.gesture.placing()) else {
+            return;
+        };
+        if now - self.edge_at < EDGE_EVERY_MS {
+            return;
+        }
+        let (s, base) = (self.frame.scroll, self.frame.row_base);
+        let top = self.top_id() - base;
+        let next = (top + step as i64).clamp(0, s.total.saturating_sub(s.len) as i64);
+        if next == top {
+            return;
+        }
+        self.edge_at = now;
+        self.post(Msg::Scroll((next - top) as i32));
+        // The message below takes its number; until then no frame can say it shows this view.
+        self.pending_top = Some((next + base, u32::MAX));
+        let (col, _) = l.cell_at(x, y.clamp(l.origin.1, l.origin.1 + l.rows as f32 * l.cell_h - 1.0), 0.0);
+        let row = if step < 0 { 0 } else { l.rows.saturating_sub(1) };
+        self.post(match placing {
+            Some(end) => Msg::SelectHandle { end, col, row },
+            None => Msg::SelectTo { col, row },
+        });
+        self.pending_top = Some((next + base, self.sel_seq));
     }
 
     fn gesture_view<'a>(&self, link: &'a dyn Fn(u16, u16) -> Option<String>) -> Option<GestureView<'a>> {
@@ -355,7 +512,8 @@ impl Terminal {
         Some(GestureView {
             layout,
             mouse: self.frame.mode(regina_frame::frame::modes::MOUSE),
-            handles: (self.frame.marks.start, self.frame.marks.end),
+            // The handles where they are drawn: a handle follows the finger before the terminal answers.
+            handles: (self.drawn().marks.start, self.drawn().marks.end),
             link_at: link,
             font: self.font,
         })
@@ -373,6 +531,8 @@ impl Terminal {
         };
         let zoom = self.gesture.zoom();
         let msgs = self.gesture.pointer(&view, id, phase, x, y, at);
+        // Where the pointer is now, before its messages place the selection: past an edge or back over the grid.
+        self.drag = self.gesture.placing().map(|_| (x, y, false));
         for m in msgs {
             self.post(m);
         }
@@ -447,7 +607,9 @@ impl Terminal {
             PointerPhase::Up => Phase::Up,
             PointerPhase::Cancel => Phase::Cancel,
         };
-        for m in self.gesture.mouse(&view, phase, buttons, held, x, y, at) {
+        let msgs = self.gesture.mouse(&view, phase, buttons, held, x, y, at);
+        self.drag = self.gesture.placing().map(|_| (x, y, true));
+        for m in msgs {
             self.post(m);
         }
     }
@@ -615,6 +777,27 @@ impl Surface for Terminal {
                 refit = fitted_changed;
             }
             self.frame = f;
+            // The canvas's own selection gives way to the terminal's once the terminal applied the last
+            // message that moved it (never while a finger still places it), or another terminal or grid
+            // is shown, or the terminal never answered.
+            if let Some(l) = &self.local {
+                let caught_up = !l.placing && self.frame.sel_ack >= l.seq;
+                let lost = !l.placing && self.now_ms - l.done_at > LOCAL_SELECTION_MS;
+                if caught_up || lost || new_session || regrid {
+                    self.local = None;
+                }
+            }
+            // The scrolls a drag to an edge posted are in the frame once it acknowledges the message after them.
+            let top_now = self.frame.scroll.offset as i64 + self.frame.row_base;
+            let shown = self.pending_top.is_some_and(|(top, seq)| seq != u32::MAX && (self.frame.sel_ack >= seq || top == top_now));
+            if self.drag.is_none() || shown || new_session || regrid {
+                self.pending_top = None;
+            }
+            if new_session {
+                // Selection messages not taken yet name the rows of the terminal shown before.
+                self.out.retain(|t| msgs::split_origin(t).1.is_none());
+            }
+            self.repaint();
             if new_session {
                 // Another terminal in this canvas: it hears how it is shown.
                 announce = true;
@@ -664,6 +847,7 @@ impl Surface for Terminal {
             || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5
             || self.now_ms - self.hovered_at < 300.0
             || self.fresh
+            || self.at_edge().is_some()
             || self.now_ms - self.active_at < ACTIVE_MS
         {
             0
@@ -730,6 +914,7 @@ impl Surface for Terminal {
                 for m in self.gesture.reset() {
                     self.post(m);
                 }
+                self.drag = None;
             }
             InputEvent::Message { text, .. } => {
                 // The view's commands: `font <pt>` (Settings), `bottom`, `clear-selection`.
@@ -792,6 +977,11 @@ impl Surface for Terminal {
                 self.post(m);
             }
         }
+        self.edge_scroll(frame.now_ms);
+        if self.local.as_ref().is_some_and(|l| !l.placing && frame.now_ms - l.done_at > LOCAL_SELECTION_MS) {
+            self.local = None;
+            self.repaint();
+        }
         let (Some(renderer), Some(layout)) = (self.renderer.as_mut(), self.layout) else { return false };
         // The atlas is one texture: never larger than this device takes.
         renderer.glyphs.set_max_atlas(device.limits().max_texture_dimension_2d);
@@ -813,7 +1003,7 @@ impl Surface for Terminal {
             scale: self.scale,
         };
         let t_build = std::time::Instant::now();
-        let quads = renderer.build(&self.frame, &view);
+        let quads = renderer.build(self.drawn.as_ref().unwrap_or(&self.frame), &view);
         let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
         let bytes = instances(quads);
         let count = quads.len() as u32;
@@ -945,6 +1135,7 @@ impl Surface for Terminal {
             || self.gesture.zoom().is_some()
             || since_scroll < INDICATOR_MS + 400.0
             || blinking
+            || self.at_edge().is_some()
             || !self.out.is_empty()
     }
 }
@@ -1272,6 +1463,9 @@ const TERMINAL_ARITY: usize = 13;
 pub static REGISTRY: Registry = Registry { surfaces: &[("terminal", TERMINAL_ARITY, terminal)], shaders: &[] };
 
 exact_gpu::module!(REGISTRY);
+
+#[cfg(test)]
+mod selection_tests;
 
 #[cfg(test)]
 mod tests {

@@ -151,7 +151,9 @@ fn selection_handles_prediction_and_the_scroll_indicator() {
     s.msg(&Msg::SelectStart { col: 6, row: 1, unit: SelectUnit::Word }, now);
     s.msg(&Msg::SelectTo { col: 9, row: 2 }, now);
     s.msg(&Msg::SelectDone, now);
-    let f = s.frame();
+    // The session sends the selection's range; the canvas paints it over the cells (Frame::paint_selection).
+    let mut f = s.frame();
+    f.paint_selection(f.sel);
     assert!(!f.selection_text.is_empty());
     assert!(!f.mode(regina_frame::frame::modes::PREDICTING));
     check("selection", &draw(&f, 0, 0.0));

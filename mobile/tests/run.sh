@@ -61,13 +61,13 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures" 0 "test result: ok. 38 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection" 0 "test result: ok. 45 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, search, typing trace" 0 "test result: ok. 68 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
-  expect "regina-terminal: recorded bash sessions, prediction safety, frames" 0 "test result: ok. 47 passed" -- \
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 56 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
@@ -108,6 +108,11 @@ if group gpu; then
   if [ -d "$ROOT/mobile/regina/.exact/gpu" ]; then
     expect "regina-gpu: WGSL validates (the text's and the background image's), the canvas lays out and turns touches into messages" 0 "test result: ok. 6 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test'
+    # Selection is the canvas's own while it is placed: highlighted in the pointer's own event over a simulated
+    # 150 ms round trip and a blocked line, wrapped rows, output scrolling, a program with the mouse, handles,
+    # a double tap on a URL, a drag past the edge (docs/selection.md).
+    expect "regina-gpu: a selection follows the pointer in its own frame, whatever the line to the terminal does" 0 "test result: ok. 9 passed" -- \
+      wrap bash -c 'cd regina/gpu && cargo test --lib selection_tests'
   else
     echo "SKIP  gpu: run 'bun exact.mjs lock' in mobile/regina first"
   fi
@@ -384,7 +389,7 @@ if group client; then
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-    expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
+    expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 10 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
     expect "regina-data: the one host store across restarts: a paired host (scanned code or link, cold start included) is listed again with its token and pin, a removed one stays removed, an older build's hosts file loads (real files on disk)" 0 "test result: ok. 4 passed" -- \
       wrap bash -c 'cd regina/data && cargo test --test restart 2>&1'
@@ -514,7 +519,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 52 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 53 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"

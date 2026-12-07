@@ -449,7 +449,8 @@ fn a_space_made_on_another_machine_lives_in_that_machines_document() {
         if tabs.len() != 1 {
             return None;
         }
-        let tiles = list(field(&tabs[0], 8));
+        // OvTab: id, key, label, active, settled, left, right, up, down, tiles.
+        let tiles = list(field(&tabs[0], 9));
         (tiles.first().map(|t| text(field(t, 0))) == Some(key.clone())).then(|| (text(field(&space, 1)), text(field(&tabs[0], 1))))
     });
     assert_eq!(space_name, SPACE);
@@ -476,7 +477,7 @@ fn a_space_made_on_another_machine_lives_in_that_machines_document() {
     });
     let tabs = list(field(&listed, 2));
     assert_eq!(tabs.len(), 1, "one tab");
-    let tiles = list(field(&tabs[0], 8));
+    let tiles = list(field(&tabs[0], 9));
     assert_eq!(tiles.first().map(|t| text(field(t, 0))).as_deref(), Some(key.as_str()), "its tile is the same terminal");
 
     // ---- 7. Cleanup is the nodes' Drop: both cores stop, both roots go.
