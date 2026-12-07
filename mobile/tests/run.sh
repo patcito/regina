@@ -63,7 +63,7 @@ if group terminal; then
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
   expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection" 0 "test result: ok. 45 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls, search, typing trace" 0 "test result: ok. 68 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls, search, typing trace" 0 "test result: ok. 69 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
@@ -73,6 +73,10 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
   expect "regina-terminal: a core-sized grid is drawn, never resized ahead of the core; VIEW (COMPAT W7a)" 0 "test result: ok. 4 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test viewer_size
+  # Typing never freezes: every key of a long sentence is in the next frame whatever the link and
+  # the agent do (stalls, an open redraw, reordered ACKs, large frames, stale echoes, queries).
+  expect "regina-terminal: every key typed at an agent's prompt is painted in the next frame, whatever the link does" 0 "test result: ok. 7 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test typing_freeze
 fi
 
 if group tray; then
@@ -97,7 +101,7 @@ fi
 
 if group echo && command -v mise >/dev/null 2>&1; then
   # The desktop's prediction tests, in the crate the app and the phone share.
-  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 110 passed" -- \
+  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 117 passed" -- \
     wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../shared/Cargo.toml -p regina-echo
 fi
 

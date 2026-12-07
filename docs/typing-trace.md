@@ -46,14 +46,19 @@ One JSON object per line with `id`, `t_ms` (monotonic, from the start), `wall_ms
 `predicted`, `why`, `secret`, and `edit` for an editing key: `backspace`, `word_rubout`, `home`,
 ...), `ack` (`seq`, `echo`, `icanon`), `output` (`len`, `hash`,
 `sync`, `cursor_hide`, `cursor_show`, `clear`, `showing`), `drop` (`why`), `paint` (`keys`,
-`ms`: a frame given to the app after keys drawn at once, the slowest of them), `agent`,
+`ms`: a frame given to the app after keys drawn at once, the slowest of them), `freeze`
+(`why`: `late paint` with `keys` and `ms` when keys drawn at once reached a frame more than one
+frame, 16.7 ms, after they were typed; `not drawn` with `seq` and the predictor's `reason` when a
+character or an editing key typed right after one drawn at once was not drawn), `agent`,
 `marker`, `focus`, `resize`, `stop`. The format is described in
 `mobile/crates/regina-terminal/src/trace.rs`.
 
 The report gives keystroke to visible (0 for a key drawn at once, else the program's first
 output after the key's ACK), keystroke to ACK, the program's answer after the ACK, key to
 local paint (from a key drawn at once to the first frame the app was given after it: the
-client's own time, where a slow local path shows), the drops and the longest wait. When editing keys were typed it also counts them, in all and
+client's own time, where a slow local path shows), the freezes (keys typed into a line drawn at
+once that the next frame did not show: not drawn mid-line, or painted later than one frame, and
+the longest), the drops and the longest wait. When editing keys were typed it also counts them, in all and
 per key, as executed in the client at once / typed (`editing keys: 4 (3 executed in the
 client at once)`, `backspace 2/2, word_rubout 1/2`), and the drops that corrected the
 client's line after the settle window (docs/instant-typing.md). Example (from the test with an 80 ms round trip):
@@ -65,6 +70,7 @@ keystroke to visible         p50      0 ms   p95      0 ms   max      0 ms
 keystroke to ACK             p50     80 ms   p95     80 ms   max     80 ms
 program answer after ACK     p50     15 ms   p95     15 ms   max     15 ms
 key to local paint           p50      0 ms   p95      0 ms   max      0 ms
+freezes: 0 (0 keys not drawn mid-line, 0 painted later than one frame, longest 0 ms)
 
 predictions dropped: 0 (0 because the program drew something else)
 corrected after the settle window: 0

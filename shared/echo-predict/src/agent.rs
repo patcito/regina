@@ -21,6 +21,12 @@
 //!   sure (text right of a possible placeholder, a wide gap, a continuation row the model
 //!   cannot place) has no model, and its keys wait for the program. On a wrapped line only
 //!   edits and moves within its last row are executed (the programs wrap at words).
+//! - **Local text is the truth.** Once a run is drawn, typing into it is never held back by
+//!   the program, the link or the screen: a line that reaches the end of its row goes on to
+//!   the next row (laid out by words, as the agents wrap theirs, and moved up when the box sits
+//!   at the bottom of the screen), a run never fills up (its oldest states are folded), a
+//!   terminal query's reply leaves it alone, and a frame where its prompt is not found keeps it
+//!   as a frame showing other text does.
 //! - **Edits.** Printable characters, Backspace and Delete (also mid-line, the tail moving),
 //!   Left, Right, Home, End, Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K, Ctrl+W, Alt+B, Alt+F, Alt+D,
 //!   Alt+Backspace and Ctrl/Alt+Left/Right are executed on the run's line in the client, as
@@ -34,17 +40,19 @@
 //!   keys up to it; a frame that is *behind* keeps the overlay; a frame showing other text
 //!   in the input also keeps it (the program redraws in between, late, or in pieces): the
 //!   client's line stays the truth until the program confirmed nothing for the settle window
-//!   ([`AGENT_SETTLE`], `prediction_settle_ms`) since the oldest key it does not show (typing
-//!   on does not extend it), and only then the overlay goes and the screen shows the program's line (a
-//!   correction, counted for the typing trace). A frame where the input line is gone (the
-//!   prompt's row changed left of the input, a resize, the alternate screen left) or where
-//!   the program masked a key drops the run at once. A run whose row moved (the box was
-//!   redrawn a row lower) is re-anchored to the caret's row when that row starts with
-//!   the same text left of the run.
+//!   ([`AGENT_SETTLE`], `prediction_settle_ms`) since the last key typed or the last
+//!   confirmation (typing on keeps the client's line: it is never taken away while keys
+//!   come), and only then the overlay goes and the screen shows the program's line (a
+//!   correction, counted for the typing trace). A resize, leaving the alternate screen, or a
+//!   mask where the program drew a key drops the run at once. A run whose row moved (the box
+//!   was redrawn a row lower or higher) is re-anchored to the row that starts with the same
+//!   text left of the run.
 //! - **End.** Enter, Escape, Tab, Up and Down, control keys, pastes, mouse clicks and
 //!   anything else the model does not know drop the run (the overlay goes at once, never
 //!   surviving an Enter); so do a resize, leaving the alternate screen, and the settle
-//!   window passing with keys the program never showed. After such a key, a new run starts once
+//!   window passing with keys the program never showed. A correction is made only once typing
+//!   paused for the settle window, so the next key starts a new run from the program's line at
+//!   once. After Enter and the other keys above, a new run starts once
 //!   the program has visibly reacted to it (its caret or caret row changed) or, when it
 //!   does not, a little later than recent echoes took.
 //!
@@ -58,8 +66,8 @@
 use super::*;
 
 /// The settle window (default): once the program confirmed nothing for this long since the
-/// oldest key it does not show (typing on does not extend it), a run is corrected to the program's line (a slow
-/// program that keeps taking keys keeps its run). `Predictor::set_settle` changes it.
+/// last key typed (typing on keeps the client's line), a run is corrected to the program's line
+/// (a slow program that keeps taking keys keeps its run). `Predictor::set_settle` changes it.
 pub const AGENT_SETTLE: Duration = Duration::from_millis(2000);
 /// The shortest and longest settle window a setting may ask for.
 pub const AGENT_SETTLE_MIN: Duration = Duration::from_millis(300);
@@ -721,9 +729,12 @@ pub(super) enum Verdict {
     /// The input shows other text. `masked`: a mask was drawn where a key was predicted (the
     /// run goes at once); otherwise the client's line is kept until the settle window.
     Differs { masked: bool },
-    /// The input line is not there any more (its prompt's row changed, a resize, the
-    /// alternate screen left): the run goes at once.
+    /// The screen is not the one the run was typed on (a resize, the alternate screen left):
+    /// the run goes at once.
     Gone,
+    /// The line's prompt is not found where it was nor on a row near it (the program drew
+    /// something else there, or moved its box): kept as a frame showing other text is.
+    Lost,
 }
 
 /// A run of keys typed into an agent's input, executed in the client and drawn at once.
@@ -735,8 +746,16 @@ pub(super) struct Fast {
     pub rows: u16,
     /// The row left of `start` when the run began.
     pub prefix: Vec<char>,
-    /// Each row the line wraps onto, left of `start` (blanks or a box border).
+    /// The row from `limit` to its end when the run began (blanks, a box's right border): what a
+    /// row the client adds below the line has there.
+    pub suffix: Vec<char>,
+    /// Each row the line wraps onto, left of `start` (blanks or a box border); a row the client
+    /// adds, left of `indent`.
     pub cont: Vec<Vec<char>>,
+    /// Where a row the client adds below the line begins: the input's left edge. `start`,
+    /// unless the run began after text on its row (the caret at the end of a line the program
+    /// wrapped), where the program's next row begins at the input's edge, not at the caret.
+    pub indent: u16,
     /// The text may reach up to (not including) this column (one row), or fills the rows
     /// `start..start + width` (a wrapped line, `cont` not empty).
     pub limit: u16,
@@ -764,6 +783,51 @@ pub(super) struct Fast {
     /// The longest text the program drew in the line's cells during the run: the overlay
     /// blanks it all while the client's line is drawn.
     pub seen: usize,
+    /// Rows the client added below the line it read (the last `grown` of `cont`): the line grew
+    /// past them. Their left part was made (blanks, a border), not read.
+    pub grown: usize,
+    /// The line is laid out by words, as the agents wrap their input: a one-row line that grew
+    /// past its row. Otherwise it is cut at the edge of its rows.
+    pub words: bool,
+    /// The client moved the line up to make room for its rows at the bottom of the screen (as a
+    /// box anchored there moves): its first row's prompt is drawn by the overlay too.
+    pub shifted: bool,
+    /// Where the program's own rows began in the line it last confirmed (`breaks_text`), so the
+    /// client lays that text out as the program did and only places what follows.
+    pub breaks: Vec<usize>,
+    pub breaks_text: Vec<char>,
+    /// Lines the program showed and confirmed before (the newest last, at most [`HISTORY`]): a
+    /// frame showing one of them again is a late, stale frame, behind the client's line.
+    pub history: VecDeque<Vec<char>>,
+    /// The last frame read showed the run's confirmed line itself (not an older state of it).
+    pub at_base: bool,
+    /// Nothing is waiting for the program, but its last frame shows an older state of the line
+    /// than the client's (a late frame): the client's line is drawn over it.
+    pub ahead: bool,
+    /// Since when `ahead` holds.
+    pub ahead_since: Option<Instant>,
+}
+
+/// How many confirmed lines a run remembers to know a late frame for what it is.
+const HISTORY: usize = 64;
+
+/// A line's layout: each character's cell (row from the run's, column from `start`; `None` for a
+/// blank the wrap swallowed at a row's end), and the caret's cell.
+type Layout = (Vec<Option<(usize, usize)>>, (usize, usize));
+
+/// A run's line with blanks collapsed: what a frame shows of it however it is wrapped.
+fn collapsed(t: &[char]) -> String {
+    let mut s = String::with_capacity(t.len());
+    for c in t.iter().copied() {
+        if c == ' ' {
+            if !s.is_empty() && !s.ends_with(' ') {
+                s.push(' ');
+            }
+        } else {
+            s.push(c);
+        }
+    }
+    s.trim_end().to_string()
 }
 
 fn trimmed(t: &[char]) -> &[char] {
@@ -807,13 +871,22 @@ impl Fast {
             return None;
         }
         let initial: Vec<char> = trimmed(&snap.row[col as usize..limit as usize]).to_vec();
+        // The input's left edge on this row: after the prompt mark, or where the row's text
+        // begins (a row the program wrapped the input onto).
+        let left = &snap.row[..col as usize];
+        let indent = match left.iter().position(|&c| c != ' ' && !is_border(c)) {
+            Some(i) => mark_end(&snap.row).filter(|&s| s <= col as usize).unwrap_or(i) as u16,
+            None => col,
+        };
         Some(Fast {
             row,
             start: col,
             cols: snap.cols,
             rows: snap.rows,
             prefix: snap.row[..col as usize].to_vec(),
+            suffix: snap.row[limit as usize..].to_vec(),
             cont: Vec::new(),
+            indent,
             limit,
             width: limit - col,
             ghost: !initial.is_empty(),
@@ -828,6 +901,15 @@ impl Fast {
             progress: None,
             stale: false,
             seen: 0,
+            grown: 0,
+            words: false,
+            shifted: false,
+            breaks: Vec::new(),
+            breaks_text: Vec::new(),
+            history: VecDeque::new(),
+            at_base: true,
+            ahead: false,
+            ahead_since: None,
         })
     }
 
@@ -920,7 +1002,9 @@ impl Fast {
             cols: snap.cols,
             rows: snap.rows,
             prefix: first[..s].to_vec(),
+            suffix: first[limit..].to_vec(),
             cont: (d0 + 1..=dn).map(|d| snap.rel(d).map(|r| r[..s].to_vec())).collect::<Option<_>>()?,
+            indent: s as u16,
             limit: limit as u16,
             width: width as u16,
             initial,
@@ -934,6 +1018,15 @@ impl Fast {
             progress: None,
             stale: false,
             seen: 0,
+            grown: 0,
+            words: false,
+            shifted: false,
+            breaks: Vec::new(),
+            breaks_text: Vec::new(),
+            history: VecDeque::new(),
+            at_base: true,
+            ahead: false,
+            ahead_since: None,
         };
         // `initial`: what the row shows (with a placeholder, not the line), blanked by the overlay.
         run.fits(len).then_some(run)
@@ -1015,22 +1108,136 @@ impl Fast {
             }
             _ => line.apply(op, EchoMode::Application)?,
         };
-        if !self.cont.is_empty() {
-            // A wrapped line: the agents wrap at words (and some drop the blank a row breaks
-            // at), so an edit on an earlier row reflows the rows in ways this model does not
-            // know, and Home goes to the start of the row in some of them (Gemini CLI). Only
-            // edits and moves within the last row (End too: the row's end is the line's) are
-            // executed in the client.
+        if self.words {
+            // A line the client lays out by words itself: any edit is drawn as the client wraps
+            // it. Home, End and the kills to them are the start or end of a row in some agents.
+            if self.nrows() > 1 && matches!(op, Op::Home | Op::End | Op::KillToStart | Op::KillToEnd) {
+                return None;
+            }
+        } else if !self.cont.is_empty() {
+            // A wrapped line read from the screen: the agents wrap at words (and some drop the
+            // blank a row breaks at), so an edit on an earlier row reflows the rows in ways this
+            // model does not know, and Home goes to the start of the row in some of them (Gemini
+            // CLI). Only edits and moves within the last row (End too: the row's end is the
+            // line's) are executed in the client.
             let last_row = (self.nrows() - 1) * self.width as usize;
             let changed = t.iter().zip(&next.text).position(|(a, b)| a != b).unwrap_or(t.len().min(next.text.len()));
             if op == Op::Home || p < last_row || next.point < last_row || changed < last_row {
                 return None;
             }
         }
-        if !self.fits(next.text.len()) || self.ops.len() >= MAX_OPS {
+        // A line longer than its rows goes on to the next row ([`Fast::make_room`]): only one
+        // taller than the screen does not fit.
+        if self.rows_needed(&next) > self.rows as usize {
             return None;
         }
         Some(next)
+    }
+
+    /// Whether the line is laid out by words once it needs `line`'s rows: a one-row line that
+    /// grows past its row is (the agents wrap at words); a line read over several rows keeps
+    /// how it was read.
+    fn words_for(&self, line: &Line) -> bool {
+        self.words || (self.cont.is_empty() && !self.fits(line.text.len()))
+    }
+
+    /// The rows `line` takes, laid out as it would be.
+    fn rows_needed(&self, line: &Line) -> usize {
+        let (cells, caret) = self.layout_as(line, self.words_for(line));
+        cells.iter().flatten().map(|c| c.0 + 1).max().unwrap_or(1).max(caret.0 + 1)
+    }
+
+    /// Gives `line` the rows it takes: rows added below the line (their left part blanks, or the
+    /// border the line's rows have), and the line moved up when the screen ends below it, as a
+    /// box anchored at the bottom of the screen moves when its input grows.
+    pub fn make_room(&mut self, line: &Line) {
+        let words = self.words_for(line);
+        let need = self.rows_needed(line);
+        if need > self.nrows() {
+            self.words = words;
+            let blank: Vec<char> = self.prefix[..self.indent as usize].iter().map(|&c| if is_border(c) { c } else { ' ' }).collect();
+            while self.nrows() < need {
+                self.cont.push(blank.clone());
+                self.grown += 1;
+            }
+        }
+        let over = (self.row as usize + self.nrows()).saturating_sub(self.rows as usize);
+        if over > 0 {
+            self.row -= over.min(self.row as usize) as u16;
+            self.shifted = true;
+        }
+    }
+
+    /// The line's layout ([`Layout`]): cut at the edge of its rows, or by words.
+    fn layout(&self, line: &Line) -> Layout {
+        self.layout_as(line, self.words)
+    }
+
+    fn layout_as(&self, line: &Line, words: bool) -> Layout {
+        let t = &line.text;
+        let w = self.width.max(1) as usize;
+        if !words {
+            let at = |i: usize| if self.cont.is_empty() { (0, i) } else { (i / w, i % w) };
+            return ((0..t.len()).map(|i| Some(at(i))).collect(), at(line.point));
+        }
+        // Row 0 runs from `start`, the rows below from `indent` (the input's edge), all to `limit`.
+        let w0 = w;
+        let w1 = (self.limit.saturating_sub(self.indent) as usize).max(1);
+        let wr = |r: usize| if r == 0 { w0 } else { w1 };
+        // A run that began after text on its row: a word that does not fit at its start goes on
+        // to the next row too (the program moves it there with the text before it).
+        let mid = self.indent < self.start;
+        // The program's own rows for the text it confirmed, as long as the line still starts so.
+        let breaks: Vec<usize> = self
+            .breaks
+            .iter()
+            .copied()
+            .take_while(|&b| b <= t.len() && b <= self.breaks_text.len() && t[..b] == self.breaks_text[..b])
+            .collect();
+        let mut cells = vec![None; t.len()];
+        let (mut r, mut c) = (0usize, 0usize);
+        let mut next_break = breaks.iter().peekable();
+        let mut i = 0;
+        while i < t.len() {
+            if next_break.peek().is_some_and(|&&b| b == i) {
+                next_break.next();
+                if c > 0 {
+                    r += 1;
+                    c = 0;
+                }
+            }
+            let space = t[i] == ' ';
+            let stop = next_break.peek().map_or(t.len(), |&&b| b);
+            let mut j = i + 1;
+            while j < stop && (t[j] == ' ') == space {
+                j += 1;
+            }
+            if space {
+                for cell in cells.iter_mut().take(j).skip(i) {
+                    if c < wr(r) {
+                        *cell = Some((r, c));
+                        c += 1;
+                    }
+                }
+            } else {
+                if (c > 0 || (r == 0 && mid)) && c + (j - i) > wr(r) {
+                    r += 1;
+                    c = 0;
+                }
+                for cell in cells.iter_mut().take(j).skip(i) {
+                    if c >= wr(r) {
+                        r += 1;
+                        c = 0;
+                    }
+                    *cell = Some((r, c));
+                    c += 1;
+                }
+            }
+            i = j;
+        }
+        let end = if c >= wr(r) { (r + 1, 0) } else { (r, c) };
+        let caret = cells.get(line.point..).and_then(|rest| rest.iter().flatten().next().copied()).unwrap_or(end);
+        (cells, caret)
     }
 
     /// `op` leaves the whole line as it is (a move or a delete past one of its ends): the
@@ -1042,6 +1249,27 @@ impl Fast {
         let left = matches!(op, Op::Backspace | Op::Left | Op::Home | Op::WordLeft | Op::WordRubout | Op::KillWordLeft | Op::KillToStart);
         let right = matches!(op, Op::Delete | Op::Right | Op::End | Op::WordRight | Op::KillWordRight | Op::KillToEnd);
         (self.whole && start && left) || (end && !self.ghost && right)
+    }
+
+    /// Keeps a run from filling up: a program that confirms nothing while keys keep coming (it
+    /// lags, or draws its input otherwise) never ends the run. The states it confirmed are
+    /// forgotten, then the older half of those it has not.
+    pub fn fold(&mut self) {
+        if self.ops.len() < MAX_OPS {
+            return;
+        }
+        if self.matched > 0 {
+            self.ops.drain(..self.matched);
+            self.lines.drain(..self.matched);
+            self.matched = 0;
+            self.initial.clear();
+        }
+        if self.ops.len() >= MAX_OPS {
+            let half = self.ops.len() / 2;
+            self.ops.drain(..half);
+            self.lines.drain(1..=half);
+            self.initial.clear();
+        }
     }
 
     /// The line's cells on the screen from `row`, trimmed (`None`: a cell that cannot be read).
@@ -1063,9 +1291,10 @@ impl Fast {
 
     fn prefix_at(&self, row: u16, cell_at: &impl Fn(u16, u16) -> Option<char>) -> bool {
         let same = |r: u16, prefix: &[char]| (0..self.start).all(|c| cell_at(c, r).unwrap_or(UNREADABLE) == prefix[c as usize]);
-        row as usize + self.nrows() <= self.rows as usize
+        let read = self.cont.len() - self.grown;
+        row as usize + 1 + read <= self.rows as usize
             && same(row, &self.prefix)
-            && self.cont.iter().enumerate().all(|(i, p)| same(row + 1 + i as u16, p))
+            && self.cont[..read].iter().enumerate().all(|(i, p)| same(row + 1 + i as u16, p))
     }
 
     /// The row left of the run is blank, or part of its prefix: a program that clears the row
@@ -1077,7 +1306,11 @@ impl Fast {
         self.prefix.starts_with(live) && trimmed(&rest).is_empty()
     }
 
-    fn judge_live(&self, live: &[char], placeholder: bool, caret: Option<usize>) -> Verdict {
+    fn judge_live(&mut self, live: &[char], placeholder: bool, caret: Option<usize>) -> Verdict {
+        // The confirmed line itself, or (an empty one, or the run's start) under the placeholder the
+        // program draws there.
+        let base = &self.lines[self.matched].text;
+        self.at_base = trimmed(base) == live || (placeholder && base.is_empty()) || (self.matched == 0 && base.is_empty() && live == &self.initial[..]);
         // States that look alike (a trailing space, a key and its erase, a caret move): the caret tells them apart.
         let same: Vec<usize> = (self.matched..self.lines.len()).filter(|&k| trimmed(&self.lines[k].text) == live).collect();
         let at = |k: &usize| caret == Some(self.lines[*k].point);
@@ -1094,6 +1327,10 @@ impl Fast {
         if (self.matched == 0 && (live == &self.initial[..] || placeholder)) || self.lines.iter().any(|l| l.text.starts_with(live)) {
             return Verdict::Behind;
         }
+        if self.history.iter().any(|h| h.starts_with(live)) {
+            // A line the program showed before, drawn again late: behind the client's.
+            return Verdict::Behind;
+        }
         let masked = live.iter().enumerate().any(|(i, &c)| mask(c) && self.lines.iter().any(|l| l.text.get(i).is_some_and(|&p| p != c)));
         Verdict::Differs { masked }
     }
@@ -1104,15 +1341,19 @@ impl Fast {
         if ctx.cols != self.cols || ctx.rows != self.rows || ctx.alt_screen != self.alt {
             return Verdict::Gone;
         }
+        if self.words || self.grown > 0 {
+            return self.judge_flow(ctx, cell_at);
+        }
         let mut row = self.row;
         let caret = ctx.caret.unwrap_or(ctx.cursor);
         if !self.prefix_at(row, cell_at) {
             if self.cont.is_empty() && caret.1 != row && caret.1 < ctx.rows && self.prefix_at(caret.1, cell_at) {
                 row = caret.1;
             } else if self.prefix_partial(row, cell_at) {
+                self.at_base = false;
                 return Verdict::Behind;
             } else {
-                return Verdict::Gone;
+                return Verdict::Lost;
             }
         }
         let Some(live) = self.reads_at(row, cell_at) else { return Verdict::Gone };
@@ -1134,10 +1375,101 @@ impl Fast {
         verdict
     }
 
+    /// Reads a finished frame for a line that grew past the rows it was read from (or is laid
+    /// out by words): the program may wrap it otherwise than the client, so the text is compared
+    /// with its blanks collapsed, wherever the program's rows break. The line is looked for on
+    /// its row, the caret's, then the rows near it (a box anchored at the bottom of the screen
+    /// moves up as its input grows).
+    fn judge_flow(&mut self, ctx: &PredictContext, cell_at: &impl Fn(u16, u16) -> Option<char>) -> Verdict {
+        let caret = ctx.caret.unwrap_or(ctx.cursor);
+        let reach = MAX_WRAP + self.nrows() as u16;
+        let near = (1..=reach).flat_map(|d| [self.row.checked_sub(d), self.row.checked_add(d)]).flatten();
+        let Some(row) = [Some(self.row), Some(caret.1)].into_iter().flatten().chain(near).find(|&r| r < ctx.rows && self.prefix_at(r, cell_at)) else {
+            return Verdict::Lost;
+        };
+        // The program's rows of the line: the first after the prompt, then each row whose left
+        // part is the line's (blanks, the border) and that holds text.
+        let blank: Vec<char> = self.prefix[..self.indent as usize].iter().map(|&c| if is_border(c) { c } else { ' ' }).collect();
+        let read = |from: u16, r: u16| -> Option<Vec<char>> { (from..self.limit).map(|c| cell_at(c, r)).collect() };
+        let Some(first) = read(self.start, row) else { return Verdict::Lost };
+        let mut rows = vec![trimmed(&first).to_vec()];
+        let mut r = row + 1;
+        while r < ctx.rows && rows.len() <= self.nrows() + MAX_WRAP as usize {
+            let left: Option<Vec<char>> = (0..self.indent).map(|c| cell_at(c, r)).collect();
+            let Some(text) = read(self.indent, r) else { break };
+            if left.as_deref() != Some(&blank[..]) || trimmed(&text).is_empty() {
+                break;
+            }
+            rows.push(trimmed(&text).to_vec());
+            r += 1;
+        }
+        // Rows cut at the edge join as they are; rows wrapped at words join at a blank.
+        let mut live = Vec::new();
+        for (i, t) in rows.iter().enumerate() {
+            if i > 0 && self.words {
+                live.push(' ');
+            }
+            live.extend_from_slice(t);
+        }
+        let shown = collapsed(&live);
+        self.seen = self.seen.max(live.len());
+        let states: Vec<String> = self.lines.iter().map(|l| collapsed(&l.text)).collect();
+        self.at_base = states[self.matched] == shown;
+        let verdict = if let Some(k) = (self.matched..self.lines.len()).rev().find(|&k| states[k] == shown) {
+            if k == self.matched { Verdict::Behind } else { Verdict::Confirm(k) }
+        } else if shown.is_empty()
+            || states.iter().any(|s| s.starts_with(&shown))
+            || (self.matched == 0 && shown == collapsed(&self.initial))
+            || self.history.iter().any(|h| collapsed(h).starts_with(&shown))
+        {
+            Verdict::Behind
+        } else {
+            let masked = live.iter().any(|&c| mask(c)) && !self.lines.iter().any(|l| l.text.iter().any(|&c| mask(c)));
+            Verdict::Differs { masked }
+        };
+        // Re-anchored where the program draws the line, unless its rows would then run off the
+        // screen (the program has not moved its box up for them yet).
+        if !matches!(verdict, Verdict::Differs { .. }) && row as usize + self.nrows() <= self.rows as usize {
+            self.row = row;
+            self.shifted = false;
+        }
+        if let Verdict::Confirm(k) = verdict
+            && self.words
+        {
+            self.learn_breaks(&rows, k);
+        }
+        verdict
+    }
+
+    /// Keeps where the program broke the rows of the line it confirmed (state `k`), so the client
+    /// lays that text out as the program does. Rows that do not spell the line are left alone.
+    fn learn_breaks(&mut self, rows: &[Vec<char>], k: usize) {
+        let t = &self.lines[k].text;
+        let mut breaks = Vec::new();
+        let mut i = 0;
+        for (n, row) in rows.iter().enumerate() {
+            if n > 0 {
+                while t.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                breaks.push(i);
+            }
+            if t.len() < i + row.len() || t[i..i + row.len()] != row[..] {
+                return;
+            }
+            i += row.len();
+        }
+        self.breaks = breaks;
+        self.breaks_text = t.clone();
+    }
+
     /// The overlay: the whole predicted line from the run's start, blanks over what the row
     /// showed beyond it (a placeholder, keys erased, a tail moved left), the caret at the
     /// line's point.
     pub fn overlay(&self) -> Overlay {
+        if self.words || self.grown > 0 {
+            return self.overlay_flow();
+        }
         let full = &self.last().text;
         let reach = full.len().max(self.initial.len()).max(self.seen).max(self.lines.iter().map(|l| l.text.len()).max().unwrap_or(0));
         let cells = (0..=reach.min(self.cells().saturating_sub(1)))
@@ -1148,6 +1480,45 @@ impl Fast {
             .filter(|c| c.col < self.limit)
             .collect();
         Overlay { cells, cursor: self.pos(self.last().point), scroll: false, caret: true, instant: true }
+    }
+
+    /// The overlay of a line laid out by the client over rows it added: every cell of its rows
+    /// (the text where the layout puts it, blanks elsewhere), the left part of the rows the
+    /// program has not drawn as the line's (and of the first, when the client moved it up).
+    fn overlay_flow(&self) -> Overlay {
+        let line = self.last();
+        let (cells, caret) = self.layout(line);
+        let n = self.nrows();
+        // Row 0 from `start`, the rows below from `indent`, all to `limit`.
+        let left_of = |r: usize| if r == 0 { self.start } else { self.indent };
+        let width_of = |r: usize| (self.limit.saturating_sub(left_of(r)) as usize).max(1);
+        let mut grid: Vec<Vec<char>> = (0..n).map(|r| vec![' '; width_of(r)]).collect();
+        for (k, cell) in cells.iter().enumerate() {
+            if let Some((r, c)) = *cell
+                && r < n
+                && c < grid[r].len()
+            {
+                grid[r][c] = line.text[k];
+            }
+        }
+        let mut out = Vec::with_capacity(n * self.cols as usize);
+        let own = n - self.grown;
+        for (r, text) in grid.iter().enumerate() {
+            let row = self.row + r as u16;
+            if r >= own || self.shifted {
+                let left = if r == 0 { &self.prefix } else { &self.cont[r - 1] };
+                out.extend(left.iter().enumerate().map(|(c, &ch)| PredictedCell { col: c as u16, row, ch }));
+            }
+            let from = left_of(r);
+            out.extend(text.iter().enumerate().map(|(c, &ch)| PredictedCell { col: from + c as u16, row, ch }).filter(|p| p.col < self.cols));
+            if r >= own {
+                let right = self.limit;
+                out.extend(self.suffix.iter().enumerate().map(|(i, &c)| PredictedCell { col: right + i as u16, row, ch: if is_border(c) || c == '|' { c } else { ' ' } }).filter(|p| p.col < self.cols));
+            }
+        }
+        let r = caret.0.min(n - 1);
+        let cursor = (left_of(r) + caret.1.min(width_of(r) - 1) as u16, self.row + r as u16);
+        Overlay { cells: out, cursor, scroll: false, caret: true, instant: true }
     }
 }
 
@@ -1378,8 +1749,19 @@ impl Predictor {
         self.on_unpredicted_input(seq, bytes);
     }
 
+    /// The terminal answered a query of the program's (the cursor's position, device attributes,
+    /// a colour): no key typed, the input line unchanged. An agent's line drawn at once stays
+    /// drawn (the agents query the terminal as they redraw); elsewhere prediction starts over, as
+    /// for any input that is not typing.
+    pub fn on_automatic_reply(&mut self) {
+        if self.fast.is_some() || self.fast_eligible_any() {
+            return;
+        }
+        self.invalidate();
+    }
+
     pub(super) fn drop_fast(&mut self) -> bool {
-        let showing = self.fast.as_ref().is_some_and(|f| f.matched < f.ops.len());
+        let showing = self.fast.as_ref().is_some_and(|f| f.matched < f.ops.len() || f.ahead);
         self.fast = None;
         showing
     }
@@ -1481,6 +1863,8 @@ impl Predictor {
         if !matches!(op, Op::Char(_)) {
             self.local_edits += 1;
         }
+        f.make_room(&next);
+        f.fold();
         f.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
         f.lines.push(next);
         self.decision = "drawn at once";
@@ -1527,11 +1911,45 @@ impl Predictor {
             self.app = "";
         }
         self.snap = Snap::take(ctx, cell_at);
+        if self.fast.is_some() && self.snap.as_ref().is_some_and(Snap::secret) {
+            // A secret prompt came up where a run lives on: nothing typed is drawn over it.
+            let showing = self.drop_fast();
+            if showing {
+                self.last_drop = "a secret prompt";
+                self.drops += 1;
+            }
+            return showing;
+        }
+        let settle = self.settle;
         let Some(f) = self.fast.as_mut() else { return false };
         let showing = f.matched < f.ops.len();
         match f.judge(ctx, cell_at) {
-            Verdict::Behind => false,
+            Verdict::Behind if showing => false,
+            Verdict::Behind if !f.at_base && !f.ahead && f.ops.back().map(|p| p.sent_at).max(f.progress).is_none_or(|t| now.saturating_duration_since(t) >= settle) => {
+                // An older state of the line long after anything was typed or confirmed here is no
+                // late frame: the program changed its line itself (another screen typed into it,
+                // or it cleared it). Its line shows, and the next key starts from it.
+                self.fast = None;
+                false
+            }
+            Verdict::Behind => {
+                // Nothing waits for the program: a frame of the line itself, or a late one showing
+                // an older state of it, which never takes typed text off the screen.
+                let was = f.ahead;
+                f.ahead = !f.at_base;
+                if f.ahead && !was {
+                    f.ahead_since = Some(now);
+                }
+                was != f.ahead
+            }
             Verdict::Confirm(k) => {
+                for l in &f.lines[f.matched..k] {
+                    if f.history.len() == HISTORY {
+                        f.history.pop_front();
+                    }
+                    f.history.push_back(trimmed(&l.text).to_vec());
+                }
+                f.ahead = false;
                 for p in f.ops.range(f.matched..k) {
                     if self.echo_rtt.len() == ECHO_SAMPLES {
                         self.echo_rtt.pop_front();
@@ -1552,13 +1970,14 @@ impl Predictor {
                 }
                 true
             }
-            Verdict::Differs { masked: false } if showing => {
+            Verdict::Differs { masked: false } | Verdict::Lost if showing || f.ahead => {
                 // The program drew its input otherwise in between (late, in pieces, a state of
-                // its own): the client's line stays drawn; the settle window decides.
+                // its own), or something else where it was: the client's line stays drawn; the
+                // settle window, once typing paused, decides.
                 f.stale = true;
                 false
             }
-            verdict @ (Verdict::Differs { .. } | Verdict::Gone) => {
+            verdict @ (Verdict::Differs { .. } | Verdict::Gone | Verdict::Lost) => {
                 let masked = verdict == Verdict::Differs { masked: true };
                 if showing {
                     // Only keys still drawn early are taken back; a run already confirmed just ends.
@@ -1612,31 +2031,28 @@ impl Predictor {
             };
             self.drops += 1;
             self.corrections += 1;
-            let typing = self.fast.as_ref().and_then(|f| f.ops.back()).is_some_and(|p| now.saturating_duration_since(p.sent_at) < self.settle);
-            let showing = self.drop_fast();
-            if typing {
-                // Typing went on: keys may still be on their way, and the next run waits for the
-                // program to draw them, or it would start from a line without them.
-                let before = self.snap.as_ref().map(|s| s.key);
-                self.gate = Some(Gate { seq: self.sent_seq, at: now, before, empties: false });
-            }
-            return showing;
+            // Typing paused for the settle window: the next key starts from the program's line
+            // at once, nothing waits.
+            return self.drop_fast();
         }
         false
     }
 
     pub(super) fn fast_deadline(&self) -> Option<Instant> {
-        // A slow program that keeps taking keys keeps the client's line: the window counts from
-        // the oldest key it does not show yet or its last progress, whichever is later. Typing
-        // on does not extend it: once the program drew its line otherwise and has shown none of
-        // the keys for the settle window, the screen shows its line even while keys keep coming.
-        // A program that only lags (every frame an older state of the client's line) is given
-        // `BEHIND_SETTLES` windows: its late echo then catches up with what is drawn, where a
-        // correction would take the keys off the screen and type them again when it comes.
+        // What is typed is drawn, period: the client's line is never taken away while keys
+        // come. The window counts from the last key typed or the program's last progress,
+        // whichever is later, so a correction only ever happens once typing paused. A program
+        // that drew its line otherwise is corrected after one window; one that only lags (every
+        // frame an older state of the client's line) is given `BEHIND_SETTLES` windows: its late
+        // echo then catches up with what is drawn, where a correction would take the keys off
+        // the screen and type them again when it comes.
         let f = self.fast.as_ref()?;
-        let oldest = f.ops.get(f.matched)?.sent_at;
+        if f.matched >= f.ops.len() && !f.ahead {
+            return None;
+        }
+        let newest = [f.ops.back().map(|p| p.sent_at), f.progress, f.ahead_since].into_iter().flatten().max()?;
         let window = if f.stale { self.settle } else { self.settle * BEHIND_SETTLES };
-        Some(f.progress.map_or(oldest, |p| p.max(oldest)) + window)
+        Some(newest + window)
     }
 }
 
@@ -2055,14 +2471,13 @@ mod tests {
             assert_eq!(input(rig.shows(agent.row)), want, "a state of the program's own");
         }
         // A key 1.5 s later, then the program catches up within the window, which counts from the
-        // oldest key it does not show yet (typing on does not extend it); every frame so far was
-        // an older state of the line (the program lags), so it has the longer window.
-        let t0 = rig.now;
+        // last key typed (typing on keeps the client's line drawn); every frame so far was an
+        // older state of the line (the program lags), so it has the longer window.
         rig.now += Duration::from_millis(1500);
         assert!(!rig.p.expire(rig.now));
         rig.key(b"y");
         ahead.key(b"y");
-        assert_eq!(rig.p.next_deadline(), Some(t0 + AGENT_SETTLE * BEHIND_SETTLES));
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + AGENT_SETTLE * BEHIND_SETTLES));
         rig.ack();
         deliver(&mut rig, &ahead);
         assert!(!rig.p.is_showing(), "confirmed");
@@ -2298,41 +2713,121 @@ mod tests {
     }
 
     #[test]
-    fn typing_on_does_not_keep_a_line_the_program_does_not_show() {
+    fn typing_on_keeps_the_clients_line_and_a_pause_corrects_it() {
         // The client moves a word left; the program does not (it does not bind the key) and
-        // appends every next key at its end. Typing on every 300 ms does not keep the client's
-        // line: once the program has shown none of it for the settle window, its line shows.
+        // appends every next key at its end. What is typed is drawn, period: typing on every
+        // 300 ms keeps the client's line drawn, however long; once typing paused for the settle
+        // window with the program still showing its own line, its line shows.
         let (mut rig, mut agent) = showing(Kind::Claude, "fix the bug", 11);
         let t0 = rig.now;
         rig.key(b"\x1b[1;5D");
         assert!(rig.p.is_showing());
         rig.ack();
         deliver(&mut rig, &agent);
-        let mut corrected = None;
-        for i in 1..=10 {
+        for i in 1..=20 {
             rig.now = t0 + Duration::from_millis(300 * i);
-            if rig.p.expire(rig.now) {
-                corrected = Some(rig.now);
-                break;
-            }
+            assert!(!rig.p.expire(rig.now), "never corrected while keys come (key {i})");
             rig.key(b"x");
-            assert!(rig.p.is_showing());
+            assert!(rig.p.is_showing(), "key {i} drawn at once ({})", rig.p.decision());
             agent.key(b"x");
             rig.ack();
             deliver(&mut rig, &agent);
-            assert_ne!(rig.shows(agent.row), agent.truth(), "the client's (wrong) line is drawn meanwhile");
+            assert_ne!(rig.shows(agent.row), agent.truth(), "the client's line is drawn meanwhile");
         }
-        assert_eq!(corrected, Some(t0 + Duration::from_millis(2100)), "corrected within the settle window of the first key it never showed");
+        let last = rig.now;
+        assert!(!rig.p.expire(last + AGENT_SETTLE - Duration::from_millis(1)));
+        assert!(rig.p.expire(last + AGENT_SETTLE), "corrected once typing paused for the settle window");
         assert_eq!(rig.shows(agent.row), agent.truth());
         assert_eq!(rig.p.correction_count(), 1);
-        // A key typed right then waits for the program to draw it (others may be on their way).
+        // The next key is drawn at once, on the program's line: nothing waits.
+        rig.now = last + AGENT_SETTLE;
         rig.key(b"y");
-        assert!(!rig.p.is_showing());
-        agent.key(b"y");
+        assert!(rig.p.is_showing(), "drawn at once after a correction ({})", rig.p.decision());
+        let mut ahead = agent.clone();
+        ahead.key(b"y");
+        assert_eq!(rig.shows(agent.row), ahead.truth());
+    }
+
+    #[test]
+    fn a_line_reaching_the_end_of_its_row_goes_on_to_the_next_row_at_once() {
+        // Before, the key past the row's end ended the run: the keys not echoed yet went off the
+        // screen and the next ones waited for the program (typing froze mid-sentence).
+        let (mut rig, agent) = started(Kind::Claude, PredictionMode::Agents, true);
+        let words = "fix the parser so that every token keeps its span and run the tests again please now";
+        for (i, c) in words.chars().enumerate() {
+            rig.key(c.to_string().as_bytes());
+            assert!(rig.p.is_showing(), "key {i} {c:?} drawn at once ({})", rig.p.decision());
+            assert_eq!(rig.p.decision(), "drawn at once", "key {i}");
+        }
+        // Laid out by words over two rows, as the agents wrap their input.
+        let first = rig.shows(agent.row);
+        let second = rig.shows(agent.row + 1);
+        assert!(first.starts_with("❯ fix the parser") && !first.ends_with(" ag"), "{first:?}");
+        assert_eq!(format!("{} {}", first.trim_start_matches("❯ ").trim_end(), second.trim()), words);
+        let caret = rig.p.overlay(&ctx(&rig.vt)).unwrap().cursor;
+        assert_eq!(caret, (2 + second.trim().chars().count() as u16, agent.row + 1), "the caret after the text, on the second row");
+        // The program draws it wrapped its own way, its box moved up a row: confirmed, whatever
+        // its row breaks.
+        rig.ack();
+        let r = agent.row;
+        let (a, b) = words.split_at(40);
+        rig.out(format!("\x1b[?2026h\x1b[{r};1H\x1b[2K❯ {a}\x1b[{};1H\x1b[2K  {}\x1b[7m \x1b[27m\x1b[?2026l", r + 1, b.trim_start()).as_bytes());
+        assert!(!rig.p.is_showing(), "confirmed");
+        // The next key goes on from the program's own rows.
+        rig.key(b"!");
+        assert!(rig.p.is_showing());
+        assert_eq!(rig.shows(agent.row - 1), format!("❯ {a}"));
+        assert_eq!(rig.shows(agent.row).trim(), format!("{}!", b.trim_start()));
+    }
+
+    #[test]
+    fn a_run_never_fills_up_and_a_terminal_query_leaves_it_drawn() {
+        let (mut rig, agent) = started(Kind::Claude, PredictionMode::Agents, true);
+        // 600 keys and the program shows none of them (it hangs): every one is drawn at once,
+        // the line moving up the screen as a box at the bottom does.
+        for i in 0..600 {
+            rig.key(if i % 7 == 6 { b" " } else { b"a" });
+            assert_eq!(rig.p.decision(), "drawn at once", "key {i}");
+            assert!(rig.p.is_showing());
+            if i % 100 == 0 {
+                // The program asks for the cursor's position: the terminal's reply types nothing.
+                rig.p.on_automatic_reply();
+            }
+        }
+        // The line moved up to stay on the screen, its prompt drawn on its first row.
+        let o = rig.p.overlay(&ctx(&rig.vt)).unwrap();
+        assert!(o.cursor.1 < rig.vt.rows && o.cells.iter().all(|c| c.row < rig.vt.rows), "on the screen");
+        let top = o.cells.iter().map(|c| c.row).min().unwrap();
+        assert!(top < agent.row, "moved up from row {}: {top}", agent.row);
+        assert_eq!(rig.shows(top).chars().take(3).collect::<String>(), "❯ a");
+        // The program's frame, its box still where it was (it has not drawn the keys): the line
+        // stays where it is, on the screen.
+        deliver(&mut rig, &agent);
+        let o = rig.p.overlay(&ctx(&rig.vt)).unwrap();
+        assert!(o.cells.iter().all(|c| c.row < rig.vt.rows), "still on the screen");
+    }
+
+    #[test]
+    fn a_late_frame_of_an_older_line_never_takes_typed_text_back() {
+        let (mut rig, mut agent) = showing(Kind::Claude, "abc", 3);
+        let older = agent.clone();
+        for k in ["d", "e"] {
+            rig.key(k.as_bytes());
+            agent.key(k.as_bytes());
+        }
         rig.ack();
         deliver(&mut rig, &agent);
-        rig.key(b"z");
-        assert!(rig.p.is_showing(), "the program answered: drawn at once again ({})", rig.p.decision());
+        assert!(!rig.p.is_showing(), "confirmed");
+        // A spinner repaints a state from before the keys (late): the client's line stays.
+        deliver(&mut rig, &older);
+        assert_eq!(rig.shows(agent.row), "❯ abcde", "not taken back");
+        // The next key goes on from the client's line, not from the late frame.
+        rig.key(b"f");
+        assert_eq!(rig.shows(agent.row), "❯ abcdef");
+        agent.key(b"f");
+        deliver(&mut rig, &agent);
+        assert!(!rig.p.is_showing());
+        assert_eq!(rig.shows(agent.row), "❯ abcdef");
     }
 
     #[test]
@@ -2875,5 +3370,102 @@ mod tests {
                 assert!(pct(&before, 100) >= rtt.as_millis(), "{kind:?}: before, some keys waited for their echo");
             }
         }
+    }
+
+    #[test]
+    fn a_run_begun_on_a_wrapped_row_goes_on_at_the_inputs_edge() {
+        // The program shows a line it wrapped at words over two rows (typed before, or pasted):
+        // a run begun at the caret, at the end of its second row, reaches the row's end. The next
+        // row begins where the program begins it (the input's edge), not under the caret.
+        let (mut rig, _) = started(Kind::Claude, PredictionMode::Agents, true);
+        let r = 20u16;
+        let a = "fix the parser so that every token keeps its span and run the tests";
+        let b = "now and also";
+        let paint = |rows: &[String], caret: (usize, usize)| {
+            let mut s = String::from("\x1b[?2026h");
+            for (i, t) in rows.iter().enumerate() {
+                let lead = if i == 0 { "❯ " } else { "  " };
+                s.push_str(&format!("\x1b[{};1H\x1b[2K{lead}{t}", r as usize + i));
+            }
+            s.push_str(&format!("\x1b[{};{}H\x1b[7m \x1b[27m\x1b[?2026l", caret.1, caret.0));
+            s
+        };
+        rig.out(paint(&[a.to_string(), b.to_string()], (3 + b.len(), r as usize + 1)).as_bytes());
+        let more = " the whole suite with every single flag turned on and then report back";
+        for c in more.chars() {
+            rig.key(c.to_string().as_bytes());
+            assert_eq!(rig.p.decision(), "drawn at once", "{c:?}");
+        }
+        // Row r+1 holds what fits; `back` goes on to the next row at the input's edge.
+        let second = format!("{b}{}", &more[..more.len() - " back".len()]);
+        assert_eq!(rig.shows(r), format!("  {second}"));
+        assert_eq!(rig.shows(r + 1), "  back");
+        assert_eq!(rig.p.overlay(&ctx(&rig.vt)).unwrap().cursor, (6, r + 1), "the caret after `back`");
+        // The program draws the same: confirmed, nothing moves.
+        rig.ack();
+        rig.out(paint(&[a.to_string(), second.clone(), "back".to_string()], (7, r as usize + 2)).as_bytes());
+        assert!(!rig.p.is_showing(), "confirmed ({})", rig.p.last_drop());
+        assert_eq!(rig.shows(r + 1), "  back");
+    }
+
+    #[test]
+    fn the_program_changing_its_line_long_after_typing_is_shown() {
+        // A late frame of an older line right after typing keeps the client's line (above); the
+        // same frame long after anything was typed or confirmed is the program's own change (another
+        // screen deleted text, or the line was sent): its line shows, and typing goes on from it.
+        let (mut rig, mut agent) = showing(Kind::Claude, "abc", 3);
+        for k in ["d", "e"] {
+            rig.key(k.as_bytes());
+            agent.key(k.as_bytes());
+        }
+        rig.ack();
+        deliver(&mut rig, &agent);
+        assert!(!rig.p.is_showing(), "confirmed");
+        rig.now += AGENT_SETTLE;
+        agent.key(b"\x7f");
+        agent.key(b"\x7f");
+        deliver(&mut rig, &agent);
+        assert!(!rig.p.is_showing(), "nothing drawn over the program's line");
+        assert_eq!(rig.shows(agent.row), "❯ abc");
+        rig.key(b"x");
+        assert!(rig.p.is_showing(), "drawn at once ({})", rig.p.decision());
+        assert_eq!(rig.shows(agent.row), "❯ abcx");
+    }
+
+    #[test]
+    fn a_frame_without_the_prompt_keeps_the_keys_typed_drawn() {
+        // The program redraws the screen with its output where the input was (it scrolled its
+        // transcript, or moved its box) before it draws the keys: what is typed stays drawn,
+        // and its frame of the line confirms it.
+        let (mut rig, mut agent) = showing(Kind::Claude, "abc", 3);
+        for k in ["d", "e"] {
+            rig.key(k.as_bytes());
+            agent.key(k.as_bytes());
+        }
+        let mut other = String::from("\x1b[?2026h\x1b[2J");
+        for r in 1..=24 {
+            other.push_str(&format!("\x1b[{r};1H  output line {r}"));
+        }
+        other.push_str("\x1b[24;1H\x1b[?2026l");
+        rig.out(other.as_bytes());
+        assert!(rig.p.is_showing(), "kept ({})", rig.p.last_drop());
+        assert!(rig.shows(agent.row).starts_with("  abcde"), "{:?}", rig.shows(agent.row));
+        rig.ack();
+        deliver(&mut rig, &agent);
+        assert!(!rig.p.is_showing(), "confirmed");
+        assert_eq!(rig.shows(agent.row), "❯ abcde");
+    }
+
+    #[test]
+    fn a_secret_prompt_in_a_frame_ends_the_run_at_once() {
+        // Frames that do not show the input keep a run; one that shows a secret prompt ends it:
+        // nothing typed is drawn over a password.
+        let (mut rig, agent) = showing(Kind::Claude, "abc", 3);
+        rig.key(b"d");
+        assert!(rig.p.is_showing());
+        rig.out(b"\x1b[?2026h\x1b[2J\x1b[21;1HPassword: \x1b[?25h\x1b[?2026l");
+        assert!(!rig.p.is_showing(), "dropped");
+        assert_eq!(rig.p.last_drop(), "a secret prompt");
+        assert_eq!(rig.shows(agent.row), "Password:");
     }
 }

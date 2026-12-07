@@ -595,7 +595,9 @@ impl<L: Link> TerminalSession<L> {
                 // What the core leaves to viewers to answer.
                 let replies = self.term.vt_mut().take_responses();
                 if !replies.is_empty() {
-                    self.predictor.invalidate();
+                    // A reply types nothing: an agent's line drawn at once stays (agents query the
+                    // terminal while they redraw, and the drawn keys must never wait for that).
+                    self.predictor.on_automatic_reply();
                     self.link.send_automatic(&replies);
                 }
                 // A program's clipboard write (OSC 52): kept for the app, which decides whether it may.
@@ -632,12 +634,14 @@ impl<L: Link> TerminalSession<L> {
                 let cell = self.cell_px;
                 if (cols.max(1), rows.max(1)) != self.term.size() {
                     self.retire_row_ids();
+                    self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
+                    self.predictor.invalidate();
+                    self.selection = None;
+                    self.end_hold();
+                    changed = self.bump();
                 }
-                self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
-                self.predictor.invalidate();
-                self.selection = None;
-                self.end_hold();
-                changed = self.bump();
+                // The same grid again (the core applying this viewer's size, or saying it once
+                // more): nothing moved, and what is typed stays drawn.
             }
             StreamEvent::Closed(reason) => {
                 self.attached = false;

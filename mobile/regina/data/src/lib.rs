@@ -2226,7 +2226,16 @@ impl Regina {
     ///
     /// Runs before and after every terminal source.
     fn sync_terminal(&mut self, key: &str) {
-        self.pump_terminals();
+        self.sync_terminal_with(key, true);
+    }
+
+    /// [`Self::sync_terminal`]; `pump`: feed the output the connections gathered to the sessions
+    /// first. Typing does not: a key is sent and drawn before any output waiting to be parsed (a
+    /// large frame, another terminal's flood, history), which goes in right after.
+    fn sync_terminal_with(&mut self, key: &str, pump: bool) {
+        if pump {
+            self.pump_terminals();
+        }
         if !self.core.loaded {
             return;
         }
@@ -2664,7 +2673,10 @@ impl Regina {
             }
             self.finish_transfers();
         }
-        self.sync_terminal(&key);
+        // Input (a key, the field, a canvas message, a paste) is drawn from the session's own
+        // state before the output waiting for it is parsed: local paint never waits on the network.
+        let input = matches!(source, "terminalMessage" | "terminalKey" | "terminalField" | "terminalAccessory" | "terminalSend" | "terminalPaste");
+        self.sync_terminal_with(&key, !input);
         let answer = if source == "terminalMessage" {
             // A tap on a link answers the address to open: a file path is resolved against this terminal's folder.
             let cwd = self.core.terminal(&key).cwd;

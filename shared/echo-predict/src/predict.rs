@@ -895,7 +895,7 @@ impl Predictor {
 
     /// Something is drawn early right now (given a context that allows it).
     pub fn is_showing(&self) -> bool {
-        self.fast.as_ref().is_some_and(|f| f.matched < f.ops.len())
+        self.fast.as_ref().is_some_and(|f| f.matched < f.ops.len() || f.ahead)
             || self.confirmed
             && (self.run.as_ref().is_some_and(|r| r.matched < r.ops.len() && r.settled())
                 || self.tui.as_ref().is_some_and(|t| t.matched < t.ops.len()))
@@ -1774,7 +1774,7 @@ impl Predictor {
     /// What to draw over the authoritative grid: predicted cells and the predicted cursor.
     pub fn overlay(&self, ctx: &PredictContext) -> Option<Overlay> {
         if let Some(f) = &self.fast {
-            return (f.matched < f.ops.len() && f.cols == ctx.cols && !ctx.scrolled).then(|| f.overlay());
+            return ((f.matched < f.ops.len() || f.ahead) && f.cols == ctx.cols && !ctx.scrolled).then(|| f.overlay());
         }
         if let Some(t) = &self.tui {
             return self.tui_overlay(t, ctx);
