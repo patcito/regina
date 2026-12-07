@@ -1162,3 +1162,130 @@ fn a_trace_that_ran_out_is_not_started_again_until_turned_off() {
     assert!(!s.trace_spent(), "turned off: the next \"on\" starts a new trace");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A Claude-like repaint of the input line: `❯ ` and the text, its caret an inverse cell.
+fn claude_line(s: &mut S, text: &str, point: usize, now: Instant) {
+    let chars: Vec<char> = text.chars().collect();
+    let before: String = chars[..point].iter().collect();
+    let under = chars.get(point).copied().unwrap_or(' ');
+    let after: String = chars.get(point + 1..).unwrap_or(&[]).iter().collect();
+    data(s, format!("\x1b[?2026h\x1b[21;1H\x1b[2K\u{276f} {before}\x1b[7m{under}\x1b[27m{after}\x1b[21;{}H\x1b[?2026l", point + 3).as_bytes(), now);
+}
+
+fn row_text(f: &Frame, row: u16) -> String {
+    (0..f.cols).map(|c| f.cell(c, row).map(|x| if x.text.is_empty() { " ".to_string() } else { x.text.clone() }).unwrap_or_default()).collect::<String>().trim_end().to_string()
+}
+
+/// The column of the caret the frame draws: the cursor, or a cell painted as the caret.
+fn caret_col(f: &Frame, row: u16) -> Option<u16> {
+    f.cursor.map(|c| c.col).or_else(|| (0..f.cols).find(|&c| f.cell(c, row).is_some_and(|x| x.bg == Settings::default().theme.fg)))
+}
+
+#[test]
+fn editing_keys_at_an_agent_prompt_are_executed_at_once_and_corrected_only_after_the_settle_window() {
+    let mut s = agent_prompt();
+    let d = trace_dir("edits");
+    let t0 = Instant::now();
+    let log = s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "claude".into(), text: false }, t0).unwrap();
+    claude_line(&mut s, "fix the bug", 11, t0);
+    // Ctrl+W, Ctrl+A, Delete: each drawn in the frame it is typed in, before any echo.
+    press(&mut s, b"\x17", t0);
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} fix the");
+    press(&mut s, b"\x01", t0);
+    assert_eq!(caret_col(&s.frame(), 20), Some(2), "Ctrl+A: the caret at the input's start");
+    press(&mut s, b"\x1b[3~", t0);
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} ix the");
+    // A redraw of the old line in between (late): no flicker.
+    claude_line(&mut s, "fix the bug", 11, t0);
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} ix the");
+    // The program catches up: confirmed, nothing drawn early any more.
+    pty(&mut s, RAW, 4, t0);
+    claude_line(&mut s, "ix the ", 0, t0);
+    assert!(predicted(&s.frame()).is_empty());
+    // Ctrl+E and Backspace, then the program draws a line of its own: the client's stays until
+    // the settle window passed, then the program's is shown.
+    let t1 = t0 + Duration::from_millis(100);
+    press(&mut s, b"\x05", t1);
+    press(&mut s, b"\x7f", t1);
+    pty(&mut s, RAW, 6, t1);
+    claude_line(&mut s, "zzz", 3, t1);
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} ix the", "kept over a differing frame");
+    s.tick(t1 + regina_echo_settle() - Duration::from_millis(1));
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} ix the");
+    s.tick(t1 + regina_echo_settle());
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} zzz", "corrected to the program's line");
+    let report = s.stop_trace(t1 + Duration::from_secs(3), "test").unwrap();
+    let keys: Vec<serde_json::Value> =
+        std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|e| e["ev"] == "key").collect();
+    let edits: Vec<&str> = keys.iter().filter_map(|k| k["edit"].as_str()).collect();
+    assert_eq!(edits, ["word_rubout", "home", "delete", "end", "backspace"]);
+    assert!(keys.iter().all(|k| k["predicted"] == true), "{keys:?}");
+    let r = std::fs::read_to_string(&report).unwrap();
+    eprintln!("{r}");
+    assert!(r.contains("editing keys: 5 (5 executed in the client at once)"), "{r}");
+    assert!(r.contains("backspace 1/1, delete 1/1, end 1/1, home 1/1, word_rubout 1/1"), "{r}");
+    assert!(r.contains("corrected after the settle window: 1"), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_settle_window_follows_the_setting() {
+    let mut s = agent_prompt();
+    let set = Settings { prediction_settle: Duration::from_millis(500), ..Settings::default() };
+    s.set_settings(set);
+    let now = Instant::now();
+    s.send_bytes(b"\x1b[O", now);
+    pty(&mut s, RAW, 2, now);
+    claude_line(&mut s, "abc", 3, now);
+    press(&mut s, b"\x7f", now);
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} ab");
+    claude_line(&mut s, "xyz", 3, now);
+    s.tick(now + Duration::from_millis(500));
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} xyz");
+}
+
+fn regina_echo_settle() -> Duration {
+    Settings::default().prediction_settle
+}
+
+/// The cells two frames show differently, as a person sees them (the predicted mark aside), and
+/// whether the cursor moved.
+fn visible_changes(a: &Frame, b: &Frame) -> (usize, bool) {
+    let seen = |f: &Frame, c: u16, r: u16| {
+        let mut x = f.cell(c, r).unwrap().clone();
+        x.attrs.set(Attrs::PREDICTED, false);
+        x
+    };
+    let cells = (0..a.rows).flat_map(|r| (0..a.cols).map(move |c| (c, r))).filter(|&(c, r)| seen(a, c, r) != seen(b, c, r)).count();
+    (cells, a.cursor != b.cursor)
+}
+
+#[test]
+fn a_late_echo_of_keys_drawn_at_once_changes_no_cell_and_is_no_correction() {
+    let mut s = agent_prompt();
+    let d = trace_dir("late-echo");
+    let t0 = Instant::now();
+    s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "claude".into(), text: false }, t0).unwrap();
+    claude_line(&mut s, "abc", 3, t0);
+    press(&mut s, b"d", t0);
+    press(&mut s, b"e", t0);
+    let drawn = s.frame();
+    assert_eq!(row_text(&drawn, 20), "\u{276f} abcde");
+    pty(&mut s, RAW, 3, t0);
+    // The echo of the first key only: nothing that shows changes.
+    claude_line(&mut s, "abcd", 4, t0 + Duration::from_millis(100));
+    assert_eq!(visible_changes(&drawn, &s.frame()), (0, false), "a partial echo paints nothing");
+    // The program lags past the settle window: the keys stay as they are, and its echo, when it
+    // comes, is the same cells.
+    s.tick(t0 + Duration::from_secs(3));
+    assert_eq!(visible_changes(&drawn, &s.frame()), (0, false), "not taken back at the settle window");
+    claude_line(&mut s, "abcde", 5, t0 + Duration::from_secs(3));
+    let after = s.frame();
+    assert!(predicted(&after).is_empty(), "confirmed: the program's own cells now");
+    assert_eq!(visible_changes(&drawn, &after), (0, false), "the late echo paints nothing");
+    let report = std::fs::read_to_string(s.stop_trace(t0 + Duration::from_secs(4), "test").unwrap()).unwrap();
+    assert!(report.contains("corrected after the settle window: 0"), "{report}");
+    assert!(report.contains("predictions dropped: 0"), "{report}");
+    assert!(report.contains("key to local paint"), "{report}");
+    let _ = std::fs::remove_dir_all(&d);
+}

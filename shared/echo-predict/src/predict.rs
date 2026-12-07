@@ -72,7 +72,9 @@ use std::time::{Duration, Instant};
 #[path = "agent.rs"]
 mod agent;
 use agent::{Fast, Gate, Snap};
-pub use agent::{AGENT_UNECHOED, NO_PREDICT_OFF, NO_PREDICT_ON, PredictionMode, looks_secret, names_secret};
+pub use agent::{
+    AGENT_SETTLE, AGENT_SETTLE_MAX, AGENT_SETTLE_MIN, DEFAULT_KEYMAP, KEYMAPS, Keymap, NO_PREDICT_OFF, NO_PREDICT_ON, PredictionMode, Words, keymap_for, looks_secret, names_secret,
+};
 
 /// Termios flag bit 0: `ECHO` is enabled on the remote PTY.
 pub const FLAG_ECHO: u8 = 1;
@@ -721,6 +723,18 @@ pub struct Predictor {
     last_drop: &'static str,
     /// Drops counted (kept across attachments, for the typing trace).
     drops: u64,
+    /// The program in front, by the name it gave (its keymap): `claude`, `gemini`, `codex` or `""`.
+    app: &'static str,
+    /// Editing rules set by the app whatever the program.
+    keymap_override: Option<Keymap>,
+    /// The settle window of the instant model.
+    settle: Duration,
+    /// The editing key of the last key typed (for the typing trace).
+    last_edit: Option<&'static str>,
+    /// Editing keys executed in the client, and lines corrected after the settle window
+    /// (kept across attachments, for the typing trace).
+    local_edits: u64,
+    corrections: u64,
     mode: EchoMode,
     ack_seq: u64,
     sent_seq: u64,
@@ -808,6 +822,12 @@ impl Predictor {
             decision: "",
             last_drop: "",
             drops: 0,
+            app: "",
+            keymap_override: None,
+            settle: AGENT_SETTLE,
+            last_edit: None,
+            local_edits: 0,
+            corrections: 0,
             mode: EchoMode::Unknown,
             ack_seq: 0,
             sent_seq: 0,
@@ -851,6 +871,11 @@ impl Predictor {
             agent_seen: self.agent_seen,
             opt_out: self.opt_out,
             drops: self.drops,
+            app: self.app,
+            keymap_override: self.keymap_override,
+            settle: self.settle,
+            local_edits: self.local_edits,
+            corrections: self.corrections,
             ..Self::new()
         };
     }
@@ -1074,6 +1099,7 @@ impl Predictor {
     /// Records human input sent as `INPUT_SEQ` number `seq`. `cell_at(col, row)`
     /// reads the authoritative screen (`None`: a cell the predictor cannot read).
     pub fn on_input(&mut self, seq: u64, bytes: &[u8], ctx: &PredictContext, now: Instant, cell_at: impl Fn(u16, u16) -> Option<char>) {
+        self.last_edit = None;
         if !self.is_enabled() || bytes.is_empty() {
             return;
         }
@@ -1536,6 +1562,8 @@ impl Predictor {
             // agent exited, or something it ran reads the terminal): what the program said
             // about itself before (a status report, its name in the title) no longer counts.
             self.agent_seen = false;
+            // Nor does its keymap: the next agent started here may be another.
+            self.app = "";
         }
         if mode == EchoMode::NoEcho {
             self.forget_prompts();

@@ -256,6 +256,17 @@ pub fn prediction_mode(dir: &Path) -> Option<String> {
     matches!(mode, "off" | "conservative" | "agents" | "everywhere").then(|| mode.to_string())
 }
 
+/// `prediction_settle_ms` of settings.json: how long an agent's input line executed in the
+/// client that the program does not show stays drawn before it is corrected to the program's
+/// (docs/instant-typing.md). Read on its own, as `prediction_mode`. `None`: absent, not a whole
+/// number, or outside 300 ..= 10000 (the default, 2000).
+pub fn prediction_settle_ms(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path(dir)).ok()?;
+    let object = serde_json::from_str::<Value>(&text).ok()?;
+    let ms = object.get("prediction_settle_ms")?.as_u64()?;
+    (300..=10_000).contains(&ms).then_some(ms)
+}
+
 /// `typing_trace` of settings.json (docs/typing-trace.md): `"on"` records a typing trace of every
 /// open terminal, `"marker"` arms the marker phrase, anything else (and absent) records nothing;
 /// with `typing_trace_label` and `typing_trace_text` (keep typed text, never at a secret).
@@ -634,6 +645,18 @@ mod tests {
 
         fn json(&self) -> Value {
             serde_json::from_str(&self.text()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_prediction_settle_window_is_read_on_its_own_and_bounded() {
+        let d = TempDir::new("settle");
+        assert_eq!(prediction_settle_ms(&d.0), None, "no file: the default");
+        d.write(r#"{"prediction_settle_ms": 1500}"#);
+        assert_eq!(prediction_settle_ms(&d.0), Some(1500));
+        for bad in [r#"{"prediction_settle_ms": 50}"#, r#"{"prediction_settle_ms": 60000}"#, r#"{"prediction_settle_ms": "2s"}"#, r#"{"prediction_settle_ms": 1.5}"#] {
+            d.write(bad);
+            assert_eq!(prediction_settle_ms(&d.0), None, "{bad}");
         }
     }
 
