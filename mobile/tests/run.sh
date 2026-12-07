@@ -389,7 +389,7 @@ if group client; then
   expect "regina-client vs older cores (simulated and released) and a lossy UDP path" 0 "test result: ok. 3 passed" -- \
     wrap env "${oldenv[@]}" cargo test --manifest-path crates/regina-client/Cargo.toml --test compat
   if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-    expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 8 passed" -- \
+    expect "regina-data: the screens' sources against a real regina-core: pair, connect, create, type, read, resize, close, find, copy, a terminal opened warm or at once" 0 "test result: ok. 10 passed" -- \
       wrap env REGINA_CORE_BIN="$ROOT/server/target/debug/regina-core" bash -c 'cd regina/data && cargo test --test core 2>&1'
     expect "regina-data: the one host store across restarts: a paired host (scanned code or link, cold start included) is listed again with its token and pin, a removed one stays removed, an older build's hosts file loads (real files on disk)" 0 "test result: ok. 4 passed" -- \
       wrap bash -c 'cd regina/data && cargo test --test restart 2>&1'
