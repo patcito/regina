@@ -101,7 +101,7 @@ fi
 
 if group echo && command -v mise >/dev/null 2>&1; then
   # The desktop's prediction tests, in the crate the app and the phone share.
-  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 113 passed" -- \
+  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 117 passed" -- \
     wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../shared/Cargo.toml -p regina-echo
 fi
 

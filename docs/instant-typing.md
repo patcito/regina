@@ -20,16 +20,23 @@ afterwards. Nothing the link, the core or the agent does holds back or delays a 
   the client: the keys not echoed yet went off the screen, and the next keys waited for the agent
   to draw them, so the display froze in the middle of a sentence and came back once the agent
   caught up (the freeze reported from 0.1.46). The agent's own row breaks, once it shows the
-  line, are kept, so the text then wraps as the agent wraps it.
+  line, are kept, so the text then wraps as the agent wraps it. A line drawn from the caret at the
+  end of a row the agent already wrapped (typing on after a paste, or after a key that ended the
+  line drawn in the client) goes on at the input's left edge on the next row, where the agent
+  puts it, not under the caret.
 - **Typing on keeps the line.** The settle window counts from the last key typed (or the agent's
   last progress): a line is never corrected while keys keep coming, only once typing paused for
   the window, and the next key is then drawn at once on the agent's line.
 - **A late frame** showing an older state of the line (a spinner repainting what the agent had
-  before) never takes typed text off the screen, even after the agent confirmed it.
+  before) never takes typed text off the screen, even after the agent confirmed it. An older
+  state shown once the settle window passed with nothing typed or confirmed is no late frame but
+  the agent's own change (another screen deleted text, or the line was sent): the agent's line
+  shows, and the next key goes on from it.
 - **A terminal query** (cursor position, colours) answered while typing leaves the line drawn;
   so does a core saying the same grid size again.
 - **A frame where the prompt is not found** (the agent drew something else there, or moved its
-  box) keeps the line as a frame showing other text does.
+  box) keeps the line as a frame showing other text does. A frame showing a secret prompt (a
+  password, a token) drops it at once.
 - **A long line never fills up:** the oldest states the agent has not shown are folded.
 - **The client's own path:** a key is sent and drawn before the output waiting in the app is
   parsed (a large frame, another terminal's flood, history), which goes in right after.
