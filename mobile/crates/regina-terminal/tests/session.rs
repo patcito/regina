@@ -578,6 +578,53 @@ fn the_soft_keyboard_field_types_and_composes() {
     assert_eq!(s.frame().preedit, "");
 }
 
+/// The owner: pasting from the Android keyboard's clipboard "does not do
+/// anything". On the emulator with Gboard the clip reached the field whole and
+/// went out as typed keys: each line break pressed Enter (zsh ran the half
+/// commands, "command not found"), and the program's bracketed paste never
+/// held it. Now a clip the keyboard commits is a paste, as Ctrl+Shift+V's.
+#[test]
+fn a_clip_the_soft_keyboard_commits_is_pasted_bracketed() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    data(&mut s, b"\x1b[?2004h$ ", now);
+    s.link_mut().take();
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}echo one\necho two"), false, now);
+    assert_eq!(s.link().input(), b"\x1b[200~echo one\necho two\x1b[201~");
+    s.link_mut().take();
+    // The program turned bracketed paste off: the clip still goes whole, as a paste does.
+    data(&mut s, b"\x1b[?2004l", now);
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}ls\nrm x"), false, now);
+    assert_eq!(s.link().input(), b"ls\rrm x");
+    s.link_mut().take();
+    // A control character in the clip cannot reach the program raw.
+    data(&mut s, b"\x1b[?2004h", now);
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}a\x1b[201~\nb"), false, now);
+    let sent = s.link().input();
+    let inner = &sent[6..sent.len() - 6];
+    assert!(!inner.windows(6).any(|w| w == b"\x1b[201~"), "{:?}", String::from_utf8_lossy(&sent));
+    s.link_mut().take();
+    // Typing after it is typing.
+    let z = s.field_reset().unwrap();
+    s.field_input(&format!("{z}x"), false, now);
+    assert_eq!(s.link().input(), b"x");
+}
+
+/// A paste larger than the desktop reads off its clipboard is refused whole, with a notice.
+#[test]
+fn a_keyboard_paste_over_the_limit_is_refused_with_a_notice() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    let z = s.field_reset().unwrap();
+    let huge = "y\n".repeat(regina_terminal::MAX_KEYBOARD_PASTE / 2 + 1);
+    s.field_input(&format!("{z}{huge}"), false, now);
+    assert!(s.link().input().is_empty(), "nothing of it is sent");
+    assert!(s.take_notice().is_some_and(|n| n.contains("too long")));
+}
+
 #[test]
 fn replies_go_back_as_automatic_input_as_the_desktops_do() {
     let mut s = session(20, 4);

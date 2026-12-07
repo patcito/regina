@@ -146,7 +146,7 @@ connect or disconnect, the pinned fingerprint and how it was pinned, remove.
   up). Echo prediction (`shared/echo-predict`) draws what is typed
   before the host answers, so typing feels local on a slow link.
 - **Accessory bar:** a compact floating pill above the keyboard with the keys
-  a phone keyboard lacks: the keyboard toggle, Esc, Tab, Ctrl (sticky), the
+  a phone keyboard lacks: the keyboard toggle, Esc, Tab, Shift and Ctrl (sticky), the
   four arrows, and a `+` that opens more (function keys, `|`, `~`, paste,
   custom snippets).
 

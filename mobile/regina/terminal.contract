@@ -43,6 +43,9 @@ shape TermFrame
   ended: string
   ctrl: bool
   alt: bool
+  // The bar's Shift: latched for the next key, and locked (a second tap) until tapped again.
+  shift: bool
+  shiftLock: bool
   predicting: bool
   preview: bool
   generation: number

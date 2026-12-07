@@ -9,8 +9,12 @@
 //! - **long press** (held still for [`LONG_PRESS_MS`]): selects the word,
 //!   and the drag that follows extends the selection; lifting sets it.
 //! - **drag**: scrolls the scrollback smoothly, with momentum after a fling.
-//!   With a program that asked for the mouse it is a mouse drag instead
-//!   (press, motion, release).
+//!   With a program that asked for the mouse it turns the program's wheel,
+//!   one notch per row of travel (a fling too), as two fingers do: a finger
+//!   dragged to scroll was a mouse drag, and tmux, vim or less selected text
+//!   under it (the owner: "it selects text when I drag my finger to scroll").
+//!   Text is selected with a long press, whether the program has the mouse
+//!   or not. A mouse or a trackpad ([`Gesture::mouse`]) still drags.
 //! - **on a selection handle**: drags that end of the selection.
 //!
 //! Two fingers:
@@ -24,8 +28,11 @@ use crate::msg::{Button, MouseAction, Msg, SelectUnit, mods as modbits};
 
 /// How far a finger may wander and still tap or long-press, in points.
 pub const SLOP: f32 = 8.0;
-/// How long a still finger takes to start a selection.
-pub const LONG_PRESS_MS: f64 = 450.0;
+/// How long a still finger takes to start a selection: under Android's own long
+/// press (400 ms, when Exact opens the terminal's menu and takes the touch), so
+/// the word is selected first and the menu that opens offers to copy it. At
+/// 450 ms the menu always won, and a long press never selected anything.
+pub const LONG_PRESS_MS: f64 = 350.0;
 /// Taps closer than this in time count as a double or triple tap.
 pub const MULTI_TAP_MS: f64 = 320.0;
 /// A handle is grabbed within this distance of its point, in points.
@@ -69,8 +76,6 @@ enum State {
     Pressed { touch: Touch, start: (f32, f32), at: f64 },
     /// One finger scrolling.
     Panning { touch: Touch },
-    /// One finger dragging the mouse.
-    MouseDrag { touch: Touch, cell: (u16, u16) },
     /// Selecting after a long press.
     Selecting { touch: Touch, cell: (u16, u16) },
     /// Dragging a handle.
@@ -98,6 +103,8 @@ pub struct Gesture {
     samples: Vec<(f64, f32)>,
     /// The fling's speed in points per second, and when it was last advanced.
     fling: Option<(f32, f64)>,
+    /// Where the finger lifted for the fling: where a program's wheel turns.
+    fling_at: (f32, f32),
     /// Recent taps (time, cell) for double and triple taps.
     taps: Vec<(f64, (u16, u16))>,
     /// The pinch's scale against the font when it began.
@@ -137,6 +144,7 @@ impl Gesture {
             wheeled: 0.0,
             samples: Vec::new(),
             fling: None,
+            fling_at: (0.0, 0.0),
             taps: Vec::new(),
             zoom: None,
             zoom_base: 0.0,
@@ -158,14 +166,16 @@ impl Gesture {
 
     /// A fling is still moving: the canvas should keep calling [`Gesture::tick`].
     pub fn animating(&self) -> bool {
-        self.fling.is_some()
+        // A finger held still is waiting for its long press: the canvas ticks
+        // at its full rate so the press starts on time (an idle canvas draws a
+        // few frames a second, which put the selection after Android's menu).
+        self.fling.is_some() || matches!(self.state, State::Pressed { .. })
     }
 
     /// The canvas went away or lost the pointer: forget everything in flight.
     pub fn reset(&mut self) -> Vec<Msg> {
         let mut out = Vec::new();
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::MouseDrag { cell, .. } => out.push(mouse(MouseAction::Release, Button::Left, cell)),
             State::Selecting { .. } | State::Handle { .. } => out.push(Msg::SelectDone),
             State::MouseHeld { button, cell } => out.push(mouse(MouseAction::Release, button, cell)),
             _ => {}
@@ -188,7 +198,7 @@ impl Gesture {
             (State::Idle, Phase::Down) => {
                 // A touch stops a fling where it is.
                 self.fling = None;
-                self.settle(cell_h, &mut out);
+                self.settle(view, &mut out);
                 let touch = Touch { id, x, y };
                 let grab = [(false, view.handles.0), (true, view.handles.1)].into_iter().find_map(|(end, h)| {
                     let (c, r) = h?;
@@ -212,17 +222,9 @@ impl Gesture {
                     } else {
                         State::Pressed { touch: Touch { id, x, y }, start, at: t0 }
                     }
-                } else if view.mouse {
-                    let c = cell(start.0, start.1);
-                    out.push(mouse(MouseAction::Press, Button::Left, c));
-                    let now = cell(x, y);
-                    if now != c {
-                        out.push(mouse(MouseAction::Motion, Button::Left, now));
-                    }
-                    State::MouseDrag { touch: Touch { id, x, y }, cell: now }
                 } else {
                     self.samples.push((at, y));
-                    self.scroll_by(y - start.1, cell_h, &mut out);
+                    self.pan(view, y - start.1, (x, y), &mut out);
                     State::Panning { touch: Touch { id, x, y } }
                 }
             }
@@ -239,13 +241,13 @@ impl Gesture {
             }
             (State::Pressed { touch, .. } | State::Panning { touch }, Phase::Down) if touch.id != id => {
                 self.fling = None;
-                self.settle(cell_h, &mut out);
+                self.settle(view, &mut out);
                 self.two(view, touch, Touch { id, x, y })
             }
             (State::Panning { touch }, Phase::Move) if touch.id == id => {
                 self.samples.push((at, y));
                 self.samples.retain(|(t, _)| at - t <= 100.0);
-                self.scroll_by(y - touch.y, cell_h, &mut out);
+                self.pan(view, y - touch.y, (x, y), &mut out);
                 State::Panning { touch: Touch { id, x, y } }
             }
             (State::Panning { touch }, Phase::Up) if touch.id == id => {
@@ -257,20 +259,10 @@ impl Gesture {
                 };
                 if speed.abs() >= MIN_FLING * 4.0 {
                     self.fling = Some((speed, at));
+                    self.fling_at = (x, y);
                 } else {
-                    self.settle(cell_h, &mut out);
+                    self.settle(view, &mut out);
                 }
-                State::Idle
-            }
-            (State::MouseDrag { touch, cell: c }, Phase::Move) if touch.id == id => {
-                let now = cell(x, y);
-                if now != c {
-                    out.push(mouse(MouseAction::Motion, Button::Left, now));
-                }
-                State::MouseDrag { touch: Touch { id, x, y }, cell: now }
-            }
-            (State::MouseDrag { touch, cell: c }, Phase::Up | Phase::Cancel) if touch.id == id => {
-                out.push(mouse(MouseAction::Release, Button::Left, c));
                 State::Idle
             }
             (State::Selecting { touch, cell: c }, Phase::Move) if touch.id == id => {
@@ -324,11 +316,7 @@ impl Gesture {
                 if pinching && let Some(z) = self.zoom.take() {
                     out.push(Msg::Font(z));
                 }
-                if view.mouse {
-                    self.pending = 0.0;
-                } else {
-                    self.settle(cell_h, &mut out);
-                }
+                self.settle(view, &mut out);
                 State::Draining { down: vec![if id == a.id { b.id } else { a.id }] }
             }
             (State::Draining { mut down }, Phase::Up | Phase::Cancel) => {
@@ -340,11 +328,11 @@ impl Gesture {
                 State::Draining { down }
             }
             (State::Pressed { touch, .. } | State::Panning { touch }, Phase::Cancel) if touch.id == id => {
-                self.settle(cell_h, &mut out);
+                self.settle(view, &mut out);
                 State::Idle
             }
-            (s @ State::Selecting { .. } | s @ State::Handle { .. } | s @ State::MouseDrag { .. }, Phase::Down) => {
-                // A second finger during a selection or a mouse drag is ignored.
+            (s @ State::Selecting { .. } | s @ State::Handle { .. }, Phase::Down) => {
+                // A second finger during a selection is ignored.
                 s
             }
             (s, _) => s,
@@ -364,10 +352,11 @@ impl Gesture {
         if let Some((speed, last)) = self.fling {
             let dt = ((now - last) / 1000.0).clamp(0.0, 0.1) as f32;
             let speed = speed * FRICTION_PER_S.powf(dt);
-            self.scroll_by(speed * dt, view.layout.cell_h, &mut out);
+            let at = self.fling_at;
+            self.pan(view, speed * dt, at, &mut out);
             if speed.abs() < MIN_FLING {
                 self.fling = None;
-                self.settle(view.layout.cell_h, &mut out);
+                self.settle(view, &mut out);
             } else {
                 self.fling = Some((speed, now));
             }
@@ -503,13 +492,10 @@ impl Gesture {
     }
 
     fn long_press(&mut self, view: &View, touch: Touch, out: &mut Vec<Msg>) -> State {
+        // Selects even where the program has the mouse: a finger cannot hold
+        // Shift, and a drag there turns the wheel, so this is the one way a
+        // phone selects in tmux, vim or less (it was the program's right click).
         let c = view.layout.cell_at(touch.x, touch.y, 0.0);
-        if view.mouse {
-            // A program with the mouse gets a right-button click (its menu).
-            out.push(mouse(MouseAction::Press, Button::Right, c));
-            out.push(mouse(MouseAction::Release, Button::Right, c));
-            return State::Draining { down: vec![touch.id] };
-        }
         out.push(Msg::SelectStart { col: c.0, row: c.1, unit: SelectUnit::Word });
         State::Selecting { touch, cell: c }
     }
@@ -557,6 +543,24 @@ impl Gesture {
         State::Two { a, b, dist0, mid0: ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), pinching: false, scrolling: false }
     }
 
+    /// One finger's travel of `dy` points (down positive) at `at`: the
+    /// scrollback moves, or, with a program that asked for the mouse, its
+    /// wheel turns a notch per row there (finger down: the wheel up, older).
+    fn pan(&mut self, view: &View, dy: f32, at: (f32, f32), out: &mut Vec<Msg>) {
+        let cell_h = view.layout.cell_h;
+        if !view.mouse {
+            self.scroll_by(dy, cell_h, out);
+            return;
+        }
+        self.pending += dy;
+        let rows = (self.pending / cell_h).trunc();
+        if rows != 0.0 {
+            self.pending -= rows * cell_h;
+            let (col, row) = view.layout.cell_at(at.0, at.1, 0.0);
+            out.push(Msg::Wheel { col, row, up: rows > 0.0, count: rows.abs() as u16 });
+        }
+    }
+
     /// Moves the content by `dy` points (down positive) and sends whole rows.
     fn scroll_by(&mut self, dy: f32, cell_h: f32, out: &mut Vec<Msg>) {
         self.pending += dy;
@@ -568,10 +572,13 @@ impl Gesture {
         }
     }
 
-    /// Rounds a part-row shift to the nearer whole row.
-    fn settle(&mut self, cell_h: f32, out: &mut Vec<Msg>) {
-        let rows = (self.pending / cell_h).round();
-        if rows != 0.0 {
+    /// Rounds a part-row shift to the nearer whole row. With a program that
+    /// has the mouse the part is a wheel's part notch: it is dropped, never
+    /// sent as a scroll of the local scrollback (a touch catching a fling, a
+    /// cancelled drag).
+    fn settle(&mut self, view: &View, out: &mut Vec<Msg>) {
+        let rows = (self.pending / view.layout.cell_h).round();
+        if rows != 0.0 && !view.mouse {
             out.push(Msg::Scroll(-(rows as i32)));
         }
         self.pending = 0.0;
@@ -652,14 +659,40 @@ mod tests {
         assert_eq!(g.pointer(&v, 1, Phase::Move, 55.0, 65.0, 500.0), vec![Msg::SelectTo { col: 5, row: 3 }]);
         assert!(g.pointer(&v, 1, Phase::Move, 56.0, 66.0, 510.0).is_empty(), "same cell");
         assert_eq!(g.pointer(&v, 1, Phase::Up, 56.0, 66.0, 600.0), vec![Msg::SelectDone]);
-        // With the mouse: a right click instead.
+        // With the mouse too: a finger has no Shift to hold, and its drag
+        // turns the wheel, so the long press is how a phone selects there.
         let v = view(true, &no_link);
         g.pointer(&v, 2, Phase::Down, 15.0, 25.0, 1000.0);
-        assert_eq!(
-            g.tick(&v, 1500.0),
-            vec![mouse(MouseAction::Press, Button::Right, (1, 1)), mouse(MouseAction::Release, Button::Right, (1, 1))]
-        );
-        assert!(g.pointer(&v, 2, Phase::Up, 15.0, 25.0, 1600.0).is_empty());
+        assert_eq!(g.tick(&v, 1500.0), vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]);
+        assert_eq!(g.pointer(&v, 2, Phase::Move, 55.0, 25.0, 1550.0), vec![Msg::SelectTo { col: 5, row: 1 }]);
+        assert_eq!(g.pointer(&v, 2, Phase::Up, 55.0, 25.0, 1600.0), vec![Msg::SelectDone]);
+    }
+
+    /// The owner: "scrolling on mobile doesn't work, it selects text when I
+    /// drag my finger to scroll". A drag is never a selection: whatever way
+    /// it goes and however fast it starts, it scrolls, and nothing selects
+    /// until a finger has been held still.
+    #[test]
+    fn a_drag_never_selects_whichever_way_it_goes() {
+        for (dx, dy) in [(0.0, 120.0), (0.0, -120.0), (150.0, 10.0), (90.0, 90.0)] {
+            for mouse_mode in [false, true] {
+                let mut g = Gesture::new();
+                let v = view(mouse_mode, &no_link);
+                let mut sent = g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 0.0);
+                sent.extend(g.tick(&v, 100.0));
+                for i in 1..=6 {
+                    let f = i as f32 / 6.0;
+                    sent.extend(g.pointer(&v, 1, Phase::Move, 100.0 + dx * f, 300.0 + dy * f, 100.0 + 16.0 * i as f64));
+                    sent.extend(g.tick(&v, 108.0 + 16.0 * i as f64));
+                }
+                sent.extend(g.pointer(&v, 1, Phase::Up, 100.0 + dx, 300.0 + dy, 600.0));
+                sent.extend(g.tick(&v, 1200.0));
+                assert!(
+                    !sent.iter().any(|m| matches!(m, Msg::SelectStart { .. } | Msg::SelectTo { .. } | Msg::Mouse { .. })),
+                    "drag ({dx}, {dy}) mouse={mouse_mode}: {sent:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -715,20 +748,60 @@ mod tests {
         g.pointer(&v, 1, Phase::Up, 100.0, 290.0, 5030.0);
         assert!(g.animating());
         g.pointer(&v, 2, Phase::Down, 100.0, 600.0, 5040.0);
+        assert!(g.tick(&v, 5100.0).is_empty(), "the fling stopped where the finger caught it");
+        // The finger held still keeps the canvas ticking until its long press starts, on time.
+        assert!(g.animating(), "waiting for the long press");
+        assert_eq!(g.tick(&v, 5040.0 + LONG_PRESS_MS), vec![Msg::SelectStart { col: 10, row: 30, unit: SelectUnit::Word }]);
         assert!(!g.animating());
+        assert!(LONG_PRESS_MS < 400.0, "under Android's long press, when Exact opens the menu");
     }
 
     #[test]
-    fn with_the_mouse_a_drag_is_a_mouse_drag() {
+    fn with_the_mouse_a_finger_drag_turns_the_wheel_and_flings_it() {
         let mut g = Gesture::new();
         let v = view(true, &no_link);
-        g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 0.0);
-        assert_eq!(
-            g.pointer(&v, 1, Phase::Move, 25.0, 5.0, 10.0),
-            vec![mouse(MouseAction::Press, Button::Left, (0, 0)), mouse(MouseAction::Motion, Button::Left, (2, 0))]
-        );
-        assert_eq!(g.pointer(&v, 1, Phase::Move, 25.0, 45.0, 20.0), vec![mouse(MouseAction::Motion, Button::Left, (2, 2))]);
-        assert_eq!(g.pointer(&v, 1, Phase::Up, 25.0, 45.0, 30.0), vec![mouse(MouseAction::Release, Button::Left, (2, 2))]);
+        g.pointer(&v, 1, Phase::Down, 55.0, 105.0, 0.0);
+        // 50 points down (older, the wheel up): two notches where the finger is, 10 points kept.
+        assert_eq!(g.pointer(&v, 1, Phase::Move, 55.0, 155.0, 200.0), vec![Msg::Wheel { col: 5, row: 7, up: true, count: 2 }]);
+        assert_eq!(g.shift(), 10.0);
+        assert_eq!(g.pointer(&v, 1, Phase::Move, 55.0, 125.0, 400.0), vec![Msg::Wheel { col: 5, row: 6, up: false, count: 1 }]);
+        // A slow lift leaves no part notch behind, and sends no mouse button at all.
+        assert!(g.pointer(&v, 1, Phase::Up, 55.0, 125.0, 900.0).is_empty());
+        assert_eq!(g.shift(), 0.0);
+        // A fling keeps turning it, the drag's way, and stops.
+        g.pointer(&v, 1, Phase::Down, 100.0, 600.0, 1000.0);
+        for (i, y) in [560.0, 520.0, 480.0, 440.0].into_iter().enumerate() {
+            g.pointer(&v, 1, Phase::Move, 100.0, y, 1000.0 + 16.0 * (i as f64 + 1.0));
+        }
+        g.pointer(&v, 1, Phase::Up, 100.0, 430.0, 1070.0);
+        assert!(g.animating());
+        let (mut t, mut notches) = (1070.0, 0);
+        while g.animating() && t < 20_000.0 {
+            t += 16.0;
+            for m in g.tick(&v, t) {
+                match m {
+                    Msg::Wheel { up: false, count, .. } => notches += count,
+                    other => panic!("a fling with the mouse sends the wheel only: {other:?}"),
+                }
+            }
+        }
+        assert!(!g.animating() && notches > 5, "{notches} notches");
+        assert_eq!(g.shift(), 0.0);
+        // A part notch is never a local scroll: not when the drag is cancelled
+        // (the system takes the touch), nor when a finger catches a fling.
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 30_000.0);
+        assert!(g.pointer(&v, 1, Phase::Move, 100.0, 315.0, 30_016.0).is_empty(), "under a row");
+        assert!(g.pointer(&v, 1, Phase::Cancel, 100.0, 315.0, 30_032.0).is_empty(), "a cancelled drag sends nothing");
+        assert_eq!(g.shift(), 0.0);
+        g.pointer(&v, 1, Phase::Down, 100.0, 600.0, 31_000.0);
+        for (i, y) in [570.0, 540.0, 510.0, 485.0].into_iter().enumerate() {
+            g.pointer(&v, 1, Phase::Move, 100.0, y, 31_000.0 + 16.0 * (i as f64 + 1.0));
+        }
+        g.pointer(&v, 1, Phase::Up, 100.0, 485.0, 31_070.0);
+        assert!(g.animating());
+        let caught = g.pointer(&v, 2, Phase::Down, 100.0, 485.0, 31_080.0);
+        assert!(!caught.iter().any(|m| matches!(m, Msg::Scroll(_))), "{caught:?}");
+        assert_eq!(g.shift(), 0.0);
     }
 
     #[test]
@@ -791,9 +864,14 @@ mod tests {
     fn reset_releases_what_was_held() {
         let mut g = Gesture::new();
         let v = view(true, &no_link);
-        g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 0.0);
-        g.pointer(&v, 1, Phase::Move, 45.0, 5.0, 10.0);
+        // A mouse button the program heard go down.
+        g.mouse(&v, Phase::Down, 1, 0, 45.0, 5.0, 0.0);
         assert_eq!(g.reset(), vec![mouse(MouseAction::Release, Button::Left, (4, 0))]);
+        assert!(g.reset().is_empty());
+        // A finger's selection.
+        g.pointer(&v, 1, Phase::Down, 5.0, 5.0, 100.0);
+        g.tick(&v, 600.0);
+        assert_eq!(g.reset(), vec![Msg::SelectDone]);
         assert!(g.reset().is_empty());
     }
 
