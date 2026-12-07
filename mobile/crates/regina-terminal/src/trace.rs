@@ -8,13 +8,16 @@
 //! - `key`: `class` (`printable`, `backspace`, `delete`, `arrow`, `home_end`, `enter`,
 //!   `escape`, `tab`, `control`, `alt`, `kitty`, `paste`, `other`), `len` (bytes), `seq` (the
 //!   input sequence, 0 when not sequenced), `predicted` (drawn at once), `why` (the
-//!   predictor's reason), `secret` (the key was typed where a secret may be typed), and
-//!   `text` only when the trace keeps text and the key was not typed at a secret.
+//!   predictor's reason), `secret` (the key was typed where a secret may be typed), `edit`
+//!   (an editing key's name, `backspace`, `word_rubout`, `home`, ..., whether or not it was
+//!   executed in the client), and `text` only when the trace keeps text and the key was not
+//!   typed at a secret.
 //! - `ack`: `seq`, the core's input watermark, and the PTY's `echo` / `icanon`.
 //! - `output`: `len`, `hash` (FNV-1a of the bytes), `sync` (synchronized output began or
 //!   ended in it), `cursor_hide` / `cursor_show`, `clear` (an erase of a line or the screen),
 //!   `showing` (keys are drawn early after it), and `text` only as for keys.
-//! - `drop`: predicted keys taken off the screen, and `why`.
+//! - `drop`: predicted keys taken off the screen, and `why` (`corrected after the settle window: ...`
+//!   when the client's line was replaced by the program's after the settle window).
 //! - `frame`: a frame drawn with `predicting`.
 //! - `focus`, `resize`, `agent` (an agent was recognised), `stop` (`why`).
 //!
@@ -94,6 +97,8 @@ struct KeyStat {
     acked: Option<Instant>,
     /// The first output after its ACK (its echo, or the program's answer).
     answered: Option<Instant>,
+    /// The editing key it was (`backspace`, `home`, ...).
+    edit: Option<String>,
 }
 
 /// A running trace.
@@ -107,6 +112,8 @@ pub struct Trace {
     keys: Vec<KeyStat>,
     drops: u32,
     dropped_after_contradiction: u32,
+    /// Drops that corrected the client's line after the settle window.
+    corrected: u32,
 }
 
 impl Trace {
@@ -150,7 +157,7 @@ impl Trace {
                 }
             })
             .unwrap_or_else(|| Err(io::Error::other("no free trace file name")))?;
-        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0 };
+        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0, corrected: 0 };
         let (label, text) = (t.opts.label.clone(), t.opts.text);
         t.write(now, "start", json!({"label": label, "keeps_text": text, "cols": cols, "rows": rows}));
         Ok(t)
@@ -192,13 +199,19 @@ impl Trace {
     }
 
     /// A key sent. `secret`: typed where a secret may be typed (its text is never kept).
-    pub fn key(&mut self, at: Instant, bytes: &[u8], seq: u64, predicted: bool, why: &str, secret: bool) {
+    /// `edit`: the editing key it is (the predictor's `last_edit`), executed in the client when
+    /// `predicted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn key(&mut self, at: Instant, bytes: &[u8], seq: u64, predicted: bool, why: &str, secret: bool, edit: Option<&str>) {
         let mut f = json!({"class": key_class(bytes), "len": bytes.len(), "seq": seq, "predicted": predicted, "why": why, "secret": secret});
+        if let Some(e) = edit {
+            f["edit"] = json!(e);
+        }
         if self.opts.text && !secret {
             f["text"] = json!(String::from_utf8_lossy(bytes));
         }
         self.write(at, "key", f);
-        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None });
+        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string) });
     }
 
     /// The core's input watermark.
@@ -246,6 +259,9 @@ impl Trace {
         if why.contains("something else") || why.contains("masked") {
             self.dropped_after_contradiction += 1;
         }
+        if why.starts_with("corrected") {
+            self.corrected += 1;
+        }
         self.write(at, "drop", json!({"why": why}));
     }
 
@@ -269,6 +285,29 @@ impl Trace {
         }
         o.open(&path)?.write_all(report.as_bytes())?;
         Ok(path)
+    }
+
+    /// Editing keys: how many were typed and how many were executed in the client (drawn at
+    /// once), in all and per key. Empty when none was typed.
+    fn edit_report(&self) -> String {
+        let mut per: Vec<(&str, usize, usize)> = Vec::new();
+        for k in &self.keys {
+            let Some(e) = k.edit.as_deref() else { continue };
+            match per.iter_mut().find(|p| p.0 == e) {
+                Some(p) => {
+                    p.1 += 1;
+                    p.2 += usize::from(k.predicted);
+                }
+                None => per.push((e, 1, usize::from(k.predicted))),
+            }
+        }
+        if per.is_empty() {
+            return String::new();
+        }
+        per.sort();
+        let (typed, local): (usize, usize) = per.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
+        let each: Vec<String> = per.iter().map(|(e, n, l)| format!("{e} {l}/{n}")).collect();
+        format!("\nediting keys: {typed} ({local} executed in the client at once)\n  {}\n", each.join(", "))
     }
 
     /// The summary: keystroke to visible (0 for a key drawn at once, else the program's first
@@ -299,9 +338,10 @@ impl Trace {
         r += &line("keystroke to visible", &visible);
         r += &line("keystroke to ACK", &ack);
         r += &line("program answer after ACK", &lag);
+        r += &self.edit_report();
         r += &format!(
-            "\npredictions dropped: {} ({} because the program drew something else)\nlongest wait for a key: {:.0} ms\n",
-            self.drops, self.dropped_after_contradiction, stall
+            "\npredictions dropped: {} ({} because the program drew something else)\ncorrected after the settle window: {}\nlongest wait for a key: {:.0} ms\n",
+            self.drops, self.dropped_after_contradiction, self.corrected, stall
         );
         r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\n";
         r
@@ -404,8 +444,8 @@ mod tests {
         let d = dir("plain");
         let t0 = Instant::now();
         let mut t = Trace::start(&d, TraceOptions { label: "agy".into(), text: false }, 80, 24, t0).unwrap();
-        t.key(t0 + Duration::from_millis(1), b"s", 1, true, "drawn at once", false);
-        t.key(t0 + Duration::from_millis(2), b"\x7f", 2, false, "conservative rules", false);
+        t.key(t0 + Duration::from_millis(1), b"s", 1, true, "drawn at once", false, None);
+        t.key(t0 + Duration::from_millis(2), b"\x7f", 2, false, "conservative rules", false, Some("backspace"));
         t.ack(t0 + Duration::from_millis(40), 2, false, false);
         t.output(t0 + Duration::from_millis(60), b"\x1b[?2026h\x1b[?25lsecret-ish output\x1b[2K\x1b[?2026l", false, false);
         t.dropped(t0 + Duration::from_millis(61), "the program drew something else");
@@ -439,8 +479,8 @@ mod tests {
         let d = dir("text");
         let t0 = Instant::now();
         let mut t = Trace::start(&d, TraceOptions { label: "claude".into(), text: true }, 80, 24, t0).unwrap();
-        t.key(t0, b"h", 1, true, "drawn at once", false);
-        t.key(t0, b"p", 2, false, "not drawn: a secret prompt", true);
+        t.key(t0, b"h", 1, true, "drawn at once", false, None);
+        t.key(t0, b"p", 2, false, "not drawn: a secret prompt", true, None);
         t.output(t0, b"Password: ", false, false);
         t.output(t0, b"*", false, true);
         let log = t.path().to_path_buf();
@@ -532,6 +572,26 @@ mod tests {
         assert!(names.contains(&"notes.txt".to_string()), "other files are left alone");
         assert!(!names.contains(&"typing-1000000000000-old.jsonl".to_string()), "the oldest went");
         drop(t);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_report_counts_editing_keys_executed_in_the_client_and_corrections() {
+        let d = dir("edits");
+        let t0 = Instant::now();
+        let mut t = Trace::start(&d, TraceOptions::default(), 80, 24, t0).unwrap();
+        t.key(t0, b"\x17", 1, true, "drawn at once", false, Some("word_rubout"));
+        t.key(t0, b"\x7f", 2, true, "drawn at once", false, Some("backspace"));
+        t.key(t0, b"\x7f", 3, false, "not drawn: the input line could not be read for sure", false, Some("backspace"));
+        t.key(t0, b"a", 4, true, "drawn at once", false, None);
+        t.dropped(t0, "corrected after the settle window: the program drew something else");
+        let log = t.path().to_path_buf();
+        let r = std::fs::read_to_string(t.stop(t0, "test").unwrap()).unwrap();
+        assert!(r.contains("editing keys: 3 (2 executed in the client at once)\n  backspace 1/2, word_rubout 1/1"), "{r}");
+        assert!(r.contains("corrected after the settle window: 1") && r.contains("predictions dropped: 1 (1 because"), "{r}");
+        let l = lines(&log);
+        assert_eq!(l[1]["edit"], "word_rubout");
+        assert!(l[4].get("edit").is_none(), "a character is no editing key");
         let _ = std::fs::remove_dir_all(&d);
     }
 

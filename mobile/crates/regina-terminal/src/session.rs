@@ -63,6 +63,9 @@ pub struct Settings {
     /// How aggressively to predict when `echo_prediction` is on (Settings: "Instant typing
     /// prediction", `prediction_mode`): agents' input at once by default.
     pub prediction_mode: PredictionMode,
+    /// How long after the last key an agent's input line executed in the client is compared with
+    /// the program's and corrected (`prediction_settle_ms`, 2 s; docs/instant-typing.md).
+    pub prediction_settle: Duration,
     /// The terminal's colours.
     pub theme: Theme,
     /// Scrollback kept, in bytes of libghostty pages.
@@ -75,6 +78,7 @@ impl Default for Settings {
             echo_prediction: true,
             echo_prediction_underline: false,
             prediction_mode: PredictionMode::Agents,
+            prediction_settle: regina_echo::AGENT_SETTLE,
             theme: regina_frame::theme::GRAPHITE.clone(),
             scrollback_bytes: regina_vt::DEFAULT_SCROLLBACK_BYTES,
         }
@@ -269,6 +273,7 @@ impl<L: Link> TerminalSession<L> {
         self.link.new_attachment();
         let predict = self.settings.echo_prediction && self.link.supports_echo();
         self.predictor.set_mode(self.mode());
+        self.predictor.set_settle(self.settings.prediction_settle);
         self.predictor.attach(predict);
         if !self.link.supports_complete() {
             // Older cores (regina 0.1.19, Regina before terminal.complete) are never asked.
@@ -350,6 +355,7 @@ impl<L: Link> TerminalSession<L> {
         let predict_changed =
             settings.echo_prediction != self.settings.echo_prediction || settings.prediction_mode != self.settings.prediction_mode;
         self.settings = settings;
+        self.predictor.set_settle(self.settings.prediction_settle);
         if theme_changed {
             apply_theme(self.term.vt_mut(), &self.settings.theme, Some(self.cell_px));
             let _ = self.term.vt_mut().take_responses();
@@ -797,9 +803,10 @@ impl<L: Link> TerminalSession<L> {
         }
         if self.trace.is_some() {
             let why = if !predict { "not predicted: a binding, a paste or input sent as it is" } else { self.predictor.decision() };
-            let drawn = predict && self.predictor.is_showing() && matches!(why, "drawn at once" | "conservative rules");
+            let drawn = predict
+                && ((self.predictor.is_showing() && matches!(why, "drawn at once" | "conservative rules")) || why == "drawn at once: the key changes nothing here");
             if let Some(t) = self.trace.as_mut() {
-                t.key(now, bytes, seq, drawn, why, secret);
+                t.key(now, bytes, seq, drawn, why, secret, if predict { self.predictor.last_edit() } else { None });
             }
             self.trace_drops(drops, now);
         }

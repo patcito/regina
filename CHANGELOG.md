@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Improved
+- **Editing keys in an agent's prompt feel local.** Backspace and Delete (also in the middle of a line, the rest moving left), Left, Right, Home, End, Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K, Ctrl+W, Alt+Backspace, Alt+D and the word moves (Alt+B, Alt+F, Ctrl or Alt with Left and Right) now run in the app, on its own copy of the agent's input line read from the screen (wrapped lines included), and show in the frame they are typed in, like characters did since 0.1.44. The agent's redraws in between no longer take them back: the app keeps its line until no key was typed for 2 seconds, and only then shows the agent's line if it still differs (`"prediction_settle_ms"` in settings.json changes the 2 seconds). Word keys follow each agent's own rules where they are known (Gemini CLI's), and elsewhere run in the app only where the usual rules agree. Nothing changes at a password or token prompt, after a program asked for no prediction, or with prediction off. The typing trace names each editing key and its report counts how many ran in the app and how many lines were corrected. See docs/instant-typing.md.
+
 ## [0.1.45] - 2026-12-07
 
 ### Fixed

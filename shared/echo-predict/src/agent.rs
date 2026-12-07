@@ -14,22 +14,36 @@
 //!   of the caret, or a placeholder (faint text, or any text right after a key that
 //!   empties the input such as Enter), are allowed; other text is not (the key waits for
 //!   its echo). `?` and `!` never start a run (they are commands at an empty prompt).
-//! - **Edits.** Printable characters, Backspace, Delete, Left, Right, Ctrl+W, Ctrl+U,
-//!   Ctrl+K, Home and End (the last four only when the run began at an empty input)
-//!   are applied to the run's line; Kitty keyboard encodings (CSI u) are decoded, key
-//!   release reports ignored.
-//! - **Reconcile.** Every finished frame (at ground, outside synchronized output) is
-//!   read at the run's place: a frame showing one of the predicted states confirms the
-//!   keys up to it; a frame that is *behind* (the text as it was before the run, or a
-//!   prefix of a predicted state: the program has not drawn the latest keys yet, or has
-//!   cleared the row to redraw it) keeps the overlay as it is; anything else is a
-//!   contradiction and drops the run at once. A run whose row moved (the box was
+//! - **The line.** A run models the program's whole input line, learned from the last
+//!   finished frame ([`Fast::learn`]): the text after the prompt mark (`❯ `, `› `, `> `,
+//!   inside a box border or not), the caret's place in it, and the rows it wraps onto when
+//!   the program wraps it at the edge of its box. A frame whose line cannot be read for
+//!   sure (text right of a possible placeholder, a wide gap, a continuation row the model
+//!   cannot place) has no model, and its keys wait for the program.
+//! - **Edits.** Printable characters, Backspace and Delete (also mid-line, the tail moving),
+//!   Left, Right, Home, End, Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K, Ctrl+W, Alt+B, Alt+F, Alt+D,
+//!   Alt+Backspace and Ctrl/Alt+Left/Right are executed on the run's line in the client, as
+//!   if it were the terminal. What a word is, and which of Ctrl+B, Ctrl+F and Ctrl+D edit,
+//!   is the program's own (a [`Keymap`] per program, [`KEYMAPS`]); for a program whose rules
+//!   are not known, a word key is executed only where the whitespace rule and the
+//!   letters-and-digits rule give the same result. Kitty keyboard encodings (CSI u) are
+//!   decoded, key release reports ignored.
+//! - **Reconcile, lazily.** Every finished frame (at ground, outside synchronized output)
+//!   is read at the run's place: a frame showing one of the predicted states confirms the
+//!   keys up to it; a frame that is *behind* keeps the overlay; a frame showing other text
+//!   in the input also keeps it (the program redraws in between, late, or in pieces): the
+//!   client's line stays the truth until no key was typed and nothing was confirmed for the
+//!   settle window ([`AGENT_SETTLE`], `prediction_settle_ms`), and only then, if the program
+//!   still does not show it, the overlay goes and the screen shows the program's line (a
+//!   correction, counted for the typing trace). A frame where the input line is gone (the
+//!   prompt's row changed left of the input, a resize, the alternate screen left) or where
+//!   the program masked a key drops the run at once. A run whose row moved (the box was
 //!   redrawn a row lower) is re-anchored to the caret's row when that row starts with
 //!   the same text left of the run.
 //! - **End.** Enter, Escape, Tab, Up and Down, control keys, pastes, mouse clicks and
 //!   anything else the model does not know drop the run (the overlay goes at once, never
-//!   surviving an Enter); so do a resize, leaving the alternate screen, a mismatch and
-//!   a key left unconfirmed for [`AGENT_UNECHOED`] while the program confirmed none. After such a key, a new run starts once
+//!   surviving an Enter); so do a resize, leaving the alternate screen, and the settle
+//!   window passing with keys the program never showed. After such a key, a new run starts once
 //!   the program has visibly reacted to it (its caret or caret row changed) or, when it
 //!   does not, a little later than recent echoes took.
 //!
@@ -42,9 +56,15 @@
 
 use super::*;
 
-/// A run whose oldest unconfirmed key is this old, and whose program confirmed nothing for as
-/// long, is dropped (a slow program that keeps taking keys keeps its run).
-pub const AGENT_UNECHOED: Duration = Duration::from_millis(1500);
+/// The settle window (default): once no key was typed and the program confirmed nothing for
+/// this long, a run the program does not show is corrected to the program's line (a slow
+/// program that keeps taking keys keeps its run). `Predictor::set_settle` changes it.
+pub const AGENT_SETTLE: Duration = Duration::from_millis(2000);
+/// The shortest and longest settle window a setting may ask for.
+pub const AGENT_SETTLE_MIN: Duration = Duration::from_millis(300);
+pub const AGENT_SETTLE_MAX: Duration = Duration::from_millis(10_000);
+/// Rows read above and below the caret's for an input line the program wraps.
+const MAX_WRAP: u16 = 6;
 /// After a key that can change the input non-locally (Enter, Escape, ...), a new run waits
 /// for the program to react visibly, or at least this long once that key is acknowledged.
 const GATE_MIN: Duration = Duration::from_millis(150);
@@ -91,6 +111,252 @@ impl PredictionMode {
     }
 }
 
+/// What a word is, for one word key of one program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Words {
+    /// Whitespace-delimited (readline's unix-word-rubout, Ctrl+W).
+    Space,
+    /// Letters and digits (readline's Alt+B, Alt+F, Alt+D, Alt+Backspace).
+    Alnum,
+    /// A run of word characters (letters, digits, `_`) or a run of punctuation, after the
+    /// whitespace before it (vim's `b`; Gemini CLI's word deletes). Not predicted on a line
+    /// with characters outside ASCII (its script boundaries are not modelled).
+    Vim,
+    /// The Unicode word segments a JavaScript `Intl.Segmenter` finds (Gemini CLI's word
+    /// moves): not predicted on a line where they may differ from letters-and-digits runs
+    /// (`_`, `.`, `'`, `:`, `,`, `;` inside a word, or anything outside ASCII).
+    Segment,
+    /// The program's rule is not known: executed only where `Space` and `Alnum` agree.
+    Agree,
+    /// Never executed in the client.
+    Off,
+}
+
+/// How one program edits its input line: the data-driven part of the instant model, one per
+/// program ([`KEYMAPS`], `Predictor::set_keymap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keymap {
+    /// Ctrl+W.
+    pub rubout: Words,
+    /// Alt+Backspace.
+    pub kill_word_left: Words,
+    /// Alt+D.
+    pub kill_word_right: Words,
+    /// Alt+B, Ctrl+Left, Alt+Left.
+    pub word_left: Words,
+    /// Alt+F, Ctrl+Right, Alt+Right.
+    pub word_right: Words,
+    /// Ctrl+B moves left a character.
+    pub ctrl_b_left: bool,
+    /// Ctrl+F moves right a character.
+    pub ctrl_f_right: bool,
+    /// Ctrl+D deletes the character under the caret (on a non-empty line).
+    pub ctrl_d_delete: bool,
+}
+
+/// A program whose editing rules are not known (Claude Code, Codex, ... : their word keys
+/// are executed only where the common rules agree; Ctrl+D, which may exit, never).
+pub const DEFAULT_KEYMAP: Keymap = Keymap {
+    rubout: Words::Agree,
+    kill_word_left: Words::Agree,
+    kill_word_right: Words::Agree,
+    word_left: Words::Agree,
+    word_right: Words::Agree,
+    ctrl_b_left: true,
+    ctrl_f_right: true,
+    ctrl_d_delete: false,
+};
+
+/// The keymaps known per program (the name an agent gives in its title or its OSC 7501
+/// report's `app=`). Gemini CLI's from its source (`text-buffer.ts`, `keyBindings.ts`):
+/// Ctrl+W and Alt+Backspace delete a vim word, Alt+D deletes to the next vim word's start,
+/// word moves follow `Intl.Segmenter`, Ctrl+B is not a move, Ctrl+D deletes forward.
+pub const KEYMAPS: &[(&str, Keymap)] = &[
+    ("claude", DEFAULT_KEYMAP),
+    ("codex", DEFAULT_KEYMAP),
+    (
+        "gemini",
+        Keymap {
+            rubout: Words::Vim,
+            kill_word_left: Words::Vim,
+            kill_word_right: Words::Vim,
+            word_left: Words::Segment,
+            word_right: Words::Segment,
+            ctrl_b_left: false,
+            ctrl_f_right: true,
+            ctrl_d_delete: true,
+        },
+    ),
+];
+
+/// The keymap of a program by name (`DEFAULT_KEYMAP` for one not listed).
+pub fn keymap_for(app: &str) -> Keymap {
+    KEYMAPS.iter().find(|(n, _)| *n == app).map_or(DEFAULT_KEYMAP, |(_, k)| *k)
+}
+
+/// The program an agent's title names (`""` when none is known).
+fn app_in_title(title: &str) -> &'static str {
+    let t = title.to_lowercase();
+    if t.contains("claude") {
+        "claude"
+    } else if t.contains("gemini") {
+        "gemini"
+    } else if t.contains("codex") {
+        "codex"
+    } else {
+        ""
+    }
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+
+/// readline's unix-word-rubout: back over whitespace, then over the rest.
+fn space_left(t: &[char], mut p: usize) -> usize {
+    while p > 0 && is_space(t[p - 1]) {
+        p -= 1;
+    }
+    while p > 0 && !is_space(t[p - 1]) {
+        p -= 1;
+    }
+    p
+}
+
+fn space_right(t: &[char], mut p: usize) -> usize {
+    while p < t.len() && is_space(t[p]) {
+        p += 1;
+    }
+    while p < t.len() && !is_space(t[p]) {
+        p += 1;
+    }
+    p
+}
+
+fn vim_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Gemini CLI's `findPrevWordStartInLine`.
+fn vim_left(t: &[char], p: usize) -> Option<usize> {
+    if t.iter().any(|c| !c.is_ascii()) {
+        return None;
+    }
+    let mut i = p;
+    while i > 0 && t[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i > 0 && vim_word(t[i - 1]) {
+        while i > 0 && vim_word(t[i - 1]) {
+            i -= 1;
+        }
+    } else {
+        while i > 0 && !vim_word(t[i - 1]) && !t[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+    }
+    Some(i)
+}
+
+/// Gemini CLI's `findNextWordStartInLine` (the line's end when there is none).
+fn vim_right(t: &[char], p: usize) -> Option<usize> {
+    if t.iter().any(|c| !c.is_ascii()) {
+        return None;
+    }
+    let mut i = p;
+    if i < t.len() && vim_word(t[i]) {
+        while i < t.len() && vim_word(t[i]) {
+            i += 1;
+        }
+    } else if i < t.len() && !t[i].is_ascii_whitespace() {
+        while i < t.len() && !vim_word(t[i]) && !t[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    while i < t.len() && t[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// The letters-and-digits runs of a line, when they are what `Intl.Segmenter` calls words.
+fn segments(t: &[char]) -> Option<Vec<(usize, usize)>> {
+    if t.iter().any(|&c| !c.is_ascii() || c == '_') {
+        return None;
+    }
+    let mid = (1..t.len().saturating_sub(1))
+        .any(|i| matches!(t[i], '.' | '\'' | ':' | ',' | ';') && t[i - 1].is_ascii_alphanumeric() && t[i + 1].is_ascii_alphanumeric());
+    if mid {
+        return None;
+    }
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        if t[i].is_ascii_alphanumeric() {
+            let s = i;
+            while i < t.len() && t[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            runs.push((s, i));
+        } else {
+            i += 1;
+        }
+    }
+    Some(runs)
+}
+
+/// Where a word key moving or deleting left lands, by `w`'s rule (`None`: not predicted).
+fn words_left(w: Words, t: &[char], p: usize) -> Option<usize> {
+    match w {
+        Words::Space => Some(space_left(t, p)),
+        Words::Alnum => Some(word_left(t, p)),
+        Words::Vim => vim_left(t, p),
+        Words::Segment => Some(segments(t)?.iter().rev().find(|r| r.0 < p).map_or(0, |r| r.0)),
+        Words::Agree => {
+            let a = space_left(t, p);
+            (a == word_left(t, p)).then_some(a)
+        }
+        Words::Off => None,
+    }
+}
+
+/// Where a word key moving or deleting right lands, by `w`'s rule (`None`: not predicted).
+fn words_right(w: Words, t: &[char], p: usize) -> Option<usize> {
+    match w {
+        Words::Space => Some(space_right(t, p)),
+        Words::Alnum => Some(word_right(t, p)),
+        Words::Vim => vim_right(t, p),
+        Words::Segment => Some(segments(t)?.iter().find(|r| r.1 > p).map_or(t.len(), |r| r.1)),
+        Words::Agree => {
+            let a = space_right(t, p);
+            (a == word_right(t, p)).then_some(a)
+        }
+        Words::Off => None,
+    }
+}
+
+/// The name of an editing key (`None` for a character), for the typing trace.
+pub(super) fn op_name(op: Op) -> Option<&'static str> {
+    Some(match op {
+        Op::Char(_) => return None,
+        Op::Backspace => "backspace",
+        Op::Delete => "delete",
+        Op::WordRubout => "word_rubout",
+        Op::KillToStart => "kill_to_start",
+        Op::KillToEnd => "kill_to_end",
+        Op::Transpose => "transpose",
+        Op::Left => "left",
+        Op::Right => "right",
+        Op::Home => "home",
+        Op::End => "end",
+        Op::WordLeft => "word_left",
+        Op::WordRight => "word_right",
+        Op::KillWordRight => "kill_word_right",
+        Op::KillWordLeft => "kill_word_left",
+        Op::Enter | Op::HistoryPrev | Op::HistoryNext | Op::Complete => return None,
+    })
+}
+
 /// What a key does to an agent's input line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AgentKey {
@@ -121,7 +387,12 @@ fn csi_key(params: &[u8], fin: u8) -> AgentKey {
     let m = mods.saturating_sub(1) & !(64 | 128);
     if fin != b'u' {
         if m != 0 {
-            return AgentKey::Other;
+            // Ctrl+Left/Right and Alt+Left/Right: a word.
+            return match (m, fin) {
+                (2 | 4, b'D') => AgentKey::Edit(Op::WordLeft),
+                (2 | 4, b'C') => AgentKey::Edit(Op::WordRight),
+                _ => AgentKey::Other,
+            };
         }
         return match (fields.first().copied().unwrap_or(""), fin) {
             (_, b'D') => AgentKey::Edit(Op::Left),
@@ -153,7 +424,33 @@ fn csi_key(params: &[u8], fin: u8) -> AgentKey {
         (4, 'h') => AgentKey::Edit(Op::Backspace),
         (4, 'b') => AgentKey::Edit(Op::Left),
         (4, 'f') => AgentKey::Edit(Op::Right),
+        (2, 'b') => AgentKey::Edit(Op::WordLeft),
+        (2, 'f') => AgentKey::Edit(Op::WordRight),
+        (2, 'd') => AgentKey::Edit(Op::KillWordRight),
+        (2, '\u{7f}' | '\u{8}') => AgentKey::Edit(Op::KillWordLeft),
         _ => AgentKey::Other,
+    }
+}
+
+/// Ctrl+B, Ctrl+F or Ctrl+D, as a legacy control byte or a Kitty key: the keys whose meaning
+/// differs between programs.
+fn ctrl_chord(bytes: &[u8]) -> Option<char> {
+    match bytes {
+        [0x02] | b"\x1b[98;5u" => Some('b'),
+        [0x06] | b"\x1b[102;5u" => Some('f'),
+        [0x04] | b"\x1b[100;5u" => Some('d'),
+        _ => None,
+    }
+}
+
+/// The key typed, as the input line of a program with keymap `km` sees it.
+pub(super) fn agent_key_in(bytes: &[u8], km: &Keymap) -> AgentKey {
+    match ctrl_chord(bytes) {
+        Some('b') if !km.ctrl_b_left => AgentKey::Other,
+        Some('f') if !km.ctrl_f_right => AgentKey::Other,
+        Some('d') if km.ctrl_d_delete => AgentKey::Edit(Op::Delete),
+        Some('d') => AgentKey::Other,
+        _ => agent_key(bytes),
     }
 }
 
@@ -170,6 +467,10 @@ pub(super) fn agent_key(bytes: &[u8]) -> AgentKey {
         [0x06] | b"\x1bOC" => Op::Right,
         b"\x1bOH" => Op::Home,
         b"\x1bOF" => Op::End,
+        b"\x1bb" => Op::WordLeft,
+        b"\x1bf" => Op::WordRight,
+        b"\x1bd" => Op::KillWordRight,
+        b"\x1b\x7f" | b"\x1b\x08" => Op::KillWordLeft,
         [0x1b, b'[', rest @ ..] if !rest.is_empty() => {
             let (params, fin) = rest.split_at(rest.len() - 1);
             let fin = fin[0];
@@ -312,6 +613,10 @@ pub(super) struct Snap {
     pub row: Vec<char>,
     /// Up to two rows above the caret's row, as text.
     pub above: Vec<String>,
+    /// Up to [`MAX_WRAP`] rows above the caret's row (nearest first) and below it, every cell:
+    /// where a wrapped input line goes on.
+    pub up: Vec<Vec<char>>,
+    pub down: Vec<Vec<char>>,
     /// The text right of the caret is faint (a placeholder).
     pub tail_faint: bool,
     /// The frame's cells at the caret row and the cursor, to tell whether the program
@@ -330,8 +635,11 @@ impl Snap {
         if r >= ctx.rows || col >= ctx.cols {
             return None;
         }
-        let row: Vec<char> = (0..ctx.cols).map(|c| cell_at(c, r).unwrap_or(UNREADABLE)).collect();
+        let read = |rr: u16| -> Vec<char> { (0..ctx.cols).map(|c| cell_at(c, rr).unwrap_or(UNREADABLE)).collect() };
+        let row = read(r);
         let above = (1..=2u16).filter_map(|d| r.checked_sub(d)).map(|rr| (0..ctx.cols).map(|c| cell_at(c, rr).unwrap_or(' ')).collect::<String>()).collect();
+        let up = (1..=MAX_WRAP).filter_map(|d| r.checked_sub(d)).map(read).collect();
+        let down = (1..=MAX_WRAP).map(|d| r + d).take_while(|&rr| rr < ctx.rows).map(read).collect();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&row, &mut h);
         Some(Snap {
@@ -342,9 +650,20 @@ impl Snap {
             tuiish: ctx.alt_screen || ctx.mouse_tracking || ctx.kitty_keyboard_flags != 0 || !ctx.cursor_visible || ctx.caret.is_some(),
             row,
             above,
+            up,
+            down,
             tail_faint: ctx.tail_faint,
             key: (col, r, std::hash::Hasher::finish(&h)),
         })
+    }
+
+    /// A row relative to the caret's (`0`: the caret's, negative: above).
+    fn rel(&self, d: i32) -> Option<&[char]> {
+        match d {
+            0 => Some(&self.row),
+            d if d < 0 => self.up.get((-d - 1) as usize).map(|r| &r[..]),
+            d => self.down.get((d - 1) as usize).map(|r| &r[..]),
+        }
     }
 
     /// Any of the caret's row (left of the caret) or the two rows above reads like a secret prompt.
@@ -365,11 +684,15 @@ pub(super) enum Verdict {
     Confirm(usize),
     /// It shows the line as it was, or part of a predicted one: the program is behind.
     Behind,
-    /// Something else: drop the run. `masked`: a mask was drawn where a key was predicted.
-    Contradict { masked: bool },
+    /// The input shows other text. `masked`: a mask was drawn where a key was predicted (the
+    /// run goes at once); otherwise the client's line is kept until the settle window.
+    Differs { masked: bool },
+    /// The input line is not there any more (its prompt's row changed, a resize, the
+    /// alternate screen left): the run goes at once.
+    Gone,
 }
 
-/// A run of keys typed into an agent's input, drawn at once.
+/// A run of keys typed into an agent's input, executed in the client and drawn at once.
 #[derive(Debug)]
 pub(super) struct Fast {
     pub row: u16,
@@ -378,31 +701,61 @@ pub(super) struct Fast {
     pub rows: u16,
     /// The row left of `start` when the run began.
     pub prefix: Vec<char>,
-    /// The text may reach up to (not including) this column.
+    /// Each row the line wraps onto, left of `start` (blanks or a box border).
+    pub cont: Vec<Vec<char>>,
+    /// The text may reach up to (not including) this column (one row), or fills the rows
+    /// `start..start + width` (a wrapped line, `cont` not empty).
     pub limit: u16,
+    pub width: u16,
     /// The row from `start` as it was when the run began (a placeholder, or blanks), trimmed:
     /// a frame still showing it is behind, and the overlay blanks it.
     pub initial: Vec<char>,
     pub alt: bool,
-    /// The run began at an empty input (its start is the line's): Home and Ctrl+U are known.
+    /// The run's start is the line's (an empty input, or a line learned from its prompt
+    /// mark): Home and Ctrl+U are known.
     pub whole: bool,
+    /// Faint text right of the caret when the run began (a placeholder or a suggestion):
+    /// keys that act right of the line's end are the program's (they may accept it).
+    pub ghost: bool,
+    pub keymap: Keymap,
     pub ops: VecDeque<Pending>,
     /// `lines[k]`: the line after the first `k` keys.
     pub lines: Vec<Line>,
     pub matched: usize,
     /// When the program last confirmed a key of this run (or the run began).
     pub progress: Option<Instant>,
+    /// When the last key of the run was typed.
+    pub last_key: Instant,
+    /// A frame showed other text in the input since the last confirmation: the client's
+    /// line is kept, and corrected if the settle window passes without the program showing it.
+    pub stale: bool,
+    /// The longest text the program drew in the line's cells during the run: the overlay
+    /// blanks it all while the client's line is drawn.
+    pub seen: usize,
 }
 
 fn trimmed(t: &[char]) -> &[char] {
     &t[..t.iter().rposition(|&c| c != ' ').map_or(0, |i| i + 1)]
 }
 
+/// A box border a program draws around its input.
+fn is_border(c: char) -> bool {
+    matches!(c, '│' | '┃' | '║')
+}
+
+/// Where the input starts on a row that holds a prompt mark: the first cell that is no
+/// blank or border must be a mark (`❯`, `›`, `>`, `»`) followed by a blank.
+fn mark_end(row: &[char]) -> Option<usize> {
+    let i = row.iter().position(|&c| c != ' ' && !is_border(c))?;
+    (matches!(row[i], '❯' | '›' | '>' | '»') && row.get(i + 1) == Some(&' ')).then_some(i + 2)
+}
+
 impl Fast {
     /// A run at the snapshot's caret, or `None` when the caret's row does not allow one.
     /// `fresh`: the last key before this one emptied the input (any text right of the
-    /// caret is a placeholder).
-    pub fn start(snap: &Snap, fresh: bool) -> Option<Fast> {
+    /// caret is a placeholder). The run's text starts at the caret (the line left of it is
+    /// not known): see [`Fast::learn`] for a run over the whole line.
+    pub fn start(snap: &Snap, fresh: bool, keymap: Keymap, now: Instant) -> Option<Fast> {
         let (col, row) = snap.caret;
         if col >= snap.cols {
             return None;
@@ -428,42 +781,255 @@ impl Fast {
             cols: snap.cols,
             rows: snap.rows,
             prefix: snap.row[..col as usize].to_vec(),
+            cont: Vec::new(),
             limit,
+            width: limit - col,
+            ghost: !initial.is_empty(),
             initial,
             alt: snap.alt,
             // An empty input: emptied by the last key, or a placeholder right after the program's prompt mark.
             whole: fresh || (trimmed(&snap.row[..col as usize]).last().is_some_and(|c| matches!(c, '>' | '›' | '❯' | '$' | ':' | '»'))),
+            keymap,
             ops: VecDeque::new(),
             lines: vec![Line { text: Vec::new(), point: 0 }],
             matched: 0,
             progress: None,
+            last_key: now,
+            stale: false,
+            seen: 0,
         })
+    }
+
+    /// A run over the program's whole input line as the snapshot shows it: the text after the
+    /// prompt mark on the caret's row (or on a row above that the caret's row continues), and
+    /// the caret's place in it. `None` when the line cannot be read for sure:
+    ///
+    /// - no prompt mark, or an unreadable cell in the input;
+    /// - text right of a caret at the input's start that is not known to be a placeholder
+    ///   (it may be one: Backspace, Delete there would edit text that is not there);
+    /// - a run of three blanks or more inside the text (a hint drawn on the same row);
+    /// - a row below the line that looks like its continuation without the line filling its
+    ///   row to the edge (the program wraps at words, or somewhere this model does not know);
+    /// - a mask right before the caret.
+    ///
+    /// The line wraps onto the next row only when it fills its row to the box's edge (or the
+    /// last column) and the next row has blanks or the same border left of the input.
+    pub fn learn(snap: &Snap, fresh: bool, keymap: Keymap, now: Instant) -> Option<Fast> {
+        let (ccol, crow) = snap.caret;
+        let cols = snap.cols as usize;
+        let mut d0 = 0i32;
+        let s = loop {
+            if let Some(s) = mark_end(snap.rel(d0)?) {
+                break s;
+            }
+            d0 -= 1;
+            if -d0 > MAX_WRAP as i32 {
+                return None;
+            }
+        };
+        let first = snap.rel(d0)?;
+        if first.len() != cols || s >= cols {
+            return None;
+        }
+        let edge = first[s..].iter().position(|&c| is_border(c)).map_or(cols, |i| s + i);
+        if edge < s + 2 {
+            return None;
+        }
+        let cont = |row: &[char]| row.len() == cols && row[..s].iter().all(|&c| c == ' ' || is_border(c)) && (edge == cols || row[edge] == first[edge]);
+        let has_text = |row: &[char]| row[s..edge].iter().any(|&c| c != ' ');
+        let filled = |row: &[char]| row[edge - 1] != ' ';
+        let mut dn = d0;
+        while filled(snap.rel(dn)?) {
+            match snap.rel(dn + 1) {
+                Some(next) if cont(next) && (dn < 0 || has_text(next)) => dn += 1,
+                _ => break,
+            }
+        }
+        if dn < 0 {
+            // The caret's row is not part of the line.
+            return None;
+        }
+        if snap.rel(dn + 1).is_some_and(|next| cont(next) && has_text(next)) {
+            return None;
+        }
+        let n = (dn - d0 + 1) as usize;
+        let limit = if n == 1 { edge.min(cols - 1) } else { edge };
+        let width = limit - s;
+        let k = (-d0) as usize;
+        if (ccol as usize) < s || ccol as usize >= limit {
+            return None;
+        }
+        let point = k * width + ccol as usize - s;
+        let mut raw = Vec::with_capacity(n * width);
+        for d in d0..=dn {
+            raw.extend_from_slice(&snap.rel(d)?[s..limit]);
+        }
+        if raw.contains(&UNREADABLE) || (point > 0 && mask(raw[point - 1])) {
+            return None;
+        }
+        let initial = trimmed(&raw).to_vec();
+        let placeholder = n == 1 && (snap.tail_faint || (fresh && point == 0));
+        let len = if placeholder {
+            point
+        } else {
+            if snap.tail_faint || (point == 0 && !initial.is_empty()) {
+                return None;
+            }
+            initial.len().max(point)
+        };
+        let text = raw[..len].to_vec();
+        let inner = trimmed(&text);
+        if inner.windows(4).any(|w| w[..3] == [' ', ' ', ' '] && w[3] != ' ') {
+            return None;
+        }
+        let row = (crow as i32 + d0) as u16;
+        let mut run = Fast {
+            row,
+            start: s as u16,
+            cols: snap.cols,
+            rows: snap.rows,
+            prefix: first[..s].to_vec(),
+            cont: (d0 + 1..=dn).map(|d| snap.rel(d).map(|r| r[..s].to_vec())).collect::<Option<_>>()?,
+            limit: limit as u16,
+            width: width as u16,
+            initial,
+            alt: snap.alt,
+            whole: true,
+            ghost: placeholder && snap.tail_faint,
+            keymap,
+            ops: VecDeque::new(),
+            lines: vec![Line { text, point }],
+            matched: 0,
+            progress: None,
+            last_key: now,
+            stale: false,
+            seen: 0,
+        };
+        if !run.fits(len) {
+            return None;
+        }
+        if placeholder {
+            // What the row shows is a placeholder, not the line.
+            run.initial = trimmed(&raw).to_vec();
+        }
+        Some(run)
+    }
+
+    /// Rows the line takes (`1` unless it wraps).
+    fn nrows(&self) -> usize {
+        self.cont.len() + 1
+    }
+
+    /// A line of `len` characters, with the caret after it, takes exactly the run's rows.
+    fn fits(&self, len: usize) -> bool {
+        let (n, w) = (self.nrows(), self.width as usize);
+        if n == 1 { (self.start as usize) + len < self.limit as usize } else { (n - 1) * w < len && len < n * w }
+    }
+
+    /// The cell of the line's `i`-th character.
+    fn pos(&self, i: usize) -> (u16, u16) {
+        if self.cont.is_empty() {
+            (self.start + i as u16, self.row)
+        } else {
+            let w = self.width as usize;
+            (self.start + (i % w) as u16, self.row + (i / w) as u16)
+        }
+    }
+
+    /// The line's cells.
+    fn cells(&self) -> usize {
+        self.nrows() * self.width as usize
     }
 
     pub fn last(&self) -> &Line {
         self.lines.last().expect("base line")
     }
 
-    /// The line after `op`, if the model knows it.
+    /// The line after `op`, executed by the program's rules, if the model knows it.
     pub fn apply(&self, op: Op) -> Option<Line> {
         let line = self.last();
+        let (t, p) = (&line.text, line.point);
         if !self.whole && matches!(op, Op::Home | Op::KillToStart) {
             return None;
         }
-        let next = line.apply(op, EchoMode::Application)?;
-        if self.start as usize + next.text.len() >= self.limit as usize || self.ops.len() >= MAX_OPS {
+        if self.ghost && p == t.len() && matches!(op, Op::Right | Op::End | Op::Delete | Op::KillToEnd | Op::WordRight | Op::KillWordRight) {
+            // At the end of a line followed by a suggestion, these may take the suggestion.
+            return None;
+        }
+        let km = &self.keymap;
+        let next = match op {
+            Op::WordRubout | Op::KillWordLeft | Op::WordLeft => {
+                let w = match op {
+                    Op::WordRubout => km.rubout,
+                    Op::KillWordLeft => km.kill_word_left,
+                    _ => km.word_left,
+                };
+                let q = words_left(w, t, p)?;
+                if q >= p || (!self.whole && q == 0) {
+                    return None;
+                }
+                let mut next = line.clone();
+                if op != Op::WordLeft {
+                    next.text.drain(q..p);
+                }
+                next.point = q;
+                next
+            }
+            Op::WordRight | Op::KillWordRight => {
+                let w = if op == Op::WordRight { km.word_right } else { km.kill_word_right };
+                let q = words_right(w, t, p)?;
+                if q <= p {
+                    return None;
+                }
+                let mut next = line.clone();
+                if op == Op::WordRight {
+                    next.point = q;
+                } else {
+                    next.text.drain(p..q);
+                }
+                next
+            }
+            _ => line.apply(op, EchoMode::Application)?,
+        };
+        if !self.fits(next.text.len()) || self.ops.len() >= MAX_OPS {
             return None;
         }
         Some(next)
     }
 
+    /// `op` leaves the whole line as it is (a move or a delete past one of its ends): the
+    /// program does nothing either. Not at the end of a line followed by a suggestion (the
+    /// program may take it), nor at the start of a run that is not the line's start.
+    pub fn noop(&self, op: Op) -> bool {
+        let line = self.last();
+        let (start, end) = (line.point == 0, line.point == line.text.len());
+        let left = matches!(op, Op::Backspace | Op::Left | Op::Home | Op::WordLeft | Op::WordRubout | Op::KillWordLeft | Op::KillToStart);
+        let right = matches!(op, Op::Delete | Op::Right | Op::End | Op::WordRight | Op::KillWordRight | Op::KillToEnd);
+        (self.whole && start && left) || (end && !self.ghost && right)
+    }
+
+    /// The line's cells on the screen from `row`, trimmed (`None`: a cell that cannot be read).
     fn reads_at(&self, row: u16, cell_at: &impl Fn(u16, u16) -> Option<char>) -> Option<Vec<char>> {
-        let live: Option<Vec<char>> = (self.start..self.limit).map(|c| cell_at(c, row)).collect();
-        live.map(|l| trimmed(&l).to_vec())
+        let mut live = Vec::with_capacity(self.cells());
+        if self.cont.is_empty() {
+            for c in self.start..self.limit {
+                live.push(cell_at(c, row)?);
+            }
+        } else {
+            for r in 0..self.nrows() as u16 {
+                for c in self.start..self.start + self.width {
+                    live.push(cell_at(c, row + r)?);
+                }
+            }
+        }
+        Some(trimmed(&live).to_vec())
     }
 
     fn prefix_at(&self, row: u16, cell_at: &impl Fn(u16, u16) -> Option<char>) -> bool {
-        (0..self.start).all(|c| cell_at(c, row).unwrap_or(UNREADABLE) == self.prefix[c as usize])
+        let same = |r: u16, prefix: &[char]| (0..self.start).all(|c| cell_at(c, r).unwrap_or(UNREADABLE) == prefix[c as usize]);
+        row as usize + self.nrows() <= self.rows as usize
+            && same(row, &self.prefix)
+            && self.cont.iter().enumerate().all(|(i, p)| same(row + 1 + i as u16, p))
     }
 
     /// The row left of the run is blank, or part of its prefix: a program that clears the row
@@ -471,62 +1037,78 @@ impl Fast {
     fn prefix_partial(&self, row: u16, cell_at: &impl Fn(u16, u16) -> Option<char>) -> bool {
         let live: Vec<char> = (0..self.start).map(|c| cell_at(c, row).unwrap_or(UNREADABLE)).collect();
         let live = trimmed(&live);
-        self.prefix.starts_with(live) && trimmed(&self.reads_at(row, cell_at).unwrap_or_default()).is_empty()
+        let rest: Vec<char> = (self.start..self.limit.min(self.start + self.width)).map(|c| cell_at(c, row).unwrap_or(UNREADABLE)).collect();
+        self.prefix.starts_with(live) && trimmed(&rest).is_empty()
     }
 
-    fn judge_live(&self, live: &[char], placeholder: bool, caret: Option<u16>) -> Verdict {
-        // States that look alike (a trailing space, a key and its erase): the caret tells them apart.
+    fn judge_live(&self, live: &[char], placeholder: bool, caret: Option<usize>) -> Verdict {
+        // States that look alike (a trailing space, a key and its erase, a caret move): the caret tells them apart.
         let same: Vec<usize> = (self.matched..self.lines.len()).filter(|&k| trimmed(&self.lines[k].text) == live).collect();
-        let at = |k: &usize| caret == Some(self.start + self.lines[*k].point as u16);
+        let at = |k: &usize| caret == Some(self.lines[*k].point);
         if let Some(&k) = same.iter().find(|k| at(k)).or(same.first()) {
+            return if k == self.matched { Verdict::Behind } else { Verdict::Confirm(k) };
+        }
+        if placeholder && let Some(k) = (self.matched..self.lines.len()).rev().find(|&k| self.lines[k].text.is_empty()) {
+            // The program's placeholder over an empty input: the latest empty state.
             return if k == self.matched { Verdict::Behind } else { Verdict::Confirm(k) };
         }
         if (self.matched == 0 && (live == &self.initial[..] || placeholder)) || self.lines.iter().any(|l| l.text.starts_with(live)) {
             return Verdict::Behind;
         }
         let masked = live.iter().enumerate().any(|(i, &c)| mask(c) && self.lines.iter().any(|l| l.text.get(i).is_some_and(|&p| p != c)));
-        Verdict::Contradict { masked }
+        Verdict::Differs { masked }
     }
 
-    /// Reads a finished frame. A run whose row no longer starts with its prefix follows the
-    /// caret to its new row when that row does.
+    /// Reads a finished frame. A one-row run whose row no longer starts with its prefix follows
+    /// the caret to its new row when that row does.
     pub fn judge(&mut self, ctx: &PredictContext, cell_at: &impl Fn(u16, u16) -> Option<char>) -> Verdict {
         if ctx.cols != self.cols || ctx.rows != self.rows || ctx.alt_screen != self.alt {
-            return Verdict::Contradict { masked: false };
+            return Verdict::Gone;
         }
         let mut row = self.row;
+        let caret = ctx.caret.unwrap_or(ctx.cursor);
         if !self.prefix_at(row, cell_at) {
-            let caret_row = ctx.caret.unwrap_or(ctx.cursor).1;
-            if caret_row != row && caret_row < ctx.rows && self.prefix_at(caret_row, cell_at) {
-                row = caret_row;
+            if self.cont.is_empty() && caret.1 != row && caret.1 < ctx.rows && self.prefix_at(caret.1, cell_at) {
+                row = caret.1;
             } else if self.prefix_partial(row, cell_at) {
                 return Verdict::Behind;
             } else {
-                return Verdict::Contradict { masked: false };
+                return Verdict::Gone;
             }
         }
-        let Some(live) = self.reads_at(row, cell_at) else { return Verdict::Contradict { masked: false } };
+        let Some(live) = self.reads_at(row, cell_at) else { return Verdict::Gone };
+        self.seen = self.seen.max(live.len());
         // A placeholder still drawn (faint, right of a caret at the run's start): the program has not
         // taken the first key yet, whatever its placeholder says now.
-        let placeholder = ctx.tail_faint && ctx.caret.unwrap_or(ctx.cursor) == (self.start, row);
-        let caret = ctx.caret.unwrap_or(ctx.cursor);
-        let verdict = self.judge_live(&live, placeholder, (caret.1 == row).then_some(caret.0));
-        if !matches!(verdict, Verdict::Contradict { .. }) {
+        let placeholder = ctx.tail_faint && caret == (self.start, row);
+        let w = self.width as usize;
+        let idx = if self.cont.is_empty() {
+            (caret.1 == row && caret.0 >= self.start).then(|| (caret.0 - self.start) as usize)
+        } else {
+            (caret.1 >= row && ((caret.1 - row) as usize) < self.nrows() && caret.0 >= self.start && caret.0 < self.start + self.width)
+                .then(|| (caret.1 - row) as usize * w + (caret.0 - self.start) as usize)
+        };
+        let verdict = self.judge_live(&live, placeholder, idx);
+        if !matches!(verdict, Verdict::Differs { .. } | Verdict::Gone) {
             self.row = row;
         }
         verdict
     }
 
     /// The overlay: the whole predicted line from the run's start, blanks over what the row
-    /// showed beyond it (a placeholder, keys erased), the caret after the line's point.
+    /// showed beyond it (a placeholder, keys erased, a tail moved left), the caret at the
+    /// line's point.
     pub fn overlay(&self) -> Overlay {
         let full = &self.last().text;
-        let reach = full.len().max(self.initial.len()).max(self.lines.iter().map(|l| l.text.len()).max().unwrap_or(0));
-        let cells = (0..=reach)
-            .map(|i| PredictedCell { col: self.start + i as u16, row: self.row, ch: full.get(i).copied().unwrap_or(' ') })
+        let reach = full.len().max(self.initial.len()).max(self.seen).max(self.lines.iter().map(|l| l.text.len()).max().unwrap_or(0));
+        let cells = (0..=reach.min(self.cells().saturating_sub(1)))
+            .map(|i| {
+                let (col, row) = self.pos(i);
+                PredictedCell { col, row, ch: full.get(i).copied().unwrap_or(' ') }
+            })
             .filter(|c| c.col < self.limit)
             .collect();
-        Overlay { cells, cursor: (self.start + self.last().point as u16, self.row), scroll: false, caret: true, instant: true }
+        Overlay { cells, cursor: self.pos(self.last().point), scroll: false, caret: true, instant: true }
     }
 }
 
@@ -641,7 +1223,52 @@ impl Predictor {
         });
         if named {
             self.agent_seen = true;
+            let app = app_in_title(title);
+            if !app.is_empty() {
+                self.app = app;
+            }
         }
+    }
+
+    /// The program in front, by the name it gave (`claude`, `gemini`, `codex`; `""`: not known).
+    pub fn app(&self) -> &'static str {
+        self.app
+    }
+
+    /// Editing rules to use whatever the program (`None`: the program's own, [`KEYMAPS`]).
+    pub fn set_keymap(&mut self, keymap: Option<Keymap>) {
+        self.keymap_override = keymap;
+    }
+
+    /// The editing rules in use.
+    pub fn keymap(&self) -> Keymap {
+        self.keymap_override.unwrap_or_else(|| keymap_for(self.app))
+    }
+
+    /// The settle window: how long after the last key (and the program's last confirmation)
+    /// a line the program does not show is corrected (clamped to 300 ms .. 10 s).
+    pub fn set_settle(&mut self, settle: Duration) {
+        self.settle = settle.clamp(AGENT_SETTLE_MIN, AGENT_SETTLE_MAX);
+    }
+
+    pub fn settle(&self) -> Duration {
+        self.settle
+    }
+
+    /// The editing key of the last key typed (`backspace`, `word_rubout`, `home`, ...), whether
+    /// or not it was executed in the client; `None` for a character or any other key.
+    pub fn last_edit(&self) -> Option<&'static str> {
+        self.last_edit
+    }
+
+    /// Editing keys executed in the client (drawn at once) since the predictor was made.
+    pub fn local_edit_count(&self) -> u64 {
+        self.local_edits
+    }
+
+    /// Lines corrected to the program's after the settle window since the predictor was made.
+    pub fn correction_count(&self) -> u64 {
+        self.corrections
     }
 
     /// An agent is in front: the app said so, or the program reported an agent status (OSC
@@ -725,7 +1352,8 @@ impl Predictor {
         // Retire the conservative models: their rules do not apply while this one runs.
         self.run = None;
         self.tui = None;
-        let op = match agent_key(bytes) {
+        let keymap = self.keymap();
+        let op = match agent_key_in(bytes, &keymap) {
             AgentKey::Ignore => {
                 self.decision = "ignored: a key release";
                 return;
@@ -737,17 +1365,12 @@ impl Predictor {
                 return;
             }
         };
+        self.last_edit = op_name(op);
         if ctx.at_ground && !ctx.held {
             // The screen is a finished frame: read it fresh.
             self.snap = Snap::take(ctx, cell_at);
         }
         if self.fast.is_none() {
-            let Op::Char(c) = op else {
-                // Editing keys only edit a run's own text; the program's answer is awaited.
-                self.decision = "not drawn: an editing key outside a run";
-                self.end_fast(seq, now, bytes);
-                return;
-            };
             let gate_open = match self.gate {
                 None => true,
                 Some(g) => {
@@ -764,8 +1387,6 @@ impl Predictor {
             };
             let why = if !gate_open {
                 Some("not drawn: waiting for the program to answer an earlier key")
-            } else if matches!(c, '?' | '!') {
-                Some("not drawn: ? or ! as a first key")
             } else if snap.secret() {
                 Some("not drawn: a secret prompt")
             } else if self.masked_row == Some(snap.caret.1) {
@@ -777,19 +1398,39 @@ impl Predictor {
                 self.decision = why;
                 return self.miss(seq, now);
             }
-            let Some(run) = Fast::start(snap, fresh) else {
-                self.decision = "not drawn: text right of the caret, a mask or no room";
+            // The whole input line, read from the frame; for a character, else a run from the caret.
+            let run = Fast::learn(snap, fresh, keymap, now).or_else(|| if matches!(op, Op::Char(_)) { Fast::start(snap, fresh, keymap, now) } else { None });
+            let Some(run) = run else {
+                self.decision = if matches!(op, Op::Char(_)) {
+                    "not drawn: text right of the caret, a mask or no room"
+                } else {
+                    "not drawn: the input line could not be read for sure"
+                };
                 return self.miss(seq, now);
             };
+            if matches!(op, Op::Char('?' | '!')) && run.last().text.is_empty() {
+                self.decision = "not drawn: ? or ! as a first key";
+                return self.miss(seq, now);
+            }
             self.gate = None;
             self.fast = Some(run);
         }
         let f = self.fast.as_mut().expect("run");
+        if f.noop(op) {
+            // Backspace at the line's start, End at its end, ...: the program does nothing either.
+            self.decision = "drawn at once: the key changes nothing here";
+            f.last_key = now;
+            return;
+        }
         let Some(next) = f.apply(op) else {
             self.decision = "not drawn: an edit the model cannot follow here";
             self.end_fast(seq, now, bytes);
             return;
         };
+        f.last_key = now;
+        if !matches!(op, Op::Char(_)) {
+            self.local_edits += 1;
+        }
         f.ops.push_back(Pending { seq, op, sent_at: now, acked_at: None });
         f.lines.push(next);
         self.decision = "drawn at once";
@@ -833,6 +1474,7 @@ impl Predictor {
         if self.snap.as_ref().is_some_and(|s| s.alt) && !ctx.alt_screen {
             // The program left the alternate screen: it may be gone.
             self.agent_seen = false;
+            self.app = "";
         }
         self.snap = Snap::take(ctx, cell_at);
         let Some(f) = self.fast.as_mut() else { return false };
@@ -848,6 +1490,7 @@ impl Predictor {
                 }
                 f.matched = k;
                 f.progress = Some(now);
+                f.stale = false;
                 if k == f.ops.len() {
                     // Everything predicted is on screen: that is the run's line now.
                     let line = f.lines[k].clone();
@@ -859,7 +1502,14 @@ impl Predictor {
                 }
                 true
             }
-            Verdict::Contradict { masked } => {
+            Verdict::Differs { masked: false } if showing => {
+                // The program drew its input otherwise in between (late, in pieces, a state of
+                // its own): the client's line stays drawn; the settle window decides.
+                f.stale = true;
+                false
+            }
+            verdict @ (Verdict::Differs { .. } | Verdict::Gone) => {
+                let masked = verdict == Verdict::Differs { masked: true };
                 if showing {
                     // Only keys still drawn early are taken back; a run already confirmed just ends.
                     self.last_drop = if masked { "the program masked a key" } else { "the program drew something else" };
@@ -887,22 +1537,42 @@ impl Predictor {
                 _ => self.agent_seen = true,
             }
         }
+        // An OSC 7501 report's `app=` names the program (its keymap).
+        if let Some(at) = bytes.windows(STATUS_REPORT.len()).position(|w| w == STATUS_REPORT) {
+            let rest = &bytes[at + STATUS_REPORT.len()..];
+            let end = rest.iter().position(|&b| b == 0x07 || b == 0x1b).unwrap_or(rest.len());
+            if let Some(app) = std::str::from_utf8(&rest[..end]).ok().and_then(|s| s.split([';', ':']).find_map(|f| f.strip_prefix("app="))) {
+                let app = app_in_title(app);
+                if !app.is_empty() {
+                    self.app = app;
+                }
+            }
+        }
     }
 
     pub(super) fn fast_expire(&mut self, now: Instant) -> bool {
         if self.fast_deadline().is_some_and(|d| now >= d) {
-            self.last_drop = "unconfirmed for 1.5 s";
+            // The settle window passed and the program does not show the client's line: back to
+            // the program's (a correction).
+            let stale = self.fast.as_ref().is_some_and(|f| f.stale);
+            self.last_drop = if stale {
+                "corrected after the settle window: the program drew something else"
+            } else {
+                "corrected after the settle window: the program drew none of it"
+            };
             self.drops += 1;
+            self.corrections += 1;
             return self.drop_fast();
         }
         false
     }
 
     pub(super) fn fast_deadline(&self) -> Option<Instant> {
-        // A slow program that keeps taking keys keeps its run: the time counts from its last progress.
+        // Typing keeps the client's line, and so does a slow program that keeps taking keys: the
+        // window counts from the last key or the program's last progress, whichever is later.
         let f = self.fast.as_ref()?;
-        let oldest = f.ops.get(f.matched)?.sent_at;
-        Some(f.progress.map_or(oldest, |p| p.max(oldest)) + AGENT_UNECHOED)
+        f.ops.get(f.matched)?;
+        Some(f.progress.map_or(f.last_key, |p| p.max(f.last_key)) + self.settle)
     }
 }
 
@@ -1013,6 +1683,7 @@ mod tests {
         Agy,
     }
 
+    #[derive(Clone)]
     struct Agent {
         kind: Kind,
         row: u16,
@@ -1074,28 +1745,25 @@ mod tests {
                 ],
             }
         }
-        /// The program handles a key.
+        /// The program handles a key: as readline's emacs mode does (Ctrl+W to whitespace, the
+        /// Alt word keys by letters and digits).
         fn key(&mut self, k: &[u8]) {
-            match k {
-                [0x7f] if self.point > 0 => {
-                    self.point -= 1;
-                    self.text.remove(self.point);
-                }
-                b"\x1b[D" if self.point > 0 => self.point -= 1,
-                b"\x1b[C" if self.point < self.text.len() => self.point += 1,
-                [b'\r'] => {
-                    self.text.clear();
-                    self.point = 0;
-                }
-                _ => {
-                    if let Ok(s) = std::str::from_utf8(k)
-                        && let AgentKey::Edit(Op::Char(c)) = agent_key(s.as_bytes())
-                    {
-                        self.text.insert(self.point, c);
-                        self.point += 1;
-                    }
+            if k == b"\r" {
+                self.text.clear();
+                self.point = 0;
+                return;
+            }
+            if let AgentKey::Edit(op) = agent_key(k) {
+                let line = Line { text: self.text.clone(), point: self.point };
+                if let Some(next) = line.apply(op, EchoMode::Application) {
+                    self.text = next.text;
+                    self.point = next.point;
                 }
             }
+        }
+        /// The caret's cell for the program's state.
+        fn caret(&self) -> (u16, u16) {
+            ((self.prompt().chars().count() + self.point) as u16, self.row)
         }
     }
 
@@ -1170,17 +1838,343 @@ mod tests {
     }
 
     #[test]
-    fn a_contradicting_frame_drops_the_run_in_that_frame() {
+    fn a_differing_frame_keeps_the_line_until_the_settle_window_then_corrects_it() {
         let (mut rig, mut agent) = started(Kind::Claude, PredictionMode::Agents, true);
         rig.key(b"a");
         rig.key(b"b");
         assert!(rig.p.is_showing());
-        // The program draws something else (an autocomplete replaced the text).
+        // The program draws something else (an autocomplete replaced the text): the client's
+        // line stays drawn, no flicker, until the settle window passed with no key and no
+        // confirmation.
         agent.text = "abc-def".chars().collect();
         agent.point = 7;
         deliver(&mut rig, &agent);
-        assert!(!rig.p.is_showing(), "the contradicting frame ends the prediction");
-        assert_eq!(rig.shows(agent.row), "❯ abc-def");
+        assert!(rig.p.is_showing(), "kept over a differing frame");
+        assert_eq!(rig.shows(agent.row), "❯ ab");
+        let settle = rig.p.settle();
+        assert_eq!(settle, AGENT_SETTLE);
+        assert!(!rig.p.expire(rig.now + settle - Duration::from_millis(1)));
+        assert!(rig.p.expire(rig.now + settle), "corrected after the settle window");
+        assert!(!rig.p.is_showing());
+        assert_eq!(rig.shows(agent.row), "❯ abc-def", "the program's line");
+        assert_eq!(rig.p.correction_count(), 1);
+        assert!(rig.p.last_drop().starts_with("corrected after the settle window"), "{}", rig.p.last_drop());
+    }
+
+    /// A rig whose program shows `text` with its caret at `point`, nothing typed yet.
+    fn showing(kind: Kind, text: &str, point: usize) -> (Rig, Agent) {
+        let (mut rig, mut agent) = started(kind, PredictionMode::Agents, true);
+        agent.text = text.chars().collect();
+        agent.point = point;
+        deliver(&mut rig, &agent);
+        (rig, agent)
+    }
+
+    /// Types `key`: it must be drawn at once as the program will draw it, with the caret where the
+    /// program will put it; then the program draws it, which confirms it.
+    fn executes(rig: &mut Rig, agent: &mut Agent, key: &[u8], what: &str) {
+        let mut ahead = agent.clone();
+        ahead.key(key);
+        rig.key(key);
+        assert!(rig.p.is_showing(), "{what}: drawn at once ({})", rig.p.decision());
+        // An emptied input is drawn blank; the program draws its placeholder there.
+        let want = if ahead.kind == Kind::Codex && ahead.text.is_empty() { "›".to_string() } else { ahead.truth() };
+        assert_eq!(rig.shows(agent.row), want, "{what}");
+        assert_eq!(rig.p.overlay(&ctx(&rig.vt)).unwrap().cursor, ahead.caret(), "{what}: the caret");
+        assert!(rig.p.last_edit().is_some(), "{what}: an editing key");
+        rig.ack();
+        *agent = ahead;
+        deliver(rig, agent);
+        assert!(!rig.p.is_showing(), "{what}: confirmed by the program's frame");
+        assert_eq!(rig.shows(agent.row), agent.truth(), "{what}");
+    }
+
+    #[test]
+    fn every_editing_key_is_executed_in_the_client_on_a_line_read_from_the_screen() {
+        let line = "fix the bug in parser now";
+        let keys: &[(&[u8], &str)] = &[
+            (b"\x7f", "Backspace at the end"),
+            (b"\x08", "Ctrl+H"),
+            (b"\x17", "Ctrl+W"),
+            (b"\x01", "Ctrl+A"),
+            (b"\x05", "Ctrl+E"),
+            (b"\x1b[H", "Home"),
+            (b"\x1b[F", "End"),
+            (b"\x1bOH", "Home (SS3)"),
+            (b"\x1b[D", "Left"),
+            (b"\x1b[C", "Right"),
+            (b"\x02", "Ctrl+B"),
+            (b"\x06", "Ctrl+F"),
+            (b"\x1bb", "Alt+B"),
+            (b"\x1bf", "Alt+F"),
+            (b"\x1b[1;5D", "Ctrl+Left"),
+            (b"\x1b[1;5C", "Ctrl+Right"),
+            (b"\x1b[1;3D", "Alt+Left"),
+            (b"\x1b\x7f", "Alt+Backspace"),
+            (b"\x1bd", "Alt+D"),
+            (b"\x1b[3~", "Delete"),
+            (b"\x15", "Ctrl+U"),
+            (b"\x0b", "Ctrl+K"),
+        ];
+        for kind in [Kind::Claude, Kind::Codex, Kind::Agy] {
+            for &(key, what) in keys {
+                // The caret at the end, and mid-line (in "parser").
+                for point in [line.chars().count(), 17] {
+                    let (mut rig, mut agent) = showing(kind, line, point);
+                    let ahead = {
+                        let mut a = agent.clone();
+                        a.key(key);
+                        a
+                    };
+                    if (ahead.text.clone(), ahead.point) == (agent.text.clone(), agent.point) {
+                        // The key does nothing here (End at the end, Delete past the line).
+                        rig.key(key);
+                        assert!(!rig.p.is_showing(), "kind {} {what} at {point}: nothing to draw", kind as u8);
+                        continue;
+                    }
+                    executes(&mut rig, &mut agent, key, &format!("kind {} {what} at {point}", kind as u8));
+                    assert_eq!(rig.p.local_edit_count(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backspace_mid_line_shifts_the_tail_and_a_burst_of_edits_shows_only_the_last_state() {
+        let (mut rig, mut agent) = showing(Kind::Claude, "hello world", 5);
+        // Mid-line Backspace: the tail moves left.
+        executes(&mut rig, &mut agent, b"\x7f", "Backspace mid-line");
+        assert_eq!(rig.shows(agent.row), "❯ hell world");
+        // A fast burst over a slow link: every key typed before the program has drawn any.
+        let burst: &[&[u8]] = &[b"\x17", b"o", b"k", b"\x01", b"\x1bf", b"\x0b", b"\x05", b"!", b"\x7f", b"\x1b[D", b"\x1b[D", b"\x1b[3~"];
+        let mut ahead = agent.clone();
+        for k in burst {
+            rig.key(k);
+            ahead.key(k);
+            assert_eq!(rig.shows(agent.row), ahead.truth(), "{k:?} drawn at once ({})", rig.p.decision());
+        }
+        rig.ack();
+        // The program takes them one at a time, late, each a frame: the screen shows the last
+        // state throughout, never an older one.
+        for k in burst {
+            agent.key(k);
+            deliver(&mut rig, &agent);
+            assert_eq!(rig.shows(agent.row), ahead.truth(), "after the program drew {k:?}");
+            assert_eq!(rig.p.overlay(&ctx(&rig.vt)).map_or(agent.caret(), |o| o.cursor), ahead.caret());
+        }
+        assert!(!rig.p.is_showing());
+        assert_eq!(rig.p.correction_count(), 0);
+    }
+
+    #[test]
+    fn a_redraw_mid_burst_does_not_flicker_and_a_real_mismatch_is_corrected_after_the_settle_window() {
+        let (mut rig, agent) = showing(Kind::Agy, "deploy the app", 14);
+        let mut ahead = agent.clone();
+        for k in [&b"\x17"[..], b"\x17", b"x"] {
+            rig.key(k);
+            ahead.key(k);
+        }
+        rig.ack();
+        let input = |s: String| s.chars().skip(4).collect::<String>().trim_end_matches('│').trim_end().to_string();
+        let want = input(ahead.truth());
+        // A spinner redraws the old state, in pieces (Agy clears the row first), then a state of the
+        // program's own in between: the client's line stays drawn through all of it.
+        for c in agent.paint() {
+            rig.out(&c);
+            assert_eq!(input(rig.shows(agent.row)), want, "old state, in pieces");
+        }
+        let mut other = agent.clone();
+        other.text = "deploy th".chars().collect();
+        other.point = 9;
+        for c in other.paint() {
+            rig.out(&c);
+            assert_eq!(input(rig.shows(agent.row)), want, "a state of the program's own");
+        }
+        // Typing keeps the window open: a key 1.5 s later, then the program catches up.
+        rig.now += Duration::from_millis(1500);
+        assert!(!rig.p.expire(rig.now));
+        rig.key(b"y");
+        ahead.key(b"y");
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + AGENT_SETTLE));
+        rig.ack();
+        deliver(&mut rig, &ahead);
+        assert!(!rig.p.is_showing(), "confirmed");
+        assert_eq!(rig.shows(agent.row), ahead.truth());
+        assert_eq!(rig.p.correction_count(), 0, "nothing was corrected");
+        // A real mismatch: the program's Ctrl+W took more than the client's. Kept until the window
+        // passed, then the program's line.
+        let mut agent = ahead;
+        rig.key(b"\x17");
+        agent.text = "dep".chars().collect();
+        agent.point = 3;
+        deliver(&mut rig, &agent);
+        assert_eq!(rig.shows(agent.row), format!("{:<79}│", "│ > deploy"));
+        rig.p.set_settle(Duration::from_millis(500));
+        assert!(rig.p.expire(rig.now + Duration::from_millis(500)));
+        assert_eq!(rig.shows(agent.row), agent.truth());
+        assert_eq!(rig.p.correction_count(), 1);
+        assert_eq!(rig.p.local_edit_count(), 3, "three Ctrl+W executed in the client");
+    }
+
+    #[test]
+    fn a_wrapped_line_is_edited_across_its_rows() {
+        // A program that wraps its input at the last column, the caret on the second row (Codex's
+        // visible cursor).
+        let (mut rig, _) = started(Kind::Codex, PredictionMode::Agents, true);
+        let first: String = (0..78).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let draw = |rig: &mut Rig, text: &str, point: usize| {
+            let chars: Vec<char> = text.chars().collect();
+            let (a, b): (String, String) = (chars[..chars.len().min(78)].iter().collect(), chars[chars.len().min(78)..].iter().collect());
+            let (col, row) = (2 + point % 78, 21 + point / 78);
+            rig.out(format!("\x1b[?2026h\x1b[21;1H\x1b[2K› {a}\x1b[22;1H\x1b[2K  {b}\x1b[{row};{}H\x1b[?2026l", col + 1).as_bytes());
+        };
+        let text = format!("{first}tail");
+        draw(&mut rig, &text, 82);
+        let mut ahead = Line { text: text.chars().collect(), point: 82 };
+        let expect = |rig: &Rig, line: &Line, what: &str| {
+            let t: String = line.text.iter().collect();
+            assert_eq!(rig.shows(20), format!("› {}", &t[..78]), "{what}: first row");
+            assert_eq!(rig.shows(21), format!("  {}", &t[78..]).trim_end(), "{what}: second row");
+            assert_eq!(rig.p.overlay(&ctx(&rig.vt)).unwrap().cursor, ((2 + line.point % 78) as u16, (20 + line.point / 78) as u16), "{what}: caret");
+        };
+        for (k, what) in [(&b"\x7f"[..], "Backspace on the second row"), (b"\x01", "Ctrl+A to the first row"), (b"\x1b[C", "Right"), (b"\x7f", "Backspace on the first row pulls the second row up"), (b"\x05", "Ctrl+E")] {
+            rig.key(k);
+            let AgentKey::Edit(op) = agent_key(k) else { unreachable!() };
+            ahead = ahead.apply(op, EchoMode::Application).unwrap();
+            assert!(rig.p.is_showing(), "{what}");
+            expect(&rig, &ahead, what);
+        }
+        // The program draws the same: confirmed.
+        rig.ack();
+        draw(&mut rig, &ahead.text.iter().collect::<String>(), ahead.point);
+        assert!(!rig.p.is_showing());
+        // A key that would take the line off its second row is the program's to draw.
+        rig.key(b"\x15");
+        assert!(!rig.p.is_showing(), "Ctrl+U would unwrap the line");
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_for_sure_is_not_edited_in_the_client() {
+        // A wide character in the input: its cells cannot be compared.
+        let (mut rig, _) = showing(Kind::Claude, "fix 界 now", 9);
+        rig.key(b"\x7f");
+        assert!(!rig.p.is_showing());
+        assert_eq!(rig.p.decision(), "not drawn: the input line could not be read for sure");
+        // Text right of a caret at the input's start: maybe a placeholder.
+        let (mut rig, _) = showing(Kind::Claude, "Try \"fix lint\"", 0);
+        rig.key(b"\x1b[3~");
+        assert!(!rig.p.is_showing());
+        // A hint drawn after a gap on the same row.
+        let (mut rig, agent) = showing(Kind::Claude, "fix it", 6);
+        rig.out(format!("\x1b[21;60H? for help\x1b[21;{}H", agent.caret().0 + 1).as_bytes());
+        rig.key(b"\x7f");
+        assert!(!rig.p.is_showing());
+        // The input wraps onto a row the model cannot place (wrapped at a word).
+        let (mut rig, agent) = showing(Kind::Claude, "fix it", 6);
+        rig.out(format!("\x1b[22;3Hmore words\x1b[21;{}H", agent.caret().0 + 1).as_bytes());
+        rig.key(b"\x7f");
+        assert!(!rig.p.is_showing());
+        // Word rules that disagree, in a program whose rules are not known.
+        let (mut rig, _) = showing(Kind::Claude, "cd foo.bar", 10);
+        rig.key(b"\x17");
+        assert!(!rig.p.is_showing(), "Ctrl+W: whitespace and letters-and-digits words differ");
+        assert_eq!(rig.p.decision(), "not drawn: an edit the model cannot follow here");
+    }
+
+    #[test]
+    fn editing_keys_are_never_executed_at_a_secret_prompt_or_where_prediction_is_off() {
+        let (mut rig, agent) = showing(Kind::Claude, "sk-abc", 6);
+        rig.out(format!("\x1b[20;1H\x1b[2KEnter your API key\x1b[21;{}H", agent.caret().0 + 1).as_bytes());
+        for k in [&b"\x7f"[..], b"\x17", b"\x01", b"\x1b[D"] {
+            rig.key(k);
+            assert!(!rig.p.is_showing(), "{k:?}");
+        }
+        assert!(rig.p.secret_here());
+        // The program asked for no prediction.
+        let (mut rig, _) = showing(Kind::Claude, "abc", 3);
+        rig.out(NO_PREDICT_ON);
+        rig.key(b"\x7f");
+        assert!(!rig.p.is_showing());
+        // Not an agent, conservative mode, or off: a full-screen program's editing keys are its own.
+        for (mode, hint) in [(PredictionMode::Agents, false), (PredictionMode::Conservative, true), (PredictionMode::Off, true)] {
+            let (mut rig, mut agent) = started(Kind::Claude, mode, hint);
+            rig.p.agent_seen = false;
+            agent.text = "abc".chars().collect();
+            agent.point = 3;
+            deliver(&mut rig, &agent);
+            rig.key(b"\x7f");
+            assert!(!rig.p.is_showing(), "{mode:?} {hint}");
+        }
+    }
+
+    #[test]
+    fn keymaps_are_per_program() {
+        let mut p = Predictor::new();
+        p.attach(true);
+        assert_eq!(p.keymap(), DEFAULT_KEYMAP);
+        p.set_title("Gemini CLI");
+        assert_eq!(p.app(), "gemini");
+        assert_eq!(p.keymap(), keymap_for("gemini"));
+        let mut q = Predictor::new();
+        q.attach(true);
+        q.scan_signals(b"\x1b]7501;state=idle:app=codex\x1b\\");
+        assert_eq!(q.app(), "codex");
+        q.set_keymap(Some(Keymap { rubout: Words::Space, ..DEFAULT_KEYMAP }));
+        assert_eq!(q.keymap().rubout, Words::Space);
+        // The word rules.
+        let t: Vec<char> = "git commit -m foo.bar,".chars().collect();
+        let p = t.len();
+        assert_eq!(words_left(Words::Space, &t, p), Some(14));
+        assert_eq!(words_left(Words::Alnum, &t, p), Some(18));
+        assert_eq!(words_left(Words::Vim, &t, p), Some(21), "the punctuation run");
+        assert_eq!(words_left(Words::Agree, &t, p), None);
+        assert_eq!(words_left(Words::Segment, &t, p), None, "foo.bar is one segment");
+        assert_eq!(words_left(Words::Off, &t, p), None);
+        assert_eq!(words_right(Words::Vim, &t, 4), Some(11), "past commit and its blank");
+        assert_eq!(words_right(Words::Alnum, &t, 4), Some(10));
+        assert_eq!(words_right(Words::Space, &t, 4), Some(10));
+        let t: Vec<char> = "say hi now".chars().collect();
+        assert_eq!(words_left(Words::Segment, &t, 6), Some(4));
+        assert_eq!(words_right(Words::Segment, &t, 6), Some(10));
+        assert_eq!(words_left(Words::Agree, &t, 10), Some(7));
+        let wide: Vec<char> = "é foo".chars().collect();
+        assert_eq!(words_left(Words::Vim, &wide, 5), None, "script boundaries are not modelled");
+    }
+
+    #[test]
+    fn gemini_uses_its_own_word_rules_and_ctrl_b_is_not_a_move_there() {
+        let (mut rig, mut agent) = showing(Kind::Agy, "open src/main.rs", 16);
+        rig.p.set_title("Gemini CLI");
+        // Ctrl+W deletes "rs" (a vim word), not "src/main.rs".
+        rig.key(b"\x17");
+        assert!(rig.p.is_showing());
+        assert_eq!(rig.shows(agent.row), format!("{:<79}│", "│ > open src/main."));
+        agent.text = "open src/main.".chars().collect();
+        agent.point = 14;
+        rig.ack();
+        deliver(&mut rig, &agent);
+        assert!(!rig.p.is_showing());
+        rig.key(b"\x02");
+        assert!(!rig.p.is_showing(), "Ctrl+B is a command in Gemini CLI");
+        assert_eq!(rig.p.last_edit(), None);
+    }
+
+    #[test]
+    fn kitty_and_legacy_encodings_of_the_editing_keys_and_their_keymap_gates() {
+        let km = DEFAULT_KEYMAP;
+        assert_eq!(agent_key_in(b"\x04", &km), AgentKey::Other, "Ctrl+D may exit: not by default");
+        assert_eq!(agent_key_in(b"\x1b[100;5u", &keymap_for("gemini")), AgentKey::Edit(Op::Delete));
+        assert_eq!(agent_key_in(b"\x02", &keymap_for("gemini")), AgentKey::Other);
+        assert_eq!(agent_key_in(b"\x1b[98;5u", &km), AgentKey::Edit(Op::Left));
+        assert_eq!(agent_key_in(b"\x1b[119;5u", &km), AgentKey::Edit(Op::WordRubout));
+        assert_eq!(agent_key_in(b"\x1b[97;5u", &km), AgentKey::Edit(Op::Home));
+        assert_eq!(agent_key_in(b"\x1b[1;5C", &km), AgentKey::Edit(Op::WordRight));
+        assert_eq!(agent_key_in(b"\x1b[3;5~", &km), AgentKey::Other, "Ctrl+Delete differs between programs");
+        // Kitty Backspace mid-line in Codex.
+        let (mut rig, mut agent) = showing(Kind::Codex, "abcd", 2);
+        executes(&mut rig, &mut agent, b"\x1b[127u", "Kitty Backspace");
+        assert_eq!(rig.shows(20), "› acd");
+        executes(&mut rig, &mut agent, b"\x1b[102;3u", "Kitty Alt+F");
     }
 
     #[test]
@@ -1301,7 +2295,12 @@ mod tests {
         assert_eq!(agent_key(b"\x1b[13u"), AgentKey::Other);
         assert_eq!(agent_key(b"\x1b[27u"), AgentKey::Other);
         assert_eq!(agent_key(b"\x1b[3~"), AgentKey::Edit(Op::Delete));
-        assert_eq!(agent_key(b"\x1b[1;5D"), AgentKey::Other);
+        assert_eq!(agent_key(b"\x1b[1;5D"), AgentKey::Edit(Op::WordLeft), "Ctrl+Left");
+        assert_eq!(agent_key(b"\x1b[1;3C"), AgentKey::Edit(Op::WordRight), "Alt+Right");
+        assert_eq!(agent_key(b"\x1b[98;3u"), AgentKey::Edit(Op::WordLeft), "Alt+B");
+        assert_eq!(agent_key(b"\x1b[127;3u"), AgentKey::Edit(Op::KillWordLeft), "Alt+Backspace");
+        assert_eq!(agent_key(b"\x1b[100;3u"), AgentKey::Edit(Op::KillWordRight), "Alt+D");
+        assert_eq!(agent_key(b"\x1b[1;2D"), AgentKey::Other, "Shift+Left selects");
         let (mut rig, _) = started(Kind::Codex, PredictionMode::Agents, false);
         rig.key(b"\x1b[104u");
         rig.key(b"\x1b[104;1:3u");
@@ -1347,9 +2346,9 @@ mod tests {
         rig.seq += 1;
         rig.p.on_passive_input(rig.seq, b"\x1b[<35;10;5M");
         assert!(rig.p.is_showing(), "a mouse move types nothing");
-        assert_eq!(rig.p.next_deadline(), Some(rig.now + AGENT_UNECHOED));
-        assert!(!rig.p.expire(rig.now + AGENT_UNECHOED - Duration::from_millis(1)));
-        assert!(rig.p.expire(rig.now + AGENT_UNECHOED));
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + AGENT_SETTLE));
+        assert!(!rig.p.expire(rig.now + AGENT_SETTLE - Duration::from_millis(1)));
+        assert!(rig.p.expire(rig.now + AGENT_SETTLE));
         assert!(!rig.p.is_showing());
     }
 

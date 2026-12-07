@@ -204,6 +204,8 @@ struct Behaviour {
     /// `echo_prediction` and `prediction_mode` (docs/instant-typing.md).
     echo_prediction: bool,
     prediction_mode: regina_terminal::PredictionMode,
+    /// `prediction_settle_ms`: the settle window of an agent's input executed in the client.
+    prediction_settle: std::time::Duration,
     /// `typing_trace` (`off`, `on`, `marker`), its label and whether it keeps text (docs/typing-trace.md).
     trace: (String, String, bool),
 }
@@ -217,6 +219,7 @@ impl Default for Behaviour {
             selection: None,
             echo_prediction: true,
             prediction_mode: regina_terminal::PredictionMode::default(),
+            prediction_settle: regina_terminal::Settings::default().prediction_settle,
             trace: ("off".into(), String::new(), false),
         }
     }
@@ -248,6 +251,8 @@ fn refresh_behaviour(r: &mut Registry) {
             prediction_mode: regina_app::settings_file::prediction_mode(&dir)
                 .and_then(|m| regina_terminal::PredictionMode::parse(&m))
                 .unwrap_or_default(),
+            prediction_settle: regina_app::settings_file::prediction_settle_ms(&dir)
+                .map_or(regina_terminal::Settings::default().prediction_settle, std::time::Duration::from_millis),
             trace: regina_app::settings_file::typing_trace(&dir),
         }
     } else {
@@ -280,6 +285,7 @@ fn apply_behaviour(r: &mut Registry) {
     settings.theme.minimum_contrast = r.behaviour.contrast;
     settings.echo_prediction = r.behaviour.echo_prediction;
     settings.prediction_mode = r.behaviour.prediction_mode;
+    settings.prediction_settle = r.behaviour.prediction_settle;
     if let Some(selection) = r.behaviour.selection {
         settings.theme.selection = selection;
     }

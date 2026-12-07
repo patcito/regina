@@ -43,14 +43,18 @@ Only the newest 40 trace files are kept: older ones are deleted when a trace sta
 
 One JSON object per line with `id`, `t_ms` (monotonic, from the start), `wall_ms` and `ev`:
 `start`, `mode` (prediction mode, agent recognised, title), `key` (`class`, `len`, `seq`,
-`predicted`, `why`, `secret`), `ack` (`seq`, `echo`, `icanon`), `output` (`len`, `hash`,
+`predicted`, `why`, `secret`, and `edit` for an editing key: `backspace`, `word_rubout`, `home`,
+...), `ack` (`seq`, `echo`, `icanon`), `output` (`len`, `hash`,
 `sync`, `cursor_hide`, `cursor_show`, `clear`, `showing`), `drop` (`why`), `agent`,
 `marker`, `focus`, `resize`, `stop`. The format is described in
 `mobile/crates/regina-terminal/src/trace.rs`.
 
 The report gives keystroke to visible (0 for a key drawn at once, else the program's first
 output after the key's ACK), keystroke to ACK, the program's answer after the ACK, the
-drops and the longest wait. Example (from the test with an 80 ms round trip):
+drops and the longest wait. When editing keys were typed it also counts them, in all and
+per key, as executed in the client at once / typed (`editing keys: 4 (3 executed in the
+client at once)`, `backspace 2/2, word_rubout 1/2`), and the drops that corrected the
+client's line after the settle window (docs/instant-typing.md). Example (from the test with an 80 ms round trip):
 
 ```
 keys: 2 (2 drawn at once)
@@ -60,6 +64,7 @@ keystroke to ACK             p50     80 ms   p95     80 ms   max     80 ms
 program answer after ACK     p50     15 ms   p95     15 ms   max     15 ms
 
 predictions dropped: 0 (0 because the program drew something else)
+corrected after the settle window: 0
 longest wait for a key: 0 ms
 ```
 
