@@ -390,6 +390,10 @@ async fn m7a_viewer_size_policy_through_the_relay() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     desk.send(d, DATA, b"stty size\r");
     desk.data_until(d, b"48 190", T).await.expect("a viewer that only looks leaves the size");
+    // The desktop leaves the front (while it is in front it keeps the size,
+    // however much the phone is used).
+    desk.send(d, VIEW, &[1]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
     phone.send(ph, VIEW, &[2]);
     tokio::time::sleep(Duration::from_millis(700)).await;
     phone.send(ph, VIEW, &[0]);

@@ -104,6 +104,14 @@ pub struct TermState {
     /// W7a: the size-policy viewer whose display facts answer queries now
     /// (connection, channel), so they are applied once per owner change.
     pub display_owner: Option<(u64, u32)>,
+    /// W7a: the viewer the size was last given to. While it stays in front it
+    /// keeps the size, whoever else is used meanwhile ([`Term::owner`]).
+    pub size_holder: Option<Weak<Viewer>>,
+    /// W7a: when the holder last left the front (or got the size without
+    /// being in front): only a viewer used after it ([`VIEW_SETTLE`] before
+    /// it at most: a click in another window comes just before this one's
+    /// blur) takes the size from a holder that is still on screen.
+    pub holder_left: Option<Instant>,
     /// The size a terminal had before any viewer.
     pub base_size: (u16, u16),
     /// When the process behind the saved resume record was first seen gone,
@@ -155,6 +163,8 @@ impl Term {
                 ever_viewed: false,
                 settle_due: None,
                 display_owner: None,
+                size_holder: None,
+                holder_left: None,
                 base_size: size,
                 resume_gone: None,
                 resume_looked: None,
@@ -524,7 +534,13 @@ impl Term {
             return;
         }
         let mut st = self.lock();
+        let was = v.view_state();
         v.set_view_state(state);
+        if was == frame::VIEW_FOCUSED && state != frame::VIEW_FOCUSED && self.is_holder(&st, v) {
+            // The screen that has the size left the front: from now on another
+            // one used takes it ([`Term::owner`]).
+            st.holder_left = Some(Instant::now());
+        }
         if state == frame::VIEW_FOCUSED {
             let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
             v.set_active(next);
@@ -564,11 +580,17 @@ impl Term {
     }
 
     /// W7a: a size-policy viewer was used (typed, or attached focused): it is
-    /// the newest, and the size follows whoever owns it now.
+    /// the newest, and the size follows whoever owns it now. While a VIEW
+    /// change settles, the settle decides instead: a key on the phone while
+    /// the desktop's window blurs and refocuses for a moment (a notification
+    /// taking the focus) must not hand the phone a size the desktop, back in
+    /// front within the settle, would then never get back.
     fn engage(&self, st: &mut TermState, v: &Arc<Viewer>) {
         let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
         v.set_active(next);
-        self.settle_size(st);
+        if st.settle_due.is_none() {
+            self.settle_size(st);
+        }
     }
 
     /// FACTS from a viewer: used only from the size owner.
@@ -594,18 +616,72 @@ impl Term {
 
     // -------------------------------------------------------------- size
 
-    /// The viewer the size follows (W7, W7a): the most recently used one in
-    /// the highest tier ([`Viewer::size_tier`]): one in use now (a focused
+    /// The viewer the size follows (W7, W7a).
+    ///
+    /// A size-policy viewer that has the size keeps it while it is in front
+    /// (focused), however much another one is used: two screens in front at
+    /// once both type into the terminal, and the other one draws the grid
+    /// fitted to its own canvas instead of reflowing the program to its
+    /// ratio. Once the holder is only on screen (its window lost the focus,
+    /// the screen locked) the size goes to a viewer in front used after that;
+    /// until one is, it stays. A hidden or detached holder keeps nothing.
+    ///
+    /// Without a holder in front: the most recently used viewer in the
+    /// highest tier ([`Viewer::size_tier`]): one in use now (a focused
     /// size-policy viewer, or a legacy viewer once active) before one that is
     /// only on screen. Hidden viewers, observers and viewers never used own
     /// nothing. With only legacy viewers this is the last-active rule of W7.
     pub fn owner(&self, st: &TermState) -> Option<Arc<Viewer>> {
-        st.viewers
-            .iter()
-            .map(|v| (v.size_tier(), v))
-            .filter(|(tier, _)| *tier > 0)
-            .max_by_key(|(tier, v)| (*tier, v.active()))
-            .map(|(_, v)| v.clone())
+        let best = || {
+            st.viewers
+                .iter()
+                .map(|v| (v.size_tier(), v))
+                .filter(|(tier, _)| *tier > 0)
+                .max_by_key(|(tier, v)| (*tier, v.active()))
+                .map(|(_, v)| v.clone())
+        };
+        let Some(h) = self.holder(st).filter(|h| h.size_policy) else { return best() };
+        match h.size_tier() {
+            2 => Some(h),
+            1 => {
+                let since = st.holder_left.map(|t| t.checked_sub(VIEW_SETTLE).unwrap_or(t));
+                let used_since = |v: &Arc<Viewer>| match (v.used_at(), since) {
+                    (Some(u), Some(s)) => u >= s,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                let used_since = st
+                    .viewers
+                    .iter()
+                    .filter(|v| !Arc::ptr_eq(v, &h) && v.size_tier() == 2 && used_since(v))
+                    .max_by_key(|v| v.active())
+                    .cloned();
+                Some(used_since.unwrap_or(h))
+            }
+            _ => best(),
+        }
+    }
+
+    /// The viewer the size was last given to, while it is still attached.
+    fn holder(&self, st: &TermState) -> Option<Arc<Viewer>> {
+        let h = st.size_holder.as_ref()?.upgrade()?;
+        st.viewers.iter().any(|v| Arc::ptr_eq(v, &h)).then_some(h)
+    }
+
+    fn is_holder(&self, st: &TermState, v: &Arc<Viewer>) -> bool {
+        self.holder(st).is_some_and(|h| Arc::ptr_eq(&h, v))
+    }
+
+    /// Records who has the size now. One given it while not in front (the
+    /// one in front went away) keeps it only until another one is used.
+    fn set_holder(&self, st: &mut TermState, v: &Arc<Viewer>) {
+        if self.is_holder(st, v) {
+            return;
+        }
+        st.size_holder = Some(Arc::downgrade(v));
+        if v.size_tier() < 2 {
+            st.holder_left = Some(Instant::now());
+        }
     }
 
     /// Makes `v` the last active viewer and applies its size.
@@ -621,6 +697,7 @@ impl Term {
             st.display_owner = Some((v.conn_id, v.channel));
             self.apply_display(st, v);
         }
+        self.set_holder(st, v);
         let (cols, rows) = v.size();
         self.resize_to(st, cols, rows);
     }
@@ -634,6 +711,7 @@ impl Term {
                 st.display_owner = key;
                 self.apply_display(st, &o);
             }
+            self.set_holder(st, &o);
             let (c, r) = o.size();
             self.resize_to(st, c, r);
         } else if !st.viewers.iter().any(|v| !v.observe) && st.ever_viewed {

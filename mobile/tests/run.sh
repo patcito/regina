@@ -374,7 +374,7 @@ if group client; then
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
   expect "regina-client vs regina-core: an attach never waits behind slow requests, the latest attach of a terminal wins" 0 "test result: ok. 2 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test lanes
-  expect "regina-client vs regina-core: the phone never narrows the desktop, takes the size only in front (COMPAT W7a)" 0 "test result: ok. 1 passed" -- \
+  expect "regina-client vs regina-core: the phone never narrows the desktop, two screens used in turn keep one size (COMPAT W7a)" 0 "test result: ok. 2 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test viewer_size
   expect "regina-client over a REAL scratch sshd and the real ssh: shell on the core behind it (scratch keys, never the user's)" 0 "test result: ok. 1 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test ssh_real

@@ -42,6 +42,10 @@ struct Instance {
 /// desktop-wide grid on a phone that is not in use is a thumbnail, still legible
 /// enough to follow what runs.
 const MIN_FIT_FONT: f32 = 3.0;
+/// How much larger than its font a fitted grid may be drawn: a phone's grid
+/// on a desktop window fills it one way instead of sitting in a corner, but
+/// is never blown up to poster size.
+const MAX_FIT_GROWTH: f32 = 2.0;
 /// A press posts "focused" again at most this often (it is use, W7a).
 const ENGAGE_EVERY_MS: f64 = 1000.0;
 
@@ -249,10 +253,12 @@ impl Terminal {
     }
 
     /// COMPAT W7a: a grid the core sized for another viewer (the frame says
-    /// [`FITTED`](regina_frame::frame::modes::FITTED)) is drawn whole, scaled
-    /// down to this canvas (never above its font size), instead of the canvas
-    /// telling the terminal a size to reflow to. The grid keeps its own
-    /// columns and rows; touches map into it.
+    /// [`FITTED`](regina_frame::frame::modes::FITTED)) is drawn whole in this
+    /// canvas, instead of the canvas telling the terminal a size to reflow to:
+    /// scaled with its cells' own proportions (down to [`MIN_FIT_FONT`], up to
+    /// [`MAX_FIT_GROWTH`] times the font) until it fills the canvas one way,
+    /// and centred the other way. The canvas keeps its own size and ratio,
+    /// the grid keeps its columns and rows; touches map into it.
     fn fit(&mut self, w: u32, h: u32, natural: Layout) {
         let f = &self.frame;
         let grid = (f.cols, f.rows);
@@ -267,9 +273,9 @@ impl Terminal {
         let avail_w = (w as f32 / s - 2.0 * padding).max(1.0);
         let avail_h = (h as f32 / s - 2.0 * padding_y).max(1.0);
         let (cw, ch) = (m.cell_w as f32 / s, m.cell_h as f32 / s);
-        let k = (avail_w / (grid.0 as f32 * cw)).min(avail_h / (grid.1 as f32 * ch)).min(1.0);
+        let k = (avail_w / (grid.0 as f32 * cw)).min(avail_h / (grid.1 as f32 * ch)).min(MAX_FIT_GROWTH);
         let floor = MIN_FIT_FONT.min(base);
-        let mut font = (base * k).max(floor);
+        let mut font = (base * k).min(regina_frame::metrics::MAX_FONT.max(base)).max(floor);
         r.glyphs.set_size(font * scale);
         // Cells are whole pixels: a size can round up past the area. Smaller
         // until the whole grid fits (or the floor is reached).
@@ -283,7 +289,13 @@ impl Terminal {
             r.glyphs.set_size(font * scale);
         }
         let m = r.glyphs.metrics();
-        self.layout = Some(Layout { cols: grid.0, rows: grid.1, cell_w: m.cell_w as f32 / s, cell_h: m.cell_h as f32 / s, origin: natural.origin });
+        let (cell_w, cell_h) = (m.cell_w as f32 / s, m.cell_h as f32 / s);
+        // Centred in the area the canvas's own grid would take (letterboxed),
+        // on whole pixels so the glyphs stay sharp.
+        let snap = |v: f32| (v * s).round() / s;
+        let x = natural.origin.0 + ((avail_w - grid.0 as f32 * cell_w) / 2.0).max(0.0);
+        let y = natural.origin.1 + ((avail_h - grid.1 as f32 * cell_h) / 2.0).max(0.0);
+        self.layout = Some(Layout { cols: grid.0, rows: grid.1, cell_w, cell_h, origin: (snap(x), snap(y)) });
     }
 
     /// How the canvas shows its terminal now (COMPAT W7a).
@@ -306,9 +318,16 @@ impl Terminal {
         }
     }
 
-    /// A press or a wheel in the canvas: the person uses this terminal here.
-    fn engage(&mut self, at: f64) {
-        self.window_focus = true;
+    /// A press (`press`) or a wheel in the canvas: the person uses this
+    /// terminal here. A press focuses its window on every desktop; a wheel
+    /// over a window that is not in front scrolls it without focusing it
+    /// (Linux, Windows), so it never says the window is in front: the screen
+    /// that has the size would keep it while that window stays unfocused
+    /// (W7a), and the phone could not take it.
+    fn engage(&mut self, at: f64, press: bool) {
+        if press {
+            self.window_focus = true;
+        }
         let again = at - self.engaged_at >= ENGAGE_EVERY_MS;
         if again {
             self.engaged_at = at;
@@ -671,7 +690,7 @@ impl Surface for Terminal {
                 // A desktop mouse: selects, clicks, reports to a program that asked for it.
                 self.now_ms = self.now_ms.max(*at_ms);
                 if *phase == PointerPhase::Down {
-                    self.engage(*at_ms);
+                    self.engage(*at_ms, true);
                 }
                 let held = (*shift_key as u16 * mods::SHIFT)
                     | (*ctrl_key as u16 * mods::CTRL)
@@ -682,12 +701,12 @@ impl Surface for Terminal {
             InputEvent::Pointer { id, phase, x, y, at_ms, .. } => {
                 self.now_ms = self.now_ms.max(*at_ms);
                 if *phase == PointerPhase::Down {
-                    self.engage(*at_ms);
+                    self.engage(*at_ms, true);
                 }
                 self.pointer(*id, *phase, *x, *y, *at_ms);
             }
             InputEvent::Wheel { dy, x, y, ctrl_key, at_ms, .. } => {
-                self.engage(*at_ms);
+                self.engage(*at_ms, false);
                 if *ctrl_key {
                     // A trackpad pinch (or Ctrl+wheel): the font.
                     self.post(Msg::Font(clamp_font(self.font * (1.0 - dy / 200.0))));
@@ -1731,12 +1750,13 @@ mod tests {
         assert!(t.messages().iter().any(|m| m.starts_with("size ")), "the old behaviour for an old core");
     }
 
-    /// The other way round: the phone's 55x22 grid on the desktop is drawn at
-    /// the desktop's own font, never blown up to the window, and the window's
-    /// own grid is still what the canvas tells the core (it is used when the
-    /// desktop is in use again).
+    /// The other way round: the phone's 55x22 grid on the desktop fills the
+    /// window one way (up to twice the font) and is centred the other way,
+    /// instead of a narrow column in a corner of an empty window; the
+    /// window's own grid is still what the canvas tells the core (it is used
+    /// when the desktop is in use again).
     #[test]
-    fn a_small_fitted_grid_keeps_the_font_size() {
+    fn a_small_fitted_grid_is_centred_and_grows_to_the_canvas() {
         let mut t = Terminal::default();
         t.set_scale(1.0);
         t.size(1600.0, 900.0);
@@ -1744,10 +1764,80 @@ mod tests {
         bind_frame(&mut t, &fitted(55, 22, 9));
         let l = t.layout.unwrap();
         assert_eq!((l.cols, l.rows), (55, 22));
-        assert_eq!(l.cell_w, natural.cell_w, "never above the font size");
-        assert_eq!(l.origin, natural.origin);
+        assert!(l.cell_w > natural.cell_w, "grown: {l:?} {natural:?}");
+        assert!(l.cell_w <= natural.cell_w * MAX_FIT_GROWTH + 1.0, "never past twice the font: {l:?}");
+        assert_letterboxed(&l, &natural, 1.0, (1600.0, 900.0), 4.0, 4.0);
         let published = t.published().unwrap();
         assert!(published.contains(&format!(r#""cols":{}"#, natural.cols)), "its own grid: {published}");
+    }
+
+    /// The grid fits the canvas inside its padding and is centred in it: the
+    /// space left over is the same on both sides, and one way it is no more
+    /// than the next whole-pixel cell size would take (or the growth limit
+    /// was reached).
+    fn assert_letterboxed(l: &Layout, natural: &Layout, scale: f32, (w, h): (f32, f32), pad: f32, pad_y: f32) {
+        let (gw, gh) = (l.cols as f32 * l.cell_w, l.rows as f32 * l.cell_h);
+        let (left, top) = (l.origin.0 - pad, l.origin.1 - pad_y);
+        let (right, bottom) = (w - pad - (l.origin.0 + gw), h - pad_y - (l.origin.1 + gh));
+        assert!(left >= -0.5 && right >= -0.5 && top >= -0.5 && bottom >= -0.5, "inside the canvas: {l:?} in {w}x{h}");
+        assert!((left - right).abs() <= 1.0, "centred across: {left} {right} ({l:?})");
+        assert!((top - bottom).abs() <= 1.0, "centred down: {top} {bottom} ({l:?})");
+        // Cells are whole pixels: the next size up adds a pixel to every cell.
+        let across = left + right <= l.cols as f32 / scale + l.cell_w + 1.0;
+        let down = top + bottom <= l.rows as f32 / scale + l.cell_h + 1.0;
+        let grown_out = l.cell_w >= natural.cell_w * MAX_FIT_GROWTH - 1.0;
+        assert!(across || down || grown_out, "fills the canvas one way: {left}+{right} {top}+{bottom} ({l:?})");
+    }
+
+    /// The 0.1.44 report, from the canvases' side: a desktop window and a
+    /// phone, two different ratios, on one terminal, used in turn. Whichever
+    /// grid the core has (the desktop's, then the phone's, then the
+    /// desktop's), each canvas draws it whole with its cells' own proportions,
+    /// centred in its own area, and never tells a size for it: its own grid
+    /// (what it reports, what the core gives it when it is the one in use)
+    /// never changes, so neither screen's ratio follows the other's.
+    #[test]
+    fn two_canvases_of_different_ratios_keep_their_own_while_the_grid_alternates() {
+        let mut desk = Terminal::default();
+        desk.set_scale(2.0);
+        desk.size(1600.0, 900.0);
+        let mut phone = Terminal::default();
+        phone.set_scale(3.0);
+        phone.size(390.0, 700.0);
+        let own = |t: &Terminal| (t.layout.unwrap().cols, t.layout.unwrap().rows);
+        let desk_own = own(&desk);
+        let phone_own = own(&phone);
+        assert!(desk_own.0 > phone_own.0 && phone_own.1 > phone_own.0 / 3, "two different ratios: {desk_own:?} {phone_own:?}");
+        let natural_desk = desk.layout.unwrap();
+        let natural_phone = phone.layout.unwrap();
+        let desk_ratio = natural_desk.cell_w / natural_desk.cell_h;
+        let phone_ratio = natural_phone.cell_w / natural_phone.cell_h;
+        let _ = (desk.messages(), phone.messages(), desk.published(), phone.published());
+        // One terminal: the same session throughout.
+        let session = 20;
+        for grid in [desk_own, phone_own, desk_own, phone_own, desk_own] {
+            for (t, own_grid, (w, h), ratio) in [
+                (&mut desk, desk_own, (1600.0, 900.0), desk_ratio),
+                (&mut phone, phone_own, (390.0, 700.0), phone_ratio),
+            ] {
+                bind_frame(t, &fitted(grid.0, grid.1, session));
+                let l = t.layout.unwrap();
+                assert_eq!((l.cols, l.rows), grid, "the core's grid, whole");
+                if grid != own_grid {
+                    assert_letterboxed(&l, if w > 1000.0 { &natural_desk } else { &natural_phone }, if w > 1000.0 { 2.0 } else { 3.0 }, (w, h), 4.0, 4.0);
+                    // Cells keep their proportions (a whole-pixel rounding apart).
+                    let drawn = l.cell_w / l.cell_h;
+                    assert!(((drawn - ratio) / ratio).abs() <= 0.08, "scaled, not stretched: {drawn} vs {ratio}");
+                } else {
+                    assert_eq!(l, if w > 1000.0 { natural_desk } else { natural_phone }, "its own grid at its own font");
+                }
+                let said: Vec<String> = t.messages().into_iter().filter(|m| m.starts_with("size ")).collect();
+                assert!(said.is_empty(), "a canvas never answers the other's grid with a size: {said:?}");
+                if let Some(p) = t.published() {
+                    assert!(p.contains(&format!(r#""cols":{},"rows":{}"#, own_grid.0, own_grid.1)), "its own grid stays: {p}");
+                }
+            }
+        }
     }
 
     /// COMPAT W7a: how the canvas shows the terminal, from Exact's lifecycle
@@ -1784,6 +1874,22 @@ mod tests {
         // Another terminal opened in this canvas: it hears how it is shown.
         bind_frame(&mut t, &fitted(80, 24, 4));
         assert_eq!(views(&mut t), vec!["view 2"]);
+        t.lifecycle(Lifecycle::Interrupted);
+        assert_eq!(views(&mut t), vec!["view 1"]);
+        // A wheel over the window behind (Linux, Windows scroll it without
+        // focusing it) is not the window in front: were it said, the screen
+        // would keep the size while it stays behind and the phone could
+        // never take it.
+        let wheel = |at_ms: f64| InputEvent::Wheel { dx: 0.0, dy: 40.0, x: 50.0, y: 50.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms };
+        t.input(&wheel(5000.0));
+        t.input(&wheel(9000.0));
+        assert!(views(&mut t).is_empty(), "a wheel behind says nothing");
+        assert_eq!(t.view_now(), view::VISIBLE);
+        t.lifecycle(Lifecycle::Resumed);
+        assert_eq!(views(&mut t), vec!["view 2"]);
+        // In front, a wheel is use like a press: "focused" again.
+        t.input(&wheel(20000.0));
+        assert_eq!(views(&mut t), vec!["view 2"], "a wheel in front is use");
     }
 
     /// An agent's TUI laid out for `cols` x `rows`, as it draws itself after
