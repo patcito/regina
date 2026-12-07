@@ -67,7 +67,7 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
-  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 51 passed" -- \
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 56 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
@@ -111,7 +111,7 @@ if group gpu; then
     # Selection is the canvas's own while it is placed: highlighted in the pointer's own event over a simulated
     # 150 ms round trip and a blocked line, wrapped rows, output scrolling, a program with the mouse, handles,
     # a double tap on a URL, a drag past the edge (docs/selection.md).
-    expect "regina-gpu: a selection follows the pointer in its own frame, whatever the line to the terminal does" 0 "test result: ok. 8 passed" -- \
+    expect "regina-gpu: a selection follows the pointer in its own frame, whatever the line to the terminal does" 0 "test result: ok. 9 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test --lib selection_tests'
   else
     echo "SKIP  gpu: run 'bun exact.mjs lock' in mobile/regina first"

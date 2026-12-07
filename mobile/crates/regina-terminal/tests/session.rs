@@ -1418,3 +1418,137 @@ fn a_canvas_message_selects_what_the_canvas_showed_and_is_acknowledged() {
     assert_eq!(s.selection_text().as_deref(), Some("row-8"));
     assert_eq!(s.frame().sel_ack, 9);
 }
+
+/// A session whose small scrollback is filled close to where its oldest rows are dropped.
+fn nearly_full(t0: Instant) -> S {
+    let settings = Settings { scrollback_bytes: 20_000, ..Settings::default() };
+    let mut s = TerminalSession::new(30, 4, RecordingLink::new(true), settings).unwrap();
+    let mut i = 0;
+    while s.frame().scroll.total < 2_700 {
+        data(&mut s, format!("filler {i} xxxxxxxxxxxxxxxxxxxx\r\n").as_bytes(), t0);
+        i += 1;
+    }
+    s
+}
+
+#[test]
+fn a_frame_kept_for_a_redraw_names_its_own_rows_while_old_rows_are_dropped_under_it() {
+    // A program holds its redraw open (an agent's spinner) while its output fills the scrollback: the
+    // frame the canvas draws is the one kept for the hold, and the selection's range and row ids must name
+    // that frame's rows, not the rows as they are after the drops.
+    let t0 = Instant::now();
+    let mut s = nearly_full(t0);
+    data(&mut s, b"target-word here\r\nnext\r\n", t0);
+    data(&mut s, b"\x1b[?2026hspin", t0);
+    let held = s.frame();
+    let row = (0..held.rows).find(|&r| held.row_text(r) == "target-word here").expect("the target is shown");
+    let top = held.scroll.offset as i64 + held.row_base;
+    // Output under the hold until rows are dropped off the top. The kept frame does not move, so a twin
+    // session fed the same output (with no hold) says how much that takes.
+    let mut twin = nearly_full(t0);
+    data(&mut twin, b"target-word here\r\nnext\r\n", t0);
+    let base = twin.frame().row_base;
+    let line = |i: usize| format!("out {i} xxxxxxxxxxxxxxxxxxxxxxxx\r\n");
+    let mut more = 0;
+    while twin.frame().row_base == base {
+        data(&mut twin, line(more).as_bytes(), t0);
+        more += 1;
+        assert!(more < 20_000, "no row was ever dropped");
+    }
+    for i in 0..more + 3 {
+        data(&mut s, line(i).as_bytes(), t0);
+    }
+    s.msg_from(&Msg::SelectStart { col: 2, row, unit: SelectUnit::Word }, Some((top, 1)), t0);
+    assert_eq!(s.selection_text().as_deref(), Some("target-word"));
+    let f = s.frame();
+    assert!(s.next_deadline().is_some(), "still held");
+    assert_eq!(f.row_text(row), "target-word here", "the kept frame");
+    assert_eq!(f.row_base, held.row_base, "the kept frame's rows keep their base");
+    assert_eq!(f.sel, Some(((held.scroll.offset + row as u64, 0), (held.scroll.offset + row as u64, 10))));
+    assert_eq!(f.marks.start, Some((0, row)));
+    let mut painted = f.clone();
+    painted.paint_selection(f.sel);
+    let shown: String = painted.row(row).iter().filter(|c| c.attrs.has(Attrs::SELECTED)).map(|c| c.text.as_str()).collect();
+    assert_eq!(shown, "target-word");
+}
+
+#[test]
+fn output_that_wipes_the_scrollback_ends_the_selection_and_retires_its_rows() {
+    for wipe in [&b"\x1bc"[..], b"\x1b[H\x1b[2J\x1b[3J"] {
+        let mut s = session(20, 4);
+        let t0 = Instant::now();
+        for i in 0..10 {
+            data(&mut s, format!("row-{i}\r\n").as_bytes(), t0);
+        }
+        let shown = s.frame();
+        let top = shown.scroll.offset as i64 + shown.row_base;
+        s.msg_from(&Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }, Some((top, 1)), t0);
+        assert_eq!(s.selection_text().as_deref(), Some("row-8"));
+        data(&mut s, wipe, t0);
+        data(&mut s, b"fresh\r\n", t0);
+        assert_eq!(s.selection_text(), None, "{wipe:?}: never another text");
+        assert_eq!(s.frame().sel, None);
+        // A press made on the view from before lands on nothing, not on what now has its numbers.
+        s.msg_from(&Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }, Some((top, 2)), t0);
+        assert_eq!(s.selection_text(), None, "{wipe:?}");
+        assert_eq!(s.frame().sel_ack, 2);
+    }
+}
+
+#[test]
+fn a_press_on_rows_dropped_before_it_arrived_selects_nothing() {
+    let t0 = Instant::now();
+    let mut s = nearly_full(t0);
+    let shown = s.frame();
+    // The canvas showed the oldest rows (scrolled to the very top).
+    let top = shown.row_base;
+    let mut more = 0;
+    while s.frame().row_base == shown.row_base {
+        data(&mut s, format!("out {more} xxxxxxxxxxxxxxxxxxxxxxxx\r\n").as_bytes(), t0);
+        more += 1;
+        assert!(more < 20_000, "no row was ever dropped");
+    }
+    s.msg_from(&Msg::SelectStart { col: 1, row: 0, unit: SelectUnit::Word }, Some((top, 1)), t0);
+    assert_eq!(s.selection_text(), None, "the pressed row is gone: no other row is taken");
+}
+
+#[test]
+fn a_reflow_retires_the_row_ids_drawn_before_it() {
+    let mut s = session(20, 4);
+    let t0 = Instant::now();
+    for i in 0..10 {
+        data(&mut s, format!("row-{i} with some words\r\n").as_bytes(), t0);
+    }
+    let shown = s.frame();
+    let top = shown.scroll.offset as i64 + shown.row_base;
+    s.resize(12, 4, (8, 16));
+    s.msg_from(&Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }, Some((top, 1)), t0);
+    assert_eq!(s.selection_text(), None, "the rows were laid out again: the old numbers name nothing");
+    // A message made on the new layout lands where it was made.
+    let f = s.frame();
+    assert!(f.row_base > shown.row_base);
+    let row = (0..f.rows).find(|&r| f.row_text(r).starts_with("row-9")).unwrap();
+    s.msg_from(&Msg::SelectStart { col: 1, row, unit: SelectUnit::Word }, Some((f.scroll.offset as i64 + f.row_base, 2)), t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-9"));
+}
+
+#[test]
+fn an_erased_screen_ends_a_selection_on_it_and_keeps_one_in_the_scrollback() {
+    let t0 = Instant::now();
+    let mut s = session(20, 4);
+    for i in 0..10 {
+        data(&mut s, format!("row-{i}\r\n").as_bytes(), t0);
+    }
+    // On the screen: erased with it.
+    s.msg(&Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }, t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-8"));
+    data(&mut s, b"\x1b[H\x1b[2J", t0);
+    assert_eq!(s.selection_text(), None);
+    // In the scrollback: the screen's erase leaves it on its text.
+    let f = s.frame();
+    let top = f.row_base;
+    s.msg_from(&Msg::SelectStart { col: 1, row: 0, unit: SelectUnit::Word }, Some((top, 1)), t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-0"));
+    data(&mut s, b"\x1b[H\x1b[2Jfresh\r\n", t0);
+    assert_eq!(s.selection_text().as_deref(), Some("row-0"));
+}

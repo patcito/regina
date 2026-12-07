@@ -376,7 +376,7 @@ fn a_drag_past_the_top_scrolls_the_scrollback_and_the_selection_takes_the_rows_i
     let scrolled: i32 = sent.iter().filter_map(|m| m.strip_prefix("scroll ")).map(|n| n.parse::<i32>().unwrap()).sum();
     assert!(scrolled <= -5, "{sent:?}");
     // The highlight's moving end is on the row brought in, by row id: in the frame drawn now it is above the view.
-    let top = (r.t.pending_top.unwrap() - r.t.frame.row_base) as u64;
+    let top = (r.t.pending_top.unwrap().0 - r.t.frame.row_base) as u64;
     assert_eq!(top as i64, before as i64 + scrolled as i64);
     assert!(r.t.drawn().marks.start.is_none(), "the start went up out of the frame still shown");
     r.to_session.extend(sent.into_iter().map(|m| (r.now, m)));
@@ -389,4 +389,34 @@ fn a_drag_past_the_top_scrolls_the_scrollback_and_the_selection_takes_the_rows_i
     assert_eq!(text.lines().last(), Some("old"), "{text:?}");
     assert_eq!(text.lines().count() as u64, before + 2 - top + 1, "{text:?}");
     assert_eq!(r.t.drawn().marks.start, Some((r.s.frame().sel.unwrap().0.1, 0)), "drawn from the top row of the view");
+}
+
+#[test]
+fn back_over_the_grid_after_an_edge_scroll_the_pointer_selects_the_text_drawn_under_it() {
+    let text: String = (0..60).map(|i| format!("old {i}\r\n")).collect();
+    let mut r = Rig::new(&text);
+    r.delay = Some(RTT_MS / 2.0);
+    r.mouse(PointerPhase::Down, r.xy(2, 2), 1, false);
+    r.now += 16.0;
+    let (x, _) = r.xy(2, 0);
+    r.mouse(PointerPhase::Move, (x, -10.0), 1, false);
+    for _ in 0..3 {
+        r.now += crate::EDGE_EVERY_MS;
+        r.t.edge_scroll(r.now);
+    }
+    assert!(r.t.pending_top.is_some(), "scrolled ahead of the frames");
+    // Back over the grid before any frame came back: the end goes on the row drawn under the pointer,
+    // not on the one the scrolls will bring there.
+    r.now += 16.0;
+    r.mouse(PointerPhase::Move, r.xy(4, 3), 1, false);
+    assert_eq!(last_selected(r.t.drawn()), Some((4, 3)));
+    let drawn_row = r.t.drawn().row_text(3);
+    r.pump();
+    // The line delivers the scrolls and the move: the canvas stops scrolling ahead once a frame
+    // acknowledges the message after them, the button still down.
+    r.wait(RTT_MS + 5.0);
+    assert!(r.t.pending_top.is_none());
+    let text = r.s.selection_text().unwrap();
+    assert_eq!(text.lines().last(), Some(&drawn_row[..5]), "the terminal took the row drawn under the pointer: {text:?}");
+    r.mouse(PointerPhase::Up, r.xy(4, 3), 0, false);
 }

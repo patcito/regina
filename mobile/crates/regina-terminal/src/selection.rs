@@ -88,6 +88,11 @@ impl Selection {
         self.anchor.0.row.min(self.head.row)
     }
 
+    /// The last row it touches.
+    pub fn bottom(&self) -> u64 {
+        self.anchor.1.row.max(self.head.row)
+    }
+
     /// Rows were dropped off the top of the scrollback: the text moved up by `rows`.
     pub fn unshift(&mut self, rows: u64) {
         self.anchor.0.row = self.anchor.0.row.saturating_sub(rows);

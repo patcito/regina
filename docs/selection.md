@@ -45,6 +45,12 @@ keeps every row's number; a full scrollback drops its oldest rows and every
 row moves up, and history put in above moves them down. The session follows
 both (`Frame::row_base`): a selection stays on its text while output scrolls,
 and ends when its own rows are dropped, never moving onto other text (libghostty counts the rows dropped: a tracked row at the newest scrollback row).
+A reset or an erased scrollback (`clear`) ends the selection and retires every
+row id named so far, as a reflow (a resize) and a new attachment do: a press
+made on rows that are gone selects nothing. An erased screen ends a selection
+on the screen and leaves one in the scrollback. The frame kept while a program
+holds a synchronized redraw keeps the row base of the rows it shows, so its
+selection names the same text after rows were dropped under it.
 
 ## The edges
 
@@ -52,7 +58,8 @@ A desktop drag past the top or bottom of the grid (a finger near it on a
 phone) scrolls the scrollback a row every 50 ms, up to six rows a step the
 further out the pointer is, and the selection takes the rows in. The canvas
 draws the scrolled selection at once; the scrolled text arrives with the
-session's next frame.
+session's next frame. Back over the grid before that frame, the pointer
+selects the text drawn under it.
 
 ## Programs with the mouse
 

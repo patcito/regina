@@ -162,8 +162,9 @@ pub struct Terminal {
     /// is ahead). `None` when there is nothing to paint.
     drawn: Option<Frame>,
     /// The row id of the view's first row once the scrolls this canvas posted while a selection was dragged
-    /// to an edge are applied (the frames catch up a moment later).
-    pending_top: Option<i64>,
+    /// to an edge are applied (the frames catch up a moment later), and the number of the selection message
+    /// posted after the last of them: a frame that acknowledges it shows that view.
+    pending_top: Option<(i64, u32)>,
     /// A selection's pointer (x, y, a mouse) while a finger or the mouse places it.
     drag: Option<(f32, f32, bool)>,
     /// When a selection dragged to an edge last scrolled.
@@ -389,7 +390,12 @@ impl Terminal {
 
     /// The row id of the first row of the view the canvas shows (or is scrolling to).
     fn top_id(&self) -> i64 {
-        self.pending_top.unwrap_or(self.frame.scroll.offset as i64 + self.frame.row_base)
+        match self.pending_top {
+            // Past the edge the pointer is on the row the scroll brings in; back over the grid it is on the
+            // text drawn under it.
+            Some((top, _)) if self.at_edge().is_some() => top,
+            _ => self.frame.scroll.offset as i64 + self.frame.row_base,
+        }
     }
 
     /// The selection as drawn now, by row id: the canvas's own copy while it is ahead, else the frame's.
@@ -490,13 +496,15 @@ impl Terminal {
         }
         self.edge_at = now;
         self.post(Msg::Scroll((next - top) as i32));
-        self.pending_top = Some(next + base);
+        // The message below takes its number; until then no frame can say it shows this view.
+        self.pending_top = Some((next + base, u32::MAX));
         let (col, _) = l.cell_at(x, y.clamp(l.origin.1, l.origin.1 + l.rows as f32 * l.cell_h - 1.0), 0.0);
         let row = if step < 0 { 0 } else { l.rows.saturating_sub(1) };
         self.post(match placing {
             Some(end) => Msg::SelectHandle { end, col, row },
             None => Msg::SelectTo { col, row },
         });
+        self.pending_top = Some((next + base, self.sel_seq));
     }
 
     fn gesture_view<'a>(&self, link: &'a dyn Fn(u16, u16) -> Option<String>) -> Option<GestureView<'a>> {
@@ -523,10 +531,11 @@ impl Terminal {
         };
         let zoom = self.gesture.zoom();
         let msgs = self.gesture.pointer(&view, id, phase, x, y, at);
+        // Where the pointer is now, before its messages place the selection: past an edge or back over the grid.
+        self.drag = self.gesture.placing().map(|_| (x, y, false));
         for m in msgs {
             self.post(m);
         }
-        self.drag = self.gesture.placing().map(|_| (x, y, false));
         if zoom != self.gesture.zoom() {
             self.relayout();
         }
@@ -598,10 +607,11 @@ impl Terminal {
             PointerPhase::Up => Phase::Up,
             PointerPhase::Cancel => Phase::Cancel,
         };
-        for m in self.gesture.mouse(&view, phase, buttons, held, x, y, at) {
+        let msgs = self.gesture.mouse(&view, phase, buttons, held, x, y, at);
+        self.drag = self.gesture.placing().map(|_| (x, y, true));
+        for m in msgs {
             self.post(m);
         }
-        self.drag = self.gesture.placing().map(|_| (x, y, true));
     }
 
     fn key(&mut self, code: &str, key: &str, down: bool, repeat: bool) {
@@ -777,7 +787,10 @@ impl Surface for Terminal {
                     self.local = None;
                 }
             }
-            if self.drag.is_none() || self.pending_top == Some(self.frame.scroll.offset as i64 + self.frame.row_base) || new_session || regrid {
+            // The scrolls a drag to an edge posted are in the frame once it acknowledges the message after them.
+            let top_now = self.frame.scroll.offset as i64 + self.frame.row_base;
+            let shown = self.pending_top.is_some_and(|(top, seq)| seq != u32::MAX && (self.frame.sel_ack >= seq || top == top_now));
+            if self.drag.is_none() || shown || new_session || regrid {
                 self.pending_top = None;
             }
             if new_session {
