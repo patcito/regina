@@ -234,8 +234,9 @@ fn url_continues(rows: &dyn Rows, r: u64) -> bool {
         return false;
     }
     let Some((next, _)) = rows.row(r + 1) else { return false };
-    let head: String = next.iter().take(10).map(|c| if c.is_empty() { " " } else { c.as_str() }).collect();
-    url_cell(next.first()) && !urls::starts_with_scheme(&head)
+    let head: String = next.iter().take(12).map(|c| if c.is_empty() { " " } else { c.as_str() }).collect();
+    // A row that opens with a bracket or a quote before a scheme starts a URL of its own too: `(https://…`.
+    url_cell(next.first()) && !urls::starts_with_scheme(head.trim_start_matches(['(', '[', '\'']))
 }
 
 /// The URL that covers `at`, from its first cell to its last, followed over
@@ -481,6 +482,10 @@ mod tests {
         let t = Text::new(40, &[&first, "https://two.example/b"]);
         assert_eq!(Selection::start(&t, Point::new(0, 10), SelectUnit::Word).text(&t), first);
         assert_eq!(Selection::start(&t, Point::new(1, 3), SelectUnit::Word).text(&t), "https://two.example/b");
+        // The next row opening a bracket around a URL of its own: still two.
+        let t = Text::new(40, &[&first, "(https://two.example/b)"]);
+        assert_eq!(Selection::start(&t, Point::new(0, 10), SelectUnit::Word).text(&t), first);
+        assert_eq!(Selection::start(&t, Point::new(1, 5), SelectUnit::Word).text(&t), "https://two.example/b");
         // A row that ends in a blank never runs on, even full of URL characters before it.
         let t = Text::new(24, &["https://one.example/a b", "c/d"]);
         assert_eq!(Selection::start(&t, Point::new(0, 3), SelectUnit::Word).text(&t), "https://one.example/a");
