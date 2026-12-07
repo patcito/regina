@@ -318,9 +318,16 @@ impl Terminal {
         }
     }
 
-    /// A press or a wheel in the canvas: the person uses this terminal here.
-    fn engage(&mut self, at: f64) {
-        self.window_focus = true;
+    /// A press (`press`) or a wheel in the canvas: the person uses this
+    /// terminal here. A press focuses its window on every desktop; a wheel
+    /// over a window that is not in front scrolls it without focusing it
+    /// (Linux, Windows), so it never says the window is in front: the screen
+    /// that has the size would keep it while that window stays unfocused
+    /// (W7a), and the phone could not take it.
+    fn engage(&mut self, at: f64, press: bool) {
+        if press {
+            self.window_focus = true;
+        }
         let again = at - self.engaged_at >= ENGAGE_EVERY_MS;
         if again {
             self.engaged_at = at;
@@ -683,7 +690,7 @@ impl Surface for Terminal {
                 // A desktop mouse: selects, clicks, reports to a program that asked for it.
                 self.now_ms = self.now_ms.max(*at_ms);
                 if *phase == PointerPhase::Down {
-                    self.engage(*at_ms);
+                    self.engage(*at_ms, true);
                 }
                 let held = (*shift_key as u16 * mods::SHIFT)
                     | (*ctrl_key as u16 * mods::CTRL)
@@ -694,12 +701,12 @@ impl Surface for Terminal {
             InputEvent::Pointer { id, phase, x, y, at_ms, .. } => {
                 self.now_ms = self.now_ms.max(*at_ms);
                 if *phase == PointerPhase::Down {
-                    self.engage(*at_ms);
+                    self.engage(*at_ms, true);
                 }
                 self.pointer(*id, *phase, *x, *y, *at_ms);
             }
             InputEvent::Wheel { dy, x, y, ctrl_key, at_ms, .. } => {
-                self.engage(*at_ms);
+                self.engage(*at_ms, false);
                 if *ctrl_key {
                     // A trackpad pinch (or Ctrl+wheel): the font.
                     self.post(Msg::Font(clamp_font(self.font * (1.0 - dy / 200.0))));
@@ -1867,6 +1874,22 @@ mod tests {
         // Another terminal opened in this canvas: it hears how it is shown.
         bind_frame(&mut t, &fitted(80, 24, 4));
         assert_eq!(views(&mut t), vec!["view 2"]);
+        t.lifecycle(Lifecycle::Interrupted);
+        assert_eq!(views(&mut t), vec!["view 1"]);
+        // A wheel over the window behind (Linux, Windows scroll it without
+        // focusing it) is not the window in front: were it said, the screen
+        // would keep the size while it stays behind and the phone could
+        // never take it.
+        let wheel = |at_ms: f64| InputEvent::Wheel { dx: 0.0, dy: 40.0, x: 50.0, y: 50.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms };
+        t.input(&wheel(5000.0));
+        t.input(&wheel(9000.0));
+        assert!(views(&mut t).is_empty(), "a wheel behind says nothing");
+        assert_eq!(t.view_now(), view::VISIBLE);
+        t.lifecycle(Lifecycle::Resumed);
+        assert_eq!(views(&mut t), vec!["view 2"]);
+        // In front, a wheel is use like a press: "focused" again.
+        t.input(&wheel(20000.0));
+        assert_eq!(views(&mut t), vec!["view 2"], "a wheel in front is use");
     }
 
     /// An agent's TUI laid out for `cols` x `rows`, as it draws itself after

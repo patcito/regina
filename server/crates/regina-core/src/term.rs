@@ -580,11 +580,17 @@ impl Term {
     }
 
     /// W7a: a size-policy viewer was used (typed, or attached focused): it is
-    /// the newest, and the size follows whoever owns it now.
+    /// the newest, and the size follows whoever owns it now. While a VIEW
+    /// change settles, the settle decides instead: a key on the phone while
+    /// the desktop's window blurs and refocuses for a moment (a notification
+    /// taking the focus) must not hand the phone a size the desktop, back in
+    /// front within the settle, would then never get back.
     fn engage(&self, st: &mut TermState, v: &Arc<Viewer>) {
         let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
         v.set_active(next);
-        self.settle_size(st);
+        if st.settle_due.is_none() {
+            self.settle_size(st);
+        }
     }
 
     /// FACTS from a viewer: used only from the size owner.

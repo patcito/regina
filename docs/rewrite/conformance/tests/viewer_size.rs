@@ -325,6 +325,33 @@ async fn w7a_a_click_just_before_the_holders_blur_takes_the_size() {
     wait_size(&f, &t, (120, 30), T, "the window clicked into").await;
 }
 
+/// The desktop that has the size blurs and comes back within the settle (a
+/// notification takes the focus for a moment) while the phone, in front too,
+/// is typed into: the key waits for the settle like the VIEW, and the
+/// desktop, back in front, keeps its size.
+#[tokio::test(flavor = "multi_thread")]
+async fn w7a_a_key_during_the_holders_focus_bounce_moves_nothing() {
+    let (s, f) = framed_server().await;
+    let t = spawn_sh(&f, "bounce").await;
+    let d = desk(&f, &t).await;
+    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let (p, _) = attach(&phone, policy(&t, PHONE, "focused")).await;
+    holds_size(&f, &t, DESK, SETTLE, "the phone opened in front while the desktop is in use").await;
+    let _ = told(&f, d).await;
+    f.send(d, VIEW, &[VISIBLE]);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    phone.send(p, DATA, b"\x1b");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    f.send(d, VIEW, &[FOCUSED]);
+    holds_size(&f, &t, DESK, SETTLE, "a key in the bounce").await;
+    assert!(told(&f, d).await.is_empty(), "the desktop never reflowed");
+    // Once settled, the same key with the desktop behind takes it at once.
+    f.send(d, VIEW, &[VISIBLE]);
+    holds_size(&f, &t, DESK, SETTLE, "the desktop behind, nothing used since").await;
+    phone.send(p, DATA, b"\x1b");
+    wait_size(&f, &t, PHONE, T, "a key with the desktop behind").await;
+}
+
 /// A legacy viewer next to size-policy ones keeps W7 exactly: it claims on
 /// attach, RESIZE, FOCUS and input.
 #[tokio::test(flavor = "multi_thread")]

@@ -40,9 +40,12 @@ each terminal, and the core decides.
 
 "Used" is a key, a click, a tap or a scroll in the terminal, or the screen
 coming to the front (the phone's app opened on it, the desktop's window
-getting the focus). A use that comes up to 200 ms before the screen with the
-size leaves the front counts as after it: clicking another window on the same
-desktop moves the focus there just after the click.
+getting the focus). A scroll over a desktop window that is not in front
+(Linux and Windows scroll it without focusing it) is not use. A use that comes
+up to 200 ms before the screen with the size leaves the front counts as after
+it: clicking another window on the same desktop moves the focus there just
+after the click. A key while the focus of the screen with the size bounces (a
+notification takes it for a moment) waits for the 200 ms like the focus does.
 
 ## How it works
 
