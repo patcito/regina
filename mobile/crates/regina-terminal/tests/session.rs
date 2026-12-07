@@ -1247,3 +1247,45 @@ fn the_settle_window_follows_the_setting() {
 fn regina_echo_settle() -> Duration {
     Settings::default().prediction_settle
 }
+
+/// The cells two frames show differently, as a person sees them (the predicted mark aside), and
+/// whether the cursor moved.
+fn visible_changes(a: &Frame, b: &Frame) -> (usize, bool) {
+    let seen = |f: &Frame, c: u16, r: u16| {
+        let mut x = f.cell(c, r).unwrap().clone();
+        x.attrs.set(Attrs::PREDICTED, false);
+        x
+    };
+    let cells = (0..a.rows).flat_map(|r| (0..a.cols).map(move |c| (c, r))).filter(|&(c, r)| seen(a, c, r) != seen(b, c, r)).count();
+    (cells, a.cursor != b.cursor)
+}
+
+#[test]
+fn a_late_echo_of_keys_drawn_at_once_changes_no_cell_and_is_no_correction() {
+    let mut s = agent_prompt();
+    let d = trace_dir("late-echo");
+    let t0 = Instant::now();
+    s.start_trace(&d, regina_terminal::trace::TraceOptions { label: "claude".into(), text: false }, t0).unwrap();
+    claude_line(&mut s, "abc", 3, t0);
+    press(&mut s, b"d", t0);
+    press(&mut s, b"e", t0);
+    let drawn = s.frame();
+    assert_eq!(row_text(&drawn, 20), "\u{276f} abcde");
+    pty(&mut s, RAW, 3, t0);
+    // The echo of the first key only: nothing that shows changes.
+    claude_line(&mut s, "abcd", 4, t0 + Duration::from_millis(100));
+    assert_eq!(visible_changes(&drawn, &s.frame()), (0, false), "a partial echo paints nothing");
+    // The program lags past the settle window: the keys stay as they are, and its echo, when it
+    // comes, is the same cells.
+    s.tick(t0 + Duration::from_secs(3));
+    assert_eq!(visible_changes(&drawn, &s.frame()), (0, false), "not taken back at the settle window");
+    claude_line(&mut s, "abcde", 5, t0 + Duration::from_secs(3));
+    let after = s.frame();
+    assert!(predicted(&after).is_empty(), "confirmed: the program's own cells now");
+    assert_eq!(visible_changes(&drawn, &after), (0, false), "the late echo paints nothing");
+    let report = std::fs::read_to_string(s.stop_trace(t0 + Duration::from_secs(4), "test").unwrap()).unwrap();
+    assert!(report.contains("corrected after the settle window: 0"), "{report}");
+    assert!(report.contains("predictions dropped: 0"), "{report}");
+    assert!(report.contains("key to local paint"), "{report}");
+    let _ = std::fs::remove_dir_all(&d);
+}

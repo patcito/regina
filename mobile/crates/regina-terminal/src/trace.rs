@@ -19,6 +19,8 @@
 //! - `drop`: predicted keys taken off the screen, and `why` (`corrected after the settle window: ...`
 //!   when the client's line was replaced by the program's after the settle window).
 //! - `frame`: a frame drawn with `predicting`.
+//! - `paint`: a frame given to the app after keys drawn at once: `keys` and `ms`, the slowest
+//!   key to local paint (the report's `key to local paint`).
 //! - `focus`, `resize`, `agent` (an agent was recognised), `stop` (`why`).
 //!
 //! Typed and printed text is left out unless the trace was started with text, and even then
@@ -99,6 +101,8 @@ struct KeyStat {
     answered: Option<Instant>,
     /// The editing key it was (`backspace`, `home`, ...).
     edit: Option<String>,
+    /// The first frame the app was given after the key (a key drawn at once is in it).
+    painted: Option<Instant>,
 }
 
 /// A running trace.
@@ -211,7 +215,27 @@ impl Trace {
             f["text"] = json!(String::from_utf8_lossy(bytes));
         }
         self.write(at, "key", f);
-        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string) });
+        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string), painted: None });
+    }
+
+    /// A frame was given to the app to draw: the keys typed since are on the screen if they were
+    /// drawn at once (`key to local paint` in the report; a `paint` event names the slowest).
+    pub fn painted(&mut self, at: Instant) {
+        let mut slowest: Option<Duration> = None;
+        let mut n = 0;
+        for k in self.keys.iter_mut().rev() {
+            if k.painted.is_some() {
+                break;
+            }
+            k.painted = Some(at);
+            if k.predicted {
+                n += 1;
+                slowest = slowest.max(Some(at.saturating_duration_since(k.at)));
+            }
+        }
+        if let Some(d) = slowest {
+            self.write(at, "paint", json!({"keys": n, "ms": (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0}));
+        }
     }
 
     /// The core's input watermark.
@@ -325,6 +349,7 @@ impl Trace {
             self.keys.iter().filter_map(|k| if k.predicted { Some(0.0) } else { k.answered.map(|a| ms(a - k.at)) }).collect();
         let ack: Vec<f64> = self.keys.iter().filter_map(|k| k.acked.map(|a| ms(a - k.at))).collect();
         let lag: Vec<f64> = self.keys.iter().filter_map(|k| Some(ms(k.answered? - k.acked?))).collect();
+        let paint: Vec<f64> = self.keys.iter().filter(|k| k.predicted).filter_map(|k| k.painted.map(|p| ms(p.saturating_duration_since(k.at)))).collect();
         let predicted = self.keys.iter().filter(|k| k.predicted).count();
         let stall = visible.iter().copied().fold(0.0, f64::max);
         let line = |name: &str, v: &[f64]| format!("{name:<28} p50 {:>6} ms   p95 {:>6} ms   max {:>6} ms\n", pct(v.to_vec(), 50), pct(v.to_vec(), 95), pct(v.to_vec(), 100));
@@ -338,12 +363,13 @@ impl Trace {
         r += &line("keystroke to visible", &visible);
         r += &line("keystroke to ACK", &ack);
         r += &line("program answer after ACK", &lag);
+        r += &line("key to local paint", &paint);
         r += &self.edit_report();
         r += &format!(
             "\npredictions dropped: {} ({} because the program drew something else)\ncorrected after the settle window: {}\nlongest wait for a key: {:.0} ms\n",
             self.drops, self.dropped_after_contradiction, self.corrected, stall
         );
-        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\n";
+        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\nkey to local paint: from a key drawn at once to the first frame the app was given after it (the client's own time).\n";
         r
     }
 }
@@ -572,6 +598,26 @@ mod tests {
         assert!(names.contains(&"notes.txt".to_string()), "other files are left alone");
         assert!(!names.contains(&"typing-1000000000000-old.jsonl".to_string()), "the oldest went");
         drop(t);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_report_times_a_key_drawn_at_once_to_its_local_paint() {
+        let d = dir("paint");
+        let t0 = Instant::now();
+        let mut t = Trace::start(&d, TraceOptions::default(), 80, 24, t0).unwrap();
+        t.key(t0, b"a", 1, true, "drawn at once", false, None);
+        t.key(t0 + Duration::from_millis(1), b"b", 2, true, "drawn at once", false, None);
+        t.painted(t0 + Duration::from_millis(4));
+        t.key(t0 + Duration::from_millis(10), b"\r", 3, false, "not drawn", false, None);
+        t.painted(t0 + Duration::from_millis(11));
+        t.painted(t0 + Duration::from_millis(50));
+        let log = t.path().to_path_buf();
+        let r = std::fs::read_to_string(t.stop(t0, "test").unwrap()).unwrap();
+        assert!(r.contains("key to local paint           p50      3 ms   p95      3 ms   max      4 ms"), "{r}");
+        let paints: Vec<_> = lines(&log).into_iter().filter(|l| l["ev"] == "paint").collect();
+        assert_eq!(paints.len(), 1, "only frames that showed a key drawn at once: {paints:?}");
+        assert_eq!((paints[0]["keys"].as_u64(), paints[0]["ms"].as_f64()), (Some(2), Some(4.0)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1624,6 +1624,10 @@ impl<L: Link> TerminalSession<L> {
     /// accessory bar's latches, the composition and the line's state as they
     /// are now.
     pub fn frame(&mut self) -> Frame {
+        if let Some(t) = self.trace.as_mut() {
+            // The key-to-local-paint time of the keys typed since the last frame.
+            t.painted(Instant::now());
+        }
         if self.held_since.is_some()
             && let Some(held) = self.held_frame.as_ref()
         {
@@ -1968,6 +1972,9 @@ fn paint_overlay(frame: &mut Frame, overlay: &Overlay, theme: &Theme, underline:
             let cell = &mut frame.cells[row as usize * cols as usize + col as usize];
             cell.fg = theme.bg;
             cell.bg = theme.fg;
+            // As the program's inverse cell has it (its underline colour follows the swapped
+            // foreground): the program's caret, when its echo comes, is the same cell.
+            cell.underline_color = theme.bg;
         }
     }
     if let Some(cur) = frame.cursor.as_mut() {

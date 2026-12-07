@@ -64,6 +64,9 @@ pub const AGENT_SETTLE: Duration = Duration::from_millis(2000);
 /// The shortest and longest settle window a setting may ask for.
 pub const AGENT_SETTLE_MIN: Duration = Duration::from_millis(300);
 pub const AGENT_SETTLE_MAX: Duration = Duration::from_millis(10_000);
+/// A run the program only lags behind (it never drew other text) is corrected after this many
+/// settle windows: a late echo is let catch up rather than taken back and typed again.
+const BEHIND_SETTLES: u32 = 4;
 /// Rows read above and below the caret's for an input line the program wraps.
 const MAX_WRAP: u16 = 6;
 /// After a key that can change the input non-locally (Enter, Escape, ...), a new run waits
@@ -1078,7 +1081,10 @@ impl Fast {
         // States that look alike (a trailing space, a key and its erase, a caret move): the caret tells them apart.
         let same: Vec<usize> = (self.matched..self.lines.len()).filter(|&k| trimmed(&self.lines[k].text) == live).collect();
         let at = |k: &usize| caret == Some(self.lines[*k].point);
-        if let Some(&k) = same.iter().find(|k| at(k)).or(same.first()) {
+        // Of states that look the same, the latest: a key and its undoing (Backspace, then the
+        // same key again) bring back a line already drawn, and the program showing it is the
+        // client's line caught up, never a state behind it to correct later.
+        if let Some(&k) = same.iter().rev().find(|k| at(k)).or(same.last()) {
             return if k == self.matched { Verdict::Behind } else { Verdict::Confirm(k) };
         }
         if placeholder && let Some(k) = (self.matched..self.lines.len()).rev().find(|&k| self.lines[k].text.is_empty()) {
@@ -1622,13 +1628,15 @@ impl Predictor {
     pub(super) fn fast_deadline(&self) -> Option<Instant> {
         // A slow program that keeps taking keys keeps the client's line: the window counts from
         // the oldest key it does not show yet or its last progress, whichever is later. Typing
-        // on does not extend it: once the program has shown none of the keys for the settle
-        // window (its line differs, or it never draws them), the screen shows its line even
-        // while keys keep coming, so a line the client got wrong is never what Enter sends
-        // unseen.
+        // on does not extend it: once the program drew its line otherwise and has shown none of
+        // the keys for the settle window, the screen shows its line even while keys keep coming.
+        // A program that only lags (every frame an older state of the client's line) is given
+        // `BEHIND_SETTLES` windows: its late echo then catches up with what is drawn, where a
+        // correction would take the keys off the screen and type them again when it comes.
         let f = self.fast.as_ref()?;
         let oldest = f.ops.get(f.matched)?.sent_at;
-        Some(f.progress.map_or(oldest, |p| p.max(oldest)) + self.settle)
+        let window = if f.stale { self.settle } else { self.settle * BEHIND_SETTLES };
+        Some(f.progress.map_or(oldest, |p| p.max(oldest)) + window)
     }
 }
 
@@ -2047,23 +2055,25 @@ mod tests {
             assert_eq!(input(rig.shows(agent.row)), want, "a state of the program's own");
         }
         // A key 1.5 s later, then the program catches up within the window, which counts from the
-        // oldest key it does not show yet (typing on does not extend it).
+        // oldest key it does not show yet (typing on does not extend it); every frame so far was
+        // an older state of the line (the program lags), so it has the longer window.
         let t0 = rig.now;
         rig.now += Duration::from_millis(1500);
         assert!(!rig.p.expire(rig.now));
         rig.key(b"y");
         ahead.key(b"y");
-        assert_eq!(rig.p.next_deadline(), Some(t0 + AGENT_SETTLE));
+        assert_eq!(rig.p.next_deadline(), Some(t0 + AGENT_SETTLE * BEHIND_SETTLES));
         rig.ack();
         deliver(&mut rig, &ahead);
         assert!(!rig.p.is_showing(), "confirmed");
         assert_eq!(rig.shows(agent.row), ahead.truth());
         assert_eq!(rig.p.correction_count(), 0, "nothing was corrected");
-        // A real mismatch: the program's Ctrl+W took more than the client's. Kept until the window
+        // A real mismatch: the program's Ctrl+W did something else than the client's (a line that is
+        // no earlier state of the client's: a prefix would read as lagging). Kept until the window
         // passed, then the program's line.
         let mut agent = ahead;
         rig.key(b"\x17");
-        agent.text = "dep".chars().collect();
+        agent.text = "dex".chars().collect();
         agent.point = 3;
         deliver(&mut rig, &agent);
         assert_eq!(rig.shows(agent.row), format!("{:<79}│", "│ > deploy"));
@@ -2326,6 +2336,43 @@ mod tests {
     }
 
     #[test]
+    fn a_late_echo_of_the_drawn_line_confirms_it_even_after_the_settle_window() {
+        // Backspace and the same key again bring back the line as it was, then a key more. The
+        // program draws nothing for 3 s (it lags), then everything at once.
+        let (mut rig, agent) = showing(Kind::Claude, "abc", 3);
+        let mut ahead = agent.clone();
+        for k in [&b"\x7f"[..], b"c", b"d"] {
+            rig.key(k);
+            ahead.key(k);
+        }
+        let drawn = rig.shows(agent.row);
+        assert_eq!(drawn, "❯ abcd");
+        rig.ack();
+        rig.now += Duration::from_millis(3000);
+        assert!(!rig.p.expire(rig.now), "a lagging program is not corrected at the settle window");
+        assert_eq!(rig.shows(agent.row), drawn);
+        // Its first frames: Backspace, then the line as it was (the same text as an earlier state).
+        let mut late = agent.clone();
+        for k in [&b"\x7f"[..], b"c"] {
+            late.key(k);
+            deliver(&mut rig, &late);
+            assert_eq!(rig.shows(agent.row), drawn, "a partial echo changes nothing drawn");
+            assert!(rig.p.is_showing());
+        }
+        deliver(&mut rig, &ahead);
+        assert!(!rig.p.is_showing(), "confirmed");
+        assert_eq!(rig.shows(agent.row), drawn, "the same cells");
+        assert_eq!((rig.p.correction_count(), rig.p.drop_count()), (0, 0), "confirmed, never corrected");
+        // A key and its undoing, echoed at once: the line the program shows is the latest state.
+        rig.key(b"\x7f");
+        rig.key(b"d");
+        rig.ack();
+        deliver(&mut rig, &ahead);
+        assert!(!rig.p.is_showing(), "the program's line is the client's: nothing left to settle");
+        assert_eq!(rig.p.next_deadline(), None);
+    }
+
+    #[test]
     fn a_key_the_instant_model_cannot_take_ends_its_run() {
         // A composition starts while a run is drawn: the run goes at once.
         let (mut rig, _) = showing(Kind::Claude, "abc", 3);
@@ -2526,9 +2573,11 @@ mod tests {
         rig.seq += 1;
         rig.p.on_passive_input(rig.seq, b"\x1b[<35;10;5M");
         assert!(rig.p.is_showing(), "a mouse move types nothing");
-        assert_eq!(rig.p.next_deadline(), Some(rig.now + AGENT_SETTLE));
-        assert!(!rig.p.expire(rig.now + AGENT_SETTLE - Duration::from_millis(1)));
-        assert!(rig.p.expire(rig.now + AGENT_SETTLE));
+        // The program drew nothing (it lags): the longer window.
+        let window = AGENT_SETTLE * BEHIND_SETTLES;
+        assert_eq!(rig.p.next_deadline(), Some(rig.now + window));
+        assert!(!rig.p.expire(rig.now + window - Duration::from_millis(1)));
+        assert!(rig.p.expire(rig.now + window));
         assert!(!rig.p.is_showing());
     }
 

@@ -91,13 +91,20 @@ and so does a line-mode PTY (the agent is gone).
 **Reconciled lazily.** The agent's frames do not take the drawn line back. A frame
 showing the line after some of the keys confirms them; a frame behind, or showing other
 text (the agent redrawing late, in pieces, or a state of its own in between), keeps the
-client's line drawn without a flicker. Once the agent has confirmed nothing for the
-**settle window** (2 s, `prediction_settle_ms`) since the oldest key it does not show yet,
-the drawn line goes and the screen shows the agent's (a correction). Typing on does not
-extend the window (an agent that keeps taking keys does): a line the client got wrong is
-shown for no longer than the window, even while typing goes on; after a correction while
-keys are still coming, the next key is drawn once the agent has drawn the ones before. A
-frame where the input line itself is gone (the prompt's row
+client's line drawn without a flicker. Once the agent drew other text and has confirmed
+nothing for the **settle window** (2 s, `prediction_settle_ms`) since the oldest key it does
+not show yet, the drawn line goes and the screen shows the agent's (a correction). Typing on
+does not extend the window (an agent that keeps taking keys does): a line the client got
+wrong is shown for no longer than the window, even while typing goes on; after a correction
+while keys are still coming, the next key is drawn once the agent has drawn the ones before.
+
+An agent that only lags (every frame shows an older state of the client's line, or none of
+the keys) gets four windows (8 s) before a correction: its echo, however late, catches up
+with what is drawn. **The echo is compared first, never redrawn:** a frame showing the
+client's line, or any state of it on the way there (a key and its undoing bring back a line
+already drawn: the latest such state counts), confirms the keys and changes no cell on the
+screen, no cursor move, and the typing trace counts it as confirmed, not corrected. A frame
+where the input line itself is gone (the prompt's row
 changed left of the input, a resize, the alternate screen left) or where the agent masked
 a key drops the drawn line at once.
 
