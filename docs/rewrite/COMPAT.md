@@ -657,14 +657,17 @@ kinds can view one terminal.
   w7a_the_size_moves_only_when_its_screen_goes_away,
   w7a_the_first_screen_that_shows_it_lays_it_out].
 - When it applies: input and an attach at once, and the owner's own RESIZE
-  at once (a window drag, a phone keyboard), except while a VIEW change is
-  settling: then the settle decides, with the owner's latest size; a detach
+  at once (a window drag, a phone keyboard; an owner that was not the holder,
+  a viewer in front while the holder is `hidden` past `size_away`, becomes the
+  holder), except while a VIEW change is settling: then the settle decides,
+  with the owner's latest size; a detach
   at once (the next owner, W7); a VIEW change after **200 ms** without a
   newer VIEW for that terminal, so focus bouncing between windows or a phone
   woken and locked again (even one that reported its size meanwhile) never
   reflows the program. Nothing re-evaluates the owner when `size_away`
   passes: the next use does. MUST (the rules), SHOULD (200 ms, 300 s)
   [T: w7a_a_resize_during_the_settle_waits_for_it,
+  w7a_the_owners_resize_makes_it_the_holder,
   w7a_a_key_during_the_holders_focus_bounce_moves_nothing].
 - **Told the grid**: a size-policy viewer gets RESIZE with the grid before its
   first paint (W4), and on every later grid change RESIZE then an

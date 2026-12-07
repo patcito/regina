@@ -230,6 +230,28 @@ async fn w7a_the_size_moves_only_when_its_screen_goes_away() {
     let _ = p2;
 }
 
+/// The phone was in front all along and its keyboard comes up only after the
+/// desktop has been hidden past `size_away`: its RESIZE moves the program to
+/// the phone, and the phone then has the size for good. The desktop coming
+/// back on screen draws the phone's grid and never takes it back while the
+/// phone shows it (no flap back to the desktop's grid under the phone).
+#[tokio::test(flavor = "multi_thread")]
+async fn w7a_the_owners_resize_makes_it_the_holder() {
+    let (s, f) = server_away(0.4).await;
+    let t = spawn_sh(&f, "resize-holder").await;
+    let d = desk(&f, &t).await;
+    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let (p, _) = attach(&phone, policy(&t, PHONE, "focused")).await;
+    holds_size(&f, &t, DESK, SETTLE, "the phone opened in front").await;
+    f.send(d, VIEW, &[HIDDEN]);
+    holds_size(&f, &t, DESK, SETTLE, "the desktop hidden, nothing used since").await;
+    phone.send(p, RESIZE, &resize(55, 22));
+    wait_size(&f, &t, (55, 22), T, "the phone's keyboard, the desktop away").await;
+    f.send(d, VIEW, &[FOCUSED]);
+    holds_size(&f, &t, (55, 22), SETTLE, "the desktop back: the phone keeps it").await;
+    assert_eq!(told(&f, d).await.last(), Some(&(55, 22)), "the desktop draws the phone's grid");
+}
+
 /// Two windows (or a pane next to the focused one) showing one terminal: the
 /// one that has the size keeps it, and a click or keys in the other change
 /// nothing, in front or not. With no screen keeping it, the first one that

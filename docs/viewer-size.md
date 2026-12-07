@@ -43,7 +43,7 @@ own canvas.
 | The phone opens the same space, comes to the front, types, its keyboard comes up, it rotates | unchanged: the phone draws the desktop's grid fitted to its screen |
 | The desktop window loses the focus, or is behind another window | unchanged |
 | The desktop window is covered, minimised or on another workspace (hidden) for less than `size_away` (5 minutes) | unchanged |
-| The desktop is hidden for longer than `size_away`, and the phone is then used | the phone's screen |
+| The desktop is hidden for longer than `size_away`, and the phone is then used (or, in front, resized by its keyboard or a rotation) | the phone's screen, and the phone keeps it when the desktop comes back |
 | The desktop closes the terminal (or the app, or loses its connection) | the screen used most recently that is still on screen, at once |
 | The phone has the size and its keyboard comes up or it rotates | follows the phone at once |
 | The desktop opens the terminal while the phone has it | unchanged: the desktop draws the phone's grid fitted to its window, until the phone closes it or is hidden for `size_away` and the desktop is used |

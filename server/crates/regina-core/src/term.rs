@@ -521,7 +521,11 @@ impl Term {
         // keyboard), as a local terminal would. While a VIEW change settles
         // it waits for the settle, which takes the owner's latest size: a
         // phone woken for a moment that reports its canvas never reflows.
+        // The PTY follows only its holder: the owner resizing (a screen used
+        // while the holder is hidden past `size_away`) becomes the holder, so
+        // the old one coming back on screen does not take its grid away.
         if st.settle_due.is_none() && self.owner(&st).is_some_and(|o| Arc::ptr_eq(&o, v)) {
+            self.set_holder(&mut st, v);
             self.resize_to(&mut st, cols, rows);
         }
     }
