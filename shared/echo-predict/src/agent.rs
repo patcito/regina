@@ -1139,16 +1139,15 @@ impl Fast {
     pub fn make_room(&mut self, line: &Line) {
         let words = self.words_for(line);
         let need = self.rows_needed(line);
-        if need <= self.nrows() {
-            return;
+        if need > self.nrows() {
+            self.words = words;
+            let blank: Vec<char> = self.prefix.iter().map(|&c| if is_border(c) { c } else { ' ' }).collect();
+            while self.nrows() < need {
+                self.cont.push(blank.clone());
+                self.grown += 1;
+            }
         }
-        self.words = words;
-        let blank: Vec<char> = self.prefix.iter().map(|&c| if is_border(c) { c } else { ' ' }).collect();
-        while self.nrows() < need {
-            self.cont.push(blank.clone());
-            self.grown += 1;
-        }
-        let over = (self.row as usize + need).saturating_sub(self.rows as usize);
+        let over = (self.row as usize + self.nrows()).saturating_sub(self.rows as usize);
         if over > 0 {
             self.row -= over.min(self.row as usize) as u16;
             self.shifted = true;
@@ -1407,14 +1406,16 @@ impl Fast {
             let masked = live.iter().any(|&c| mask(c)) && !self.lines.iter().any(|l| l.text.iter().any(|&c| mask(c)));
             Verdict::Differs { masked }
         };
-        if !matches!(verdict, Verdict::Differs { .. }) {
+        // Re-anchored where the program draws the line, unless its rows would then run off the
+        // screen (the program has not moved its box up for them yet).
+        if !matches!(verdict, Verdict::Differs { .. }) && row as usize + self.nrows() <= self.rows as usize {
             self.row = row;
             self.shifted = false;
-            if let Verdict::Confirm(k) = verdict
-                && self.words
-            {
-                self.learn_breaks(&rows, k);
-            }
+        }
+        if let Verdict::Confirm(k) = verdict
+            && self.words
+        {
+            self.learn_breaks(&rows, k);
         }
         verdict
     }
@@ -2750,7 +2751,17 @@ mod tests {
                 rig.p.on_automatic_reply();
             }
         }
-        assert!(rig.p.overlay(&ctx(&rig.vt)).unwrap().cursor.1 <= agent.row + 9);
+        // The line moved up to stay on the screen, its prompt drawn on its first row.
+        let o = rig.p.overlay(&ctx(&rig.vt)).unwrap();
+        assert!(o.cursor.1 < rig.vt.rows && o.cells.iter().all(|c| c.row < rig.vt.rows), "on the screen");
+        let top = o.cells.iter().map(|c| c.row).min().unwrap();
+        assert!(top < agent.row, "moved up from row {}: {top}", agent.row);
+        assert_eq!(rig.shows(top).chars().take(3).collect::<String>(), "❯ a");
+        // The program's frame, its box still where it was (it has not drawn the keys): the line
+        // stays where it is, on the screen.
+        deliver(&mut rig, &agent);
+        let o = rig.p.overlay(&ctx(&rig.vt)).unwrap();
+        assert!(o.cells.iter().all(|c| c.row < rig.vt.rows), "still on the screen");
     }
 
     #[test]
