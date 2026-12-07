@@ -366,9 +366,9 @@ if group client; then
     wrap env ZIG="$zig" bash -c 'cd .. && cargo build --locked --manifest-path server/Cargo.toml -p regina 2>&1'
   expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 17 passed" -- \
     wrap bash -c 'cd ../shared && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 38 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 39 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
-  expect "regina-client vs regina-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 13 passed" -- \
+  expect "regina-client vs regina-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 15 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
   expect "regina-client vs regina-core over its unix socket and the ssh stdio proxy (via command): shell, restart, QUIC then ssh fallback, login refusals" 0 "test result: ok. 6 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
@@ -410,7 +410,7 @@ if group netem; then
     if [ -x "$f" ] && { [ -z "$core_tests" ] || [ "$f" -nt "$core_tests" ]; }; then core_tests="$f"; fi
   done
   if [ -n "$core_tests" ] && command -v tc >/dev/null && unshare -rn true 2>/dev/null; then
-    expect "regina-client vs regina-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 13 passed" -- \
+    expect "regina-client vs regina-core under netem (delay 40ms, loss 8%)" 0 "test result: ok. 15 passed" -- \
       unshare -rn bash -c "ip link set lo up && tc qdisc add dev lo root netem delay 40ms 10ms loss 8% && REGINA_CORE_BIN='$ROOT/server/target/debug/regina-core' '$core_tests' --test-threads 2"
   else
     echo "SKIP  netem: needs the client group built first, tc, and unprivileged network namespaces"
