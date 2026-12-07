@@ -19,7 +19,8 @@
 //!   inside a box border or not), the caret's place in it, and the rows it wraps onto when
 //!   the program wraps it at the edge of its box. A frame whose line cannot be read for
 //!   sure (text right of a possible placeholder, a wide gap, a continuation row the model
-//!   cannot place) has no model, and its keys wait for the program.
+//!   cannot place) has no model, and its keys wait for the program. On a wrapped line only
+//!   edits and moves within its last row are executed (the programs wrap at words).
 //! - **Edits.** Printable characters, Backspace and Delete (also mid-line, the tail moving),
 //!   Left, Right, Home, End, Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K, Ctrl+W, Alt+B, Alt+F, Alt+D,
 //!   Alt+Backspace and Ctrl/Alt+Left/Right are executed on the run's line in the client, as
@@ -32,9 +33,9 @@
 //!   is read at the run's place: a frame showing one of the predicted states confirms the
 //!   keys up to it; a frame that is *behind* keeps the overlay; a frame showing other text
 //!   in the input also keeps it (the program redraws in between, late, or in pieces): the
-//!   client's line stays the truth until no key was typed and nothing was confirmed for the
-//!   settle window ([`AGENT_SETTLE`], `prediction_settle_ms`), and only then, if the program
-//!   still does not show it, the overlay goes and the screen shows the program's line (a
+//!   client's line stays the truth until the program confirmed nothing for the settle window
+//!   ([`AGENT_SETTLE`], `prediction_settle_ms`) since the oldest key it does not show (typing
+//!   on does not extend it), and only then the overlay goes and the screen shows the program's line (a
 //!   correction, counted for the typing trace). A frame where the input line is gone (the
 //!   prompt's row changed left of the input, a resize, the alternate screen left) or where
 //!   the program masked a key drops the run at once. A run whose row moved (the box was
@@ -56,8 +57,8 @@
 
 use super::*;
 
-/// The settle window (default): once no key was typed and the program confirmed nothing for
-/// this long, a run the program does not show is corrected to the program's line (a slow
+/// The settle window (default): once the program confirmed nothing for this long since the
+/// oldest key it does not show (typing on does not extend it), a run is corrected to the program's line (a slow
 /// program that keeps taking keys keeps its run). `Predictor::set_settle` changes it.
 pub const AGENT_SETTLE: Duration = Duration::from_millis(2000);
 /// The shortest and longest settle window a setting may ask for.
@@ -194,7 +195,22 @@ pub fn keymap_for(app: &str) -> Keymap {
     KEYMAPS.iter().find(|(n, _)| *n == app).map_or(DEFAULT_KEYMAP, |(_, k)| *k)
 }
 
-/// The program an agent's title names (`""` when none is known).
+/// The program a window title names, for its keymap (`""`: none with a known keymap). Strict:
+/// an agent's title is often the task at hand ("✳ Port the gemini client"), so only the names
+/// the programs themselves put there count. Gemini CLI's title without dynamic titles is
+/// `Gemini CLI (folder)`; its dynamic titles name no program and leave the keymap as it was.
+fn app_named_by_title(title: &str) -> &'static str {
+    let t = title.trim_start().to_lowercase();
+    if t.starts_with("gemini cli") {
+        "gemini"
+    } else if t.contains("claude code") {
+        "claude"
+    } else {
+        ""
+    }
+}
+
+/// The program an OSC 7501 report's `app=` names (`""` when none is known).
 fn app_in_title(title: &str) -> &'static str {
     let t = title.to_lowercase();
     if t.contains("claude") {
@@ -436,9 +452,24 @@ fn csi_key(params: &[u8], fin: u8) -> AgentKey {
 /// differs between programs.
 fn ctrl_chord(bytes: &[u8]) -> Option<char> {
     match bytes {
-        [0x02] | b"\x1b[98;5u" => Some('b'),
-        [0x06] | b"\x1b[102;5u" => Some('f'),
-        [0x04] | b"\x1b[100;5u" => Some('d'),
+        [0x02] => return Some('b'),
+        [0x06] => return Some('f'),
+        [0x04] => return Some('d'),
+        _ => {}
+    }
+    // Kitty: Ctrl alone (Caps Lock and Num Lock aside), pressed or repeated, any extra fields.
+    let params = bytes.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?;
+    let params = std::str::from_utf8(params).ok()?;
+    let fields: Vec<&str> = params.split(';').collect();
+    let cp: u32 = fields.first()?.split(':').next()?.parse().ok()?;
+    let mut mods_event = fields.get(1)?.split(':');
+    let mods: u32 = mods_event.next()?.parse().ok()?;
+    let event: u32 = mods_event.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    if event == 3 || mods.saturating_sub(1) & !(64 | 128) != 4 {
+        return None;
+    }
+    match char::from_u32(cp)? {
+        c @ ('b' | 'f' | 'd') => Some(c),
         _ => None,
     }
 }
@@ -724,8 +755,6 @@ pub(super) struct Fast {
     pub matched: usize,
     /// When the program last confirmed a key of this run (or the run began).
     pub progress: Option<Instant>,
-    /// When the last key of the run was typed.
-    pub last_key: Instant,
     /// A frame showed other text in the input since the last confirmation: the client's
     /// line is kept, and corrected if the settle window passes without the program showing it.
     pub stale: bool,
@@ -755,7 +784,7 @@ impl Fast {
     /// `fresh`: the last key before this one emptied the input (any text right of the
     /// caret is a placeholder). The run's text starts at the caret (the line left of it is
     /// not known): see [`Fast::learn`] for a run over the whole line.
-    pub fn start(snap: &Snap, fresh: bool, keymap: Keymap, now: Instant) -> Option<Fast> {
+    pub fn start(snap: &Snap, fresh: bool, keymap: Keymap) -> Option<Fast> {
         let (col, row) = snap.caret;
         if col >= snap.cols {
             return None;
@@ -794,7 +823,6 @@ impl Fast {
             lines: vec![Line { text: Vec::new(), point: 0 }],
             matched: 0,
             progress: None,
-            last_key: now,
             stale: false,
             seen: 0,
         })
@@ -814,7 +842,7 @@ impl Fast {
     ///
     /// The line wraps onto the next row only when it fills its row to the box's edge (or the
     /// last column) and the next row has blanks or the same border left of the input.
-    pub fn learn(snap: &Snap, fresh: bool, keymap: Keymap, now: Instant) -> Option<Fast> {
+    pub fn learn(snap: &Snap, fresh: bool, keymap: Keymap) -> Option<Fast> {
         let (ccol, crow) = snap.caret;
         let cols = snap.cols as usize;
         let mut d0 = 0i32;
@@ -901,7 +929,6 @@ impl Fast {
             lines: vec![Line { text, point }],
             matched: 0,
             progress: None,
-            last_key: now,
             stale: false,
             seen: 0,
         };
@@ -985,6 +1012,18 @@ impl Fast {
             }
             _ => line.apply(op, EchoMode::Application)?,
         };
+        if !self.cont.is_empty() {
+            // A wrapped line: the agents wrap at words (and some drop the blank a row breaks
+            // at), so an edit on an earlier row reflows the rows in ways this model does not
+            // know, and Home goes to the start of the row in some of them (Gemini CLI). Only
+            // edits and moves within the last row (End too: the row's end is the line's) are
+            // executed in the client.
+            let last_row = (self.nrows() - 1) * self.width as usize;
+            let changed = t.iter().zip(&next.text).position(|(a, b)| a != b).unwrap_or(t.len().min(next.text.len()));
+            if op == Op::Home || p < last_row || next.point < last_row || changed < last_row {
+                return None;
+            }
+        }
         if !self.fits(next.text.len()) || self.ops.len() >= MAX_OPS {
             return None;
         }
@@ -1217,10 +1256,9 @@ impl Predictor {
         });
         if named {
             self.agent_seen = true;
-            let app = app_in_title(title);
-            if !app.is_empty() {
-                self.app = app;
-            }
+            // A title naming an agent names the program in front: its keymap, or none known
+            // (the rules every agent shares), never the one of a program seen before.
+            self.app = app_named_by_title(title);
         }
     }
 
@@ -1239,8 +1277,8 @@ impl Predictor {
         self.keymap_override.unwrap_or_else(|| keymap_for(self.app))
     }
 
-    /// The settle window: how long after the last key (and the program's last confirmation)
-    /// a line the program does not show is corrected (clamped to 300 ms .. 10 s).
+    /// The settle window: how long after the oldest key the program does not show (or its last
+    /// confirmation) a line the program does not show is corrected (clamped to 300 ms .. 10 s).
     pub fn set_settle(&mut self, settle: Duration) {
         self.settle = settle.clamp(AGENT_SETTLE_MIN, AGENT_SETTLE_MAX);
     }
@@ -1401,7 +1439,7 @@ impl Predictor {
                 return self.miss(seq, now);
             }
             // The whole input line, read from the frame; for a character, else a run from the caret.
-            let run = Fast::learn(snap, fresh, keymap, now).or_else(|| if matches!(op, Op::Char(_)) { Fast::start(snap, fresh, keymap, now) } else { None });
+            let run = Fast::learn(snap, fresh, keymap).or_else(|| if matches!(op, Op::Char(_)) { Fast::start(snap, fresh, keymap) } else { None });
             let Some(run) = run else {
                 self.decision = if matches!(op, Op::Char(_)) {
                     "not drawn: text right of the caret, a mask or no room"
@@ -1418,10 +1456,15 @@ impl Predictor {
             self.fast = Some(run);
         }
         let f = self.fast.as_mut().expect("run");
+        if ctrl_chord(bytes) == Some('d') && f.last().point >= f.last().text.len() {
+            // Ctrl+D with nothing under the caret is the program's (an empty input: it exits).
+            self.decision = "not drawn: Ctrl+D with nothing to delete";
+            self.end_fast(seq, now, bytes);
+            return;
+        }
         if f.noop(op) {
             // Backspace at the line's start, End at its end, ...: the program does nothing either.
             self.decision = "drawn at once: the key changes nothing here";
-            f.last_key = now;
             return;
         }
         let Some(next) = f.apply(op) else {
@@ -1429,7 +1472,6 @@ impl Predictor {
             self.end_fast(seq, now, bytes);
             return;
         };
-        f.last_key = now;
         if !matches!(op, Op::Char(_)) {
             self.local_edits += 1;
         }
@@ -1564,17 +1606,29 @@ impl Predictor {
             };
             self.drops += 1;
             self.corrections += 1;
-            return self.drop_fast();
+            let typing = self.fast.as_ref().and_then(|f| f.ops.back()).is_some_and(|p| now.saturating_duration_since(p.sent_at) < self.settle);
+            let showing = self.drop_fast();
+            if typing {
+                // Typing went on: keys may still be on their way, and the next run waits for the
+                // program to draw them, or it would start from a line without them.
+                let before = self.snap.as_ref().map(|s| s.key);
+                self.gate = Some(Gate { seq: self.sent_seq, at: now, before, empties: false });
+            }
+            return showing;
         }
         false
     }
 
     pub(super) fn fast_deadline(&self) -> Option<Instant> {
-        // Typing keeps the client's line, and so does a slow program that keeps taking keys: the
-        // window counts from the last key or the program's last progress, whichever is later.
+        // A slow program that keeps taking keys keeps the client's line: the window counts from
+        // the oldest key it does not show yet or its last progress, whichever is later. Typing
+        // on does not extend it: once the program has shown none of the keys for the settle
+        // window (its line differs, or it never draws them), the screen shows its line even
+        // while keys keep coming, so a line the client got wrong is never what Enter sends
+        // unseen.
         let f = self.fast.as_ref()?;
-        f.ops.get(f.matched)?;
-        Some(f.progress.map_or(f.last_key, |p| p.max(f.last_key)) + self.settle)
+        let oldest = f.ops.get(f.matched)?.sent_at;
+        Some(f.progress.map_or(oldest, |p| p.max(oldest)) + self.settle)
     }
 }
 
@@ -1992,12 +2046,14 @@ mod tests {
             rig.out(&c);
             assert_eq!(input(rig.shows(agent.row)), want, "a state of the program's own");
         }
-        // Typing keeps the window open: a key 1.5 s later, then the program catches up.
+        // A key 1.5 s later, then the program catches up within the window, which counts from the
+        // oldest key it does not show yet (typing on does not extend it).
+        let t0 = rig.now;
         rig.now += Duration::from_millis(1500);
         assert!(!rig.p.expire(rig.now));
         rig.key(b"y");
         ahead.key(b"y");
-        assert_eq!(rig.p.next_deadline(), Some(rig.now + AGENT_SETTLE));
+        assert_eq!(rig.p.next_deadline(), Some(t0 + AGENT_SETTLE));
         rig.ack();
         deliver(&mut rig, &ahead);
         assert!(!rig.p.is_showing(), "confirmed");
@@ -2039,20 +2095,36 @@ mod tests {
             assert_eq!(rig.shows(21), format!("  {}", &t[78..]).trim_end(), "{what}: second row");
             assert_eq!(rig.p.overlay(&ctx(&rig.vt)).unwrap().cursor, ((2 + line.point % 78) as u16, (20 + line.point / 78) as u16), "{what}: caret");
         };
-        for (k, what) in [(&b"\x7f"[..], "Backspace on the second row"), (b"\x01", "Ctrl+A to the first row"), (b"\x1b[C", "Right"), (b"\x7f", "Backspace on the first row pulls the second row up"), (b"\x05", "Ctrl+E")] {
+        for (k, what) in [(&b"\x1b[D"[..], "Left on the second row"), (b"\x7f", "Backspace mid-row on the second row"), (b"\x05", "Ctrl+E"), (b"\x7f", "Backspace at the end")] {
             rig.key(k);
             let AgentKey::Edit(op) = agent_key(k) else { unreachable!() };
             ahead = ahead.apply(op, EchoMode::Application).unwrap();
-            assert!(rig.p.is_showing(), "{what}");
+            assert!(rig.p.is_showing(), "{what}: {}", rig.p.decision());
             expect(&rig, &ahead, what);
         }
+        assert_eq!(ahead.text[78..], ['t', 'a']);
         // The program draws the same: confirmed.
         rig.ack();
         draw(&mut rig, &ahead.text.iter().collect::<String>(), ahead.point);
         assert!(!rig.p.is_showing());
-        // A key that would take the line off its second row is the program's to draw.
-        rig.key(b"\x15");
-        assert!(!rig.p.is_showing(), "Ctrl+U would unwrap the line");
+        // The agents wrap at words: an edit on an earlier row reflows the rows otherwise, Home goes
+        // to the row's start in some, and a key that would take the line off its second row is
+        // the program's to draw. None of them is executed in the client.
+        let line: String = ahead.text.iter().collect();
+        for (k, at, what) in [
+            (&b"\x01"[..], ahead.point, "Ctrl+A"),
+            (b"\x1b[H", ahead.point, "Home"),
+            (b"\x17", ahead.point, "Ctrl+W into the first row"),
+            (b"\x15", ahead.point, "Ctrl+U"),
+            (b"\x7f", 40, "Backspace on the first row"),
+            (b"a", 40, "a character on the first row"),
+            (b"\x1b[D", 78, "Left from the second row to the first"),
+        ] {
+            let (mut rig, _) = started(Kind::Codex, PredictionMode::Agents, true);
+            draw(&mut rig, &line, at);
+            rig.key(k);
+            assert!(!rig.p.is_showing(), "{what}");
+        }
     }
 
     #[test]
@@ -2184,6 +2256,105 @@ mod tests {
         executes(&mut rig, &mut agent, b"\x1b[127u", "Kitty Backspace");
         assert_eq!(rig.shows(20), "› acd");
         executes(&mut rig, &mut agent, b"\x1b[102;3u", "Kitty Alt+F");
+        // Kitty Ctrl+B, Ctrl+F and Ctrl+D with Caps Lock or Num Lock on, repeated, or with event
+        // types reported are the same chords: the keymap's gates hold for them too.
+        let gemini = keymap_for("gemini");
+        for b in [&b"\x1b[98;69u"[..], b"\x1b[98;133u", b"\x1b[98;5:2u", b"\x1b[98;5:1u"] {
+            assert_eq!(agent_key_in(b, &gemini), AgentKey::Other, "{b:?}: Ctrl+B is a command in Gemini CLI");
+        }
+        for b in [&b"\x1b[100;69u"[..], b"\x1b[100;5:2u"] {
+            assert_eq!(agent_key_in(b, &km), AgentKey::Other, "{b:?}: Ctrl+D may exit");
+            assert_eq!(agent_key_in(b, &gemini), AgentKey::Edit(Op::Delete), "{b:?}");
+        }
+        assert_eq!(agent_key_in(b"\x1b[98;5:3u", &gemini), AgentKey::Ignore, "a release is nothing");
+        assert_eq!(agent_key_in(b"\x1b[98;7u", &km), AgentKey::Other, "Ctrl+Alt+B is no Ctrl+B");
+    }
+
+    #[test]
+    fn ctrl_d_with_nothing_under_the_caret_is_the_programs() {
+        // Gemini CLI deletes forward with Ctrl+D, but exits with it at an empty input.
+        for text in ["", "abc"] {
+            let (mut rig, _) = showing(Kind::Agy, text, text.len());
+            rig.p.set_title("Gemini CLI (regina)");
+            rig.key(b"\x04");
+            assert!(!rig.p.is_showing(), "{text:?}");
+            assert_eq!(rig.p.decision(), "not drawn: Ctrl+D with nothing to delete");
+        }
+        let (mut rig, agent) = showing(Kind::Agy, "abc", 1);
+        rig.p.set_title("Gemini CLI (regina)");
+        rig.key(b"\x04");
+        assert!(rig.p.is_showing(), "{}", rig.p.decision());
+        assert_eq!(rig.shows(agent.row), format!("{:<79}│", "│ > ac"));
+    }
+
+    #[test]
+    fn typing_on_does_not_keep_a_line_the_program_does_not_show() {
+        // The client moves a word left; the program does not (it does not bind the key) and
+        // appends every next key at its end. Typing on every 300 ms does not keep the client's
+        // line: once the program has shown none of it for the settle window, its line shows.
+        let (mut rig, mut agent) = showing(Kind::Claude, "fix the bug", 11);
+        let t0 = rig.now;
+        rig.key(b"\x1b[1;5D");
+        assert!(rig.p.is_showing());
+        rig.ack();
+        deliver(&mut rig, &agent);
+        let mut corrected = None;
+        for i in 1..=10 {
+            rig.now = t0 + Duration::from_millis(300 * i);
+            if rig.p.expire(rig.now) {
+                corrected = Some(rig.now);
+                break;
+            }
+            rig.key(b"x");
+            assert!(rig.p.is_showing());
+            agent.key(b"x");
+            rig.ack();
+            deliver(&mut rig, &agent);
+            assert_ne!(rig.shows(agent.row), agent.truth(), "the client's (wrong) line is drawn meanwhile");
+        }
+        assert_eq!(corrected, Some(t0 + Duration::from_millis(2100)), "corrected within the settle window of the first key it never showed");
+        assert_eq!(rig.shows(agent.row), agent.truth());
+        assert_eq!(rig.p.correction_count(), 1);
+        // A key typed right then waits for the program to draw it (others may be on their way).
+        rig.key(b"y");
+        assert!(!rig.p.is_showing());
+        agent.key(b"y");
+        rig.ack();
+        deliver(&mut rig, &agent);
+        rig.key(b"z");
+        assert!(rig.p.is_showing(), "the program answered: drawn at once again ({})", rig.p.decision());
+    }
+
+    #[test]
+    fn a_key_the_instant_model_cannot_take_ends_its_run() {
+        // A composition starts while a run is drawn: the run goes at once.
+        let (mut rig, _) = showing(Kind::Claude, "abc", 3);
+        rig.key(b"\x7f");
+        assert!(rig.p.is_showing());
+        rig.seq += 1;
+        let c = PredictContext { marked: true, ..ctx(&rig.vt) };
+        let vt = &rig.vt;
+        rig.p.on_input(rig.seq, "é".as_bytes(), &c, rig.now, |col, row| vt.prediction_char(col, row));
+        assert!(!rig.p.is_showing(), "not kept drawn until the settle window without the key");
+    }
+
+    #[test]
+    fn the_keymap_follows_the_program_named_and_goes_with_it() {
+        let mut p = Predictor::new();
+        p.attach(true);
+        p.set_title("✳ Port the gemini client");
+        assert!(p.is_agent(), "an agent's name");
+        assert_eq!(p.app(), "", "a task in an agent's title is not the program's name");
+        p.set_title("Gemini CLI (regina)");
+        assert_eq!(p.app(), "gemini");
+        p.set_title("◇  Ready (regina)");
+        assert_eq!(p.app(), "gemini", "Gemini CLI's dynamic title names no program");
+        p.set_title("opencode");
+        assert_eq!(p.app(), "", "another agent: not Gemini CLI's keymap");
+        p.set_title("Gemini CLI (regina)");
+        p.on_passive_input(1, b"\x1b[I");
+        p.on_pty_state(FLAG_ECHO | FLAG_ICANON, 1, Instant::now());
+        assert_eq!(p.app(), "", "a line-mode PTY: the agent is gone, and its keymap with it");
     }
 
     #[test]

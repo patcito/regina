@@ -1562,6 +1562,8 @@ impl Predictor {
             // agent exited, or something it ran reads the terminal): what the program said
             // about itself before (a status report, its name in the title) no longer counts.
             self.agent_seen = false;
+            // Nor does its keymap: the next agent started here may be another.
+            self.app = "";
         }
         if mode == EchoMode::NoEcho {
             self.forget_prompts();

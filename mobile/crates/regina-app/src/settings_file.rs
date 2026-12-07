@@ -256,8 +256,8 @@ pub fn prediction_mode(dir: &Path) -> Option<String> {
     matches!(mode, "off" | "conservative" | "agents" | "everywhere").then(|| mode.to_string())
 }
 
-/// `prediction_settle_ms` of settings.json: how long after the last key an agent's input line
-/// executed in the client waits before it is compared with the program's and corrected
+/// `prediction_settle_ms` of settings.json: how long an agent's input line executed in the
+/// client that the program does not show stays drawn before it is corrected to the program's
 /// (docs/instant-typing.md). Read on its own, as `prediction_mode`. `None`: absent, not a whole
 /// number, or outside 300 ..= 10000 (the default, 2000).
 pub fn prediction_settle_ms(dir: &Path) -> Option<u64> {

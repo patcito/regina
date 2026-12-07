@@ -63,8 +63,8 @@ pub struct Settings {
     /// How aggressively to predict when `echo_prediction` is on (Settings: "Instant typing
     /// prediction", `prediction_mode`): agents' input at once by default.
     pub prediction_mode: PredictionMode,
-    /// How long after the last key an agent's input line executed in the client is compared with
-    /// the program's and corrected (`prediction_settle_ms`, 2 s; docs/instant-typing.md).
+    /// How long an agent's input line executed in the client that the program does not show
+    /// stays drawn before it is corrected to the program's (`prediction_settle_ms`, 2 s; docs/instant-typing.md).
     pub prediction_settle: Duration,
     /// The terminal's colours.
     pub theme: Theme,

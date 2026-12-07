@@ -60,8 +60,13 @@ drawn. When the line cannot be read for sure the key waits for the agent instead
   agent's, they may accept it);
 - a gap of three blanks or more inside the text (a hint on the same row);
 - a row below that looks like the line's continuation while the line does not fill its row
-  to the edge (the agent wraps at words, which the copy does not model); an edit that
-  would change how many rows the wrapped line takes is the agent's too.
+  to the edge (the agent wraps at words, which the copy does not model).
+
+On a line the agent wraps over several rows, only the keys that edit or move within its
+last row are executed in the client: the agents wrap at words (some drop the blank a row
+breaks at), so an edit on an earlier row reflows the rows in ways the copy does not know,
+and Home and Ctrl+A go to the start of the row in some of them. Those keys, and an edit
+that would change how many rows the line takes, are the agent's.
 
 **Words, per agent.** What a word is, and which of Ctrl+B, Ctrl+F and Ctrl+D edit, is the
 agent's own, kept as a table per program (`KEYMAPS` in `shared/echo-predict/src/agent.rs`,
@@ -75,15 +80,24 @@ recognised from the title or the `app=` of an OSC 7501 report):
 - Gemini CLI, from its source: Ctrl+W and Alt+Backspace delete a vim word (a run of
   letters, digits and `_`, or a run of punctuation), Alt+D deletes to the next vim word,
   word moves follow `Intl.Segmenter` (not predicted on a line where that may differ from
-  letters-and-digits runs), Ctrl+B is not a move, Ctrl+D deletes forward.
+  letters-and-digits runs), Ctrl+B is not a move, Ctrl+D deletes forward (with nothing
+  under the caret it is Gemini CLI's: at an empty input it exits).
+
+The program is known by its own name only: `Gemini CLI (folder)` or `Claude Code` in the
+title, or `app=` in an OSC 7501 report. An agent's title that is the task at hand ("Port the
+gemini client") changes nothing, a title naming another agent goes back to the shared rules,
+and so does a line-mode PTY (the agent is gone).
 
 **Reconciled lazily.** The agent's frames do not take the drawn line back. A frame
 showing the line after some of the keys confirms them; a frame behind, or showing other
 text (the agent redrawing late, in pieces, or a state of its own in between), keeps the
-client's line drawn without a flicker. Once no key was typed and the agent confirmed
-nothing for the **settle window** (2 s, `prediction_settle_ms`), the client compares: if
-the agent still does not show the client's line, the drawn line goes and the screen shows
-the agent's (a correction). A frame where the input line itself is gone (the prompt's row
+client's line drawn without a flicker. Once the agent has confirmed nothing for the
+**settle window** (2 s, `prediction_settle_ms`) since the oldest key it does not show yet,
+the drawn line goes and the screen shows the agent's (a correction). Typing on does not
+extend the window (an agent that keeps taking keys does): a line the client got wrong is
+shown for no longer than the window, even while typing goes on; after a correction while
+keys are still coming, the next key is drawn once the agent has drawn the ones before. A
+frame where the input line itself is gone (the prompt's row
 changed left of the input, a resize, the alternate screen left) or where the agent masked
 a key drops the drawn line at once.
 
@@ -129,9 +143,9 @@ A plain shell keeps the conservative rules of the README's echo-prediction secti
 | `agents` (default) | as `conservative`, and every key at once in a terminal running an agent |
 | `everywhere` | as `agents`, and every key at once in any full-screen program |
 
-`"prediction_settle_ms"` (300 to 10000, default 2000): the settle window, how long after the
-last key (and the agent's last confirmation) a line typed or edited in the client that the
-agent does not show is replaced by the agent's.
+`"prediction_settle_ms"` (300 to 10000, default 2000): the settle window, how long a line typed
+or edited in the client that the agent does not show stays drawn (from the oldest key it does
+not show, or its last confirmation) before it is replaced by the agent's.
 
 ## Asking for no prediction: `CSI ? 7578 h`
 
