@@ -883,7 +883,7 @@ impl Fast {
             return None;
         }
         let row = (crow as i32 + d0) as u16;
-        let mut run = Fast {
+        let run = Fast {
             row,
             start: s as u16,
             cols: snap.cols,
@@ -905,14 +905,8 @@ impl Fast {
             stale: false,
             seen: 0,
         };
-        if !run.fits(len) {
-            return None;
-        }
-        if placeholder {
-            // What the row shows is a placeholder, not the line.
-            run.initial = trimmed(&raw).to_vec();
-        }
-        Some(run)
+        // `initial`: what the row shows (with a placeholder, not the line), blanked by the overlay.
+        run.fits(len).then_some(run)
     }
 
     /// Rows the line takes (`1` unless it wraps).
@@ -1369,6 +1363,14 @@ impl Predictor {
         if ctx.at_ground && !ctx.held {
             // The screen is a finished frame: read it fresh.
             self.snap = Snap::take(ctx, cell_at);
+        }
+        if self.fast.is_some() && self.snap.as_ref().is_some_and(Snap::secret) {
+            // A secret prompt appeared while a run lives on (a run is kept over differing frames):
+            // nothing more is executed in the client here.
+            if self.drop_fast() {
+                self.last_drop = "a secret prompt";
+                self.drops += 1;
+            }
         }
         if self.fast.is_none() {
             let gate_open = match self.gate {
@@ -2090,6 +2092,13 @@ mod tests {
             assert!(!rig.p.is_showing(), "{k:?}");
         }
         assert!(rig.p.secret_here());
+        // A secret prompt drawn above a line that is still being edited ends the run there.
+        let (mut rig, agent) = showing(Kind::Claude, "abc", 3);
+        rig.key(b"\x7f");
+        assert!(rig.p.is_showing());
+        rig.out(format!("\x1b[20;1H\x1b[2KPassword:\x1b[21;{}H", agent.caret().0 + 1).as_bytes());
+        rig.key(b"\x7f");
+        assert!(!rig.p.is_showing(), "nothing more executed under a secret prompt");
         // The program asked for no prediction.
         let (mut rig, _) = showing(Kind::Claude, "abc", 3);
         rig.out(NO_PREDICT_ON);
