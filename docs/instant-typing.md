@@ -7,6 +7,40 @@ agent's prompt (Claude Code, Codex, Antigravity, opencode, Gemini, ...) that is 
 cautious: the agent repaints its whole input box on every key, often late, and the
 first keys of every prompt waited a round trip and the program's own time.
 
+## What is typed is drawn, period
+
+Once a key is drawn at once, typing into the agent's input is never held back again until a
+key that ends the line (Enter, Escape, ...). The client's own copy of the line is the truth and
+is drawn first, in the frame each key is typed in; the agent's frames only reconcile it, lazily,
+afterwards. Nothing the link, the core or the agent does holds back or delays a typed key:
+
+- **A line that reaches the end of its row** goes on to the next row at once, laid out by words
+  as the agents wrap their input (and moved up a row when the box sits at the bottom of the
+  screen, as such a box moves). Up to 0.1.46 the key past the row's end ended the line drawn in
+  the client: the keys not echoed yet went off the screen, and the next keys waited for the agent
+  to draw them, so the display froze in the middle of a sentence and came back once the agent
+  caught up (the freeze reported from 0.1.46). The agent's own row breaks, once it shows the
+  line, are kept, so the text then wraps as the agent wraps it.
+- **Typing on keeps the line.** The settle window counts from the last key typed (or the agent's
+  last progress): a line is never corrected while keys keep coming, only once typing paused for
+  the window, and the next key is then drawn at once on the agent's line.
+- **A late frame** showing an older state of the line (a spinner repainting what the agent had
+  before) never takes typed text off the screen, even after the agent confirmed it.
+- **A terminal query** (cursor position, colours) answered while typing leaves the line drawn;
+  so does a core saying the same grid size again.
+- **A frame where the prompt is not found** (the agent drew something else there, or moved its
+  box) keeps the line as a frame showing other text does.
+- **A long line never fills up:** the oldest states the agent has not shown are folded.
+- **The client's own path:** a key is sent and drawn before the output waiting in the app is
+  parsed (a large frame, another terminal's flood, history), which goes in right after.
+
+`mobile/crates/regina-terminal/tests/typing_freeze.rs` types a 124-key sentence with a typo fixed
+on the way at 14 keys a second into a Claude-like prompt over a link that delays, stalls with a
+redraw left open, reorders and repeats ACKs, carries large frames, late and stale echoes and
+terminal queries, to an agent taking 15 to 300 ms a key, with a selection made part way. After
+every key the next frame must show everything typed so far, no later frame may show less, and
+the PTY gets every key unchanged and in order. It fails on 0.1.46 at the key past the row's end.
+
 ## What it does
 
 In a terminal running an agent, every printable key is drawn **in the frame it is typed
@@ -27,7 +61,8 @@ agent's own repaints until the agent draws the same text:
 - Enter, Escape, Tab, Up and Down, control keys, pastes, clicks, a resize, leaving the
   alternate screen, and keys the model does not know drop what is drawn at once; nothing
   predicted survives an Enter. After such a key, the next key is drawn once the agent has
-  visibly answered it.
+  visibly answered it (the input is cleared or moved; a key drawn before that would be drawn
+  where it will not be).
 - Keys sent in the Kitty keyboard protocol (`CSI u`) are the keys they stand for; key
   releases are nothing. Wide characters (CJK, emoji), compositions (IME, dead keys) and `?`
   or `!` as the first key of an empty prompt are not drawn early.
@@ -62,7 +97,9 @@ drawn. When the line cannot be read for sure the key waits for the agent instead
 - a row below that looks like the line's continuation while the line does not fill its row
   to the edge (the agent wraps at words, which the copy does not model).
 
-On a line the agent wraps over several rows, only the keys that edit or move within its
+On a line the client wrapped itself (it grew past its row while typing), every editing key
+but Home, End, Ctrl+U and Ctrl+K is executed in the client, the line laid out again by words.
+On a line read from the screen over several rows, only the keys that edit or move within its
 last row are executed in the client: the agents wrap at words (some drop the blank a row
 breaks at), so an edit on an earlier row reflows the rows in ways the copy does not know,
 and Home and Ctrl+A go to the start of the row in some of them. Those keys, and an edit
@@ -91,22 +128,20 @@ and so does a line-mode PTY (the agent is gone).
 **Reconciled lazily.** The agent's frames do not take the drawn line back. A frame
 showing the line after some of the keys confirms them; a frame behind, or showing other
 text (the agent redrawing late, in pieces, or a state of its own in between), keeps the
-client's line drawn without a flicker. Once the agent drew other text and has confirmed
-nothing for the **settle window** (2 s, `prediction_settle_ms`) since the oldest key it does
-not show yet, the drawn line goes and the screen shows the agent's (a correction). Typing on
-does not extend the window (an agent that keeps taking keys does): a line the client got
-wrong is shown for no longer than the window, even while typing goes on; after a correction
-while keys are still coming, the next key is drawn once the agent has drawn the ones before.
+client's line drawn without a flicker. Once the agent drew other text and neither a key was
+typed nor anything confirmed for the **settle window** (2 s, `prediction_settle_ms`), the
+drawn line goes and the screen shows the agent's (a correction). Typing on extends the window:
+what is typed is drawn while keys come, and a line the client got wrong is corrected once
+typing pauses; the next key is drawn at once, on the agent's line.
 
 An agent that only lags (every frame shows an older state of the client's line, or none of
-the keys) gets four windows (8 s) before a correction: its echo, however late, catches up
-with what is drawn. **The echo is compared first, never redrawn:** a frame showing the
+the keys) gets four windows (8 s) after the last key or its last progress before a
+correction: its echo, however late, catches up with what is drawn. **The echo is compared first, never redrawn:** a frame showing the
 client's line, or any state of it on the way there (a key and its undoing bring back a line
 already drawn: the latest such state counts), confirms the keys and changes no cell on the
-screen, no cursor move, and the typing trace counts it as confirmed, not corrected. A frame
-where the input line itself is gone (the prompt's row
-changed left of the input, a resize, the alternate screen left) or where the agent masked
-a key drops the drawn line at once.
+screen, no cursor move, and the typing trace counts it as confirmed, not corrected. A resize,
+the alternate screen left, or a mask the agent drew where a key was drawn drops the drawn line
+at once; a frame where the line's prompt is not found keeps it as other text does.
 
 ## Recognising an agent
 
@@ -151,8 +186,8 @@ A plain shell keeps the conservative rules of the README's echo-prediction secti
 | `everywhere` | as `agents`, and every key at once in any full-screen program |
 
 `"prediction_settle_ms"` (300 to 10000, default 2000): the settle window, how long a line typed
-or edited in the client that the agent does not show stays drawn (from the oldest key it does
-not show, or its last confirmation) before it is replaced by the agent's.
+or edited in the client that the agent does not show stays drawn (from the last key typed, or its
+last confirmation) before it is replaced by the agent's.
 
 ## Asking for no prediction: `CSI ? 7578 h`
 
@@ -185,7 +220,9 @@ cd shared && ZIG=$(mise where zig@0.16.0)/zig cargo test -p regina-echo keypress
 With a typing trace on (docs/typing-trace.md) every editing key is logged with its name
 (`"edit": "word_rubout"`, ...) and whether it was executed in the client, and the report
 counts them per key (`backspace 3/3, word_rubout 1/2`) with the corrections made after the
-settle window (`corrected after the settle window: 1`).
+settle window (`corrected after the settle window: 1`) and the freezes (`freezes: 0`): a key
+typed into a line drawn at once that the next frame did not show, either not drawn at all or
+painted more than one frame (16.7 ms) after it was typed.
 
 `mobile/crates/regina-client/tests/latency.rs` measures the part prediction hides against
 a real core on a slowed loopback: key to ACK and key to the program's echo for bash, a

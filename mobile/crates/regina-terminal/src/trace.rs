@@ -21,6 +21,10 @@
 //! - `frame`: a frame drawn with `predicting`.
 //! - `paint`: a frame given to the app after keys drawn at once: `keys` and `ms`, the slowest
 //!   key to local paint (the report's `key to local paint`).
+//! - `freeze`: typing froze on the screen: `why` `"late paint"` (keys drawn at once reached a
+//!   frame more than one frame, [`ONE_FRAME`], after they were typed: `keys`, `ms`) or `"not
+//!   drawn"` (a character or an editing key typed right after one that was drawn at once was not
+//!   drawn itself: `seq`, `reason`, the predictor's). Never at a secret.
 //! - `focus`, `resize`, `agent` (an agent was recognised), `stop` (`why`).
 //!
 //! Typed and printed text is left out unless the trace was started with text, and even then
@@ -42,6 +46,9 @@ pub const MAX_DURATION: Duration = Duration::from_secs(600);
 /// The most trace files (logs and reports) kept in the folder: older ones are deleted when a
 /// trace starts.
 pub const MAX_FILES: usize = 40;
+
+/// One frame at 60 Hz: a key drawn at once must reach the screen within it.
+pub const ONE_FRAME: Duration = Duration::from_micros(16_667);
 
 /// The marker phrase that starts a trace when one is armed: `typing from agent <name>` then
 /// Enter; `typing from agent stop` stops it.
@@ -103,6 +110,8 @@ struct KeyStat {
     edit: Option<String>,
     /// The first frame the app was given after the key (a key drawn at once is in it).
     painted: Option<Instant>,
+    /// Typing froze at this key (see the `freeze` event).
+    froze: bool,
 }
 
 /// A running trace.
@@ -118,6 +127,8 @@ pub struct Trace {
     dropped_after_contradiction: u32,
     /// Drops that corrected the client's line after the settle window.
     corrected: u32,
+    /// The longest a key drawn at once waited for its frame past [`ONE_FRAME`].
+    worst_freeze: Duration,
 }
 
 impl Trace {
@@ -161,7 +172,7 @@ impl Trace {
                 }
             })
             .unwrap_or_else(|| Err(io::Error::other("no free trace file name")))?;
-        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0, corrected: 0 };
+        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0, corrected: 0, worst_freeze: Duration::ZERO };
         let (label, text) = (t.opts.label.clone(), t.opts.text);
         t.write(now, "start", json!({"label": label, "keeps_text": text, "cols": cols, "rows": rows}));
         Ok(t)
@@ -215,14 +226,21 @@ impl Trace {
             f["text"] = json!(String::from_utf8_lossy(bytes));
         }
         self.write(at, "key", f);
-        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string), painted: None });
+        // Typing that was drawn at once and stops being drawn mid-line is a freeze on the screen.
+        let typing = key_class(bytes) == "printable" || edit.is_some();
+        // Only the instant model's misses (`not drawn: ...`): the conservative rules never drew the line at once.
+        let froze = typing && !predicted && !secret && why.starts_with("not drawn") && self.keys.last().is_some_and(|k| k.predicted);
+        if froze {
+            self.write(at, "freeze", json!({"why": "not drawn", "seq": seq, "reason": why}));
+        }
+        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string), painted: None, froze });
     }
 
     /// A frame was given to the app to draw: the keys typed since are on the screen if they were
     /// drawn at once (`key to local paint` in the report; a `paint` event names the slowest).
     pub fn painted(&mut self, at: Instant) {
         let mut slowest: Option<Duration> = None;
-        let mut n = 0;
+        let (mut n, mut late) = (0, 0);
         for k in self.keys.iter_mut().rev() {
             if k.painted.is_some() {
                 break;
@@ -230,11 +248,21 @@ impl Trace {
             k.painted = Some(at);
             if k.predicted {
                 n += 1;
-                slowest = slowest.max(Some(at.saturating_duration_since(k.at)));
+                let d = at.saturating_duration_since(k.at);
+                slowest = slowest.max(Some(d));
+                if d > ONE_FRAME {
+                    k.froze = true;
+                    late += 1;
+                }
             }
         }
         if let Some(d) = slowest {
-            self.write(at, "paint", json!({"keys": n, "ms": (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0}));
+            let ms = (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            self.write(at, "paint", json!({"keys": n, "ms": ms}));
+            if late > 0 {
+                self.worst_freeze = self.worst_freeze.max(d);
+                self.write(at, "freeze", json!({"why": "late paint", "keys": late, "ms": ms}));
+            }
         }
     }
 
@@ -364,12 +392,19 @@ impl Trace {
         r += &line("keystroke to ACK", &ack);
         r += &line("program answer after ACK", &lag);
         r += &line("key to local paint", &paint);
+        let not_drawn = self.keys.iter().filter(|k| k.froze && !k.predicted).count();
+        let late = self.keys.iter().filter(|k| k.froze && k.predicted).count();
+        r += &format!(
+            "freezes: {} ({not_drawn} keys not drawn mid-line, {late} painted later than one frame, longest {:.0} ms)\n",
+            not_drawn + late,
+            ms(self.worst_freeze)
+        );
         r += &self.edit_report();
         r += &format!(
             "\npredictions dropped: {} ({} because the program drew something else)\ncorrected after the settle window: {}\nlongest wait for a key: {:.0} ms\n",
             self.drops, self.dropped_after_contradiction, self.corrected, stall
         );
-        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\nkey to local paint: from a key drawn at once to the first frame the app was given after it (the client's own time).\n";
+        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\nkey to local paint: from a key drawn at once to the first frame the app was given after it (the client's own time).\nfreezes: keys typed into a line drawn at once that the next frame did not show (not drawn, or painted later than one frame, 16.7 ms).\n";
         r
     }
 }
@@ -615,9 +650,38 @@ mod tests {
         let log = t.path().to_path_buf();
         let r = std::fs::read_to_string(t.stop(t0, "test").unwrap()).unwrap();
         assert!(r.contains("key to local paint           p50      3 ms   p95      3 ms   max      4 ms"), "{r}");
+        assert!(r.contains("freezes: 0 (0 keys not drawn mid-line, 0 painted later than one frame"), "{r}");
         let paints: Vec<_> = lines(&log).into_iter().filter(|l| l["ev"] == "paint").collect();
         assert_eq!(paints.len(), 1, "only frames that showed a key drawn at once: {paints:?}");
         assert_eq!((paints[0]["keys"].as_u64(), paints[0]["ms"].as_f64()), (Some(2), Some(4.0)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_freeze_is_recorded_when_a_key_misses_its_frame_or_is_not_drawn_mid_line() {
+        let d = dir("freeze");
+        let t0 = Instant::now();
+        let mut t = Trace::start(&d, TraceOptions::default(), 80, 24, t0).unwrap();
+        t.key(t0, b"a", 1, true, "drawn at once", false, None);
+        t.painted(t0 + Duration::from_millis(5));
+        // Drawn at once but its frame came 120 ms later (the client's own path stalled).
+        t.key(t0 + Duration::from_millis(10), b"b", 2, true, "drawn at once", false, None);
+        t.painted(t0 + Duration::from_millis(130));
+        // Not drawn right after a key that was: typing froze on the screen.
+        t.key(t0 + Duration::from_millis(140), b"c", 3, false, "not drawn: waiting for the program to answer an earlier key", false, None);
+        t.painted(t0 + Duration::from_millis(141));
+        // Not drawn, but at a secret or after Enter: no freeze.
+        t.key(t0 + Duration::from_millis(150), b"\r", 4, false, "not drawn: Enter", false, None);
+        t.key(t0 + Duration::from_millis(160), b"d", 5, false, "not drawn: waiting for the program", false, None);
+        t.key(t0 + Duration::from_millis(170), b"e", 6, true, "drawn at once", false, None);
+        t.key(t0 + Duration::from_millis(180), b"p", 7, false, "not drawn: a secret prompt", true, None);
+        let log = t.path().to_path_buf();
+        let r = std::fs::read_to_string(t.stop(t0, "test").unwrap()).unwrap();
+        assert!(r.contains("freezes: 2 (1 keys not drawn mid-line, 1 painted later than one frame, longest 120 ms)"), "{r}");
+        let freezes: Vec<Value> = lines(&log).into_iter().filter(|l| l["ev"] == "freeze").collect();
+        assert_eq!(freezes.len(), 2, "{freezes:?}");
+        assert_eq!((freezes[0]["why"].as_str(), freezes[0]["ms"].as_f64()), (Some("late paint"), Some(120.0)));
+        assert_eq!((freezes[1]["why"].as_str(), freezes[1]["seq"].as_u64()), (Some("not drawn"), Some(3)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Typing in an agent no longer freezes in the middle of a sentence.** In 0.1.46 the keys typed into an agent's prompt showed at once, until the line reached the end of its row: the key past the edge was not drawn, the keys the agent had not echoed yet disappeared, and every next key waited for the agent to draw the ones before, so the display stopped mid-sentence and came back a moment later (sometimes with a letter misplaced). Now what you type is drawn, period: the line goes on to the next row at once, wrapped at words as the agents wrap it (and moved up when the prompt sits at the bottom of the screen), and the app's own copy of the line stays on the screen whatever the agent, the core or the network do meanwhile. A slow agent, a stalled connection, a redraw left open, reordered acknowledgements, large frames, a late redraw of an older line, a terminal query, a selection or the same size said again by the core never hold a key back or take typed text off the screen. The app's line is corrected to the agent's only once you stopped typing for the settle window (2 seconds), never while you type, and the next key is drawn at once. A key is also drawn before the output waiting in the app is parsed. The typing trace now records freezes (a key typed into a line drawn at once that the next frame did not show) and its report counts them. Every key still reaches the program unchanged and in order. See docs/instant-typing.md.
+
 ## [0.1.46] - 2026-12-07
 
 ### Improved
