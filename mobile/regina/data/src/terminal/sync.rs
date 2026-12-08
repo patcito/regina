@@ -43,8 +43,55 @@ pub const UNIT_BYTES: usize = 32 << 10;
 /// The most stream events one unit applies.
 pub const UNIT_EVENTS: usize = 64;
 
-/// Callers on the drawing thread waiting for the sessions' lock: the sync work lets them go first.
+/// Answers of the drawing thread running ([`Answering`]) and callers waiting for the sessions' lock: the
+/// sync work lets them go first.
 pub(super) static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// The longest the sync work lets the drawing thread go first. Past it, the next unit takes its turn at
+/// the lock (the drawing thread waits for that one unit): answers coming back to back (a held key's
+/// repeat on a slow phone) can delay the server's output, never stop it, so the screen keeps showing what
+/// the agent does at least this often.
+pub const MAX_DEFER: Duration = Duration::from_millis(50);
+
+/// The sync work was put off for [`MAX_DEFER`] and waits for the lock: the drawing thread lets it go first.
+static SYNC_TURN: AtomicBool = AtomicBool::new(false);
+
+/// An answer of the drawing thread is running: no unit of sync work starts until it ends (one that is
+/// running when it starts finishes first), so an answer waits for one unit at most, however many times it
+/// takes the sessions' lock.
+pub struct Answering(());
+
+impl Answering {
+    pub fn new() -> Answering {
+        WAITING.fetch_add(1, Ordering::SeqCst);
+        Answering(())
+    }
+}
+
+impl Default for Answering {
+    fn default() -> Self {
+        Answering::new()
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The drawing thread, before it takes the sessions' lock: when the sync work was put off for
+/// [`MAX_DEFER`] it goes first (it takes the lock at once, so this is the wait for one unit; bounded in
+/// case that thread is gone).
+pub(super) fn after_sync_turn() {
+    if !SYNC_TURN.load(Ordering::SeqCst) {
+        return;
+    }
+    let since = Instant::now();
+    while SYNC_TURN.load(Ordering::SeqCst) && since.elapsed() < MAX_DEFER {
+        std::thread::yield_now();
+    }
+}
 
 /// Whether queued output is applied on a thread of its own (the app); off, it waits for [`step`]
 /// (a test that interleaves the two threads' work itself).
@@ -135,6 +182,12 @@ pub fn enqueue(key: &str, event: StreamEvent) {
 pub fn set_thread(on: bool) {
     THREAD.store(on, Ordering::SeqCst);
     bell().0.notify_all();
+    // Off: the thread running finishes what it was doing and stops, so the test alone applies from here.
+    let since = Instant::now();
+    while !on && STARTED.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(5) {
+        bell().0.notify_all();
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Stream events queued and not applied yet, every terminal's.
@@ -158,12 +211,20 @@ pub fn wait_idle(timeout: Duration) -> bool {
     }
 }
 
-/// The sessions, for the sync work: only once no answer of the drawing thread waits for them, and let
-/// go again at once when one came while this one was waiting for the lock.
+/// The sessions, for the sync work: only once no answer of the drawing thread runs or waits for them, and
+/// let go again at once when one came while this one was waiting for the lock; past [`MAX_DEFER`], at its
+/// turn whatever the drawing thread does.
 fn registry_low() -> MutexGuard<'static, Registry> {
+    let since = Instant::now();
     loop {
         let mut spins = 0u32;
         while WAITING.load(Ordering::SeqCst) > 0 {
+            if since.elapsed() >= MAX_DEFER {
+                SYNC_TURN.store(true, Ordering::SeqCst);
+                let r = registry_lock();
+                SYNC_TURN.store(false, Ordering::SeqCst);
+                return r;
+            }
             spins += 1;
             if spins < 64 {
                 std::thread::yield_now();
@@ -194,6 +255,12 @@ pub struct Unit {
     pub locked: regina_terminal::Work,
     /// Bytes of a history rebuild done without the lock.
     pub built: usize,
+}
+
+/// When typing will have paused for [`regina_terminal::TYPING_PAUSE`] in every terminal (`None`: nothing
+/// was typed).
+fn paused_until(r: &Registry) -> Option<std::time::Instant> {
+    r.sessions.values().filter_map(|e| e.session.last_input()).max().map(|t| t + regina_terminal::TYPING_PAUSE)
 }
 
 fn add(a: &mut regina_terminal::Work, before: regina_terminal::Work, after: regina_terminal::Work) {
@@ -278,6 +345,7 @@ fn apply(key: &str, epoch: u64, events: Vec<StreamEvent>, bytes: usize) -> Unit 
         let mut r = registry_low();
         let (t0, at) = (Instant::now(), super::clock());
         let allowed = r.behaviour.clipboard_write;
+        let quiet = paused_until(&r).is_none_or(|p| at >= p);
         let Some(e) = r.sessions.get_mut(key).filter(|e| e.epoch == epoch) else { return unit };
         let before = e.session.work();
         for event in events {
@@ -294,7 +362,8 @@ fn apply(key: &str, epoch: u64, events: Vec<StreamEvent>, bytes: usize) -> Unit 
                 copies.push(text);
             }
         }
-        let job = e.session.take_history_job(at);
+        // Reading the scrollback out holds every terminal: it waits for typing to pause in all of them.
+        let job = if quiet { e.session.take_history_job(at) } else { None };
         add(&mut unit.locked, before, e.session.work());
         let now = Instant::now();
         unit.held = now - t0;
@@ -347,8 +416,11 @@ pub fn idle_step(now: Instant) -> (Vec<Unit>, Option<Instant>) {
     let mut next: Option<Instant> = None;
     {
         let mut r = registry_low();
+        // The sessions share the lock this holds: a scan of one terminal waits for typing to pause in all.
+        let paused = paused_until(&r);
+        let due = |e: &super::Entry| e.session.next_sync_deadline().map(|d| paused.map_or(d, |p| d.max(p)));
         for (key, e) in r.sessions.iter_mut() {
-            if e.session.next_sync_deadline().is_some_and(|d| d <= now) {
+            if due(e).is_some_and(|d| d <= now) {
                 let t0 = Instant::now();
                 let before = e.session.work();
                 let job = e.session.take_history_job(now);
@@ -365,7 +437,7 @@ pub fn idle_step(now: Instant) -> (Vec<Unit>, Option<Instant>) {
                     }
                 }
             }
-            if let Some(d) = e.session.next_sync_deadline() {
+            if let Some(d) = due(e) {
                 next = Some(next.map_or(d, |n| n.min(d)));
             }
         }
@@ -401,7 +473,8 @@ fn run() {
             continue;
         }
         let now = Instant::now();
-        if due_at.is_some_and(|t| t <= now) {
+        // Turned off (a test drives the work itself): the idle work too is the test's from now on.
+        if due_at.is_some_and(|t| t <= now) && THREAD.load(Ordering::SeqCst) {
             due_at = std::panic::catch_unwind(|| idle_step(now).1).unwrap_or(None);
         }
         let i = inbox();
@@ -543,13 +616,67 @@ mod tests {
         // An answer waits for the lock: a unit does not start meanwhile.
         WAITING.fetch_add(1, Ordering::SeqCst);
         let worker = std::thread::spawn(step);
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(MAX_DEFER / 3);
         assert_eq!(super::super::work(key).unwrap(), before, "nothing applied while an answer waits");
         WAITING.fetch_sub(1, Ordering::SeqCst);
         let unit = worker.join().unwrap().expect("a unit");
         assert_eq!((unit.events, unit.span), (1, "apply"));
         assert_eq!(shown(key), "applied after the answer");
         super::super::detach(key);
+        set_thread(true);
+    }
+
+    #[test]
+    fn answers_back_to_back_delay_the_sync_work_and_never_stop_it() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_thread(false);
+        let key = "sync-fair";
+        attach(key);
+        enqueue(key, StreamEvent::Data(b"applied all the same".to_vec()));
+        // The drawing thread never stops answering (a held key's repeat on a slow phone).
+        let answering = Answering::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let unit = step();
+            let _ = tx.send((unit, started.elapsed()));
+        });
+        let (unit, took) = rx.recv_timeout(Duration::from_secs(5)).expect("the unit is applied while answers keep coming");
+        assert_eq!(unit.expect("a unit").events, 1);
+        assert!(took >= MAX_DEFER, "the answers went first for {took:?}");
+        drop(answering);
+        assert_eq!(shown(key), "applied all the same");
+        super::super::detach(key);
+        set_thread(true);
+    }
+
+    #[test]
+    fn history_of_one_terminal_waits_for_typing_to_pause_in_another() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_thread(false);
+        let (typed, loading) = ("sync-typed", "sync-loading");
+        attach(typed);
+        attach(loading);
+        // A key in one terminal; the other one's history arrives meanwhile.
+        let at = Instant::now();
+        super::super::key(typed, "KeyA", "a", 0).unwrap();
+        enqueue(loading, StreamEvent::Data((0..20).map(|i| format!("own {i}\r\n")).collect::<String>().into_bytes()));
+        enqueue(loading, StreamEvent::Ready { lines: 50 });
+        let vt = (0..50).map(|i| format!("older {i}")).collect::<Vec<_>>().join("\r\n");
+        enqueue(loading, StreamEvent::History { lines: 50, cols: 40, vt: vt.into_bytes() });
+        while step().is_some() {}
+        let (_, next) = idle_step(Instant::now());
+        if at.elapsed() < regina_terminal::TYPING_PAUSE {
+            // Reading its scrollback out would hold the lock the typed terminal's keys take.
+            assert_eq!(super::super::work(loading).unwrap().history_read, 0, "not read while a key was typed elsewhere");
+            assert!(next.is_some_and(|n| n >= at + regina_terminal::TYPING_PAUSE), "due once typing paused: {next:?}");
+        }
+        // Long past any key (the other tests' terminals are in the same registry, typing too).
+        let (units, _) = idle_step(Instant::now() + Duration::from_secs(60));
+        assert!(units.iter().any(|u| u.key == loading && u.span == "history"), "read once typing paused: {units:?}");
+        assert!(super::super::work(loading).unwrap().history_read > 0);
+        super::super::detach(typed);
+        super::super::detach(loading);
         set_thread(true);
     }
 

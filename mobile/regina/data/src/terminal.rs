@@ -338,6 +338,7 @@ pub fn set_clock(at: Option<Instant>) {
 /// The sessions, for the thread that draws typing (the app's data source, every answer): ahead of the
 /// server's sync work, which lets go of them whenever this is waiting ([`sync`]).
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    sync::after_sync_turn();
     sync::WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let r = registry_lock();
     sync::WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

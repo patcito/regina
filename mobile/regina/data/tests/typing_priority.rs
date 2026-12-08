@@ -518,3 +518,124 @@ fn a_key_typed_while_the_server_streams_heavy_output_is_presented_within_one_fra
 fn a_key_typed_across_a_resize_while_the_server_streams_is_presented_within_one_frame() {
     check("resize", true);
 }
+
+/// Bytes of output in what the core sent.
+fn output_len(ev: &TermStream) -> u64 {
+    match ev {
+        TermStream::Output(b) => b.len() as u64,
+        _ => 0,
+    }
+}
+
+/// The same with the two threads real (no simulated clock, no simulated costs): the app's own sync thread
+/// applies the stream while this thread answers as the view does, a frame about every vsync and the
+/// sentence typed at 14 keys a second, while the agent repaints its whole screen every 5 ms.
+///
+/// What it asserts does not depend on the machine's speed: an answer lets at most the unit running when
+/// it came finish (more only when it ran longer than [`sync::MAX_DEFER`], one unit per that much), the
+/// screen keeps up while typing goes on, and every byte of the stream is applied, once, in order: the
+/// terminal took exactly the bytes the core sent and ends on the program's own line.
+#[test]
+fn with_the_real_sync_thread_an_answer_waits_for_one_unit_and_every_byte_is_applied_in_order() {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    sync::set_thread(true);
+    terminal_set_clock(None);
+    let mut r = Regina::default();
+    let mut store = Store::new(r.grants(), Vec::new());
+    let wire = Wire::default();
+    regina_data::attach_terminal(KEY, COLS, ROWS, Box::new(wire.clone())).unwrap();
+    let start_work = terminal_work(KEY).unwrap_or_default();
+    let keys = keys();
+    let mut agent = Agent::new();
+    let mut sent_bytes = 0u64;
+    let mut send = |r: &mut Regina, ev: TermStream| {
+        sent_bytes += output_len(&ev);
+        r.core_mut().push_stream(KEY, ev);
+    };
+    send(&mut r, TermStream::Output(agent.start()));
+    let start = std::time::Instant::now();
+    let base = 1_800_000_000_000.0;
+    let ms = |at: std::time::Instant| base + at.duration_since(start).as_secs_f64() * 1000.0;
+    let (mut typed, mut painted) = (0usize, 0usize);
+    let mut next_key = std::time::Duration::from_millis(100);
+    let mut too_much = Vec::new();
+    let mut applied_at_keys = Vec::new();
+    // A unit, and a chunk bigger than the rest (a screenful of output).
+    let unit = (sync::UNIT_BYTES + 64 * 1024) as u64;
+    while typed < keys.len() {
+        let due = start.elapsed().as_millis() as usize / 5;
+        while painted < due {
+            painted += 1;
+            send(&mut r, TermStream::Output(agent.paint(2, painted % 40 == 0)));
+        }
+        if start.elapsed() < next_key {
+            ask(&mut r, &mut store, "terminalFrame", &[Value::str(KEY), Value::Number(ms(std::time::Instant::now()))]);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            continue;
+        }
+        let (code, name) = press(keys[typed]);
+        let f = Value::Bool(false);
+        let before = terminal_work(KEY).unwrap_or_default();
+        let t = std::time::Instant::now();
+        ask(&mut r, &mut store, "terminalKey", &[Value::str(KEY), Value::str(&code), Value::str(&name), f.clone(), f.clone(), f.clone(), f]);
+        let took = t.elapsed();
+        let applied = diff(before, terminal_work(KEY).unwrap_or_default());
+        // The unit running when the answer came, and one more for each MAX_DEFER it ran (the sync work's turn).
+        let allowed = unit * (2 + (took.as_secs_f64() / sync::MAX_DEFER.as_secs_f64()) as u64);
+        if applied.bytes > allowed {
+            too_much.push(format!("key {typed}: {} bytes applied during an answer of {took:?}", applied.bytes));
+        }
+        applied_at_keys.push(terminal_work(KEY).unwrap_or_default().bytes);
+        agent.key(keys[typed]);
+        typed += 1;
+        next_key += std::time::Duration::from_secs_f64(1.0 / 14.0);
+    }
+    // The program's last repaint, the whole line.
+    send(&mut r, TermStream::Output(agent.paint(0, false)));
+    ask(&mut r, &mut store, "terminalFrame", &[Value::str(KEY), Value::Number(ms(std::time::Instant::now()))]);
+    assert!(sync::wait_idle(std::time::Duration::from_secs(60)), "the sync thread applies everything");
+    assert!(too_much.is_empty(), "answers waited for more than the unit running:\n{}", too_much.join("\n"));
+    // The screen kept up while the keys came: output was applied between every pair of keys a second apart.
+    let stalled: Vec<usize> = applied_at_keys.windows(15).enumerate().filter(|(_, w)| w[14] == w[0]).map(|(i, _)| i).collect();
+    assert!(stalled.is_empty(), "no output applied for a second of typing, from keys {stalled:?}");
+    let applied = diff(start_work, terminal_work(KEY).unwrap_or_default());
+    assert_eq!(applied.bytes, sent_bytes, "every byte the core sent applied once");
+    // Past the settle window: the program's own line.
+    let end = ask(&mut r, &mut store, "terminalFrame", &[Value::str(KEY), Value::Number(ms(std::time::Instant::now()) + 60_000.0)]);
+    let want: String = agent.text.iter().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(shown(&frame_of(&end)), want, "the screen ends on the program's line");
+    let sent = String::from_utf8(wire.sent.lock().unwrap().clone()).unwrap();
+    let expected: String = keys.iter().map(|&c| if c == '\u{8}' { '\x7f' } else { c }).collect();
+    assert!(sent.ends_with(&expected), "every key forwarded unchanged and in order: {sent:?}");
+    regina_data::detach_terminal(KEY);
+}
+
+/// Answers coming back to back (a held key's repeat on a slow phone) delay the server's output and never
+/// stop it: the sync work takes its turn at the lock at least every [`sync::MAX_DEFER`].
+#[test]
+fn answers_back_to_back_never_stop_the_screen_from_updating() {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    sync::set_thread(true);
+    terminal_set_clock(None);
+    let mut r = Regina::default();
+    let mut store = Store::new(r.grants(), Vec::new());
+    regina_data::attach_terminal(KEY, COLS, ROWS, Box::new(Wire::default())).unwrap();
+    let mut agent = Agent::new();
+    r.core_mut().push_stream(KEY, TermStream::Output(agent.start()));
+    for n in 0..2000 {
+        r.core_mut().push_stream(KEY, TermStream::Output(agent.paint(2, n % 40 == 0)));
+    }
+    let before = terminal_work(KEY).unwrap_or_default();
+    let start = std::time::Instant::now();
+    let mut answers = 0;
+    while start.elapsed() < std::time::Duration::from_secs(1) {
+        ask(&mut r, &mut store, "terminalFrame", &[Value::str(KEY), Value::Number(1_800_000_000_000.0 + answers as f64)]);
+        answers += 1;
+    }
+    let applied = diff(before, terminal_work(KEY).unwrap_or_default());
+    eprintln!("back to back: {answers} answers in a second, {} bytes applied meanwhile", applied.bytes);
+    // A unit at least every MAX_DEFER: 20 in the second; half of that, for a loaded machine.
+    assert!(applied.bytes >= 10 * sync::UNIT_BYTES as u64, "the sync work was starved: {} bytes in a second", applied.bytes);
+    assert!(sync::wait_idle(std::time::Duration::from_secs(60)));
+    regina_data::detach_terminal(KEY);
+}

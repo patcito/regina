@@ -2784,6 +2784,8 @@ impl DataSource for Regina {
     }
 
     fn answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        // No unit of the server's sync work starts while an answer runs: it waits for one at most.
+        let _answering = terminal::sync::Answering::new();
         // Every answer runs on the thread that draws typing: one longer than a frame is in the typing trace.
         let _timed = terminal::sync::MainStall::new(source, !TERMINAL_SOURCES.contains(&source));
         if TERMINAL_SOURCES.contains(&source) {

@@ -1068,6 +1068,12 @@ impl<L: Link> TerminalSession<L> {
         self.last_input.is_some_and(|t| now.saturating_duration_since(t) < TYPING_PAUSE)
     }
 
+    /// When input was last sent to this terminal: the app's sessions share one lock, so the work that reads
+    /// a whole scrollback waits for typing to pause in every terminal, not only its own.
+    pub fn last_input(&self) -> Option<Instant> {
+        self.last_input
+    }
+
     /// When [`Self::sync_find`] or [`Self::take_history_job`] may have something to do: the background
     /// work's own clock (`None`: nothing waits for it).
     pub fn next_sync_deadline(&self) -> Option<Instant> {
