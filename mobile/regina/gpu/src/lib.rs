@@ -1090,7 +1090,7 @@ impl Surface for Terminal {
             misfit = grid != (self.frame.cols, self.frame.rows)
                 && self.gesture.zoom().is_none()
                 && self.layout.is_some_and(|l| (l.cols, l.rows) != grid);
-            if f != self.frame {
+            if !f.visually_eq(&self.frame) {
                 self.fresh = true;
             }
             // Typing in a program that hides its cursor: the small change the viewport follows across.
@@ -1248,8 +1248,8 @@ impl Surface for Terminal {
                 self.now_ms = self.now_ms.max(*at_ms);
                 self.pointer(*id, *phase, *x, *y, *at_ms);
             }
-            InputEvent::Wheel { dx, dy, x, y, ctrl_key, at_ms, .. } => {
-                self.engage(*at_ms, false);
+            InputEvent::Wheel { dx, dy, x, y, ctrl_key, .. } => {
+                // Scrolling is strictly local reading: never send VIEW/focus to the core.
                 // A sideways wheel (a trackpad's, Shift+wheel) moves a viewport across.
                 if let (Some(c), true) = (self.cam, *dx != 0.0 && !*ctrl_key) {
                     let to = (c.x.clamp(self.cam_at.0 + dx * self.scroll_speed), self.cam_at.1);
@@ -1267,7 +1267,7 @@ impl Surface for Terminal {
                     // deltas: the recognizer keeps the part row for the next one.
                     let rows = self.gesture.wheel(*dy * self.scroll_speed, layout.cell_h);
                     if rows != 0 {
-                        if self.frame.mode(regina_frame::frame::modes::MOUSE) {
+                        if self.frame.mode(regina_frame::frame::modes::MOUSE) && self.frame.mode(regina_frame::frame::modes::ALT_SCREEN) {
                             let (col, row) = layout.cell_at(*x, *y, 0.0);
                             self.post(Msg::Wheel { col, row, up: rows < 0, count: rows.unsigned_abs() as u16 });
                         } else {
@@ -2083,8 +2083,8 @@ mod tests {
         t.scroll_speed = 3.0;
         let _ = t.messages();
         t.input(&InputEvent::Wheel { dx: 0.0, dy: cell_h, x: 100.0, y: 100.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: 0.0 });
-        // A wheel is use too (W7a): "view 2" goes with it.
-        assert_eq!(t.messages(), vec!["view 2".to_string(), "scroll 3".to_string()]);
+        // Scrolling is strictly local reading: it never sends a VIEW/focus update.
+        assert_eq!(t.messages(), vec!["scroll 3".to_string()]);
     }
 
     /// A frame bound with `frame` as its only change from the defaults.
@@ -2598,5 +2598,64 @@ mod tests {
         // size, not reflowed. The phone put away: picture 3 again.
         shoot("5-after-phone-in-front", PHONE, frame(phone, true, phone));
         shoot("6-after-desktop-while-the-phone-is-in-front", DESK, frame(phone, true, phone));
+    }
+
+    #[test]
+    fn reconciled_frame_matching_prediction_skips_gpu_rerender_and_diff_repaints() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let l = t.layout.unwrap();
+        let mut predicted = Frame::blank(l.cols, l.rows, Rgb::new(220, 220, 220), Rgb::new(10, 10, 10));
+        predicted.generation = 1;
+        predicted.modes |= regina_frame::frame::modes::PREDICTING;
+        predicted.cells[0].text = "h".into();
+        predicted.cells[0].attrs.set(regina_frame::Attrs::PREDICTED, true);
+        predicted.cells[1].text = "i".into();
+        predicted.cells[1].attrs.set(regina_frame::Attrs::PREDICTED, true);
+        bind_frame(&mut t, &predicted);
+        assert!(t.fresh, "initial predicted frame paints");
+        t.fresh = false;
+
+        // Remote echo confirms the exact same text: generation bumps, PREDICTING/PREDICTED clear.
+        let mut confirmed = predicted.clone();
+        confirmed.generation = 2;
+        confirmed.modes &= !regina_frame::frame::modes::PREDICTING;
+        confirmed.cells[0].attrs.set(regina_frame::Attrs::PREDICTED, false);
+        confirmed.cells[1].attrs.set(regina_frame::Attrs::PREDICTED, false);
+        bind_frame(&mut t, &confirmed);
+        assert!(!t.fresh, "visually identical reconciliation must skip GPU re-render");
+
+        // A genuine diff (different character) must trigger a repaint immediately.
+        let mut diff = confirmed.clone();
+        diff.generation = 3;
+        diff.cells[1].text = "o".into();
+        bind_frame(&mut t, &diff);
+        assert!(t.fresh, "genuine visual diff must repaint");
+    }
+
+    #[test]
+    fn main_screen_wheel_with_mouse_mode_scrolls_locally_and_never_sends_wheel_or_view() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let l = t.layout.unwrap();
+        let mut f = Frame::blank(l.cols, l.rows, Rgb::new(220, 220, 220), Rgb::new(10, 10, 10));
+        // Main screen with mouse reporting enabled (e.g. an inline agent prompt):
+        f.modes = regina_frame::frame::modes::MOUSE;
+        bind_frame(&mut t, &f);
+        let _ = t.messages();
+        t.input(&InputEvent::Wheel {
+            dx: 0.0,
+            dy: -l.cell_h * 2.0,
+            x: 100.0,
+            y: 100.0,
+            shift_key: false,
+            ctrl_key: false,
+            alt_key: false,
+            meta_key: false,
+            at_ms: 100.0,
+        });
+        assert_eq!(t.messages(), vec!["scroll -2".to_string()], "main-screen wheel must scroll locally and never send wheel or view");
     }
 }

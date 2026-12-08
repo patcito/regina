@@ -443,14 +443,15 @@ impl Term {
         if !st.rec.live() {
             return;
         }
-        if !automatic {
+        if !automatic && crate::activity::typed(bytes) {
             st.human.last_key = Some(Instant::now());
             track_draft(&mut st.human, bytes);
             if v.size_policy {
                 // W7a: typing on a screen is a focus: one on screen is in front
                 // now, and the newest, at once (no debounce: a key is never a
                 // flap). A hidden viewer (a headless bridge) is not a screen in
-                // use: it stays hidden and takes nothing.
+                // use: it stays hidden and takes nothing. Mouse wheel / mouse
+                // reports are not typing and never take size ownership.
                 if v.view_state() == frame::VIEW_VISIBLE {
                     v.set_view_state(frame::VIEW_FOCUSED);
                 }
@@ -461,9 +462,7 @@ impl Term {
                 self.claim_size(&mut st, v);
             }
             // A person typed: the turn this starts (or the one running) is theirs, its finish is told.
-            if crate::activity::typed(bytes) {
-                st.rec.touch();
-            }
+            st.rec.touch();
         }
         if st.typing {
             st.held.push(bytes.to_vec());

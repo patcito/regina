@@ -65,9 +65,9 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 81 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
-  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
+  expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 17 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
-  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 56 passed" -- \
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 57 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
@@ -105,7 +105,7 @@ fi
 
 if group echo && command -v mise >/dev/null 2>&1; then
   # The desktop's prediction tests, in the crate the app and the phone share.
-  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 117 passed" -- \
+  expect "regina-echo: the echo prediction tests" 0 "test result: ok. 119 passed" -- \
     wrap env ZIG="$(mise where zig@0.16.0)/zig" cargo test --manifest-path ../shared/Cargo.toml -p regina-echo
 fi
 
@@ -533,7 +533,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 75 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 77 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
       # Typing comes first (docs/instant-typing.md): the data source driven as the view drives it, a sentence typed
       # while an agent streams full-screen repaints, a history loads, the grid changes and find is open; every key

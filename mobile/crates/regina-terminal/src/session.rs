@@ -1757,6 +1757,12 @@ impl<L: Link> TerminalSession<L> {
                 }
             }
             Msg::Wheel { col, row, up, count } => {
+                // On the main screen with scrollback, scroll locally instead of sending wheel
+                // reports to the remote PTY (which would scroll the program for every device).
+                if !self.term.vt().alt_screen() && self.term.scrollbar().total > self.term.scrollbar().len {
+                    let rows = if *up { -(*count as i32) } else { *count as i32 };
+                    return self.scroll(rows);
+                }
                 let mut out = Vec::new();
                 for _ in 0..*count {
                     let at = Mouse { action: VtMouseAction::Press, button: Some(if *up { 4 } else { 5 }), mods: 0, pressed: false };
@@ -2486,19 +2492,29 @@ fn paint_overlay(frame: &mut Frame, overlay: &Overlay, theme: &Theme, underline:
         // drawn plain, the caret moves with the overlay's.
         let inverse = !overlay.scroll && inverse(p.col, row);
         let cell = &mut frame.cells[i];
-        if inverse {
-            cell.bg = theme.bg;
+        let same_cell = !overlay.scroll && !inverse && !cell.attrs.has(Attrs::FAINT) && cell.text.len() == p.ch.len_utf8() && cell.text.starts_with(p.ch);
+        if same_cell {
+            // Confirmed prefix cell already displays the exact character: preserve its remote
+            // styling so reconciliation never flashes colors/attributes when the overlay clears.
+            cell.attrs.set(Attrs::PREDICTED, true);
+            if underline && p.ch != ' ' {
+                cell.attrs.set_underline(1);
+            }
+        } else {
+            if inverse {
+                cell.bg = theme.bg;
+            }
+            cell.text = p.ch.to_string();
+            cell.fg = theme.fg;
+            cell.underline_color = theme.fg;
+            cell.link = 0;
+            let mut attrs = Attrs::default();
+            attrs.set(Attrs::PREDICTED, true);
+            if underline && p.ch != ' ' {
+                attrs.set_underline(1);
+            }
+            cell.attrs = attrs;
         }
-        cell.text = p.ch.to_string();
-        cell.fg = theme.fg;
-        cell.underline_color = theme.fg;
-        cell.link = 0;
-        let mut attrs = Attrs::default();
-        attrs.set(Attrs::PREDICTED, true);
-        if underline && p.ch != ' ' {
-            attrs.set_underline(1);
-        }
-        cell.attrs = attrs;
     }
     if overlay.caret && frame.cursor.is_none() {
         // The program draws its own caret (Claude Code's inverse cell), or hides its cursor

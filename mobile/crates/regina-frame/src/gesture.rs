@@ -98,7 +98,7 @@ enum State {
     /// Fingers lifted from a two-finger gesture: ignore the rest until all are up.
     Draining { down: Vec<u32> },
     /// A mouse's left button is down and has not moved: a click, or the start of a drag.
-    Click { start: (f32, f32), cell: (u16, u16) },
+    Click { start: (f32, f32), cell: (u16, u16), opening: bool },
     /// A button held while the program has the mouse: its press went to the program.
     MouseHeld { button: Button, cell: (u16, u16) },
 }
@@ -485,7 +485,10 @@ impl Gesture {
                 } else {
                     return out;
                 };
-                if report {
+                let opening = button == Button::Left && held & (modbits::CTRL | modbits::SUPER) != 0;
+                // Ctrl+click (Cmd+click on a Mac) on a link opens it even when the program has the mouse;
+                // off a link, the click still goes to the program (unless Shift is held).
+                if report && !(opening && (view.link_at)(c.0, c.1).is_some()) {
                     out.push(with_mods(MouseAction::Press, button, c));
                     State::MouseHeld { button, cell: c }
                 } else if button == Button::Left {
@@ -498,7 +501,7 @@ impl Gesture {
                         out.push(Msg::SelectStart { col: c.0, row: c.1, unit });
                         State::Selecting { touch: Touch { id: 0, x, y }, cell: c }
                     } else {
-                        State::Click { start: (x, y), cell: c }
+                        State::Click { start: (x, y), cell: c, opening }
                     }
                 } else {
                     // A secondary click the program did not ask for: the view's context menu.
@@ -508,7 +511,7 @@ impl Gesture {
                     State::Idle
                 }
             }
-            (State::Click { start, cell }, Phase::Move) => {
+            (State::Click { start, cell, opening }, Phase::Move) => {
                 if ((x - start.0).powi(2) + (y - start.1).powi(2)).sqrt() > MOUSE_SLOP {
                     out.push(Msg::SelectStart { col: cell.0, row: cell.1, unit: SelectUnit::Cell });
                     if c != cell {
@@ -517,14 +520,14 @@ impl Gesture {
                     self.clicks.2 = 0;
                     State::Selecting { touch: Touch { id: 0, x, y }, cell: c }
                 } else {
-                    State::Click { start, cell }
+                    State::Click { start, cell, opening }
                 }
             }
-            (State::Click { cell, .. }, Phase::Up) => {
+            (State::Click { cell, opening, .. }, Phase::Up) => {
                 // Ctrl+click opens a link, as in a desktop terminal; on a Mac
                 // Ctrl+click is the secondary click, so Command (Exact's SUPER,
                 // from the host's Cmd) opens it too.
-                let opening = held & (modbits::CTRL | modbits::SUPER) != 0;
+                let opening = opening || held & (modbits::CTRL | modbits::SUPER) != 0;
                 match (view.link_at)(cell.0, cell.1) {
                     Some(uri) if opening => out.push(Msg::Open(uri)),
                     _ => {
@@ -1347,5 +1350,24 @@ mod tests {
         g.pointer(&v, 2, Phase::Down, 200.0, 300.0, 105.0);
         g.pointer(&v, 2, Phase::Move, 250.0, 300.0, 120.0);
         assert_eq!((g.zoom(), g.view_zoom()), (Some(19.5), None));
+    }
+
+    #[test]
+    fn ctrl_click_opens_a_link_even_when_the_program_has_the_mouse() {
+        let path = |c: u16, r: u16| (c == 3 && r == 2).then(|| "/home/u/shots/".to_string());
+        let mut g = Gesture::new();
+        let v = view(true, &path);
+        // Ctrl+click on a link opens it instead of sending a mouse press to the program.
+        assert!(g.mouse(&v, Phase::Down, 1, modbits::CTRL, 35.0, 45.0, 0.0).is_empty());
+        assert_eq!(g.mouse(&v, Phase::Up, 0, modbits::CTRL, 35.0, 45.0, 10.0), vec![Msg::Open("/home/u/shots/".into())]);
+        // Cmd+click (macOS) works the same, even if the modifier lifts right before the button.
+        assert!(g.mouse(&v, Phase::Down, 1, modbits::SUPER, 35.0, 45.0, 500.0).is_empty());
+        assert_eq!(g.mouse(&v, Phase::Up, 0, 0, 35.0, 45.0, 510.0), vec![Msg::Open("/home/u/shots/".into())]);
+        // Off a link, Ctrl+click still goes to the program (unless Shift is held).
+        assert_eq!(
+            g.mouse(&v, Phase::Down, 1, modbits::CTRL, 5.0, 5.0, 1000.0),
+            vec![Msg::Mouse { action: MouseAction::Press, button: Button::Left, col: 0, row: 0, mods: modbits::CTRL }]
+        );
+        g.mouse(&v, Phase::Up, 0, modbits::CTRL, 5.0, 5.0, 1010.0);
     }
 }

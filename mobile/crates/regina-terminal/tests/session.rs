@@ -1297,6 +1297,38 @@ fn a_late_echo_of_keys_drawn_at_once_changes_no_cell_and_is_no_correction() {
 }
 
 #[test]
+fn partial_reconciliation_preserves_styled_prefix_and_genuine_diff_updates() {
+    let mut s = agent_prompt();
+    let t0 = Instant::now();
+    // Agent draws a prompt with a colored (cyan) confirmed prefix "abc" and inverse caret.
+    data(&mut s, "\x1b[?2026h\x1b[21;1H\x1b[2K\u{276f} \x1b[36mabc\x1b[0m\x1b[7m \x1b[27m\x1b[21;6H\x1b[?2026l".as_bytes(), t0);
+    let prefix_fg = s.frame().cell(2, 20).unwrap().fg;
+    // Type "de" instantly: predicted suffix renders immediately while confirmed prefix keeps its cyan fg.
+    press(&mut s, b"d", t0);
+    press(&mut s, b"e", t0);
+    let drawn = s.frame();
+    assert_eq!(row_text(&drawn, 20), "\u{276f} abcde");
+    assert_eq!(drawn.cell(2, 20).unwrap().fg, prefix_fg, "confirmed prefix keeps its remote styling");
+    // Partial echo of "d" with same styling: visually identical to drawn frame (zero flicker).
+    data(&mut s, "\x1b[?2026h\x1b[21;1H\x1b[2K\u{276f} \x1b[36mabc\x1b[0md\x1b[7m \x1b[27m\x1b[21;7H\x1b[?2026l".as_bytes(), t0 + Duration::from_millis(50));
+    let partial = s.frame();
+    assert!(drawn.visually_eq(&partial), "partial prefix echo must be visually identical");
+    // Full echo of "de": visually identical to drawn frame (zero flicker when overlay clears).
+    data(&mut s, "\x1b[?2026h\x1b[21;1H\x1b[2K\u{276f} \x1b[36mabc\x1b[0mde\x1b[7m \x1b[27m\x1b[21;8H\x1b[?2026l".as_bytes(), t0 + Duration::from_millis(100));
+    let confirmed = s.frame();
+    assert!(predicted(&confirmed).is_empty());
+    assert!(drawn.visually_eq(&confirmed), "full confirmation must be visually identical");
+    // Genuine diff (remote rewrites the line to "xyz"): reconciles cleanly after settle window without freezing.
+    press(&mut s, b"f", t0 + Duration::from_millis(120));
+    assert_eq!(row_text(&s.frame(), 20), "\u{276f} abcdef");
+    claude_line(&mut s, "xyz", 3, t0 + Duration::from_millis(200));
+    s.tick(t0 + Duration::from_secs(3));
+    let after_diff = s.frame();
+    assert!(!drawn.visually_eq(&after_diff), "genuine diff must update the frame");
+    assert_eq!(row_text(&after_diff, 20), "\u{276f} xyz");
+}
+
+#[test]
 fn a_selection_follows_the_finger_while_a_program_holds_its_redraw() {
     // An agent animating at the line's pace (Claude Code's spinner) leaves a
     // synchronized redraw open at the end of nearly every chunk. The frame the
