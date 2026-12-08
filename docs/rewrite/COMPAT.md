@@ -165,6 +165,7 @@ named key, D7). MUST.
 | `wait_command` | `terminal.command` and `terminal.wait {until: "command", command}` (added after 0.1.43; clients never send them without the feature) |
 | `forward_persist` | `forward.add {persist}`, saved forwards made again at start, and the `persist`, `state`, `reason` fields of forwards (added after 0.1.43) |
 | `size_policy` | the viewer size policy (W7a): attach `size_policy`/`view`, frame VIEW (added after 0.1.43; apps never send VIEW without the feature) |
+| `terminal_paths` | `terminal.paths` (added after 0.1.47; apps never call it without the feature) |
 
 - On a **direct QUIC** connection whose framed hello has no `core` and offers
   `ordered_key_datagrams` (without `stream_input_only`) the reply's `features`
@@ -213,12 +214,16 @@ Added after 0.1.43, additive (feature `wait_command`, the same rules):
 `terminal.command`, which types one command line into an interactive shell
 and returns the id `terminal.wait {command}` waits on (A5). `terminal.wait`
 gains the optional params `until` and `command`; without them it is unchanged.
+Added after 0.1.47, additive (feature `terminal_paths`, the same rules):
+`terminal.paths`, which says whether file paths a terminal printed exist on
+its machine, so the desktop app links only real ones (A5, `docs/file-links.md`).
 
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `project.icon` (also with `on`, only when the
 core lists `project_icon`), `agent.theme` (only when the core lists `agent_theme`), `telegram.*` (only when the core
-lists `telegram_bridge`), `terminal.attach`, `terminal.run`,
+lists `telegram_bridge`), `terminal.paths` (desktop only, only when the core lists
+`terminal_paths`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
 `machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from
@@ -368,6 +373,21 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   part after the last `/`, case-sensitive, hidden files included, never `.`
   `..`; at most 512 matches (65 536 entries scanned), byte-wise sorted; all
   errors `unavailable`; at most 4 listings at once. MUST.
+- **terminal.paths** `{terminal, paths: [string]}` → `{cwd, user, host,
+  entries[{path, abs, exists, kind: dir|file|other|""}]}` (feature
+  `terminal_paths`), one entry per path asked, in order. `~` and `~/…` resolve
+  against the core user's home (`~user` is not expanded: `abs` `""`), an
+  absolute path stays as it is, anything else resolves against the working
+  directory of the terminal's foreground process now (else the last one seen,
+  else the terminal's `cwd`); `.` and `..` are cleaned lexically. Only
+  existence and kind are answered (`stat`, following links, as the core's user:
+  a path it cannot reach is `exists: false`); no content, listing, owner or
+  size. 1 to 64 paths, each 1 to 4096 bytes without NUL, else
+  `invalid_params`; at most 2 calls at once and 20 a second per core, else
+  `unavailable`; an answer is reused for 2 s (at most 4096 kept). `user` is the
+  account the core runs as, `host` its machine's host name. A `machine/tN`
+  terminal is answered by that machine's core. Not callable with a read-only
+  key. SHOULD [T: a22].
 - **terminal.ports** `{terminal, udp?}` → `{ports[{proto,address,port,pid,process}]}`
   for processes carrying the terminal's `REGINA_SCOPE`, the root pid and their
   descendants (Linux `/proc/<pid>/net/tcp{,6}` LISTEN; macOS `lsof`; Windows

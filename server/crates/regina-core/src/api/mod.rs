@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agent_theme;
 pub mod files;
+pub mod paths;
 pub mod project;
 pub mod server;
 pub mod telegram;
@@ -125,6 +126,7 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "terminal.attach" => terminal::attach(ctx, p).await,
         "terminal.ports" => terminal::ports(ctx, p).await,
         "terminal.complete" => terminal::complete(ctx, p).await,
+        "terminal.paths" => paths::paths(ctx, p).await,
         "terminal.send" => agent::send(ctx, p).await,
         "terminal.wait" => agent::wait(ctx, p).await,
         "terminal.command" => agent::command(ctx, p).await,

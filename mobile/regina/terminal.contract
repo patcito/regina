@@ -115,6 +115,13 @@ component TerminalCanvas
   action menu(e: PointerEvent)
     if programMouse and not e.shiftKey
       preventDefault()
+  // The text-only grid's secondary click says which cell it was on, as the canvas's does (`context <col> <row>`): the menu
+  // then offers the link or file path under it. A cell is as wide as the cursor, a row as tall as a line.
+  action gridMenu(e: PointerEvent)
+    menu(e)
+    if terminalKey != "preview" and terminalKey != "pick-preview" and not (programMouse and not e.shiftKey)
+      let top = frame(`tline-${terminalKey}-0`)
+      onMessage(`context ${max(0, floor((e.clientX - top.x) / (fontSize * 0.6)))} ${max(0, floor((e.clientY - top.y) / (fontSize * lineHeight)))}`)
   // The text-only grid (a host that draws no canvas: the headless one) selects as the canvas's double tap does: the
   // word, or the whole URL over every row it wraps across, then the menu with Copy. A cell is as wide as the cursor.
   action linePressed(row: number, e: MouseEvent)
@@ -131,7 +138,7 @@ component TerminalCanvas
     if frame != ""
       canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
-      scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+      scroll id=`grid-${terminalKey}` contextmenu=gridMenu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row
           row white-space="pre" min-height=(fontSize * lineHeight) id=`tline-${terminalKey}-${l.row}` press=linePressed(l.row) testId=`line-${terminalKey}-${l.row}`
             for sp in l.spans key=sp.col

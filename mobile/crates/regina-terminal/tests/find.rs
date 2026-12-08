@@ -154,8 +154,22 @@ fn a_secondary_click_notes_the_link_under_it() {
     feed(&mut s, "see https://example.com/a and src/main.rs:12 ok\r\n");
     s.msg(&Msg::Context { col: 8, row: 0 }, Instant::now());
     assert_eq!(s.context_link(), "https://example.com/a");
+    // A file path is a link only once the terminal's core confirmed it (docs/file-links.md).
     s.msg(&Msg::Context { col: 36, row: 0 }, Instant::now());
-    assert_eq!(s.context_link(), "src/main.rs:12");
+    assert_eq!(s.context_link(), "", "not confirmed yet");
+    let t0 = Instant::now();
+    assert!(s.path_queries(t0).is_empty(), "the screen must be still first");
+    let asked = s.path_queries(t0 + std::time::Duration::from_millis(300));
+    assert_eq!(asked, vec!["src/main.rs".to_string()]);
+    let info = regina_terminal::paths::PathInfo { abs: "/work/src/main.rs".into(), dir: false };
+    assert!(s.paths_answer(vec![("src/main.rs".into(), Some(info.clone()))], t0).frame);
+    s.msg(&Msg::Context { col: 36, row: 0 }, Instant::now());
+    assert_eq!(s.context_link(), "/work/src/main.rs:12", "the link is the path on the terminal's machine, its line kept for an editor");
+    assert_eq!(s.path_info("/work/src/main.rs:12"), Some(info));
+    let f = s.frame();
+    assert_eq!(f.link_at(30, 0).map(|l| l.uri.as_str()), Some("/work/src/main.rs:12"), "its line suffix underlines too");
+    assert_eq!(f.link_at(43, 0).map(|l| l.uri.as_str()), Some("/work/src/main.rs:12"));
+    assert_eq!(f.link_at(45, 0), None);
     s.msg(&Msg::Context { col: 1, row: 0 }, Instant::now());
     assert_eq!(s.context_link(), "", "plain text is no link");
 }

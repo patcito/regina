@@ -4483,3 +4483,50 @@ test "Settings > General > Telegram sets the general bot and the switches on the
   clock +1000
   clock data
   expect text "set-tg-bot" == "None"
+
+// docs/file-links.md: a file path is a link once the core of the terminal's machine says it exists there (the demo
+// core's terminal.paths, resolved in the shell's folder ~/code/marketing). The menu of a right click on it opens it in
+// the file manager at the host's sftp link, the user the core's and the host the paired address (the headless host
+// runs with REGINA_NO_OPEN, so nothing is started: the notice names what would be). A path that is not there is
+// no link, and its menu has no Open entry (a word with a slash and a fraction on the row are never even asked about).
+test "a file path that exists where the terminal runs opens in the file manager over sftp, and one that does not is no link"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo ./README.md /home/dev/nope.txt and/or 1/2" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "./README.md /home/dev/nope.txt and/or 1/2"
+  tap "line-demoair~2-1" contextmenu at 20 8
+  clock data
+  clock settle
+  expect state tf.ctxLink == "/home/dev/code/marketing/README.md"
+  expect tree has "ctx-open-path"
+  expect tree has "ctx-copy-path"
+  tap "ctx-open-path"
+  clock data
+  clock settle
+  expect state toast == "Opening sftp://dev@air.local/home/dev/code/marketing/README.md in the file manager"
+  tap "line-demoair~2-1" contextmenu at 140 8
+  clock data
+  clock settle
+  expect state tf.ctxLink == ""
+  expect tree missing "ctx-open-path"
+  expect tree missing "ctx-open-link"

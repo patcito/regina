@@ -39,6 +39,7 @@ pub const FEATURES: &[&str] = &[
     "wait_command",
     "forward_persist",
     "size_policy",
+    "terminal_paths",
 ];
 
 /// The OpenRPC document `rpc.discover` serves (the API baseline of 0.1.39,
@@ -80,8 +81,8 @@ mod tests {
     fn openrpc_lists_the_51_methods_and_the_added_ones() {
         let m = super::methods();
         // 0.1.39's 51, server.import_previous (0.1.40), terminal.notify (0.1.41), project.icon, agent.theme
-        // the eight telegram.* methods and terminal.command.
-        assert_eq!(m.len(), 64);
+        // the eight telegram.* methods, terminal.command and terminal.paths.
+        assert_eq!(m.len(), 65);
         assert!(m.contains(&"terminal.command".to_string()));
         for t in ["status", "general.set", "link.get", "link.set", "link.clear", "link.mute", "link.approve", "link.test"] {
             assert!(m.contains(&format!("telegram.{t}")), "telegram.{t}");
@@ -100,22 +101,22 @@ mod tests {
     #[test]
     fn project_icon_is_a_feature_added_at_the_end() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 6));
-        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 7));
+        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 7));
+        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 8));
     }
 
     /// agent.theme is announced by `agent_theme`, after project_icon (the same rules).
     #[test]
     fn agent_theme_comes_after_project_icon() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 5));
+        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 6));
     }
 
     /// The telegram.* methods are announced by `telegram_bridge`, after agent_theme (the same rules).
     #[test]
     fn telegram_bridge_follows_agent_theme() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "telegram_bridge"), Some(f.len() - 4));
+        assert_eq!(f.iter().position(|x| *x == "telegram_bridge"), Some(f.len() - 5));
     }
 
     /// terminal.command and `terminal.wait {until: "command"}` are announced by
@@ -123,7 +124,7 @@ mod tests {
     #[test]
     fn wait_command_follows_telegram_bridge() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "wait_command"), Some(f.len() - 3));
+        assert_eq!(f.iter().position(|x| *x == "wait_command"), Some(f.len() - 4));
     }
 
     /// Saved forwards (`forward.add {persist}`, forward states) are announced by
@@ -131,14 +132,23 @@ mod tests {
     #[test]
     fn forward_persist_follows_wait_command() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "forward_persist"), Some(f.len() - 2));
+        assert_eq!(f.iter().position(|x| *x == "forward_persist"), Some(f.len() - 3));
     }
 
-    /// The viewer size policy (W7a) is announced by `size_policy`, the newest: an
+    /// The viewer size policy (W7a) is announced by `size_policy`: an
     /// old client never sees it and keeps the last-active rule (W7).
     #[test]
-    fn size_policy_is_the_newest_feature() {
-        assert_eq!(super::FEATURES.last(), Some(&"size_policy"));
+    fn size_policy_follows_forward_persist() {
+        let f = super::FEATURES;
+        assert_eq!(f.iter().position(|x| *x == "size_policy"), Some(f.len() - 2));
+    }
+
+    /// terminal.paths is announced by `terminal_paths`, the newest: a client asks only a core that
+    /// lists it, and one that does not know it ignores it.
+    #[test]
+    fn terminal_paths_is_the_newest_feature() {
+        assert_eq!(super::FEATURES.last(), Some(&"terminal_paths"));
+        assert!(super::methods().contains(&"terminal.paths".to_string()));
     }
 
     /// Every parser of client- or peer-supplied bytes, fed noise (raw bytes,
