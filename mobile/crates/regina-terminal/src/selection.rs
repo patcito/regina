@@ -241,7 +241,7 @@ fn expand(rows: &dyn Rows, at: Point, unit: SelectUnit) -> (Point, Point) {
 /// characters and the next row goes on with them rather than starting a URL
 /// of its own (a program that moves the cursor itself, tmux for one, leaves
 /// no soft-wrap mark).
-fn url_continues(rows: &dyn Rows, r: u64) -> bool {
+pub(crate) fn url_continues(rows: &dyn Rows, r: u64) -> bool {
     let Some((cells, wrapped)) = rows.row(r) else { return false };
     if wrapped {
         return true;

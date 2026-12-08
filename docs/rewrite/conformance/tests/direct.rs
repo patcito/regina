@@ -222,6 +222,9 @@ async fn d8_named_and_read_only_keys() {
     }
     let e = r.call_raw("terminal.command", json!({"terminal": t, "command": "true"})).await;
     assert_eq!(e["error"]["data"]["kind"], "forbidden", "typing a command is input: {e}");
+    // Whether a path exists on the core's machine (and the core's user and host) is not for a read-only key.
+    let e = r.call_raw("terminal.paths", json!({"terminal": t, "paths": ["/etc/hostname"]})).await;
+    assert_eq!(e["error"]["data"]["kind"], "forbidden", "terminal.paths: {e}");
     // Waiting is reading: allowed (this sh sends no command marks, so it says that).
     let e = r.call_raw("terminal.wait", json!({"terminal": t, "until": "command", "timeout": 0.2})).await;
     assert_eq!(e["error"]["data"]["kind"], "no_shell_integration", "{e}");

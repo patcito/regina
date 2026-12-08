@@ -844,3 +844,74 @@ async fn a21_command_marks_without_agent_signals_and_across_a_restart() {
     let w = p.call("terminal.wait", json!({"terminal": "sh", "command": c["command"], "timeout": 20})).await;
     assert_eq!((w["reason"].clone(), w["exit_code"].clone(), w["command"].clone()), (json!("command"), json!(6), json!(2)), "{w}");
 }
+
+/// terminal.paths (additive, feature `terminal_paths`, docs/file-links.md): whether paths a terminal
+/// printed exist where it runs. Relative paths follow the foreground shell's folder, `~` is the core's
+/// home, `..` is cleaned; a missing path, one the core's user cannot reach and one that cannot be
+/// resolved all answer "missing"; the call's size is capped and its rate limited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_paths_say_what_exists_where_the_terminal_runs() {
+    let (s, mut p) = plain().await;
+    let hello = p.call("hello", hello_params()).await;
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "terminal_paths"), "{hello}");
+    let work = s.work();
+    std::fs::create_dir_all(work.join("dir with space/sub")).unwrap();
+    std::fs::write(work.join("dir with space/a.txt"), "x").unwrap();
+    std::fs::create_dir_all(work.join("locked/inner")).unwrap();
+    std::fs::write(work.join("locked/inner/f"), "x").unwrap();
+    let home = s.root.join("home");
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    p.call("terminal.run", json!({"argv": ["sh"], "name": "sh", "cwd": work.join("dir with space")})).await;
+    let asked = json!(["a.txt", "./sub", "../dir with space/a.txt", "~/notes", "/nope/x", "~nobody/x", "a.txt/../a.txt", "locked/inner/f"]);
+    let mut r = Value::Null;
+    for _ in 0..60 {
+        r = p.call_raw("terminal.paths", json!({"terminal": "sh", "paths": asked})).await;
+        if r["result"]["cwd"].as_str().is_some_and(|c| c.ends_with("dir with space")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = r["result"].clone();
+    assert!(r["user"].as_str().is_some_and(|u| !u.is_empty()), "{r}");
+    assert!(r["host"].as_str().is_some_and(|h| !h.is_empty()), "{r}");
+    let e = r["entries"].as_array().unwrap();
+    assert_eq!(e.len(), 8, "{r}");
+    let dir = work.join("dir with space");
+    let at = |i: usize| (e[i]["path"].clone(), e[i]["abs"].clone(), e[i]["exists"].clone(), e[i]["kind"].clone());
+    assert_eq!(at(0), (json!("a.txt"), json!(dir.join("a.txt")), json!(true), json!("file")));
+    assert_eq!(at(1), (json!("./sub"), json!(dir.join("sub")), json!(true), json!("dir")));
+    assert_eq!(at(2), (json!("../dir with space/a.txt"), json!(dir.join("a.txt")), json!(true), json!("file")));
+    assert_eq!(at(3), (json!("~/notes"), json!(home.join("notes")), json!(true), json!("dir")));
+    assert_eq!(at(4), (json!("/nope/x"), json!("/nope/x"), json!(false), json!("")));
+    assert_eq!(at(5), (json!("~nobody/x"), json!(""), json!(false), json!("")));
+    assert_eq!(at(6).2, json!(true), "`..` after a file is cleaned like a shell's cd: {r}");
+    assert_eq!(at(7).2, json!(false), "relative to the shell's folder, not the start of the work tree: {r}");
+    // A folder the core's user cannot enter hides what is inside it (root reads everything: skipped).
+    let locked = work.join("locked");
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let readable = std::fs::metadata(locked.join("inner/f")).is_ok();
+    let r = p.call("terminal.paths", json!({"terminal": "sh", "paths": [locked.join("inner/f")]})).await;
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    if !readable {
+        assert_eq!(r["entries"][0]["exists"], false, "{r}");
+    }
+    // Limits: too many paths, an empty one, and a NUL are refused as invalid; an unknown terminal is not found.
+    let many: Vec<String> = (0..65).map(|i| format!("/{i}")).collect();
+    let e = p.call_raw("terminal.paths", json!({"terminal": "sh", "paths": many})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+    let e = p.call_raw("terminal.paths", json!({"terminal": "sh", "paths": [""]})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+    let e = p.call_raw("terminal.paths", json!({"terminal": "sh", "paths": ["a\u{0}b"]})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+    let e = p.call_raw("terminal.paths", json!({"terminal": "t999", "paths": ["/"]})).await;
+    assert_eq!(e["error"]["data"]["kind"], "not_found", "{e}");
+    // The rate limit: a burst past 20 calls in a second is told to wait (`unavailable`).
+    let mut refused = 0;
+    for _ in 0..40 {
+        let e = p.call_raw("terminal.paths", json!({"terminal": "sh", "paths": ["/"]})).await;
+        if e["error"]["data"]["kind"] == "unavailable" {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "40 calls at once are not all answered");
+}

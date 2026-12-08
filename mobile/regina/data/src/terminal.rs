@@ -786,7 +786,8 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
             return with(key, |s, _| s.context_link().to_string()).map(|(link, v)| (v, Some(link).filter(|l| !l.is_empty())));
         }
         "copy-link" => {
-            return with(key, |s, _| s.context_link().to_string()).map(|(link, mut v)| {
+            // Copy Link, and Copy Path for a file path (its absolute path, without a `:line:col`).
+            return with(key, |s, _| s.path_info(s.context_link()).map_or_else(|| s.context_link().to_string(), |i| i.abs)).map(|(link, mut v)| {
                 if !link.is_empty() && !crate::clipboard::copy(&link) {
                     v.copy = link;
                 }
@@ -1057,6 +1058,66 @@ pub fn paste(key: &str, text: &str) -> Result<View, String> {
     .map(|(_, v)| v)
 }
 
+// ---- file paths as links (docs/file-links.md) ----
+
+/// Settings > Terminal > File Manager Link, as the view last said.
+static FILE_LINK: Mutex<Option<regina_app::file_links::LinkSettings>> = Mutex::new(None);
+
+/// The "File Manager Link" setting the view keeps (its template and the user, host and port it fills).
+pub fn set_file_link(settings: regina_app::file_links::LinkSettings) {
+    *FILE_LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(settings);
+}
+
+/// The "File Manager Link" setting (the default template until the view says).
+pub fn file_link() -> regina_app::file_links::LinkSettings {
+    FILE_LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
+}
+
+/// The view's clock (`now`, ms) as an instant, so the paths' timing follows the clock the view
+/// runs on (a test's own clock too).
+fn view_instant(now_ms: f64) -> Instant {
+    static BASE: std::sync::OnceLock<(Instant, f64)> = std::sync::OnceLock::new();
+    let (at, ms) = *BASE.get_or_init(|| (Instant::now(), now_ms));
+    at + std::time::Duration::from_millis((now_ms - ms).max(0.0) as u64)
+}
+
+/// The file paths on `key`'s screen to ask its core about now ([`TerminalSession::path_queries`]):
+/// empty while the screen changes (typing), and for paths already known.
+pub fn path_queries(key: &str, now_ms: f64) -> Vec<String> {
+    let mut r = registry();
+    let Some(e) = r.sessions.get_mut(key) else { return Vec::new() };
+    if matches!(e.conn, Conn::Preview) {
+        return Vec::new();
+    }
+    e.session.path_queries(view_instant(now_ms))
+}
+
+/// The core's answer for `key`'s paths (`asked`, in order).
+pub fn paths_answer(key: &str, asked: &[String], result: Result<regina_app::file_links::Answer, String>, now_ms: f64) {
+    let now = view_instant(now_ms);
+    let mut r = registry();
+    let Some(e) = r.sessions.get_mut(key) else { return };
+    match result {
+        Ok(a) => {
+            let found = a
+                .entries
+                .into_iter()
+                .map(|(p, f)| (p, f.map(|(abs, dir)| regina_terminal::paths::PathInfo { abs, dir })))
+                .collect();
+            e.session.paths_answer(found, now);
+        }
+        Err(_) => e.session.paths_failed(asked, now),
+    }
+}
+
+/// What a link of `key` is when it is a confirmed file path (its absolute path, a `:line:col` kept).
+pub fn path_info(key: &str, uri: &str) -> Option<regina_terminal::paths::PathInfo> {
+    if !uri.starts_with('/') {
+        return None;
+    }
+    registry().sessions.get(key).and_then(|e| e.session.path_info(uri))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,6 +1213,39 @@ mod tests {
         assert_eq!((f.sel, f.sel_ack), (None, 7));
         // An origin on a message that never carries one is not taken off it.
         assert!(message(key, "scroll -1 @0:8").is_err());
+        detach(key);
+    }
+
+    #[test]
+    fn a_file_path_is_a_link_once_its_core_confirms_it() {
+        // docs/file-links.md: asked once the screen is still, answered by the core, then a link whose menu
+        // opens the path (its `:line` kept for an editor) and copies it without the line.
+        let key = "test-path-link";
+        session_with(key, "ls ./src/main.rs:12 and/or 1/2 /nope/x\r\n");
+        message(key, "context 4 0").unwrap();
+        assert_eq!(message(key, "open-context").unwrap().1, None, "not confirmed yet: no link");
+        let t = 5_000.0;
+        assert!(path_queries(key, t).is_empty(), "the screen was just seen");
+        let asked = path_queries(key, t + 300.0);
+        assert_eq!(asked, vec!["./src/main.rs".to_string(), "/nope/x".to_string()], "and/or and 1/2 are never asked about");
+        assert!(path_queries(key, t + 600.0).is_empty(), "asked once");
+        let answer = regina_app::file_links::Answer {
+            user: "dev".into(),
+            host: "box".into(),
+            entries: vec![("./src/main.rs".into(), Some(("/w/src/main.rs".into(), false))), ("/nope/x".into(), None)],
+        };
+        paths_answer(key, &asked, Ok(answer), t + 600.0);
+        message(key, "context 4 0").unwrap();
+        let (v, open) = message(key, "open-context").unwrap();
+        assert_eq!(open.as_deref(), Some("/w/src/main.rs:12"));
+        assert_eq!(v.ctx_link, "/w/src/main.rs:12");
+        assert_eq!(path_info(key, "/w/src/main.rs:12"), Some(regina_terminal::paths::PathInfo { abs: "/w/src/main.rs".into(), dir: false }));
+        assert_eq!(path_info(key, "https://example.com/"), None);
+        let v = message(key, "copy-link").unwrap().0;
+        assert!(v.copy.is_empty() || v.copy == "/w/src/main.rs", "Copy Path copies the path alone: {:?}", v.copy);
+        // The missing one is no link.
+        message(key, "context 33 0").unwrap();
+        assert_eq!(message(key, "open-context").unwrap().1, None);
         detach(key);
     }
 

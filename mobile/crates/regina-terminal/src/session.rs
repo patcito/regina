@@ -196,6 +196,8 @@ pub struct TerminalSession<L: Link> {
     find: Find,
     /// The link under the last secondary click (`""` when it was not on one).
     context_link: String,
+    /// File paths on the screen the core was asked about, and the ones it confirmed (links).
+    paths: crate::paths::PathLinks,
     /// What a program last asked to put on the clipboard (OSC 52), until the app takes it.
     clipboard_write: Option<String>,
     /// The typing trace being written (docs/typing-trace.md).
@@ -257,6 +259,7 @@ impl<L: Link> TerminalSession<L> {
             held_frame: None,
             find: Find::default(),
             context_link: String::new(),
+            paths: Default::default(),
             clipboard_write: None,
             trace: None,
             trace_armed: None,
@@ -1573,7 +1576,97 @@ impl<L: Link> TerminalSession<L> {
         }
         let (cells, _) = self.term.screen_row(self.term.scrollbar().offset + row as u64)?;
         let texts: Vec<&str> = cells.iter().map(String::as_str).collect();
-        urls::find_all(&texts).into_iter().find(|(a, b, _)| *a <= col && col <= *b).map(|(_, _, uri)| uri)
+        if let Some(uri) = urls::find(&texts).into_iter().find(|(a, b, _)| *a <= col && col <= *b).map(|(_, _, uri)| uri) {
+            return Some(uri);
+        }
+        self.path_at(col, row)
+    }
+
+    /// A confirmed file path under a viewport cell (its absolute path on the terminal's machine), over
+    /// the rows its line wraps across (docs/file-links.md).
+    fn path_at(&self, col: u16, row: u16) -> Option<String> {
+        if !self.paths.any_confirmed() {
+            return None;
+        }
+        let abs = self.term.scrollbar().offset + row as u64;
+        let at = Point::new(abs, col);
+        let now = Instant::now();
+        crate::paths::spans(&self.term, abs, abs)
+            .into_iter()
+            .find(|(a, b, _, _)| *a <= at && at <= *b)
+            .and_then(|(_, _, p, line)| self.paths.confirmed(&p, now).map(|i| format!("{}{line}", i.abs)))
+    }
+
+    /// The file paths on the screen to ask the terminal's core about now (`terminal.paths`), when
+    /// the screen has been still a moment and they are not known yet; empty otherwise, and always
+    /// while typing (docs/file-links.md). Off the typing path: the app calls it on its own tick.
+    pub fn path_queries(&mut self, now: Instant) -> Vec<String> {
+        let generation = self.generation;
+        let term = &self.term;
+        self.paths.to_ask(generation, now, || {
+            let (_, rows) = term.size();
+            let offset = term.scrollbar().offset;
+            crate::paths::spans(term, offset, offset + rows.saturating_sub(1) as u64).into_iter().map(|(_, _, p, _)| p).collect()
+        })
+    }
+
+    /// The core's answer to [`path_queries`](Self::path_queries): each path asked and where it is
+    /// (`None`: not there). Links that appeared or went are drawn.
+    pub fn paths_answer(&mut self, answers: Vec<(String, Option<crate::paths::PathInfo>)>, now: Instant) -> Changed {
+        if self.paths.answer(answers, now) { self.bump() } else { Changed::default() }
+    }
+
+    /// The question failed (a core without `terminal.paths`, a lost line): asked again later.
+    pub fn paths_failed(&mut self, asked: &[String], now: Instant) {
+        self.paths.failed(asked, now);
+    }
+
+    /// What a confirmed path link (its absolute path and any `:line:col`, as the frame's link has it) is: `None` for
+    /// anything else (a URL, a path no longer confirmed).
+    pub fn path_info(&self, abs: &str) -> Option<crate::paths::PathInfo> {
+        self.paths.by_abs(abs).cloned()
+    }
+
+    /// Marks the confirmed file paths of the viewport's `cells` as links (after the URLs, never over
+    /// one), a wrapped line followed over its rows as the frame shows them.
+    fn mark_paths(&self, cells: &mut [FrameCell], cols: u16, rows: u16, links: &mut Vec<FrameLink>) {
+        struct Shown<'a>(&'a [FrameCell], u16);
+        impl crate::selection::Rows for Shown<'_> {
+            fn cols(&self) -> u16 {
+                self.1
+            }
+            fn row(&self, row: u64) -> Option<(Vec<String>, bool)> {
+                let w = self.1 as usize;
+                let at = |r: u64| self.0.get(r as usize * w..(r as usize + 1) * w);
+                let r = at(row)?;
+                // Most rows hold no path and run into no other row: they are read as blank, without copying
+                // their text (this runs for every frame while a path link is on the screen, typing included).
+                let full = |cells: &[FrameCell]| cells.last().is_some_and(|c| !c.text.is_empty());
+                let joined = full(r) || row.checked_sub(1).and_then(at).is_some_and(full);
+                if !joined && !r.iter().any(|c| c.text.contains('/')) {
+                    return Some((vec![String::new(); w], false));
+                }
+                Some((r.iter().map(|c| c.text.clone()).collect(), false))
+            }
+        }
+        if cols == 0 || rows == 0 || !cells.iter().any(|c| c.text.contains('/')) {
+            return;
+        }
+        let now = Instant::now();
+        let found = crate::paths::spans(&Shown(cells, cols), 0, rows as u64 - 1);
+        let w = cols as usize;
+        for (a, b, path, line) in found {
+            let Some(info) = self.paths.confirmed(&path, now) else { continue };
+            let range = a.row as usize * w + a.col as usize..=b.row as usize * w + b.col as usize;
+            if range.end() >= &cells.len() || cells[range.clone()].iter().any(|c| c.link != 0) {
+                continue;
+            }
+            let id = intern(links, format!("{}{line}", info.abs), false);
+            for cell in &mut cells[range] {
+                cell.link = id;
+                cell.attrs.set(Attrs::LINK, true);
+            }
+        }
     }
 
     /// The text a program asked to put on the clipboard (OSC 52) since the last call.
@@ -1820,6 +1913,9 @@ impl<L: Link> TerminalSession<L> {
             let row = self.frame_row(grid.row(r), r, abs, &grid, &theme, selection, &mut links, true);
             cells.extend(row);
         }
+        if self.paths.any_confirmed() {
+            self.mark_paths(&mut cells, cols, rows, &mut links);
+        }
         let above = grid.above.as_ref().map(|row| {
             self.frame_row(row, u16::MAX, sb.offset.wrapping_sub(1), &grid, &theme, selection, &mut links, false)
         });
@@ -2042,7 +2138,7 @@ impl<L: Link> TerminalSession<L> {
             .collect();
         if find_links {
             let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
-            for (a, b, uri) in urls::find_all(&texts) {
+            for (a, b, uri) in urls::find(&texts) {
                 if (a..=b).any(|col| out[col as usize].link != 0) {
                     continue;
                 }

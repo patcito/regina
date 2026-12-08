@@ -159,6 +159,8 @@ pub struct MockBackend {
     pub telegram_calls: Vec<(String, String, String)>,
     /// The demo core's Telegram bridge, per host.
     telegram: BTreeMap<String, crate::telegram::Status>,
+    /// Each `terminal.paths` call: (host, params).
+    pub paths_calls: Vec<(String, String)>,
 }
 
 impl Default for MockBackend {
@@ -170,6 +172,50 @@ impl Default for MockBackend {
 const HOME: &str = "/home/dev";
 
 /// A demo project's favicon: a rounded square in its colour with a mark.
+/// A path as a demo core resolves it for `terminal.paths`: `~` is the demo home, a relative path is
+/// the terminal's folder, `.` and `..` are cleaned.
+fn demo_resolve(path: &str, cwd: &str) -> Option<String> {
+    let joined = if path == "~" {
+        HOME.to_string()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("{HOME}/{rest}")
+    } else if path.starts_with('~') {
+        return None;
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{cwd}/{path}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for p in joined.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// What a demo machine has at `abs`: `dir`, `file`, or nothing.
+fn demo_kind(abs: &str) -> Option<&'static str> {
+    const DIRS: &[&str] = &["", "/code", "/code/marketing", "/code/marketing/src", "/code/storefront", "/code/storefront/src", "/code/storefront/src/checkout", "/code/design-system", "/notes", "/infra", "/shots"];
+    const FILES: &[&str] = &["/code/marketing/README.md", "/code/marketing/src/index.html", "/code/storefront/src/checkout/Sheet.tsx", "/code/storefront/package.json", "/notes/todo.md", "/shots/a b.png"];
+    let rest = abs.strip_prefix(HOME)?.trim_end_matches('/');
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return None;
+    }
+    if DIRS.contains(&rest) {
+        Some("dir")
+    } else if FILES.contains(&rest) {
+        Some("file")
+    } else {
+        None
+    }
+}
+
 fn demo_icon(project: &str) -> String {
     let (fill, mark) = match project {
         "storefront" => ("#f0592a", r##"<path d="M9 12h14l-1.5 11h-11z" fill="#fff"/><path d="M12.5 12a3.5 3.5 0 0 1 7 0" stroke="#fff" stroke-width="2" fill="none"/>"##),
@@ -445,6 +491,7 @@ impl MockBackend {
             agent_theme_calls: Vec::new(),
             telegram_calls: Vec::new(),
             telegram: BTreeMap::new(),
+            paths_calls: Vec::new(),
         }
     }
 
@@ -863,9 +910,9 @@ impl Backend for MockBackend {
         let h = self.hosts.get(host)?;
         h.state.is_connected().then(|| ServerInfo {
             version: "rgn 0.1.26".into(),
-            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE, crate::telegram::FEATURE]
+            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE, crate::telegram::FEATURE, crate::file_links::FEATURE]
                 .into_iter()
-                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE && *f != crate::telegram::FEATURE))
+                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE && *f != crate::telegram::FEATURE && *f != crate::file_links::FEATURE))
                 .map(String::from)
                 .collect(),
             machine: h.config.name.clone(),
@@ -1277,6 +1324,30 @@ impl Backend for MockBackend {
                 self.telegram_calls.push((host.to_string(), m.to_string(), params.clone()));
                 let st = self.telegram.entry(host.to_string()).or_insert_with(|| crate::telegram::Status { enabled: true, input: true, redact_defaults: true, ..Default::default() });
                 demo_telegram(st, m, &p)
+            }
+            // The demo machines' files (docs/file-links.md): a few folders and files under the demo home.
+            m if m == crate::file_links::METHOD && self.old_core => Err(format!("unknown method {m}")),
+            m if m == crate::file_links::METHOD => {
+                self.paths_calls.push((host.to_string(), params.clone()));
+                let terminal = text("terminal");
+                let cwd = self
+                    .hosts
+                    .get(host)
+                    .and_then(|h| h.terminals.iter().find(|(_, t)| t.term.id == terminal))
+                    .map(|(_, t)| t.term.cwd.clone())
+                    .unwrap_or_else(|| HOME.to_string());
+                let entries: Vec<serde_json::Value> = p["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .map(|asked| {
+                        let abs = demo_resolve(asked, &cwd);
+                        let kind = abs.as_deref().and_then(demo_kind);
+                        serde_json::json!({"path": asked, "abs": abs.unwrap_or_default(), "exists": kind.is_some(), "kind": kind.unwrap_or("")})
+                    })
+                    .collect();
+                Ok(serde_json::json!({"cwd": cwd, "user": "dev", "host": host, "entries": entries}).to_string())
             }
             other => Err(format!("the demo core has no {other}")),
         };

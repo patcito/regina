@@ -851,6 +851,12 @@ component Regina
   state confirmClose = true persist
   // Terminal behaviour (settings.json: copy_on_select, clipboard_write, pane_scrollbars, minimum_contrast, terminal_padding, terminal_cell_width).
   state copyOnSelect = true persist
+  // Settings > Terminal > File Manager Link (docs/file-links.md): the link a file path of another machine opens at,
+  // and the user, host and port it fills in (empty: from the connection and the host's core).
+  state fileLinkTemplate = "sftp://{user}@{host}{port}{path}" persist
+  state fileLinkUser = "" persist
+  state fileLinkHost = "" persist
+  state fileLinkPort = "" persist
   state clipboardWrite = true persist
   state paneScrollbars = true persist
   state minimumContrast = 1 persist
@@ -1179,6 +1185,7 @@ component Regina
   mutation machined as shape Reply refreshes mach then afterMachine
   mutation imported as shape Reply refreshes prevSt then afterImport
   mutation agentThemeSent as shape Reply refreshes agentThemeList
+  mutation fileLinkSent as shape Reply
   mutation tgSent as shape Reply refreshes tg then afterTg
   mutation tgGenSent as shape Reply refreshes tgGen then afterTgGen
   mutation tgRefreshed as shape Reply
@@ -1253,6 +1260,8 @@ component Regina
   derive fieldReset = match termSent { case some(r) => r.reset, case none => "" }
   derive fieldRestock = match termSent { case some(r) => r.restock, case none => "" }
   derive copyOut = match termSent { case some(r) => r.copy, case none => "" }
+  // What a terminal answer says to the person (a file link it opened), where no frame is drawn to carry it (tframe's notice).
+  derive sentNotice = match termSent { case some(r) => r.notice, case none => "" }
   // The software keyboard is up when the device says it covers part of the
   // screen: the terminal's keyboard button draws its latch from this.
   derive keyboardUp = keypad.keyboardHeight >= 120
@@ -1528,6 +1537,23 @@ component Regina
 
   task noticeShow when tframe.notice != "" key=tframe.notice
     after(1, showNotice)
+  task sentNoticeShow when sentNotice != "" key=sentNotice
+    after(1, showSentNotice)
+  action showSentNotice
+    toast = sentNotice
+  // The File Manager Link setting goes to the data crate, which builds the link a path opens at.
+  task fileLinkSync when now > 0 key=`${fileLinkTemplate}|${fileLinkUser}|${fileLinkHost}|${fileLinkPort}`
+    after(1, fileLinkSyncNow)
+  action fileLinkSyncNow
+    send fileLinkSent = fileLinkSet(fileLinkTemplate, fileLinkUser, fileLinkHost, fileLinkPort)
+  action setFileLinkTemplate(v: string)
+    fileLinkTemplate = v
+  action setFileLinkUser(v: string)
+    fileLinkUser = v
+  action setFileLinkHost(v: string)
+    fileLinkHost = v
+  action setFileLinkPort(v: string)
+    fileLinkPort = v
   task dlShare when dlReady.length > 2 key=nth(dlReady, 2)
     after(1, shareDownload)
   action shareDownload
@@ -4680,6 +4706,23 @@ component Regina
                       input type="checkbox" switch checked=clipboardWrite change=setClipboardWrite aria-label="Programs May Copy Text" testId="set-clipboard-write"
                     footer
                       text "Copy on Select puts a mouse selection on the clipboard when you let go. Programs May Copy Text lets a program (over SSH too) put text there with OSC 52. A file:line link in the terminal opens at its line when settings.json has an editor, for example code -g {path}:{line}:{column}."
+                  section
+                    header
+                      text "File Manager Link"
+                    row
+                      text "Link" flex-shrink=0
+                      input value=fileLinkTemplate change=setFileLinkTemplate placeholder="sftp://{user}@{host}{port}{path}" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link" flex=1 min-width=0 testId="set-file-link"
+                    row
+                      text "User" flex-shrink=0
+                      input value=fileLinkUser change=setFileLinkUser placeholder="From the host" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link User" flex=1 min-width=0 testId="set-file-link-user"
+                    row
+                      text "Host" flex-shrink=0
+                      input value=fileLinkHost change=setFileLinkHost placeholder="From the connection" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Host" flex=1 min-width=0 testId="set-file-link-host"
+                    row
+                      text "Port" flex-shrink=0
+                      input value=fileLinkPort change=setFileLinkPort placeholder="22" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Port" flex=1 min-width=0 testId="set-file-link-port"
+                    footer
+                      text "Ctrl+click (Cmd+click on a Mac) a file path a program printed, or right-click it, to open it in your file manager. Only paths that exist where the terminal runs are links. A terminal on this computer opens the folder itself; one on another machine opens this link, which the file manager mounts over SSH: {user}, {host}, {port} and {path} are filled in, and an empty field is taken from the connection." testId="file-link-hint"
                 // The screen settings apply to a phone's canvas too (ligatures, scrollbar, padding, contrast, cell width, scroll speed).
                 section
                   header
@@ -5196,7 +5239,16 @@ component Regina
             text t.label
       // The terminal's context menu (a secondary click): what is under the pointer first, then the pane.
       column id="term-ctx" popover="auto" role="menu" aria-label="Terminal"
-        if tf.ctxLink != ""
+        // A file path the terminal's core confirmed (its absolute path) opens in the file manager (docs/file-links.md).
+        if tf.ctxLink.startsWith("/")
+          button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-path"
+            image "symbol:open-app"
+            text "Open in File Manager"
+          button press=copyContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy-path"
+            image "symbol:copy"
+            text "Copy Path"
+          hr
+        else if tf.ctxLink != ""
           button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-link"
             image "symbol:open-app"
             text "Open Link"

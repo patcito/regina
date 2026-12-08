@@ -3528,6 +3528,69 @@
           "command"
         ],
         "type": "object"
+      },
+      "PathsResult": {
+        "properties": {
+          "cwd": {
+            "description": "The working directory relative paths were resolved against.",
+            "type": "string"
+          },
+          "user": {
+            "description": "The user the core runs as (who an sftp link should log in as by default).",
+            "type": "string"
+          },
+          "host": {
+            "description": "The core machine's host name.",
+            "type": "string"
+          },
+          "entries": {
+            "description": "One entry per path asked, in order.",
+            "items": {
+              "$ref": "#/components/schemas/PathEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cwd",
+          "user",
+          "host",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "PathEntry": {
+        "properties": {
+          "path": {
+            "description": "The path as asked.",
+            "type": "string"
+          },
+          "abs": {
+            "description": "The absolute, cleaned path it names; `\"\"` when it cannot be resolved (`~user/...`, a relative path with no working directory).",
+            "type": "string"
+          },
+          "exists": {
+            "description": "It exists and the core's user can reach it.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "`dir`, `file`, `other` (a device, a socket, ...), or `\"\"` when it does not exist.",
+            "enum": [
+              "dir",
+              "file",
+              "other",
+              ""
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "abs",
+          "exists",
+          "kind"
+        ],
+        "type": "object"
       }
     }
   },
@@ -6067,6 +6130,71 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/CompleteResult"
+        }
+      }
+    },
+    {
+      "description": "Whether file paths a terminal printed exist on the terminal's machine, for the desktop app's file links (docs/file-links.md). `~` and `~/...` resolve against the core's home, an absolute path stays as it is, anything else resolves against the working directory of the terminal's foreground program now (else the last one seen, else the terminal's start folder); `.` and `..` are cleaned without touching the disk. Only existence and folder-or-file are answered, as the core's own user sees them (a path it cannot reach answers missing): no content, listing, owner or size. At most 64 paths of at most 4096 bytes per call; at most 2 calls at once and 20 a second for the whole core (`unavailable` past that); answers are reused for 2 seconds.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.paths",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The paths as printed (a `:line:col` suffix already removed): absolute, `~/...`, or relative to the terminal's working directory. 1 to 64 of them, each 1 to 4096 bytes, no NUL.",
+          "name": "paths",
+          "required": true,
+          "schema": {
+            "description": "The paths as printed.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PathsResult"
         }
       }
     },

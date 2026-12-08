@@ -59,6 +59,8 @@ pub struct Core {
     pub puts: Mutex<std::collections::HashMap<String, crate::api::files::PutTransfer>>,
     pub exec_slots: tokio::sync::Semaphore,
     pub complete_slots: tokio::sync::Semaphore,
+    /// `terminal.paths`: its slots, rate window and cache (api/paths.rs).
+    pub path_checks: crate::api::paths::PathChecks,
     pub machines: crate::machines::Machines,
     pub installed_by: Option<String>,
     /// A previous server's state found at start (H9): offered once, until imported.
@@ -102,6 +104,7 @@ impl Core {
             puts: Mutex::new(Default::default()),
             exec_slots: tokio::sync::Semaphore::new(16),
             complete_slots: tokio::sync::Semaphore::new(4),
+            path_checks: Default::default(),
             machines: crate::machines::Machines::default(),
             installed_by,
             previous: Mutex::new(None),
