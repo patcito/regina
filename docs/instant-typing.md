@@ -88,16 +88,21 @@ the median, 22 ms at p95 and 93 ms at worst (51 of 124 keys later than one frame
   consecutive output into one write. After each unit it asks the view for the frame again (the screen
   topic), which draws what was applied with whatever was typed over it.
 - **Typing goes first.** The sessions are under one lock: the typing thread takes it ahead of the sync
-  work, which never starts a unit while an answer waits and lets go after every unit. A key waits at
-  most for the one unit being applied when it came (under 2 ms at a phone's speed in the test).
+  work, which never starts a unit while an answer runs or waits (an answer takes the lock several
+  times; no unit starts between them) and lets go after every unit. A key waits at most for the one
+  unit being applied when it came (under 2 ms at a phone's speed in the test).
+- **Never starved.** Answers coming back to back (a held key's repeat on a slow phone) delay the
+  output, never stop it: once the sync work has let them go first for 50 ms (`MAX_DEFER`), its next
+  unit takes its turn at the lock, so the screen follows the agent at least that often.
 - **Only the last of a run of repaints costs a frame.** A synchronized redraw that ends in the same
   write that begins it keeps no frame (nobody can see it): applying an agent's animation costs what
   parsing it does (2 MiB of repaints: 87 ms here on a loaded machine, from 650).
 - **The work that reads the whole scrollback waits for a pause.** History put in above the scrollback is
   rebuilt without the lock (the output written meanwhile is replayed onto the rebuilt terminal; a
   terminal resized meanwhile keeps its own and takes the rows again), and reading the scrollback out
-  for it, and find's rescans, run on the sync thread once typing paused for 400 ms. While keys come,
-  nothing reads the whole scrollback.
+  for it, and find's rescans, run on the sync thread once typing paused for 400 ms in every terminal
+  (they hold the lock every terminal's keys take: a terminal loading history in the background waits
+  for typing in the one on screen to pause too). While keys come, nothing reads the whole scrollback.
 - **The frame handed to the view is whole.** A key's answer, and a tick's, draw one frame from the
   session as the last applied unit left it, under the lock: a unit applied later is in the next answer,
   never half in this one, and a synchronized redraw still shows the screen from before it until it ends.
@@ -107,6 +112,10 @@ at worst, a frame at every vsync (never more than one missed), nothing of the st
 answer, and the sync work done 18 ms after the last of it arrived. The test asserts each of those, and
 that the PTY gets every key unchanged and in order, the screen ends on the program's own line, the
 history loads and find counts the output; the same sentence across a change of the grid size too.
+The same file runs the sentence again with the real sync thread (no simulated clock): an answer lets
+at most the unit running when it came finish, every byte the core sent is applied once and in order,
+output is applied while the keys keep coming, and a second of answers back to back still applies
+output (the 50 ms turn).
 
 The typing trace (docs/typing-trace.md) measures this on a device: `key to presented` (from a key to
 the end of the answer that handed its frame to the view: what `key to local paint` missed), a freeze
