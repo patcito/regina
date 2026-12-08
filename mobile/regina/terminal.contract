@@ -125,6 +125,10 @@ component TerminalCanvas
   // The text-only grid (a host that draws no canvas: the headless one) selects as the canvas's double tap does: the
   // word, or the whole URL over every row it wraps across, then the menu with Copy. A cell is as wide as the cursor.
   action linePressed(row: number, e: MouseEvent)
+    // Ctrl+click (Cmd+click on a Mac) opens the link or file path under the pointer, as the canvas's does
+    // (docs/file-links.md); the terminal says why when nothing there opens.
+    if (e.ctrlKey or e.metaKey) and terminalKey != "preview" and terminalKey != "pick-preview"
+      onMessage(`open-at ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
     // A host that counts no clicks (the headless one says 1 each time) is told a second press by the time, as the canvas tells it.
     let second = e.detail == 2 or (row == pressRow and performanceNow() - pressAt <= 320)
     pressRow = row

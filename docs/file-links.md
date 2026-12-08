@@ -13,6 +13,9 @@ The app reads the visible rows (`mobile/crates/regina-terminal/src/paths.rs`):
 
 - absolute paths, `~/` paths, `./` and `../` paths, and relative paths such as `src/lib.rs`
   whose last part has a file extension;
+- a path starts after a blank, an opening bracket, a quote (also `“ ‘ « „`), `=`, `,`, `:`, a
+  backtick, a bullet or an arrow (`• ▸ → ⎿`), or a box-drawing border (`│/a/b│`, Claude Code's and
+  Gemini's boxes): an agent's inline code, bullet lists and boxes link;
 - a space is part of a path only inside quotes (`"…"`, `'…'`) or escaped (`My\ Files`);
 - `.`, `,`, `:`, `;`, `!`, `?`, quotes, and a `)` or `]` the path did not open are the
   sentence's, not the path's;
@@ -24,7 +27,8 @@ The app reads the visible rows (`mobile/crates/regina-terminal/src/paths.rs`):
 
 Nothing else is a link: `a/b`, `1/2`, `and/or`, `origin/main`, `1.2/1.3`, dates, globs
 (`src/*.rs`), variables (`$HOME/x`), anything inside a URL. And a path that reads right is a link
-only once the core of the terminal's machine said it exists there.
+only once the core of the terminal's machine said it exists there (a core older than 0.1.48 cannot
+say: see "A core older than the app").
 
 ## Checking a path where the terminal runs
 
@@ -32,8 +36,20 @@ Once a screen has been still for a quarter of a second, the app asks the core of
 machine about the paths on it that it does not know yet, at most 32 at a time, with
 `terminal.paths` (`docs/rewrite/COMPAT.md`, A5). Typing never asks: while the screen changes,
 nothing is sent. An answer is kept a minute for a path that exists and 20 seconds for one that
-does not. A core older than this release does not list `terminal_paths` and is never asked: its
-paths are simply not links.
+does not.
+
+## A core older than the app
+
+A core older than 0.1.48 does not list `terminal_paths` (the app was updated, the core where the
+terminal runs was not, or was not restarted). It is never asked, and its paths are links **without
+the check** (`regina-app`'s `file_links::unverified`): an absolute path as it is, `~/x` under the
+home its hello reports, `./x`, `../x` and `dir/file.ext` in the terminal's folder when the app
+knows it (else they are not links). A path ending in `/` is a folder and opens; anything else is
+taken for a file and is shown selected in its folder, never opened, so a wrong guess cannot start a
+program. A path that is not there opens to the file manager's own "not found". A terminal on this
+computer is checked on this disk instead. A core that lists the feature but answers "unknown
+method" is taken for an older one. The link's user is then the one the core's home names
+(`/home/pat` is `pat`, `/Users/pat` is `pat`, `/root` is `root`), else this computer's login.
 
 The core resolves `~` against its own home, an absolute path as it is, and anything else against
 the working directory of the program in the terminal now (so `./x` follows the shell's `cd`). It
@@ -56,11 +72,15 @@ same `./x` printed again links to where it was first found until that answer exp
 - **A terminal on another machine** opens the **File Manager Link** (Settings > Terminal), by
   default `sftp://{user}@{host}{port}{path}`: the file manager mounts the folder over SSH.
   `{host}` is the ssh target's host when the app reaches the core over ssh, else the address it
-  dials; `{user}` is the ssh target's user, else the account the core runs as; `{port}` is `:N`
+  dials (the paired address, a Tailscale name or IP, else the TLS fallback's host); `{user}` is the
+  ssh target's user, else the account the core runs as, else the one its home folder names, else
+  this computer's login (so a link is always built, with no prompt: the file manager asks for a
+  password or uses your SSH key); `{port}` is `:N`
   when a port is set, else nothing; `{path}` is the path, percent-encoded (a space is `%20`). The
   User, Host and Port fields override them (for a machine whose SSH name differs from the address
   Regina dials, for one). A terminal of a machine the core reaches itself (`machine/t3`) uses that
-  machine's own host name.
+  machine's own host name, and before its core answered (or with a core too old to), the name the
+  core reaches it by.
 
 The link is checked before anything is started: its host must be a host name or an address (no
 `/`, `@`, `?`, `#`, blank or control character, so neither a setting nor a core's answer can point
@@ -75,7 +95,7 @@ to the system, and never `file:`:
 
 | System | A folder | A file |
 |---|---|---|
-| Linux | `gio open`, else `xdg-open` | selected in its folder (`org.freedesktop.FileManager1.ShowItems` through `gdbus`: Dolphin, Nautilus, Nemo, Caja, Thunar), else its folder |
+| Linux | the file manager's `org.freedesktop.FileManager1.ShowFolders` through `gdbus`, else `gio open`, else `xdg-open` | selected in its folder (`ShowItems` through `gdbus`: Dolphin, Nautilus, Nemo, Caja, Thunar), else its folder |
 | macOS | `open` | `open -R` (selected in Finder) for a local file |
 | Windows | `explorer` | `explorer /select,` for a local file |
 
@@ -85,6 +105,49 @@ Thunar with `gvfs-backends`; KIO for Dolphin with `kio-extras`); they use your S
 registered the scheme (Cyberduck, ForkLift, Transmit, Mountain Duck), and with none macOS says it
 cannot open it. On Windows a remote link goes to the scheme's registered app (WinSCP registers
 `sftp`). When the file manager does not answer, the terminal shows why.
+
+`gio open sftp://user@host/dir/` alone fails with "The specified location is not mounted" until
+something mounted that host: the file manager is asked first because it mounts it itself. Without
+`gvfs-backends` (or Arch's `gvfs-sftp`) Nautilus, Nemo and Thunar cannot open `sftp://` at all, and
+Dolphin needs `kio-extras`: the toast then names the package.
+
+## URLs on the Linux desktop
+
+Exact's `openURL` has no shell on its Linux host: it writes `exact: openURL unsupported on the
+headless/DRM host` to standard error and opens nothing. So on Linux the data crate opens a
+terminal's URL itself (`opener::open_url`: `gio open`, else `xdg-open`; only `http`, `https`,
+`mailto`, `tel`, `ftp`, `sftp`, `ssh`, `magnet` and `news`; a `file://` link is shown in the file
+manager like a path, never run), and says "Opening …" or why it could not. macOS and Windows still
+go through `openURL`.
+
+## When a click does nothing
+
+Every Ctrl+click (Cmd+click) and every Open of the terminal's menu says something: it opens, or a
+toast says why not (a path still being checked, one the core did not find, no file manager for
+`sftp://` with the package to install). A Ctrl+click where the canvas drew no link sends
+`open-at <col> <row>`: the session looks at what is under it now (a URL, a path the core confirmed
+since, a path still being checked or not found). A path not asked about yet (the screen was not
+still, or you were typing) is asked at once, a click being no typing: an older core's answer is
+immediate and the click opens; a newer core's opens it as soon as the answer comes (within five
+seconds), the toast saying it is being checked meanwhile. A secondary click asks the same way: the
+menu offers Open in File Manager once the answer is in. Plain text says nothing, as in any terminal.
+
+The screen's own check waits for typing to pause, by the wall clock (`TYPING_PAUSE`, 400 ms): a
+headless test that types and clicks within the same instant relies on the click's own question.
+
+Each step is written to the **links log**: `file-links.log` in the app's folder
+(`~/.config/regina-app/file-links.log` on Linux, at most 256 KiB, the older half in
+`file-links.log.old`). `REGINA_LINK_LOG=1` prints it to standard error instead, a file path writes it
+there, `0` turns it off. A line looks like
+
+```
+regina-link 1765170000000 demoair~2: paths NOT checked (the core has no terminal.paths): links without the check: 2 of 2 placed
+regina-link 1765170000420 demoair~2: "open" opens "/home/pat/shots/"
+regina-link 1765170000421 run gdbus ["call", …, "org.freedesktop.FileManager1.ShowFolders", "['sftp://pat@box/home/pat/shots/']", ""]: exit Some(0) ""
+```
+
+and says what the click found (the path, whether the core checked it), the link built, each program
+started with its exit status and the last line it printed.
 
 ## For the phone
 
