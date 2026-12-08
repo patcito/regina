@@ -10,7 +10,8 @@
 //!   link even when the program has the mouse); three a line. Either then asks
 //!   the view for its menu ([`Msg::SelectMenu`]: Copy).
 //! - **long press** (held still for [`LONG_PRESS_MS`]): selects the word,
-//!   and the drag that follows extends the selection; lifting sets it.
+//!   and the drag that follows extends the selection; lifting sets it and
+//!   asks the view for its menu ([`Msg::SelectMenu`]), as a double tap does.
 //! - **drag**: scrolls the scrollback smoothly, with momentum after a fling.
 //!   With a program that asked for the mouse it turns the program's wheel,
 //!   one notch per row of travel (a fling too), as two fingers do: a finger
@@ -18,7 +19,8 @@
 //!   under it (the owner: "it selects text when I drag my finger to scroll").
 //!   Text is selected with a long press, whether the program has the mouse
 //!   or not. A mouse or a trackpad ([`Gesture::mouse`]) still drags.
-//! - **on a selection handle**: drags that end of the selection.
+//! - **on a selection handle**: drags that end of the selection; lifting asks
+//!   for the menu again. Nothing asks for it while the finger is down.
 //!
 //! Two fingers:
 //! - **pinch**: changes the font size ([`Gesture::zoom`] while pinching,
@@ -296,6 +298,7 @@ impl Gesture {
                     let s = self.long_press(view, touch, &mut out);
                     if matches!(s, State::Selecting { .. }) {
                         out.push(Msg::SelectDone);
+                        out.push(Msg::SelectMenu);
                     }
                 } else {
                     self.tap(view, cell(touch.x, touch.y), t0, at, &mut out);
@@ -335,10 +338,16 @@ impl Gesture {
                 }
                 State::Selecting { touch: Touch { id, x, y }, cell: now }
             }
+            // The finger lifted off the selection it placed (a drag after a long press, a handle): the
+            // view offers Copy and, unless turned off, copies it once it has stayed still for a moment
+            // (docs/selection.md, "Copying on a phone"). A cancelled contact only sets the selection.
             (State::Selecting { touch, .. } | State::Handle { touch, .. }, Phase::Up | Phase::Cancel)
                 if touch.id == id =>
             {
                 out.push(Msg::SelectDone);
+                if phase == Phase::Up {
+                    out.push(Msg::SelectMenu);
+                }
                 State::Idle
             }
             (State::Handle { touch, end, cell: c }, Phase::Move) if touch.id == id => {
@@ -854,14 +863,14 @@ mod tests {
         assert_eq!(g.tick(&v, 460.0), vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]);
         assert_eq!(g.pointer(&v, 1, Phase::Move, 55.0, 65.0, 500.0), vec![Msg::SelectTo { col: 5, row: 3 }]);
         assert!(g.pointer(&v, 1, Phase::Move, 56.0, 66.0, 510.0).is_empty(), "same cell");
-        assert_eq!(g.pointer(&v, 1, Phase::Up, 56.0, 66.0, 600.0), vec![Msg::SelectDone]);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 56.0, 66.0, 600.0), vec![Msg::SelectDone, Msg::SelectMenu]);
         // With the mouse too: a finger has no Shift to hold, and its drag
         // turns the wheel, so the long press is how a phone selects there.
         let v = view(true, &no_link);
         g.pointer(&v, 2, Phase::Down, 15.0, 25.0, 1000.0);
         assert_eq!(g.tick(&v, 1500.0), vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]);
         assert_eq!(g.pointer(&v, 2, Phase::Move, 55.0, 25.0, 1550.0), vec![Msg::SelectTo { col: 5, row: 1 }]);
-        assert_eq!(g.pointer(&v, 2, Phase::Up, 55.0, 25.0, 1600.0), vec![Msg::SelectDone]);
+        assert_eq!(g.pointer(&v, 2, Phase::Up, 55.0, 25.0, 1600.0), vec![Msg::SelectDone, Msg::SelectMenu]);
     }
 
     /// The owner: "scrolling on mobile doesn't work, it selects text when I
@@ -1048,7 +1057,7 @@ mod tests {
             g.pointer(&v, 1, Phase::Move, 95.0, 85.0, 20.0),
             vec![Msg::SelectHandle { end: true, col: 9, row: 4 }]
         );
-        assert_eq!(g.pointer(&v, 1, Phase::Up, 95.0, 85.0, 30.0), vec![Msg::SelectDone]);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 95.0, 85.0, 30.0), vec![Msg::SelectDone, Msg::SelectMenu]);
         assert_eq!(g.placing(), None);
         // The start handle hangs below the first cell's left edge: (20, 40).
         g.pointer(&v, 1, Phase::Down, 21.0, 42.0, 100.0);
@@ -1084,7 +1093,45 @@ mod tests {
             g.pointer(&v, 1, Phase::Move, 17.0, 25.0, 470.0),
             vec![Msg::SelectStart { col: 1, row: 1, unit: SelectUnit::Word }]
         );
-        assert_eq!(g.pointer(&v, 1, Phase::Up, 17.0, 25.0, 500.0), vec![Msg::SelectDone]);
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 17.0, 25.0, 500.0), vec![Msg::SelectDone, Msg::SelectMenu]);
+    }
+
+    /// The owner: a selection on the phone "just stays highlighted", nothing says it can be copied. Every
+    /// lift of a finger that placed a selection asks the view for its menu (which copies it), once, and
+    /// nothing asks while the finger is still down, nor when the platform cancelled the contact, nor for
+    /// a mouse's selection (the desktop has its own copy on select).
+    #[test]
+    fn only_a_finger_lifted_off_a_selection_asks_for_the_menu() {
+        let asks = |m: &[Msg]| m.iter().filter(|m| **m == Msg::SelectMenu).count();
+        let v = view(false, &no_link);
+        let mut g = Gesture::new();
+        let mut all = g.pointer(&v, 1, Phase::Down, 15.0, 25.0, 0.0);
+        all.extend(g.tick(&v, 400.0));
+        for (i, x) in [25.0, 45.0, 65.0, 85.0].into_iter().enumerate() {
+            all.extend(g.pointer(&v, 1, Phase::Move, x, 45.0, 410.0 + i as f64 * 10.0));
+        }
+        assert_eq!(asks(&all), 0, "mid-drag: {all:?}");
+        assert_eq!(g.pointer(&v, 1, Phase::Up, 85.0, 45.0, 500.0), vec![Msg::SelectDone, Msg::SelectMenu]);
+        // A handle moved and let go: once, at the lift.
+        let mut v = view(false, &no_link);
+        v.handles = (Some((1, 1)), Some((8, 2)));
+        let mut g = Gesture::new();
+        let mut all = g.pointer(&v, 1, Phase::Down, 92.0, 65.0, 0.0);
+        all.extend(g.pointer(&v, 1, Phase::Move, 105.0, 65.0, 20.0));
+        all.extend(g.pointer(&v, 1, Phase::Move, 125.0, 65.0, 40.0));
+        assert_eq!(asks(&all), 0, "a handle mid-drag: {all:?}");
+        assert_eq!(asks(&g.pointer(&v, 1, Phase::Up, 125.0, 65.0, 60.0)), 1);
+        // Cancelled by the platform: the selection is set, nothing is offered.
+        let v = view(false, &no_link);
+        let mut g = Gesture::new();
+        g.pointer(&v, 1, Phase::Down, 15.0, 25.0, 0.0);
+        g.tick(&v, 400.0);
+        assert_eq!(g.pointer(&v, 1, Phase::Cancel, 15.0, 25.0, 450.0), vec![Msg::SelectDone]);
+        // A mouse drag: the desktop's own copy on select, no menu.
+        let mut g = Gesture::new();
+        g.mouse(&v, Phase::Down, 1, 0, 35.0, 45.0, 0.0);
+        g.mouse(&v, Phase::Move, 1, 0, 75.0, 45.0, 20.0);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, 0, 75.0, 45.0, 40.0), vec![Msg::SelectDone]);
     }
     // ---- a real mouse ----
 

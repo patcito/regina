@@ -67,6 +67,46 @@ A program that asked for mouse reports (tmux, vim, htop) gets the drag; Shift
 hands the mouse back to the terminal's selection. A finger's long press
 selects in any program.
 
+## Copying on a phone
+
+A phone has no mouse button to let go of and no Ctrl+Shift+C, and Android's
+own text toolbar (Copy, Paste, Select All) belongs to text views, not to a
+canvas the app draws. So the app does both jobs itself:
+
+- **The selection bar.** Each time a finger lets go of a selection it placed
+  (a double tap on a word or a URL, a long press and its drag, a selection
+  handle), the gesture asks the view for its menu (`select-menu`), and the
+  phone shows a bar just above the keys with **Copy**, **Paste**, **Select
+  All**, **Find** and a close button. It floats over the terminal's last
+  rows, never as a row of its own (that would resize the terminal), and the
+  page is laid out above the keyboard, so the keyboard never hides it. Copy
+  puts the bar away; a tap on the terminal or the close button drops the
+  selection and the bar.
+- **Copied automatically.** Once a selection has stayed as the finger left it
+  for 300 ms, it is copied to the clipboard and a **Copied** toast shows above
+  the bar for 1.5 s, with a light haptic tick. A handle nudged again within
+  the 300 ms starts the wait over, nothing is copied while a finger is down,
+  an empty selection (blanks only) is never copied, and the same selection is
+  copied once, however often the finger lifts off it. Settings > Terminal >
+  **Copy Selection Automatically** (on by default) turns it off; the bar's
+  Copy still copies.
+
+Both copy through the Copy menu's own path (the terminal session's
+selection text): trailing blanks are dropped from each row, a soft-wrapped
+row is joined to the next with no line break, and a URL selected whole is one
+line. None of it is on the typing path: it runs only after a lift, and the
+copy is one message to the session after the 300 ms.
+
+Why nothing showed before: only a double tap asked for the menu. A long press
+left the menu to Android's own long press, which the canvas's context menu
+answered at 400 ms. That menu was cancelled outright whenever the program had
+mouse reporting on (tmux with the mouse, vim, htop), never came when the
+finger started dragging before Android's long-press time, ended the drag when
+it did come (it takes the finger from the canvas), and was dismissed by the
+next touch, a handle's included, with nothing to bring it back after the
+handle was let go. On a phone the canvas now has no context menu: its long
+press is its own, and the bar replaces that menu.
+
 ## Measured
 
 `mobile/regina/gpu/src/selection_tests.rs` drives the canvas against a real

@@ -384,6 +384,22 @@ mod tests {
         assert_eq!(s.text(&t), "first\na long line here\nlast");
     }
 
+    /// What a phone's copy puts on the clipboard (docs/selection.md, "Copying on a phone": the Copy menu's own
+    /// text): a word selection dragged over rows drops the trailing blanks of a row the program ended, keeps a
+    /// soft-wrapped row's own blanks and joins it to the next with no line break, and a handle's move does too.
+    #[test]
+    fn a_copied_selection_trims_ended_rows_and_joins_wrapped_ones() {
+        // A row wraps once it is full: "say hi there" fills the 12 columns and goes on in "gamma delta".
+        let t = Text::new(12, &["ls -l   ", "say hi there\\", " gamma delta", "  "]);
+        let mut s = Selection::start(&t, Point::new(0, 0), SelectUnit::Word);
+        s.extend(Point::new(2, 3));
+        assert_eq!(s.text(&t), "ls -l\nsay hi there gamma");
+        s.drag_handle(&t, true, Point::new(3, 1));
+        assert_eq!(s.text(&t), "ls -l\nsay hi there gamma delta\n", "a blank last row adds only its break");
+        // Blanks alone copy as nothing: the phone never copies such a selection.
+        assert_eq!(Selection::start(&t, Point::new(3, 0), SelectUnit::Word).text(&t), "");
+    }
+
     #[test]
     fn handles_move_either_end_by_cells() {
         let t = Text::new(30, &["alpha beta gamma"]);
