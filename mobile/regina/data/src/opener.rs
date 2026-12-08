@@ -171,7 +171,7 @@ fn redact_url(url: &str) -> String {
 }
 
 /// `%XX` escapes of a `file://` URL's path back to bytes (invalid UTF-8 replaced).
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -243,6 +243,68 @@ fn run_why(program: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs `program args` and returns its trimmed stdout when it exits 0 within 500 ms.
+#[allow(dead_code)]
+fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut s) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut s, &mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => return None,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+/// Validates a `.desktop` application id returned by `xdg-mime` or `gio mime`: a plain basename
+/// ending in `.desktop` with no path separators, whitespace, control characters or leading `-`.
+#[allow(dead_code)]
+fn parse_desktop_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.starts_with('-')
+        || !id.ends_with(".desktop")
+        || id.contains(['/', '\\', '\0'])
+        || id.contains("..")
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// Reads the default `.desktop` id from `gio mime inode/directory`'s first line
+/// (`Default application for 'inode/directory': folio.desktop`).
+#[allow(dead_code)]
+fn parse_gio_mime_default(output: &str) -> Option<String> {
+    let first = output.lines().find(|l| !l.trim().is_empty())?;
+    let (_, rhs) = first.rsplit_once(':')?;
+    parse_desktop_id(rhs)
+}
+
+/// The default file manager's `.desktop` id on Linux (`xdg-mime`, else `gio mime` for `inode/directory`).
+#[allow(dead_code)]
+fn default_file_manager() -> Option<String> {
+    if let Some(out) = run_stdout("xdg-mime", &["query", "default", "inode/directory"]) {
+        if let Some(id) = parse_desktop_id(&out) {
+            return Some(id);
+        }
+    }
+    run_stdout("gio", &["mime", "inode/directory"]).and_then(|out| parse_gio_mime_default(&out))
+}
+
 /// What to tell the person when nothing on this system opened `url`: for an `sftp://` link, the
 /// package that teaches the file manager SSH.
 #[allow(dead_code)]
@@ -293,6 +355,20 @@ mod imp {
         let gio = run_why("gio", &["open", "--", at]);
         if gio.is_ok() {
             return Ok(at.to_string());
+        }
+        // An unmounted remote location (`sftp://…`): `gio open` fails with "not mounted" until gvfs
+        // mounts it, and `xdg-open` rarely has an `x-scheme-handler/sftp` entry. Mount over SSH first
+        // (non-interactive, succeeds when an SSH key or agent is available), else launch the default
+        // `inode/directory` file manager (Folio, Nautilus, Thunar, Dolphin, …) directly with the URI.
+        if !at.starts_with('/') {
+            if run("gio", &["mount", "--", at]) && run("gio", &["open", "--", at]) {
+                return Ok(at.to_string());
+            }
+            if let Some(desktop_id) = default_file_manager() {
+                if run("gtk-launch", &[&desktop_id, at]) {
+                    return Ok(at.to_string());
+                }
+            }
         }
         if let Err(why) = run_why("xdg-open", &[at]) {
             let why = gio.err().filter(|g| !g.is_empty()).unwrap_or(why);
@@ -346,7 +422,7 @@ mod imp {
         if target.contains("://") {
             // The registered handler of the scheme (explorer hands a URL to it).
             let at = if dir { target } else { folder };
-            return if run("explorer.exe", &[at]) { Ok(at.to_string()) } else { Err("Windows has no app for this link".into()) };
+            return run_why("explorer.exe", &[at]).map(|()| at.to_string()).map_err(|why| failed_hint(at, &why));
         }
         let native = target.replace('/', "\\");
         if dir {
@@ -524,11 +600,48 @@ mod tests {
         assert!(read().contains("org.freedesktop.FileManager1.ShowFolders ['sftp://pat@box/home/pat/shots/']"), "{}", read());
         assert_eq!(super::imp::open("sftp://pat@box/home/pat/a.png", "sftp://pat@box/home/pat/", false), Ok("sftp://pat@box/home/pat/a.png".into()));
         assert!(read().contains("org.freedesktop.FileManager1.ShowItems ['sftp://pat@box/home/pat/a.png']"), "{}", read());
-        // No file manager on the bus: gio's own words and what to install.
+        // No file manager on the bus and nothing mounts or launches it: gio's own words and what to install.
         stub("gdbus", 1, "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown");
+        stub("xdg-mime", 1, "");
+        stub("gtk-launch", 1, "not found");
         let e = super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true).unwrap_err();
         assert!(e.contains("not mounted") && e.contains("gvfs") && e.contains("kio-extras"), "{e}");
         assert!(read().contains("gio open -- sftp://pat@box/home/pat/shots/") && read().contains("xdg-open sftp://pat@box/home/pat/shots/"), "{}", read());
+        // No FileManager1 on the bus, gio mount fails, default file manager (e.g. Folio) opens the sftp:// URI directly via gtk-launch.
+        let xdg_mime = dir.join("xdg-mime");
+        std::fs::write(&xdg_mime, format!("#!/bin/sh\necho \"xdg-mime $*\" >> '{}'\necho 'folio.desktop'\nexit 0\n", log.display())).unwrap();
+        std::fs::set_permissions(&xdg_mime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub("gtk-launch", 0, "");
+        let before = read();
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains("gtk-launch folio.desktop sftp://pat@box/home/pat/shots/"), "{after}");
+        // When gio mount succeeds, the second gio open succeeds without needing gtk-launch.
+        let gio_script = dir.join("gio");
+        let mounted = dir.join("mounted");
+        std::fs::write(
+            &gio_script,
+            format!(
+                "#!/bin/sh\necho \"gio $*\" >> '{}'\nif [ \"$1\" = \"mount\" ]; then touch '{}'; exit 0; fi\nif [ \"$1\" = \"open\" ] && [ -f '{}' ]; then exit 0; fi\necho 'gio: not mounted' >&2\nexit 2\n",
+                log.display(),
+                mounted.display(),
+                mounted.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gio_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = read();
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains("gio mount -- sftp://pat@box/home/pat/shots/") && !after.contains("gtk-launch"), "{after}");
+        // Restore gio stub for the rest of the test.
+        stub("gio", 2, "gio: sftp://pat@box/home/pat/shots/: The specified location is not mounted");
+        // Desktop id parser rejects unsafe values.
+        assert_eq!(super::parse_desktop_id("folio.desktop\n"), Some("folio.desktop".into()));
+        assert_eq!(super::parse_gio_mime_default("Default application for 'inode/directory': org.gnome.Nautilus.desktop\nRegistered applications:\n"), Some("org.gnome.Nautilus.desktop".into()));
+        for bad in ["", "-x.desktop", "../evil.desktop", "a/b.desktop", "folio", "a b.desktop"] {
+            assert_eq!(super::parse_desktop_id(bad), None, "{bad:?}");
+        }
         // A local file whose folder is no folder (a hostile `/home/u/run.sh/x`): nothing gets the
         // `run.sh` to open, only the file manager's ShowItems was asked.
         let file = dir.join("run.sh");

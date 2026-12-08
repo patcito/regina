@@ -61,7 +61,7 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 55 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 56 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 80 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
@@ -533,7 +533,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 75 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 77 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
       # Typing comes first (docs/instant-typing.md): the data source driven as the view drives it, a sentence typed
       # while an agent streams full-screen repaints, a history loads, the grid changes and find is open; every key
