@@ -161,7 +161,6 @@ started with its exit status and the last line it printed.
 
 ## For the phone
 
-The phone does not ask for paths yet (it has no file manager to open them in): on the phone a
-path is plain text, where before it was a link that opened nothing. A file browser in the phone
-app can reuse `terminal.paths` to check paths, and `file.read_bytes` to read a file; listing a
-folder would need a new additive call (a `file.list {path, on?}` beside `terminal.complete`).
+The phone asks for paths the same way, and a tap on a confirmed path opens Regina's own file
+browser over the files of the terminal's machine (`file.list` and `file.read_bytes`): see
+docs/file-manager.md. **Browse Files** in the terminal's menu opens that browser on the desktop too.

@@ -225,6 +225,11 @@ async fn d8_named_and_read_only_keys() {
     // Whether a path exists on the core's machine (and the core's user and host) is not for a read-only key.
     let e = r.call_raw("terminal.paths", json!({"terminal": t, "paths": ["/etc/hostname"]})).await;
     assert_eq!(e["error"]["data"]["kind"], "forbidden", "terminal.paths: {e}");
+    // Neither is a folder's listing (the phone's file browser, file.list), here or on a machine.
+    for params in [json!({"path": "/etc"}), json!({"path": "~"}), json!({"path": "/etc", "on": "nowhere"})] {
+        let e = r.call_raw("file.list", params).await;
+        assert_eq!(e["error"]["data"]["kind"], "forbidden", "file.list: {e}");
+    }
     // Waiting is reading: allowed (this sh sends no command marks, so it says that).
     let e = r.call_raw("terminal.wait", json!({"terminal": t, "until": "command", "timeout": 0.2})).await;
     assert_eq!(e["error"]["data"]["kind"], "no_shell_integration", "{e}");
