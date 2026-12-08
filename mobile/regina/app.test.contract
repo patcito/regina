@@ -3399,8 +3399,10 @@ test "the desktop tab strip replaces the header: icon, title, status, close on t
   expect tree has "tab-new"
   expect tree has "tab-overview"
   expect tree has "terminal-more"
-  // A tab says where its terminal is, with the sidebar's status: Claude works (the spinner), Codex waits for the person.
-  expect text "tab-title-demostudio~1" == "~/code/storefront"
+  // Agent tabs show their live sidebar status/title instead of cwd; non-agent tabs keep showing where they are.
+  expect text "tab-title-demostudio~1" == "Adding Apple Pay to checkout"
+  expect text "tab-title-demostudio~2" == "Allow pnpm db:migrate?"
+  expect text "tab-title-demostudio~3" == "~/code/storefront"
   expect tree has "tab-status-demostudio~1-running"
   expect tree has "tab-status-demostudio~2-blocked"
   expect tree has "agent-spin-demostudio~1"
@@ -3912,10 +3914,12 @@ test "the phone's tab bar is the desktop strip for a finger: logo, title, status
   expect tree has "terminal-back"
   expect tree has "terminal-goto"
   expect tree has "terminal-more"
-  // Each tab has its program's logo and the desktop's title (the name given it, else where it is), not a number.
+  // Each tab has its program's logo and the desktop's title (for agents: sidebar status/title; for shells: cwd).
   expect tree has "tab-logo-demostudio~1-claude.svg"
   expect tree has "tab-logo-demostudio~2-codex.svg"
-  expect text "tab-title-demostudio~1" == "~/code/storefront"
+  expect text "tab-title-demostudio~1" == "Adding Apple Pay to checkout"
+  expect text "tab-title-demostudio~2" == "Allow pnpm db:migrate?"
+  expect text "tab-title-demostudio~3" == "~/code/storefront"
   // The status: Claude works (the spinner), Codex needs the person (the amber dot), an idle shell shows nothing.
   expect tree has "tab-status-demostudio~1-running"
   expect tree has "tab-status-demostudio~2-blocked"

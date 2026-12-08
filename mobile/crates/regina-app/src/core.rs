@@ -367,6 +367,33 @@ pub struct TabView {
     pub agent: bool,
 }
 
+impl TabView {
+    /// What the tab strip and phone tab bar call this tab: an explicit tab name first; for an agent
+    /// tab, its live sidebar status (`detail`), else its sidebar title (`title`), before falling
+    /// back to `cwd` or `label`. Non-agent shell tabs keep showing their current path (`cwd`).
+    pub fn tab_text(&self) -> &str {
+        if !self.name.is_empty() {
+            &self.name
+        } else if self.agent {
+            if !self.detail.is_empty() {
+                &self.detail
+            } else if !self.title.is_empty() {
+                &self.title
+            } else if !self.cwd.is_empty() {
+                &self.cwd
+            } else {
+                &self.label
+            }
+        } else if !self.cwd.is_empty() {
+            &self.cwd
+        } else if !self.title.is_empty() {
+            &self.title
+        } else {
+            &self.label
+        }
+    }
+}
+
 /// A space and its tabs as the desktop's Go to... dialog lists them: every
 /// space of every host, the active host first.
 #[derive(Clone, Debug, PartialEq)]
@@ -4001,5 +4028,44 @@ mod tests {
         assert!(working.iter().all(|r| !r.status_detail.is_empty()), "{working:?}");
         // Nothing else carries a waiting label.
         assert!(rows.iter().filter(|r| r.status != Status::Blocked).all(|r| r.blocked_label.is_empty()));
+    }
+
+    #[test]
+    fn agent_tabs_use_sidebar_status_or_title_while_shell_tabs_keep_cwd() {
+        let base = |agent: bool, name: &str, cwd: &str, title: &str, detail: &str, label: &str| TabView {
+            id: "tab-1".into(),
+            label: label.into(),
+            name: name.into(),
+            key: "h~1".into(),
+            terminals: vec!["h~1".into()],
+            loose: false,
+            pos: 1,
+            can_left: false,
+            can_right: false,
+            settled: false,
+            blocked: false,
+            status: Status::Idle,
+            cwd: cwd.into(),
+            title: title.into(),
+            detail: detail.into(),
+            app: AppKind::Generic,
+            program: crate::programs::Program::default(),
+            agent,
+        };
+        // Agent tab with live sidebar status uses status instead of cwd.
+        let agent_status = base(true, "", "~/code/storefront", "Claude Code", "Adding Apple Pay to checkout", "Tab 1");
+        assert_eq!(agent_status.tab_text(), "Adding Apple Pay to checkout");
+        // Agent tab with no status falls back to sidebar title (not raw cwd).
+        let agent_no_status = base(true, "", "~/code/storefront", "Claude Code", "", "Tab 1");
+        assert_eq!(agent_no_status.tab_text(), "Claude Code");
+        // Explicit user-given tab name always wins.
+        let agent_named = base(true, "Checkout", "~/code/storefront", "Claude Code", "Adding Apple Pay to checkout", "Tab 1");
+        assert_eq!(agent_named.tab_text(), "Checkout");
+        // Plain non-agent shell tab keeps showing current path unchanged.
+        let shell_tab = base(false, "", "~/code/storefront", "zsh", "Running tests", "Tab 2");
+        assert_eq!(shell_tab.tab_text(), "~/code/storefront");
+        // Shell tab without cwd falls back to title then label.
+        let shell_no_cwd = base(false, "", "", "zsh", "", "Tab 2");
+        assert_eq!(shell_no_cwd.tab_text(), "zsh");
     }
 }
