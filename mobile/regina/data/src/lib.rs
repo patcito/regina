@@ -257,6 +257,10 @@ impl Default for Regina {
         ));
         let native = Native::default();
         let wire = wire::Wire::new(native.clone());
+        // The terminals' streams are applied off this thread (terminal::sync): each applied unit asks the
+        // view for the frame again.
+        let screen = native.clone();
+        terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
         Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, recent_pair: None }
     }
@@ -1950,7 +1954,7 @@ fn legacy_settings() -> Value {
 
 mod clipboard;
 mod terminal;
-pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest, screen_rows as terminal_rows};
+pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest, screen_rows as terminal_rows, set_clock as terminal_set_clock, sync as terminal_sync, work as terminal_work};
 
 /// A running host (a phone, a desktop window) answers a terminal's frame; the
 /// bake (on the build machine) must not compile one into the plan, and the
@@ -2219,6 +2223,13 @@ impl Regina {
         &self.core
     }
 
+    /// [`Self::core`], to change: a test that feeds a terminal's stream through the backend
+    /// (`AppCore::push_stream`).
+    #[doc(hidden)]
+    pub fn core_mut(&mut self) -> &mut AppCore {
+        &mut self.core
+    }
+
     /// Joins the canvas's session for `key` to the screens' backend.
     ///
     /// - A paired host's terminal gets a **link to its connection** at the size
@@ -2351,12 +2362,14 @@ impl Regina {
         }
     }
 
-    /// Feeds what the connections gathered to the canvas's sessions: one frame
-    /// of an attached terminal's stream each, in the order the core sent them.
+    /// Hands what the connections gathered to the canvas's sessions: one frame of an attached
+    /// terminal's stream each, in the order the core sent them, queued. They are applied off this
+    /// thread (terminal::sync), which draws typing: up to 0.1.47 they were parsed here, inside the
+    /// answer of a key or a tick, and a key's frame waited for all of it.
     fn pump_terminals(&mut self) {
         for (key, event) in self.core.take_stream() {
             if let Some(event) = wire::stream_event(event) {
-                terminal::ingest(&key, event);
+                terminal::enqueue(&key, event);
             }
         }
     }
@@ -2685,6 +2698,15 @@ impl Regina {
 
     fn terminal_answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
         let key = arg_text(args, 0, source)?;
+        let mut spans = terminal::sync::Spans::new();
+        let answer = self.terminal_answer_with(store, source, args, &key, &mut spans);
+        // The frame in it reaches the view now: the typing trace's key to presented, and this answer's time.
+        terminal::sync::presented(&key, source, &spans);
+        answer
+    }
+
+    fn terminal_answer_with(&mut self, store: &mut Store, source: &str, args: &[Value], key: &str, spans: &mut terminal::sync::Spans) -> Result<Answer, DataError> {
+        let key = key.to_string();
         if source == "terminalUpload" {
             let picked = regina_app::transfer::parse_picked(&arg_text(args, 1, source)?);
             if picked.is_empty() {
@@ -2714,15 +2736,21 @@ impl Regina {
             if let Some(now) = args.get(1).and_then(Value::as_number) {
                 self.core.tick(now);
             }
+            spans.mark("network drain");
             self.finish_transfers();
+            spans.mark("transfers");
+            // Only on the tick, never on a key's answer; the viewport's scan for paths waits for typing to
+            // pause (terminal::path_queries), as the work that reads the scrollback does.
             if let Some(now) = args.get(1).and_then(Value::as_number) {
                 self.poll_file_links(&key, now);
             }
+            spans.mark("file links");
         }
         // Input (a key, the field, a canvas message, a paste) is drawn from the session's own
-        // state before the output waiting for it is parsed: local paint never waits on the network.
+        // state; the output waiting is only queued (terminal::sync), before or after, never parsed here.
         let input = matches!(source, "terminalMessage" | "terminalKey" | "terminalField" | "terminalAccessory" | "terminalSend" | "terminalPaste");
         self.sync_terminal_with(&key, !input);
+        spans.mark("attach and queue");
         let answer = if source == "terminalMessage" {
             // A tap on a link answers the address to open: a file path is resolved against this terminal's folder.
             let cwd = self.core.terminal(&key).cwd;
@@ -2751,7 +2779,9 @@ impl Regina {
         } else {
             terminal_source(source, args, answers_live()).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())))
         };
+        spans.mark(if input { "input and frame" } else { "frame" });
         self.sync_terminal(&key);
+        spans.mark("attach and queue");
         answer.map(Answer::Now)
     }
 }
@@ -2818,6 +2848,10 @@ impl DataSource for Regina {
     }
 
     fn answer(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        // No unit of the server's sync work starts while an answer runs: it waits for one at most.
+        let _answering = terminal::sync::Answering::new();
+        // Every answer runs on the thread that draws typing: one longer than a frame is in the typing trace.
+        let _timed = terminal::sync::MainStall::new(source, !TERMINAL_SOURCES.contains(&source));
         if TERMINAL_SOURCES.contains(&source) {
             return self.terminal_answer(store, source, args);
         }

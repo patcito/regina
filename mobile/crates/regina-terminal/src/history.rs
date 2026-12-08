@@ -28,6 +28,10 @@ pub struct HistoryLoad {
     pending: Vec<Chunk>,
     /// HISTORY_END came.
     pub done: bool,
+    /// Rows taken to be put in off the session's own thread and given back (the terminal changed under the
+    /// rebuild, [`crate::TerminalSession::apply_history`]): newer than every chunk still pending, so they
+    /// go last, right above the scrollback.
+    restored: Option<Vec<u8>>,
 }
 
 /// A chunk is refused past these (the sender's chunking policy does not bound memory here).
@@ -50,19 +54,28 @@ impl HistoryLoad {
 
     /// Whether chunks wait to be put in.
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.restored.is_some()
     }
 
     /// Whether the load is over (every chunk in, the end announced).
     pub fn finished(&self) -> bool {
-        self.done && self.pending.is_empty()
+        self.done && !self.has_pending()
     }
 
     /// The waiting chunks as one run of rows, oldest first.
     pub fn take_older(&mut self) -> Option<Vec<u8>> {
-        let chunks: Vec<Vec<u8>> =
+        let mut chunks: Vec<Vec<u8>> =
             self.pending.drain(..).rev().map(|c| chunk_rows(c.vt, c.lines, c.cols)).filter(|c| !c.is_empty()).collect();
+        chunks.extend(self.restored.take());
         (!chunks.is_empty()).then(|| chunks.join(&b"\r\n"[..]))
+    }
+
+    /// Rows [`Self::take_older`] gave that were not put in after all: they are taken again next time.
+    pub fn restore(&mut self, older: Vec<u8>) {
+        self.restored = Some(match self.restored.take() {
+            Some(newer) => [older, newer].join(&b"\r\n"[..]),
+            None => older,
+        });
     }
 
     /// What the top of the history says while it loads.
@@ -105,6 +118,13 @@ pub fn push_into_scrollback(out: &mut Vec<u8>, rows: u16) {
 /// screen (its scrollback is hidden until the program leaves it). The
 /// caller re-applies its theme, cell size and view position.
 pub fn with_history_above(term: &ghostty_vt::Terminal, older: &[u8], scrollback_bytes: usize) -> Option<ghostty_vt::Terminal> {
+    history_source(term, older).map(|(out, cols, rows)| history_build(&out, cols, rows, scrollback_bytes))
+}
+
+/// The first half of [`with_history_above`]: what the rebuilt terminal is written with (`older`, then
+/// `term`'s own scrollback and screen), and its size. Reads `term`; the heavy half, [`history_build`],
+/// needs nothing of it, so it can run while `term` takes more output (replayed onto the result after).
+pub fn history_source(term: &ghostty_vt::Terminal, older: &[u8]) -> Option<(Vec<u8>, u16, u16)> {
     if term.alt_screen() {
         return None;
     }
@@ -120,12 +140,17 @@ pub fn with_history_above(term: &ghostty_vt::Terminal, older: &[u8], scrollback_
     }
     push_into_scrollback(&mut out, rows);
     out.extend(term.paint(0));
+    Some((out, cols, rows))
+}
+
+/// The second half of [`with_history_above`]: a new terminal written with [`history_source`]'s bytes.
+pub fn history_build(out: &[u8], cols: u16, rows: u16, scrollback_bytes: usize) -> ghostty_vt::Terminal {
     let mut fresh = ghostty_vt::Terminal::new(cols, rows, scrollback_bytes);
-    fresh.write(&out);
+    fresh.write(out);
     // The repaint asked nothing of the program: drop what it would answer.
     let _ = fresh.take_responses();
     let _ = fresh.take_title_changed();
-    Some(fresh)
+    fresh
 }
 
 #[cfg(test)]

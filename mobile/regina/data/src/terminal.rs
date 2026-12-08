@@ -27,6 +27,9 @@ use regina_terminal::regina_frame::frame::modes;
 use regina_terminal::regina_frame::perf;
 use regina_terminal::{Link, LinkDown, Settings, StreamEvent, TerminalSession};
 
+pub mod sync;
+pub use sync::enqueue;
+
 /// A connection a session can run on: any `Link`, sendable to the client's thread.
 pub type BoxedLink = Box<dyn Link + Send>;
 
@@ -156,6 +159,9 @@ struct Entry {
     /// event): the core drains focused streams first, so terminals nobody looks at never compete
     /// with the one on screen, and a program that asked for focus events hears the truth.
     blur_pending: bool,
+    /// This session's number in the stream's queue ([`sync::open`]): output queued for a session this
+    /// one replaced is never applied to it.
+    epoch: u64,
 }
 
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
@@ -314,7 +320,32 @@ fn settings_for(r: &Registry, key: &str) -> Settings {
     s
 }
 
+/// The time the sessions are given (key times, output times, settle windows, the pause typing must
+/// make): now, or the time a test set ([`set_clock`]).
+fn clock() -> Instant {
+    CLOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or_else(Instant::now)
+}
+
+static CLOCK: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Gives the sessions this time instead of the real one (`None`: the real one again): a test that
+/// simulates when things happen (`tests/typing_priority.rs`).
+#[doc(hidden)]
+pub fn set_clock(at: Option<Instant>) {
+    *CLOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = at;
+}
+
+/// The sessions, for the thread that draws typing (the app's data source, every answer): ahead of the
+/// server's sync work, which lets go of them whenever this is waiting ([`sync`]).
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    sync::after_sync_turn();
+    sync::WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let r = registry_lock();
+    sync::WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    r
+}
+
+fn registry_lock() -> std::sync::MutexGuard<'static, Registry> {
     static R: std::sync::OnceLock<Mutex<Registry>> = std::sync::OnceLock::new();
     let r = R.get_or_init(|| Mutex::new(Registry {
         sessions: HashMap::new(),
@@ -346,9 +377,12 @@ pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> 
     let mut r = registry();
     let settings = settings_for(&r, key);
     let mut session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
+    // Its stream is applied off the thread that draws typing ([`sync`]): the work that reads the
+    // whole scrollback (history put in above it, find's rescans) runs there too.
+    session.set_background(true);
     apply_trace(&mut session, &r.behaviour.trace);
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
     Ok(())
 }
 
@@ -399,7 +433,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
     Ok(())
 }
 
@@ -426,7 +460,8 @@ pub fn take(key: &str) -> Vec<ToCore> {
     }
 }
 
-/// One frame of `key`'s attach stream.
+/// One frame of `key`'s attach stream, applied now, on the calling thread. The app queues its streams
+/// instead ([`enqueue`]): they are applied off the thread that draws typing.
 pub fn ingest(key: &str, event: StreamEvent) {
     let mut r = registry();
     refresh_behaviour(&mut r);
@@ -442,7 +477,11 @@ pub fn ingest(key: &str, event: StreamEvent) {
             };
             perf::mark("data.ingest", || format!("{key} {what}"));
         }
-        e.session.ingest(event, Instant::now());
+        e.session.ingest(event, clock());
+        // A session whose history is put in off the drawing thread: here, at once.
+        if let Some(job) = e.session.take_history_job_now() {
+            e.session.apply_history(job.build());
+        }
         if std::mem::take(&mut e.blur_pending) {
             e.session.focus(false);
             // Not on screen: it never sets the size (W7a) until a canvas shows it.
@@ -471,6 +510,7 @@ pub fn detach(key: &str) {
     let mut r = registry();
     r.sessions.remove(key);
     r.previews.remove(key);
+    sync::close(key);
 }
 
 /// The app's theme as the canvas's: the colours of a theme picked in Themes, a file of themes/ or the light/dark pair, hex
@@ -612,11 +652,11 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
-    let now = Instant::now();
+    let now = clock();
     // Keys typed before the attachment was up (its answer was on its way) go
     // out as soon as it takes them, ahead of anything typed now.
     entry.session.flush_input();
@@ -689,7 +729,7 @@ pub fn waiting(key: &str) -> Result<(), String> {
     perf::mark("data.waiting", || key.to_string());
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
     Ok(())
 }
 
@@ -766,6 +806,11 @@ pub fn screen_rows(key: &str) -> Option<Vec<String>> {
         rows.pop();
     }
     Some(rows)
+}
+
+/// What `key`'s session has done so far, counted (frames made, output written, history and find work).
+pub fn work(key: &str) -> Option<regina_terminal::Work> {
+    registry().sessions.get(key).map(|e| e.session.work())
 }
 
 /// The frame of `key`.
@@ -1082,11 +1127,17 @@ fn view_instant(now_ms: f64) -> Instant {
 }
 
 /// The file paths on `key`'s screen to ask its core about now ([`TerminalSession::path_queries`]):
-/// empty while the screen changes (typing), and for paths already known.
+/// empty while the screen changes, and for paths already known. Typing comes first: nothing is scanned
+/// until typing in this terminal paused for [`regina_terminal::TYPING_PAUSE`] (the scan runs on the
+/// thread that draws typing, so a key waiting would wait for it).
 pub fn path_queries(key: &str, now_ms: f64) -> Vec<String> {
+    let now = clock();
     let mut r = registry();
     let Some(e) = r.sessions.get_mut(key) else { return Vec::new() };
     if matches!(e.conn, Conn::Preview) {
+        return Vec::new();
+    }
+    if e.session.last_input().is_some_and(|t| now.saturating_duration_since(t) < regina_terminal::TYPING_PAUSE) {
         return Vec::new();
     }
     e.session.path_queries(view_instant(now_ms))
@@ -1213,6 +1264,20 @@ mod tests {
         assert_eq!((f.sel, f.sel_ack), (None, 7));
         // An origin on a message that never carries one is not taken off it.
         assert!(message(key, "scroll -1 @0:8").is_err());
+        detach(key);
+    }
+
+    #[test]
+    fn no_file_path_is_looked_for_while_typing() {
+        // Typing comes first (docs/instant-typing.md): the viewport is not scanned for paths on the thread that
+        // draws typing until typing paused, however still the screen is.
+        let key = "test-path-typing";
+        session_with(key, "ls ./src/main.rs\r\n");
+        send(key, "x").unwrap();
+        assert!(registry().sessions.get(key).unwrap().session.last_input().is_some(), "the key was sent");
+        let t = 5_000.0;
+        assert!(path_queries(key, t).is_empty());
+        assert!(path_queries(key, t + 300.0).is_empty(), "a still screen, but a key was just typed");
         detach(key);
     }
 

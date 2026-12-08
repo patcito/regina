@@ -33,6 +33,7 @@ pub const MAX_SELECTION_TEXT: usize = 64 << 10;
 /// the half-drawn screen is never shown.
 const SYNC_OUTPUT: u16 = 2026;
 const SYNC_OUTPUT_ON: &[u8] = b"\x1b[?2026h";
+const SYNC_OUTPUT_OFF: &[u8] = b"\x1b[?2026l";
 /// The frame's [`modes`] bits [`TerminalSession::chrome_modes`] answers.
 const CHROME_MODES: u32 = modes::CTRL
     | modes::CTRL_LOCKED
@@ -112,6 +113,11 @@ impl Changed {
 /// How long new output waits before the matches are searched again: a scan
 /// reads the whole scrollback, so a busy program is not scanned per chunk.
 const FIND_REFRESH: Duration = Duration::from_millis(400);
+
+/// How long typing must have paused before work that reads the whole scrollback runs off the drawing
+/// thread ([`TerminalSession::set_background`]): it holds the terminal while it reads, so it never runs
+/// between two keys of a burst.
+pub const TYPING_PAUSE: Duration = Duration::from_millis(400);
 
 /// Background of a match, and of the one the bar is on.
 const FIND_MATCH_BG: Rgb = Rgb::new(0xf2, 0xcc, 0x60);
@@ -231,7 +237,73 @@ pub struct TerminalSession<L: Link> {
     origin_top: Option<i64>,
     /// [`Frame::sel_ack`]: the number of the last canvas message applied.
     sel_ack: u32,
+    /// The app applies the server's output off the thread that draws typing
+    /// ([`Self::set_background`]): the work that reads the whole scrollback (history put in above
+    /// it, find's rescans) is handed out as jobs instead of done inside `ingest` and `tick`.
+    background: bool,
+    /// A history rebuild handed out ([`Self::take_history_job`]) and not applied yet.
+    history_job: Option<HistoryInFlight>,
+    /// Bumped whenever the terminal is replaced or resized: a rebuild made from an older one is not applied.
+    term_epoch: u64,
+    /// When input was last sent: find's background rescans wait for a pause in typing.
+    last_input: Option<Instant>,
+    /// What this session has done so far, counted ([`Self::work`]).
+    work: Work,
 }
+
+/// The work a session did, counted: what applying the server's output and drawing costs, in units a
+/// test can weigh without a clock (docs/instant-typing.md, "Typing comes first").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// Frames made from the whole grid: drawn, or kept for a synchronized redraw.
+    pub frames: u64,
+    /// Output bytes written to the terminal.
+    pub bytes: u64,
+    /// Bytes of scrollback and screen read out to put history in above them.
+    pub history_read: u64,
+    /// Bytes written into a terminal rebuilt with history in place (here, not as a job handed out).
+    pub history_built: u64,
+    /// Rows a find rescan read.
+    pub find_rows: u64,
+}
+
+/// A history rebuild that runs while the session goes on taking output ([`TerminalSession::take_history_job`]).
+struct HistoryInFlight {
+    /// What was taken from the load, given back if the rebuild cannot be applied.
+    older: Vec<u8>,
+    /// The output written to the terminal since: replayed onto the rebuilt one.
+    replay: Vec<u8>,
+    term_epoch: u64,
+}
+
+/// The heavy half of putting history in above the scrollback (a new terminal written with all of it), handed
+/// out by [`TerminalSession::take_history_job`] so it runs without the session: on another thread, without
+/// the lock the app keeps its sessions under. [`HistoryJob::build`] then [`TerminalSession::apply_history`].
+pub struct HistoryJob {
+    out: Vec<u8>,
+    cols: u16,
+    rows: u16,
+    scrollback_bytes: usize,
+}
+
+impl HistoryJob {
+    /// The rebuilt terminal: the older rows, the scrollback and the screen as they were when the job was taken.
+    pub fn build(self) -> BuiltHistory {
+        BuiltHistory(history::history_build(&self.out, self.cols, self.rows, self.scrollback_bytes))
+    }
+
+    /// How many bytes the rebuild writes (its cost).
+    pub fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+}
+
+/// A [`HistoryJob`]'s result.
+pub struct BuiltHistory(regina_vt::ghostty_vt::Terminal);
 
 impl<L: Link> TerminalSession<L> {
     /// A terminal of `cols` x `rows` on `link`, before anything arrived.
@@ -274,6 +346,11 @@ impl<L: Link> TerminalSession<L> {
             row_base: 0,
             origin_top: None,
             sel_ack: 0,
+            background: false,
+            history_job: None,
+            term_epoch: 0,
+            last_input: None,
+            work: Work::default(),
         };
         s.start_attachment();
         Ok(s)
@@ -395,6 +472,27 @@ impl<L: Link> TerminalSession<L> {
             self.predictor.attach(self.settings.echo_prediction && self.link.supports_echo());
         }
         self.bump()
+    }
+
+    /// The frames drawn since the last call reached the view (the answer that carried them ended): the
+    /// typing trace's `key to presented` ([`Trace::presented`]).
+    pub fn trace_presented(&mut self, now: Instant) {
+        if let Some(t) = self.trace.as_mut() {
+            t.presented(now);
+        }
+    }
+
+    /// A stretch of work on the thread that draws typing (`"main"`) or the server's sync work holding this
+    /// terminal (`"sync"`), for the typing trace ([`Trace::stall`]).
+    pub fn trace_stall(&mut self, now: Instant, thread: &str, span: &str, took: Duration) {
+        if let Some(t) = self.trace.as_mut() {
+            t.stall(now, thread, span, took);
+        }
+    }
+
+    /// What this session has done so far (frames made, output written, history and find work), counted.
+    pub fn work(&self) -> Work {
+        self.work
     }
 
     /// The prediction mode in effect (`Off` when `echo_prediction` is off).
@@ -653,6 +751,7 @@ impl<L: Link> TerminalSession<L> {
                 if (cols.max(1), rows.max(1)) != self.term.size() {
                     self.retire_row_ids();
                     self.term.vt_mut().resize_cells(cols.max(1), rows.max(1), cell);
+                    self.term_epoch += 1;
                     self.predictor.invalidate();
                     self.selection = None;
                     self.end_hold();
@@ -685,6 +784,8 @@ impl<L: Link> TerminalSession<L> {
                     let _ = term.vt_mut().take_responses();
                     self.term = term;
                 }
+                self.term_epoch += 1;
+                self.history_job = None;
                 self.end_hold();
                 self.attached = true;
                 self.history = None;
@@ -725,7 +826,7 @@ impl<L: Link> TerminalSession<L> {
         // every row id named so far is retired (libghostty may keep a tracked row on what is left).
         let wiped = has(b"\x1bc") || has(b"\x1b[3J");
         let erased = has(b"\x1b[2J");
-        self.term.write(bytes);
+        self.term_write(bytes);
         if wiped {
             self.row_base += sb.total as i64;
             self.selection = None;
@@ -773,12 +874,18 @@ impl<L: Link> TerminalSession<L> {
     /// A chunk may end one redraw and begin the next (an animating program):
     /// the frame kept is the newest finished one. It is taken where a hold
     /// begins, at the chunk's first and at its last `ESC [ ? 2026 h` (at most
-    /// two frames a chunk, however many redraws it holds).
+    /// two frames a chunk, however many redraws it holds). None when the chunk ends every redraw it
+    /// begins (its last `ESC [ ? 2026 l` comes after its last `h`): the screen it leaves is a finished one
+    /// and a frame kept on the way would be dropped unseen. An agent animating sends dozens of such
+    /// redraws a second, and taking that frame (the whole grid read, about as long as drawing it) was
+    /// most of the time spent applying them.
     fn write_output(&mut self, bytes: &[u8], now: Instant) {
         let n = SYNC_OUTPUT_ON.len();
         let first = bytes.windows(n).position(|w| w == SYNC_OUTPUT_ON);
         let last = bytes.windows(n).rposition(|w| w == SYNC_OUTPUT_ON);
+        let closed = last.is_some_and(|l| bytes.windows(n).rposition(|w| w == SYNC_OUTPUT_OFF).is_some_and(|off| off > l));
         let points = match (first, last) {
+            _ if closed => Vec::new(),
             (Some(f), Some(l)) if l > f => vec![f, l],
             (Some(f), _) => vec![f],
             _ => Vec::new(),
@@ -811,19 +918,44 @@ impl<L: Link> TerminalSession<L> {
         self.held_frame = None;
     }
 
-    /// Puts waiting history chunks above the scrollback when the terminal can take them.
-    fn put_in_history(&mut self) -> Changed {
-        let Some(load) = self.history.as_mut() else { return Changed::default() };
-        let mut changed = Changed::default();
+    /// Writes to the terminal (every write goes through here): kept for a history rebuild running meanwhile.
+    fn term_write(&mut self, bytes: &[u8]) {
+        self.work.bytes += bytes.len() as u64;
+        self.term.write(bytes);
+        if let Some(job) = self.history_job.as_mut() {
+            job.replay.extend_from_slice(bytes);
+        }
+    }
+
+    /// Whether the terminal can take history above its scrollback now.
+    fn history_ready(&self) -> bool {
         let vt = self.term.vt();
-        if load.has_pending()
+        self.history.as_ref().is_some_and(HistoryLoad::has_pending)
             && !self.selection.as_ref().is_some_and(|s| s.placing)
             && self.held_since.is_none()
             && !vt.alt_screen()
             && vt.at_ground()
-            && let Some(older) = load.take_older()
-            && let Some(fresh) = history::with_history_above(vt, &older, self.settings.scrollback_bytes)
+    }
+
+    /// Puts waiting history chunks above the scrollback when the terminal can take them.
+    fn put_in_history(&mut self) -> Changed {
+        if self.background {
+            // Handed out as a job ([`Self::take_history_job`]); only the end of the load is said here.
+            if self.history_job.is_none() && load_finished(&self.history) {
+                self.history = None;
+                return self.bump();
+            }
+            return Changed::default();
+        }
+        let mut changed = Changed::default();
+        let older = if self.history_ready() { self.history.as_mut().and_then(HistoryLoad::take_older) } else { None };
+        if let Some(older) = older
+            && let Some((out, cols, rows)) = history::history_source(self.term.vt(), &older)
         {
+            let fresh = history::history_build(&out, cols, rows, self.settings.scrollback_bytes);
+            self.work.history_read += out.len() as u64;
+            self.work.history_built += out.len() as u64;
+            let vt = self.term.vt();
             let from_bottom = vt.scrollbar().from_bottom();
             let before = vt.scrollbar().total;
             if let Ok(mut term) = regina_vt::Terminal::wrap(fresh) {
@@ -852,6 +984,133 @@ impl<L: Link> TerminalSession<L> {
         changed
     }
 
+    /// Applies the server's output off the thread that draws typing: history is put in above the scrollback
+    /// through [`Self::take_history_job`] and [`Self::apply_history`], and find's rescans through
+    /// [`Self::sync_find`], instead of inside [`Self::ingest`] and [`Self::tick`] (both read the whole
+    /// scrollback). Off by default: a session used on its own does it all in place, as before.
+    pub fn set_background(&mut self, on: bool) {
+        self.background = on;
+    }
+
+    /// The history rebuild waiting to run, when the terminal can take history now, none is running and
+    /// typing paused for [`TYPING_PAUSE`] (what it is built from, the whole scrollback, is read here, with
+    /// the terminal held): the rebuild itself ([`HistoryJob::build`]) needs nothing of the session. Output
+    /// written meanwhile is replayed onto the result by [`Self::apply_history`].
+    pub fn take_history_job(&mut self, now: Instant) -> Option<HistoryJob> {
+        if self.typing(now) {
+            return None;
+        }
+        self.take_history_job_now()
+    }
+
+    /// [`Self::take_history_job`] whether or not typing paused.
+    pub fn take_history_job_now(&mut self) -> Option<HistoryJob> {
+        if !self.background || self.history_job.is_some() || !self.history_ready() {
+            return None;
+        }
+        let older = self.history.as_mut()?.take_older()?;
+        let Some((out, cols, rows)) = history::history_source(self.term.vt(), &older) else {
+            if let Some(load) = self.history.as_mut() {
+                load.restore(older);
+            }
+            return None;
+        };
+        self.work.history_read += out.len() as u64;
+        self.history_job = Some(HistoryInFlight { older, replay: Vec::new(), term_epoch: self.term_epoch });
+        Some(HistoryJob { out, cols, rows, scrollback_bytes: self.settings.scrollback_bytes })
+    }
+
+    /// Puts a rebuilt terminal in, with what was written since it was taken replayed onto it. A terminal
+    /// that changed meanwhile (resized, replaced, in a synchronized redraw, on the alternate screen, a
+    /// selection being placed) keeps its own: the rows go back to the load and are taken again later.
+    pub fn apply_history(&mut self, built: BuiltHistory) -> Changed {
+        let Some(job) = self.history_job.take() else { return Changed::default() };
+        let vt = self.term.vt();
+        let ok = job.term_epoch == self.term_epoch
+            && !self.selection.as_ref().is_some_and(|s| s.placing)
+            && self.held_since.is_none()
+            && !vt.alt_screen()
+            && vt.at_ground();
+        if !ok {
+            self.history.get_or_insert_with(|| {
+                let mut load = HistoryLoad::default();
+                load.done = true;
+                load
+            }).restore(job.older);
+            return Changed::default();
+        }
+        let mut fresh = built.0;
+        if !job.replay.is_empty() {
+            self.work.bytes += job.replay.len() as u64;
+            fresh.write(&job.replay);
+            let _ = fresh.take_responses();
+            let _ = fresh.take_title_changed();
+            let _ = fresh.take_clipboard();
+        }
+        let from_bottom = vt.scrollbar().from_bottom();
+        let before = vt.scrollbar().total;
+        let mut changed = Changed::default();
+        if let Ok(mut term) = regina_vt::Terminal::wrap(fresh) {
+            term.vt_mut().viewer_mode();
+            apply_theme(term.vt_mut(), &self.settings.theme, Some(self.cell_px));
+            let _ = term.vt_mut().take_responses();
+            let added = term.scrollbar().total.saturating_sub(before);
+            if from_bottom > 0 {
+                let sb = term.scrollbar();
+                term.scroll(ScrollTo::Row(sb.total.saturating_sub(from_bottom + sb.len) as usize));
+            }
+            if let Some(sel) = self.selection.as_mut() {
+                sel.shift(added);
+            }
+            self.row_base -= added as i64;
+            self.term = term;
+            self.term_epoch += 1;
+            changed = self.bump();
+        }
+        changed.or(self.put_in_history())
+    }
+
+    /// Find's rescan after new output, off the thread that draws typing ([`Self::set_background`]): due
+    /// once [`FIND_REFRESH`] passed since the last one and typing paused for as long (a scan reads the
+    /// whole scrollback, so it never runs between two keys of a burst).
+    pub fn sync_find(&mut self, now: Instant) -> Changed {
+        if self.background && !self.typing(now) && self.find_due(now) {
+            self.find_rescan(now);
+            return self.bump();
+        }
+        Changed::default()
+    }
+
+    /// Input was sent less than [`TYPING_PAUSE`] ago.
+    fn typing(&self, now: Instant) -> bool {
+        self.last_input.is_some_and(|t| now.saturating_duration_since(t) < TYPING_PAUSE)
+    }
+
+    /// When input was last sent to this terminal: the app's sessions share one lock, so the work that reads
+    /// a whole scrollback waits for typing to pause in every terminal, not only its own.
+    pub fn last_input(&self) -> Option<Instant> {
+        self.last_input
+    }
+
+    /// When [`Self::sync_find`] or [`Self::take_history_job`] may have something to do: the background
+    /// work's own clock (`None`: nothing waits for it).
+    pub fn next_sync_deadline(&self) -> Option<Instant> {
+        if !self.background {
+            return None;
+        }
+        let paused = self.last_input.map(|t| t + TYPING_PAUSE);
+        let find = (self.find.open && self.find.dirty).then(|| {
+            let scan = self.find.scanned.map_or_else(Instant::now, |t| t + FIND_REFRESH);
+            paused.map_or(scan, |p| scan.max(p))
+        });
+        let history = (self.history_job.is_none() && self.history_ready()).then(|| paused.unwrap_or_else(Instant::now));
+        find.into_iter().chain(history).min()
+    }
+
+    fn find_due(&self, now: Instant) -> bool {
+        self.find.open && self.find.dirty && self.find.scanned.is_none_or(|t| now.saturating_duration_since(t) >= FIND_REFRESH)
+    }
+
     /// Bytes a key binding sends as they are (`keys.json`'s `send:`): not
     /// predicted, since they are a command to the program, not typed text.
     pub fn send_bytes(&mut self, bytes: &[u8], now: Instant) -> Changed {
@@ -869,6 +1128,7 @@ impl<L: Link> TerminalSession<L> {
             }
             return Changed::default();
         }
+        self.last_input = Some(now);
         let showing = self.predictor.is_showing();
         let mut changed = Changed::default();
         if self.term.scrollbar().from_bottom() > 0 {
@@ -1293,6 +1553,7 @@ impl<L: Link> TerminalSession<L> {
                 self.cell_px = cell_px;
                 let (c, r) = self.term.size();
                 self.term.vt_mut().resize_cells(c, r, cell_px);
+                self.term_epoch += 1;
             }
             if self.attached {
                 self.link.resize(cols, rows);
@@ -1307,6 +1568,7 @@ impl<L: Link> TerminalSession<L> {
         self.cell_px = cell_px;
         self.retire_row_ids();
         self.term.vt_mut().resize_cells(cols, rows, cell_px);
+        self.term_epoch += 1;
         if let Some(t) = self.trace.as_mut() {
             t.note(Instant::now(), "resize", serde_json::json!({"cols": cols, "rows": rows}));
         }
@@ -1332,7 +1594,7 @@ impl<L: Link> TerminalSession<L> {
         let drops = self.predictor.drop_count();
         if self.held_since.is_some_and(|since| now.saturating_duration_since(since) >= MAX_HOLD) {
             // The desktop turns the mode off in its own terminal.
-            self.term.write(b"\x1b[?2026l");
+            self.term_write(b"\x1b[?2026l");
             self.end_hold();
             changed = self.bump().or(self.put_in_history());
         }
@@ -1340,7 +1602,7 @@ impl<L: Link> TerminalSession<L> {
             changed = changed.or(self.bump());
             self.trace_drops(drops, now);
         }
-        if self.find.open && self.find.dirty && self.find.scanned.is_none_or(|t| now.saturating_duration_since(t) >= FIND_REFRESH) {
+        if !self.background && self.find_due(now) {
             self.find_rescan(now);
             changed = changed.or(self.bump());
         }
@@ -1350,7 +1612,7 @@ impl<L: Link> TerminalSession<L> {
     /// When [`TerminalSession::tick`] next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
         let hold = self.held_since.map(|since| since + MAX_HOLD);
-        let find = (self.find.open && self.find.dirty).then(|| self.find.scanned.map_or_else(Instant::now, |t| t + FIND_REFRESH));
+        let find = (!self.background && self.find.open && self.find.dirty).then(|| self.find.scanned.map_or_else(Instant::now, |t| t + FIND_REFRESH));
         [self.predictor.next_deadline(), hold, find].into_iter().flatten().min()
     }
 
@@ -1812,6 +2074,7 @@ impl<L: Link> TerminalSession<L> {
         }
         let kept = self.find.current.and_then(|i| self.find.matches.get(i)).map(|m| m.start);
         let total = self.term.scrollbar().total;
+        self.work.find_rows += total;
         match search::find_all(&self.term, total, &self.find.query) {
             Ok(matches) => {
                 self.find.matches = matches;
@@ -1895,6 +2158,7 @@ impl<L: Link> TerminalSession<L> {
     /// it when `predictions` (not in the frame kept for a hold: the desktop
     /// draws its overlay live, and nothing is predicted during one).
     fn live_frame(&mut self, predictions: bool) -> Frame {
+        self.work.frames += 1;
         let theme = self.settings.theme.clone();
         let grid = match self.term.snapshot() {
             Ok(g) => g,

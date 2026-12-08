@@ -63,7 +63,7 @@ if group terminal; then
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
   expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 54 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 78 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 79 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
@@ -77,6 +77,10 @@ if group terminal; then
   # the agent do (stalls, an open redraw, reordered ACKs, large frames, stale echoes, queries).
   expect "regina-terminal: every key typed at an agent's prompt is painted in the next frame, whatever the link does" 0 "test result: ok. 7 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test typing_freeze
+  # Typing comes first: history put in above the scrollback is rebuilt off the session (output replayed onto
+  # it), it and find's rescans wait for typing to pause, a redraw finished in its own chunk keeps no frame.
+  expect "regina-terminal: the work that reads the whole scrollback runs off the drawing thread, after typing pauses" 0 "test result: ok. 4 passed" -- \
+    wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test sync_work
 fi
 
 if group tray; then
@@ -529,8 +533,13 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 56 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 63 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
+      # Typing comes first (docs/instant-typing.md): the data source driven as the view drives it, a sentence typed
+      # while an agent streams full-screen repaints, a history loads, the grid changes and find is open; every key
+      # handed to the view within one frame, a frame every vsync, nothing of the stream applied inside an answer.
+      expect "regina-data: a key typed while the server streams heavy output is presented within one frame" 0 "test result: ok. 4 passed" -- \
+        wrap bash -c "cd regina/data && cargo test --test typing_priority"
     else
       echo "SKIP  regina-data: run 'bun exact.mjs lock' in mobile/regina first"
     fi
