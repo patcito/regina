@@ -58,6 +58,7 @@ mod tray;
 mod setup;
 mod opener;
 mod files;
+mod links_log;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
@@ -146,6 +147,13 @@ pub struct Regina {
     clip_job: Option<(String, bool)>,
     /// Files downloaded into memory for the share sheet, waiting to be written under `app:/cache/dl`.
     dl_ready: Vec<(String, Vec<u8>)>,
+    /// File links (docs/file-links.md): the view's clock at its last tick, and a Ctrl+click on a path the
+    /// core had not answered for yet (its terminal, the path, until when): it opens when the answer comes.
+    links_now: f64,
+    pending_open: Option<(String, String, f64)>,
+    /// A secondary click on a path the core had not answered for yet (its terminal, the cell, the path,
+    /// until when): the menu's link is worked out again when the answer comes.
+    pending_context: Option<(String, u16, u16, String, f64)>,
     /// The file being written for the share sheet (a piece at a time).
     dl_out: Option<DlOut>,
     /// Names of downloads the file browser's Open asked for (docs/file-manager.md): handed to the system's opener.
@@ -273,7 +281,7 @@ impl Default for Regina {
         let screen = native.clone();
         terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_last: None, recent_pair: None, files_memo: Default::default() }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_last: None, recent_pair: None, links_now: 0.0, pending_open: None, pending_context: None, files_memo: Default::default() }
     }
 }
 
@@ -2753,13 +2761,69 @@ impl Regina {
     /// moment, are asked of its core. A desktop opens them in its file manager, a phone in the app's
     /// own file browser (docs/file-manager.md).
     fn poll_file_links(&mut self, key: &str, now: f64) {
+        self.links_now = now;
+        self.take_path_answers(now);
+        let ask = terminal::path_queries(key, now);
+        if !ask.is_empty() {
+            links_log::line(|| format!("{key}: asking about {} paths on the screen", ask.len()));
+            self.core.paths_ask(key, ask);
+        }
+    }
+
+    /// The core's answers that came back go to their sessions; a Ctrl+click waiting for one opens.
+    fn take_path_answers(&mut self, now: f64) -> Option<String> {
         for a in self.core.take_path_answers() {
             terminal::paths_answer(&a.key, &a.asked, a.result, now);
         }
-        let ask = terminal::path_queries(key, now);
-        if !ask.is_empty() {
-            self.core.paths_ask(key, ask);
+        if let Some((key, col, row, path, until)) = self.pending_context.clone() {
+            let answered = !matches!(terminal::path_state(&key, &path), None | Some(regina_terminal::paths::PathState::Unknown | regina_terminal::paths::PathState::Asked));
+            if answered {
+                let _ = terminal::message(&key, &format!("context {col} {row}"));
+            }
+            if answered || now > until {
+                self.pending_context = None;
+            }
         }
+        let (key, path, until) = self.pending_open.clone()?;
+        let notice = match terminal::path_state(&key, &path) {
+            Some(regina_terminal::paths::PathState::Confirmed(info)) => self.open_file_link(&key, &info),
+            Some(regina_terminal::paths::PathState::Missing) => format!("{path} is not there on the terminal's machine"),
+            _ => {
+                if now > until {
+                    self.pending_open = None;
+                }
+                return None;
+            }
+        };
+        self.pending_open = None;
+        terminal::set_notice(&notice);
+        Some(notice)
+    }
+
+    /// A Ctrl+click on a path the core was not asked about yet (the screen had not been still, or typing
+    /// had not paused): it is asked now, a click being no typing. A core without `terminal.paths` answers
+    /// at once, and the click opens; a newer core's answer opens it when it comes (within five seconds).
+    /// Answers what it said when the click is done (opened, or not there), `None` when the ordinary
+    /// `open-at` goes on (a link, plain text, or a path whose answer is still to come).
+    fn ask_clicked_path(&mut self, key: &str, m: &str) -> Option<String> {
+        let context = m.starts_with("context ");
+        let mut f = m.split(' ').skip(1).map(|n| n.parse::<u16>().ok());
+        let (Some(Some(col)), Some(Some(row))) = (f.next(), f.next()) else { return None };
+        let (path, state) = terminal::path_at(key, col, row)?;
+        if !matches!(state, regina_terminal::paths::PathState::Unknown | regina_terminal::paths::PathState::Asked) {
+            return None;
+        }
+        links_log::line(|| format!("{key}: {} on {path:?} before its answer: asked now", if context { "secondary click" } else { "ctrl+click" }));
+        self.core.paths_ask(key, vec![path.clone()]);
+        let now = self.links_now;
+        if context {
+            // The menu's link follows the answer (an older core's is immediate).
+            self.pending_context = Some((key.to_string(), col, row, path, now + 5_000.0));
+            self.take_path_answers(now);
+            return None;
+        }
+        self.pending_open = Some((key.to_string(), path, now + 5_000.0));
+        self.take_path_answers(now)
     }
 
     /// Opens a confirmed path of `key`'s terminal in the file manager: the path itself on this
@@ -2777,6 +2841,7 @@ impl Regina {
                 opener::open(&url, &folder, info.dir)
             })
         };
+        links_log::line(|| format!("{key}: path {:?} (dir {}) on {} -> {opened:?}", info.abs, info.dir, if machine.local { "this computer".to_string() } else { format!("{machine:?}") }));
         match opened {
             Ok(target) => format!("Opening {target} in the file manager"),
             Err(e) => e,
@@ -2860,7 +2925,26 @@ impl Regina {
                 if let Some(r) = self.files_message(&key, &m) {
                     return r.map(|v| term_frame(v, None)).map_err(DataError::Unavailable);
                 }
+                // A Ctrl+click on a path not answered yet asks for it now; one that opened (or was found not
+                // there) as the answer came is done, and says so.
+                // A secondary click asks the same way, for the menu's Open in File Manager.
+                if m.starts_with("context ") && !cfg!(any(target_os = "android", target_os = "ios")) {
+                    self.ask_clicked_path(&key, &m);
+                }
+                if m.starts_with("open-at ") && !cfg!(any(target_os = "android", target_os = "ios")) {
+                    if let Some(notice) = self.ask_clicked_path(&key, &m) {
+                        return terminal::frame(&key)
+                            .map(|mut v| {
+                                v.notice = notice;
+                                term_frame(v, None)
+                            })
+                            .map_err(DataError::Unavailable);
+                    }
+                }
                 terminal::message(&key, &m).map(|(mut v, open)| {
+                    if let Some(o) = &open {
+                        links_log::line(|| format!("{key}: {:?} opens {o:?}", m.split(' ').next().unwrap_or_default()));
+                    }
                     // A file path the core confirmed opens in the file manager (docs/file-links.md); a local
                     // `file:line` with an `editor` in settings.json still opens there at its line. A phone has no file
                     // manager: a tap on one opens the app's own file browser (docs/file-manager.md).
@@ -2878,6 +2962,23 @@ impl Regina {
                             None
                         }
                         None => open.and_then(|o| if open_in_editor(&cwd, &o) { None } else { Some(resolve_link(&cwd, &o)) }),
+                    };
+                    // Exact's Linux host has no shell for openURL (it journals "unsupported" and opens nothing):
+                    // the desktop opens the URL itself there, and says so, or why it could not.
+                    let open = match open.filter(|o| !o.is_empty()) {
+                        Some(o) => match opener::open_url(&o) {
+                            Some(opened) => {
+                                v.notice = match opened {
+                                    Ok(target) => format!("Opening {target}"),
+                                    Err(e) => e,
+                                };
+                                links_log::line(|| format!("{key}: {}", v.notice));
+                                terminal::set_notice(&v.notice);
+                                None
+                            }
+                            None => Some(o),
+                        },
+                        None => None,
                     };
                     term_frame(v, open)
                 }).map_err(DataError::Unavailable)

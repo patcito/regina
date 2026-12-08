@@ -898,6 +898,20 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
             return act(key, act_for).map(|v| (v, None));
         }
     }
+    // A Ctrl+click where the canvas drew no link: what is under it opens, or the notice says why not
+    // (a path still being checked, one not found there). Plain text says nothing, as in any terminal.
+    if let Msg::OpenAt { col, row } = msg {
+        return with(key, |s, _| open_at(s, col, row)).map(|(r, mut v)| match r {
+            Ok(uri) => (v, Some(uri)),
+            Err(why) => {
+                if !why.is_empty() {
+                    set_notice(&why);
+                    v.notice = why;
+                }
+                (v, None)
+            }
+        });
+    }
     let open = match &msg {
         Msg::Open(uri) => Some(uri.clone()),
         _ => None,
@@ -1184,6 +1198,15 @@ pub fn paths_answer(key: &str, asked: &[String], result: Result<regina_app::file
     let now = view_instant(now_ms);
     let mut r = registry();
     let Some(e) = r.sessions.get_mut(key) else { return };
+    crate::links_log::line(|| match &result {
+        Ok(a) => format!(
+            "{key}: paths {}: {} of {} placed",
+            if a.checked { "checked by the core (terminal.paths)" } else { "NOT checked (the core has no terminal.paths): links without the check" },
+            a.entries.iter().filter(|(_, f)| f.is_some()).count(),
+            a.entries.len()
+        ),
+        Err(e) => format!("{key}: paths {asked:?} not answered: {e}"),
+    });
     match result {
         Ok(a) => {
             let found = a
@@ -1206,6 +1229,33 @@ pub fn browse_target(key: &str, uri: &str) -> Option<String> {
         return None;
     }
     Some(if info.dir { format!("{}/", info.abs.trim_end_matches('/')) } else { info.abs })
+}
+
+/// The file path read under a viewport cell of `key` and what its core said of it.
+pub fn path_at(key: &str, col: u16, row: u16) -> Option<(String, regina_terminal::paths::PathState)> {
+    registry().sessions.get(key)?.session.path_candidate_at(col, row).map(|(p, _, st)| (p, st))
+}
+
+/// What `key`'s core said of the path `candidate` (as printed).
+pub fn path_state(key: &str, candidate: &str) -> Option<regina_terminal::paths::PathState> {
+    Some(registry().sessions.get(key)?.session.path_state(candidate))
+}
+
+/// What a Ctrl+click on a viewport cell with no link drawn opens (the link under it now, a URL or a file
+/// path the core has confirmed since the frame was drawn), or why nothing opens: a file path still being
+/// checked or not found where the terminal runs; `""` for text that is no link at all.
+fn open_at(s: &TerminalSession<BoxedLink>, col: u16, row: u16) -> Result<String, String> {
+    use regina_terminal::paths::PathState;
+    if let Some(uri) = s.link_at(col, row) {
+        return Ok(uri);
+    }
+    let Some((path, line, state)) = s.path_candidate_at(col, row) else { return Err(String::new()) };
+    crate::links_log::line(|| format!("ctrl+click at {col},{row}: path {path:?} {state:?}"));
+    match state {
+        PathState::Confirmed(info) => Ok(format!("{}{line}", info.abs)),
+        PathState::Missing => Err(format!("{path} is not there on the terminal's machine")),
+        PathState::Asked | PathState::Unknown => Err(format!("Checking {path} on the terminal's machine: it opens once it answers")),
+    }
 }
 
 /// What a link of `key` is when it is a confirmed file path (its absolute path, a `:line:col` kept).
@@ -1345,6 +1395,7 @@ mod tests {
             user: "dev".into(),
             host: "box".into(),
             entries: vec![("./src/main.rs".into(), Some(("/w/src/main.rs".into(), false))), ("/nope/x".into(), None)],
+            checked: true,
         };
         paths_answer(key, &asked, Ok(answer), t + 600.0);
         message(key, "context 4 0").unwrap();
@@ -1375,6 +1426,7 @@ mod tests {
             user: "dev".into(),
             host: "box".into(),
             entries: vec![("./src/main.rs".into(), Some(("/w/src/main.rs".into(), false))), ("./src".into(), Some(("/w/src".into(), true))), ("/nope/x".into(), None)],
+            checked: true,
         };
         paths_answer(key, &asked, Ok(answer), t + 600.0);
         let browse = |m: &str| message(key, m).unwrap().0.browse;
@@ -1416,6 +1468,42 @@ mod tests {
             at += 300.0;
         }
         assert!(asked.contains(&"./a.txt".to_string()), "{asked:?}");
+        detach(key);
+    }
+
+    /// Pat's report: Ctrl+click on a URL, and on a path an agent printed, did nothing on the Linux desktop.
+    /// A Ctrl+click the canvas drew a link under sends `open <uri>`; one it drew none under sends
+    /// `open-at <col> <row>`, which opens what is there now or says why not, never nothing at all.
+    #[test]
+    fn a_ctrl_click_opens_a_url_or_a_path_or_says_why_not() {
+        let key = "test-ctrl-click";
+        session_with(key, "see https://example.com/a?b=1 and\r\n- /home/pat/regina-viewport-shots/\r\nplain text\r\n");
+        // The canvas's link: handed on as it is.
+        assert_eq!(message(key, "open https%3A%2F%2Fexample.com%2Fa%3Fb%3D1").unwrap().1.as_deref(), Some("https://example.com/a?b=1"));
+        // No link drawn there (yet): the URL under the cell is found again.
+        assert_eq!(message(key, "open-at 10 0").unwrap().1.as_deref(), Some("https://example.com/a?b=1"));
+        // A path not asked about yet: said, not silently dropped.
+        let (v, open) = message(key, "open-at 5 1").unwrap();
+        assert_eq!(open, None);
+        assert_eq!(v.notice, "Checking /home/pat/regina-viewport-shots/ on the terminal's machine: it opens once it answers");
+        // Plain text: nothing to say, as in any terminal.
+        let (v, open) = message(key, "open-at 2 2").unwrap();
+        assert_eq!((open, v.notice.is_empty() || v.notice.starts_with("Checking")), (None, true));
+        // An older core's answer (no terminal.paths): the path is a link unchecked, and opens.
+        // The view's clock starts where the other path test's does (`view_instant` keeps the first one seen).
+        let t = 5_000.0;
+        let _ = path_queries(key, t);
+        let asked = path_queries(key, t + 300.0);
+        assert!(asked.contains(&"/home/pat/regina-viewport-shots/".to_string()), "{asked:?}");
+        let a = regina_app::file_links::unverified_answer(&asked, "", "/home/pat");
+        paths_answer(key, &asked, Ok(a), t + 400.0);
+        assert_eq!(message(key, "open-at 5 1").unwrap().1.as_deref(), Some("/home/pat/regina-viewport-shots/"));
+        assert_eq!(path_info(key, "/home/pat/regina-viewport-shots/").map(|i| i.dir), Some(true));
+        // A core that checked and did not find it: said so.
+        paths_answer(key, &asked, Ok(regina_app::file_links::Answer { entries: asked.iter().map(|p| (p.clone(), None)).collect(), checked: true, ..Default::default() }), t + 500.0);
+        let (v, open) = message(key, "open-at 5 1").unwrap();
+        assert_eq!(open, None);
+        assert_eq!(v.notice, "/home/pat/regina-viewport-shots/ is not there on the terminal's machine");
         detach(key);
     }
 

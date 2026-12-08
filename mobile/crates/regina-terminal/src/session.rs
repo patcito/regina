@@ -1746,7 +1746,7 @@ impl<L: Link> TerminalSession<L> {
     pub fn msg(&mut self, m: &Msg, now: Instant) -> Changed {
         match m {
             Msg::Size { cols, rows, cell_w, cell_h } => self.resize(*cols, *rows, (*cell_w, *cell_h)),
-            Msg::Font(_) | Msg::ViewFont(_) | Msg::Open(_) | Msg::SelectMenu => Changed::default(),
+            Msg::Font(_) | Msg::ViewFont(_) | Msg::Open(_) | Msg::OpenAt { .. } | Msg::SelectMenu => Changed::default(),
             Msg::Scroll(n) => self.scroll(*n),
             Msg::ScrollBottom => {
                 if self.term.scrollbar().from_bottom() > 0 {
@@ -1857,6 +1857,26 @@ impl<L: Link> TerminalSession<L> {
             .into_iter()
             .find(|(a, b, _, _)| *a <= at && at <= *b)
             .and_then(|(_, _, p, line)| self.paths.confirmed(&p, now).map(|i| format!("{}{line}", i.abs)))
+    }
+
+    /// The file path read under a viewport cell, whether or not it is a link (docs/file-links.md): the
+    /// path as printed (to check), its line suffix, and what the core said of it. A Ctrl+click on a
+    /// cell with no link says why from this rather than doing nothing.
+    pub fn path_candidate_at(&self, col: u16, row: u16) -> Option<(String, String, crate::paths::PathState)> {
+        let abs = self.term.scrollbar().offset + row as u64;
+        let at = Point::new(abs, col);
+        crate::paths::spans(&self.term, abs, abs)
+            .into_iter()
+            .find(|(a, b, _, _)| *a <= at && at <= *b)
+            .map(|(_, _, p, line)| {
+                let state = self.paths.state(&p, Instant::now());
+                (p, line, state)
+            })
+    }
+
+    /// What the core said of a candidate path (as printed).
+    pub fn path_state(&self, candidate: &str) -> crate::paths::PathState {
+        self.paths.state(candidate, Instant::now())
     }
 
     /// The file paths on the screen to ask the terminal's core about now (`terminal.paths`), when

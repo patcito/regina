@@ -5,6 +5,12 @@
 //! `sftp://user@host/path` (the "File Manager Link" setting's template), which the system's file
 //! manager mounts over SSH: the host is the one the app connects to (the ssh target's host, else the
 //! paired address), the user the setting's, else the ssh target's, else the one the core runs as.
+//!
+//! A core older than `terminal.paths` cannot say whether a path exists: the paths are then links
+//! without that check ([`unverified`]): absolute and `~/` paths always, `./`, `../` and `dir/file.ext`
+//! when the terminal's folder is known. The user is then the one the core's home names
+//! (`/home/pat` is `pat`), else this computer's login, so a click still opens `sftp://user@host/path`
+//! with nothing to set up.
 
 use serde_json::Value;
 
@@ -41,6 +47,14 @@ pub struct Machine {
     /// The user the core runs as and its machine's host name, from its last `terminal.paths` answer.
     pub core_user: String,
     pub core_host: String,
+    /// The core user's home as the core's hello reported it (`/home/pat`): names the user when no
+    /// answer did (a core older than `terminal.paths`). Empty for a machine the core reaches itself.
+    pub home: String,
+    /// The machine part of a `machine/tN` terminal (the name the core reaches it by): its host when
+    /// nothing better is known.
+    pub machine_name: String,
+    /// This computer's login name, the user of last resort (`USER`, `LOGNAME`, `USERNAME`).
+    pub local_user: String,
 }
 
 /// One answer of [`METHOD`]: each path asked and, when it exists, its absolute path and whether
@@ -50,6 +64,9 @@ pub struct Answer {
     pub user: String,
     pub host: String,
     pub entries: Vec<(String, Option<(String, bool)>)>,
+    /// The core checked each path (`terminal.paths`). `false`: a core without the call, whose paths
+    /// are links without that check ([`unverified`]).
+    pub checked: bool,
 }
 
 /// The call's parameters.
@@ -63,6 +80,7 @@ pub fn from_answer(text: &str) -> Result<Answer, String> {
     let entries = v["entries"].as_array().ok_or("no entries in the answer")?;
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     Ok(Answer {
+        checked: true,
         user: s(&v["user"]),
         host: s(&v["host"]),
         entries: entries
@@ -99,9 +117,11 @@ pub fn parts(settings: &LinkSettings, machine: &Machine) -> (String, String, Str
     let pick = |a: &str, rest: &[&str]| -> String {
         std::iter::once(a).chain(rest.iter().copied()).map(str::trim).find(|s| !s.is_empty()).unwrap_or_default().to_string()
     };
-    let user = pick(&settings.user, &[&ssh_user, &machine.core_user]);
+    let home_user = user_of_home(&machine.home);
+    let user = pick(&settings.user, &[&ssh_user, &machine.core_user, &home_user, &machine.local_user]);
     let host = if machine.routed {
-        pick(&settings.host, &[&machine.core_host])
+        let name = if valid_host(machine.machine_name.trim()) { machine.machine_name.as_str() } else { "" };
+        pick(&settings.host, &[&machine.core_host, name])
     } else {
         pick(&settings.host, &[&ssh_host, &machine.address, &machine.core_host])
     };
@@ -136,6 +156,70 @@ pub fn link(settings: &LinkSettings, machine: &Machine, abs: &str) -> Result<Str
     }
     out = out.replace("{user}", &enc(&user)).replace("{host}", &host).replace("{port}", &if port.is_empty() { String::new() } else { format!(":{port}") });
     Ok(out.replace("{path}", &encode_path(abs)))
+}
+
+/// The user a home folder names: `pat` of `/home/pat` or `/Users/pat`, `root` of `/root`; empty for
+/// anything else (or a name with characters a user name has not).
+pub fn user_of_home(home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home == "/root" || home == "/var/root" {
+        return "root".into();
+    }
+    let user = home.strip_prefix("/home/").or_else(|| home.strip_prefix("/Users/")).or_else(|| home.strip_prefix("/usr/home/")).unwrap_or_default();
+    if !user.is_empty() && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && !user.starts_with('-') { user.to_string() } else { String::new() }
+}
+
+/// This computer's login name (`USER`, else `LOGNAME`, else `USERNAME`), empty when none is set.
+pub fn local_login() -> String {
+    ["USER", "LOGNAME", "USERNAME"].iter().filter_map(|k| std::env::var(k).ok()).map(|v| v.trim().to_string()).find(|v| !v.is_empty()).unwrap_or_default()
+}
+
+/// What a path names without asking the core (a core older than `terminal.paths`): its absolute
+/// form and whether it is a folder, or `None` when that cannot be told. An absolute path is itself;
+/// `~/x` is under `home`; `./x`, `../x` and `dir/file.ext` are in `cwd`; `.` and `..` are cleaned. A
+/// trailing `/` is a folder, anything else is taken for a file, which is only ever shown in its folder
+/// (never opened), so a wrong guess shows the item selected rather than starting anything.
+pub fn unverified(path: &str, cwd: &str, home: &str) -> Option<(String, bool)> {
+    let joined = if path.starts_with('/') {
+        path.to_string()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        if !home.starts_with('/') {
+            return None;
+        }
+        format!("{}/{rest}", home.trim_end_matches('/'))
+    } else if path.starts_with('~') {
+        return None;
+    } else {
+        if !cwd.starts_with('/') {
+            return None;
+        }
+        format!("{}/{path}", cwd.trim_end_matches('/'))
+    };
+    let dir = path.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for p in joined.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let abs = format!("/{}", parts.join("/"));
+    // The root itself is no link anyone printed on purpose.
+    (abs != "/").then(|| (if dir { format!("{abs}/") } else { abs }, dir))
+}
+
+/// The answer a core without `terminal.paths` stands for: every path [`unverified`] can place, and
+/// the user its home names.
+pub fn unverified_answer(paths: &[String], cwd: &str, home: &str) -> Answer {
+    Answer {
+        user: user_of_home(home),
+        host: String::new(),
+        entries: paths.iter().map(|p| (p.clone(), unverified(p, cwd, home))).collect(),
+        checked: false,
+    }
 }
 
 /// The scheme of `url` (`sftp` of `sftp://…`, lowercased) when it has a well-formed one: a letter,
@@ -249,6 +333,62 @@ mod tests {
         assert_eq!(link(&LinkSettings::default(), &remote(), "/a\nb#c?d\"e").unwrap(), "sftp://dev@box.example/a%0Ab%23c%3Fd%22e");
         assert_eq!(scheme_of("sftp://x"), Some("sftp".into()));
         assert_eq!(scheme_of("/a://b"), None);
+    }
+
+    /// A core older than `terminal.paths` (Pat's case: the app updated, the core where the terminal runs
+    /// not): its paths are links without the check, and the link names a user with nothing set.
+    #[test]
+    fn an_older_core_s_paths_are_placed_without_asking() {
+        let home = "/home/pat";
+        assert_eq!(unverified("/home/pat/regina-viewport-shots/", "", home), Some(("/home/pat/regina-viewport-shots/".into(), true)));
+        assert_eq!(unverified("/home/pat/shots/a.png", "", home), Some(("/home/pat/shots/a.png".into(), false)));
+        assert_eq!(unverified("~/notes/", "", home), Some(("/home/pat/notes/".into(), true)));
+        assert_eq!(unverified("~/notes", "", ""), None, "no home: ~ cannot be placed");
+        assert_eq!(unverified("~other/x", "/w", home), None);
+        assert_eq!(unverified("./src/main.rs", "/w/app", home), Some(("/w/app/src/main.rs".into(), false)));
+        assert_eq!(unverified("../up/x/", "/w/app", home), Some(("/w/up/x/".into(), true)));
+        assert_eq!(unverified("src/lib.rs", "/w", home), Some(("/w/src/lib.rs".into(), false)));
+        assert_eq!(unverified("./x", "", home), None, "no folder: a relative path is skipped");
+        assert_eq!(unverified("/a/./b/../c", "", home), Some(("/a/c".into(), false)));
+        assert_eq!(unverified("/..", "", home), None);
+        let a = unverified_answer(&["/home/pat/x/".into(), "./y".into()], "", home);
+        assert!(!a.checked);
+        assert_eq!(a.user, "pat");
+        assert_eq!(a.entries, vec![("/home/pat/x/".into(), Some(("/home/pat/x/".into(), true))), ("./y".into(), None)]);
+        assert!(from_answer(r#"{"entries":[]}"#).unwrap().checked);
+    }
+
+    /// Every connection mode names a host and a user, with nothing set in Settings.
+    #[test]
+    fn user_and_host_in_every_connection_mode() {
+        let s = LinkSettings::default();
+        let shots = "/home/pat/regina-viewport-shots/";
+        // A paired address only, an older core (no answer): the user from the core's home.
+        let m = Machine { address: "100.64.1.2".into(), home: "/home/pat".into(), local_user: "laptop".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, shots).unwrap(), "sftp://pat@100.64.1.2/home/pat/regina-viewport-shots/");
+        // A tailnet or DNS name.
+        let m = Machine { address: "devbox.tail1234.ts.net".into(), home: "/home/pat".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, shots).unwrap(), "sftp://pat@devbox.tail1234.ts.net/home/pat/regina-viewport-shots/");
+        // No home either: this computer's login.
+        let m = Machine { address: "10.0.0.5".into(), local_user: "laptop".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, "/srv/x").unwrap(), "sftp://laptop@10.0.0.5/srv/x");
+        // An ssh target names both; an alias names the host, the home the user.
+        let m = Machine { ssh_target: "ops@build.example".into(), address: "127.0.0.1".into(), home: "/home/pat".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, "/srv").unwrap(), "sftp://ops@build.example/srv");
+        let m = Machine { ssh_target: "buildbox".into(), home: "/home/pat".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, "/srv").unwrap(), "sftp://pat@buildbox/srv");
+        // The core's own answer wins over its home.
+        let m = Machine { address: "box".into(), core_user: "dev".into(), home: "/home/pat".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, "/a").unwrap(), "sftp://dev@box/a");
+        // A machine the core reaches itself, before (or without) any answer: its name, this login.
+        let m = Machine { routed: true, address: "hub.example".into(), machine_name: "gpu-1".into(), local_user: "laptop".into(), ..Default::default() };
+        assert_eq!(link(&s, &m, "/data").unwrap(), "sftp://laptop@gpu-1/data");
+        let m = Machine { routed: true, machine_name: "bad name/x".into(), ..Default::default() };
+        assert!(link(&s, &m, "/data").is_err(), "a machine name that is no host name is not used");
+        assert_eq!(user_of_home("/Users/pat/"), "pat");
+        assert_eq!(user_of_home("/root"), "root");
+        assert_eq!(user_of_home("/srv/svc"), "");
+        assert_eq!(user_of_home("/home/a b"), "");
     }
 
     #[test]

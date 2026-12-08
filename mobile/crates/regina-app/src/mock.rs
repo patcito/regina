@@ -173,6 +173,10 @@ impl Default for MockBackend {
 
 const HOME: &str = "/home/dev";
 
+/// The demo host whose core is older than `terminal.paths` (it lists no `terminal_paths`): its paths are
+/// links without the core's check.
+pub const OLD_PATHS_HOST: &str = "demostaging";
+
 /// A demo project's favicon: a rounded square in its colour with a mark.
 /// A path as a demo core resolves it for `terminal.paths`: `~` is the demo home, a relative path is
 /// the terminal's folder, `.` and `..` are cleaned.
@@ -1093,6 +1097,8 @@ impl Backend for MockBackend {
             features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE, crate::telegram::FEATURE, crate::file_links::FEATURE, crate::file_browser::FEATURE]
                 .into_iter()
                 .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE && *f != crate::telegram::FEATURE && *f != crate::file_links::FEATURE && *f != crate::file_browser::FEATURE))
+                // The staging box's core predates `terminal.paths` (docs/file-links.md: a core not updated since).
+                .filter(|f| !(host == OLD_PATHS_HOST && *f == crate::file_links::FEATURE))
                 .map(String::from)
                 .collect(),
             machine: h.config.name.clone(),
@@ -1521,7 +1527,7 @@ impl Backend for MockBackend {
                 demo_telegram(st, m, &p)
             }
             // The demo machines' files (docs/file-links.md): a few folders and files under the demo home.
-            m if m == crate::file_links::METHOD && self.old_core => Err(format!("unknown method {m}")),
+            m if m == crate::file_links::METHOD && (self.old_core || host == OLD_PATHS_HOST) => Err(format!("unknown method {m}")),
             m if m == crate::file_links::METHOD => {
                 self.paths_calls.push((host.to_string(), params.clone()));
                 let terminal = text("terminal");
