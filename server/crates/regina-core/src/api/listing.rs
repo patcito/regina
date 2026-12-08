@@ -1,4 +1,4 @@
-//! `file.list` (feature `file_list`): one page of a folder of this machine, for the phone app's file
+//! `fil            assert_eq!(all.iter().any(|e| e.lossy && e.name.starts_with("bad")), bad_name);.list` (feature `file_list`): one page of a folder of this machine, for the phone app's file
 //! browser (docs/file-manager.md). The app opens it at a path the terminal printed and the core
 //! confirmed with `terminal.paths`; from there the person walks up and down the tree.
 //!
@@ -392,6 +392,8 @@ mod tests {
 
     #[test]
     fn a_real_folder_lists_kinds_links_and_odd_names() {
+        #[allow(unused_mut, unused_variables)]
+        let mut bad_name = false;
         let root = std::env::temp_dir().join(format!("rgn-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -405,7 +407,11 @@ mod tests {
             std::os::unix::fs::symlink(root.join("sub"), root.join("to-sub")).unwrap();
             std::os::unix::fs::symlink("/nonexistent/x", root.join("dead")).unwrap();
             use std::os::unix::ffi::OsStrExt;
-            std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"").unwrap();
+            // APFS (macOS) refuses a name that is not UTF-8 (EILSEQ, "Illegal byte sequence"): such a
+            // name only exists where the file system takes any bytes (Linux).
+            let odd = std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"");
+            assert!(odd.is_ok() || cfg!(target_os = "macos"), "{odd:?}");
+            bad_name = odd.is_ok();
         }
         let (all, truncated) = read_folder(&root, MAX_SCAN).unwrap();
         assert!(!truncated);
