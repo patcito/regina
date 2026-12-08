@@ -1629,8 +1629,12 @@ component Regina
     after(1, showNotice)
   task sentNoticeShow when sentNotice != "" key=sentNotice
     after(1, showSentNotice)
+  task browseShow when tframe.browse != "" key=tframe.browse
+    after(1, showBrowse)
   action showSentNotice
     toast = sentNotice
+  action showBrowse
+    openFiles(tframe.browse)
   // The File Manager Link setting goes to the data crate, which builds the link a path opens at.
   task fileLinkSync when now > 0 key=`${fileLinkTemplate}|${fileLinkUser}|${fileLinkHost}|${fileLinkPort}`
     after(1, fileLinkSyncNow)
@@ -3319,8 +3323,14 @@ component Regina
       send termSent = terminalClipImage(termKey, "text")
   action afterPaneMsg
     let link = match paneSent { case some(r) => r.open, case none => "" }
+    let note = match paneSent { case some(r) => r.notice, case none => "" }
+    let browse = match paneSent { case some(r) => r.browse, case none => "" }
     if link != ""
       openURL(link)
+    if note != ""
+      toast = note
+    if browse != ""
+      openFiles(browse)
   // ---- find in the terminal: the bar over the focused pane (the phone: over its one terminal) ----
   // The query and flags stay with each terminal's session; opening the bar loads them back into the draft.
   action openFind

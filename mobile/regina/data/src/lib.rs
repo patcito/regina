@@ -147,13 +147,14 @@ pub struct Regina {
     clip_job: Option<(String, bool)>,
     /// Files downloaded into memory for the share sheet, waiting to be written under `app:/cache/dl`.
     dl_ready: Vec<(String, Vec<u8>)>,
-    /// File links (docs/file-links.md): the view's clock at its last tick, and a Ctrl+click on a path the
-    /// core had not answered for yet (its terminal, the path, until when): it opens when the answer comes.
+    /// File links (docs/file-links.md): the view's clock at its last tick, and a Ctrl+click or mobile
+    /// tap on a path the core had not answered for yet (its terminal, the path, deadline, whether to
+    /// open in the in-app file browser): it opens when the answer comes.
     links_now: f64,
-    pending_open: Option<(String, String, f64)>,
+    pending_open: Option<(String, String, std::time::Instant, bool)>,
     /// A secondary click on a path the core had not answered for yet (its terminal, the cell, the path,
-    /// until when): the menu's link is worked out again when the answer comes.
-    pending_context: Option<(String, u16, u16, String, f64)>,
+    /// deadline): the menu's link is worked out again when the answer comes.
+    pending_context: Option<(String, u16, u16, String, std::time::Instant)>,
     /// The file being written for the share sheet (a piece at a time).
     dl_out: Option<DlOut>,
     /// Names of downloads the file browser's Open asked for (docs/file-manager.md): handed to the system's opener.
@@ -2770,26 +2771,49 @@ impl Regina {
         }
     }
 
-    /// The core's answers that came back go to their sessions; a Ctrl+click waiting for one opens.
+    /// The core's answers that came back go to their sessions; a Ctrl+click or mobile tap waiting for one opens.
     fn take_path_answers(&mut self, now: f64) -> Option<String> {
         for a in self.core.take_path_answers() {
             terminal::paths_answer(&a.key, &a.asked, a.result, now);
         }
+        let clock = std::time::Instant::now();
         if let Some((key, col, row, path, until)) = self.pending_context.clone() {
             let answered = !matches!(terminal::path_state(&key, &path), None | Some(regina_terminal::paths::PathState::Unknown | regina_terminal::paths::PathState::Asked));
             if answered {
                 let _ = terminal::message(&key, &format!("context {col} {row}"));
             }
-            if answered || now > until {
+            if answered || clock > until {
                 self.pending_context = None;
             }
         }
-        let (key, path, until) = self.pending_open.clone()?;
-        let notice = match terminal::path_state(&key, &path) {
+        let (key, path, until, for_browse) = self.pending_open.clone()?;
+        let state = terminal::path_state(&key, &path);
+        if for_browse {
+            match state {
+                Some(regina_terminal::paths::PathState::Confirmed(info)) => {
+                    self.pending_open = None;
+                    if let Some(target) = terminal::browse_target_info(&info) {
+                        terminal::set_pending_browse(&key, target);
+                    }
+                    return None;
+                }
+                Some(regina_terminal::paths::PathState::Missing) => {
+                    self.pending_open = None;
+                    return None;
+                }
+                _ => {
+                    if clock > until {
+                        self.pending_open = None;
+                    }
+                    return None;
+                }
+            }
+        }
+        let notice = match state {
             Some(regina_terminal::paths::PathState::Confirmed(info)) => self.open_file_link(&key, &info),
             Some(regina_terminal::paths::PathState::Missing) => format!("{path} is not there on the terminal's machine"),
             _ => {
-                if now > until {
+                if clock > until {
                     self.pending_open = None;
                 }
                 return None;
@@ -2816,14 +2840,38 @@ impl Regina {
         links_log::line(|| format!("{key}: {} on {path:?} before its answer: asked now", if context { "secondary click" } else { "ctrl+click" }));
         self.core.paths_ask(key, vec![path.clone()]);
         let now = self.links_now;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         if context {
             // The menu's link follows the answer (an older core's is immediate).
-            self.pending_context = Some((key.to_string(), col, row, path, now + 5_000.0));
+            self.pending_context = Some((key.to_string(), col, row, path, until));
             self.take_path_answers(now);
             return None;
         }
-        self.pending_open = Some((key.to_string(), path, now + 5_000.0));
+        self.pending_open = Some((key.to_string(), path, until, false));
         self.take_path_answers(now)
+    }
+
+    /// A mobile tap on a cell whose path was not yet confirmed in the frame (e.g. before the screen
+    /// settled or while output was updating): if already confirmed in the session, returns its browse
+    /// target right away; if unasked/in-flight, asks the core now and queues the file browser to open
+    /// as soon as the core confirms it (cancelled if a double-tap/selection follows).
+    fn tap_mobile_path(&mut self, key: &str, m: &str) -> Option<String> {
+        let skip = if m.starts_with("mouse release left ") { 3 } else { 1 };
+        let mut f = m.split(' ').skip(skip).map(|n| n.parse::<u16>().ok());
+        let (Some(Some(col)), Some(Some(row))) = (f.next(), f.next()) else { return None };
+        let (path, state) = terminal::path_at(key, col, row)?;
+        match state {
+            regina_terminal::paths::PathState::Confirmed(info) => terminal::browse_target_info(&info),
+            regina_terminal::paths::PathState::Unknown | regina_terminal::paths::PathState::Asked => {
+                links_log::line(|| format!("{key}: mobile tap on {path:?} before its answer: asked now"));
+                self.core.paths_ask(key, vec![path.clone()]);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                self.pending_open = Some((key.to_string(), path, until, true));
+                self.take_path_answers(self.links_now);
+                None
+            }
+            regina_terminal::paths::PathState::Missing => None,
+        }
     }
 
     /// Opens a confirmed path of `key`'s terminal in the file manager: the path itself on this
@@ -2836,7 +2884,8 @@ impl Regina {
             opener::open(&info.abs, &parent, info.dir)
         } else {
             let settings = terminal::file_link();
-            regina_app::file_links::link(&settings, &machine, &info.abs).and_then(|url| {
+            let remote_abs = if info.dir { format!("{}/", info.abs.trim_end_matches('/')) } else { info.abs.clone() };
+            regina_app::file_links::link(&settings, &machine, &remote_abs).and_then(|url| {
                 let folder = regina_app::file_links::link(&settings, &machine, &format!("{}/", parent.trim_end_matches('/')))?;
                 opener::open(&url, &folder, info.dir)
             })
@@ -2905,9 +2954,10 @@ impl Regina {
             spans.mark("network drain");
             self.finish_transfers();
             spans.mark("transfers");
-            // Only on the tick, never on a key's answer; the viewport's scan for paths waits for typing to
-            // pause (terminal::path_queries), as the work that reads the scrollback does.
-            if let Some(now) = args.get(1).and_then(Value::as_number) {
+            // Only on the tick (after the view's clock starts), never on a key's answer; the viewport's
+            // scan for paths waits for typing to pause (terminal::path_queries), as the work that reads
+            // the scrollback does.
+            if let Some(now) = args.get(1).and_then(Value::as_number).filter(|n| *n > 0.0) {
                 self.poll_file_links(&key, now);
             }
             spans.mark("file links");
@@ -2925,6 +2975,10 @@ impl Regina {
                 if let Some(r) = self.files_message(&key, &m) {
                     return r.map(|v| term_frame(v, None)).map_err(DataError::Unavailable);
                 }
+                // A double-tap or long-press selects: cancel any pending tap-to-browse.
+                if m.starts_with("select ") {
+                    self.pending_open = None;
+                }
                 // A Ctrl+click on a path not answered yet asks for it now; one that opened (or was found not
                 // there) as the answer came is done, and says so.
                 // A secondary click asks the same way, for the menu's Open in File Manager.
@@ -2941,16 +2995,41 @@ impl Regina {
                             .map_err(DataError::Unavailable);
                     }
                 }
+                // On mobile (or a text-only grid's `tap-link`), a tap on a path that was not yet confirmed
+                // in the frame asks the core right away and opens the in-app file browser once confirmed.
+                let mobile_browse = if m.starts_with("tap-link ")
+                    || (browse_in_app() && (m.starts_with("tap ") || m.starts_with("mouse release left ")))
+                {
+                    self.tap_mobile_path(&key, &m)
+                } else {
+                    None
+                };
                 terminal::message(&key, &m).map(|(mut v, open)| {
+                    if v.browse.is_empty() {
+                        if let Some(b) = mobile_browse {
+                            v.browse = b;
+                        }
+                    }
                     if let Some(o) = &open {
                         links_log::line(|| format!("{key}: {:?} opens {o:?}", m.split(' ').next().unwrap_or_default()));
                     }
                     // A file path the core confirmed opens in the file manager (docs/file-links.md); a local
                     // `file:line` with an `editor` in settings.json still opens there at its line. A phone has no file
                     // manager: a tap on one opens the app's own file browser (docs/file-manager.md).
-                    let open = match open.as_deref().and_then(|o| terminal::path_info(&key, o).map(|i| (o.to_string(), i))) {
-                        Some((o, _)) if browse_in_app() => {
-                            v.browse = terminal::browse_target(&key, &o).unwrap_or_default();
+                    // An OSC 8 `file://host/path` link on a remote host is also matched against paths the core confirmed
+                    // on this screen, so it opens via sftp:// (desktop) or the file browser (mobile) instead of failing.
+                    let confirmed = open.as_deref().and_then(|o| {
+                        if let Some(i) = terminal::path_info(&key, o) {
+                            return Some((o.to_string(), i));
+                        }
+                        let rest = o.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &o[7..])?;
+                        let slash = rest.find('/')?;
+                        let decoded = opener::percent_decode(&rest[slash..]);
+                        terminal::path_info(&key, &decoded).map(|i| (decoded, i))
+                    });
+                    let open = match confirmed {
+                        Some((_, info)) if browse_in_app() => {
+                            v.browse = terminal::browse_target_info(&info).unwrap_or_default();
                             None
                         }
                         Some((o, info)) => {
@@ -3697,5 +3776,85 @@ mod tests {
         assert_eq!(super::window_env(&agent, Some(Path::new("/nonexistent"))), Vec::<(&str, String)>::new());
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&bare).ok();
+    }
+
+    #[test]
+    fn a_mobile_tap_on_an_unconfirmed_path_asks_and_opens_the_file_browser_once_confirmed() {
+        let key = "demoair~3";
+        let mut r = Regina::default();
+        let mut store = Store::new(r.grants(), Vec::new());
+        r.core.load(None, None);
+        r.core.set_demo(true);
+        let t0 = 1_800_000_000_000.0;
+        r.core.tick(t0);
+        r.core.tick(t0 + 1_000.0);
+        r.core.attach(key, 60, 10).unwrap();
+        let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("size 60 10 10 20")]).unwrap();
+        let z = regina_terminal::field::SENTINEL;
+        for cmd in ["clear", "echo /home/dev/code/marketing/README.md ~/notes"] {
+            let _ = r.answer(&mut store, "terminalField", &[Value::str(key), Value::str(&format!("{z}{cmd}")), Value::Bool(false)]).unwrap();
+            let _ = r.answer(&mut store, "terminalKey", &[Value::str(key), Value::str("Enter"), Value::str("Enter"), Value::Bool(false), Value::Bool(false), Value::Bool(false), Value::Bool(false)]).unwrap();
+        }
+        // Row 1 holds `/home/dev/code/marketing/README.md ~/notes`.
+        // Tap before any background poll has confirmed it: asks the core at once.
+        let first = match r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("tap-link 5 1")]).unwrap() {
+            Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+            _ => panic!("expected Answer::Now"),
+        };
+        assert_eq!(first.browse, "", "still waiting for the core's async answer");
+        assert!(r.pending_open.is_some(), "pending_open armed for mobile browse");
+        // The core answers on the next ticks: `terminalFrame` picks up `pending_browse`.
+        let mut opened = String::new();
+        for step in 1..=8 {
+            let v = match r.answer(&mut store, "terminalFrame", &[Value::str(key), Value::Number(t0 + 1_000.0 + step as f64 * 100.0)]).unwrap() {
+                Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+                _ => panic!("expected Answer::Now"),
+            };
+            if !v.browse.is_empty() {
+                opened = v.browse;
+                break;
+            }
+        }
+        assert_eq!(opened, "/home/dev/code/marketing/README.md");
+        // A double-tap (`select `) cancels a pending mobile tap-to-browse.
+        let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("tap-link 38 1")]).unwrap();
+        assert!(r.pending_open.is_some());
+        let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("select 38 1 word")]).unwrap();
+        assert!(r.pending_open.is_none(), "double-tap selection cancels pending browse");
+        terminal::detach(key);
+    }
+
+    #[test]
+    fn remote_folder_and_osc8_file_links_open_over_sftp() {
+        // SAFETY: only sets REGINA_NO_OPEN for this test process.
+        unsafe { std::env::set_var("REGINA_NO_OPEN", "1") };
+        let key = "demoair~1";
+        let mut r = Regina::default();
+        let mut store = Store::new(r.grants(), Vec::new());
+        r.core.load(None, None);
+        r.core.set_demo(true);
+        let t0 = 1_800_000_000_000.0;
+        r.core.tick(t0);
+        r.core.tick(t0 + 1_000.0);
+        terminal::mirror(key, 60, 10).unwrap();
+        terminal::ingest(key, regina_terminal::StreamEvent::Data(b"dir ~/notes\r\n".to_vec()));
+        let answer = regina_app::file_links::Answer {
+            user: "dev".into(),
+            host: "air".into(),
+            entries: vec![("~/notes".into(), Some(("/home/dev/notes".into(), true)))],
+            checked: true,
+        };
+        terminal::paths_answer(key, &["~/notes".into()], Ok(answer), t0 + 1_000.0);
+        // Remote folder without a trailing slash in `abs` still opens with a trailing `/` over sftp.
+        let notice = r.open_file_link(key, &regina_terminal::paths::PathInfo { abs: "/home/dev/notes".into(), dir: true });
+        assert_eq!(notice, "Opening sftp://dev@air.local/home/dev/notes/ in the file manager");
+        // An OSC 8 `file://air/home/dev/notes` link confirmed on this screen opens over sftp rather than being refused.
+        let v = match r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("open file%3A%2F%2Fair%2Fhome%2Fdev%2Fnotes")]).unwrap() {
+            Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+            _ => panic!("expected Answer::Now"),
+        };
+        assert_eq!(v.notice, "Opening sftp://dev@air.local/home/dev/notes/ in the file manager");
+        assert_eq!(v.open, "");
+        terminal::detach(key);
     }
 }

@@ -153,6 +153,8 @@ struct Entry {
     reported: bool,
     /// Text a program put on the clipboard (OSC 52) that the data crate could not copy itself: the next view carries it.
     pending_copy: Option<String>,
+    /// A confirmed file path waiting to open in the app's file browser after an asynchronous core answer: the next view carries it.
+    pending_browse: Option<String>,
     /// Attached before it was opened ([`attach_warm`]), and not opened since.
     warm: bool,
     /// A warm session tells the core it is not focused once its attachment is up (its first stream
@@ -384,7 +386,7 @@ pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> 
     session.set_background(true);
     apply_trace(&mut session, &r.behaviour.trace);
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     Ok(())
 }
 
@@ -435,7 +437,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     Ok(())
 }
 
@@ -657,7 +659,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
@@ -681,6 +683,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     }
     let fs = s.find_state();
     let copy_pending = std::mem::take(&mut entry.pending_copy).unwrap_or_default();
+    let browse_pending = std::mem::take(&mut entry.pending_browse).unwrap_or_default();
     let frame = s.frame();
     entry.size = (frame.cols, frame.rows);
     let view = View {
@@ -712,7 +715,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         ctx_link: s.context_link().to_string(),
         notice: notice(),
         mouse: frame.mode(modes::MOUSE),
-        browse: String::new(),
+        browse: browse_pending,
     };
     if let Some(t0) = started {
         let shown = frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
@@ -735,7 +738,7 @@ pub fn waiting(key: &str) -> Result<(), String> {
     perf::mark("data.waiting", || key.to_string());
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     Ok(())
 }
 
@@ -1157,8 +1160,11 @@ pub fn file_link() -> regina_app::file_links::LinkSettings {
 }
 
 /// The view's clock (`now`, ms) as an instant, so the paths' timing follows the clock the view
-/// runs on (a test's own clock too).
+/// runs on (a test's own clock too). A zero clock (before the first tick) never pins `BASE`.
 fn view_instant(now_ms: f64) -> Instant {
+    if now_ms <= 0.0 {
+        return Instant::now();
+    }
     static BASE: std::sync::OnceLock<(Instant, f64)> = std::sync::OnceLock::new();
     let (at, ms) = *BASE.get_or_init(|| (Instant::now(), now_ms));
     at + std::time::Duration::from_millis((now_ms - ms).max(0.0) as u64)
@@ -1220,15 +1226,29 @@ pub fn paths_answer(key: &str, asked: &[String], result: Result<regina_app::file
     }
 }
 
+/// Formats a confirmed [`PathInfo`] for the app's file browser: its absolute path, with a `/` at the
+/// end for a folder; `None` if it is not sendable.
+pub fn browse_target_info(info: &regina_terminal::paths::PathInfo) -> Option<String> {
+    if !regina_app::file_browser::sendable(&info.abs) {
+        return None;
+    }
+    Some(if info.dir { format!("{}/", info.abs.trim_end_matches('/')) } else { info.abs.clone() })
+}
+
+/// Queues a confirmed file path to open in the app's file browser on the next frame of `key`
+/// (used when a mobile tap asks the core for an unconfirmed path and the answer arrives asynchronously).
+pub fn set_pending_browse(key: &str, target: String) {
+    if let Some(e) = registry().sessions.get_mut(key) {
+        e.pending_browse = Some(target);
+    }
+}
+
 /// Where the file browser opens for a link of `key` (docs/file-manager.md): a confirmed path's absolute path, with a
 /// `/` at the end for a folder. `None` for anything else (a URL, a path not confirmed, one too long to send): text a
 /// program printed reaches the browser only once the terminal's core said it exists.
 pub fn browse_target(key: &str, uri: &str) -> Option<String> {
     let info = path_info(key, uri)?;
-    if !regina_app::file_browser::sendable(&info.abs) {
-        return None;
-    }
-    Some(if info.dir { format!("{}/", info.abs.trim_end_matches('/')) } else { info.abs })
+    browse_target_info(&info)
 }
 
 /// The file path read under a viewport cell of `key` and what its core said of it.
