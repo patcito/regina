@@ -392,15 +392,13 @@ mod tests {
 
     #[test]
     fn a_real_folder_lists_kinds_links_and_odd_names() {
-        #[allow(unused_mut, unused_variables)]
-        let mut bad_name = false;
         let root = std::env::temp_dir().join(format!("rgn-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("a.txt"), b"hello").unwrap();
         std::fs::write(root.join("new\nline"), b"").unwrap();
         #[cfg(unix)]
-        {
+        let bad_name = {
             use std::os::unix::fs::PermissionsExt;
             std::fs::write(root.join("run.sh"), b"#!/bin/sh\n").unwrap();
             std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -411,8 +409,8 @@ mod tests {
             // name only exists where the file system takes any bytes (Linux).
             let odd = std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"");
             assert!(odd.is_ok() || cfg!(target_os = "macos"), "{odd:?}");
-            bad_name = odd.is_ok();
-        }
+            odd.is_ok()
+        };
         let (all, truncated) = read_folder(&root, MAX_SCAN).unwrap();
         assert!(!truncated);
         let get = |n: &str| all.iter().find(|e| e.name == n).unwrap_or_else(|| panic!("{n} in {all:?}"));
