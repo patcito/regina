@@ -57,6 +57,7 @@ mod desk;
 mod tray;
 mod setup;
 mod opener;
+mod files;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
@@ -147,6 +148,10 @@ pub struct Regina {
     dl_ready: Vec<(String, Vec<u8>)>,
     /// The file being written for the share sheet (a piece at a time).
     dl_out: Option<DlOut>,
+    /// Names of downloads the file browser's Open asked for (docs/file-manager.md): handed to the system's opener.
+    dl_open: Vec<String>,
+    /// The last file written under `app:/cache/dl` (removed when the next one is written).
+    dl_last: Option<String>,
     /// The last pairing asked for and its answer (see [`RecentPair`]).
     recent_pair: Option<RecentPair>,
 }
@@ -195,6 +200,10 @@ struct DlOut {
     made: bool,
     /// The first piece (or an empty file) is written, so the next ones are appended.
     started: bool,
+    /// The file written before it, removed first: the cache holds one download at a time.
+    stale: Option<String>,
+    /// The file browser's Open asked for it: the system opens it rather than the share sheet.
+    open: bool,
 }
 
 /// Bytes written to a file for the share sheet in one storage request (a JSON array of numbers).
@@ -262,7 +271,7 @@ impl Default for Regina {
         let screen = native.clone();
         terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, recent_pair: None }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_last: None, recent_pair: None }
     }
 }
 
@@ -1162,6 +1171,8 @@ fn placeholder(source: &str) -> Option<Value> {
         }
         .to_value(),
         "paneLayout" => empty_pane_layout().to_value(),
+        "fileList" => files::empty_list("", ""),
+        "fileView" => files::empty_view(),
         "paneFrames" | "gotoList" => Value::list(vec![]),
         "worktreeView" => empty_worktree().to_value(),
         _ => return None,
@@ -1357,6 +1368,24 @@ impl Regina {
                 }
             }
             // The dialog opened or closed: the host's status is asked again. (host, demoMode).
+            // The file browser (docs/file-manager.md): a folder of the machine a terminal runs on, (key, dir, pages,
+            // generation, now, demoMode); a file of it for the viewer, (key, path, want, generation, now, demoMode).
+            "fileList" => {
+                core.set_demo(flag(args, 5));
+                core.tick(number(args, 4));
+                files::list(core, &text(args, 0), &text(args, 1), number(args, 2), number(args, 3), number(args, 4))
+            }
+            "fileView" => {
+                core.set_demo(flag(args, 5));
+                core.tick(number(args, 4));
+                files::view(core, &text(args, 0), &text(args, 1), number(args, 2), number(args, 3))
+            }
+            // Share, Open, Copy Path, or the browser closed: (op, key, path, demoMode).
+            "filesDo" => {
+                core.set_demo(flag(args, 3));
+                let (op, key, path) = (text(args, 0), text(args, 1), text(args, 2));
+                return Ok(Answer::Now(self.files_do(&op, &key, &path)));
+            }
             "telegramRefresh" => {
                 core.set_demo(flag(args, 1));
                 core.telegram_refresh(&text(args, 0));
@@ -2008,8 +2037,16 @@ fn term_frame(v: terminal::View, open: Option<String>) -> Value {
         ctx_link: v.ctx_link,
         notice: v.notice,
         mouse: v.mouse,
+        browse: v.browse,
     }
     .to_value()
+}
+
+/// A tap on a confirmed file path opens the app's own file browser rather than the system's file manager: a phone has
+/// none that reaches another machine (docs/file-manager.md). The desktop keeps Ctrl+click to its file manager, and
+/// reaches the browser through the terminal menu's Browse Files.
+fn browse_in_app() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
 }
 
 /// Whether `link` starts with a URL scheme (`https:`, `cursor:`, `mailto:`).
@@ -2553,11 +2590,21 @@ impl Regina {
     }
 
     /// Polled while a terminal is open: nothing, or (once) a downloaded file written for the share sheet as
-    /// `[path, name, stamp]`. The file is made in `DL_PIECE` pieces (storage takes the bytes as a JSON array).
+    /// `[path, name, stamp, "share" | "open"]` ("open": the file browser's Open, for the system's opener). The file is
+    /// made in `DL_PIECE` pieces (storage takes the bytes as a JSON array), after the one written before it is removed.
     fn download_ready(&mut self) -> Result<Answer, DataError> {
         if self.dl_out.is_none() {
             let Some((name, bytes)) = self.dl_ready.pop() else { return Ok(Answer::Now(Value::list(vec![]))) };
-            self.dl_out = Some(DlOut { name, bytes, sent: 0, made: false, started: false });
+            let open = match self.dl_open.iter().position(|n| *n == name) {
+                Some(i) => {
+                    self.dl_open.remove(i);
+                    true
+                }
+                None => false,
+            };
+            let path = format!("{DL_DIR}/{name}");
+            let stale = self.dl_last.replace(path.clone()).filter(|p| *p != path);
+            self.dl_out = Some(DlOut { name, bytes, sent: 0, made: false, started: false, stale, open });
         }
         self.download_next()
     }
@@ -2567,6 +2614,10 @@ impl Regina {
         if !out.made {
             out.made = true;
             return Ok(Answer::Later(storage::request("fs.mkdir", json!({"path": DL_DIR}))));
+        }
+        // The previous download is let go (its share sheet or viewer is done with it); a refusal is not looked at.
+        if let Some(stale) = out.stale.take() {
+            return Ok(Answer::Later(storage::request("fs.rm", json!({"path": stale}))));
         }
         // An empty file is still written once.
         if !out.started || out.sent < out.bytes.len() {
@@ -2580,7 +2631,8 @@ impl Regina {
         }
         let out = self.dl_out.take().expect("a file");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        Ok(Answer::Now(Value::list(vec![Value::str(&format!("{DL_DIR}/{}", out.name)), Value::str(&out.name), Value::str(&stamp.to_string())])))
+        let mode = if out.open { "open" } else { "share" };
+        Ok(Answer::Now(Value::list(vec![Value::str(&format!("{DL_DIR}/{}", out.name)), Value::str(&out.name), Value::str(&stamp.to_string()), Value::str(mode)])))
     }
 
     /// A request of the file being written was answered.
@@ -2644,14 +2696,58 @@ impl Regina {
         self.upload_next()
     }
 
-    /// Puts and downloads that finished: their paths pasted, what happened said.
-    /// File paths as links (docs/file-links.md), on a desktop's tick and never on a key: the answers
-    /// that came back go to their sessions, and the paths of `key`'s screen, once it has been still a
-    /// moment, are asked of its core. A phone has no file manager to open them in.
-    fn poll_file_links(&mut self, key: &str, now: f64) {
-        if cfg!(any(target_os = "android", target_os = "ios")) {
-            return;
+    /// The file browser's Share, Open and Copy Path for `path` of `key`'s machine, and its close (docs/file-manager.md).
+    /// Share hands the whole file to the share sheet (a phone) or saves it into Downloads (a desktop). Open hands it to the
+    /// system's opener (a phone) or shows it in the file manager (a desktop), never a program, an installer or a page. A
+    /// path that is not one the core gave is refused before anything is sent.
+    fn files_do(&mut self, op: &str, key: &str, path: &str) -> Value {
+        use regina_app::file_browser as fb;
+        if op == "forget" {
+            self.core.files_forget();
+            return ok("");
         }
+        if !fb::sendable(path) {
+            return refused("This is not a path Regina can open.");
+        }
+        let name = regina_app::transfer::name(path).to_string();
+        match op {
+            // The data crate copies where Exact has no clipboard (Linux); elsewhere the view copies the path it is given.
+            "copy" => reply(true, "", "copy", if clipboard::copy(path) { String::new() } else { path.to_string() }),
+            "share" if browse_in_app() => match self.core.download_to_memory(key, path) {
+                Ok(()) => ok(format!("Getting {name}...")),
+                Err(why) => refused(why),
+            },
+            "share" => match self.core.download_file(key, path, false) {
+                Ok(()) => ok(format!("Downloading {name}...")),
+                Err(why) => refused(why),
+            },
+            "open" => {
+                let exec = self.core.files_entry(key, path).is_some_and(|e| e.exec);
+                if let Some(why) = fb::open_refusal(&name, exec) {
+                    return refused(why);
+                }
+                if browse_in_app() {
+                    match self.core.download_to_memory(key, path) {
+                        Ok(()) => {
+                            self.dl_open.push(regina_app::transfer::local_name(path));
+                            ok(format!("Opening {name}..."))
+                        }
+                        Err(why) => refused(why),
+                    }
+                } else {
+                    ok(self.open_file_link(key, &regina_terminal::paths::PathInfo { abs: path.to_string(), dir: false }))
+                }
+            }
+            other => refused(format!("no file action {other}")),
+        }
+    }
+
+    /// Puts and downloads that finished: their paths pasted, what happened said.
+    /// File paths as links (docs/file-links.md), on the view's tick and never on a key: the answers
+    /// that came back go to their sessions, and the paths of `key`'s screen, once it has been still a
+    /// moment, are asked of its core. A desktop opens them in its file manager, a phone in the app's
+    /// own file browser (docs/file-manager.md).
+    fn poll_file_links(&mut self, key: &str, now: f64) {
         for a in self.core.take_path_answers() {
             terminal::paths_answer(&a.key, &a.asked, a.result, now);
         }
@@ -2761,8 +2857,13 @@ impl Regina {
                 }
                 terminal::message(&key, &m).map(|(mut v, open)| {
                     // A file path the core confirmed opens in the file manager (docs/file-links.md); a local
-                    // `file:line` with an `editor` in settings.json still opens there at its line.
+                    // `file:line` with an `editor` in settings.json still opens there at its line. A phone has no file
+                    // manager: a tap on one opens the app's own file browser (docs/file-manager.md).
                     let open = match open.as_deref().and_then(|o| terminal::path_info(&key, o).map(|i| (o.to_string(), i))) {
+                        Some((o, _)) if browse_in_app() => {
+                            v.browse = terminal::browse_target(&key, &o).unwrap_or_default();
+                            None
+                        }
                         Some((o, info)) => {
                             let local = self.core.file_link_machine(&key).is_some_and(|m| m.local);
                             if !(local && open_in_editor(&cwd, &o)) {
@@ -2794,6 +2895,7 @@ fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
         "machines" | "worktreeView" | "previousState" | "agentThemeRows" | "telegramLink" | "telegramGeneral" => Some(number(args, 1)),
         "telegramLive" => Some(number(args, 0)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
+        "fileList" | "fileView" => Some(number(args, 4)),
         _ => None,
     }
 }
@@ -3091,21 +3193,28 @@ mod tests {
         // The folder, then three pieces.
         assert_eq!(asked, 4);
         let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
-        assert_eq!(l.len(), 3);
+        assert_eq!(l.len(), 4);
         assert_eq!(l[0].as_str(), Some("app:/cache/dl/big.bin"));
         assert_eq!(l[1].as_str(), Some("big.bin"));
-        // An empty file is written once.
+        assert_eq!(l[3].as_str(), Some("share"));
+        // An empty file is written once, after the previous download is removed; the file browser's Open names it to open.
         r.dl_ready.push(("empty.txt".into(), vec![]));
-        let mut asked = 0;
+        r.dl_open.push("empty.txt".into());
+        let mut asked = Vec::new();
         let mut answer = r.download_ready().unwrap();
-        while let Answer::Later(_) = answer {
-            asked += 1;
+        while let Answer::Later(req) = answer {
+            asked.push(String::from_utf8_lossy(req.storage.as_deref().unwrap_or_default()).into_owned());
             answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
         }
-        assert_eq!(asked, 2);
+        assert_eq!(asked.len(), 3);
+        assert!(asked[1].contains("fs.rm") && asked[1].contains("big.bin"), "{asked:?}");
+        let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
+        assert_eq!(l[3].as_str(), Some("open"));
+        assert!(r.dl_open.is_empty());
         // A refused write ends the file with a notice, and nothing is shared.
         r.dl_ready.push(("nope.bin".into(), vec![1, 2, 3]));
         let _ = r.download_ready().unwrap();
+        let _ = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
         let _ = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
         let refused = Outcome::Storage(br#"{"version":1,"error":"disk full"}"#.to_vec());
         let end = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], refused).unwrap();

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Phone: file paths in a terminal open a file browser.** A path a program prints is now a link on the phone too, once the core of the terminal's machine confirms it exists there (as on the desktop since 0.1.48). Tap it to open Regina's own file browser over that machine's files: a folder opens listed, a file opens in a viewer. The browser has a path bar (tap a part to go there), folders first, each entry's size and last change, pull to refresh, large folders loaded 200 entries at a time as you scroll, and Back that goes up a folder then closes. Long press an entry for **Copy Path**, **Open** and **Share**. Text, code, logs and Markdown show as text (the first 256 KB, more on request, up to 8 MB), pictures are drawn, and anything else (a PDF, an archive) can be shared or opened in another app; Regina never opens programs, installers or web pages, and never runs anything. A double tap still selects, a long press still selects, and a tap off a link still brings up the keyboard. **Browse Files** in the terminal's menu opens the browser on the desktop too. Update the core where the terminal runs: it answers the new `file.list` call (folders of at most 20 000 entries, 500 a page, as the core's own user, a hung mount answered in 1.5 s, not for a read-only key). See docs/file-manager.md.
+
 ## [0.1.48] - 2026-12-08
 
 ### Added

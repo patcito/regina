@@ -53,6 +53,7 @@
 
 - **File paths open in the file manager ([docs/file-links.md](docs/file-links.md))**:
   - On the desktop, a path a program prints is a link when the core of the terminal's machine confirms it exists there (`terminal.paths`, feature `terminal_paths`). Ctrl+click (Cmd+click) opens its folder, a file shown selected; a remote terminal opens `sftp://user@host/path` (Settings > Terminal > File Manager Link).
+  - On the phone, a tap on such a path opens Regina's own file browser over that machine's files ([docs/file-manager.md](docs/file-manager.md), `file.list`, feature `file_list`): folders paged and sorted, text and pictures in a viewer, Share and Open for the rest.
 
 ## Repository Layout
 

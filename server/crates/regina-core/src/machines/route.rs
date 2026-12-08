@@ -5,7 +5,7 @@ use serde_json::Value;
 
 /// Methods routed by their `on` param (removed before forwarding).
 pub const ON_METHODS: &[&str] = &[
-    "terminal.run", "machine.exec", "file.read", "file.write", "file.edit", "file.read_bytes", "file.write_bytes",
+    "terminal.run", "machine.exec", "file.read", "file.write", "file.edit", "file.read_bytes", "file.write_bytes", "file.list",
     "doc.get", "doc.set", "server.whoami", "project.icon", "agent.theme",
     "telegram.status", "telegram.general.set",
 ];

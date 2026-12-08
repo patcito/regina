@@ -161,6 +161,8 @@ pub struct MockBackend {
     telegram: BTreeMap<String, crate::telegram::Status>,
     /// Each `terminal.paths` call: (host, params).
     pub paths_calls: Vec<(String, String)>,
+    /// Each `file.list` and absolute `file.read_bytes` call of the file browser: (method, params).
+    pub files_calls: Vec<(String, String)>,
 }
 
 impl Default for MockBackend {
@@ -199,21 +201,198 @@ fn demo_resolve(path: &str, cwd: &str) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
+/// The demo machine's folders under its home (docs/file-manager.md walks them).
+const DEMO_DIRS: &[&str] = &[
+    "", "/code", "/code/marketing", "/code/marketing/src", "/code/storefront", "/code/storefront/src", "/code/storefront/src/checkout", "/code/design-system", "/notes",
+    "/infra", "/shots", "/logs", "/logs/old", "/private", "/mnt", "/mnt/dead",
+];
+/// Its files, besides the logs: (path, executable).
+const DEMO_FILES: &[(&str, bool)] = &[
+    ("/code/marketing/README.md", false),
+    ("/code/marketing/src/index.html", false),
+    ("/code/marketing/deploy.sh", true),
+    ("/code/marketing/brochure.pdf", false),
+    ("/code/storefront/src/checkout/Sheet.tsx", false),
+    ("/code/storefront/package.json", false),
+    ("/notes/todo.md", false),
+    ("/shots/a b.png", false),
+    ("/logs/build.log", false),
+];
+/// `/logs` holds this many dated logs besides build.log and old/ (a folder of several pages).
+const DEMO_LOGS: usize = 448;
+/// When the demo files last changed (the demo clock's day, 2027-01-15 10:00 UTC, less a while).
+const DEMO_MTIME: u64 = 1_800_007_200_000 - 3 * 3_600_000;
+/// build.log: more than the file browser's viewer shows, in lines of 40 bytes.
+const DEMO_BUILD_LOG: u64 = 9_000_000;
+
+/// The demo's dated log `i` (1-based): `day-001.log`...
+fn demo_log(i: usize) -> String {
+    format!("/logs/day-{i:03}.log")
+}
+
 /// What a demo machine has at `abs`: `dir`, `file`, or nothing.
 fn demo_kind(abs: &str) -> Option<&'static str> {
-    const DIRS: &[&str] = &["", "/code", "/code/marketing", "/code/marketing/src", "/code/storefront", "/code/storefront/src", "/code/storefront/src/checkout", "/code/design-system", "/notes", "/infra", "/shots"];
-    const FILES: &[&str] = &["/code/marketing/README.md", "/code/marketing/src/index.html", "/code/storefront/src/checkout/Sheet.tsx", "/code/storefront/package.json", "/notes/todo.md", "/shots/a b.png"];
     let rest = abs.strip_prefix(HOME)?.trim_end_matches('/');
     if !rest.is_empty() && !rest.starts_with('/') {
         return None;
     }
-    if DIRS.contains(&rest) {
+    let log = rest.strip_prefix("/logs/day-").and_then(|n| n.strip_suffix(".log")).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (1..=DEMO_LOGS).contains(&n) && rest == demo_log(n));
+    if DEMO_DIRS.contains(&rest) {
         Some("dir")
-    } else if FILES.contains(&rest) {
+    } else if log || DEMO_FILES.iter().any(|(f, _)| *f == rest) {
         Some("file")
     } else {
         None
     }
+}
+
+/// A small picture for the demo's `a b.png`: a PNG of a sunset gradient (stored, uncompressed deflate).
+fn demo_png() -> Vec<u8> {
+    const W: usize = 96;
+    const H: usize = 64;
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for b in bytes {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    let mut raw = Vec::with_capacity(H * (W * 3 + 1));
+    for y in 0..H {
+        raw.push(0);
+        for x in 0..W {
+            let sun = ((x as i32 - 64).pow(2) + (y as i32 - 40).pow(2)) < 120;
+            let (r, g, b) = if sun { (255, 230, 120) } else if y > 44 { (30, 40 + (y as u8), 90) } else { (250 - (y as u8) * 2, 120 + (x as u8) / 2, 90 + (y as u8) * 2) };
+            raw.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    for (i, chunk) in raw.chunks(65_535).enumerate() {
+        let last = (i + 1) * 65_535 >= raw.len();
+        z.push(u8::from(last));
+        z.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        z.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for x in &raw {
+        a = (a + u32::from(*x)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(W as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(H as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    png
+}
+
+/// The bytes of a demo file from `offset` (at most `limit`) and its size; `Err` as the core says it.
+fn demo_read(abs: &str, offset: u64, limit: u64) -> Result<(Vec<u8>, u64), String> {
+    let rest = abs.strip_prefix(HOME).unwrap_or(abs);
+    if rest.starts_with("/private/") {
+        return Err(format!("cannot read {abs}: Permission denied (os error 13)"));
+    }
+    if demo_kind(abs) != Some("file") {
+        return Err(format!("cannot read {abs}: No such file or directory (os error 2)"));
+    }
+    let whole = |b: Vec<u8>| {
+        let size = b.len() as u64;
+        let from = offset.min(size) as usize;
+        let to = (offset + limit).min(size) as usize;
+        (b[from..to].to_vec(), size)
+    };
+    Ok(match rest {
+        "/logs/build.log" => {
+            let end = (offset + limit).min(DEMO_BUILD_LOG);
+            let bytes = (offset..end)
+                .map(|i| {
+                    let line = format!("2027-01-15 07:00:{:02} build {:06} passed\n", (i / 40) % 60, i / 40);
+                    line.as_bytes()[(i % 40) as usize]
+                })
+                .collect();
+            (bytes, DEMO_BUILD_LOG)
+        }
+        "/shots/a b.png" => whole(demo_png()),
+        "/code/marketing/README.md" => whole(b"# Marketing site\n\nThe landing pages and the brochure.\n\n- `src/index.html`: the home page\n- `deploy.sh`: publishes the site\n\nRun `./deploy.sh staging` to try a change.\n".to_vec()),
+        "/code/marketing/src/index.html" => whole(b"<!doctype html>\n<html><head><title>Hello</title><script>alert('never run')</script></head>\n<body><h1>Hello</h1></body></html>\n".to_vec()),
+        "/code/marketing/deploy.sh" => whole(b"#!/bin/sh\nset -e\nrsync -a dist/ \"$1\":/srv/www/\n".to_vec()),
+        "/code/marketing/brochure.pdf" => whole(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n".to_vec()),
+        "/notes/todo.md" => whole(b"# Todo\n\n- [x] ship the file browser\n- [ ] answer the review\n".to_vec()),
+        "/code/storefront/package.json" => whole(b"{\n  \"name\": \"storefront\",\n  \"private\": true\n}\n".to_vec()),
+        "/code/storefront/src/checkout/Sheet.tsx" => whole(b"export function Sheet() {\n  return <div className=\"sheet\" />;\n}\n".to_vec()),
+        _ => whole(format!("2027-01-15 {rest}: nothing happened\n").into_bytes()),
+    })
+}
+
+/// A demo folder's entries as `file.list` gives them (sorted, unpaged); `Err` as the core says it.
+fn demo_list(abs: &str) -> Result<Vec<serde_json::Value>, String> {
+    // Above the home: the root holds `home`, which holds `dev`.
+    let above = |name: &str| serde_json::json!({"name": name, "kind": "dir", "target": "", "size": 0, "mtime_ms": DEMO_MTIME, "mode": "rwxr-xr-x", "exec": false, "lossy": false});
+    match abs.trim_end_matches('/') {
+        "" => return Ok(vec![above("home")]),
+        "/home" => return Ok(vec![above("dev")]),
+        _ => {}
+    }
+    let rest = abs.strip_prefix(HOME).map(|r| r.trim_end_matches('/'));
+    match rest {
+        Some("/private") => return Err(format!("{abs} cannot be read by this core's user")),
+        Some("/mnt/dead") => return Err("the folder did not answer in time (a slow or hung mount); ask again later".into()),
+        _ => {}
+    }
+    if demo_kind(abs) != Some("dir") {
+        return Err(if demo_kind(abs).is_some() { format!("{abs} is not a folder") } else { format!("{abs} does not exist") });
+    }
+    let rest = rest.unwrap_or_default();
+    let child = |p: &str| p.strip_prefix(rest).and_then(|c| c.strip_prefix('/')).filter(|c| !c.is_empty() && !c.contains('/')).map(str::to_string);
+    let mut out: Vec<(bool, String, u64, bool)> = DEMO_DIRS.iter().filter_map(|d| child(d).map(|n| (true, n, 0, false))).collect();
+    let logs = (1..=DEMO_LOGS).map(demo_log);
+    for (f, exec) in DEMO_FILES.iter().map(|(f, e)| (f.to_string(), *e)).chain(logs.map(|l| (l, false))) {
+        if let Some(n) = child(&f) {
+            let size = demo_read(&format!("{HOME}{f}"), 0, 0).map(|(_, s)| s).unwrap_or(0);
+            out.push((false, n, size, exec));
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())).then_with(|| a.1.cmp(&b.1)));
+    Ok(out
+        .into_iter()
+        .enumerate()
+        .map(|(i, (dir, name, size, exec))| {
+            serde_json::json!({
+                "name": name, "kind": if dir { "dir" } else { "file" }, "target": "", "size": size,
+                "mtime_ms": if name == "old" { DEMO_MTIME - 40 * 86_400_000 } else { DEMO_MTIME - i as u64 * 60_000 },
+                "mode": if dir || exec { "rwxr-xr-x" } else { "rw-r--r--" }, "exec": exec, "lossy": false,
+            })
+        })
+        .collect())
+}
+
+/// One page of [`demo_list`] after `cursor` (`d/<name>` or `f/<name>`), as `file.list` answers.
+fn demo_page(abs: &str, cursor: Option<&str>, limit: usize) -> Result<serde_json::Value, String> {
+    let all = demo_list(abs)?;
+    let key = |e: &serde_json::Value| format!("{}/{}", if e["kind"] == "dir" { "d" } else { "f" }, e["name"].as_str().unwrap_or_default());
+    let start = match cursor {
+        Some(c) => all.iter().position(|e| key(e) == c).map_or(all.len(), |i| i + 1),
+        None => 0,
+    };
+    let page: Vec<serde_json::Value> = all.iter().skip(start).take(limit.clamp(1, 500)).cloned().collect();
+    let next = (start + page.len() < all.len()).then(|| page.last().map(key)).flatten();
+    let parent = (abs != "/").then(|| crate::file_browser::parent(abs));
+    Ok(serde_json::json!({"path": abs.trim_end_matches('/'), "parent": parent, "entries": page, "next": next, "total": all.len(), "truncated": false}))
 }
 
 fn demo_icon(project: &str) -> String {
@@ -492,6 +671,7 @@ impl MockBackend {
             telegram_calls: Vec::new(),
             telegram: BTreeMap::new(),
             paths_calls: Vec::new(),
+            files_calls: Vec::new(),
         }
     }
 
@@ -910,9 +1090,9 @@ impl Backend for MockBackend {
         let h = self.hosts.get(host)?;
         h.state.is_connected().then(|| ServerInfo {
             version: "rgn 0.1.26".into(),
-            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE, crate::telegram::FEATURE, crate::file_links::FEATURE]
+            features: ["regina_echo", "pty_state", "input_ack", crate::project_icons::FEATURE, crate::agent_theme::FEATURE, crate::telegram::FEATURE, crate::file_links::FEATURE, crate::file_browser::FEATURE]
                 .into_iter()
-                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE && *f != crate::telegram::FEATURE && *f != crate::file_links::FEATURE))
+                .filter(|f| !self.old_core || (*f != crate::project_icons::FEATURE && *f != crate::agent_theme::FEATURE && *f != crate::telegram::FEATURE && *f != crate::file_links::FEATURE && *f != crate::file_browser::FEATURE))
                 .map(String::from)
                 .collect(),
             machine: h.config.name.clone(),
@@ -1272,6 +1452,21 @@ impl Backend for MockBackend {
                 if self.machines.len() < before { Ok("{}".to_string()) } else { Err("unknown machine".to_string()) }
             }
             // A file of the demo machine: `demo.bin` is 2.5 MiB of a counting pattern, `huge.bin` 30 MiB of zeros.
+            // The file browser's reads (docs/file-manager.md): an absolute path of the demo tree.
+            "file.read_bytes" if text("path").starts_with('/') => {
+                self.files_calls.push((method.to_string(), params.clone()));
+                let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(1 << 20).min(1 << 20);
+                demo_read(&text("path"), offset, limit).map(|(bytes, size)| {
+                    serde_json::json!({"data": crate::transfer::b64_encode(&bytes), "eof": offset + bytes.len() as u64 >= size, "size": size, "offset": offset, "bytes": bytes.len()}).to_string()
+                })
+            }
+            m if m == crate::file_browser::METHOD && self.old_core => Err(format!("unknown method {m}")),
+            m if m == crate::file_browser::METHOD => {
+                self.files_calls.push((method.to_string(), params.clone()));
+                let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                demo_page(&text("path"), p.get("cursor").and_then(|v| v.as_str()), limit).map(|v| v.to_string())
+            }
             "file.read_bytes" => {
                 let size: usize = match text("path").as_str() {
                     "demo.bin" => 5 << 19,

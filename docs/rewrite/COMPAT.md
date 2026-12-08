@@ -166,6 +166,7 @@ named key, D7). MUST.
 | `forward_persist` | `forward.add {persist}`, saved forwards made again at start, and the `persist`, `state`, `reason` fields of forwards (added after 0.1.43) |
 | `size_policy` | the viewer size policy (W7a): attach `size_policy`/`view`, frame VIEW (added after 0.1.43; apps never send VIEW without the feature) |
 | `terminal_paths` | `terminal.paths` (added after 0.1.47; apps never call it without the feature) |
+| `file_list` | `file.list` (added after 0.1.48; apps never call it without the feature) |
 
 - On a **direct QUIC** connection whose framed hello has no `core` and offers
   `ordered_key_datagrams` (without `stream_input_only`) the reply's `features`
@@ -217,13 +218,16 @@ gains the optional params `until` and `command`; without them it is unchanged.
 Added after 0.1.47, additive (feature `terminal_paths`, the same rules):
 `terminal.paths`, which says whether file paths a terminal printed exist on
 its machine, so the desktop app links only real ones (A5, `docs/file-links.md`).
+Added after 0.1.48, additive (feature `file_list`, the same rules):
+`file.list`, one page of a folder of the core's machine (or a machine's, with
+`on`), for the phone app's file browser (A5, `docs/file-manager.md`).
 
 Which methods the apps actually call (desktop and phone, one code base,
 `client: "regina-mobile"`): `hello`, `events.subscribe {}`, `doc.get`/`doc.set`
 (`regina-app`, also with `on`), `project.icon` (also with `on`, only when the
 core lists `project_icon`), `agent.theme` (only when the core lists `agent_theme`), `telegram.*` (only when the core
-lists `telegram_bridge`), `terminal.paths` (desktop only, only when the core lists
-`terminal_paths`), `terminal.attach`, `terminal.run`,
+lists `telegram_bridge`), `terminal.paths` (only when the core lists
+`terminal_paths`), `file.list` (also with `on`, only when the core lists `file_list`), `terminal.attach`, `terminal.run`,
 `terminal.kill`, `terminal.rename`, `terminal.send` (`force:true`),
 `terminal.put` (up to 8 MiB raw), `file.read_bytes` (`limit` 1 MiB),
 `machine.exec` (git queries, `$HOME`), `machine.list/add/rename/rm`, and from
@@ -411,6 +415,28 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   nothing; **file.copy** `{from{path,on,cwd}, to{...}}` ≤ 4 GB in pieces.
   Relative paths without `cwd` from another machine resolve against `$HOME`.
   MUST [T: a13, c10].
+- **file.list** `{path, cursor?, limit?, on?}` → `{path, parent, entries[{name,
+  kind: dir|file|symlink|other, target, size, mtime_ms, mode, exec, lossy}],
+  next, total, truncated}` (feature `file_list`). `path` is absolute, or `~` and
+  `~/…` against the core user's home, cleaned of `.` and `..` lexically; a
+  relative path is `invalid_params`. Each entry is `lstat` as the core's user;
+  a `symlink` carries the kind of what it points to in `target` (`""` when it
+  leads nowhere) and that file's size and time, never the link's text. `size`
+  is 0 for a folder, `mtime_ms` the last change, `mode` the permission bits as
+  `ls` writes them, `exec` a regular file with an execute bit, `lossy` a name
+  that is not UTF-8 (shown with replacement characters). No file is opened and
+  no sub-folder entered. Folders first (a link to one counts as one), then the
+  name case-folded, then byte-wise. A page is at most 500 entries (`limit`,
+  default 200, larger taken as 500, 0 `invalid_params`) and continues after the
+  entry the previous page's `next` names (`d/<name>` or `f/<name>`, `null`
+  after the last), so entries added or removed meanwhile never shift a page.
+  At most 20 000 entries are read from one folder (`truncated` past that,
+  `total` the number read). A missing folder is `not_found`, a file
+  `invalid_params`, one the core's user cannot read `denied`. 1 to 4096 bytes
+  without NUL, else `invalid_params`; at most 2 calls at once and 20 a second
+  per core, else `unavailable`; a folder that does not answer within 1.5 s is
+  `unavailable` (a hung mount never holds the call; a read still stuck keeps
+  its slot). Not callable with a read-only key. SHOULD [T: a23, d8].
 - **doc.get / doc.set**: see W/E docs section (E3). MUST [T: a7].
 - **project.icon** `{cwd, on?}` → `{root, icon}` (feature `project_icon`).
   `cwd` is absolute or `~/...`. `root` is the project's folder: the nearest

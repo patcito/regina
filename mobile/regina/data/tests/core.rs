@@ -663,7 +663,7 @@ fn a_tab_split_twice_takes_typing_in_each_pane_and_comes_back_after_a_restart() 
 /// The `TermFrame` record's fields, in terminal.contract's order (a field added there moves the ones after it).
 const TERM_FRAME: &[&str] = &[
     "frame", "title", "selection", "ended", "ctrl", "alt", "shift", "shiftLock", "predicting", "preview", "generation", "open", "reset", "restock",
-    "copy", "findOpen", "findText", "findCase", "findRegex", "findTotal", "findIndex", "findError", "notice", "ctxLink", "mouse",
+    "copy", "findOpen", "findText", "findCase", "findRegex", "findTotal", "findIndex", "findError", "notice", "ctxLink", "mouse", "browse",
 ];
 
 /// Where a `TermFrame` field is in the record.

@@ -162,6 +162,8 @@ struct Entry {
     /// This session's number in the stream's queue ([`sync::open`]): output queued for a session this
     /// one replaced is never applied to it.
     epoch: u64,
+    /// The last input [`path_queries`] saw, and the view's time at the first tick that saw it.
+    typed: Option<(Instant, f64)>,
 }
 
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
@@ -382,7 +384,7 @@ pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> 
     session.set_background(true);
     apply_trace(&mut session, &r.behaviour.trace);
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     Ok(())
 }
 
@@ -433,7 +435,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     Ok(())
 }
 
@@ -638,6 +640,9 @@ pub struct View {
     pub notice: String,
     /// The program asked for the mouse (a secondary click is its own, unless Shift is held).
     pub mouse: bool,
+    /// A confirmed file path to open in the app's own file browser (docs/file-manager.md): its absolute path,
+    /// with a `/` at the end for a folder; "" when none.
+    pub browse: String,
 }
 
 fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -> T) -> Result<(T, View), String> {
@@ -652,7 +657,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
@@ -707,6 +712,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         ctx_link: s.context_link().to_string(),
         notice: notice(),
         mouse: frame.mode(modes::MOUSE),
+        browse: String::new(),
     };
     if let Some(t0) = started {
         let shown = frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
@@ -729,7 +735,7 @@ pub fn waiting(key: &str) -> Result<(), String> {
     perf::mark("data.waiting", || key.to_string());
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key) });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
     Ok(())
 }
 
@@ -839,6 +845,13 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
                 (v, None)
             });
         }
+        // Browse Files of the context menu: the confirmed path under the last secondary click, in the app's file browser.
+        "browse-context" => {
+            return with(key, |s, _| s.context_link().to_string()).map(|(link, mut v)| {
+                v.browse = browse_target(key, &link).unwrap_or_default();
+                (v, None)
+            });
+        }
         "find-open" => return with(key, |s, now| s.find_open(now)).map(|(_, v)| (v, None)),
         "find-close" => return with(key, |s, _| s.find_close()).map(|(_, v)| (v, None)),
         "find-next" => return with(key, |s, now| s.find_step(false, now)).map(|(_, v)| (v, None)),
@@ -853,6 +866,17 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
         let (case, regex) = (flags.first() == Some(&b'1'), flags.get(1) == Some(&b'1'));
         let query = rest.get(3..).unwrap_or("");
         return with(key, |s, now| s.find_set(query, case, regex, now)).map(|(_, v)| (v, None));
+    }
+    // A tap on the text-only grid (a phone's layout on a host that draws no canvas), once no second tap followed:
+    // `tap-link <col> <row>` opens a confirmed path under it in the file browser, as a tap on the canvas does. Anything
+    // else under it (a URL, plain text) is left alone.
+    if let Some(rest) = text.strip_prefix("tap-link ") {
+        let mut at = rest.split(' ').map(|n| n.parse::<u16>().ok());
+        let (Some(Some(col)), Some(Some(row))) = (at.next(), at.next()) else { return Err("tap-link needs a column and a row".into()) };
+        return with(key, |s, _| s.link_at(col, row)).map(|(link, mut v)| {
+            v.browse = link.and_then(|l| browse_target(key, &l)).unwrap_or_default();
+            (v, None)
+        });
     }
     // Selection by keyboard: `adjust <direction>` moves the selection's moving end.
     if let Some(direction) = text.strip_prefix("adjust ") {
@@ -1129,7 +1153,10 @@ fn view_instant(now_ms: f64) -> Instant {
 /// The file paths on `key`'s screen to ask its core about now ([`TerminalSession::path_queries`]):
 /// empty while the screen changes, and for paths already known. Typing comes first: nothing is scanned
 /// until typing in this terminal paused for [`regina_terminal::TYPING_PAUSE`] (the scan runs on the
-/// thread that draws typing, so a key waiting would wait for it).
+/// thread that draws typing, so a key waiting would wait for it). A second tick of the view after the
+/// one that first saw the key is a pause too: on a device the view's clock is the real one, so that
+/// is more than a second after the key, and a headless run (a test's clock, which jumps a second a
+/// tick) gets there without waiting in real time.
 pub fn path_queries(key: &str, now_ms: f64) -> Vec<String> {
     let now = clock();
     let mut r = registry();
@@ -1137,8 +1164,17 @@ pub fn path_queries(key: &str, now_ms: f64) -> Vec<String> {
     if matches!(e.conn, Conn::Preview) {
         return Vec::new();
     }
-    if e.session.last_input().is_some_and(|t| now.saturating_duration_since(t) < regina_terminal::TYPING_PAUSE) {
-        return Vec::new();
+    if let Some(t) = e.session.last_input() {
+        let seen = match e.typed {
+            Some((at, ms)) if at == t => ms,
+            _ => {
+                e.typed = Some((t, now_ms));
+                now_ms
+            }
+        };
+        if now.saturating_duration_since(t) < regina_terminal::TYPING_PAUSE && now_ms - seen < 1000.0 {
+            return Vec::new();
+        }
     }
     e.session.path_queries(view_instant(now_ms))
 }
@@ -1159,6 +1195,17 @@ pub fn paths_answer(key: &str, asked: &[String], result: Result<regina_app::file
         }
         Err(_) => e.session.paths_failed(asked, now),
     }
+}
+
+/// Where the file browser opens for a link of `key` (docs/file-manager.md): a confirmed path's absolute path, with a
+/// `/` at the end for a folder. `None` for anything else (a URL, a path not confirmed, one too long to send): text a
+/// program printed reaches the browser only once the terminal's core said it exists.
+pub fn browse_target(key: &str, uri: &str) -> Option<String> {
+    let info = path_info(key, uri)?;
+    if !regina_app::file_browser::sendable(&info.abs) {
+        return None;
+    }
+    Some(if info.dir { format!("{}/", info.abs.trim_end_matches('/')) } else { info.abs })
 }
 
 /// What a link of `key` is when it is a confirmed file path (its absolute path, a `:line:col` kept).
@@ -1311,6 +1358,64 @@ mod tests {
         // The missing one is no link.
         message(key, "context 33 0").unwrap();
         assert_eq!(message(key, "open-context").unwrap().1, None);
+        detach(key);
+    }
+
+    /// docs/file-manager.md: a tap on a confirmed path (or Browse Files of its menu) names it for the file browser, a
+    /// folder with a `/` at the end; a URL, plain text and a path the core said is missing name nothing.
+    #[test]
+    fn a_tap_on_a_confirmed_path_opens_the_file_browser_and_nothing_else_does() {
+        let key = "test-path-browse";
+        session_with(key, "ls ./src/main.rs:12 ./src https://ex.com/x and/or /nope/x\r\n");
+        let t = 5_000.0;
+        let _ = path_queries(key, t);
+        let asked = path_queries(key, t + 300.0);
+        assert_eq!(asked, vec!["./src/main.rs".to_string(), "./src".to_string(), "/nope/x".to_string()]);
+        let answer = regina_app::file_links::Answer {
+            user: "dev".into(),
+            host: "box".into(),
+            entries: vec![("./src/main.rs".into(), Some(("/w/src/main.rs".into(), false))), ("./src".into(), Some(("/w/src".into(), true))), ("/nope/x".into(), None)],
+        };
+        paths_answer(key, &asked, Ok(answer), t + 600.0);
+        let browse = |m: &str| message(key, m).unwrap().0.browse;
+        assert_eq!(browse("tap-link 5 0"), "/w/src/main.rs", "a file: the browser opens its folder with it");
+        assert_eq!(browse("tap-link 22 0"), "/w/src/", "a folder");
+        assert_eq!(browse("tap-link 30 0"), "", "a URL is not the browser's");
+        assert_eq!(browse("tap-link 45 0"), "", "plain text");
+        assert_eq!(browse("tap-link 52 0"), "", "a path the core said is not there");
+        assert_eq!(browse("tap-link 0 0"), "", "the command");
+        assert!(message(key, "tap-link x 0").is_err());
+        // The canvas's own tap on a link (its `open`, once no second tap followed) names the link; a phone hands a
+        // confirmed path to the browser (data crate, `browse_in_app`), and a URL to the system as before.
+        let open = |uri: &str| message(key, &Msg::Open(uri.into()).to_text()).unwrap().1.unwrap_or_default();
+        assert_eq!(browse_target(key, &open("/w/src/main.rs:12")).as_deref(), Some("/w/src/main.rs"));
+        assert_eq!(browse_target(key, &open("/w/src")).as_deref(), Some("/w/src/"));
+        assert_eq!(browse_target(key, &open("https://ex.com/x")), None);
+        assert_eq!(browse_target(key, &open("/nope/x")), None, "never confirmed: not the browser's");
+        message(key, "context 22 0").unwrap();
+        assert_eq!(browse("browse-context"), "/w/src/");
+        assert_eq!(browse("find-close"), "", "only the answer to the tap carries it");
+        detach(key);
+    }
+
+    /// Typing comes first: paths are not scanned right after a key. The pause is the real one (400 ms), or two of the
+    /// view's ticks (more than a second on a device, whose view clock is the real one; a test's clock gets there
+    /// without waiting in real time, as the headless screens' tests do).
+    #[test]
+    fn paths_wait_for_typing_to_pause_on_the_real_clock_or_the_views() {
+        let key = "test-path-pause";
+        session_with(key, "ls ./a.txt\r\n");
+        paste(key, "x").unwrap();
+        let t = 9_000.0;
+        assert!(path_queries(key, t).is_empty(), "just typed");
+        assert!(path_queries(key, t + 500.0).is_empty(), "the tick that saw the key is not a pause yet");
+        let mut asked = Vec::new();
+        let mut at = t + 1000.0;
+        while asked.is_empty() && at < t + 5000.0 {
+            asked = path_queries(key, at);
+            at += 300.0;
+        }
+        assert!(asked.contains(&"./a.txt".to_string()), "{asked:?}");
         detach(key);
     }
 

@@ -8,6 +8,7 @@
 pub mod agent_theme;
 pub mod telegram;
 pub mod file_links;
+pub mod file_browser;
 pub mod attention;
 pub mod backend;
 pub mod core_local;

@@ -71,6 +71,16 @@ drive tabs-phone-working "tap row-demostudio~1" "clock settle" "clock +1000" "cl
 drive tabs-phone-many "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" \
   "tap tab-new" "clock settle" "clock +1000" "clock data" "tap tab-new" "clock settle" "clock +1000" "clock data" "clock +1000" "clock settle"
 drive find-phone "tap row-demostudio~1" "clock settle" "clock +1000" "clock data" "tap terminal-more" "tap tmenu-find" "clock settle" "type find-input payment" "clock settle" "clock +1000" "clock data"
+# The file browser (docs/file-manager.md): a tap on a path the terminal printed opens it over the files of the terminal's
+# machine (a folder listed, a file in the viewer), and a long press on an entry offers Copy Path, Open and Share.
+files=("tap row-demoair~2" "clock settle" "clock +1000" "clock data" "type terminal-input clear" "type terminal-input key Enter" "clock data"
+  "type terminal-input echo ~/code/marketing ~/shots" "type terminal-input key Enter" "clock data"
+  "clock +1000" "clock data" "clock +1000" "clock data" "clock +1000" "clock data" "clock +1000" "clock data")
+opened=("clock +1000" "clock data" "clock settle" "clock +1000" "clock data")
+drive files-browser "${files[@]}" "tap line-demoair~2-1 at 20 8" "${opened[@]}"
+drive files-menu "${files[@]}" "tap line-demoair~2-1 at 20 8" "${opened[@]}" "tap files-row-deploy.sh contextmenu"
+drive files-viewer "${files[@]}" "tap line-demoair~2-1 at 20 8" "${opened[@]}" "tap files-row-README.md" "${opened[@]}"
+drive files-image "${files[@]}" "tap line-demoair~2-1 at 160 8" "${opened[@]}" "tap \"files-row-a b.png\"" "${opened[@]}"
 # The desktop's command palette and keys dialog (Ctrl+Shift+P, Ctrl+Shift+/), in a desktop window.
 # The desktop sidebar's Agents panel: what each agent does, waits for or finished, its place under it.
 drive_desktop agents-sidebar 1100x720 "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
