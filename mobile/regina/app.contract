@@ -914,6 +914,8 @@ component Regina
   state confirmClose = true persist
   // Terminal behaviour (settings.json: copy_on_select, clipboard_write, pane_scrollbars, minimum_contrast, terminal_padding, terminal_cell_width).
   state copyOnSelect = true persist
+  // Phone: copy a selection once it has stayed still for 300 ms after the finger lifts (docs/selection.md).
+  state autoCopy = true persist
   // Settings > Terminal > File Manager Link (docs/file-links.md): the link a file path of another machine opens at,
   // and the user, host and port it fills in (empty: from the connection and the host's core).
   state fileLinkTemplate = "sftp://{user}@{host}{port}{path}" persist
@@ -1061,6 +1063,12 @@ component Regina
   // The text-only grid's press waiting to be a tap (`<col> <row>`), and its number (onCanvas).
   state tapAt = ""
   state tapSeq = 0
+  // Phone selection bar and automatic copy (docs/selection.md, "Copying on a phone").
+  state selBar = false
+  state autoCopyArmed = false
+  state autoCopySeq = 0
+  state autoCopied = ""
+  state autoCopies = 0
   // Find in the terminal (desktop and phone): the query is the terminal session's own (data/src/terminal.rs); these
   // are the bar's draft of it while it is edited.
   state findQuery = ""
@@ -1758,10 +1766,25 @@ component Regina
     runCommand(ctlName, ctlArg)
     send ctlDone = controlAck(ctlSeq, "")
 
-  task toastOff when toast != "" key=toast
+  task toastOff when toast != "" and toast != "Copied" key=toast
     after(2500, hideToast)
+  task copiedToastOff when toast == "Copied" key=toast
+    after(1500, hideToast)
   action hideToast
     toast = ""
+
+  // Phone: copy a selection once it has stayed still for 300 ms after the finger lifts (docs/selection.md).
+  task autoCopyWait when not desktop and autoCopy and autoCopyArmed and termKey != "" key=autoCopySeq
+    after(300, runAutoCopy)
+  action runAutoCopy
+    autoCopyArmed = false
+    if not desktop and autoCopy and termKey != "" and tf.selection.trim() != "" and tf.selection != autoCopied
+      autoCopied = tf.selection
+      autoCopies = autoCopies + 1
+      send termSent = terminalMessage(termKey, "copy")
+      toast = "Copied"
+      if haptics
+        haptic("impact-light")
 
   // ---- the previous desktop app's settings: carried over once, at launch ----
   task importLegacy when legacy.found and not legacySettingsApplied key="legacy"
@@ -3369,18 +3392,30 @@ component Regina
   // session (data/src/terminal.rs), which encodes keys for the terminal's
   // modes and hands them to AppCore; each send answers the new frame.
   action onCanvas(t: string)
-    // A double tap selected a word or a whole URL (every row it wraps over): the terminal's menu opens
-    // with Copy, as a long press has the system open it. The terminal itself has nothing to do with it.
+    // A finger lifted off a selection (a double tap on a word or URL, a long press and its drag, a handle):
+    // desktop opens the terminal's menu; phone shows the selection bar above the keys and arms the 300 ms auto-copy.
     if t == "select-menu"
-      showPopover("term-ctx")
+      if desktop
+        showPopover("term-ctx")
+      else
+        selBar = true
+        if autoCopy
+          autoCopyArmed = true
+          autoCopySeq = autoCopySeq + 1
     // The text-only grid's single press (a phone's layout on a host that draws no canvas): a tap on a file path once no
     // second press follows (tapLater). Its second press selects, and the tap is dropped.
     else if t.startsWith("tap-wait ")
       tapAt = t.slice(9)
       tapSeq = tapSeq + 1
+      selBar = false
+      autoCopyArmed = false
+      autoCopied = ""
     else
       if t.startsWith("select ")
         tapAt = ""
+        autoCopyArmed = false
+      if t.startsWith("select-to ") or t.startsWith("select-handle ")
+        autoCopyArmed = false
       if t.startsWith("font ")
         fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
       // A pinch over the viewport of another screen's grid: its size, kept on this device.
@@ -3390,6 +3425,9 @@ component Regina
       // invisible one, which is what brings the soft keyboard up (Exact hands
       // Android keys only to a focused field).
       if t.startsWith("tap ")
+        selBar = false
+        autoCopyArmed = false
+        autoCopied = ""
         focus("term-input")
       send termSent = terminalMessage(termKey, t)
   // The field is written back after each answer (`afterTerm`), with the
@@ -3454,6 +3492,29 @@ component Regina
   action copySelection
     send termSent = terminalMessage(termKey, "copy")
     toast = "Copied"
+  // Phone selection bar actions (docs/selection.md, "Copying on a phone").
+  action selCopy
+    selBar = false
+    autoCopyArmed = false
+    autoCopied = tf.selection
+    copySelection()
+  action selPaste
+    selBar = false
+    autoCopyArmed = false
+    pasteClipboard()
+  action selAll
+    autoCopyArmed = false
+    runCommand("terminal.select_all", "")
+  action selFind
+    selBar = false
+    autoCopyArmed = false
+    runCommand("terminal.search", "")
+  action selClose
+    selBar = false
+    autoCopyArmed = false
+    autoCopied = ""
+    if termKey != ""
+      send termSent = terminalMessage(termKey, "clear-selection")
   action copyScreen
     send termSent = terminalMessage(termKey, "copy-all")
     toast = "Copied"
@@ -3552,6 +3613,10 @@ component Regina
     confirmClose = on
   action setCopyOnSelect(on: bool)
     copyOnSelect = on
+  action setAutoCopy(on: bool)
+    autoCopy = on
+    if not on
+      autoCopyArmed = false
   action setClipboardWrite(on: bool)
     clipboardWrite = on
   action setPaneScrollbars(on: bool)
@@ -4167,8 +4232,21 @@ component Regina
                 // One canvas per terminal: a new terminal's session attaches when its canvas reports its size, which a
                 // canvas does when it is made. A desktop click replaces the terminal route (#93), and a canvas kept
                 // with only its key changed never said a size again: the terminal stayed a blank preview, keys lost.
-                for k in [termKey] key=k
-                  TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, viewFont=viewFont, ligatures=fontLigatures, bgImage=term.bgImage, bgOpacity=term.bgOpacity, bgFit=term.bgFit, tapLinks=(not desktop))
+                column flex=1 min-height=0 position="relative"
+                  for k in [termKey] key=k
+                    TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, viewFont=viewFont, ligatures=fontLigatures, bgImage=term.bgImage, bgOpacity=term.bgOpacity, bgFit=term.bgFit, tapLinks=(not desktop), phone=(not desktop))
+                  if not desktop and selBar
+                    row role="group" aria-label="Selection" position="absolute" left=12 right=12 bottom=6 z-index=10 align-items="center" justify-content="center" gap=6 padding="4px 8px" border-radius=20 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border box-shadow="0 6px 20px rgba(0, 0, 0, 0.35)" testId="sel-bar"
+                      button press=selCopy retainFocus=true appearance="none" padding="6px 10px" border-radius=12 background-color="AccentColor" testId="sel-copy"
+                        text "Copy" font="-exact-footnote" font-weight=600 color="ink.on-tile"
+                      button press=selPaste retainFocus=true appearance="none" padding="6px 10px" border-radius=12 testId="sel-paste"
+                        text "Paste" font="-exact-footnote" font-weight=600 color=ui.fg
+                      button press=selAll retainFocus=true appearance="none" padding="6px 10px" border-radius=12 testId="sel-all"
+                        text "Select All" font="-exact-footnote" font-weight=600 color=ui.fg
+                      button press=selFind retainFocus=true appearance="none" padding="6px 10px" border-radius=12 testId="sel-find"
+                        text "Find" font="-exact-footnote" font-weight=600 color=ui.fg
+                      button press=selClose retainFocus=true aria-label="Clear Selection" appearance="none" width=28 height=28 border-radius=14 display="flex" align-items="center" justify-content="center" testId="sel-close"
+                        image "symbol:close" color=ui.muted
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -4878,7 +4956,7 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, viewFont=0, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="", tapLinks=false)
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, viewFont=0, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="", tapLinks=false, phone=false)
                 // The shown theme's background image, behind the text of every terminal drawn in that theme.
                 section testId="theme-bg"
                   header
@@ -5016,6 +5094,15 @@ component Regina
                       input value=fileLinkPort change=setFileLinkPort placeholder="22" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Port" flex=1 min-width=0 testId="set-file-link-port"
                     footer
                       text "Ctrl+click (Cmd+click on a Mac) a file path a program printed, or right-click it, to open it in your file manager. Only paths that exist where the terminal runs are links. A terminal on this computer opens the folder itself; one on another machine opens this link, which the file manager mounts over SSH: {user}, {host}, {port} and {path} are filled in, and an empty field is taken from the connection." testId="file-link-hint"
+                else
+                  section
+                    header
+                      text "Selection"
+                    row
+                      text "Copy Selection Automatically"
+                      input type="checkbox" switch checked=autoCopy change=setAutoCopy aria-label="Copy Selection Automatically" testId="set-auto-copy"
+                    footer
+                      text "Once a selection has stayed still for a moment after you let go, it is copied to the clipboard. The selection bar's Copy still works when this is off."
                 // The screen settings apply to a phone's canvas too (ligatures, scrollbar, padding, contrast, cell width, scroll speed).
                 section
                   header
@@ -5357,7 +5444,7 @@ component Regina
               image "symbol:search" color=ui.faint width=14 height=14 flex-shrink=0 aria-hidden=true
               input id="theme-pick-input" type="search" value=themeQuery input=themePickEdit key=themePickKey placeholder="Filter themes..." aria-label="Filter themes" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color=ui.fg testId="theme-pick-input"
             row padding=0 flex-shrink=0 border-radius=8 overflow="hidden" testId="theme-pick-preview"
-              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, viewFont=0, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="", tapLinks=false)
+              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, viewFont=0, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="", tapLinks=false, phone=false)
             list id="theme-pick-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 max-height=360 testId="theme-pick-list"
               if themeQ == ""
                 section
@@ -5374,7 +5461,7 @@ component Regina
                 section
                   text `No themes match “${themeQuery.trim()}”.` color=ui.muted testId="theme-pick-empty"
       if toast != ""
-        text toast role="status" position="absolute" left=24 right=24 bottom="calc(80px + var(--exact-safe-area-inset-bottom))" text-align="center" padding="10px 16px" border-radius=12 background-color=ui.raised color=ui.fg testId="toast"
+        text toast role="status" position="absolute" left=24 right=24 bottom=(not desktop and selBar ? "calc(124px + var(--exact-safe-area-inset-bottom))" : "calc(80px + var(--exact-safe-area-inset-bottom))") text-align="center" padding="10px 16px" border-radius=12 background-color=ui.raised color=ui.fg testId="toast"
       // After a notification's click: stop this kind for this agent (Settings › General lists and undoes it).
       if optToast != ""
         row role="status" position="absolute" left=24 right=24 bottom="calc(132px + var(--exact-safe-area-inset-bottom))" align-items="center" gap=10 padding="8px 8px 8px 16px" border-radius=12 background-color=ui.raised testId="opt-toast"

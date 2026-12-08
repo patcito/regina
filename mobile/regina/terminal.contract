@@ -23,6 +23,8 @@
 //                     (background.rs, "" for none), its opacity (0 to 1) and cover | contain | stretch
 //   tapLinks      a tap on the text-only grid opens a confirmed file path under it (the phone's layout: a tap on the
 //                 canvas does that itself, docs/file-manager.md)
+//   phone         phone layout: the canvas has no system context menu (its long press is its own, and the selection bar
+//                 replaces the menu, docs/selection.md), and the text-only grid selects on long press and drag
 
 shape Span
   col: number
@@ -112,9 +114,23 @@ component TerminalCanvas
     bgOpacity: number
     bgFit: string
     tapLinks: bool
+    phone: bool
   // The text-only grid's last press: its row and when (a double press selects).
   state pressRow = -1
   state pressAt = -1000
+  // The text-only grid's long press and drag (mirrors regina-frame's gesture on hosts that draw no canvas).
+  state holding = false
+  state selecting = false
+  state skipPress = false
+  state holdAt = 0
+  state holdRow = -1
+  state holdCol = 0
+  state holdX = 0
+  state holdY = 0
+  state holdOriginX = 0
+  state holdOriginY = 0
+  state selRow = -1
+  state selCol = -1
   action heard(t: string)
     onMessage(t)
   // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
@@ -128,33 +144,84 @@ component TerminalCanvas
     if terminalKey != "preview" and terminalKey != "pick-preview" and not (programMouse and not e.shiftKey)
       let top = frame(`tline-${terminalKey}-0`)
       onMessage(`context ${max(0, floor((e.clientX - top.x) / (fontSize * 0.6)))} ${max(0, floor((e.clientY - top.y) / (fontSize * lineHeight)))}`)
+  action lineDown(row: number, e: PointerEvent)
+    if phone and terminalKey != "preview" and terminalKey != "pick-preview"
+      let f = frame(`tline-${terminalKey}-${row}`)
+      holdOriginX = f.x
+      holdOriginY = f.y
+      holdRow = row
+      holdCol = max(0, floor((e.clientX - f.x) / (fontSize * 0.6)))
+      holdX = e.clientX
+      holdY = e.clientY
+      holdAt = performanceNow()
+      holding = true
+      selecting = false
+      skipPress = false
+  action lineMove(e: PointerEvent)
+    if holding
+      if not selecting
+        if performanceNow() - holdAt >= 450
+          selecting = true
+          selCol = holdCol
+          selRow = holdRow
+          onMessage(`select ${holdCol} ${holdRow} word`)
+        else if (e.clientX - holdX) * (e.clientX - holdX) + (e.clientY - holdY) * (e.clientY - holdY) > 100
+          holding = false
+      if selecting
+        let col = max(0, floor((e.clientX - holdOriginX) / (fontSize * 0.6)))
+        let r = max(0, holdRow + floor((e.clientY - holdOriginY) / (fontSize * lineHeight)))
+        if col != selCol or r != selRow
+          selCol = col
+          selRow = r
+          onMessage(`select-to ${col} ${r}`)
+  action lineUp(e: PointerEvent)
+    if holding
+      if not selecting and performanceNow() - holdAt >= 450
+        selecting = true
+        onMessage(`select ${holdCol} ${holdRow} word`)
+      if selecting
+        selecting = false
+        skipPress = true
+        onMessage("select-done")
+        onMessage("select-menu")
+      holding = false
+  action lineCancel
+    if selecting
+      selecting = false
+      onMessage("select-done")
+    holding = false
   // The text-only grid (a host that draws no canvas: the headless one) selects as the canvas's double tap does: the
   // word, or the whole URL over every row it wraps across, then the menu with Copy. A cell is as wide as the cursor.
   action linePressed(row: number, e: MouseEvent)
-    // Ctrl+click (Cmd+click on a Mac) opens the link or file path under the pointer, as the canvas's does
-    // (docs/file-links.md); the terminal says why when nothing there opens.
-    if (e.ctrlKey or e.metaKey) and terminalKey != "preview" and terminalKey != "pick-preview"
-      onMessage(`open-at ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
-    // A host that counts no clicks (the headless one says 1 each time) is told a second press by the time, as the canvas tells it.
-    let second = e.detail == 2 or (row == pressRow and performanceNow() - pressAt <= 320)
-    pressRow = row
-    pressAt = second ? -1000 : performanceNow()
-    // A single press may be a tap on a file path (`tap-wait <col> <row>`): the screen opens it once no second press
-    // follows, as the canvas waits before it opens a link, so a double press still selects the word and opens nothing.
-    if tapLinks and not second and terminalKey != "preview" and terminalKey != "pick-preview"
-      onMessage(`tap-wait ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
-    // The Settings previews draw sample lines of no terminal: nothing to select there.
-    if second and terminalKey != "preview" and terminalKey != "pick-preview"
-      onMessage(`select ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row} word`)
-      onMessage("select-done")
-      onMessage("select-menu")
+    if skipPress
+      skipPress = false
+    else
+      // Ctrl+click (Cmd+click on a Mac) opens the link or file path under the pointer, as the canvas's does
+      // (docs/file-links.md); the terminal says why when nothing there opens.
+      if (e.ctrlKey or e.metaKey) and terminalKey != "preview" and terminalKey != "pick-preview"
+        onMessage(`open-at ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
+      // A host that counts no clicks (the headless one says 1 each time) is told a second press by the time, as the canvas tells it.
+      let second = e.detail == 2 or (row == pressRow and performanceNow() - pressAt <= 320)
+      pressRow = row
+      pressAt = second ? -1000 : performanceNow()
+      // A single press may be a tap on a file path (`tap-wait <col> <row>`): the screen opens it once no second press
+      // follows, as the canvas waits before it opens a link, so a double press still selects the word and opens nothing.
+      if tapLinks and not second and terminalKey != "preview" and terminalKey != "pick-preview"
+        onMessage(`tap-wait ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
+      // The Settings previews draw sample lines of no terminal: nothing to select there.
+      if second and terminalKey != "preview" and terminalKey != "pick-preview"
+        onMessage(`select ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row} word`)
+        onMessage("select-menu")
   view
     if frame != ""
-      canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      if phone
+        canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      else
+        canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
     else
       scroll id=`grid-${terminalKey}` contextmenu=gridMenu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
         for l in lines key=l.row
-          row white-space="pre" min-height=(fontSize * lineHeight) id=`tline-${terminalKey}-${l.row}` press=linePressed(l.row) testId=`line-${terminalKey}-${l.row}`
+          row white-space="pre" min-height=(fontSize * lineHeight) id=`tline-${terminalKey}-${l.row}` pointerdown=lineDown(l.row) pointermove=lineMove pointerup=lineUp pointercancel=lineCancel press=linePressed(l.row) testId=`line-${terminalKey}-${l.row}`
             for sp in l.spans key=sp.col
               text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
             if l.row == cursorRow
