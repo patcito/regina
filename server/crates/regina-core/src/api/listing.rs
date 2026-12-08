@@ -1,4 +1,4 @@
-//! `fil            assert_eq!(all.iter().any(|e| e.lossy && e.name.starts_with("bad")), bad_name);.list` (feature `file_list`): one page of a folder of this machine, for the phone app's file
+//! `file.list` (feature `file_list`): one page of a folder of this machine, for the phone app's file
 //! browser (docs/file-manager.md). The app opens it at a path the terminal printed and the core
 //! confirmed with `terminal.paths`; from there the person walks up and down the tree.
 //!
