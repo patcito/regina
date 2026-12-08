@@ -70,6 +70,10 @@ pub enum Msg {
     },
     /// A pinch settled on this font size (points), to remember.
     Font(f32),
+    /// A pinch over a grid the canvas shows through its viewport (another screen's, larger than this
+    /// one: docs/viewer-size.md) settled on this font size for that view, to remember on this device.
+    /// The terminal has nothing to do with it.
+    ViewFont(f32),
     /// Scroll the scrollback by whole rows: negative toward older output.
     Scroll(i32),
     /// Scroll to the newest output.
@@ -260,6 +264,7 @@ impl Msg {
         match self {
             Msg::Size { cols, rows, cell_w, cell_h } => format!("size {cols} {rows} {cell_w} {cell_h}"),
             Msg::Font(size) => format!("font {size}"),
+            Msg::ViewFont(size) => format!("view-font {size}"),
             Msg::Scroll(n) => format!("scroll {n}"),
             Msg::ScrollBottom => "bottom".into(),
             Msg::Wheel { col, row, up, count } => format!("wheel {col} {row} {} {count}", if *up { "up" } else { "down" }),
@@ -317,6 +322,7 @@ impl Msg {
         Some(match verb {
             "size" if want(4) => Msg::Size { cols: n(0)?, rows: n(1)?, cell_w: u(2)?, cell_h: u(3)? },
             "font" if want(1) => Msg::Font(f[0].parse::<f32>().ok().filter(|v| v.is_finite())?),
+            "view-font" if want(1) => Msg::ViewFont(f[0].parse::<f32>().ok().filter(|v| v.is_finite())?),
             "scroll" if want(1) => Msg::Scroll(f[0].parse().ok()?),
             "bottom" if want(0) => Msg::ScrollBottom,
             "wheel" if want(4) => Msg::Wheel {
@@ -408,6 +414,7 @@ mod tests {
         vec![
             Msg::Size { cols: 48, rows: 47, cell_w: 23, cell_h: 48 },
             Msg::Font(14.5),
+            Msg::ViewFont(10.5),
             Msg::Scroll(-3),
             Msg::Scroll(7),
             Msg::ScrollBottom,

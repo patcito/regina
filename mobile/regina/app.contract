@@ -858,6 +858,9 @@ component Regina
   state paddingY = 4 persist
   state cellWidth = 1 persist
   state scrollSpeed = 1 persist
+  // The text size of the viewport a phone shows another screen's larger grid through (docs/viewer-size.md); 0 is the
+  // smallest that reads (a 6.5 pt cell). A pinch over the viewport sets it. Per device.
+  state viewFont = 0 persist
   // Programming ligatures in terminal text (settings.json: font_ligatures; off as in the old app).
   state fontLigatures = false persist
   // The theme for the system's light and for its dark appearance (settings.json theme.light and theme.dark; "" = the theme above).
@@ -3162,6 +3165,9 @@ component Regina
     else
       if t.startsWith("font ")
         fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
+      // A pinch over the viewport of another screen's grid: its size, kept on this device.
+      if t.startsWith("view-font ")
+        viewFont = match parseNumber(t.slice(10)) { case some(n) => max(7, min(36, n)), case none => viewFont }
       // The terminal has no visible field to tap: a tap on the grid focuses the
       // invisible one, which is what brings the soft keyboard up (Exact hands
       // Android keys only to a focused field).
@@ -3402,6 +3408,8 @@ component Regina
     scrollSpeed = match parseNumber(v) { case some(n) => max(0.1, min(5, n)), case none => scrollSpeed }
   action setCellWidth(v: string)
     cellWidth = match parseNumber(v) { case some(n) => max(0.8, min(2, n)), case none => cellWidth }
+  action setViewFont(v: string)
+    viewFont = match parseNumber(v) { case some(n) => (n <= 0 ? 0 : max(7, min(36, n))), case none => viewFont }
   action exportDiagnostics
     send exported = exportDiagnostics(about.version, demoMode)
   action afterExport
@@ -3892,7 +3900,7 @@ component Regina
                           SessionIcon(icon=p.icon, tile=p.tile, size=14)
                           text (p.name != "" ? p.name : p.label) font="-exact-caption1" font-weight=(p.key == termKey ? 600 : 400) color=(p.key == termKey ? ui.fg : ui.muted) line-clamp=1 flex=1 min-width=0 testId=`pane-name-${p.key}`
                         for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures, bgImage=f.bgImage, bgOpacity=f.bgOpacity, bgFit=f.bgFit)
+                          PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, viewFont=viewFont, ligatures=fontLigatures, bgImage=f.bgImage, bgOpacity=f.bgOpacity, bgFit=f.bgFit)
                   if not paneLay.zoomed
                     for d in paneLay.dividers key=d.id
                       view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent) aria-label="Resize Panes" testId=`divider-${d.index}`
@@ -3917,7 +3925,7 @@ component Regina
                                   row gap=6 align-items="center" padding="0 8px" height=22 flex-shrink=0 overflow="hidden" contextmenu=aimPane(p.key, p.name) contextPopover="pane-menu" background-color=(p.key == termKey ? ui.fill : "transparent") testId=`pane-title-${p.key}`
                                     text (p.name != "" ? p.name : p.label) font="-exact-caption1" color=(p.key == termKey ? ui.fg : ui.muted) line-clamp=1 flex=1 min-width=0
                                 for f in paneFrames.filter(f => f.key == p.key) key=f.key
-                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures, bgImage=f.bgImage, bgOpacity=f.bgOpacity, bgFit=f.bgFit)
+                                  PaneCanvas(terminalKey=p.key, focused=(p.key == termKey), frame=(p.key == termKey and tframe.frame != "" ? tframe.frame : f.frame), onMessage=onPaneCanvas, lines=(p.key == termKey ? term.lines : f.lines), background=f.background, foreground=f.foreground, cursor=f.cursor, cursorCol=(p.key == termKey ? term.cursorCol : f.cursorCol), cursorRow=(p.key == termKey ? term.cursorRow : f.cursorRow), fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(p.key == termKey and tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, viewFont=viewFont, ligatures=fontLigatures, bgImage=f.bgImage, bgOpacity=f.bgOpacity, bgFit=f.bgFit)
                             for d in fw.dividers key=d.id
                               view position="absolute" left=d.left top=d.top width=d.width height=d.height touch-action="none" pan=dragDivider(d.container, d.index, d.vertical, d.extent * (d.vertical ? fw.w : fw.h)) aria-label="Resize Panes" testId=`float-divider-${fw.key}-${d.index}`
                           view position="absolute" right=0 bottom=0 width=16 height=16 touch-action="none" pan=floatPan(fw.id, "size") panrelease=floatRelease(fw.id, "size") aria-label="Resize Window" testId=`float-size-${fw.key}`
@@ -3940,7 +3948,7 @@ component Regina
                 // canvas does when it is made. A desktop click replaces the terminal route (#93), and a canvas kept
                 // with only its key changed never said a size again: the terminal stayed a blank preview, keys lost.
                 for k in [termKey] key=k
-                  TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, ligatures=fontLigatures, bgImage=term.bgImage, bgOpacity=term.bgOpacity, bgFit=term.bgFit)
+                  TerminalCanvas(terminalKey=k, frame=tframe.frame, onMessage=onCanvas, lines=term.lines, background=term.background, foreground=term.foreground, cursor=term.cursor, cursorCol=term.cursorCol, cursorRow=term.cursorRow, fontFamily=fontFamily, fontSize=fontSize, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=cursorBlink, echoPrediction=(echoPrediction and term.echo), predictionUnderline=predictionUnderline, scrollbackLines=scrollback, bellHaptic=bellHaptic, programMouse=(tf.mouse), padding=paddingX, paddingY=paddingY, cellWidth=cellWidth, scrollbar=paneScrollbars, scrollSpeed=scrollSpeed, viewFont=viewFont, ligatures=fontLigatures, bgImage=term.bgImage, bgOpacity=term.bgOpacity, bgFit=term.bgFit)
               // Never "loading for ever": a host that is away says why, with a
               // Retry that dials it again, over the last screen it showed.
               if term.offline != ""
@@ -4551,7 +4559,7 @@ component Regina
               if e.params.page == "themes"
                 section
                   row padding=0
-                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="")
+                    TerminalCanvas(terminalKey="preview", frame="", onMessage=onCanvas, lines=preview.lines, background=preview.background, foreground=preview.foreground, cursor=preview.cursor, cursorCol=preview.cursorCol, cursorRow=preview.cursorRow, fontFamily=fontFamily, fontSize=11, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, viewFont=0, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="")
                 // The shown theme's background image, behind the text of every terminal drawn in that theme.
                 section testId="theme-bg"
                   header
@@ -4697,6 +4705,10 @@ component Regina
                   row
                     text "Scroll Speed"
                     input type="number" value=`${scrollSpeed}` change=setScrollSpeed min=0.1 max=5 step=0.1 aria-label="Scroll Speed" testId="set-scroll-speed"
+                  // Another screen's larger grid, shown through a viewport (a pinch over it sets this too); 0 is the smallest that reads.
+                  row
+                    text "Other Screen's Text Size"
+                    input type="number" value=`${viewFont}` change=setViewFont min=0 max=36 step=0.5 aria-label="Other Screen's Text Size, 0 for Automatic" testId="set-view-font"
                   footer
                     text "Minimum Contrast moves text colours until they reach that ratio (1 leaves them as the program drew them). Cell Width stretches or narrows each cell around the font's own."
                 section
@@ -5009,7 +5021,7 @@ component Regina
               image "symbol:search" color=ui.faint width=14 height=14 flex-shrink=0 aria-hidden=true
               input id="theme-pick-input" type="search" value=themeQuery input=themePickEdit key=themePickKey placeholder="Filter themes..." aria-label="Filter themes" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true flex=1 min-width=0 height=36 font-size=13.5 border-width=0 outline="none" background-color="transparent" color=ui.fg testId="theme-pick-input"
             row padding=0 flex-shrink=0 border-radius=8 overflow="hidden" testId="theme-pick-preview"
-              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="")
+              TerminalCanvas(terminalKey="pick-preview", frame="", onMessage=onCanvas, lines=pickPreview.lines, background=pickPreview.background, foreground=pickPreview.foreground, cursor=pickPreview.cursor, cursorCol=pickPreview.cursorCol, cursorRow=pickPreview.cursorRow, fontFamily=fontFamily, fontSize=10, lineHeight=lineHeight, cursorShape=cursorShape, cursorBlink=false, echoPrediction=false, predictionUnderline=false, scrollbackLines=0, bellHaptic=false, programMouse=false, padding=4, paddingY=4, cellWidth=1, scrollbar=false, scrollSpeed=1, viewFont=0, ligatures=fontLigatures, bgImage="", bgOpacity=0, bgFit="")
             list id="theme-pick-list" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 max-height=360 testId="theme-pick-list"
               if themeQ == ""
                 section

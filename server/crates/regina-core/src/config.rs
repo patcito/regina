@@ -34,9 +34,9 @@ pub struct Config {
     pub notes_quiet_ms: u64,
     pub draft_wait_ms: u64,
     pub headless: (u16, u16),
-    /// COMPAT W7a: how long a size-policy viewer that has the size keeps it
-    /// while `hidden` (its window covered or minimised, its app in the
-    /// background). Past it another viewer in use takes the size.
+    /// COMPAT W7a before 0.1.48: how long a hidden size holder kept the size.
+    /// The size now follows the screen focused last, hidden or not: still read
+    /// (a config that sets it loads), no longer used.
     pub size_away_ms: u64,
     pub history_mb: f64,
     pub park_after_ms: u64,

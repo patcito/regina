@@ -5,7 +5,7 @@
 //! and draws it at its own scale. Legacy attaches keep W7 (w15 in framed.rs).
 
 use regina_conformance::wire::*;
-use regina_conformance::{Framed, Server, T, framed_server, framed_unix, spawn_sh};
+use regina_conformance::{Framed, T, framed_server, framed_unix, spawn_sh};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -132,22 +132,12 @@ async fn w7a_a_viewer_that_only_looks_never_sets_the_size() {
     let _ = d;
 }
 
-/// A core whose screens that have the size keep it while hidden for `away`
-/// seconds (config `size_away`, default 300).
-async fn server_away(away: f64) -> (Server, Framed) {
-    let s = Server::new();
-    s.write_config(&format!("size_away = {away}\n"));
-    s.start();
-    let f = framed_unix(&s.socket(), json!({"generation": 1, "framed": true, "client": "conformance"})).await;
-    (s, f)
-}
-
 /// The 0.1.46 report: the desktop shows the terminal (its window focused,
-/// then not: the person picked up the phone), the phone opens the same space
-/// in front and is used (VIEW focused, keys, its keyboard's RESIZE). The
-/// desktop keeps its grid all along and is never told another one: opening
-/// a second screen never changes what the first one shows. The phone draws
-/// the desktop's grid fitted to its own canvas.
+/// then not: the person picked up the phone, then covered), and the phone
+/// opens the same space without being focused on it, reports its size (its
+/// keyboard), flaps (woken and locked again within the settle). Attaching,
+/// resizing, FOCUS and VIEW `visible`/`hidden` are not a focus: the desktop
+/// keeps its grid all along and is never told another one.
 #[tokio::test(flavor = "multi_thread")]
 async fn w7a_a_second_screen_never_changes_the_first_ones_grid() {
     let (s, f) = framed_server().await;
@@ -155,181 +145,125 @@ async fn w7a_a_second_screen_never_changes_the_first_ones_grid() {
     let d = desk(&f, &t).await;
     let _ = told(&f, d).await;
     let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
-    let (p, _) = attach(&phone, policy(&t, PHONE, "focused")).await;
-    holds_size(&f, &t, DESK, SETTLE, "the phone opened in front, the desktop in front").await;
+    let (p, _) = attach(&phone, policy(&t, PHONE, "visible")).await;
+    holds_size(&f, &t, DESK, SETTLE, "the phone attached, not focused").await;
     for (desk_view, why) in [(VISIBLE, "the desktop's window not focused"), (HIDDEN, "the desktop's window covered or minimised")] {
         f.send(d, VIEW, &[desk_view]);
         holds_size(&f, &t, DESK, SETTLE, why).await;
-        phone.send(p, VIEW, &[FOCUSED]);
-        holds_size(&f, &t, DESK, SETTLE, why).await;
-        phone.send(p, DATA, b"\x1b");
         phone.send(p, RESIZE, &resize(55, 22));
-        holds_size(&f, &t, DESK, SETTLE, why).await;
         phone.send(p, FOCUS, &[1]);
         phone.send(p, VIEW, &[HIDDEN]);
+        phone.send(p, VIEW, &[VISIBLE]);
+        holds_size(&f, &t, DESK, SETTLE, why).await;
+        // Woken and locked again within the settle: a focus that did not last.
         phone.send(p, VIEW, &[FOCUSED]);
+        phone.send(p, VIEW, &[HIDDEN]);
         holds_size(&f, &t, DESK, SETTLE, why).await;
     }
     f.send(d, VIEW, &[FOCUSED]);
     holds_size(&f, &t, DESK, SETTLE, "the desktop back in front").await;
-    assert!(told(&f, d).await.is_empty(), "the desktop was never told another grid");
+    let got = told(&f, d).await;
+    assert!(got.is_empty(), "the desktop was never told another grid: {got:?}");
     assert_eq!(told(&phone, p).await.last().copied().unwrap_or(DESK), DESK, "the phone draws the desktop's grid");
-    // A second phone viewer, and the first one leaving: still nothing.
-    let (p2, _) = attach(&phone, policy(&t, (40, 30), "visible")).await;
-    phone.send(p2, DATA, b"\x1b");
+    // A hidden viewer typing (a headless bridge) is not a focus either, and viewers leaving change nothing.
+    let (h, _) = attach(&phone, policy(&t, (40, 30), "hidden")).await;
+    phone.send(h, DATA, b"\x1b");
     phone.send(p, CLOSE, b"");
-    phone.send(p2, CLOSE, b"");
+    phone.send(h, CLOSE, b"");
     holds_size(&f, &t, DESK, SETTLE, "phone viewers come and go").await;
     assert!(told(&f, d).await.is_empty(), "the desktop was never told another grid");
-    // The shell itself never saw another size (a line of its own: the
-    // phone's ESC keys are still in the line editor).
     f.send(d, DATA, b"\x03");
     f.data_until(d, b"$ ", T).await.expect("a fresh prompt");
     f.send(d, DATA, b"stty size\r");
     f.data_until(d, b"48 190", T).await.expect("the program's size is the desktop's");
 }
 
-/// The screen that has the size leaves (it detaches, or stays hidden past
-/// `size_away`): the screen in use then lays the terminal out, the phone's
-/// keyboard moves it as on a local terminal, and the first screen, back, draws
-/// that grid until the phone in turn goes away.
+/// The size is the last focused screen's: the phone focused takes it (the
+/// desktop is told the phone's grid exactly once), keeps it while the desktop
+/// is unfocused, covered or typed into from behind nothing, follows the
+/// phone's keyboard, and goes back when the desktop is focused again. A
+/// screen put away keeps it; a tap or a key is a focus; the owner detaching
+/// hands it to the screen focused before it.
 #[tokio::test(flavor = "multi_thread")]
-async fn w7a_the_size_moves_only_when_its_screen_goes_away() {
-    let (s, f) = server_away(0.6).await;
-    let t = spawn_sh(&f, "away").await;
+async fn w7a_the_last_screen_focused_has_the_size() {
+    let (s, f) = framed_server().await;
+    let t = spawn_sh(&f, "last").await;
     let d = desk(&f, &t).await;
-    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
-    let (p, _) = attach(&phone, policy(&t, PHONE, "focused")).await;
-    // Hidden for less than size_away: kept.
-    f.send(d, VIEW, &[HIDDEN]);
-    phone.send(p, DATA, b"\x1b");
-    holds_size(&f, &t, DESK, Duration::from_millis(300), "the desktop hidden for a moment").await;
-    // Past it: the phone's next use takes it.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    holds_size(&f, &t, DESK, Duration::from_millis(100), "nothing used since").await;
     let _ = told(&f, d).await;
-    phone.send(p, VIEW, &[FOCUSED]);
-    wait_size(&f, &t, PHONE, T, "the phone in use, the desktop away").await;
-    phone.send(p, RESIZE, &resize(55, 22));
-    wait_size(&f, &t, (55, 22), T, "the phone's keyboard: its own size, at once").await;
-    // The desktop back in front draws the phone's grid; the phone keeps it.
-    f.send(d, VIEW, &[FOCUSED]);
-    f.send(d, DATA, b"\x1b");
-    holds_size(&f, &t, (55, 22), SETTLE, "the phone on screen keeps it").await;
-    assert_eq!(told(&f, d).await.last(), Some(&(55, 22)), "the desktop is told the grid it draws");
-    // The phone put away past size_away: the desktop's next use.
-    phone.send(p, VIEW, &[HIDDEN]);
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    f.send(d, VIEW, &[FOCUSED]);
-    wait_size(&f, &t, DESK, T, "the desktop used, the phone away").await;
-    // The holder detaching hands it over at once.
-    let (p2, _) = attach(&phone, policy(&t, (40, 30), "focused")).await;
-    holds_size(&f, &t, DESK, SETTLE, "the desktop keeps it").await;
-    f.send(d, CLOSE, b"");
-    wait_size(&f, &t, (40, 30), T, "the desktop closed").await;
-    let _ = p2;
-}
-
-/// The phone was in front all along and its keyboard comes up only after the
-/// desktop has been hidden past `size_away`: its RESIZE moves the program to
-/// the phone, and the phone then has the size for good. The desktop coming
-/// back on screen draws the phone's grid and never takes it back while the
-/// phone shows it (no flap back to the desktop's grid under the phone).
-#[tokio::test(flavor = "multi_thread")]
-async fn w7a_the_owners_resize_makes_it_the_holder() {
-    let (s, f) = server_away(0.4).await;
-    let t = spawn_sh(&f, "resize-holder").await;
-    let d = desk(&f, &t).await;
     let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
-    let (p, _) = attach(&phone, policy(&t, PHONE, "focused")).await;
-    holds_size(&f, &t, DESK, SETTLE, "the phone opened in front").await;
-    f.send(d, VIEW, &[HIDDEN]);
-    holds_size(&f, &t, DESK, SETTLE, "the desktop hidden, nothing used since").await;
+    let (p, _) = attach(&phone, policy(&t, PHONE, "visible")).await;
+    holds_size(&f, &t, DESK, SETTLE, "attached, not focused").await;
+    phone.send(p, VIEW, &[FOCUSED]);
+    wait_size(&f, &t, PHONE, T, "the phone focused").await;
+    holds_size(&f, &t, PHONE, SETTLE, "and kept").await;
+    assert_eq!(told(&f, d).await, vec![PHONE], "the desktop told the phone's grid exactly once");
+    // Losing the focus hands nothing over.
+    f.send(d, VIEW, &[VISIBLE]);
+    phone.send(p, VIEW, &[HIDDEN]);
+    holds_size(&f, &t, PHONE, SETTLE, "the phone put away, the desktop not focused").await;
+    phone.send(p, VIEW, &[FOCUSED]);
     phone.send(p, RESIZE, &resize(55, 22));
-    wait_size(&f, &t, (55, 22), T, "the phone's keyboard, the desktop away").await;
+    wait_size(&f, &t, (55, 22), T, "the phone's keyboard: its own size").await;
+    // The desktop focused again: back to it, at once after the settle.
     f.send(d, VIEW, &[FOCUSED]);
-    holds_size(&f, &t, (55, 22), SETTLE, "the desktop back: the phone keeps it").await;
-    assert_eq!(told(&f, d).await.last(), Some(&(55, 22)), "the desktop draws the phone's grid");
+    wait_size(&f, &t, DESK, T, "the desktop focused again").await;
+    holds_size(&f, &t, DESK, SETTLE, "kept").await;
+    phone.send(p, RESIZE, &resize(55, 40));
+    holds_size(&f, &t, DESK, SETTLE, "a resize is not a focus").await;
+    // A key on the phone (on screen) is a focus.
+    phone.send(p, VIEW, &[VISIBLE]);
+    phone.send(p, DATA, b"x");
+    wait_size(&f, &t, (55, 40), T, "a key on the phone").await;
+    // The owner detaching: the screen focused before it.
+    phone.send(p, CLOSE, b"");
+    wait_size(&f, &t, DESK, T, "the phone closed").await;
+    f.send(d, DATA, b"\x03");
+    f.data_until(d, b"$ ", T).await.expect("a fresh prompt");
+    f.send(d, DATA, b"stty size\r");
+    f.data_until(d, b"48 190", T).await.expect("the program's size is the desktop's again");
+    let _ = s;
 }
 
-/// Two windows (or a pane next to the focused one) showing one terminal: the
-/// one that has the size keeps it, and a click or keys in the other change
-/// nothing, in front or not. With no screen keeping it, the first one that
-/// shows the terminal lays it out, focused or only visible.
+/// Attaching is not a focus: a viewer attaching `visible` (a pane next to the
+/// focused one) or `hidden` lays nothing out; one attaching `focused` has just
+/// been focused, and does. A flood of VIEW frames settles once, on the last.
 #[tokio::test(flavor = "multi_thread")]
-async fn w7a_the_first_screen_that_shows_it_lays_it_out() {
+async fn w7a_attaching_is_not_a_focus() {
     let (s, f) = framed_server().await;
     let t = spawn_sh(&f, "panes").await;
+    let first = size(&f, &t).await;
     let (a, _) = attach(&f, policy(&t, DESK, "visible")).await;
-    wait_size(&f, &t, DESK, T, "a pane shown, nobody else").await;
-    let _ = told(&f, a).await;
+    holds_size(&f, &t, first, SETTLE, "a pane shown, not focused").await;
     let other = framed_unix(&s.socket(), json!({"framed": true})).await;
     let (b, _) = attach(&other, policy(&t, (120, 30), "focused")).await;
-    holds_size(&f, &t, DESK, SETTLE, "a second window in front").await;
-    other.send(b, DATA, b"\x1b");
-    other.send(b, VIEW, &[FOCUSED]);
-    holds_size(&f, &t, DESK, SETTLE, "used in the second window").await;
-    f.send(a, VIEW, &[FOCUSED]);
-    f.send(a, VIEW, &[VISIBLE]);
-    other.send(b, VIEW, &[FOCUSED]);
-    holds_size(&f, &t, DESK, SETTLE, "the first one clicked and left").await;
-    assert!(told(&f, a).await.is_empty(), "the first one is never told another grid");
-    // A hidden attach never lays it out, even with nobody keeping the size.
-    f.send(a, CLOSE, b"");
-    wait_size(&f, &t, (120, 30), T, "the one left").await;
+    wait_size(&f, &t, (120, 30), T, "a window opening it in front").await;
     let (h, _) = attach(&f, policy(&t, (20, 10), "hidden")).await;
     f.send(h, DATA, b"\x1b");
     holds_size(&f, &t, (120, 30), SETTLE, "a hidden viewer").await;
-}
-
-/// A phone woken for a moment reports its canvas as it comes to the front
-/// (VIEW focused, its RESIZE) and is locked again within the settle: the
-/// program never reflows, the RESIZE waits for the settle like the VIEW. A
-/// flood of VIEW frames settles once, on the last one.
-#[tokio::test(flavor = "multi_thread")]
-async fn w7a_a_resize_during_the_settle_waits_for_it() {
-    let (s, f) = server_away(0.3).await;
-    let t = spawn_sh(&f, "wake").await;
-    let d = desk(&f, &t).await;
-    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
-    let (p, _) = attach(&phone, policy(&t, PHONE, "visible")).await;
-    holds_size(&f, &t, DESK, SETTLE, "opened in the background").await;
-    // The desktop away past size_away (else the phone never takes it).
-    f.send(d, VIEW, &[HIDDEN]);
-    holds_size(&f, &t, DESK, SETTLE, "the desktop away").await;
-    let _ = told(&f, d).await;
-    phone.send(p, VIEW, &[FOCUSED]);
-    phone.send(p, RESIZE, &resize(55, 22));
-    phone.send(p, VIEW, &[HIDDEN]);
-    holds_size(&f, &t, DESK, SETTLE, "woken and locked within the settle").await;
-    assert!(told(&f, d).await.is_empty(), "the desktop is told no grid at all");
-    // Kept in front this time: the settle takes the size it reported last.
     for _ in 0..200 {
-        phone.send(p, VIEW, &[VISIBLE]);
-        phone.send(p, VIEW, &[FOCUSED]);
+        f.send(a, VIEW, &[VISIBLE]);
+        f.send(a, VIEW, &[FOCUSED]);
     }
-    phone.send(p, RESIZE, &resize(56, 21));
-    wait_size(&f, &t, (56, 21), T, "the phone in front, at its latest size").await;
+    f.send(a, RESIZE, &resize(150, 40));
+    wait_size(&f, &t, (150, 40), T, "the pane clicked, at its latest size").await;
+    let _ = b;
 }
 
 /// The desktop that has the size blurs and comes back within the settle (a
-/// notification takes the focus for a moment) while the phone, in front too,
-/// is typed into: nothing moves, and the desktop is never told another grid.
+/// notification takes the focus for a moment): nothing moves, and the
+/// desktop is never told another grid.
 #[tokio::test(flavor = "multi_thread")]
-async fn w7a_a_key_during_the_holders_focus_bounce_moves_nothing() {
+async fn w7a_a_focus_bounce_moves_nothing() {
     let (s, f) = framed_server().await;
     let t = spawn_sh(&f, "bounce").await;
     let d = desk(&f, &t).await;
     let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
-    let (p, _) = attach(&phone, policy(&t, PHONE, "focused")).await;
-    holds_size(&f, &t, DESK, SETTLE, "the phone opened in front while the desktop is in use").await;
+    let (_p, _) = attach(&phone, policy(&t, PHONE, "visible")).await;
     let _ = told(&f, d).await;
     f.send(d, VIEW, &[HIDDEN]);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    phone.send(p, DATA, b"\x1b");
-    tokio::time::sleep(Duration::from_millis(30)).await;
     f.send(d, VIEW, &[FOCUSED]);
-    holds_size(&f, &t, DESK, SETTLE, "a key in the bounce").await;
+    holds_size(&f, &t, DESK, SETTLE, "a bounce").await;
     assert!(told(&f, d).await.is_empty(), "the desktop never reflowed");
 }
 

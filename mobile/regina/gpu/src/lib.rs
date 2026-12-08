@@ -24,6 +24,7 @@ use regina_frame::gesture::{Gesture, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
 use regina_frame::msg::{self as msgs, KeyAction, Msg, mods, view};
 use regina_frame::select::{self, Local};
+use regina_frame::viewport::{self as vp, Axis};
 use regina_frame::{Frame, Rgb, perf};
 use regina_render::{Quad, Renderer, View};
 use regina_render::fonts::Fonts;
@@ -169,6 +170,40 @@ pub struct Terminal {
     drag: Option<(f32, f32, bool)>,
     /// When a selection dragged to an edge last scrolled.
     edge_at: f64,
+    /// The viewport's font size (the `view_font` input, the `terminal_view_font` setting; a pinch over
+    /// the viewport sets it): 0 is the smallest whose cell is [`vp::MIN_READABLE_CELL`] wide.
+    view_font: f32,
+    /// The viewport over another screen's grid too large to read whole here (docs/viewer-size.md):
+    /// `None` when the canvas draws its grid whole.
+    cam: Option<Cam>,
+    /// Where the viewport starts now and where it is going, in points from the grid's first
+    /// column and row (NaN: not placed yet).
+    cam_at: (f32, f32),
+    cam_goal: (f32, f32),
+    /// When the viewport last eased toward its goal.
+    cam_tick: f64,
+    /// A finger put the viewport where it is: it stays there until what it follows (the value
+    /// kept here) moves.
+    cam_pinned: Option<Option<(u16, u16)>>,
+    /// A double tap asked for the whole grid instead of the readable view.
+    whole: bool,
+    /// The last small change of the screen (typing: row, first and last column), followed across
+    /// while the program hides its cursor.
+    typed: Option<(u16, u16, u16)>,
+}
+
+/// The viewport's geometry for the grid shown now ([`Terminal::fit`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cam {
+    /// Where the canvas's own grid would start (the area inside the padding), in points.
+    origin: (f32, f32),
+    /// The cell drawn, in points.
+    cell: (f32, f32),
+    /// Across (the content's columns) and down (every row).
+    x: Axis,
+    y: Axis,
+    /// The content's columns were drawn larger to fill the width (they fitted at the readable size).
+    grown: bool,
 }
 
 impl Default for Terminal {
@@ -218,6 +253,14 @@ impl Default for Terminal {
             pending_top: None,
             drag: None,
             edge_at: f64::NEG_INFINITY,
+            view_font: 0.0,
+            cam: None,
+            cam_at: (f32::NAN, f32::NAN),
+            cam_goal: (f32::NAN, f32::NAN),
+            cam_tick: f64::NEG_INFINITY,
+            cam_pinned: None,
+            whole: false,
+            typed: None,
         }
     }
 }
@@ -295,19 +338,28 @@ impl Terminal {
         let f = &self.frame;
         let grid = (f.cols, f.rows);
         if !f.mode(regina_frame::frame::modes::FITTED) || grid == (natural.cols, natural.rows) || grid.0 == 0 || grid.1 == 0 {
+            self.cam = None;
             return;
         }
         let base = self.font_now();
         let (scale, padding, padding_y) = (self.scale, self.padding, self.padding_y);
-        let Some(r) = self.renderer.as_mut() else { return };
-        let m = r.glyphs.metrics();
         let s = scale.max(0.1);
         let avail_w = (w as f32 / s - 2.0 * padding).max(1.0);
         let avail_h = (h as f32 / s - 2.0 * padding_y).max(1.0);
+        // Too large to read whole here (a desktop's grid on a phone): the readable view, unless a
+        // double tap asked for the whole grid.
+        let readable = self.readable_font();
+        let Some(r) = self.renderer.as_mut() else { return };
+        let m = r.glyphs.metrics();
         let (cw, ch) = (m.cell_w as f32 / s, m.cell_h as f32 / s);
         let k = (avail_w / (grid.0 as f32 * cw)).min(avail_h / (grid.1 as f32 * ch)).min(MAX_FIT_GROWTH);
         let floor = MIN_FIT_FONT.min(base);
         let mut font = (base * k).min(regina_frame::metrics::MAX_FONT.max(base)).max(floor);
+        if !self.whole && font < readable && self.camera(avail_w, avail_h, natural, readable) {
+            return;
+        }
+        self.cam = None;
+        let r = self.renderer.as_mut().unwrap();
         r.glyphs.set_size(font * scale);
         // Cells are whole pixels: a size can round up past the area. Smaller
         // until the whole grid fits (or the floor is reached).
@@ -328,6 +380,203 @@ impl Terminal {
         let x = natural.origin.0 + ((avail_w - grid.0 as f32 * cell_w) / 2.0).max(0.0);
         let y = natural.origin.1 + ((avail_h - grid.1 as f32 * cell_h) / 2.0).max(0.0);
         self.layout = Some(Layout { cols: grid.0, rows: grid.1, cell_w, cell_h, origin: (snap(x), snap(y)) });
+    }
+
+    /// The viewport's font: a pinch over it in progress, the size one settled on (`view_font`), or
+    /// the smallest whose cell is [`vp::MIN_READABLE_CELL`] points wide.
+    fn readable_font(&mut self) -> f32 {
+        if let Some(z) = self.gesture.view_zoom() {
+            return z;
+        }
+        if self.view_font > 0.0 {
+            return clamp_font(self.view_font);
+        }
+        let (scale, s) = (self.scale, self.scale.max(0.1));
+        let Some(r) = self.renderer.as_mut() else { return regina_frame::metrics::DEFAULT_FONT };
+        let keep = r.glyphs.metrics().px;
+        let mut font = regina_frame::metrics::MIN_FONT;
+        while font < regina_frame::metrics::MAX_FONT {
+            r.glyphs.set_size(font * scale);
+            if r.glyphs.metrics().cell_w as f32 / s >= vp::MIN_READABLE_CELL {
+                break;
+            }
+            font += 0.25;
+        }
+        r.glyphs.set_size(keep);
+        font
+    }
+
+    /// Lays the grid out through a viewport at the readable `font` (docs/viewer-size.md): the
+    /// content's columns (blank ones either side cropped) drawn at that size, or larger up to the
+    /// canvas's own font when they fit the width; the rows the canvas has room for. False when
+    /// there is no renderer.
+    fn camera(&mut self, avail_w: f32, avail_h: f32, natural: Layout, font: f32) -> bool {
+        let (scale, s) = (self.scale, self.scale.max(0.1));
+        let grid = (self.frame.cols, self.frame.rows);
+        let (lo, hi) = vp::content_cols(&self.frame).unwrap_or((0, grid.0 - 1));
+        let span = (hi - lo + 1) as f32;
+        let own = self.font.max(font);
+        let Some(r) = self.renderer.as_mut() else { return false };
+        r.glyphs.set_size(font * scale);
+        let cw = r.glyphs.metrics().cell_w as f32 / s;
+        let mut grown = false;
+        if span * cw < avail_w {
+            // The content fits at the readable size: as large as the width allows, up to the canvas's own font.
+            let mut f = (font * avail_w / (span * cw)).min(own);
+            r.glyphs.set_size(f * scale);
+            for _ in 0..16 {
+                if span * r.glyphs.metrics().cell_w as f32 / s <= avail_w + 0.01 || f <= font {
+                    break;
+                }
+                f = (f * 0.97).max(font);
+                r.glyphs.set_size(f * scale);
+            }
+            grown = f > font;
+        }
+        let m = r.glyphs.metrics();
+        let cell = (m.cell_w as f32 / s, m.cell_h as f32 / s);
+        let x = Axis { view: avail_w, lo: lo as f32 * cell.0, hi: (hi + 1) as f32 * cell.0 };
+        let y = Axis { view: avail_h, lo: 0.0, hi: grid.1 as f32 * cell.1 };
+        let fresh = self.cam.is_none_or(|c| c.cell != cell);
+        self.cam = Some(Cam { origin: natural.origin, cell, x, y, grown });
+        if fresh {
+            // Another size: placed at once where it should be, not eased from the last one's points.
+            self.cam_at = (f32::NAN, f32::NAN);
+        }
+        self.aim();
+        if fresh {
+            self.cam_at = self.cam_goal;
+        }
+        self.place_camera();
+        true
+    }
+
+    /// What the viewport follows: the cursor, else (a program that hides it) the last small change.
+    fn focus(&self) -> Option<(u16, u16)> {
+        self.frame.cursor.map(|c| (c.col, c.row)).or(self.typed.map(|(row, _, last)| (last, row)))
+    }
+
+    /// Where the viewport should be ([`vp::follow_x`], [`vp::follow_y`]), unless a finger put it
+    /// somewhere and what it follows has not moved since.
+    fn aim(&mut self) {
+        let Some(c) = self.cam else { return };
+        if let Some(at) = self.cam_pinned {
+            if at == self.focus() {
+                self.cam_goal = (c.x.clamp(self.cam_goal.0), c.y.clamp(self.cam_goal.1));
+                return;
+            }
+            self.cam_pinned = None;
+        }
+        let (cw, ch) = c.cell;
+        let across = match self.frame.cursor {
+            Some(cur) => Some((cur.col as f32 * cw, (cur.col + 1 + cur.wide as u16) as f32 * cw)),
+            None => self.typed.map(|(_, a, b)| (a as f32 * cw, (b + 1) as f32 * cw)),
+        };
+        let down = self.frame.cursor.map(|cur| (cur.row as f32 * ch, (cur.row + 1) as f32 * ch));
+        let used = vp::last_used_row(&self.frame).map(|r| (r + 1) as f32 * ch);
+        let from = if self.cam_goal.0.is_finite() { self.cam_goal.0 } else { c.x.lo };
+        self.cam_goal = (vp::follow_x(&c.x, from, across, vp::MARGIN_COLS * cw), vp::follow_y(&c.y, used, down, vp::MARGIN_ROWS * ch));
+        if !self.cam_at.0.is_finite() {
+            self.cam_at = self.cam_goal;
+        }
+    }
+
+    /// The layout for where the viewport is now: the grid's origin moved by it, on whole pixels.
+    fn place_camera(&mut self) {
+        let Some(c) = self.cam else { return };
+        let s = self.scale.max(0.1);
+        let snap = |v: f32| (v * s).round() / s;
+        let (x, y) = (c.x.clamp(self.cam_at.0), c.y.clamp(self.cam_at.1));
+        self.layout = Some(Layout { cols: self.frame.cols, rows: self.frame.rows, cell_w: c.cell.0, cell_h: c.cell.1, origin: (snap(c.origin.0 - x), snap(c.origin.1 - y)) });
+    }
+
+    /// The viewport is still on its way to where it should be.
+    fn camera_moving(&self) -> bool {
+        self.cam.is_some() && self.cam_at != self.cam_goal && self.cam_goal.0.is_finite()
+    }
+
+    /// One step of the viewport toward its goal at `now` (eased, [`vp::ease`]); true while it moves.
+    fn ease_camera(&mut self, now: f64) -> bool {
+        let dt = if self.cam_tick.is_finite() { (now - self.cam_tick).clamp(0.0, 100.0) } else { 16.0 };
+        self.cam_tick = now;
+        if !self.camera_moving() {
+            return false;
+        }
+        self.cam_at = (vp::ease(self.cam_at.0, self.cam_goal.0, dt), vp::ease(self.cam_at.1, self.cam_goal.1, dt));
+        self.place_camera();
+        self.camera_moving()
+    }
+
+    /// The part of the grid the canvas shows (the grid, cut to the area inside the padding when a
+    /// viewport shows part of it): top-left and bottom-right, in points.
+    fn shown_rect(&self) -> Option<((f32, f32), (f32, f32))> {
+        let l = self.layout?;
+        let (mut a, mut b) = (l.origin, (l.origin.0 + l.cols as f32 * l.cell_w, l.origin.1 + l.rows as f32 * l.cell_h));
+        if let Some(c) = self.cam {
+            a = (a.0.max(c.origin.0), a.1.max(c.origin.1));
+            b = (b.0.min(c.origin.0 + c.x.view), b.1.min(c.origin.1 + c.y.view));
+        }
+        Some((a, b))
+    }
+
+    /// A selection placed near the edge of a viewport that can move that way: the cells to move it
+    /// by (across, down), so the selection goes on past what is shown.
+    fn camera_edge(&self) -> Option<(i32, i32)> {
+        let (x, y, mouse) = self.drag?;
+        let c = self.cam?;
+        let ((x0, y0), (x1, y1)) = self.shown_rect()?;
+        let (zx, zy) = if mouse { (0.0, 0.0) } else { (c.cell.0 * 1.5, c.cell.1 * 0.5) };
+        let at = (c.x.clamp(self.cam_at.0), c.y.clamp(self.cam_at.1));
+        let can = |axis: &Axis, pos: f32, d: f32| (axis.clamp(pos + d) - pos).abs() > 0.01;
+        let dx = if x < x0 + zx && can(&c.x, at.0, -1.0) { -1 } else if x > x1 - zx && can(&c.x, at.0, 1.0) { 1 } else { 0 };
+        let dy = if y < y0 + zy && can(&c.y, at.1, -1.0) { -1 } else if y > y1 - zy && can(&c.y, at.1, 1.0) { 1 } else { 0 };
+        (dx != 0 || dy != 0).then_some((dx, dy))
+    }
+
+    /// A finger's travel and a double tap's toggle, taken from the recognizer: the viewport follows
+    /// the finger (and stays there), and what it cannot take at its top or bottom scrolls the
+    /// scrollback, posted with `at` (the finger).
+    fn take_camera(&mut self, at: (f32, f32)) {
+        let ((dx, dy), toggle) = self.gesture.take_camera();
+        if toggle {
+            self.whole = !self.whole;
+            self.cam_pinned = None;
+            self.relayout();
+            return;
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let Some(c) = self.cam else {
+            // The whole grid (no viewport to move): a drag scrolls the scrollback, as it always did.
+            let frame = self.frame.clone();
+            let link = move |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
+            let blank = |_: u16, _: u16| false;
+            if let Some(view) = self.gesture_view(&link, &blank) {
+                for m in self.gesture.scroll_rest(&view, dy, at) {
+                    self.post(m);
+                }
+            }
+            return;
+        };
+        let want = (self.cam_at.0 - dx, self.cam_at.1 - dy);
+        let to = (c.x.clamp(want.0), c.y.clamp(want.1));
+        self.cam_at = to;
+        self.cam_goal = to;
+        self.cam_pinned = Some(self.focus());
+        self.place_camera();
+        self.fresh = true;
+        let rest = to.1 - want.1;
+        if rest.abs() > 0.01 {
+            let frame = self.frame.clone();
+            let link = move |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
+            let blank = |_: u16, _: u16| false;
+            if let Some(view) = self.gesture_view(&link, &blank) {
+                for m in self.gesture.scroll_rest(&view, rest, at) {
+                    self.post(m);
+                }
+            }
+        }
     }
 
     /// How the canvas shows its terminal now (COMPAT W7a).
@@ -372,6 +621,11 @@ impl Terminal {
             Msg::Scroll(_) => self.scrolled_at = self.now_ms,
             Msg::Font(f) => {
                 self.font = clamp_font(*f);
+                self.relayout();
+            }
+            Msg::ViewFont(f) => {
+                self.view_font = clamp_font(*f);
+                self.whole = false;
                 self.relayout();
             }
             _ => {}
@@ -473,7 +727,12 @@ impl Terminal {
         }
         // A finger cannot go past a phone's screen: the outer part of the first and the last row counts.
         let zone = if mouse { 0.0 } else { l.cell_h * 0.3 };
-        let (top, bottom) = (l.origin.1 + zone, l.origin.1 + l.rows as f32 * l.cell_h - zone);
+        // Through a viewport: the rows shown, and only once it can move no further that way.
+        let ((_, shown_top), (_, shown_bottom)) = self.shown_rect()?;
+        if self.camera_edge().is_some_and(|(_, dy)| dy != 0) {
+            return None;
+        }
+        let (top, bottom) = (shown_top + zone, shown_bottom - zone);
         let past = if y < top { y - top } else if y > bottom { y - bottom } else { return None };
         let rows = (1 + (past.abs() / l.cell_h.max(1.0)) as i32).min(EDGE_MAX_ROWS);
         Some(if past < 0.0 { -rows } else { rows })
@@ -482,6 +741,25 @@ impl Terminal {
     /// A selection dragged to an edge scrolls the scrollback under it and takes in the row it brought in, as
     /// a desktop terminal does: the canvas's own copy moves at once, the terminal follows the same messages.
     fn edge_scroll(&mut self, now: f64) {
+        if let (Some((dx, dy)), Some((x, y, _)), Some(placing)) = (self.camera_edge(), self.drag, self.gesture.placing()) {
+            if now - self.edge_at < EDGE_EVERY_MS {
+                return;
+            }
+            self.edge_at = now;
+            let c = self.cam.unwrap();
+            let to = (c.x.clamp(self.cam_at.0 + dx as f32 * c.cell.0), c.y.clamp(self.cam_at.1 + dy as f32 * c.cell.1));
+            self.cam_at = to;
+            self.cam_goal = to;
+            self.cam_pinned = Some(self.focus());
+            self.place_camera();
+            let Some(l) = self.layout else { return };
+            let (col, row) = l.cell_at(x, y, 0.0);
+            self.post(match placing {
+                Some(end) => Msg::SelectHandle { end, col, row },
+                None => Msg::SelectTo { col, row },
+            });
+            return;
+        }
         let (Some(step), Some((x, y, _)), Some(l), Some(placing)) = (self.at_edge(), self.drag, self.layout, self.gesture.placing()) else {
             return;
         };
@@ -507,36 +785,46 @@ impl Terminal {
         self.pending_top = Some((next + base, self.sel_seq));
     }
 
-    fn gesture_view<'a>(&self, link: &'a dyn Fn(u16, u16) -> Option<String>) -> Option<GestureView<'a>> {
+    fn gesture_view<'a>(&self, link: &'a dyn Fn(u16, u16) -> Option<String>, blank: &'a dyn Fn(u16, u16) -> bool) -> Option<GestureView<'a>> {
         let layout = self.layout?;
+        let camera = self.cam.is_some();
+        // The whole grid a double tap asked for: a double tap on a blank goes back to the readable view.
+        let toggles = camera || self.whole;
         Some(GestureView {
             layout,
             mouse: self.frame.mode(regina_frame::frame::modes::MOUSE),
             // The handles where they are drawn: a handle follows the finger before the terminal answers.
             handles: (self.drawn().marks.start, self.drawn().marks.end),
             link_at: link,
-            font: self.font,
+            // Over a viewport a pinch zooms it: it starts from the viewport's font.
+            font: if camera { self.renderer.as_ref().map_or(self.font, |r| r.glyphs.metrics().px / self.scale.max(0.1)) } else { self.font },
+            camera: toggles.then_some(blank),
         })
     }
 
     fn pointer(&mut self, id: u32, phase: PointerPhase, x: f32, y: f32, at: f64) {
         let frame = self.frame.clone();
-        let link = move |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
-        let Some(view) = self.gesture_view(&link) else { return };
+        let link = |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
+        let blank = |c: u16, r: u16| frame.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
+        let Some(view) = self.gesture_view(&link, &blank) else { return };
         let phase = match phase {
             PointerPhase::Down => Phase::Down,
             PointerPhase::Move => Phase::Move,
             PointerPhase::Up => Phase::Up,
             PointerPhase::Cancel => Phase::Cancel,
         };
-        let zoom = self.gesture.zoom();
+        let zoom = (self.gesture.zoom(), self.gesture.view_zoom());
         let msgs = self.gesture.pointer(&view, id, phase, x, y, at);
+        if msgs.iter().any(|m| matches!(m, Msg::Tap { .. } | Msg::Mouse { action: msgs::MouseAction::Press, .. })) {
+            self.engage(at, true);
+        }
         // Where the pointer is now, before its messages place the selection: past an edge or back over the grid.
         self.drag = self.gesture.placing().map(|_| (x, y, false));
         for m in msgs {
             self.post(m);
         }
-        if zoom != self.gesture.zoom() {
+        self.take_camera((x, y));
+        if zoom != (self.gesture.zoom(), self.gesture.view_zoom()) {
             self.relayout();
         }
     }
@@ -600,7 +888,8 @@ impl Terminal {
         }
         let frame = self.frame.clone();
         let link = move |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
-        let Some(view) = self.gesture_view(&link) else { return };
+        let blank = |_: u16, _: u16| false;
+        let Some(view) = self.gesture_view(&link, &blank) else { return };
         let phase = match phase {
             PointerPhase::Down => Phase::Down,
             PointerPhase::Move => Phase::Move,
@@ -702,13 +991,20 @@ impl Surface for Terminal {
             ("bg", Value::str("")),
             ("bg_opacity", Value::Number(0.0)),
             ("bg_fit", Value::str("cover")),
+            ("view_font", Value::Number(0.0)),
         ]
     }
 
     fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures, family, bg, bg_opacity, bg_fit] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected 13 inputs, got {}", inputs.len())));
+        // `view_font` came last: a host bound with the 13 inputs before it draws the default viewport.
+        let (inputs, view_font) = match inputs {
+            [rest @ .., v] if inputs.len() == TERMINAL_ARITY => (rest, number(v, "view_font")?),
+            _ => (inputs, 0.0),
         };
+        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures, family, bg, bg_opacity, bg_fit] = inputs else {
+            return Err(SurfaceError(format!("terminal: expected {TERMINAL_ARITY} inputs, got {}", inputs.len())));
+        };
+        let view_font = if view_font > 0.0 { clamp_font(view_font) } else { 0.0 };
         let bg = bg.as_str().ok_or_else(|| SurfaceError("terminal.bg: expected a string".into()))?.to_string();
         let bg_opacity = number(bg_opacity, "bg_opacity")?.clamp(0.0, 1.0);
         let bg_fit = match bg_fit.as_str().ok_or_else(|| SurfaceError("terminal.bg_fit: expected a string".into()))? {
@@ -762,6 +1058,16 @@ impl Surface for Terminal {
             if f != self.frame {
                 self.fresh = true;
             }
+            // Typing in a program that hides its cursor: the small change the viewport follows across.
+            if f.session != self.frame.session || (f.cols, f.rows) != (self.frame.cols, self.frame.rows) {
+                self.typed = None;
+                self.cam_pinned = None;
+                self.whole = false;
+            } else if let Some(ch) = vp::changes(&self.frame, &f) {
+                if ch.small.is_some() {
+                    self.typed = ch.small;
+                }
+            }
             let fitted_changed = f.mode(regina_frame::frame::modes::FITTED) != self.frame.mode(regina_frame::frame::modes::FITTED);
             let regrid = grid != (self.frame.cols, self.frame.rows);
             let new_session = f.session != 0 && f.session != self.session;
@@ -809,9 +1115,24 @@ impl Surface for Terminal {
         if misfit {
             self.told = None;
         }
-        let relayout = misfit || refit || font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
+        // Through a viewport the content's columns and what it follows change with every frame: it is aimed again, and
+        // laid out again when the content no longer fits a width it was drawn larger for.
+        if let (false, Some(c)) = (refit, self.cam) {
+            let span = vp::content_cols(&self.frame).map_or(self.frame.cols, |(a, b)| b - a + 1) as f32;
+            if c.grown && span * c.cell.0 > c.x.view + 0.01 {
+                refit = true;
+            } else if let Some((a, b)) = vp::content_cols(&self.frame) {
+                self.cam = Some(Cam { x: Axis { lo: a as f32 * c.cell.0, hi: (b + 1) as f32 * c.cell.0, ..c.x }, ..c });
+            }
+        }
+        if !refit && self.cam.is_some() {
+            self.aim();
+            self.place_camera();
+        }
+        let relayout = misfit || refit || view_font != self.view_font || font != self.font || padding != self.padding || padding_y != self.padding_y || cell_width != self.cell_width || ligatures != self.ligatures || family != self.family;
         self.ligatures = ligatures;
         self.family = family;
+        self.view_font = view_font;
         self.padding_y = padding_y;
         self.cell_width = cell_width;
         self.font = font;
@@ -844,10 +1165,13 @@ impl Surface for Terminal {
         // Never while typing or while the screen changes (`ACTIVE_MS`).
         if self.gesture.animating()
             || self.gesture.zoom().is_some()
+            || self.gesture.view_zoom().is_some()
+            || self.camera_moving()
             || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5
             || self.now_ms - self.hovered_at < 300.0
             || self.fresh
             || self.at_edge().is_some()
+            || self.camera_edge().is_some()
             || self.now_ms - self.active_at < ACTIVE_MS
         {
             0
@@ -883,14 +1207,22 @@ impl Surface for Terminal {
                 self.mouse(*phase, *buttons, held, *x, *y, *at_ms);
             }
             InputEvent::Pointer { id, phase, x, y, at_ms, .. } => {
+                // A finger focuses the terminal (W7a: the screen focused last has the size) only by a tap
+                // ([`Terminal::pointer`]): a drag, a pinch, a long press to read or select is reading.
                 self.now_ms = self.now_ms.max(*at_ms);
-                if *phase == PointerPhase::Down {
-                    self.engage(*at_ms, true);
-                }
                 self.pointer(*id, *phase, *x, *y, *at_ms);
             }
-            InputEvent::Wheel { dy, x, y, ctrl_key, at_ms, .. } => {
+            InputEvent::Wheel { dx, dy, x, y, ctrl_key, at_ms, .. } => {
                 self.engage(*at_ms, false);
+                // A sideways wheel (a trackpad's, Shift+wheel) moves a viewport across.
+                if let (Some(c), true) = (self.cam, *dx != 0.0 && !*ctrl_key) {
+                    let to = (c.x.clamp(self.cam_at.0 + dx * self.scroll_speed), self.cam_at.1);
+                    self.cam_at = to;
+                    self.cam_goal = to;
+                    self.cam_pinned = Some(self.focus());
+                    self.place_camera();
+                    self.fresh = true;
+                }
                 if *ctrl_key {
                     // A trackpad pinch (or Ctrl+wheel): the font.
                     self.post(Msg::Font(clamp_font(self.font * (1.0 - dy / 200.0))));
@@ -926,7 +1258,10 @@ impl Surface for Terminal {
                             self.relayout();
                         }
                     }
-                    (Some("bottom"), None) => self.post(Msg::ScrollBottom),
+                    (Some("bottom"), None) => {
+                        self.cam_pinned = None;
+                        self.post(Msg::ScrollBottom)
+                    }
                     (Some("clear-selection"), None) => self.post(Msg::SelectClear),
                     _ => {}
                 }
@@ -971,12 +1306,16 @@ impl Surface for Terminal {
         }
         // The gesture clock: long presses and flings.
         let frame_now = self.frame.clone();
-        let link = move |c: u16, r: u16| frame_now.link_at(c, r).map(|l| l.uri.clone());
-        if let Some(view) = self.gesture_view(&link) {
+        let link = |c: u16, r: u16| frame_now.link_at(c, r).map(|l| l.uri.clone());
+        let blank = |c: u16, r: u16| frame_now.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
+        if let Some(view) = self.gesture_view(&link, &blank) {
             for m in self.gesture.tick(&view, frame.now_ms) {
                 self.post(m);
             }
         }
+        // A fling over the viewport moves it.
+        self.take_camera((self.size.0 / 2.0, self.size.1 / 2.0));
+        let easing = self.ease_camera(frame.now_ms);
         self.edge_scroll(frame.now_ms);
         if self.local.as_ref().is_some_and(|l| !l.placing && frame.now_ms - l.done_at > LOCAL_SELECTION_MS) {
             self.local = None;
@@ -1133,9 +1472,12 @@ impl Surface for Terminal {
                 || self.frame.cells.iter().any(|c| c.attrs.has(regina_frame::Attrs::BLINK)));
         self.gesture.animating()
             || self.gesture.zoom().is_some()
+            || self.gesture.view_zoom().is_some()
+            || easing
             || since_scroll < INDICATOR_MS + 400.0
             || blinking
             || self.at_edge().is_some()
+            || self.camera_edge().is_some()
             || !self.out.is_empty()
     }
 }
@@ -1458,7 +1800,7 @@ fn terminal() -> Box<dyn Surface> {
 /// checks it against that list on each bind (expo/exact f5da9e75b): a mismatch fails the
 /// bind, the surface never renders, the canvas never reports its size and the terminal
 /// never attaches (it stayed blank on Android).
-const TERMINAL_ARITY: usize = 13;
+const TERMINAL_ARITY: usize = 14;
 
 pub static REGISTRY: Registry = Registry { surfaces: &[("terminal", TERMINAL_ARITY, terminal)], shaders: &[] };
 
@@ -1466,6 +1808,9 @@ exact_gpu::module!(REGISTRY);
 
 #[cfg(test)]
 mod selection_tests;
+
+#[cfg(test)]
+mod viewport_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1932,6 +2277,11 @@ mod tests {
         let natural = t.layout.unwrap();
         let _ = t.messages();
         bind_frame(&mut t, &fitted(190, 48, 7));
+        // Readable by default: a viewport over it (docs/viewer-size.md), the whole grid on a double tap.
+        assert!(t.cam.is_some() && t.layout.unwrap().cell_w >= vp::MIN_READABLE_CELL);
+        t.whole = true;
+        t.relayout();
+        assert!(t.cam.is_none());
         let l = t.layout.unwrap();
         assert_eq!((l.cols, l.rows), (190, 48), "the core's grid, whole");
         assert!(l.cols as f32 * l.cell_w <= 390.0 - 8.0 + 0.5, "fits the width: {l:?}");
@@ -2017,7 +2367,12 @@ mod tests {
                 bind_frame(t, &fitted(grid.0, grid.1, session));
                 let l = t.layout.unwrap();
                 assert_eq!((l.cols, l.rows), grid, "the core's grid, whole");
-                if grid != own_grid {
+                if grid != own_grid && w < 1000.0 {
+                    // The desktop's grid on the phone: the readable viewport, cells with their own proportions.
+                    assert!(t.cam.is_some() && l.cell_w >= vp::MIN_READABLE_CELL - 0.01, "readable: {l:?}");
+                    let drawn = l.cell_w / l.cell_h;
+                    assert!(((drawn - ratio) / ratio).abs() <= 0.08, "scaled, not stretched: {drawn} vs {ratio}");
+                } else if grid != own_grid {
                     assert_letterboxed(&l, if w > 1000.0 { &natural_desk } else { &natural_phone }, if w > 1000.0 { 2.0 } else { 3.0 }, (w, h), 4.0, 4.0);
                     // Cells keep their proportions (a whole-pixel rounding apart).
                     let drawn = l.cell_w / l.cell_h;
