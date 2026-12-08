@@ -100,7 +100,7 @@ to the system, and never `file:`:
 | Windows | `explorer` | `explorer /select,` for a local file |
 
 Over SFTP, Linux file managers mount the link themselves (GIO's gvfs for Nautilus, Nemo, Caja and
-Thunar with `gvfs-backends`; KIO for Dolphin with `kio-extras`); they use your SSH keys and
+Thunar: the `gvfs` package on Arch and Fedora, `gvfs-backends` on Debian and Ubuntu; KIO for Dolphin with `kio-extras`); they use your SSH keys and
 `~/.ssh/config`. **Finder does not open `sftp://`**: on a Mac a remote link goes to the app that
 registered the scheme (Cyberduck, ForkLift, Transmit, Mountain Duck), and with none macOS says it
 cannot open it. On Windows a remote link goes to the scheme's registered app (WinSCP registers
@@ -108,17 +108,26 @@ cannot open it. On Windows a remote link goes to the scheme's registered app (Wi
 
 `gio open sftp://user@host/dir/` alone fails with "The specified location is not mounted" until
 something mounted that host: the file manager is asked first because it mounts it itself. Without
-`gvfs-backends` (or Arch's `gvfs-sftp`) Nautilus, Nemo and Thunar cannot open `sftp://` at all, and
+the sftp backend (`gvfs` on Arch, where no `gvfs-sftp` package exists, and Fedora; `gvfs-backends`
+on Debian and Ubuntu) Nautilus, Nemo and Thunar cannot open `sftp://` at all, and
 Dolphin needs `kio-extras`: the toast then names the package.
 
 ## URLs on the Linux desktop
 
 Exact's `openURL` has no shell on its Linux host: it writes `exact: openURL unsupported on the
 headless/DRM host` to standard error and opens nothing. So on Linux the data crate opens a
-terminal's URL itself (`opener::open_url`: `gio open`, else `xdg-open`; only `http`, `https`,
-`mailto`, `tel`, `ftp`, `sftp`, `ssh`, `magnet` and `news`; a `file://` link is shown in the file
-manager like a path, never run), and says "Opening …" or why it could not. macOS and Windows still
-go through `openURL`.
+terminal's URL itself (`opener::open_url`: `gio open -- <url>`, else `xdg-open <url>`, one argument,
+no shell), and says "Opening …" or why it could not. macOS and Windows still go through `openURL`.
+
+What it opens is what Exact's `openURL` takes on the other desktops and nothing more: `http` and
+`https` with a host, `mailto` and `tel`. The URL may come from an OSC 8 link, whose target the
+program chose and the screen does not show, so anything else is refused with a toast ("Not opening a
+ssh: link"): `javascript:`, `data:`, `vbscript:`, `ssh:` and `sftp:` (their handlers connect to a host
+the output named), `smb:`, `magnet:`, an app's own scheme (`vscode:`, `steam:`). So is a URL with a
+blank or a control character in it, one that starts with `-`, or one over 8 KiB. A `file://` link (or
+`file://localhost/`) on this computer is shown in the file manager like a path, never run; one that
+names another host is refused. The `sftp://` links of remote file paths are built by the app itself
+(above), not taken from the output.
 
 ## When a click does nothing
 
@@ -136,9 +145,10 @@ The screen's own check waits for typing to pause, by the wall clock (`TYPING_PAU
 headless test that types and clicks within the same instant relies on the click's own question.
 
 Each step is written to the **links log**: `file-links.log` in the app's folder
-(`~/.config/regina-app/file-links.log` on Linux, at most 256 KiB, the older half in
-`file-links.log.old`). `REGINA_LINK_LOG=1` prints it to standard error instead, a file path writes it
-there, `0` turns it off. A line looks like
+(`~/.config/regina-app/file-links.log` on Linux, private to you (0600), at most 256 KiB before it
+moves to `file-links.log.old`). A URL's password, query and fragment, where a token travels, are
+never written there nor shown in a toast (`https://example.com/cb?…`). `REGINA_LINK_LOG=1` prints it
+to standard error instead, a file path writes it there, `0` turns it off. A line looks like
 
 ```
 regina-link 1765170000000 demoair~2: paths NOT checked (the core has no terminal.paths): links without the check: 2 of 2 placed
