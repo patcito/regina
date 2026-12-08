@@ -243,11 +243,46 @@ fn run_why(program: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `program args` and returns its trimmed stdout when it exits 0 within 500 ms.
+/// Runs `program args` and waits up to `timeout_ms` for it to exit, returning `Ok(())` on exit 0
+/// or `Err(last_stderr_line)` on failure/timeout (killing a hung child). Used for `gio mount`,
+/// where an SSH handshake can take several seconds and must finish before `gio info`.
 #[allow(dead_code)]
-fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
+fn run_wait(program: &str, args: &[&str], timeout_ms: u64) -> Result<(), String> {
+    let mut child = match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            crate::links_log::line(|| format!("run {program} {args:?}: not started ({e})"));
+            return Err(format!("{program} is not installed"));
+        }
+    };
+    let steps = (timeout_ms / 25).max(1);
+    for _ in 0..steps {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut e, &mut err);
+                }
+                let last = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_string();
+                crate::links_log::line(|| format!("run {program} {args:?}: exit {:?} {last:?}", status.code()));
+                return if status.success() { Ok(()) } else { Err(if last.is_empty() { format!("{program} exited with {status}") } else { last }) };
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    crate::links_log::line(|| format!("run {program} {args:?}: timed out after {timeout_ms} ms"));
+    Err(format!("{program} timed out"))
+}
+
+/// Runs `program args` and returns its stdout when it exits 0 within `timeout_ms`.
+#[allow(dead_code)]
+fn run_stdout_timeout(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
     let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    for _ in 0..20 {
+    let steps = (timeout_ms / 25).max(1);
+    for _ in 0..steps {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
@@ -268,17 +303,37 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
     None
 }
 
-/// Validates a `.desktop` application id returned by `xdg-mime` or `gio mime`: a plain basename
-/// ending in `.desktop` with no path separators, whitespace, control characters or leading `-`.
+/// Runs `program args` and returns its stdout when it exits 0 within 500 ms.
+#[allow(dead_code)]
+fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
+    run_stdout_timeout(program, args, 500)
+}
+
+/// Parses the `local path: /run/user/.../gvfs/...` line from `gio info` output.
+#[allow(dead_code)]
+fn parse_gio_local_path(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("local path:") {
+            let path = rest.trim();
+            if path.starts_with('/') && !path.contains(['\0', '\n', '\r']) {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Validates a `.desktop` application id returned by `xdg-mime` or `gio mime`: a non-empty stem
+/// followed by `.desktop`, restricted to `[A-Za-z0-9._-]`, with no leading `-` and no `..`.
 #[allow(dead_code)]
 fn parse_desktop_id(raw: &str) -> Option<String> {
     let id = raw.trim();
-    if id.is_empty()
+    let stem = id.strip_suffix(".desktop")?;
+    if stem.is_empty()
         || id.starts_with('-')
-        || !id.ends_with(".desktop")
-        || id.contains(['/', '\\', '\0'])
         || id.contains("..")
-        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
         return None;
     }
@@ -336,19 +391,24 @@ fn gvariant_strv(item: &str) -> String {
 mod imp {
     use super::*;
 
-    pub fn open(target: &str, folder: &str, dir: bool) -> Opened {
-        // The file manager itself first: a file selected in its folder (ShowItems), a folder opened
-        // (ShowFolders). It mounts an `sftp://` location itself, where `gio open` cannot.
-        let uri = if target.starts_with('/') { file_uri(target) } else { target.to_string() };
-        let items = gvariant_strv(&uri);
+    /// Calls `org.freedesktop.FileManager1.ShowFolders` or `ShowItems` via `gdbus`.
+    fn file_manager1(uri: &str, dir: bool) -> bool {
+        let items = gvariant_strv(uri);
         let method = if dir { "org.freedesktop.FileManager1.ShowFolders" } else { "org.freedesktop.FileManager1.ShowItems" };
-        if run("gdbus", &["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", method, &items, ""]) {
+        run("gdbus", &["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", method, &items, ""])
+    }
+
+    /// Opens a local path (on disk or via a GVfs FUSE mount): `FileManager1` with `file://…` first
+    /// (selecting a file with `ShowItems`, opening a folder with `ShowFolders`), then `gio open`,
+    /// then `xdg-open` on the folder.
+    fn open_local(target: &str, folder: &str, dir: bool) -> Opened {
+        if file_manager1(&file_uri(target), dir) {
             return Ok(target.to_string());
         }
         let at = if dir { target } else { folder };
         // What `gio open` and `xdg-open` get is a folder, never a file (they would open it with its
-        // default app): a local one is checked on disk; a remote one is a link to a folder (`…/`).
-        if at.starts_with('/') && !std::path::Path::new(at).is_dir() {
+        // default app): checked on disk.
+        if !std::path::Path::new(at).is_dir() {
             return Err(format!("No file manager opened {target}: {at} is not a folder here"));
         }
         // `--`: whatever follows is the location, never an option (GLib's option parser stops there).
@@ -356,23 +416,74 @@ mod imp {
         if gio.is_ok() {
             return Ok(at.to_string());
         }
-        // An unmounted remote location (`sftp://…`): `gio open` fails with "not mounted" until gvfs
-        // mounts it, and `xdg-open` rarely has an `x-scheme-handler/sftp` entry. Mount over SSH first
-        // (non-interactive, succeeds when an SSH key or agent is available), else launch the default
-        // `inode/directory` file manager (Folio, Nautilus, Thunar, Dolphin, …) directly with the URI.
-        if !at.starts_with('/') {
-            if run("gio", &["mount", "--", at]) && run("gio", &["open", "--", at]) {
-                return Ok(at.to_string());
+        if let Err(why) = run_why("xdg-open", &[at]) {
+            let why = gio.err().filter(|g| !g.is_empty()).unwrap_or(why);
+            return Err(format!("No file manager opened {at} ({why})"));
+        }
+        Ok(at.to_string())
+    }
+
+    /// Mounts a remote GVfs location (`sftp://…`), waiting up to 8 s for the SSH handshake to finish.
+    /// Exit 0 or an "already mounted" message both mean the mount is ready.
+    fn gio_mount(uri: &str) -> Result<(), String> {
+        match run_wait("gio", &["mount", "--", uri], 8_000) {
+            Ok(()) => Ok(()),
+            Err(why) if why.to_ascii_lowercase().contains("already mounted") => Ok(()),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Resolves a mounted GVfs URI to its local FUSE path (`/run/user/…/gvfs/…`) via `gio info`.
+    fn gio_local_path(uri: &str) -> Option<String> {
+        let out = run_stdout_timeout("gio", &["info", "--", uri], 2_000)?;
+        let local = parse_gio_local_path(&out)?;
+        std::path::Path::new(&local).exists().then_some(local)
+    }
+
+    pub fn open(target: &str, folder: &str, dir: bool) -> Opened {
+        if target.starts_with('/') {
+            return open_local(target, folder, dir);
+        }
+        let at = if dir { target } else { folder };
+        // Remote URI (e.g. `sftp://…`): some FileManager1 implementations (such as Folio) only
+        // accept local `file://` URLs and silently return D-Bus success without opening a window
+        // when handed an `sftp://` URI. Mount via GVfs first and resolve the local FUSE path so
+        // FileManager1 / gio / xdg-open receive a real local `file://` path (including `ShowItems`
+        // selection for a remote file).
+        let mount_err = gio_mount(at).err();
+        let resolved = gio_local_path(target)
+            .map(|p| (p, dir))
+            .or_else(|| (!dir).then(|| gio_local_path(at).map(|p| (p, true))).flatten());
+        if let Some((local, local_dir)) = resolved {
+            let local_dir = local_dir && std::path::Path::new(&local).is_dir();
+            let local_folder = if local_dir { local.clone() } else { regina_app::file_links::parent(&local) };
+            crate::links_log::line(|| format!("gvfs local path for {target:?}: {local:?} (dir {local_dir})"));
+            if open_local(&local, &local_folder, local_dir).is_ok() {
+                return Ok(target.to_string());
             }
-            if let Some(desktop_id) = default_file_manager() {
-                if run("gtk-launch", &[&desktop_id, at]) {
-                    return Ok(at.to_string());
-                }
+        }
+        // Fallback when GVfs FUSE is unavailable (e.g. KDE KIO without gvfs-fuse):
+        // try `gio open`, then FileManager1 with the remote URI, then the default file manager
+        // directly via `gtk-launch`, then `xdg-open`.
+        let gio = run_why("gio", &["open", "--", at]);
+        if gio.is_ok() {
+            return Ok(at.to_string());
+        }
+        if file_manager1(target, dir) {
+            return Ok(target.to_string());
+        }
+        if let Some(desktop_id) = default_file_manager() {
+            if run("gtk-launch", &["--", &desktop_id, at]) {
+                return Ok(at.to_string());
             }
         }
         if let Err(why) = run_why("xdg-open", &[at]) {
-            let why = gio.err().filter(|g| !g.is_empty()).unwrap_or(why);
-            return Err(if at.starts_with('/') { format!("No file manager opened {at} ({why})") } else { failed_hint(at, &why) });
+            let why = gio
+                .err()
+                .filter(|g| !g.is_empty())
+                .or(mount_err)
+                .unwrap_or(why);
+            return Err(failed_hint(at, &why));
         }
         Ok(at.to_string())
     }
@@ -422,7 +533,9 @@ mod imp {
         if target.contains("://") {
             // The registered handler of the scheme (explorer hands a URL to it).
             let at = if dir { target } else { folder };
-            return run_why("explorer.exe", &[at]).map(|()| at.to_string()).map_err(|why| failed_hint(at, &why));
+            return run_why("explorer.exe", &[at])
+                .map(|()| at.to_string())
+                .map_err(|why| format!("Windows has no app for {} ({why})", at.split(':').next().unwrap_or("this link")));
         }
         let native = target.replace('/', "\\");
         if dir {
@@ -573,15 +686,21 @@ mod tests {
     }
 
     /// End to end on Linux with stub openers on PATH that only log their arguments (nothing real is
-    /// started): a remote folder goes to the file manager's ShowFolders first, a file to ShowItems; with
-    /// no file manager on the bus, `gio open` says "not mounted" for an sftp:// folder and the notice
-    /// says what to install; a URL goes to `gio open`.
+    /// started): a remote `sftp://` link mounts via `gio mount`, resolves its GVfs `local path:` via
+    /// `gio info`, and opens that local `file://` path through `FileManager1` (so Folio and other
+    /// local-only `FileManager1` implementations open it and select remote files); already-mounted
+    /// locations work too; without a GVfs local path, falls back to `gio open`, `FileManager1`,
+    /// `gtk-launch -- <default_file_manager>`, and `xdg-open`.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     #[test]
     fn the_linux_chain_with_stub_openers() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("regina-stub-openers-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let gvfs_shots = dir.join("gvfs").join("sftp:host=box,user=pat").join("home/pat/shots");
+        std::fs::create_dir_all(&gvfs_shots).unwrap();
+        let gvfs_file = gvfs_shots.join("a.png");
+        std::fs::write(&gvfs_file, b"png").unwrap();
         let log = dir.join("argv.log");
         let stub = |name: &str, code: i32, err: &str| {
             let p = dir.join(name);
@@ -589,25 +708,74 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         let path = std::env::var("PATH").unwrap_or_default();
-        // SAFETY: only this test runs gdbus, gio and xdg-open.
+        // SAFETY: only this test runs gdbus, gio, xdg-mime, gtk-launch and xdg-open.
         unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
         let read = || std::fs::read_to_string(&log).unwrap_or_default();
-        // A file manager answers ShowFolders: done.
+
+        // 1. Remote sftp:// folder & file with GVfs FUSE mount: mounts via `gio mount`, resolves
+        // `local path:` via `gio info`, and calls FileManager1 with `file://…/gvfs/…` (never raw `sftp://`).
         stub("gdbus", 0, "");
-        stub("gio", 2, "gio: sftp://pat@box/home/pat/shots/: The specified location is not mounted");
         stub("xdg-open", 4, "xdg-open: no method available");
+        let gio_gvfs = dir.join("gio");
+        std::fs::write(
+            &gio_gvfs,
+            format!(
+                "#!/bin/sh\necho \"gio $*\" >> '{}'\ncase \"$1\" in\n  mount) exit 0 ;;\n  info)\n    case \"$3\" in\n      */a.png) echo 'display name: a.png'; echo 'local path: {}'; exit 0 ;;\n      *) echo 'display name: shots'; echo 'local path: {}'; exit 0 ;;\n    esac ;;\n  *) echo 'gio: not mounted' >&2; exit 2 ;;\nesac\n",
+                log.display(),
+                gvfs_file.display(),
+                gvfs_shots.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gio_gvfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let before = read();
         assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
-        assert!(read().contains("org.freedesktop.FileManager1.ShowFolders ['sftp://pat@box/home/pat/shots/']"), "{}", read());
-        assert_eq!(super::imp::open("sftp://pat@box/home/pat/a.png", "sftp://pat@box/home/pat/", false), Ok("sftp://pat@box/home/pat/a.png".into()));
-        assert!(read().contains("org.freedesktop.FileManager1.ShowItems ['sftp://pat@box/home/pat/a.png']"), "{}", read());
-        // No file manager on the bus and nothing mounts or launches it: gio's own words and what to install.
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains("gio mount -- sftp://pat@box/home/pat/shots/"), "{after}");
+        assert!(after.contains(&format!("org.freedesktop.FileManager1.ShowFolders ['file://{}']", gvfs_shots.display())), "{after}");
+        assert!(!after.contains("ShowFolders ['sftp://"), "must pass local file:// URI to FileManager1, not raw sftp://: {after}");
+
+        let before = read();
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/a.png", "sftp://pat@box/home/pat/shots/", false), Ok("sftp://pat@box/home/pat/shots/a.png".into()));
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains(&format!("org.freedesktop.FileManager1.ShowItems ['file://{}']", gvfs_file.display())), "{after}");
+        assert!(!after.contains("ShowItems ['sftp://"), "{after}");
+
+        // 2. Works when `gio mount` exits non-zero with "Location is already mounted".
+        std::fs::write(
+            &gio_gvfs,
+            format!(
+                "#!/bin/sh\necho \"gio $*\" >> '{}'\ncase \"$1\" in\n  mount) echo 'gio: sftp://pat@box/home/pat/shots/: Location is already mounted' >&2; exit 1 ;;\n  info) echo 'local path: {}'; exit 0 ;;\n  *) exit 2 ;;\nesac\n",
+                log.display(),
+                gvfs_shots.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gio_gvfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = read();
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains(&format!("ShowFolders ['file://{}']", gvfs_shots.display())), "{after}");
+
+        // 3. Fallback when `gio info` has no `local path:` (e.g. KDE KIO without gvfs-fuse):
+        // FileManager1 answers with the raw sftp:// URI.
+        stub("gio", 2, "gio: sftp://pat@box/home/pat/shots/: The specified location is not mounted");
+        let before = read();
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains("org.freedesktop.FileManager1.ShowFolders ['sftp://pat@box/home/pat/shots/']"), "{after}");
+
+        // 4. No GVfs local path, no FileManager1 on the bus, nothing mounts or launches:
+        // returns gio's own words and what to install.
         stub("gdbus", 1, "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown");
         stub("xdg-mime", 1, "");
         stub("gtk-launch", 1, "not found");
         let e = super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true).unwrap_err();
         assert!(e.contains("not mounted") && e.contains("gvfs") && e.contains("kio-extras"), "{e}");
         assert!(read().contains("gio open -- sftp://pat@box/home/pat/shots/") && read().contains("xdg-open sftp://pat@box/home/pat/shots/"), "{}", read());
-        // No FileManager1 on the bus, gio mount fails, default file manager (e.g. Folio) opens the sftp:// URI directly via gtk-launch.
+
+        // 5. No GVfs local path, no FileManager1: default file manager opens via `gtk-launch -- <id> <uri>`.
         let xdg_mime = dir.join("xdg-mime");
         std::fs::write(&xdg_mime, format!("#!/bin/sh\necho \"xdg-mime $*\" >> '{}'\necho 'folio.desktop'\nexit 0\n", log.display())).unwrap();
         std::fs::set_permissions(&xdg_mime, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -615,34 +783,22 @@ mod tests {
         let before = read();
         assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
         let after = read()[before.len()..].to_string();
-        assert!(after.contains("gtk-launch folio.desktop sftp://pat@box/home/pat/shots/"), "{after}");
-        // When gio mount succeeds, the second gio open succeeds without needing gtk-launch.
-        let gio_script = dir.join("gio");
-        let mounted = dir.join("mounted");
-        std::fs::write(
-            &gio_script,
-            format!(
-                "#!/bin/sh\necho \"gio $*\" >> '{}'\nif [ \"$1\" = \"mount\" ]; then touch '{}'; exit 0; fi\nif [ \"$1\" = \"open\" ] && [ -f '{}' ]; then exit 0; fi\necho 'gio: not mounted' >&2\nexit 2\n",
-                log.display(),
-                mounted.display(),
-                mounted.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gio_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let before = read();
-        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
-        let after = read()[before.len()..].to_string();
-        assert!(after.contains("gio mount -- sftp://pat@box/home/pat/shots/") && !after.contains("gtk-launch"), "{after}");
-        // Restore gio stub for the rest of the test.
-        stub("gio", 2, "gio: sftp://pat@box/home/pat/shots/: The specified location is not mounted");
-        // Desktop id parser rejects unsafe values.
+        assert!(after.contains("gtk-launch -- folio.desktop sftp://pat@box/home/pat/shots/"), "{after}");
+
+        // 6. Parsers for `gio info` local path and `.desktop` ids.
+        assert_eq!(
+            super::parse_gio_local_path("display name: shots\nlocal path: /run/user/1000/gvfs/sftp:host=box/home/pat/shots\n"),
+            Some("/run/user/1000/gvfs/sftp:host=box/home/pat/shots".into())
+        );
+        assert_eq!(super::parse_gio_local_path("display name: shots\nuri: sftp://box/x\n"), None);
+        assert_eq!(super::parse_gio_local_path("local path: relative/path\n"), None);
         assert_eq!(super::parse_desktop_id("folio.desktop\n"), Some("folio.desktop".into()));
         assert_eq!(super::parse_gio_mime_default("Default application for 'inode/directory': org.gnome.Nautilus.desktop\nRegistered applications:\n"), Some("org.gnome.Nautilus.desktop".into()));
-        for bad in ["", "-x.desktop", "../evil.desktop", "a/b.desktop", "folio", "a b.desktop"] {
+        for bad in ["", ".desktop", "-x.desktop", "../evil.desktop", "a/b.desktop", "folio", "a b.desktop", "a$b.desktop"] {
             assert_eq!(super::parse_desktop_id(bad), None, "{bad:?}");
         }
-        // A local file whose folder is no folder (a hostile `/home/u/run.sh/x`): nothing gets the
+
+        // 7. A local file whose folder is no folder (a hostile `/home/u/run.sh/x`): nothing gets the
         // `run.sh` to open, only the file manager's ShowItems was asked.
         let file = dir.join("run.sh");
         std::fs::write(&file, "#!/bin/sh\n").unwrap();
@@ -652,7 +808,8 @@ mod tests {
         assert!(e.contains("is not a folder"), "{e}");
         let after = read()[before.len()..].to_string();
         assert!(after.contains("ShowItems") && !after.contains("gio ") && !after.contains("xdg-open"), "{after}");
-        // A URL: gio open, after `--`.
+
+        // 8. A URL: gio open, after `--`.
         stub("gio", 0, "");
         assert_eq!(super::imp::open_url("https://example.com/a"), Ok(()));
         assert!(read().contains("gio open -- https://example.com/a"), "{}", read());
