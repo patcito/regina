@@ -828,10 +828,11 @@ fn offPair(o: string): string = `${nth(o.split("|"), 0)}|${nth(o.split("|"), 1)}
 fn toggled(xs: string[], s: string): string[] = xs.includes(s) ? xs.filter(x => x != s) : xs.concat([s])
 fn moved(xs: string[], k: string, d: number): string[] = movedAt(xs, xs.indexOf(k), xs.indexOf(k) + d)
 fn movedAt(xs: string[], i: number, j: number): string[] = i < 0 or j < 0 or j >= xs.length ? xs : xs.map((x, n) => n == i ? xs.at(j) : n == j ? xs.at(i) : some(x)).map(o => match o { case some(v) => v, case none => "" })
-// The desktop tab strip and Go to...: what a tab is called (the name the person gave it, else where its terminal is,
-// else its title or number), what a Go to... row says (the name the person gave the tab, else the sidebar's title
-// for its terminal, else its number), and whether a row matches (its words, what it is doing, its space and host).
-fn tabText(t: TabItem): string = t.name != "" ? t.name : (t.cwd != "" ? t.cwd : (t.title != "" ? t.title : t.label))
+// The desktop tab strip and Go to...: what a tab is called (the name the person gave it, else for an agent tab its
+// live sidebar status or sidebar title, else where its terminal is, else its title or number), what a Go to... row
+// says (the name the person gave the tab, else the sidebar's title for its terminal, else its number), and whether a
+// row matches (its words, what it is doing, its space and host).
+fn tabText(t: TabItem): string = t.name != "" ? t.name : (t.agent ? (t.detail != "" ? t.detail : (t.title != "" ? t.title : (t.cwd != "" ? t.cwd : t.label))) : (t.cwd != "" ? t.cwd : (t.title != "" ? t.title : t.label)))
 fn goText(t: TabItem): string = t.name != "" ? t.name : (t.title != "" ? t.title : t.label)
 fn goMatches(s: GoSpace, t: TabItem, q: string): bool = q == "" or s.name.toLowerCase().includes(q) or s.hostName.toLowerCase().includes(q) or t.name.toLowerCase().includes(q) or t.label.toLowerCase().includes(q) or t.cwd.toLowerCase().includes(q) or t.title.toLowerCase().includes(q) or t.detail.toLowerCase().includes(q) or t.program.toLowerCase().includes(q) or (q == "finished" and t.status == "done")
 // The key keys.json binds to `command` with `n` (`tab.select` 3: Ctrl+3), as the shortcut editor writes it; "" for none.
