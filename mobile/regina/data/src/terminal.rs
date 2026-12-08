@@ -153,8 +153,11 @@ struct Entry {
     reported: bool,
     /// Text a program put on the clipboard (OSC 52) that the data crate could not copy itself: the next view carries it.
     pending_copy: Option<String>,
-    /// A confirmed file path waiting to open in the app's file browser after an asynchronous core answer: the next view carries it.
-    pending_browse: Option<String>,
+    /// A confirmed file path waiting to open in the app's file browser after an asynchronous core answer:
+    /// kept briefly (like `NOTICE`) until the browser opens and clears it (`clear_pending_browse`), so a
+    /// concurrent `terminalFrame` refresh (keyboard resize, streaming output) never drops it before the
+    /// view's `browseShow` task fires.
+    pending_browse: Option<(Instant, String)>,
     /// Attached before it was opened ([`attach_warm`]), and not opened since.
     warm: bool,
     /// A warm session tells the core it is not focused once its attachment is up (its first stream
@@ -683,7 +686,13 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
     }
     let fs = s.find_state();
     let copy_pending = std::mem::take(&mut entry.pending_copy).unwrap_or_default();
-    let browse_pending = std::mem::take(&mut entry.pending_browse).unwrap_or_default();
+    let browse_pending = match entry.pending_browse.as_ref() {
+        Some((at, target)) if at.elapsed() < std::time::Duration::from_secs(2) => target.clone(),
+        _ => {
+            entry.pending_browse = None;
+            String::new()
+        }
+    };
     let frame = s.frame();
     entry.size = (frame.cols, frame.rows);
     let view = View {
@@ -1159,15 +1168,32 @@ pub fn file_link() -> regina_app::file_links::LinkSettings {
     FILE_LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
 }
 
-/// The view's clock (`now`, ms) as an instant, so the paths' timing follows the clock the view
-/// runs on (a test's own clock too). A zero clock (before the first tick) never pins `BASE`.
+/// The view's clock (`now`, ms) as an instant, so the paths' settle check follows the clock the view
+/// runs on (a test's own clock too). Re-anchors when the view clock resets (a new test) or falls
+/// behind monotonic time (e.g. Android deep sleep pausing `performanceNow()`), so it never drifts
+/// into the past relative to `Instant::now()`.
 fn view_instant(now_ms: f64) -> Instant {
+    let real = Instant::now();
     if now_ms <= 0.0 {
-        return Instant::now();
+        return real;
     }
-    static BASE: std::sync::OnceLock<(Instant, f64)> = std::sync::OnceLock::new();
-    let (at, ms) = *BASE.get_or_init(|| (Instant::now(), now_ms));
-    at + std::time::Duration::from_millis((now_ms - ms).max(0.0) as u64)
+    static BASE: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
+    let mut base = BASE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match *base {
+        Some((at, ms)) if now_ms >= ms => {
+            let projected = at + std::time::Duration::from_millis((now_ms - ms) as u64);
+            if projected < real {
+                *base = Some((real, now_ms));
+                real
+            } else {
+                projected
+            }
+        }
+        _ => {
+            *base = Some((real, now_ms));
+            real
+        }
+    }
 }
 
 /// The file paths on `key`'s screen to ask its core about now ([`TerminalSession::path_queries`]):
@@ -1200,8 +1226,11 @@ pub fn path_queries(key: &str, now_ms: f64) -> Vec<String> {
 }
 
 /// The core's answer for `key`'s paths (`asked`, in order).
-pub fn paths_answer(key: &str, asked: &[String], result: Result<regina_app::file_links::Answer, String>, now_ms: f64) {
-    let now = view_instant(now_ms);
+pub fn paths_answer(key: &str, asked: &[String], result: Result<regina_app::file_links::Answer, String>, _now_ms: f64) {
+    // Stamp with `Instant::now()` — the exact clock `TerminalSession::mark_paths`, `path_at`,
+    // `path_candidate_at`, and `path_state` check TTLs against — so answers never expire on arrival
+    // when the view's clock (`performanceNow()`) lags monotonic time (e.g. after Android sleep).
+    let now = Instant::now();
     let mut r = registry();
     let Some(e) = r.sessions.get_mut(key) else { return };
     crate::links_log::line(|| match &result {
@@ -1235,12 +1264,24 @@ pub fn browse_target_info(info: &regina_terminal::paths::PathInfo) -> Option<Str
     Some(if info.dir { format!("{}/", info.abs.trim_end_matches('/')) } else { info.abs.clone() })
 }
 
-/// Queues a confirmed file path to open in the app's file browser on the next frame of `key`
-/// (used when a mobile tap asks the core for an unconfirmed path and the answer arrives asynchronously).
+/// Queues a confirmed file path to open in the app's file browser on `key`'s frames until the browser
+/// opens (`clear_pending_browse`) or the short window expires.
 pub fn set_pending_browse(key: &str, target: String) {
     if let Some(e) = registry().sessions.get_mut(key) {
-        e.pending_browse = Some(target);
+        e.pending_browse = Some((Instant::now(), target));
     }
+}
+
+/// Clears any pending file-browser target for `key` once the browser has opened.
+pub fn clear_pending_browse(key: &str) {
+    if let Some(e) = registry().sessions.get_mut(key) {
+        e.pending_browse = None;
+    }
+}
+
+/// The session's currently selected text (`""` when nothing is selected).
+pub fn selection_text(key: &str) -> String {
+    registry().sessions.get(key).and_then(|e| e.session.selection_text()).unwrap_or_default()
 }
 
 /// Where the file browser opens for a link of `key` (docs/file-manager.md): a confirmed path's absolute path, with a

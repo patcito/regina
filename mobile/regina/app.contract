@@ -1368,6 +1368,8 @@ component Regina
   // The terminal's find state and context link: the live frame's, or (a host that answers no frame, the headless one)
   // the last answer's.
   derive tf = tframe.frame != "" ? tframe : (match termSent { case some(r) => r, case none => tframe })
+  derive selTrim = tf.selection.trim()
+  derive selIsPath = selTrim.length >= 2 and selTrim.length <= 4096 and not selTrim.includes("\n") and not selTrim.includes("://") and (selTrim.startsWith("/") or selTrim.startsWith("~/") or selTrim.startsWith("./") or selTrim.startsWith("../") or (selTrim.includes("/") and not selTrim.includes(" ")))
   derive ctrlOn = tframe.frame != "" ? tframe.ctrl : match termSent { case some(r) => r.ctrl, case none => false }
   derive altOn = tframe.frame != "" ? tframe.alt : match termSent { case some(r) => r.alt, case none => false }
   // The bar's Shift: latched for the next key (one tap), locked until tapped again (a second tap).
@@ -3518,6 +3520,12 @@ component Regina
     autoCopyArmed = false
     autoCopied = tf.selection
     copySelection()
+  action selOpen
+    selBar = false
+    autoCopyArmed = false
+    autoCopied = ""
+    if termKey != ""
+      send termSent = terminalMessage(termKey, "browse-selection")
   action selPaste
     selBar = false
     autoCopyArmed = false
@@ -4259,6 +4267,9 @@ component Regina
                     row role="group" aria-label="Selection" position="absolute" left=12 right=12 bottom=6 z-index=10 align-items="center" justify-content="center" gap=6 padding="4px 8px" border-radius=20 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border box-shadow="0 6px 20px rgba(0, 0, 0, 0.35)" testId="sel-bar"
                       button press=selCopy retainFocus=true appearance="none" padding="6px 10px" border-radius=12 background-color="AccentColor" testId="sel-copy"
                         text "Copy" font="-exact-footnote" font-weight=600 color="ink.on-tile"
+                      if selIsPath
+                        button press=selOpen retainFocus=true appearance="none" padding="6px 10px" border-radius=12 testId="sel-open"
+                          text "Open" font="-exact-footnote" font-weight=600 color=ui.fg
                       button press=selPaste retainFocus=true appearance="none" padding="6px 10px" border-radius=12 testId="sel-paste"
                         text "Paste" font="-exact-footnote" font-weight=600 color=ui.fg
                       button press=selAll retainFocus=true appearance="none" padding="6px 10px" border-radius=12 testId="sel-all"
