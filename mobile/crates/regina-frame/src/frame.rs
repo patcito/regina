@@ -289,6 +289,47 @@ impl Frame {
         (col < self.cols && row < self.rows).then(|| &self.cells[row as usize * self.cols as usize + col as usize])
     }
 
+    /// Whether two frames draw the same thing on screen, ignoring `generation`,
+    /// `modes::PREDICTING`, and `Attrs::PREDICTED` (metadata that does not
+    /// change pixels; predicted underlines are already in `attrs.underline()`).
+    pub fn visually_eq(&self, other: &Frame) -> bool {
+        fn cell_eq(a: &FrameCell, b: &FrameCell) -> bool {
+            a.text == b.text
+                && a.fg == b.fg
+                && a.bg == b.bg
+                && a.underline_color == b.underline_color
+                && a.link == b.link
+                && (a.attrs.0 & !Attrs::PREDICTED) == (b.attrs.0 & !Attrs::PREDICTED)
+        }
+        fn row_eq(a: &Option<Vec<FrameCell>>, b: &Option<Vec<FrameCell>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(c, d)| cell_eq(c, d)),
+                _ => false,
+            }
+        }
+        self.cols == other.cols
+            && self.rows == other.rows
+            && self.bg == other.bg
+            && self.fg == other.fg
+            && self.selection == other.selection
+            && self.cursor == other.cursor
+            && self.scroll == other.scroll
+            && self.marks == other.marks
+            && self.sel == other.sel
+            && self.row_base == other.row_base
+            && self.sel_ack == other.sel_ack
+            && self.selection_text == other.selection_text
+            && self.links == other.links
+            && self.preedit == other.preedit
+            && (self.modes & !modes::PREDICTING) == (other.modes & !modes::PREDICTING)
+            && self.session == other.session
+            && self.cells.len() == other.cells.len()
+            && self.cells.iter().zip(&other.cells).all(|(a, b)| cell_eq(a, b))
+            && row_eq(&self.above, &other.above)
+            && row_eq(&self.below, &other.below)
+    }
+
     /// One row's cells.
     pub fn row(&self, row: u16) -> &[FrameCell] {
         let w = self.cols as usize;

@@ -536,3 +536,22 @@ fn shifted_symbols_from_the_page_type_the_shifted_character() {
         }
     }
 }
+
+#[test]
+fn wheel_on_main_screen_with_scrollback_scrolls_locally_without_sending_to_pty() {
+    let mut s = session(true);
+    let now = Instant::now();
+    // Push lines into scrollback on the main screen, then enable SGR mouse tracking.
+    let mut lines = String::new();
+    for i in 0..40 {
+        lines.push_str(&format!("line {i}\r\n"));
+    }
+    program(&mut s, lines.as_bytes());
+    program(&mut s, b"\x1b[?1002h\x1b[?1006h");
+    let before = s.frame().scroll.offset;
+    assert!(before > 0, "scrollback exists");
+    // Scrolling up via Msg::Wheel on the main screen must scroll locally and send zero bytes to PTY.
+    s.msg(&Msg::Wheel { col: 1, row: 1, up: true, count: 3 }, now);
+    assert_eq!(out(&mut s), b"", "main-screen wheel must not send mouse reports to the PTY");
+    assert!(s.frame().scroll.offset < before, "local scrollback moved up");
+}

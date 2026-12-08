@@ -434,6 +434,9 @@ struct Run {
     /// so a key at its start is at the line's start. Otherwise the line may go on to the
     /// left of `start`, and keys that reach there are not modelled.
     whole: bool,
+    /// When the remote last confirmed part of this run (used to keep the grace window alive
+    /// while chunked echoes are actively catching up).
+    progress: Option<Instant>,
 }
 
 impl Run {
@@ -441,7 +444,7 @@ impl Run {
         let mut drawn = prompt.clone();
         drawn.extend(&base.text);
         let col = start + base.point as u16;
-        Run { row, start, prompt, cols, lines: vec![base.clone()], base, ops: VecDeque::new(), matched: 0, drawn, col, esc: Vec::new(), bells: 0, cr: false, whole: false }
+        Run { row, start, prompt, cols, lines: vec![base.clone()], base, ops: VecDeque::new(), matched: 0, drawn, col, esc: Vec::new(), bells: 0, cr: false, whole: false, progress: None }
     }
 
     /// The last predicted key is an Enter.
@@ -601,6 +604,8 @@ struct Tui {
     texts: Vec<Vec<char>>,
     /// The first `matched` ops are on the authoritative screen.
     matched: usize,
+    /// When the remote last confirmed part of this run.
+    progress: Option<Instant>,
 }
 
 impl Tui {
@@ -626,6 +631,7 @@ impl Tui {
             ops: VecDeque::new(),
             texts: vec![Vec::new()],
             matched: 0,
+            progress: None,
         })
     }
 
@@ -1474,12 +1480,14 @@ impl Predictor {
         }
         let echoed = t.ops.range(before..k).filter(|p| matches!(p.op, Op::Char(c) if c.is_ascii_graphic() && c != '*')).map(|p| p.seq).min();
         t.matched = k;
+        t.progress = Some(now);
         if k == t.ops.len() {
             // Everything predicted is on screen: that is the run's text now.
             let text = t.texts[k].clone();
             t.texts = vec![text];
             t.ops.clear();
             t.matched = 0;
+            t.progress = None;
         }
         if let Some(seq) = echoed
             && !self.confirmed
@@ -1706,12 +1714,16 @@ impl Predictor {
             .map(|p| p.seq)
             .collect();
         let advanced = run.matched > before;
+        if advanced {
+            run.progress = Some(now);
+        }
         if run.matched == run.ops.len() && advanced && !run.entering() {
             // Everything predicted is on screen: that is the line now.
             run.base = run.lines[run.matched].clone();
             run.lines = vec![run.base.clone()];
             run.ops.clear();
             run.matched = 0;
+            run.progress = None;
         }
         if !echoed.is_empty() {
             if self.confirmed {
@@ -1730,8 +1742,15 @@ impl Predictor {
             return true;
         }
         let wait = self.unechoed_wait();
+        let floor = if self.confirmed && !self.trust_only {
+            self.run.as_ref().and_then(|r| r.progress).or_else(|| self.tui.as_ref().and_then(|t| t.progress))
+        } else {
+            None
+        };
         let late = |p: &Pending| {
-            now.saturating_duration_since(p.sent_at) >= wait || p.acked_at.is_some_and(|at| now.saturating_duration_since(at) >= UNMATCHED_AFTER_ACK)
+            let sent = floor.map_or(p.sent_at, |t| p.sent_at.max(t));
+            let acked = p.acked_at.map(|at| floor.map_or(at, |t| at.max(t)));
+            now.saturating_duration_since(sent) >= wait || acked.is_some_and(|at| now.saturating_duration_since(at) >= UNMATCHED_AFTER_ACK)
         };
         let overdue = self.run.as_ref().is_some_and(|run| run.ops.iter().skip(run.matched).any(late));
         if overdue {
@@ -1762,13 +1781,21 @@ impl Predictor {
         if self.fast.is_some() {
             return self.fast_deadline();
         }
-        let pending = match (&self.run, &self.tui) {
-            (Some(run), _) => run.ops.iter().skip(run.matched),
-            (None, Some(t)) => t.ops.iter().skip(t.matched),
+        let (pending, progress) = match (&self.run, &self.tui) {
+            (Some(run), _) => (run.ops.iter().skip(run.matched), run.progress),
+            (None, Some(t)) => (t.ops.iter().skip(t.matched), t.progress),
             (None, None) => return None,
         };
+        let floor = if self.confirmed && !self.trust_only { progress } else { None };
         let wait = self.unechoed_wait();
-        pending.flat_map(|p| [Some(p.sent_at + wait), p.acked_at.map(|at| at + UNMATCHED_AFTER_ACK)]).flatten().min()
+        pending
+            .flat_map(|p| {
+                let sent = floor.map_or(p.sent_at, |t| p.sent_at.max(t));
+                let acked = p.acked_at.map(|at| floor.map_or(at, |t| at.max(t)));
+                [Some(sent + wait), acked.map(|at| at + UNMATCHED_AFTER_ACK)]
+            })
+            .flatten()
+            .min()
     }
 
     /// What to draw over the authoritative grid: predicted cells and the predicted cursor.
@@ -1874,9 +1901,12 @@ mod tests {
             self.cursor = (self.text.len() as u16, self.row);
         }
         fn reconcile(&mut self, p: &mut Predictor) -> bool {
+            self.reconcile_at(p, Instant::now())
+        }
+        fn reconcile_at(&mut self, p: &mut Predictor, now: Instant) -> bool {
             let (text, row) = (&self.text, self.row);
             let c = PredictContext { cols: self.cols, ..ctx(self.cursor.0, self.cursor.1) };
-            p.on_output(&std::mem::take(&mut self.output), &c, Instant::now(), |c, r| {
+            p.on_output(&std::mem::take(&mut self.output), &c, now, |c, r| {
                 (r == row).then(|| text.get(c as usize).copied().unwrap_or(' '))
             })
         }
@@ -4054,5 +4084,39 @@ mod tests {
         assert!(p.line_proven);
         enter(&mut p, &vt, 3);
         assert!(p.trusted.is_empty(), "{:?}", p.trusted);
+    }
+
+    #[test]
+    fn partial_prefix_echo_keeps_unconfirmed_suffix_alive_past_initial_ack_timeout() {
+        let mut screen = Screen::new("$ ", 0);
+        let mut rig = Rig::proven(COOKED, &mut screen);
+        // Type a word quickly; the server ACKs all keys at t=0.
+        for k in ["h", "e", "l", "l", "o"] {
+            rig.key(k, &screen);
+        }
+        rig.ack(COOKED);
+        assert!(rig.p.is_showing());
+        // At t=400ms (before UNMATCHED_AFTER_ACK=500ms), remote echoes "he" (partial prefix).
+        rig.now += Duration::from_millis(400);
+        screen.echo("he");
+        screen.reconcile_at(&mut rig.p, rig.now);
+        assert!(rig.p.is_showing(), "remaining suffix 'llo' stays drawn");
+        // At t=600ms (past initial ack + 500ms, but only 200ms since last progress at t=400ms):
+        // must NOT expire and tear down the remaining suffix!
+        rig.now += Duration::from_millis(200);
+        assert!(!rig.p.expire(rig.now), "active partial-prefix echo keeps the grace window alive");
+        assert!(rig.p.is_showing());
+        // Remaining suffix "llo" arrives at t=650ms and confirms cleanly without rollback.
+        rig.now += Duration::from_millis(50);
+        screen.echo("llo");
+        screen.reconcile_at(&mut rig.p, rig.now);
+        assert!(!rig.p.is_showing(), "fully confirmed");
+        assert!(rig.p.confirmed, "epoch stayed proven with zero rollback");
+        // If no further progress arrives for UNMATCHED_AFTER_ACK after progress, it still expires.
+        rig.key("!", &screen);
+        rig.ack(COOKED);
+        assert!(rig.p.is_showing());
+        assert!(rig.p.expire(rig.now + UNMATCHED_AFTER_ACK), "true timeout still expires");
+        assert!(!rig.p.is_showing());
     }
 }
