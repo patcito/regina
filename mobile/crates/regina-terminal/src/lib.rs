@@ -10,12 +10,13 @@
 //! - [`link`]: what the session needs from the connection (`regina-client`).
 //! - [`keys`]: key names to libghostty keys, the accessory bar.
 //! - [`field`]: the soft keyboard and input-method composition.
-//! - [`selection`], [`history`], [`urls`].
+//! - [`selection`], [`history`], [`urls`], [`paths`] (file paths the core confirmed, as links).
 
 pub mod field;
 pub mod history;
 pub mod keys;
 pub mod link;
+pub mod paths;
 pub mod search;
 pub mod selection;
 mod session;

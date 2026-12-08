@@ -26,6 +26,8 @@ mod worktrees;
 mod icons;
 mod agent_theme;
 mod telegram;
+mod file_links;
+pub use file_links::PathAnswer;
 pub use worktrees::{WorktreeRow, WorktreeView};
 
 /// A task goes to a new program this long after it started (it needs a moment to listen).
@@ -747,6 +749,8 @@ pub struct AppCore {
     agent_theme: agent_theme::AgentTheme,
     /// The Telegram bridge of each host's core ([`telegram`], docs/telegram-bridge.md).
     telegram: telegram::Telegram,
+    /// File paths in a terminal: the `terminal.paths` calls in flight and their answers ([`file_links`]).
+    file_links: file_links::FileLinks,
     worktree: Option<worktrees::WorktreeJob>,
     worktree_seq: u64,
 }
@@ -824,6 +828,7 @@ impl AppCore {
             icon_visible: Vec::new(),
             agent_theme: agent_theme::AgentTheme::default(),
             telegram: telegram::Telegram::default(),
+            file_links: file_links::FileLinks::default(),
             worktree: None,
             worktree_seq: 0,
         }
@@ -1500,7 +1505,7 @@ impl AppCore {
                         self.transfer_answer(&host, token, result);
                     } else if self.git_calls.contains_key(&(host.clone(), token)) {
                         self.git_answer(&host, token, result);
-                    } else if self.icon_answer(&host, token, &result) || self.agent_theme_answer(&host, token, &result) || self.telegram_answer(&host, token, &result) {
+                    } else if self.icon_answer(&host, token, &result) || self.agent_theme_answer(&host, token, &result) || self.telegram_answer(&host, token, &result) || self.paths_answer(&host, token, &result) {
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
                     } else if self.previous_answer(&host, token, &result) {

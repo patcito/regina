@@ -56,6 +56,7 @@ mod window;
 mod desk;
 mod tray;
 mod setup;
+mod opener;
 
 #[allow(dead_code, clippy::all)]
 mod shapes {
@@ -1287,6 +1288,11 @@ impl Regina {
             }
             // Settings > Themes > Agents (docs/agent-theme.md): (on, themeNow, themeScopes). regina-app tells each
             // connected host's core the light or dark of that host's theme, or to put its agents back when off.
+            // Settings > Terminal > File Manager Link (docs/file-links.md): (template, user, host, port).
+            "fileLinkSet" => {
+                terminal::set_file_link(regina_app::file_links::LinkSettings { template: text(args, 0), user: text(args, 1), host: text(args, 2), port: text(args, 3) });
+                ok("")
+            }
             "agentThemeSet" => {
                 core.set_agent_theme(flag(args, 0), &text(args, 1), &texts(args, 2));
                 ok("")
@@ -2639,6 +2645,43 @@ impl Regina {
     }
 
     /// Puts and downloads that finished: their paths pasted, what happened said.
+    /// File paths as links (docs/file-links.md), on a desktop's tick and never on a key: the answers
+    /// that came back go to their sessions, and the paths of `key`'s screen, once it has been still a
+    /// moment, are asked of its core. A phone has no file manager to open them in.
+    fn poll_file_links(&mut self, key: &str, now: f64) {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return;
+        }
+        for a in self.core.take_path_answers() {
+            terminal::paths_answer(&a.key, &a.asked, a.result, now);
+        }
+        let ask = terminal::path_queries(key, now);
+        if !ask.is_empty() {
+            self.core.paths_ask(key, ask);
+        }
+    }
+
+    /// Opens a confirmed path of `key`'s terminal in the file manager: the path itself on this
+    /// computer, the File Manager Link (`sftp://…`) for another machine. Answers what to tell the
+    /// person.
+    fn open_file_link(&self, key: &str, info: &regina_terminal::paths::PathInfo) -> String {
+        let Some(machine) = self.core.file_link_machine(key) else { return "No host for this terminal".into() };
+        let parent = regina_app::file_links::parent(&info.abs);
+        let opened = if machine.local {
+            opener::open(&info.abs, &parent, info.dir)
+        } else {
+            let settings = terminal::file_link();
+            regina_app::file_links::link(&settings, &machine, &info.abs).and_then(|url| {
+                let folder = regina_app::file_links::link(&settings, &machine, &format!("{}/", parent.trim_end_matches('/')))?;
+                opener::open(&url, &folder, info.dir)
+            })
+        };
+        match opened {
+            Ok(target) => format!("Opening {target} in the file manager"),
+            Err(e) => e,
+        }
+    }
+
     fn finish_transfers(&mut self) {
         for done in self.core.take_transfers() {
             if !done.notice.is_empty() {
@@ -2696,6 +2739,12 @@ impl Regina {
             spans.mark("network drain");
             self.finish_transfers();
             spans.mark("transfers");
+            // Only on the tick, never on a key's answer; the viewport's scan for paths waits for typing to
+            // pause (terminal::path_queries), as the work that reads the scrollback does.
+            if let Some(now) = args.get(1).and_then(Value::as_number) {
+                self.poll_file_links(&key, now);
+            }
+            spans.mark("file links");
         }
         // Input (a key, the field, a canvas message, a paste) is drawn from the session's own
         // state; the output waiting is only queued (terminal::sync), before or after, never parsed here.
@@ -2710,7 +2759,22 @@ impl Regina {
                 if let Some(r) = self.files_message(&key, &m) {
                     return r.map(|v| term_frame(v, None)).map_err(DataError::Unavailable);
                 }
-                terminal::message(&key, &m).map(|(v, open)| term_frame(v, open.and_then(|o| if open_in_editor(&cwd, &o) { None } else { Some(resolve_link(&cwd, &o)) }))).map_err(DataError::Unavailable)
+                terminal::message(&key, &m).map(|(mut v, open)| {
+                    // A file path the core confirmed opens in the file manager (docs/file-links.md); a local
+                    // `file:line` with an `editor` in settings.json still opens there at its line.
+                    let open = match open.as_deref().and_then(|o| terminal::path_info(&key, o).map(|i| (o.to_string(), i))) {
+                        Some((o, info)) => {
+                            let local = self.core.file_link_machine(&key).is_some_and(|m| m.local);
+                            if !(local && open_in_editor(&cwd, &o)) {
+                                v.notice = self.open_file_link(&key, &info);
+                                terminal::set_notice(&v.notice);
+                            }
+                            None
+                        }
+                        None => open.and_then(|o| if open_in_editor(&cwd, &o) { None } else { Some(resolve_link(&cwd, &o)) }),
+                    };
+                    term_frame(v, open)
+                }).map_err(DataError::Unavailable)
             })()
         } else {
             terminal_source(source, args, answers_live()).unwrap_or_else(|| Err(DataError::UnknownSource(source.into())))
