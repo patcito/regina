@@ -165,35 +165,62 @@ fn a_second_screen_never_changes_what_the_first_one_shows() {
         assert!(pf.mode(modes::FITTED) && (pf.cols, pf.rows) != PHONE, "{why}: the phone fits the desktop's grid into its own canvas");
         assert_eq!(pf.cells, before.cells, "{why}: the phone shows the desktop's very cells");
 
-        phone.att.view(VIEW_FOCUSED).unwrap();
+        // Not focused on it: the phone's own FOCUS frame, its keyboard, hidden and back, a rotation.
         phone.att.focus(true).unwrap();
-        unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone in front"));
+        unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone's FOCUS frame"));
         phone.att.resize(55, 22).unwrap();
         unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone's keyboard"));
         phone.att.view(VIEW_HIDDEN).unwrap();
-        phone.att.view(VIEW_FOCUSED).unwrap();
+        phone.att.view(VIEW_VISIBLE).unwrap();
         phone.att.resize(40, 60).unwrap();
-        unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone flapped and rotated"));
+        unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone hidden, back and rotated"));
+        // Woken and locked again within the settle: a focus that did not last is none.
+        phone.att.view(VIEW_FOCUSED).unwrap();
+        phone.att.view(VIEW_HIDDEN).unwrap();
+        unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone flapped"));
         phone.pump(SETTLE);
         assert_eq!((phone.session.frame().cols, phone.session.frame().rows), DESK, "{why}: the phone still fits it");
         drop(phone);
         unchanged(&mut desk, &before, &desk_client, &address, &format!("{why}: the phone closed"));
     }
 
-    // The phone types: the output reaches both, the desktop lays it out at
-    // its own 190 columns and is never told another grid.
+    // The phone focused (opened in front, tapped, typed into): it is the screen focused last and
+    // takes the size. The desktop is told exactly one new grid (the phone's) with its repaint, and
+    // the phone lays the program out at its own size. The desktop focused again takes it back.
     desk.att.view(VIEW_VISIBLE).unwrap();
-    let mut phone = Screen2::open(&phone_client, &address, PHONE, VIEW_FOCUSED);
-    phone.pump(SETTLE);
-    desk.mark();
+    let mut phone = Screen2::open(&phone_client, &address, PHONE, VIEW_VISIBLE);
+    phone.until("the phone draws the desktop's grid", |f| (f.cols, f.rows) == DESK);
+    let before = desk.mark();
+    unchanged(&mut desk, &before, &desk_client, &address, "the phone attached, not focused");
+    phone.att.view(VIEW_FOCUSED).unwrap();
+    phone.until("the phone at its own size", |f| (f.cols, f.rows) == PHONE);
+    until("the program at the phone's size", LONG, || (size_of(&desk_client, &address) == PHONE).then_some(()));
+    desk.until("the desktop told the phone's grid", |f| (f.cols, f.rows) == PHONE);
+    desk.pump(SETTLE);
+    let grids: Vec<_> = desk.since.iter().filter_map(|e| if let TermEvent::Resized { cols, rows } = e { Some((*cols, *rows)) } else { None }).collect();
+    assert_eq!(grids, vec![PHONE], "exactly one new grid for the desktop");
+    assert!(desk.since.iter().any(|e| matches!(e, TermEvent::Output(_))), "and its repaint");
+    // The phone types: its output is laid out at the phone's width on both.
+    desk.since.clear();
     type_keys(&phone.att, "printf 'P-%0230d\\n' 0; echo PHONE$((2+2))\r");
     desk.until("the phone's output on the desktop", |f| shows(f, "PHONE4"));
     phone.until("and on the phone", |f| shows(f, "PHONE4"));
-    desk.pump(SETTLE);
-    assert!(!desk.since.iter().any(|e| matches!(e, TermEvent::Resized { .. })), "no new grid for the desktop");
-    let f = desk.session.frame();
-    assert_eq!((f.cols, f.rows), DESK);
+    let f = phone.session.frame();
     let row = (0..f.rows).find(|&r| f.row_text(r).starts_with("P-")).expect("the phone's line");
-    assert_eq!(f.row_text(row).trim_end().len(), 190, "wrapped at the desktop's width");
+    assert_eq!(f.row_text(row).trim_end().len(), PHONE.0 as usize, "wrapped at the phone's width");
+    // The phone put away, the desktop covered: nothing moves.
+    phone.att.view(VIEW_HIDDEN).unwrap();
+    desk.att.view(VIEW_HIDDEN).unwrap();
+    desk.pump(SETTLE);
+    assert!(!desk.since.iter().any(|e| matches!(e, TermEvent::Resized { .. })), "losing the focus hands nothing over");
+    assert_eq!(size_of(&desk_client, &address), PHONE);
+    // The desktop focused again: its own grid back, once.
+    desk.since.clear();
+    desk.att.view(VIEW_FOCUSED).unwrap();
+    desk.until("the desktop's own grid again", |f| (f.cols, f.rows) == DESK);
+    desk.pump(SETTLE);
+    let grids: Vec<_> = desk.since.iter().filter_map(|e| if let TermEvent::Resized { cols, rows } = e { Some((*cols, *rows)) } else { None }).collect();
+    assert_eq!(grids, vec![DESK], "its own grid back, once");
     assert_eq!(size_of(&desk_client, &address), DESK);
+    phone.until("the phone back to the desktop's grid", |f| (f.cols, f.rows) == DESK);
 }

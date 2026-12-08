@@ -221,6 +221,10 @@ pub struct TerminalSession<L: Link> {
     own: Option<(u16, u16)>,
     /// How the canvas shows the terminal (`msg::view`), as last said.
     view: Option<u8>,
+    /// The view state the core last heard (VIEW, or the attach that carried it), and whether the
+    /// canvas was focused (a tap, the app to the front) while no attachment could tell it.
+    view_told: Option<u8>,
+    focus_unsaid: bool,
     /// This session's [`Frame::session`].
     id: u32,
     /// [`Frame::row_base`]: moved when rows are dropped off the top of a full
@@ -333,6 +337,8 @@ impl<L: Link> TerminalSession<L> {
             managed: false,
             own: Some((cols, rows)),
             view: None,
+            view_told: None,
+            focus_unsaid: false,
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1),
             row_base: 0,
             origin_top: None,
@@ -372,9 +378,18 @@ impl<L: Link> TerminalSession<L> {
         let (cols, rows) = self.own.unwrap_or_else(|| self.term.size());
         self.link.resize(cols, rows);
         self.link.facts(&self.facts());
-        if let Some(v) = self.view {
+        // A reattach after a loss carries the view state the link kept (`view` in the attach,
+        // `resumed`), which is not a focus (COMPAT W7a): VIEW again only for what the core has
+        // not heard, a state that changed meanwhile or a focus while the line was down (a tap, the
+        // app back in front). Said again unchanged, `focused` would be a focus, and a reconnect
+        // would take the size from the screen focused last.
+        if let Some(v) = self.view
+            && (self.view_told != Some(v) || self.focus_unsaid)
+        {
             self.link.view(v);
+            self.view_told = Some(v);
         }
+        self.focus_unsaid = false;
     }
 
     fn facts(&self) -> serde_json::Value {
@@ -1618,6 +1633,9 @@ impl<L: Link> TerminalSession<L> {
         self.view = Some(state);
         if self.attached {
             self.link.view(state);
+            self.view_told = Some(state);
+        } else {
+            self.focus_unsaid = state == msg::view::FOCUSED;
         }
         Changed::default()
     }
@@ -1725,7 +1743,7 @@ impl<L: Link> TerminalSession<L> {
     pub fn msg(&mut self, m: &Msg, now: Instant) -> Changed {
         match m {
             Msg::Size { cols, rows, cell_w, cell_h } => self.resize(*cols, *rows, (*cell_w, *cell_h)),
-            Msg::Font(_) | Msg::Open(_) | Msg::SelectMenu => Changed::default(),
+            Msg::Font(_) | Msg::ViewFont(_) | Msg::Open(_) | Msg::SelectMenu => Changed::default(),
             Msg::Scroll(n) => self.scroll(*n),
             Msg::ScrollBottom => {
                 if self.term.scrollbar().from_bottom() > 0 {

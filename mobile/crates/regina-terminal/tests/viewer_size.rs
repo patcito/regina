@@ -81,10 +81,14 @@ fn an_old_core_keeps_the_local_resize() {
 }
 
 /// After a reconnect the core says again whether it sizes the screen; the
-/// new attachment tells it this viewer's own size and how it is shown.
+/// new attachment tells it this viewer's own size. How it is shown rides on
+/// the attach (`view`, `resumed`), which is not a focus: VIEW is said again
+/// only for what the core has not heard, never `focused` unchanged, which
+/// would be a focus and take the size from the screen focused last (W7a).
 #[test]
-fn a_resumed_attachment_tells_its_own_size_and_view() {
+fn a_resumed_attachment_tells_its_own_size_and_never_refocuses() {
     let now = Instant::now();
+    let views = |sent: &[Sent]| sent.iter().filter(|x| matches!(x, Sent::View(_))).cloned().collect::<Vec<_>>();
     let mut s = session(55, 40);
     s.ingest(StreamEvent::Resized { cols: 190, rows: 48 }, now);
     s.msg(&Msg::View(view::FOCUSED), now);
@@ -93,8 +97,27 @@ fn a_resumed_attachment_tells_its_own_size_and_view() {
     s.ingest(StreamEvent::Resumed, now);
     let sent = s.link_mut().take();
     assert_eq!(resizes(&sent), vec![(55, 40)], "its own size, not the core's last grid");
-    assert!(sent.contains(&Sent::View(view::FOCUSED)), "{sent:?}");
+    assert!(views(&sent).is_empty(), "a reconnect is not a focus: {sent:?}");
     assert!(!s.managed(), "until the core says so again");
+    // Hidden while the line was down (the app put in the background): the core hears it.
+    s.ingest(StreamEvent::Lost, now);
+    s.msg(&Msg::View(view::HIDDEN), now);
+    s.ingest(StreamEvent::Resumed, now);
+    assert_eq!(views(&s.link_mut().take()), vec![Sent::View(view::HIDDEN)]);
+    // Back in front while the line was down: that is a focus, said once it is back.
+    s.ingest(StreamEvent::Lost, now);
+    s.msg(&Msg::View(view::FOCUSED), now);
+    s.ingest(StreamEvent::Resumed, now);
+    assert_eq!(views(&s.link_mut().take()), vec![Sent::View(view::FOCUSED)]);
+    // Focused all along, tapped while the line was down: a focus too.
+    s.ingest(StreamEvent::Lost, now);
+    s.msg(&Msg::View(view::FOCUSED), now);
+    s.ingest(StreamEvent::Resumed, now);
+    assert_eq!(views(&s.link_mut().take()), vec![Sent::View(view::FOCUSED)]);
+    // And a plain reconnect again says nothing.
+    s.ingest(StreamEvent::Lost, now);
+    s.ingest(StreamEvent::Resumed, now);
+    assert!(views(&s.link_mut().take()).is_empty());
 }
 
 /// VIEW goes to the core when it changes, and "focused" again on every press

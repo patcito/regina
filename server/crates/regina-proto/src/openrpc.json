@@ -4822,12 +4822,12 @@
           }
         },
         {
-          "description": "With the `size_policy` feature (COMPAT W7a): the screen that lays the terminal out keeps the size while it shows it, whatever other viewers do; this one says how it shows the terminal (`view`, frame VIEW) and is told every grid (RESIZE). Ignored for an observer.",
+          "description": "With the `size_policy` feature (COMPAT W7a): the size is the screen's focused last (a VIEW `focused`, a tap or a key; losing the focus, being covered or in the background never hands it over); this one says how it shows the terminal (`view`, frame VIEW) and is told every grid (RESIZE). Ignored for an observer.",
           "name": "size_policy",
           "required": false,
           "schema": {
             "default": false,
-            "description": "With the `size_policy` feature (COMPAT W7a): the screen that lays the terminal out keeps the size while it shows it, whatever other viewers do; this one says how it shows the terminal (`view`, frame VIEW) and is told every grid (RESIZE). Ignored for an observer.",
+            "description": "With the `size_policy` feature (COMPAT W7a): the size is the screen's focused last (a VIEW `focused`, a tap or a key; losing the focus, being covered or in the background never hands it over); this one says how it shows the terminal (`view`, frame VIEW) and is told every grid (RESIZE). Ignored for an observer.",
             "type": "boolean"
           }
         },
@@ -4841,12 +4841,12 @@
           }
         },
         {
-          "description": "With `size_policy`: how the viewer shows the terminal at attach (COMPAT W7a). `focused` is use; `focused` or `visible` takes the size at once only when no screen keeps it.",
+          "description": "With `size_policy`: how the viewer shows the terminal at attach (COMPAT W7a). `focused` is a focus and takes the size (not on a `resumed` reattach); `visible` and `hidden` take nothing.",
           "name": "view",
           "required": false,
           "schema": {
             "default": "visible",
-            "description": "With `size_policy`: how the viewer shows the terminal at attach (COMPAT W7a). `focused` is use; `focused` or `visible` takes the size at once only when no screen keeps it.",
+            "description": "With `size_policy`: how the viewer shows the terminal at attach (COMPAT W7a). `focused` is a focus and takes the size (not on a `resumed` reattach); `visible` and `hidden` take nothing.",
             "enum": [
               "hidden",
               "visible",

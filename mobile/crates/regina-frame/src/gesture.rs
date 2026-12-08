@@ -61,8 +61,16 @@ pub struct View<'a> {
     pub handles: (Handle, Handle),
     /// The link under a cell, if any.
     pub link_at: &'a dyn Fn(u16, u16) -> Option<String>,
-    /// The font size now, in points.
+    /// The font size now, in points (with [`View::camera`], the viewport's: what a pinch starts from).
     pub font: f32,
+    /// The canvas shows the grid through a viewport (a grid larger than it, another screen's:
+    /// [`crate::viewport`]); the function says which cells are blank. One finger then moves the
+    /// viewport ([`Gesture::take_camera`]) and goes on to scroll the scrollback once the viewport is
+    /// at its edge ([`Gesture::scroll_rest`]); a pinch zooms the viewport ([`Gesture::view_zoom`],
+    /// [`Msg::ViewFont`]); a double tap on a blank cell toggles between the whole grid and the
+    /// readable view. Selection, links and handles are unchanged: the layout already maps points
+    /// through the viewport.
+    pub camera: Option<&'a dyn Fn(u16, u16) -> bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,6 +124,12 @@ pub struct Gesture {
     /// The pinch's scale against the font when it began.
     zoom: Option<f32>,
     zoom_base: f32,
+    /// The pinch zooms the viewport ([`View::camera`]), not the font.
+    zoom_camera: bool,
+    /// One finger's travel not yet taken by the canvas's viewport ([`Gesture::take_camera`]), and a
+    /// double tap that asked to toggle the whole grid and the readable view.
+    moved: (f32, f32),
+    toggle: bool,
     /// The mouse buttons held after the last mouse event (the web's bit mask).
     buttons: u32,
     /// Consecutive left clicks at one place: when the last began, where, how many.
@@ -155,6 +169,9 @@ impl Gesture {
             open_after: None,
             zoom: None,
             zoom_base: 0.0,
+            zoom_camera: false,
+            moved: (0.0, 0.0),
+            toggle: false,
             buttons: 0,
             clicks: (f64::NEG_INFINITY, (0, 0), 0),
         }
@@ -168,7 +185,29 @@ impl Gesture {
 
     /// The font size to preview while pinching (`None` when not pinching).
     pub fn zoom(&self) -> Option<f32> {
-        self.zoom
+        self.zoom.filter(|_| !self.zoom_camera)
+    }
+
+    /// The viewport's font size to preview while pinching it ([`View::camera`]).
+    pub fn view_zoom(&self) -> Option<f32> {
+        self.zoom.filter(|_| self.zoom_camera)
+    }
+
+    /// What a finger did to the viewport since the last call: its travel in points (right and
+    /// down positive: the grid follows the finger), and whether a double tap asked to toggle the
+    /// whole grid and the readable view.
+    pub fn take_camera(&mut self) -> ((f32, f32), bool) {
+        (std::mem::take(&mut self.moved), std::mem::take(&mut self.toggle))
+    }
+
+    /// The part of a finger's travel `dy` the viewport could not take (it is at its top or
+    /// bottom): the scrollback scrolls, or a program with the mouse hears its wheel, as without a
+    /// viewport.
+    pub fn scroll_rest(&mut self, view: &View, dy: f32, at: (f32, f32)) -> Vec<Msg> {
+        let mut out = Vec::new();
+        let plain = View { camera: None, ..*view };
+        self.pan(&plain, 0.0, dy, at, &mut out);
+        out
     }
 
     /// A fling is still moving: the canvas should keep calling [`Gesture::tick`].
@@ -203,6 +242,9 @@ impl Gesture {
         self.fling = None;
         self.open_after = None;
         self.zoom = None;
+        self.zoom_camera = false;
+        self.moved = (0.0, 0.0);
+        self.toggle = false;
         self.pending = 0.0;
         self.wheeled = 0.0;
         out
@@ -245,7 +287,7 @@ impl Gesture {
                 } else {
                     self.open_after = None;
                     self.samples.push((at, y));
-                    self.pan(view, y - start.1, (x, y), &mut out);
+                    self.pan(view, x - start.0, y - start.1, (x, y), &mut out);
                     State::Panning { touch: Touch { id, x, y } }
                 }
             }
@@ -268,7 +310,7 @@ impl Gesture {
             (State::Panning { touch }, Phase::Move) if touch.id == id => {
                 self.samples.push((at, y));
                 self.samples.retain(|(t, _)| at - t <= 100.0);
-                self.pan(view, y - touch.y, (x, y), &mut out);
+                self.pan(view, x - touch.x, y - touch.y, (x, y), &mut out);
                 State::Panning { touch: Touch { id, x, y } }
             }
             (State::Panning { touch }, Phase::Up) if touch.id == id => {
@@ -335,8 +377,9 @@ impl Gesture {
             }
             (State::Two { a, b, pinching, .. }, Phase::Up | Phase::Cancel) if id == a.id || id == b.id => {
                 if pinching && let Some(z) = self.zoom.take() {
-                    out.push(Msg::Font(z));
+                    out.push(if self.zoom_camera { Msg::ViewFont(z) } else { Msg::Font(z) });
                 }
+                self.zoom_camera = false;
                 self.settle(view, &mut out);
                 State::Draining { down: vec![if id == a.id { b.id } else { a.id }] }
             }
@@ -381,7 +424,7 @@ impl Gesture {
             let dt = ((now - last) / 1000.0).clamp(0.0, 0.1) as f32;
             let speed = speed * FRICTION_PER_S.powf(dt);
             let at = self.fling_at;
-            self.pan(view, speed * dt, at, &mut out);
+            self.pan(view, 0.0, speed * dt, at, &mut out);
             if speed.abs() < MIN_FLING {
                 self.fling = None;
                 self.settle(view, &mut out);
@@ -559,6 +602,13 @@ impl Gesture {
             }
             // A link selects even where the program has the mouse: its first tap
             // sent the program nothing, and a link is what a double tap is for.
+            // With a viewport, a double tap where there is nothing to select toggles the whole grid and the
+            // readable view (a word or a link still selects).
+            2 if view.camera.is_some_and(|blank| blank(c.0, c.1)) && (view.link_at)(c.0, c.1).is_none() => {
+                self.open_after = None;
+                self.toggle = true;
+                self.taps.clear();
+            }
             n if !view.mouse || (view.link_at)(c.0, c.1).is_some() => {
                 self.open_after = None;
                 let unit = if n == 2 { SelectUnit::Word } else { SelectUnit::Line };
@@ -579,14 +629,21 @@ impl Gesture {
     fn two(&mut self, view: &View, a: Touch, b: Touch) -> State {
         self.zoom_base = view.font;
         self.zoom = None;
+        self.zoom_camera = view.camera.is_some();
         let dist0 = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt().max(1.0);
         State::Two { a, b, dist0, mid0: ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), pinching: false, scrolling: false }
     }
 
-    /// One finger's travel of `dy` points (down positive) at `at`: the
+    /// One finger's travel of `dx`, `dy` points (right, down positive) at `at`: the
     /// scrollback moves, or, with a program that asked for the mouse, its
     /// wheel turns a notch per row there (finger down: the wheel up, older).
-    fn pan(&mut self, view: &View, dy: f32, at: (f32, f32), out: &mut Vec<Msg>) {
+    /// With a viewport the travel is the viewport's ([`Gesture::take_camera`]).
+    fn pan(&mut self, view: &View, dx: f32, dy: f32, at: (f32, f32), out: &mut Vec<Msg>) {
+        if view.camera.is_some() {
+            self.moved.0 += dx;
+            self.moved.1 += dy;
+            return;
+        }
         let cell_h = view.layout.cell_h;
         if !view.mouse {
             self.scroll_by(dy, cell_h, out);
@@ -648,7 +705,7 @@ mod tests {
     }
 
     fn view<'a>(mouse: bool, link_at: &'a dyn Fn(u16, u16) -> Option<String>) -> View<'a> {
-        View { layout: layout(), mouse, handles: (None, None), link_at, font: 13.0 }
+        View { layout: layout(), mouse, handles: (None, None), link_at, font: 13.0, camera: None }
     }
 
     #[test]
@@ -1148,5 +1205,73 @@ mod tests {
         // A partial row is kept across events, not dropped.
         assert_eq!(g.wheel(6.0, 20.0), 0);
         assert_eq!(g.wheel(6.0, 20.0), 1, "the two 6 pt steps make a row between them");
+    }
+
+    /// Another screen's grid shown through a viewport (docs/viewer-size.md): one finger moves the viewport,
+    /// both ways, and sends the terminal nothing; what the viewport cannot take scrolls the scrollback.
+    #[test]
+    fn with_a_viewport_one_finger_moves_it_and_the_rest_scrolls() {
+        let blank = |c: u16, _: u16| c > 20;
+        let mut g = Gesture::new();
+        let v = View { camera: Some(&blank), ..view(false, &no_link) };
+        g.pointer(&v, 1, Phase::Down, 200.0, 300.0, 0.0);
+        assert!(g.pointer(&v, 1, Phase::Move, 170.0, 290.0, 16.0).is_empty(), "no scroll for the terminal");
+        assert!(g.pointer(&v, 1, Phase::Move, 140.0, 250.0, 32.0).is_empty());
+        assert_eq!(g.take_camera(), ((-60.0, -50.0), false));
+        assert_eq!(g.take_camera(), ((0.0, 0.0), false), "taken once");
+        assert!(g.pointer(&v, 1, Phase::Up, 140.0, 250.0, 400.0).is_empty(), "a slow lift: no fling, nothing to settle");
+        // The viewport at its top: the finger's 45 points scroll two rows of the scrollback (5 left over).
+        assert_eq!(g.scroll_rest(&v, 45.0, (100.0, 100.0)), vec![Msg::Scroll(-2)]);
+        assert_eq!(g.shift(), 5.0);
+        // A long press still selects, at the cell under the finger.
+        let mut g = Gesture::new();
+        g.pointer(&v, 1, Phase::Down, 35.0, 45.0, 0.0);
+        assert_eq!(g.tick(&v, LONG_PRESS_MS), vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Word }]);
+    }
+
+    /// A double tap on a blank cell toggles the whole grid and the readable view; on a word or a link it
+    /// selects, as without a viewport (#161).
+    #[test]
+    fn with_a_viewport_a_double_tap_on_a_blank_toggles_and_on_text_selects() {
+        let blank = |c: u16, _: u16| c > 20;
+        let v = View { camera: Some(&blank), ..view(false, &link) };
+        let tap2 = |g: &mut Gesture, x: f32, y: f32| {
+            g.pointer(&v, 1, Phase::Down, x, y, 0.0);
+            let mut m = g.pointer(&v, 1, Phase::Up, x, y, 40.0);
+            g.pointer(&v, 1, Phase::Down, x, y, 150.0);
+            m.extend(g.pointer(&v, 1, Phase::Up, x, y, 190.0));
+            m
+        };
+        let mut g = Gesture::new();
+        assert_eq!(tap2(&mut g, 305.0, 45.0), vec![Msg::Tap { col: 30, row: 2 }], "the first tap still brings the keyboard");
+        assert_eq!(g.take_camera(), ((0.0, 0.0), true));
+        let mut g = Gesture::new();
+        assert_eq!(
+            tap2(&mut g, 55.0, 45.0),
+            vec![Msg::Tap { col: 5, row: 2 }, Msg::SelectStart { col: 5, row: 2, unit: SelectUnit::Word }, Msg::SelectDone, Msg::SelectMenu]
+        );
+        assert_eq!(g.take_camera(), ((0.0, 0.0), false));
+        let mut g = Gesture::new();
+        assert_eq!(tap2(&mut g, 35.0, 45.0), vec![Msg::SelectStart { col: 3, row: 2, unit: SelectUnit::Word }, Msg::SelectDone, Msg::SelectMenu], "a link");
+    }
+
+    #[test]
+    fn with_a_viewport_a_pinch_zooms_the_viewport_not_the_font() {
+        let blank = |_: u16, _: u16| true;
+        let mut g = Gesture::new();
+        let v = View { camera: Some(&blank), font: 11.0, ..view(false, &no_link) };
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 0.0);
+        g.pointer(&v, 2, Phase::Down, 200.0, 300.0, 5.0);
+        g.pointer(&v, 2, Phase::Move, 300.0, 300.0, 20.0);
+        assert_eq!((g.zoom(), g.view_zoom()), (None, Some(22.0)));
+        assert_eq!(g.pointer(&v, 2, Phase::Up, 300.0, 300.0, 40.0), vec![Msg::ViewFont(22.0)]);
+        assert_eq!(g.view_zoom(), None);
+        // Without a viewport the next pinch is the font's again.
+        let v = view(false, &no_link);
+        g.pointer(&v, 1, Phase::Up, 100.0, 300.0, 50.0);
+        g.pointer(&v, 1, Phase::Down, 100.0, 300.0, 100.0);
+        g.pointer(&v, 2, Phase::Down, 200.0, 300.0, 105.0);
+        g.pointer(&v, 2, Phase::Move, 250.0, 300.0, 120.0);
+        assert_eq!((g.zoom(), g.view_zoom()), (Some(19.5), None));
     }
 }

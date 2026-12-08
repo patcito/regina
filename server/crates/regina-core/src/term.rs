@@ -104,15 +104,11 @@ pub struct TermState {
     /// W7a: the size-policy viewer whose display facts answer queries now
     /// (connection, channel), so they are applied once per owner change.
     pub display_owner: Option<(u64, u32)>,
-    /// W7a: the viewer the size was given to. While it is on screen (focused
-    /// or visible) it keeps the size, whatever the other viewers do: another
-    /// screen opening, focusing, resizing or typing into the terminal never
-    /// changes the grid the first one lays out ([`Term::owner`]).
-    pub size_holder: Option<Weak<Viewer>>,
-    /// W7a: since when the holder is hidden (its window covered or minimised,
-    /// its app in the background). It keeps the size for the core's
-    /// `size_away` after that; past it, another viewer in use takes it.
-    pub holder_hidden: Option<Instant>,
+    /// W7a: the focuses (VIEW `focused`) that have not settled yet, each with the viewer's place
+    /// in the activity counter before it: a focus lost again within [`VIEW_SETTLE`] (a phone woken
+    /// and locked again, a window that took the focus for a moment) is undone, never a handover.
+    /// One per viewer, so two screens flapping at once are both undone.
+    pub focus_pending: Vec<(Weak<Viewer>, u64)>,
     /// The size a terminal had before any viewer.
     pub base_size: (u16, u16),
     /// When the process behind the saved resume record was first seen gone,
@@ -164,8 +160,7 @@ impl Term {
                 ever_viewed: false,
                 settle_due: None,
                 display_owner: None,
-                size_holder: None,
-                holder_hidden: None,
+                focus_pending: Vec::new(),
                 base_size: size,
                 resume_gone: None,
                 resume_looked: None,
@@ -452,13 +447,16 @@ impl Term {
             st.human.last_key = Some(Instant::now());
             track_draft(&mut st.human, bytes);
             if v.size_policy {
-                // W7a: typing is use: one on screen is in front now, and the
-                // newest, at once (no debounce: a key is never a flap). A
-                // hidden viewer (a headless bridge) stays hidden.
+                // W7a: typing on a screen is a focus: one on screen is in front
+                // now, and the newest, at once (no debounce: a key is never a
+                // flap). A hidden viewer (a headless bridge) is not a screen in
+                // use: it stays hidden and takes nothing.
                 if v.view_state() == frame::VIEW_VISIBLE {
                     v.set_view_state(frame::VIEW_FOCUSED);
                 }
-                self.engage(&mut st, v);
+                if v.view_state() != frame::VIEW_HIDDEN {
+                    self.engage(&mut st, v);
+                }
             } else {
                 self.claim_size(&mut st, v);
             }
@@ -516,49 +514,52 @@ impl Term {
             self.claim_size(&mut st, v);
             return;
         }
-        // W7a: a viewer's size is only remembered, unless it is the one in
-        // use: then the PTY follows it at once (a window drag, the phone's
-        // keyboard), as a local terminal would. While a VIEW change settles
-        // it waits for the settle, which takes the owner's latest size: a
-        // phone woken for a moment that reports its canvas never reflows.
-        // The PTY follows only its holder: the owner resizing (a screen used
-        // while the holder is hidden past `size_away`) becomes the holder, so
-        // the old one coming back on screen does not take its grid away.
+        // W7a: a viewer's size is only remembered, unless it owns the size
+        // (it was focused last): then the PTY follows it at once (a window
+        // drag, the phone's keyboard or a rotation), as a local terminal
+        // would. A resize is never a focus: it hands nothing over. While a
+        // VIEW change settles it waits for the settle, which takes the
+        // owner's latest size.
         if st.settle_due.is_none() && self.owner(&st).is_some_and(|o| Arc::ptr_eq(&o, v)) {
-            self.set_holder(&mut st, v);
             self.resize_to(&mut st, cols, rows);
         }
     }
 
     /// VIEW from a size-policy viewer (W7a): how it shows the terminal now.
-    /// Focused is use (it becomes the newest); the size follows after
+    /// Focused is a focus gain (sent again on a press: a tap is one too): the
+    /// viewer becomes the newest, and the size follows the newest after
     /// [`VIEW_SETTLE`] without a newer VIEW, so focus bouncing between
-    /// windows never resizes the program back and forth.
+    /// windows never resizes the program back and forth. Visible and hidden
+    /// (focus lost, a window covered, an app in the background) hand nothing
+    /// over: the last screen focused keeps the size.
     pub fn view(self: &Arc<Self>, v: &Arc<Viewer>, state: u8) {
         if !v.size_policy {
             return;
         }
         let mut st = self.lock();
-        let was = v.view_state();
         v.set_view_state(state);
-        if self.is_holder(&st, v) {
-            // The screen that has the size went away (hidden): it keeps the
-            // size for `size_away`, then another one in use may take it
-            // ([`Term::owner`]). Back on screen, it simply keeps it.
-            if state == frame::VIEW_HIDDEN {
-                if was != frame::VIEW_HIDDEN {
-                    st.holder_hidden = Some(Instant::now());
-                }
-            } else {
-                st.holder_hidden = None;
+        if state != frame::VIEW_FOCUSED {
+            // Losing the focus hands nothing over. A focus of this viewer still settling is
+            // undone: it lasted less than the settle, it was a flap.
+            if st.settle_due.is_some()
+                && let Some(prev) = take_pending(&mut st.focus_pending, v)
+            {
+                v.set_active(prev);
             }
+            return;
         }
-        if state == frame::VIEW_FOCUSED {
+        {
             let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
+            let prev = v.active();
             v.set_active(next);
+            // The first focus of this settle remembers where the viewer was before it.
+            if !st.focus_pending.iter().any(|(w, _)| is_viewer(w, v)) {
+                st.focus_pending.push((Arc::downgrade(v), prev));
+            }
         }
         if tokio::runtime::Handle::try_current().is_err() {
             st.settle_due = None;
+            st.focus_pending.clear();
             self.settle_size(&mut st);
             return;
         }
@@ -578,6 +579,7 @@ impl Term {
                         None => return,
                         Some(due) if due <= Instant::now() => {
                             st.settle_due = None;
+                            st.focus_pending.clear();
                             if st.rec.live() {
                                 t.settle_size(&mut st);
                             }
@@ -591,15 +593,14 @@ impl Term {
         });
     }
 
-    /// W7a: a size-policy viewer was used (typed, or attached focused): it is
-    /// the newest, and the size follows whoever owns it now. While a VIEW
-    /// change settles, the settle decides instead: a key on the phone while
-    /// the desktop's window blurs and refocuses for a moment (a notification
-    /// taking the focus) must not hand the phone a size the desktop, back in
-    /// front within the settle, would then never get back.
+    /// W7a: a size-policy viewer was focused by its use (typed, or attached
+    /// focused): it is the newest, and the size follows it. While a VIEW
+    /// change settles, the settle decides instead, with the newest then.
     fn engage(&self, st: &mut TermState, v: &Arc<Viewer>) {
         let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
         v.set_active(next);
+        // A key confirms a focus still settling: losing the focus right after it undoes nothing.
+        take_pending(&mut st.focus_pending, v);
         if st.settle_due.is_none() {
             self.settle_size(st);
         }
@@ -628,63 +629,19 @@ impl Term {
 
     // -------------------------------------------------------------- size
 
-    /// The viewer the size follows (W7, W7a).
+    /// The viewer the size follows (W7, W7a): the one focused last.
     ///
-    /// A size-policy viewer that has the size (the holder) keeps it while it
-    /// is attached and on screen (focused or visible), whatever the other
-    /// viewers do: another screen attaching, coming to the front, resizing or
-    /// typing reaches the program and changes nothing else, so the grid the
-    /// first screen lays out never moves under it. Every other viewer draws
-    /// that grid fitted to its own canvas. A hidden holder keeps it for the
-    /// core's `size_away` (a window covered for a moment, a desktop on
-    /// another workspace while the phone is in use); past it, or once the
-    /// holder detached, the size goes to the next owner below.
-    ///
-    /// Without a holder that keeps it: the most recently used viewer in the
-    /// highest tier ([`Viewer::size_tier`]): one in use now (a focused
-    /// size-policy viewer, or a legacy viewer once active) before one that is
-    /// only on screen. Hidden viewers, observers and viewers never used own
-    /// nothing. With only legacy viewers this is the last-active rule of W7.
+    /// Every viewer that is not an observer and was ever used has a place in
+    /// the shared activity counter (W7): a size-policy viewer gains it by a
+    /// focus (VIEW `focused`, sent again on a press), by human input while on
+    /// screen, and by attaching `focused` (not `resumed`); a legacy viewer by
+    /// the W7 claims. The newest owns the size, wherever it is now: losing the
+    /// focus, being covered, minimised or put in the background never hands
+    /// it over, and attaching, reconnecting, resizing or FACTS never take it.
+    /// When it detaches, the newest of the others owns it. A viewer never
+    /// used owns nothing.
     pub fn owner(&self, st: &TermState) -> Option<Arc<Viewer>> {
-        if let Some(h) = self.keeping_holder(st) {
-            return Some(h);
-        }
-        st.viewers
-            .iter()
-            .map(|v| (v.size_tier(), v))
-            .filter(|(tier, _)| *tier > 0)
-            .max_by_key(|(tier, v)| (*tier, v.active()))
-            .map(|(_, v)| v.clone())
-    }
-
-    /// The size-policy holder while it keeps the size: attached, on screen,
-    /// or hidden for less than `size_away`.
-    fn keeping_holder(&self, st: &TermState) -> Option<Arc<Viewer>> {
-        let h = self.holder(st).filter(|h| h.size_policy && !h.observe)?;
-        if h.view_state() != frame::VIEW_HIDDEN {
-            return Some(h);
-        }
-        let away = Duration::from_millis(self.core().map(|c| c.config.size_away_ms).unwrap_or(300_000));
-        st.holder_hidden.is_some_and(|t| t.elapsed() < away).then_some(h)
-    }
-
-    /// The viewer the size was last given to, while it is still attached.
-    fn holder(&self, st: &TermState) -> Option<Arc<Viewer>> {
-        let h = st.size_holder.as_ref()?.upgrade()?;
-        st.viewers.iter().any(|v| Arc::ptr_eq(v, &h)).then_some(h)
-    }
-
-    fn is_holder(&self, st: &TermState, v: &Arc<Viewer>) -> bool {
-        self.holder(st).is_some_and(|h| Arc::ptr_eq(&h, v))
-    }
-
-    /// Records who has the size now.
-    fn set_holder(&self, st: &mut TermState, v: &Arc<Viewer>) {
-        if self.is_holder(st, v) {
-            return;
-        }
-        st.size_holder = Some(Arc::downgrade(v));
-        st.holder_hidden = (v.view_state() == frame::VIEW_HIDDEN).then(Instant::now);
+        st.viewers.iter().filter(|v| !v.observe && v.active() > 0).max_by_key(|v| v.active()).cloned()
     }
 
     /// Makes `v` the last active viewer and applies its size.
@@ -700,7 +657,6 @@ impl Term {
             st.display_owner = Some((v.conn_id, v.channel));
             self.apply_display(st, v);
         }
-        self.set_holder(st, v);
         let (cols, rows) = v.size();
         self.resize_to(st, cols, rows);
     }
@@ -714,7 +670,6 @@ impl Term {
                 st.display_owner = key;
                 self.apply_display(st, &o);
             }
-            self.set_holder(st, &o);
             let (c, r) = o.size();
             self.resize_to(st, c, r);
         } else if !st.viewers.iter().any(|v| !v.observe) && st.ever_viewed {
@@ -786,18 +741,11 @@ impl Term {
         st.ever_viewed |= !v.observe;
         st.viewers.push(v.clone());
         if v.size_policy {
-            // W7a: a screen that has the size keeps it: one more viewer
-            // attaching (a phone opening the space) changes nothing for it,
-            // and draws the grid as it is. With nobody keeping the size, the
-            // first screen that shows the terminal (focused, or visible: a
-            // pane next to the focused one) lays it out, at once.
-            let free = self.keeping_holder(st).is_none();
-            let lays_out = match v.view_state() {
-                frame::VIEW_FOCUSED => free || !resumed,
-                frame::VIEW_VISIBLE => free,
-                _ => false,
-            };
-            if lays_out {
+            // W7a: attaching is not a focus: a viewer attaching visible or
+            // hidden, or reattaching after a reconnect, changes nothing and
+            // draws the grid as it is. One attaching focused (a screen opening
+            // the terminal in front) has just focused it: it lays it out.
+            if v.view_state() == frame::VIEW_FOCUSED && !resumed {
                 self.engage(st, &v);
             }
         } else if !v.observe && !resumed {
@@ -951,6 +899,17 @@ fn names(rec: &Record) -> Vec<String> {
     }
     v.retain(|n| !n.is_empty());
     v
+}
+
+/// W7a: `w` is the viewer `v`.
+fn is_viewer(w: &Weak<Viewer>, v: &Arc<Viewer>) -> bool {
+    w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, v))
+}
+
+/// W7a: removes `v`'s focus still settling, if any: its place in the activity counter before it.
+fn take_pending(pending: &mut Vec<(Weak<Viewer>, u64)>, v: &Arc<Viewer>) -> Option<u64> {
+    let i = pending.iter().position(|(w, _)| is_viewer(w, v))?;
+    Some(pending.swap_remove(i).1)
 }
 
 /// `#rrggbb` from a viewer's display facts. Hostile input: never slices a

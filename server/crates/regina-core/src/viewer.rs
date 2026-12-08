@@ -142,27 +142,6 @@ impl Viewer {
     pub fn set_view_state(&self, s: u8) {
         self.st.lock().unwrap().view = s;
     }
-    /// W7a: whether this viewer may set the size, and in which tier: 2 for one
-    /// in use now (a focused size-policy viewer, or any legacy attach once
-    /// active), 1 for one only on screen, 0 never (observers, hidden viewers,
-    /// and viewers that were never used).
-    pub fn size_tier(&self) -> u8 {
-        if self.observe {
-            return 0;
-        }
-        let st = self.st.lock().unwrap();
-        if st.active == 0 {
-            return 0;
-        }
-        if !self.size_policy {
-            return 2;
-        }
-        match st.view {
-            frame::VIEW_FOCUSED => 2,
-            frame::VIEW_VISIBLE => 1,
-            _ => 0,
-        }
-    }
     /// W7a: tells a size-policy viewer the grid when it has not heard it yet:
     /// RESIZE, then an authoritative repaint (as for observers, W8).
     pub fn tell_grid(&self, cols: u16, rows: u16, paint: impl FnOnce() -> Vec<u8>) {
