@@ -154,6 +154,8 @@ pub struct Regina {
     dl_last: Option<String>,
     /// The last pairing asked for and its answer (see [`RecentPair`]).
     recent_pair: Option<RecentPair>,
+    /// The file browser's last answers, given again while nothing they show changed (docs/file-manager.md).
+    files_memo: files::Memo,
 }
 
 /// How long the same pairing asked for again is answered from [`RecentPair`].
@@ -271,7 +273,7 @@ impl Default for Regina {
         let screen = native.clone();
         terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_last: None, recent_pair: None }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_last: None, recent_pair: None, files_memo: Default::default() }
     }
 }
 
@@ -1373,12 +1375,12 @@ impl Regina {
             "fileList" => {
                 core.set_demo(flag(args, 5));
                 core.tick(number(args, 4));
-                files::list(core, &text(args, 0), &text(args, 1), number(args, 2), number(args, 3), number(args, 4))
+                files::list(core, &mut self.files_memo, &text(args, 0), &text(args, 1), number(args, 2), number(args, 3), number(args, 4))
             }
             "fileView" => {
                 core.set_demo(flag(args, 5));
                 core.tick(number(args, 4));
-                files::view(core, &text(args, 0), &text(args, 1), number(args, 2), number(args, 3))
+                files::view(core, &mut self.files_memo, &text(args, 0), &text(args, 1), number(args, 2), number(args, 3))
             }
             // Share, Open, Copy Path, or the browser closed: (op, key, path, demoMode).
             "filesDo" => {
@@ -2598,7 +2600,9 @@ impl Regina {
             let open = match self.dl_open.iter().position(|n| *n == name) {
                 Some(i) => {
                     self.dl_open.remove(i);
-                    true
+                    // What the file holds is checked as well as its name: a program, an installer or a page goes to the
+                    // share sheet instead (its refusal says "Share it instead"), never to the system's opener.
+                    regina_app::file_browser::open_refusal_bytes(&bytes).is_none()
                 }
                 None => false,
             };
@@ -2704,6 +2708,7 @@ impl Regina {
         use regina_app::file_browser as fb;
         if op == "forget" {
             self.core.files_forget();
+            self.files_memo = Default::default();
             return ok("");
         }
         if !fb::sendable(path) {
@@ -3210,6 +3215,16 @@ mod tests {
         assert!(asked[1].contains("fs.rm") && asked[1].contains("big.bin"), "{asked:?}");
         let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
         assert_eq!(l[3].as_str(), Some("open"));
+        assert!(r.dl_open.is_empty());
+        // Open of a file that holds a program (whatever its name) goes to the share sheet, never to the system's opener.
+        r.dl_ready.push(("report.pdf".into(), b"\x7fELF\x02\x01".to_vec()));
+        r.dl_open.push("report.pdf".into());
+        let mut answer = r.download_ready().unwrap();
+        while let Answer::Later(_) = answer {
+            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+        }
+        let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
+        assert_eq!(l[3].as_str(), Some("share"));
         assert!(r.dl_open.is_empty());
         // A refused write ends the file with a notice, and nothing is shared.
         r.dl_ready.push(("nope.bin".into(), vec![1, 2, 3]));

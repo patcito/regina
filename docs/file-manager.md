@@ -43,7 +43,7 @@ with `on`), as its paths were checked there.
 | The file | Shown as |
 |---|---|
 | Text: code, logs, Markdown, settings, an SVG | its text in monospace, a line a row (a very long line over several rows). The first 256 KiB, then **Show More** reads 256 KiB more, up to 8 MiB; past that the note says to Share or Open it. |
-| A picture: PNG, JPEG, GIF, WebP, BMP | drawn from its bytes, when they are one (the type is read from them, never from the name alone), up to 8 MiB |
+| A picture: PNG, JPEG, GIF, WebP, BMP | drawn from its bytes, when they are one (the type is read from them, never from the name alone), up to 8 MiB, and only when its header says at most 16 384 pixels a side and 20 million pixels in all (a small file can claim an enormous picture); otherwise its size, with **Share** and **Open** |
 | Anything else (a PDF, an archive, a binary) | its size, with **Share** and **Open** |
 
 Text is shown as characters, never as markup: an HTML file shows its tags, and nothing in it runs. A file whose
@@ -52,8 +52,10 @@ first bytes hold a NUL or are not UTF-8 is not shown as text.
 **Share** (phone) reads the whole file (at most 24 MiB) into the app's cache and opens the share sheet with it.
 **Open** does the same and hands it to the system's viewer (Exact's `showFile`: Android's `ACTION_VIEW` through
 the app's content provider, Quick Look on iOS). Open is refused for a file with an execute bit, and for programs,
-installers and pages (`.apk`, `.exe`, `.sh`, `.html`, `.svg`, `.js` and the like): Regina never runs anything.
-Share still works for them. The cache keeps one file: the previous one is removed when the next is written. On
+installers and pages (`.apk`, `.exe`, `.sh`, `.html`, `.svg`, `.js` and the like, by the last extension, case and
+trailing dots ignored): Regina never runs anything. The bytes read for Open are checked too: a program (ELF, a
+Windows or Mac executable, a `#!` script), an Android package, or a page or SVG goes to the share sheet instead,
+whatever its name. Share still works for them. The cache keeps one file: the previous one is removed when the next is written. On
 the desktop, Share saves into Downloads and Open shows the file in the file manager (docs/file-links.md).
 
 ## The core calls
@@ -81,5 +83,15 @@ list folders, and nothing is asked of it. Update the core where the terminal run
   folder it was listed in, or a folder above it. The app refuses before sending anything a path that is not
   absolute, is longer than 4096 bytes or holds a NUL, and an entry whose name holds a `/` or is `.` or `..`.
 - Nothing goes through a shell; the paths travel as JSON strings.
-- Text is drawn as text. A picture is drawn only when its bytes are one of the types above. Nothing is executed.
+- Text is drawn as text. A picture is drawn only when its bytes are one of the types above and its size is within
+  the caps. Nothing is executed.
 - What the browser read is let go when it closes, and is bounded while it is open (24 folders, 2 files).
+- Who can list: any client with a full-access key, which can already read any file (`file.read_bytes`) and run
+  commands (`machine.exec`) as the core's user, so `file.list` shows it nothing new. A read-only key is refused
+  (conformance d8). The limits are the core's, not each connection's: more connections do not get more listings.
+- What is browsable is everything the core's own user can read, as `ls` would show it, including `/etc`, `/proc`
+  and other users' world-readable files. That is the account the terminals already run as; the browser adds no
+  privilege and hides nothing that user could `cat`.
+- The browser opens from a terminal only on a tap, and only at a path the core confirmed exists. An OSC 8
+  hyperlink is not a path link: its target opens the browser only if it is a path the core confirmed for the same
+  screen, and then exactly as a tap on that path would.

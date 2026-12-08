@@ -206,7 +206,8 @@ fn read_folder(dir: &Path, scan: usize) -> Result<(Vec<Entry>, bool), RpcError> 
         let Ok(item) = item else { continue };
         out.push(entry(dir, &item.file_name()));
     }
-    out.sort_by(|a, b| order(a.is_dir(), &a.name, b.is_dir(), &b.name));
+    // The same order as [`order`], each name folded once rather than at every comparison (20 000 entries).
+    out.sort_by_cached_key(|e| (!e.is_dir(), e.name.to_lowercase(), e.name.clone()));
     Ok((out, truncated))
 }
 

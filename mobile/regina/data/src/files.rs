@@ -13,6 +13,24 @@ use regina_app::file_browser::{self as fb, Shown};
 /// goes on over the next rows, so no row is one enormous text.
 const ROW_CHARS: usize = 2000;
 
+/// The last answer of each source and what it was made from. The sources are asked again on every tick (once a second)
+/// while the browser is open; while nothing they show changed, the answer made before is given again rather than made
+/// once more: a folder of thousands of rows, or a picture of 8 MB as a `data:` URL, is not rebuilt every second.
+#[derive(Default)]
+pub struct Memo {
+    list: Option<(String, Value)>,
+    view: Option<(String, Value)>,
+}
+
+fn memo(slot: &mut Option<(String, Value)>, sig: String, make: impl FnOnce() -> Value) -> Value {
+    if let Some((_, v)) = slot.as_ref().filter(|(s, _)| *s == sig) {
+        return v.clone();
+    }
+    let v = make();
+    *slot = Some((sig, v.clone()));
+    v
+}
+
 /// The folder a request names, without a trailing `/` (but `/` itself).
 pub fn folder(dir: &str) -> String {
     let d = dir.trim_end_matches('/');
@@ -73,7 +91,7 @@ fn detail(e: &fb::Entry, now: f64) -> String {
 }
 
 /// `fileList (key, dir, pages, generation, now)`: the folder as far as it is listed.
-pub fn list(core: &mut AppCore, key: &str, dir: &str, pages: f64, generation: f64, now: f64) -> Value {
+pub fn list(core: &mut AppCore, memo_of: &mut Memo, key: &str, dir: &str, pages: f64, generation: f64, now: f64) -> Value {
     let dir = folder(dir);
     if key.is_empty() || dir.is_empty() {
         return empty_list(&dir, "");
@@ -82,7 +100,24 @@ pub fn list(core: &mut AppCore, key: &str, dir: &str, pages: f64, generation: f6
         return empty_list(&dir, "This is not a path Regina can open.");
     }
     let l = core.files_list(key, &dir, pages.max(1.0) as usize, generation.max(0.0) as u64);
-    let path = if l.path.is_empty() { dir.clone() } else { l.path.clone() };
+    // What the rows show: the listing as far as it is read (it only grows within a generation), and the minute for "5 min ago".
+    let sig = format!(
+        "{key}\0{dir}\0{generation}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        l.path,
+        l.entries.len(),
+        l.pages,
+        l.more,
+        l.loading,
+        l.error,
+        l.total,
+        l.truncated,
+        (now / 60_000.0).floor()
+    );
+    memo(&mut memo_of.list, sig, || list_value(&l, &dir, now))
+}
+
+fn list_value(l: &regina_app::core::Listing, dir: &str, now: f64) -> Value {
+    let path = if l.path.is_empty() { dir.to_string() } else { l.path.clone() };
     let entries: Vec<FileEntry> = l
         .entries
         .iter()
@@ -93,7 +128,8 @@ pub fn list(core: &mut AppCore, key: &str, dir: &str, pages: f64, generation: f6
         .collect();
     let n = entries.len();
     let note = if l.truncated {
-        format!("Showing the first {} items of a larger folder.", l.total)
+        // The core stops reading a folder at its cap in the order the disk gives: these are some of its items, not the first by name.
+        format!("Showing {} items of a larger folder: some are not listed.", l.total)
     } else if !l.more && l.error.is_empty() && l.pages > 0 {
         match n {
             0 => "This folder is empty.".into(),
@@ -141,7 +177,7 @@ fn rows(text: &str) -> Vec<FileLine> {
 
 /// `fileView (key, path, want, generation)`: the file as far as it is read. A picture is read whole (up to the viewer's
 /// cap), text up to `want` bytes (Show More asks for more), anything else only far enough to know its size.
-pub fn view(core: &mut AppCore, key: &str, path: &str, want: f64, generation: f64) -> Value {
+pub fn view(core: &mut AppCore, memo_of: &mut Memo, key: &str, path: &str, want: f64, generation: f64) -> Value {
     let name = fb::base(path);
     let blank = |error: &str| FileView {
         ready: !error.is_empty(),
@@ -177,12 +213,18 @@ pub fn view(core: &mut AppCore, key: &str, path: &str, want: f64, generation: f6
     };
     let v = core.files_view(key, path, want, generation.max(0.0) as u64);
     let exec = core.files_entry(key, path).is_some_and(|e| e.exec);
-    let mut out = blank(&v.error);
+    // What the viewer shows changes only with what was read of the file (and what was asked for).
+    let sig = format!("{key}\0{path}\0{want}\0{generation}\0{}\0{}\0{}\0{}\0{}\0{exec}", v.bytes.len(), v.size, v.eof, v.loading, v.error);
+    memo(&mut memo_of.view, sig, || view_value(blank(&v.error), &v, shown_as, &name, exec))
+}
+
+/// The viewer's answer for what was read of a file.
+fn view_value(mut out: FileView, v: &regina_app::core::Viewing, shown_as: Shown, name: &str, exec: bool) -> Value {
     out.ready = !v.bytes.is_empty() || v.eof || !v.error.is_empty();
     out.loading = v.loading;
     out.size = v.size as f64;
     out.size_text = fb::size_text(v.size);
-    out.open_note = fb::open_refusal(&name, exec).unwrap_or_default().into();
+    out.open_note = fb::open_refusal(name, exec).unwrap_or_default().into();
     if !v.error.is_empty() || !out.ready {
         return out.to_value();
     }
@@ -195,6 +237,14 @@ pub fn view(core: &mut AppCore, key: &str, path: &str, want: f64, generation: f6
         }
         Shown::Image if !whole => out.ready = false,
         Shown::Image => match fb::image_type(&v.bytes) {
+            // Its header claims more pixels than a phone can decode (or cannot be read): never handed to the decoder.
+            Some(_) if !fb::image_fits(&v.bytes) => {
+                out.kind = "other".into();
+                out.note = match fb::image_size(&v.bytes) {
+                    Some((w, h)) => format!("This picture is {w} x {h} pixels, too large to show here. Share or open it instead."),
+                    None => "This picture's size cannot be read, so it is not shown here. Share or open it instead.".into(),
+                };
+            }
             Some(mime) => {
                 out.kind = "image".into();
                 out.image = format!("data:{mime};base64,{}", regina_app::transfer::b64_encode(&v.bytes));
@@ -230,6 +280,22 @@ pub fn view(core: &mut AppCore, key: &str, path: &str, want: f64, generation: f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source asked again with nothing new to show gives the answer it made before; anything new makes it again.
+    #[test]
+    fn an_answer_is_made_again_only_when_what_it_shows_changed() {
+        let mut slot = None;
+        let mut made = 0;
+        let mut ask = |sig: &str, made: &mut i32| memo(&mut slot, sig.into(), || {
+            *made += 1;
+            Value::str(sig)
+        });
+        assert_eq!(ask("a", &mut made).as_str(), Some("a"));
+        assert_eq!(ask("a", &mut made).as_str(), Some("a"));
+        assert_eq!(made, 1);
+        assert_eq!(ask("b", &mut made).as_str(), Some("b"));
+        assert_eq!(made, 2);
+    }
 
     #[test]
     fn a_folder_is_named_without_its_trailing_slash() {
