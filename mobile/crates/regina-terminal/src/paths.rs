@@ -163,6 +163,10 @@ pub fn find(cells: &[&str]) -> Vec<(usize, usize, String, String)> {
     let mut chars: Vec<char> = Vec::new();
     let mut at: Vec<usize> = Vec::new();
     for (i, c) in cells.iter().enumerate() {
+        // A wide character's tail (the empty cell after it) is no blank: `/home/u/日本/x` is one path.
+        if c.is_empty() && i > 0 && cells[i - 1].chars().last().is_some_and(is_wide) {
+            continue;
+        }
         let s = if c.is_empty() { " " } else { c };
         for ch in s.chars() {
             chars.push(ch);
@@ -246,6 +250,15 @@ fn starts_token(chars: &[char], i: usize) -> bool {
         None => true,
         Some(p) => p.is_whitespace() || "([{<\"'=,:`".contains(p),
     }
+}
+
+/// A character a terminal draws two columns wide (East Asian wide and full-width, emoji): the cell
+/// after it is its tail.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD)
 }
 
 /// Characters an unquoted path is made of.
@@ -360,6 +373,20 @@ mod tests {
         assert_eq!(paths("edit src/lib.rs now"), vec!["src/lib.rs"]);
         assert_eq!(paths("--out=/tmp/a.txt"), vec!["/tmp/a.txt"]);
         assert_eq!(spans_of("see /etc/hosts"), vec![(4, 13, "/etc/hosts".into())]);
+    }
+
+    #[test]
+    fn wide_characters_are_part_of_a_path() {
+        // 日 and 本 each take two cells (their tail is an empty cell): one path, its cells true.
+        let row: Vec<String> = "ls /home/u/"
+            .chars()
+            .map(|c| if c == ' ' { String::new() } else { c.to_string() })
+            .chain(["日", "", "本", "", "/", "x", ".", "t", "x", "t"].map(String::from))
+            .collect();
+        let found = find(&row.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(found.into_iter().map(|(a, b, p, _)| (a, b, p)).collect::<Vec<_>>(), vec![(3, 20, "/home/u/日本/x.txt".into())]);
+        // A blank after an accented (narrow) letter still ends a word.
+        assert_eq!(paths("café /x/y"), vec!["/x/y"]);
     }
 
     #[test]

@@ -117,11 +117,17 @@ pub fn link(settings: &LinkSettings, machine: &Machine, abs: &str) -> Result<Str
     if host.is_empty() {
         return Err("no host for the link: set one in Settings > Terminal > File Manager Link".into());
     }
-    if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("the port {port:?} is not a number"));
+    if !port.is_empty() && port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+        return Err(format!("the port {port:?} is not a port number"));
+    }
+    // The host goes into the link as it is: only a name or an address, never a `/`, `@`, `?`, `#`,
+    // a blank or a control character that would make the link point somewhere else (it can come
+    // from the core's answer, for a machine the core reaches itself).
+    if !valid_host(&host) {
+        return Err(format!("the host {host:?} is not a host name or an address"));
     }
     let t = settings.template.trim();
-    let template = if t.contains("{path}") && t.split_once("://").is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))) { t } else { DEFAULT_TEMPLATE };
+    let template = if t.contains("{path}") && scheme_of(t).is_some_and(|s| scheme_allowed(&s)) { t } else { DEFAULT_TEMPLATE };
     let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
     let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     let mut out = template.to_string();
@@ -130,6 +136,27 @@ pub fn link(settings: &LinkSettings, machine: &Machine, abs: &str) -> Result<Str
     }
     out = out.replace("{user}", &enc(&user)).replace("{host}", &host).replace("{port}", &if port.is_empty() { String::new() } else { format!(":{port}") });
     Ok(out.replace("{path}", &encode_path(abs)))
+}
+
+/// The scheme of `url` (`sftp` of `sftp://…`, lowercased) when it has a well-formed one: a letter,
+/// then letters, digits, `+`, `-` or `.` (RFC 3986), then `://`. A leading `-` (an option to the
+/// opener) or a blank is never one.
+pub fn scheme_of(url: &str) -> Option<String> {
+    let (s, _) = url.split_once("://")?;
+    let mut b = s.bytes();
+    let first = b.next()?;
+    (first.is_ascii_alphabetic() && b.all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))).then(|| s.to_ascii_lowercase())
+}
+
+/// Whether a link may use `scheme`: never one that runs script or carries its own content.
+pub fn scheme_allowed(scheme: &str) -> bool {
+    !matches!(scheme, "javascript" | "vbscript" | "data" | "jar")
+}
+
+/// A host name, an IPv4 address or an IPv6 literal (bracketed or not, with a `%zone`).
+fn valid_host(host: &str) -> bool {
+    let inner = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    !inner.is_empty() && !inner.starts_with('-') && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:%".contains(&b))
 }
 
 /// The folder a file is in (`/` for a file at the root).
@@ -196,6 +223,32 @@ mod tests {
         assert_eq!(link(&LinkSettings::default(), &m, "/a").unwrap(), "sftp://dev@box/a");
         let m = Machine { address: String::new(), core_host: String::new(), ..remote() };
         assert!(link(&LinkSettings::default(), &m, "/a").is_err());
+    }
+
+    /// What a core answers, or a setting says, cannot turn the link into another place or an option.
+    #[test]
+    fn a_link_cannot_be_steered_elsewhere() {
+        // A host name with URL syntax in it (from a core's answer for a routed machine) is refused.
+        for bad in ["evil.example/x?", "a@b", "h#x", "h x", "h\nx", "-oProxyCommand=x", "h/..", ""] {
+            let m = Machine { routed: true, core_host: bad.into(), ..remote() };
+            assert!(link(&LinkSettings::default(), &m, "/a").is_err(), "{bad:?}");
+        }
+        let s = LinkSettings { host: "fe80::1%eth0".into(), ..Default::default() };
+        assert_eq!(link(&s, &remote(), "/a").unwrap(), "sftp://dev@[fe80::1%eth0]/a");
+        // A template whose scheme is no scheme, starts an option, or runs script falls back to the default.
+        for t in ["-x://{host}{path}", "1x://{host}{path}", "javascript://{host}{path}", "JavaScript://{path}", " ://{path}", "data://{path}"] {
+            let s = LinkSettings { template: t.into(), ..Default::default() };
+            assert_eq!(link(&s, &remote(), "/a").unwrap(), "sftp://dev@box.example/a", "{t:?}");
+        }
+        // The port is a port number.
+        for p in ["0", "65536", "-1", "22 "] {
+            let s = LinkSettings { port: p.into(), ..Default::default() };
+            assert_eq!(link(&s, &remote(), "/a").is_err(), p != "22 ", "{p:?}");
+        }
+        // A path's own bytes never end the path part (newline, `#`, `?`, quote).
+        assert_eq!(link(&LinkSettings::default(), &remote(), "/a\nb#c?d\"e").unwrap(), "sftp://dev@box.example/a%0Ab%23c%3Fd%22e");
+        assert_eq!(scheme_of("sftp://x"), Some("sftp".into()));
+        assert_eq!(scheme_of("/a://b"), None);
     }
 
     #[test]

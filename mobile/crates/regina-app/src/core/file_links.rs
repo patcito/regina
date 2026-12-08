@@ -22,8 +22,9 @@ pub(super) struct FileLinks {
     /// The calls in flight: the terminal's key and what it asked.
     calls: BTreeMap<(HostId, u64), (String, Vec<String>)>,
     answers: Vec<PathAnswer>,
-    /// Each host's core user and host name, from its last answer (for the link).
-    cores: BTreeMap<HostId, (String, String)>,
+    /// The core user and host name of each host and each machine its core reaches (`machine/tN`: that
+    /// machine's own), from its last answer (for the link).
+    cores: BTreeMap<(HostId, String), (String, String)>,
 }
 
 impl AppCore {
@@ -53,10 +54,12 @@ impl AppCore {
     pub fn file_link_machine(&self, key: &str) -> Option<file_links::Machine> {
         let k = TerminalKey::decode(key)?;
         let h = self.config(&k.host)?;
-        let (core_user, core_host) = self.file_links.cores.get(&k.host).cloned().unwrap_or_default();
+        let routed = k.terminal.contains('/');
+        let (core_user, core_host) = self.file_links.cores.get(&(k.host.clone(), machine_of(&k.terminal))).cloned().unwrap_or_default();
         Some(file_links::Machine {
-            local: !h.local_socket.is_empty(),
-            routed: k.terminal.contains('/'),
+            // A machine the local core reaches itself is another computer: its paths are not this one's.
+            local: !h.local_socket.is_empty() && !routed,
+            routed,
             address: h.address.clone(),
             ssh_target: if h.ssh_via { String::new() } else { h.ssh_target.clone() },
             core_user,
@@ -68,12 +71,17 @@ impl AppCore {
     pub(super) fn paths_answer(&mut self, host: &str, token: u64, result: &Result<String, String>) -> bool {
         let Some((key, asked)) = self.file_links.calls.remove(&(host.to_string(), token)) else { return false };
         let result = result.clone().and_then(|r| file_links::from_answer(&r));
-        if let Ok(a) = &result {
-            self.file_links.cores.insert(host.to_string(), (a.user.clone(), a.host.clone()));
+        if let (Ok(a), Some(k)) = (&result, TerminalKey::decode(&key)) {
+            self.file_links.cores.insert((host.to_string(), machine_of(&k.terminal)), (a.user.clone(), a.host.clone()));
         }
         self.file_links.answers.push(PathAnswer { key, asked, result });
         true
     }
+}
+
+/// The machine part of a terminal id (`machine` of `machine/t3`, `""` for the host's own).
+fn machine_of(terminal: &str) -> String {
+    terminal.rsplit_once('/').map(|(m, _)| m.to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -119,6 +127,23 @@ mod tests {
         let m = app.file_link_machine("demoair~2").unwrap();
         assert_eq!((m.local, m.address.as_str(), m.core_user.as_str()), (false, "air.local", "dev"));
         assert_eq!(file_links::link(&Default::default(), &m, "/home/dev/code/marketing/README.md").unwrap(), "sftp://dev@air.local/home/dev/code/marketing/README.md");
+    }
+
+    /// A machine the host's core reaches itself (`machine/tN`) is named by its own answer, whatever the
+    /// host's own terminals answered after it, and is never this computer.
+    #[test]
+    fn a_routed_machine_keeps_its_own_user_and_host() {
+        let mut app = demo();
+        app.file_links.calls.insert(("demoair".into(), 9001), ("demoair~m1/t3".into(), Vec::new()));
+        app.file_links.calls.insert(("demoair".into(), 9002), ("demoair~2".into(), Vec::new()));
+        assert!(app.paths_answer("demoair", 9001, &Ok(r#"{"user":"ops","host":"m1box","entries":[]}"#.into())));
+        assert!(app.paths_answer("demoair", 9002, &Ok(r#"{"user":"dev","host":"air","entries":[]}"#.into())));
+        let m = app.file_link_machine("demoair~m1/t3").unwrap();
+        assert!(m.routed && !m.local, "{m:?}");
+        assert_eq!((m.core_user.as_str(), m.core_host.as_str()), ("ops", "m1box"));
+        let own = app.file_link_machine("demoair~2").unwrap();
+        assert_eq!((own.core_user.as_str(), own.core_host.as_str()), ("dev", "air"));
+        assert_eq!(file_links::link(&Default::default(), &m, "/srv/a").unwrap(), "sftp://ops@m1box/srv/a");
     }
 
     #[test]

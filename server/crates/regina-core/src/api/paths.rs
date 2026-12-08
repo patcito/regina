@@ -12,13 +12,18 @@
 //! [`MAX_PATHS`] paths of at most [`MAX_PATH_BYTES`] each per call, [`SLOTS`] calls at once,
 //! [`RATE`] calls per second for the whole core, and answers kept for [`CACHE_TTL`] (at most
 //! [`CACHE_MAX`] of them), so a screen that is drawn again costs no new `stat`.
+//!
+//! The `stat`s run on the blocking pool and a call waits for them at most [`STAT_TIMEOUT`]: a path
+//! on a hung network or FUSE mount answers `unavailable` instead of holding the call. The stuck
+//! thread keeps its slot until the kernel lets it go, so at most [`SLOTS`] threads can ever be
+//! stuck there, and the rest of the core never waits on them.
 
 use super::{Ctx, need_str, strings_param, target};
 use regina_proto::{RpcError, RpcResult};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Paths in one call.
@@ -33,10 +38,13 @@ pub const RATE: u32 = 20;
 pub const CACHE_TTL: Duration = Duration::from_secs(2);
 /// Answers kept at most (the cache is emptied when it is full).
 pub const CACHE_MAX: usize = 4096;
+/// How long a call waits for its `stat`s (a hung mount answers `unavailable`).
+pub const STAT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The core's side of `terminal.paths`: its slots, its rate window and its cache.
 pub struct PathChecks {
-    slots: tokio::sync::Semaphore,
+    /// Held by the blocking task itself, so a `stat` stuck past [`STAT_TIMEOUT`] keeps its slot.
+    slots: Arc<tokio::sync::Semaphore>,
     window: Mutex<(Instant, u32)>,
     cache: Mutex<HashMap<PathBuf, (Instant, Kind)>>,
 }
@@ -44,7 +52,7 @@ pub struct PathChecks {
 impl Default for PathChecks {
     fn default() -> Self {
         PathChecks {
-            slots: tokio::sync::Semaphore::new(SLOTS),
+            slots: Arc::new(tokio::sync::Semaphore::new(SLOTS)),
             window: Mutex::new((Instant::now(), 0)),
             cache: Mutex::new(HashMap::new()),
         }
@@ -137,6 +145,28 @@ fn kind_of(p: &Path) -> Kind {
     }
 }
 
+/// `check` run over `todo` on the blocking pool, waited for at most `timeout`. `slot` goes with the
+/// task: a check that never returns keeps it, and no more than the slots can pile up.
+async fn check_all(
+    todo: Vec<PathBuf>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    timeout: Duration,
+    check: fn(&Path) -> Kind,
+) -> Result<Vec<(PathBuf, Kind)>, RpcError> {
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        todo.into_iter().map(|p| {
+            let k = check(&p);
+            (p, k)
+        }).collect()
+    });
+    match tokio::time::timeout(timeout, job).await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(_)) => Err(RpcError::unavailable("the check failed".to_string())),
+        Err(_) => Err(RpcError::unavailable("a path check did not finish in time (a slow or hung mount); ask again later".to_string())),
+    }
+}
+
 fn paths_param(p: &Value) -> Result<Vec<String>, RpcError> {
     let paths = strings_param(p, "paths")?.ok_or_else(|| RpcError::invalid("missing paths"))?;
     if paths.len() > MAX_PATHS {
@@ -160,35 +190,42 @@ pub async fn paths(ctx: &Ctx, p: &Value) -> RpcResult {
     if !checks.admit(Instant::now()) {
         return Err(busy());
     }
-    let _slot = checks.slots.try_acquire().map_err(|_| busy())?;
+    let slot = checks.slots.clone().try_acquire_owned().map_err(|_| busy())?;
     // The foreground program's folder now (a shell's `cd`), else the last one seen, else the start's.
+    // An empty one (a process whose folder cannot be read: another user's, or Windows) is no folder.
     let fg = super::terminal::refresh_foreground(&t).await;
-    let cwd = fg.as_ref().and_then(|f| f["cwd"].as_str().map(str::to_string)).unwrap_or_else(|| {
+    let cwd = fg.as_ref().and_then(|f| f["cwd"].as_str().filter(|c| !c.is_empty()).map(str::to_string)).unwrap_or_else(|| {
         let st = t.lock();
-        st.rec.last_cwd.clone().unwrap_or_else(|| st.rec.cwd.clone())
+        st.rec.last_cwd.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| st.rec.cwd.clone())
     });
     let home = crate::paths::home();
     let resolved: Vec<Option<PathBuf>> = asked.iter().map(|a| resolve(a, &home, &cwd)).collect();
     let now = Instant::now();
-    let todo: Vec<PathBuf> = resolved.iter().flatten().filter(|r| checks.cached(r, now).is_none()).cloned().collect();
-    let found: Vec<(PathBuf, Kind)> = if todo.is_empty() {
-        Vec::new()
-    } else {
-        tokio::task::spawn_blocking(move || todo.into_iter().map(|p| {
-            let k = kind_of(&p);
-            (p, k)
-        }).collect())
-        .await
-        .map_err(|_| RpcError::unavailable("the check failed".to_string()))?
-    };
-    for (p, k) in found {
-        checks.remember(p, k, now);
+    // This call's answers, kept apart from the shared cache (another call may empty it meanwhile).
+    let mut kinds: HashMap<PathBuf, Kind> = HashMap::new();
+    let mut todo: Vec<PathBuf> = Vec::new();
+    for r in resolved.iter().flatten() {
+        if kinds.contains_key(r) || todo.contains(r) {
+            continue;
+        }
+        match checks.cached(r, now) {
+            Some(k) => {
+                kinds.insert(r.clone(), k);
+            }
+            None => todo.push(r.clone()),
+        }
+    }
+    if !todo.is_empty() {
+        for (p, k) in check_all(todo, slot, STAT_TIMEOUT, kind_of).await? {
+            checks.remember(p.clone(), k, now);
+            kinds.insert(p, k);
+        }
     }
     let entries: Vec<Value> = asked
         .iter()
         .zip(&resolved)
         .map(|(a, r)| {
-            let kind = r.as_ref().and_then(|r| checks.cached(r, now)).unwrap_or(Kind::Missing);
+            let kind = r.as_ref().and_then(|r| kinds.get(r).copied()).unwrap_or(Kind::Missing);
             json!({
                 "path": a,
                 "abs": r.as_ref().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -241,6 +278,40 @@ mod tests {
             c.remember(PathBuf::from(format!("/p{i}")), Kind::File, t0);
         }
         assert!(c.cache.lock().unwrap().len() <= CACHE_MAX);
+    }
+
+    /// A `stat` that hangs (a dead NFS or FUSE mount) answers `unavailable` in time, keeps its slot
+    /// while it is stuck so stuck threads cannot pile up, and gives it back once it returns.
+    #[tokio::test]
+    async fn a_hung_stat_times_out_and_keeps_its_slot() {
+        static GATE: Mutex<bool> = Mutex::new(false);
+        static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+        fn hangs(_: &Path) -> Kind {
+            let mut open = GATE.lock().unwrap();
+            while !*open {
+                open = WAKE.wait(open).unwrap();
+            }
+            Kind::File
+        }
+        let c = PathChecks::default();
+        let slot = c.slots.clone().try_acquire_owned().unwrap();
+        let t0 = Instant::now();
+        let r = check_all(vec![PathBuf::from("/mnt/dead/x")], slot, Duration::from_millis(100), hangs).await;
+        assert!(r.is_err(), "a hung stat is not waited for");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(c.slots.available_permits(), SLOTS - 1, "the stuck thread still holds its slot");
+        *GATE.lock().unwrap() = true;
+        WAKE.notify_all();
+        for _ in 0..200 {
+            if c.slots.available_permits() == SLOTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(c.slots.available_permits(), SLOTS, "released once the stat returns");
+        let slot = c.slots.clone().try_acquire_owned().unwrap();
+        let ok = check_all(vec![PathBuf::from("/")], slot, STAT_TIMEOUT, kind_of).await.unwrap();
+        assert_eq!(ok, vec![(PathBuf::from("/"), Kind::Dir)]);
     }
 
     #[test]

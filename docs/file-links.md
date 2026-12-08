@@ -40,12 +40,19 @@ the working directory of the program in the terminal now (so `./x` follows the s
 answers only whether each path exists and whether it is a folder, as its own user sees it: a path
 that user cannot reach is "missing". It reads no content and lists no folder. It takes at most 64
 paths of at most 4096 bytes per call, two calls at once and 20 a second, and reuses an answer for
-two seconds.
+two seconds. It waits for its checks at most 1.5 seconds: a path on a hung network or FUSE mount
+answers "try again" rather than holding the core, and a check still stuck keeps one of the two
+slots until the mount answers. A read-only key cannot call it.
+
+A relative path is remembered by its text for the minute its answer is kept: after a `cd`, the
+same `./x` printed again links to where it was first found until that answer expires.
 
 ## Where it opens
 
 - **A terminal on this computer** (its core is reached at a local socket) opens the folder
   itself.
+- **A terminal of a machine the core reaches itself** (`machine/t3`) is never "this computer",
+  even when that core is.
 - **A terminal on another machine** opens the **File Manager Link** (Settings > Terminal), by
   default `sftp://{user}@{host}{port}{path}`: the file manager mounts the folder over SSH.
   `{host}` is the ssh target's host when the app reaches the core over ssh, else the address it
@@ -54,6 +61,14 @@ two seconds.
   User, Host and Port fields override them (for a machine whose SSH name differs from the address
   Regina dials, for one). A terminal of a machine the core reaches itself (`machine/t3`) uses that
   machine's own host name.
+
+The link is checked before anything is started: its host must be a host name or an address (no
+`/`, `@`, `?`, `#`, blank or control character, so neither a setting nor a core's answer can point
+it elsewhere), the port a number from 1 to 65535, and a template whose scheme is malformed or
+`javascript`, `vbscript`, `data` or `jar` falls back to the default. What the opener is given is
+one argument, never a shell line, and never something starting with `-`. A local path the core
+called a folder is checked again before it is opened as one: a file is only ever shown selected in
+its folder, never opened, so a printed path cannot run a program.
 
 The desktop opens it with its own tools; Exact's `openURL` only hands http, https, mailto and tel
 to the system, and never `file:`:

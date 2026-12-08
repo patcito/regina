@@ -384,7 +384,9 @@ hint ``see `rgn ls --all` ``. MUST [T: c3, a2].
   a path it cannot reach is `exists: false`); no content, listing, owner or
   size. 1 to 64 paths, each 1 to 4096 bytes without NUL, else
   `invalid_params`; at most 2 calls at once and 20 a second per core, else
-  `unavailable`; an answer is reused for 2 s (at most 4096 kept). `user` is the
+  `unavailable`; the `stat`s of one call are waited for at most 1.5 s, else
+  `unavailable` (a hung mount never holds the call; a `stat` still stuck keeps
+  its slot); an answer is reused for 2 s (at most 4096 kept). `user` is the
   account the core runs as, `host` its machine's host name. A `machine/tN`
   terminal is answered by that machine's core. Not callable with a read-only
   key. SHOULD [T: a22].
