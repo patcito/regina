@@ -5172,3 +5172,50 @@ test "a path printed in an older core's terminal still opens over sftp on Ctrl+c
   clock settle
   expect state tf.ctxLink == "/home/dev/regina-viewport-shots/phone-and-desktop-dark/"
   expect tree has "ctx-open-path"
+
+// Selecting a file path on a phone shows Open in the selection bar, and tapping Open opens it in the file browser.
+test "selecting a file path on mobile offers Open in the selection bar and opens the file browser"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo hello ./README.md" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "hello ./README.md"
+  // Double-tap on plain word "hello": sel-bar has no Open button.
+  tap "line-demoair~2-1" at 10 8
+  tap "line-demoair~2-1" at 10 8
+  clock data
+  clock settle
+  expect tree has "sel-bar"
+  expect tree missing "sel-open"
+  // Double-tap on "./README.md": sel-bar shows Open, and tapping Open opens the file browser.
+  tap "line-demoair~2-1" at 80 8
+  tap "line-demoair~2-1" at 80 8
+  clock data
+  clock settle
+  expect tree has "sel-bar"
+  expect tree has "sel-open"
+  tap "sel-open"
+  clock data
+  clock settle
+  expect tree has "route-files"
+  expect state filesDir == "/home/dev/code/marketing"
+  expect state filesView == "/home/dev/code/marketing/README.md"

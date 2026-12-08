@@ -92,6 +92,7 @@ fn detail(e: &fb::Entry, now: f64) -> String {
 
 /// `fileList (key, dir, pages, generation, now)`: the folder as far as it is listed.
 pub fn list(core: &mut AppCore, memo_of: &mut Memo, key: &str, dir: &str, pages: f64, generation: f64, now: f64) -> Value {
+    crate::terminal::clear_pending_browse(key);
     let dir = folder(dir);
     if key.is_empty() || dir.is_empty() {
         return empty_list(&dir, "");

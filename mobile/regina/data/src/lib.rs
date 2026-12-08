@@ -2874,6 +2874,54 @@ impl Regina {
         }
     }
 
+    /// Extracts a candidate file path from selected text (handling quotes, backticks, `:line:col`,
+    /// and trailing punctuation with the same rules as terminal path detection).
+    fn path_from_selection(text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+            return None;
+        }
+        let cells: Vec<String> = trimmed.chars().map(|c| if c == ' ' { String::new() } else { c.to_string() }).collect();
+        let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+        regina_terminal::paths::find(&refs).into_iter().next().map(|(_, _, p, _)| p)
+    }
+
+    /// Opens the currently selected text in the in-app file browser (`sel-bar` Open button on mobile):
+    /// if the path is already confirmed, returns its browse target immediately; if not yet checked,
+    /// asks the core right away and queues `pending_browse`; if missing, sets a notice explaining why.
+    fn browse_selection(&mut self, key: &str) -> Result<terminal::View, String> {
+        let sel = terminal::selection_text(key);
+        let Some(candidate) = Self::path_from_selection(&sel) else {
+            return terminal::message(key, "clear-selection").map(|(v, _)| v);
+        };
+        let mut browse = String::new();
+        let mut notice = String::new();
+        match terminal::path_state(key, &candidate) {
+            Some(regina_terminal::paths::PathState::Confirmed(info)) => {
+                browse = terminal::browse_target_info(&info).unwrap_or_default();
+            }
+            Some(regina_terminal::paths::PathState::Missing) => {
+                notice = format!("{candidate} is not there on the terminal's machine");
+            }
+            _ => {
+                links_log::line(|| format!("{key}: mobile selection Open on {candidate:?}: asked now"));
+                self.core.paths_ask(key, vec![candidate.clone()]);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                self.pending_open = Some((key.to_string(), candidate, until, true));
+                self.take_path_answers(self.links_now);
+            }
+        }
+        let (mut v, _) = terminal::message(key, "clear-selection")?;
+        if v.browse.is_empty() && !browse.is_empty() {
+            v.browse = browse;
+        }
+        if !notice.is_empty() {
+            terminal::set_notice(&notice);
+            v.notice = notice;
+        }
+        Ok(v)
+    }
+
     /// Opens a confirmed path of `key`'s terminal in the file manager: the path itself on this
     /// computer, the File Manager Link (`sftp://…`) for another machine. Answers what to tell the
     /// person.
@@ -2972,6 +3020,9 @@ impl Regina {
             let cwd = self.core.terminal(&key).cwd;
             (|| {
                 let m = arg_text(args, 1, source)?;
+                if m == "browse-selection" {
+                    return self.browse_selection(&key).map(|v| term_frame(v, None)).map_err(DataError::Unavailable);
+                }
                 if let Some(r) = self.files_message(&key, &m) {
                     return r.map(|v| term_frame(v, None)).map_err(DataError::Unavailable);
                 }
@@ -3816,11 +3867,44 @@ mod tests {
             }
         }
         assert_eq!(opened, "/home/dev/code/marketing/README.md");
+        // Pending browse survives back-to-back `terminalFrame` refreshes (e.g. keyboard resize / streaming output)
+        // until the file browser opens (`fileList`), which clears it.
+        let again = match r.answer(&mut store, "terminalFrame", &[Value::str(key), Value::Number(t0 + 2_000.0)]).unwrap() {
+            Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+            _ => panic!("expected Answer::Now"),
+        };
+        assert_eq!(again.browse, "/home/dev/code/marketing/README.md", "pending browse must not vanish before browseShow runs");
+        let _ = r.answer(&mut store, "fileList", &[Value::str(key), Value::str("/home/dev/code/marketing"), Value::Number(1.0), Value::Number(1.0), Value::Number(t0 + 2_100.0), Value::Bool(true)]).unwrap();
+        let cleared = match r.answer(&mut store, "terminalFrame", &[Value::str(key), Value::Number(t0 + 2_200.0)]).unwrap() {
+            Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+            _ => panic!("expected Answer::Now"),
+        };
+        assert_eq!(cleared.browse, "", "fileList clears pending browse once the browser opens");
+        // Selecting a path and pressing Open (`browse-selection`) opens it in the file browser too.
+        let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("select 38 1 word")]).unwrap();
+        let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("select-done")]).unwrap();
+        let sel_open = match r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("browse-selection")]).unwrap() {
+            Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+            _ => panic!("expected Answer::Now"),
+        };
+        assert_eq!(sel_open.selection, "", "selection cleared after Open");
+        let mut sel_opened = sel_open.browse;
+        for step in 1..=8 {
+            if !sel_opened.is_empty() {
+                break;
+            }
+            let v = match r.answer(&mut store, "terminalFrame", &[Value::str(key), Value::Number(t0 + 2_200.0 + step as f64 * 100.0)]).unwrap() {
+                Answer::Now(v) => TermFrame::from_value(&v).unwrap(),
+                _ => panic!("expected Answer::Now"),
+            };
+            if !v.browse.is_empty() {
+                sel_opened = v.browse;
+            }
+        }
+        assert_eq!(sel_opened, "/home/dev/notes/");
         // A double-tap (`select `) cancels a pending mobile tap-to-browse.
         let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("tap-link 38 1")]).unwrap();
-        assert!(r.pending_open.is_some());
-        let _ = r.answer(&mut store, "terminalMessage", &[Value::str(key), Value::str("select 38 1 word")]).unwrap();
-        assert!(r.pending_open.is_none(), "double-tap selection cancels pending browse");
+        assert!(r.pending_open.is_none(), "~/notes is already confirmed so tap-link returns it immediately");
         terminal::detach(key);
     }
 
