@@ -1931,7 +1931,7 @@ test "a secondary click on a terminal opens its menu, whose Find opens the bar a
 // grid's double click (regina-frame's gesture: `select <col> <row> word`, `select-done`, `select-menu`); the demo
 // shell's terminal is 80 columns wide, so a long command wraps over several rows the terminal marks as wrapped.
 // The link is a fake one. A double tap selects the whole URL whichever of its rows it lands on, leaves the
-// punctuation after it out, copies it on one line, and opens the terminal's menu with Copy.
+// punctuation after it out, copies it on one line, and shows the phone's selection bar with Copy.
 test "a double tap on a URL wrapped over several rows selects all of it, without the punctuation after it, and offers Copy"
   stored layout "phone"
   stored demoMode true
@@ -1957,18 +1957,18 @@ test "a double tap on a URL wrapped over several rows selects all of it, without
   clock data
   clock settle
   expect state tf.selection == "https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef0123456789abcdef&client_id=regina-test-client&code_challenge=FAKEchallengeFAKEchallengeFAKE&state=x%2Fy"
-  expect tree has "ctx-copy"
-  tap "ctx-copy"
+  expect tree has "sel-copy"
+  tap "sel-copy"
   clock data
   clock settle
   expect state toast == "Copied"
-  // Off the URL, a double tap takes the word under it, and the menu opens again.
+  // Off the URL, a double tap takes the word under it, and the bar shows again.
   tap "line-demoair~2-0" at 27 8
   tap "line-demoair~2-0" at 27 8
   clock data
   clock settle
   expect state tf.selection == "~/code/marketing"
-  expect tree has "ctx-copy"
+  expect tree has "sel-copy"
 
 test "a double tap on a URL that ends on the screen's last row selects all of it"
   stored layout "phone"
@@ -2035,7 +2035,7 @@ test "a double tap on a URL that ends on the screen's last row selects all of it
   clock data
   clock settle
   expect state tf.selection == "https://signin.example.invalid/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Afake-0123456789abcdef0123456789abcdef&client_id=regina-test-client&code_challenge=FAKEchallengeFAKEchallengeFAKE&state=x%2Fy"
-  expect tree has "ctx-copy"
+  expect tree has "sel-copy"
 
 test "two URLs on rows next to each other are selected one at a time"
   stored layout "phone"
@@ -2064,15 +2064,233 @@ test "two URLs on rows next to each other are selected one at a time"
   clock data
   clock settle
   expect state tf.selection == "https://one.example/a"
-  // The menu is open over the terminal: Copy closes it (a tap elsewhere would only dismiss it).
-  expect tree has "ctx-copy"
-  tap "ctx-copy"
+  // The selection bar is over the terminal: Copy puts it away.
+  expect tree has "sel-copy"
+  tap "sel-copy"
   clock settle
+  expect tree missing "sel-bar"
   tap "line-demoair~2-2" at 237 8
   tap "line-demoair~2-2" at 237 8
   clock data
   clock settle
   expect state tf.selection == "https://two.example/b"
+
+// ---- copying a selection on the phone (docs/selection.md, "Copying on a phone") ----
+// The owner, on his phone: a selection "just stays highlighted", with two handles and no menu, nothing says it can be
+// copied. A finger lifted off a selection now shows the selection bar (Copy, Paste, Select All, Find) and, after the
+// selection has stayed still for 300 ms, copies it once with a "Copied" toast (Settings > Terminal > Copy Selection
+// Automatically, on). This headless host draws the text-only grid, which selects with a long press and its drag as
+// the canvas's gesture does (regina-frame's gesture.rs, the GPU module's selection_tests.rs: the handles). Paste
+// puts the clipboard back into the terminal: what the clipboard holds is read from the terminal's next line.
+test "a long press selects a word and, once the finger lifts and 300 ms pass, it is copied once with a Copied toast"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect tree missing "sel-bar"
+  tap "line-demoair~2-0" drag 2 0 from 27 8 press 500 over 50 during "expect state autoCopies == 0"
+  clock data
+  expect state tf.selection == "~/code/marketing"
+  expect tree has "sel-bar"
+  expect tree has "sel-copy"
+  // Not yet: the selection must stay still for 300 ms.
+  expect state autoCopies == 0
+  expect state toast == ""
+  clock +350
+  clock data
+  expect state autoCopies == 1
+  expect state autoCopied == "~/code/marketing"
+  expect state toast == "Copied"
+  // Once per selection, and the toast goes by itself after 1.5 s.
+  clock +1000
+  clock data
+  expect state autoCopies == 1
+  clock +1000
+  expect state toast == ""
+  // What was copied is on the clipboard: typed after `echo `, it is the command's output.
+  type "terminal-input" "echo " append
+  clock data
+  tap "sel-paste"
+  clock +500
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "~/code/marketing"
+
+test "nothing is copied while the finger still drags, the lift copies what it ends on, and a new selection is copied again"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo alpha beta gamma delta" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "alpha beta gamma delta"
+  // Held for half a second, dragged from "alpha" to "gamma", then held still for 400 ms: no copy while it is down.
+  tap "line-demoair~2-1" drag 86 0 from 12 8 press 500 over 200 hold 400 then 1 0 over 16 during "expect state autoCopies == 0"
+  clock data
+  expect state tf.selection == "alpha beta gamma"
+  expect state autoCopies == 0
+  clock +350
+  clock data
+  expect state autoCopies == 1
+  expect state autoCopied == "alpha beta gamma"
+  expect state toast == "Copied"
+  // The same selection lifted again copies nothing more; another one is copied (a handle's lift does the same).
+  tap "line-demoair~2-1" drag 2 0 from 106 8 press 500 over 50
+  clock data
+  clock +350
+  clock data
+  expect state tf.selection == "gamma"
+  expect state autoCopies == 2
+  expect state autoCopied == "gamma"
+  tap "line-demoair~2-1" drag 2 0 from 140 8 press 500 over 50
+  clock data
+  clock +350
+  clock data
+  expect state tf.selection == "delta"
+  expect state autoCopies == 3
+  expect state autoCopied == "delta"
+
+test "a double tap on a URL selects it, copies it once with a Copied toast and shows the selection bar"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo https://one.example/a" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  tap "line-demoair~2-1" at 42 8
+  tap "line-demoair~2-1" at 42 8
+  clock data
+  expect state tf.selection == "https://one.example/a"
+  expect tree has "sel-copy"
+  expect state autoCopies == 0
+  clock +350
+  clock data
+  expect state autoCopies == 1
+  expect state autoCopied == "https://one.example/a"
+  expect state toast == "Copied"
+  // The bar's Copy copies again and says so too; Clear drops the selection and the bar.
+  clock +2000
+  expect state toast == ""
+  tap "sel-copy"
+  clock data
+  expect state toast == "Copied"
+  expect tree missing "sel-bar"
+  tap "line-demoair~2-1" at 42 8
+  tap "line-demoair~2-1" at 42 8
+  clock data
+  expect tree has "sel-close"
+  tap "sel-close"
+  clock data
+  clock settle
+  expect tree missing "sel-bar"
+  expect state tf.selection == ""
+
+test "a selection over a soft-wrapped line is copied as one line, the break left out"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  // 30 words of 4 cells: the output's first row holds w01 to w20 (80 columns, the terminal's width) and wraps on.
+  type "terminal-input" "echo w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30"
+  // This host's text grid draws each line unwrapped, while its messages name the terminal's own rows, as the canvas's
+  // do: the command fills rows 0 and 1 (143 cells), the output rows 2 (w01 to w20) and 3. A long press on row 2's w01
+  // dragged one row down to w22.
+  tap "line-demoair~2-2" drag 31 15.6 from 12 8 press 500 over 200
+  clock data
+  expect state tf.selection == "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22"
+  clock +350
+  clock data
+  expect state autoCopies == 1
+  expect state autoCopied == "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22"
+
+test "with Copy Selection Automatically off nothing is copied by itself, and the bar's Copy still copies"
+  stored layout "phone"
+  stored demoMode true
+  stored autoCopy false
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  tap "line-demoair~2-0" drag 2 0 from 27 8 press 500 over 50
+  clock data
+  expect state tf.selection == "~/code/marketing"
+  clock +1000
+  clock data
+  expect state autoCopies == 0
+  expect state toast == ""
+  expect tree has "sel-copy"
+  tap "sel-copy"
+  clock data
+  expect state toast == "Copied"
+  expect tree missing "sel-bar"
+  clock +2000
+  expect state toast == ""
+  type "terminal-input" "echo " append
+  clock data
+  type "terminal-input" key "Control+Shift+V"
+  clock +500
+  clock data
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "~/code/marketing"
 
 test "Settings > Terminal has the selection, clipboard and screen settings, which are kept and found by search"
   stored demoMode true

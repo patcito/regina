@@ -335,6 +335,50 @@ fn a_long_press_drag_and_a_handle_follow_the_finger_before_the_terminal_answers(
     assert!(r.t.drawn().marks.start.is_none() && r.t.drawn().marks.end.is_none());
 }
 
+/// The owner: a selection on the phone "just stays highlighted", nothing offers to copy it. The canvas asks the
+/// view for its menu (the phone's selection bar, and its copy) once each time the finger that placed the
+/// selection lifts, after a long press's drag and after a handle's, and never while that finger is still down.
+#[test]
+fn the_view_is_asked_for_the_menu_once_per_lift_and_never_mid_drag() {
+    let mut r = Rig::new("$ cat ~/notes/today.md\r\nfirst line\r\nsecond line\r\nthird line\r\n");
+    let menus = |m: &[String]| m.iter().filter(|m| *m == "select-menu").count();
+    r.finger(PointerPhase::Down, r.xy(8, 0));
+    r.now += LONG_PRESS_MS + 10.0;
+    r.finger(PointerPhase::Move, r.xy(8, 0));
+    let mut sent = r.t.messages();
+    for at in [(3, 1), (6, 1), (3, 2)] {
+        r.now += 16.0;
+        r.finger(PointerPhase::Move, r.xy(at.0, at.1));
+        sent.extend(r.t.messages());
+    }
+    assert_eq!(menus(&sent), 0, "nothing is offered while the finger drags: {sent:?}");
+    r.finger(PointerPhase::Up, r.xy(3, 2));
+    let lift = r.t.messages();
+    assert_eq!(menus(&lift), 1, "{lift:?}");
+    assert!(lift.last().is_some_and(|m| m == "select-menu") && lift.iter().any(|m| m.starts_with("select-done")), "{lift:?}");
+    r.to_session.extend(sent.into_iter().chain(lift).map(|m| (r.now, m)));
+    r.wait(5.0);
+    assert_eq!(r.s.selection_text().as_deref(), Some("~/notes/today.md\nfirst line\nsecond"));
+    // The end handle moved and let go: asked once more, at the lift, for the new text.
+    let (c, row) = r.t.drawn().marks.end.unwrap();
+    let l = r.t.layout.unwrap();
+    let (hx, hy) = (l.origin.0 + (c + 1) as f32 * l.cell_w, l.origin.1 + (row + 1) as f32 * l.cell_h + 2.0);
+    r.finger(PointerPhase::Down, (hx, hy));
+    let mut sent = r.t.messages();
+    for at in [(4, 3), (8, 3)] {
+        r.now += 16.0;
+        r.finger(PointerPhase::Move, r.xy(at.0, at.1));
+        sent.extend(r.t.messages());
+    }
+    assert_eq!(menus(&sent), 0, "nothing is offered while a handle moves: {sent:?}");
+    r.finger(PointerPhase::Up, r.xy(8, 3));
+    let lift = r.t.messages();
+    assert_eq!(menus(&lift), 1, "{lift:?}");
+    r.to_session.extend(sent.into_iter().chain(lift).map(|m| (r.now, m)));
+    r.wait(5.0);
+    assert_eq!(r.s.selection_text().as_deref(), Some("~/notes/today.md\nfirst line\nsecond line\nthird lin"));
+}
+
 #[test]
 fn a_double_tap_on_a_url_selects_it_at_once_and_the_terminal_completes_it() {
     let mut r = Rig::new("open https://example.com/sign-in?code=abc now\r\n");

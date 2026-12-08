@@ -61,9 +61,9 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 54 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 55 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
-  expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 79 passed" -- \
+  expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 80 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 16 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
@@ -118,8 +118,8 @@ if group gpu; then
       wrap bash -c 'cd regina/gpu && cargo test'
     # Selection is the canvas's own while it is placed: highlighted in the pointer's own event over a simulated
     # 150 ms round trip and a blocked line, wrapped rows, output scrolling, a program with the mouse, handles,
-    # a double tap on a URL, a drag past the edge (docs/selection.md).
-    expect "regina-gpu: a selection follows the pointer in its own frame, whatever the line to the terminal does" 0 "test result: ok. 9 passed" -- \
+    # a double tap on a URL, a drag past the edge, the menu asked for once per lift and never mid-drag (docs/selection.md).
+    expect "regina-gpu: a selection follows the pointer in its own frame, whatever the line to the terminal does" 0 "test result: ok. 10 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test --lib selection_tests'
     # Another screen's larger grid (a desktop's 190x48 on a phone, docs/viewer-size.md): drawn at a readable cell through a
     # viewport that follows the caret, crops to the content, pans, zooms and maps touches through itself.
@@ -567,7 +567,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^126 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^131 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 REGINA_NO_OPEN=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&

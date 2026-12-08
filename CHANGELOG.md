@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Phone: a selection can be copied, and is copied for you.** Selecting text in a terminal on the phone (a long press and its drag, the selection handles, a double tap on a word or a link) left it highlighted with nothing saying it could be copied: only a double tap asked for the menu, and the long press's menu was Android's own, which never came in a program that uses the mouse (tmux, vim, htop) or when the finger started dragging at once, ended the drag when it did come, and went away at the next touch, a handle's included. Now each time your finger lets go of a selection, a bar shows just above the keys with **Copy**, **Paste**, **Select All** and **Find**, and once the selection has stayed still for 300 ms it is copied to the clipboard with a **Copied** toast and a light tick, once per selection, never while your finger is still down and never when only blanks are selected. What is copied is what Copy copies: trailing blanks dropped, a wrapped line joined into one, a link on one line. Settings > Terminal > **Copy Selection Automatically** (on by default) turns the automatic copy off; the bar's Copy still works. A long press on the phone is now the terminal's own, so its drag keeps extending the selection instead of stopping when the menu opened. See docs/selection.md, "Copying on a phone".
+
 ## [0.1.48] - 2026-12-08
 
 ### Added
