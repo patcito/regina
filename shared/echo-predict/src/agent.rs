@@ -1813,9 +1813,14 @@ impl Predictor {
                 self.decision = "not drawn: no caret on the last finished frame";
                 return self.miss(seq, now);
             };
-            let why = if !gate_open {
-                Some("not drawn: waiting for the program to answer an earlier key")
-            } else if snap.secret() {
+            if !gate_open {
+                // Keep the original gate's timestamp and snapshot key intact so a burst of keys
+                // typed right after Enter/Escape does not push the gate forward in a cascade.
+                self.decision = "not drawn: waiting for the program to answer an earlier key";
+                self.untracked_through = self.untracked_through.max(seq);
+                return;
+            }
+            let why = if snap.secret() {
                 Some("not drawn: a secret prompt")
             } else if self.masked_row == Some(snap.caret.1) {
                 Some("not drawn: a masked row")
@@ -3467,5 +3472,32 @@ mod tests {
         assert!(!rig.p.is_showing(), "dropped");
         assert_eq!(rig.p.last_drop(), "a secret prompt");
         assert_eq!(rig.shows(agent.row), "Password:");
+    }
+
+    #[test]
+    fn typing_immediately_after_enter_does_not_push_gate_forward_in_a_cascade() {
+        // After Enter, a burst of keys typed before the gate opens must not reset the gate's
+        // seq/timestamp on every miss — once the original Enter's gate window elapses, the very
+        // next key predicts immediately instead of missing the entire word.
+        let (mut rig, mut agent) = started(Kind::Claude, PredictionMode::Agents, false);
+        rig.key(b"a");
+        agent.key(b"a");
+        rig.ack();
+        deliver(&mut rig, &agent);
+        // Submit the line: gate opens after GATE_MIN (or a visible screen reaction).
+        rig.key(b"\r");
+        rig.ack();
+        // Type 'h' 60 ms later (before GATE_MIN): misses, but must NOT push gate.at forward.
+        rig.now += Duration::from_millis(60);
+        rig.key(b"h");
+        assert!(!rig.p.is_showing());
+        // Type 'e' 60 ms later (still 120 ms < GATE_MIN): misses, still must NOT push gate.at.
+        rig.now += Duration::from_millis(60);
+        rig.key(b"e");
+        assert!(!rig.p.is_showing());
+        // 50 ms later (170 ms >= GATE_MIN since Enter): original gate opens!
+        rig.now += Duration::from_millis(50);
+        rig.key(b"l");
+        assert!(rig.p.is_showing(), "gate opened on time without cascading ({})", rig.p.decision());
     }
 }
