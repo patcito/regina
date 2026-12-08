@@ -427,7 +427,7 @@ mod tests {
             assert_eq!((get("dead").kind, get("dead").target), (Kind::Symlink, ""));
             assert!(get("run.sh").exec && get("run.sh").mode == "rwxr-xr-x");
             assert!(!get("a.txt").exec);
-            assert!(all.iter().any(|e| e.lossy && e.name.starts_with("bad")));
+            assert_eq!(all.iter().any(|e| e.lossy && e.name.starts_with("bad")), bad_name, "a name that is not UTF-8 is listed lossy where it can exist");
         }
         let (few, truncated) = read_folder(&root, 2).unwrap();
         assert!(truncated && few.len() == 2, "the scan stops at its cap");
