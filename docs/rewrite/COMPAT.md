@@ -620,10 +620,11 @@ mode [Q-4].
 A PTY has one size, and the program in it lays itself out for that size. Under
 W7 every viewer that attaches, resizes or focuses takes it, so a phone opening
 a terminal to read it narrowed the desktop's to the phone's width. With
-`size_policy` the screen that lays the terminal out keeps the size while it
-shows the terminal, and every other viewer draws the PTY's grid at its own
-scale: opening, using or resizing a second screen never changes the first
-one's grid. Opt-in per attach; a legacy attach keeps W7 exactly, and both
+`size_policy` the size is the screen's focused last (0.1.48; 0.1.47 kept it
+with the screen that laid the terminal out while it showed it): focusing a
+screen on the terminal gives it the size, and nothing else does (opening,
+resizing, losing the focus, being covered or put in the background), and
+every other viewer draws the PTY's grid at its own scale. Opt-in per attach; a legacy attach keeps W7 exactly, and both
 kinds can view one terminal.
 
 - A size-policy viewer has a **view state**: `hidden` (not on any screen: the
@@ -631,62 +632,66 @@ kinds can view one terminal.
   `visible` (on screen, not where the person works: an unfocused pane or
   window) or `focused` (on screen in the focused window or app). It starts
   with the attach's `view` and changes with VIEW (kind 15). MUST.
-- Use makes a viewer the newest (the shared activity counter of W7): VIEW
-  `focused` (sent again on a press in the terminal), human input (DATA,
-  INPUT_SEQ, a key datagram; input also makes a `visible` viewer `focused`,
-  never a `hidden` one), and an attach with `view: focused` (not `resumed`).
-  Attaching otherwise, RESIZE, FOCUS, FACTS, AUTOMATIC_INPUT, SCHED_FOCUS and
-  VIEW `visible`/`hidden` are not use. MUST.
-- **The size owner**: the viewer that has the size (the holder) keeps it
-  while it is attached and `focused` or `visible`, whatever other viewers do:
-  their attach, VIEW, input, RESIZE, FOCUS and detach reach the program (input)
-  or are remembered (their size) and change nothing else; the holder is sent
-  no RESIZE and no repaint for them. A `hidden` holder keeps it for the core's
-  `size_away` (S1, default 300 s) after it became `hidden`. A detached holder,
-  a `hidden` one past `size_away`, a legacy holder, or no holder: the newest
-  used viewer in the highest tier, where tier 2 is a `focused` size-policy
-  viewer and any legacy non-observer once active (W7), tier 1 a `visible`
-  size-policy viewer; a `hidden` viewer, an observer and a viewer never used
-  own nothing. A size-policy viewer attaching `focused` or `visible` while no
-  holder keeps the size is used (the first screen that shows a terminal lays
-  it out). The PTY takes the owner's last size. With no owner the size stays
-  as it is (a viewer only looking never shrinks it); with no non-observer at
-  all the headless rule of W7 applies. MUST
+- A **focus** makes a viewer the newest (the shared activity counter of W7):
+  VIEW `focused` (sent again on a press in the terminal: a tap is a focus),
+  human input from a viewer that is not `hidden` (DATA, INPUT_SEQ, a key
+  datagram; input also makes a `visible` viewer `focused`; a `hidden` viewer,
+  a headless bridge, typing is not a focus), and an attach with
+  `view: focused` (not `resumed`). Attaching otherwise, reattaching after a
+  reconnect, RESIZE, FOCUS, FACTS, AUTOMATIC_INPUT, SCHED_FOCUS and VIEW
+  `visible`/`hidden` are not. A VIEW `focused` followed within the settle
+  (below) by a VIEW `visible` or `hidden` from the same viewer is undone (the
+  viewer goes back to its place before it): a focus that did not last, on
+  every viewer that flapped within that settle; input from the viewer in
+  between confirms the focus (it is not undone). MUST
+  [T: w7a_a_second_screen_never_changes_the_first_ones_grid,
+  w7a_flaps_are_undone_on_every_screen_and_a_key_confirms_a_focus].
+- **The size owner** is the newest viewer that is not an observer and was
+  ever focused (size-policy) or active (legacy, W7), wherever it is now:
+  losing the focus, VIEW `visible` or `hidden` (a window covered, an app in
+  the background) never hands the size over. When it detaches, the newest of
+  the others owns it. A viewer never focused owns nothing. The PTY takes the
+  owner's last size. With no owner the size stays as it is (a viewer only
+  looking never sets it); with no non-observer at all the headless rule of
+  W7 applies. MUST
   [T: w7a_a_viewer_that_only_looks_never_sets_the_size,
-  w7a_a_second_screen_never_changes_the_first_ones_grid,
-  w7a_the_size_moves_only_when_its_screen_goes_away,
-  w7a_the_first_screen_that_shows_it_lays_it_out].
-- When it applies: input and an attach at once, and the owner's own RESIZE
-  at once (a window drag, a phone keyboard; an owner that was not the holder,
-  a viewer in front while the holder is `hidden` past `size_away`, becomes the
-  holder), except while a VIEW change is settling: then the settle decides,
-  with the owner's latest size; a detach
-  at once (the next owner, W7); a VIEW change after **200 ms** without a
-  newer VIEW for that terminal, so focus bouncing between windows or a phone
-  woken and locked again (even one that reported its size meanwhile) never
-  reflows the program. Nothing re-evaluates the owner when `size_away`
-  passes: the next use does. MUST (the rules), SHOULD (200 ms, 300 s)
-  [T: w7a_a_resize_during_the_settle_waits_for_it,
-  w7a_the_owners_resize_makes_it_the_holder,
-  w7a_a_key_during_the_holders_focus_bounce_moves_nothing].
+  w7a_the_last_screen_focused_has_the_size, w7a_attaching_is_not_a_focus].
+- When it applies: input and an attach at once, the owner's own RESIZE at once
+  (a window drag, a phone keyboard, a rotation: it never hands the size
+  over), a detach at once (the next owner), except while a VIEW change is
+  settling: then the settle decides, with the owner's latest size; a VIEW
+  change after **200 ms** without a newer VIEW for that terminal, so focus
+  bouncing between windows or a phone woken and locked again (even one that
+  reported its size meanwhile) never reflows the program, and a real focus
+  change resizes it once. MUST (the rules), SHOULD (200 ms)
+  [T: w7a_a_focus_bounce_moves_nothing, w7a_attaching_is_not_a_focus].
+- `size_away` (S1), which 0.1.47 used for how long a hidden holder kept the
+  size, is accepted in the configuration and no longer used. MAY.
 - **Told the grid**: a size-policy viewer gets RESIZE with the grid before its
   first paint (W4), and on every later grid change RESIZE then an
   authoritative repaint, as a confirmed observer (W8): the owner too, which
-  resizes its own screen only when the core says so. It draws the grid fitted
-  to its area with the cells' own proportions (scaled, centred, letterboxed),
-  never reflowing it and never changing its own size for it. MUST.
+  resizes its own screen only when the core says so. It draws the grid with the
+  cells' own proportions (fitted to its area, scaled, centred, letterboxed;
+  or, when that would be too small to read, through a readable viewport it
+  moves itself, docs/viewer-size.md), never reflowing it and never changing
+  its own size for it. MUST.
 - FOCUS from a size-policy viewer is the program's focus event (DEC 1004) and
   scheduling only. FACTS count from the owner (T7), as in W7. MUST.
 - `terminal.get` lists size-policy viewers with `size_policy: true` and
   `view`; `owns_size` names the owner. MUST.
 - Legacy viewers next to size-policy ones keep W7: they claim on attach,
   RESIZE, FOCUS=1 and input, and get no RESIZE. An old app on the phone can
-  still narrow the desktop; a new one never does. MUST
+  still narrow the desktop; a new one does only when it is focused. MUST
   [T: w7a_legacy_viewers_keep_the_last_active_rule, w15].
 - After a reconnect a viewer reattaches `resumed` with its current `view`; it
-  owns nothing until it is used again, unless no holder keeps the size (then
-  it is used as on a first attach), and the size stays meanwhile (kept
-  terminals keep their size across core restarts the same way). MUST.
+  owns nothing until it is focused again (a reconnect is not a focus), and
+  the size stays meanwhile (kept terminals keep their size across core
+  restarts the same way). MUST. A client then sends VIEW only for what the
+  core has not heard: a state that changed while the line was down, or a
+  focus that happened then (a tap, the app back in front). It never repeats
+  an unchanged `focused` after a reattach, which the core would take as a
+  focus. MUST (client; apps before 0.1.48 repeated it, so their reconnect
+  while focused is a focus).
 
 ### W8. Observers and resize notifications
 
@@ -1675,7 +1680,7 @@ fall back to defaults. MUST [T: c3_bad_session_and_bad_config].
 | `telegram` | bool | true | the Telegram bridge (`docs/telegram-bridge.md`); `false`: no bot is polled and every `telegram.*` method answers `disabled` | SHOULD |
 | `draft_wait` | seconds | 60 (`REGINA_DRAFT_MS`) | draft hold; 0 off | MUST |
 | `headless` | `"COLSxROWS"` | `200x120` | size with no viewer | MUST |
-| `size_away` | seconds | 300 (`REGINA_SIZE_AWAY_MS`) | how long a `hidden` size-policy holder keeps the size (W7a) | SHOULD |
+| `size_away` | seconds | 300 (`REGINA_SIZE_AWAY_MS`) | accepted and unused since 0.1.48 (0.1.47: how long a `hidden` size-policy holder kept the size, W7a) | MAY |
 | `history_mb` | float | 5 | scrollback per terminal (MiB) | MUST |
 | `raw_ring_mb` | float | max(4, history_mb) | legacy raw output ring | MAY |
 | `park_after` | seconds | 60 | idle before parking; 0 off | MAY |

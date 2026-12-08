@@ -61,7 +61,7 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection" 0 "test result: ok. 45 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 54 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, search, typing trace" 0 "test result: ok. 69 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
@@ -117,6 +117,10 @@ if group gpu; then
     # a double tap on a URL, a drag past the edge (docs/selection.md).
     expect "regina-gpu: a selection follows the pointer in its own frame, whatever the line to the terminal does" 0 "test result: ok. 9 passed" -- \
       wrap bash -c 'cd regina/gpu && cargo test --lib selection_tests'
+    # Another screen's larger grid (a desktop's 190x48 on a phone, docs/viewer-size.md): drawn at a readable cell through a
+    # viewport that follows the caret, crops to the content, pans, zooms and maps touches through itself.
+    expect "regina-gpu: a desktop's grid on a phone is readable through a viewport that follows the caret, crops, pans and zooms" 0 "test result: ok. 9 passed" -- \
+      wrap bash -c 'cd regina/gpu && cargo test --lib viewport_tests'
   else
     echo "SKIP  gpu: run 'bun exact.mjs lock' in mobile/regina first"
   fi
@@ -383,9 +387,9 @@ if group client; then
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test local_ssh
   expect "regina-client vs regina-core: an attach never waits behind slow requests, the latest attach of a terminal wins" 0 "test result: ok. 2 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test lanes
-  expect "regina-client vs regina-core: the phone never narrows the desktop, two screens used in turn keep one size (COMPAT W7a)" 0 "test result: ok. 2 passed" -- \
+  expect "regina-client vs regina-core: the size is the screen focused last, the phone never narrows the desktop until it is focused, one grid per switch (COMPAT W7a)" 0 "test result: ok. 2 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test viewer_size
-  expect "regina-client vs regina-core: two screens drawn by the app's VT session, the second one opening, resizing, focusing, typing and closing never changes the first one's cells (COMPAT W7a)" 0 "test result: ok. 1 passed" -- \
+  expect "regina-client vs regina-core: two screens drawn by the app's VT session, the second one opening, resizing, focusing, typing and closing never changes the first one's cells until it is focused, then once (COMPAT W7a)" 0 "test result: ok. 1 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test two_screens
   expect "regina-client over a REAL scratch sshd and the real ssh: shell on the core behind it (scratch keys, never the user's)" 0 "test result: ok. 1 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test ssh_real

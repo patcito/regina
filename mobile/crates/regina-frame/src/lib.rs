@@ -19,6 +19,8 @@
 //! - [`metrics`]: font size to cell size to the grid that fits.
 //! - [`select`]: the canvas's own copy of a selection while it is placed, so
 //!   the highlight follows the finger in the frame it moves in.
+//! - [`viewport`]: the part of a grid larger than the canvas that it shows, and
+//!   where that part moves (another screen's grid on a phone, COMPAT W7a).
 
 #![deny(missing_docs)]
 
@@ -29,6 +31,7 @@ pub mod msg;
 pub mod perf;
 pub mod select;
 pub mod theme;
+pub mod viewport;
 
 pub use frame::{Abs, Attrs, CursorShape, Frame, FrameCell, FrameCursor, Link, ScrollInfo, SelectionMarks};
 pub use msg::Msg;
