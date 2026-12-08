@@ -61,7 +61,7 @@ fi
 if group terminal; then
   expect "ghostty-vt: the shared binding's own tests against the prebuilt library" 0 "test result: ok. 25 passed" -- \
     wrap cargo test --locked --manifest-path ../shared/ghostty-vt/Cargo.toml --features prebuilt
-  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 56 passed" -- \
+  expect "regina-frame: frame codec, canvas messages, themes, metrics, gestures, the canvas's own selection, the viewport over another screen's grid" 0 "test result: ok. 57 passed" -- \
     wrap cargo test --manifest-path crates/regina-frame/Cargo.toml
   expect "regina-terminal: keys, field, selection, history, urls, file paths, search, typing trace" 0 "test result: ok. 81 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
