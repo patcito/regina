@@ -1,8 +1,9 @@
 //! COMPAT.md W7a: the viewer size policy. The PTY has one size; with
-//! `size_policy` the screen that lays the terminal out keeps it while it shows
-//! the terminal, whatever another screen does (opening it, coming to the
-//! front, typing, resizing). Every other size-policy viewer is told the grid
-//! and draws it at its own scale. Legacy attaches keep W7 (w15 in framed.rs).
+//! `size_policy` it is the size of the screen focused last (VIEW `focused`, a
+//! key, attaching `focused`), whatever another screen does short of a focus
+//! (opening it, losing the focus, being covered, resizing, reconnecting).
+//! Every other size-policy viewer is told the grid and draws it at its own
+//! scale. Legacy attaches keep W7 (w15 in framed.rs).
 
 use regina_conformance::wire::*;
 use regina_conformance::{Framed, T, framed_server, framed_unix, spawn_sh};
@@ -78,6 +79,21 @@ async fn told(f: &Framed, ch: u32) -> Vec<(u64, u64)> {
             (u16::from_le_bytes([p[0], p[1]]) as u64, u16::from_le_bytes([p[2], p[3]]) as u64)
         })
         .collect()
+}
+
+/// The program's own idea of its size (`stty size` in the shell), asked until it answers `want`.
+/// A Ctrl-C first clears the line; a prompt seen in the repaint is no sign the shell is ready
+/// for the next line yet, so a line lost to that race is asked again.
+async fn program_size(f: &Framed, ch: u32, want: &[u8], why: &str) {
+    for _ in 0..5 {
+        f.send(ch, DATA, b"\x03");
+        let _ = f.data_until(ch, b"$ ", Duration::from_secs(2)).await;
+        f.send(ch, DATA, b"stty size\r");
+        if f.data_until(ch, want, Duration::from_secs(3)).await.is_ok() {
+            return;
+        }
+    }
+    panic!("{why}: stty size never said {}", String::from_utf8_lossy(want));
 }
 
 /// The desktop opens the terminal focused: it takes the size, as before.
@@ -172,10 +188,7 @@ async fn w7a_a_second_screen_never_changes_the_first_ones_grid() {
     phone.send(h, CLOSE, b"");
     holds_size(&f, &t, DESK, SETTLE, "phone viewers come and go").await;
     assert!(told(&f, d).await.is_empty(), "the desktop was never told another grid");
-    f.send(d, DATA, b"\x03");
-    f.data_until(d, b"$ ", T).await.expect("a fresh prompt");
-    f.send(d, DATA, b"stty size\r");
-    f.data_until(d, b"48 190", T).await.expect("the program's size is the desktop's");
+    program_size(&f, d, b"48 190", "the program's size is the desktop's").await;
 }
 
 /// The size is the last focused screen's: the phone focused takes it (the
@@ -217,10 +230,7 @@ async fn w7a_the_last_screen_focused_has_the_size() {
     // The owner detaching: the screen focused before it.
     phone.send(p, CLOSE, b"");
     wait_size(&f, &t, DESK, T, "the phone closed").await;
-    f.send(d, DATA, b"\x03");
-    f.data_until(d, b"$ ", T).await.expect("a fresh prompt");
-    f.send(d, DATA, b"stty size\r");
-    f.data_until(d, b"48 190", T).await.expect("the program's size is the desktop's again");
+    program_size(&f, d, b"48 190", "the program's size is the desktop's again").await;
     let _ = s;
 }
 
@@ -265,6 +275,33 @@ async fn w7a_a_focus_bounce_moves_nothing() {
     f.send(d, VIEW, &[FOCUSED]);
     holds_size(&f, &t, DESK, SETTLE, "a bounce").await;
     assert!(told(&f, d).await.is_empty(), "the desktop never reflowed");
+}
+
+/// Two screens flapping within one settle (both woken and locked again) are
+/// both undone: the desktop keeps its grid and is never told another. A key
+/// confirms a focus: the phone locked right after typing keeps the size.
+#[tokio::test(flavor = "multi_thread")]
+async fn w7a_flaps_are_undone_on_every_screen_and_a_key_confirms_a_focus() {
+    let (s, f) = framed_server().await;
+    let t = spawn_sh(&f, "flaps").await;
+    let d = desk(&f, &t).await;
+    let phone = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let tablet = framed_unix(&s.socket(), json!({"framed": true})).await;
+    let (p, _) = attach(&phone, policy(&t, PHONE, "visible")).await;
+    let (b, _) = attach(&tablet, policy(&t, (100, 35), "visible")).await;
+    let _ = told(&f, d).await;
+    phone.send(p, VIEW, &[FOCUSED]);
+    tablet.send(b, VIEW, &[FOCUSED]);
+    tablet.send(b, VIEW, &[HIDDEN]);
+    phone.send(p, VIEW, &[HIDDEN]);
+    holds_size(&f, &t, DESK, SETTLE, "two screens flapping at once").await;
+    assert!(told(&f, d).await.is_empty(), "the desktop never reflowed");
+    phone.send(p, VIEW, &[FOCUSED]);
+    phone.send(p, DATA, b"x");
+    phone.send(p, VIEW, &[HIDDEN]);
+    wait_size(&f, &t, PHONE, T, "a focus a key confirmed").await;
+    holds_size(&f, &t, PHONE, SETTLE, "and kept").await;
+    let _ = s;
 }
 
 /// A legacy viewer next to size-policy ones keeps W7 exactly: it claims on

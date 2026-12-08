@@ -104,10 +104,11 @@ pub struct TermState {
     /// W7a: the size-policy viewer whose display facts answer queries now
     /// (connection, channel), so they are applied once per owner change.
     pub display_owner: Option<(u64, u32)>,
-    /// W7a: a focus (VIEW `focused`) that has not settled yet, and the viewer's place in the
-    /// activity counter before it: a focus lost again within [`VIEW_SETTLE`] (a phone woken and
-    /// locked again, a window that took the focus for a moment) is undone, never a handover.
-    pub focus_pending: Option<(Weak<Viewer>, u64)>,
+    /// W7a: the focuses (VIEW `focused`) that have not settled yet, each with the viewer's place
+    /// in the activity counter before it: a focus lost again within [`VIEW_SETTLE`] (a phone woken
+    /// and locked again, a window that took the focus for a moment) is undone, never a handover.
+    /// One per viewer, so two screens flapping at once are both undone.
+    pub focus_pending: Vec<(Weak<Viewer>, u64)>,
     /// The size a terminal had before any viewer.
     pub base_size: (u16, u16),
     /// When the process behind the saved resume record was first seen gone,
@@ -159,7 +160,7 @@ impl Term {
                 ever_viewed: false,
                 settle_due: None,
                 display_owner: None,
-                focus_pending: None,
+                focus_pending: Vec::new(),
                 base_size: size,
                 resume_gone: None,
                 resume_looked: None,
@@ -541,13 +542,9 @@ impl Term {
             // Losing the focus hands nothing over. A focus of this viewer still settling is
             // undone: it lasted less than the settle, it was a flap.
             if st.settle_due.is_some()
-                && let Some((w, prev)) = st.focus_pending.take()
+                && let Some(prev) = take_pending(&mut st.focus_pending, v)
             {
-                if w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, v)) {
-                    v.set_active(prev);
-                } else {
-                    st.focus_pending = Some((w, prev));
-                }
+                v.set_active(prev);
             }
             return;
         }
@@ -556,13 +553,13 @@ impl Term {
             let prev = v.active();
             v.set_active(next);
             // The first focus of this settle remembers where the viewer was before it.
-            if st.focus_pending.as_ref().is_none_or(|(w, _)| !w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, v))) {
-                st.focus_pending = Some((Arc::downgrade(v), prev));
+            if !st.focus_pending.iter().any(|(w, _)| is_viewer(w, v)) {
+                st.focus_pending.push((Arc::downgrade(v), prev));
             }
         }
         if tokio::runtime::Handle::try_current().is_err() {
             st.settle_due = None;
-            st.focus_pending = None;
+            st.focus_pending.clear();
             self.settle_size(&mut st);
             return;
         }
@@ -582,7 +579,7 @@ impl Term {
                         None => return,
                         Some(due) if due <= Instant::now() => {
                             st.settle_due = None;
-                            st.focus_pending = None;
+                            st.focus_pending.clear();
                             if st.rec.live() {
                                 t.settle_size(&mut st);
                             }
@@ -602,6 +599,8 @@ impl Term {
     fn engage(&self, st: &mut TermState, v: &Arc<Viewer>) {
         let next = self.core().map(|c| c.next_activity()).unwrap_or(1);
         v.set_active(next);
+        // A key confirms a focus still settling: losing the focus right after it undoes nothing.
+        take_pending(&mut st.focus_pending, v);
         if st.settle_due.is_none() {
             self.settle_size(st);
         }
@@ -900,6 +899,17 @@ fn names(rec: &Record) -> Vec<String> {
     }
     v.retain(|n| !n.is_empty());
     v
+}
+
+/// W7a: `w` is the viewer `v`.
+fn is_viewer(w: &Weak<Viewer>, v: &Arc<Viewer>) -> bool {
+    w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, v))
+}
+
+/// W7a: removes `v`'s focus still settling, if any: its place in the activity counter before it.
+fn take_pending(pending: &mut Vec<(Weak<Viewer>, u64)>, v: &Arc<Viewer>) -> Option<u64> {
+    let i = pending.iter().position(|(w, _)| is_viewer(w, v))?;
+    Some(pending.swap_remove(i).1)
 }
 
 /// `#rrggbb` from a viewer's display facts. Hostile input: never slices a

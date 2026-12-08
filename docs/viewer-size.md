@@ -73,8 +73,13 @@ focus change. `size_away` (the 0.1.47 setting) is still read from
 - **The app says how it shows the terminal** (frame VIEW): `hidden`,
   `visible` or `focused`, derived by the terminal canvas from what Exact tells
   every canvas (`Lifecycle::Hidden`/`Visible`, `Interrupted`/`Resumed`, the
-  view's focus, presses and wheels). `focused` is sent when it becomes so, and
-  again on a press (at most once a second): that is a focus.
+  view's focus and presses). `focused` is sent when it becomes so, and
+  again on a press (at most once a second): that is a focus. A wheel or a
+  trackpad scroll is reading and says only a state that changed. A finger's
+  single tap is told once no second tap follows it (320 ms), so the first tap
+  of a double tap (select a word, toggle the whole grid) is never a focus.
+  After a reconnect the reattach carries the view state (`resumed`, not a
+  focus); VIEW follows only for a change or a focus while the line was down.
 - **The core keeps the activity order** (W7's shared counter): a focus
   (VIEW `focused`), human input from a screen that is not hidden, or an
   attach `focused` (not a reattach after a reconnect) puts a viewer last. The

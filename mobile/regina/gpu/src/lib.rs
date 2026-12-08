@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 
 use exact_gpu::wgpu;
 use exact_gpu::{Frame as GpuFrame, InputEvent, Lifecycle, PointerKind, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
-use regina_frame::gesture::{Gesture, Phase, View as GestureView};
+use regina_frame::gesture::{Gesture, MULTI_TAP_MS, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
 use regina_frame::msg::{self as msgs, KeyAction, Msg, mods, view};
 use regina_frame::select::{self, Local};
@@ -149,6 +149,12 @@ pub struct Terminal {
     /// The view state last posted (`Msg::View`) and when a press last re-posted it.
     view_sent: Option<u8>,
     engaged_at: f64,
+    /// A finger's tap not yet told as a focus (W7a), and when it lifted: told once no second tap
+    /// follows within [`MULTI_TAP_MS`]. A double tap selects a word or toggles the viewport, which
+    /// is reading: it must not hand this screen the size (and reflow the program) before it is one.
+    tap_focus: Option<f64>,
+    /// Fingers on the canvas now: a tap waiting to be a focus waits for the second tap to lift.
+    touches: u32,
     /// The session of the last frame ([`Frame::session`]): another one means
     /// this canvas shows another terminal now, which hears the view state.
     session: u32,
@@ -246,6 +252,8 @@ impl Default for Terminal {
             window_focus: true,
             view_sent: None,
             engaged_at: f64::NEG_INFINITY,
+            tap_focus: None,
+            touches: 0,
             session: 0,
             local: None,
             sel_seq: 0,
@@ -539,6 +547,8 @@ impl Terminal {
     fn take_camera(&mut self, at: (f32, f32)) {
         let ((dx, dy), toggle) = self.gesture.take_camera();
         if toggle {
+            // A double tap on a blank: reading, its first tap was not a focus.
+            self.tap_focus = None;
             self.whole = !self.whole;
             self.cam_pinned = None;
             self.relayout();
@@ -599,21 +609,32 @@ impl Terminal {
         }
     }
 
-    /// A press (`press`) or a wheel in the canvas: the person uses this
-    /// terminal here. A press focuses its window on every desktop; a wheel
-    /// over a window that is not in front scrolls it without focusing it
-    /// (Linux, Windows), so it never says the window is in front: the screen
-    /// that has the size would keep it while that window stays unfocused
-    /// (W7a), and the phone could not take it.
+    /// A press (`press`) or a wheel in the canvas. A press focuses its
+    /// window on every desktop and is a focus of this terminal (W7a: the
+    /// screen focused last has the size): `focused` is said again. A wheel
+    /// is reading, never a focus: it says only a view state that changed.
+    /// Over a window that is not in front it scrolls without focusing it
+    /// (Linux, Windows), so it never says the window is in front.
     fn engage(&mut self, at: f64, press: bool) {
-        if press {
-            self.window_focus = true;
+        if !press {
+            self.post_view(false);
+            return;
         }
+        self.window_focus = true;
         let again = at - self.engaged_at >= ENGAGE_EVERY_MS;
         if again {
             self.engaged_at = at;
         }
         self.post_view(again && self.view_now() == view::FOCUSED);
+    }
+
+    /// A tap waiting to be told as a focus ([`Terminal::tap_focus`]) is told once no second tap can
+    /// follow it any more.
+    fn tap_focus_due(&mut self, now: f64) {
+        if self.tap_focus.is_some_and(|at| self.touches == 0 && now - at > MULTI_TAP_MS) {
+            self.tap_focus = None;
+            self.engage(now, true);
+        }
     }
 
     fn post(&mut self, m: Msg) {
@@ -803,6 +824,11 @@ impl Terminal {
     }
 
     fn pointer(&mut self, id: u32, phase: PointerPhase, x: f32, y: f32, at: f64) {
+        match phase {
+            PointerPhase::Down => self.touches += 1,
+            PointerPhase::Up | PointerPhase::Cancel => self.touches = self.touches.saturating_sub(1),
+            PointerPhase::Move => {}
+        }
         let frame = self.frame.clone();
         let link = |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
         let blank = |c: u16, r: u16| frame.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
@@ -815,8 +841,16 @@ impl Terminal {
         };
         let zoom = (self.gesture.zoom(), self.gesture.view_zoom());
         let msgs = self.gesture.pointer(&view, id, phase, x, y, at);
-        if msgs.iter().any(|m| matches!(m, Msg::Tap { .. } | Msg::Mouse { action: msgs::MouseAction::Press, .. })) {
+        if msgs.iter().any(|m| matches!(m, Msg::Mouse { action: msgs::MouseAction::Press, .. })) {
+            // A click for the program: it is used here now.
+            self.tap_focus = None;
             self.engage(at, true);
+        } else if msgs.iter().any(|m| matches!(m, Msg::SelectStart { .. })) {
+            // The second tap of a double tap (a word, a link): reading, the first one was not a focus.
+            self.tap_focus = None;
+        } else if msgs.iter().any(|m| matches!(m, Msg::Tap { .. })) {
+            // A focus, once it is not the first of a double tap ([`Terminal::tap_focus_due`]).
+            self.tap_focus = Some(at);
         }
         // Where the pointer is now, before its messages place the selection: past an edge or back over the grid.
         self.drag = self.gesture.placing().map(|_| (x, y, false));
@@ -824,6 +858,7 @@ impl Terminal {
             self.post(m);
         }
         self.take_camera((x, y));
+        self.tap_focus_due(at);
         if zoom != (self.gesture.zoom(), self.gesture.view_zoom()) {
             self.relayout();
         }
@@ -1172,6 +1207,7 @@ impl Surface for Terminal {
             || self.fresh
             || self.at_edge().is_some()
             || self.camera_edge().is_some()
+            || self.tap_focus.is_some()
             || self.now_ms - self.active_at < ACTIVE_MS
         {
             0
@@ -1315,6 +1351,7 @@ impl Surface for Terminal {
         }
         // A fling over the viewport moves it.
         self.take_camera((self.size.0 / 2.0, self.size.1 / 2.0));
+        self.tap_focus_due(frame.now_ms);
         let easing = self.ease_camera(frame.now_ms);
         self.edge_scroll(frame.now_ms);
         if self.local.as_ref().is_some_and(|l| !l.placing && frame.now_ms - l.done_at > LOCAL_SELECTION_MS) {
@@ -1474,6 +1511,7 @@ impl Surface for Terminal {
             || self.gesture.zoom().is_some()
             || self.gesture.view_zoom().is_some()
             || easing
+            || self.tap_focus.is_some()
             || since_scroll < INDICATOR_MS + 400.0
             || blinking
             || self.at_edge().is_some()
@@ -2436,9 +2474,19 @@ mod tests {
         assert_eq!(t.view_now(), view::VISIBLE);
         t.lifecycle(Lifecycle::Resumed);
         assert_eq!(views(&mut t), vec!["view 2"]);
-        // In front, a wheel is use like a press: "focused" again.
+        // In front, a wheel is reading, not a focus (W7a: the screen focused last has the size):
+        // scrolling the desktop's window to read never takes the size back from the phone.
         t.input(&wheel(20000.0));
-        assert_eq!(views(&mut t), vec!["view 2"], "a wheel in front is use");
+        assert!(views(&mut t).is_empty(), "a wheel in front is not a focus");
+        // A press is.
+        let press = match mouse_event(PointerPhase::Down, 50.0, 50.0, 1) {
+            InputEvent::Pointer { id, phase, x, y, dx, dy, kind, buttons, shift_key, ctrl_key, alt_key, meta_key, .. } => {
+                InputEvent::Pointer { id, phase, x, y, dx, dy, kind, buttons, shift_key, ctrl_key, alt_key, meta_key, at_ms: 30000.0 }
+            }
+            other => other,
+        };
+        t.input(&press);
+        assert_eq!(views(&mut t), vec!["view 2"], "a press in front is a focus");
     }
 
     /// An agent's TUI laid out for `cols` x `rows`, as it draws itself after

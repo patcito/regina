@@ -444,9 +444,54 @@ fn reading_the_viewport_is_not_a_focus_and_a_tap_is() {
     touch(&mut t, 2, PointerPhase::Up, 300.0, 200.0, 12_040.0);
     touch(&mut t, 1, PointerPhase::Up, 150.0, 200.0, 12_050.0);
     assert_eq!(views(&mut t), 0, "a drag and a pinch are reading");
-    touch(&mut t, 1, PointerPhase::Down, 120.0, 120.0, 20_000.0);
-    touch(&mut t, 1, PointerPhase::Up, 120.0, 120.0, 20_050.0);
+    // A long press to select is reading.
+    touch(&mut t, 1, PointerPhase::Down, 120.0, 120.0, 14_000.0);
+    t.tap_focus_due(14_000.0 + LONG_PRESS_MS + 10.0);
+    touch(&mut t, 1, PointerPhase::Up, 120.0, 120.0, 14_000.0 + LONG_PRESS_MS + 20.0);
+    t.tap_focus_due(16_000.0);
+    assert_eq!(views(&mut t), 0, "a long press is reading");
+    // A double tap selecting a word, or toggling the whole grid on a blank, is reading: its first tap is no
+    // focus, even when the second one lifts slowly (the desktop's grid would be reflowed under the selection).
+    let word = {
+        let f = t.frame.clone();
+        let l = t.layout.unwrap();
+        let (c, r) = (0..f.rows).flat_map(|r| (0..f.cols).map(move |c| (c, r))).find(|&(c, r)| {
+            let x = l.origin.0 + (c as f32 + 0.5) * l.cell_w;
+            f.cell(c, r).is_some_and(|x| x.text.trim().chars().all(char::is_alphanumeric) && !x.text.trim().is_empty())
+                && x > 10.0 && x < PHONE.0 - 10.0 && f.link_at(c, r).is_none()
+        }).expect("a word in view");
+        (l.origin.0 + (c as f32 + 0.5) * l.cell_w, l.origin.1 + (r as f32 + 0.5) * l.cell_h)
+    };
+    let double = |t: &mut Terminal, (x, y): (f32, f32), at: f64, slow: f64| {
+        touch(t, 1, PointerPhase::Down, x, y, at);
+        touch(t, 1, PointerPhase::Up, x, y, at + 40.0);
+        t.tap_focus_due(at + 100.0);
+        touch(t, 1, PointerPhase::Down, x, y, at + 200.0);
+        t.tap_focus_due(at + 200.0 + slow);
+        touch(t, 1, PointerPhase::Up, x, y, at + 240.0 + slow);
+        t.tap_focus_due(at + 2_000.0);
+    };
+    double(&mut t, word, 17_000.0, 0.0);
+    assert_eq!(views(&mut t), 0, "a double tap on a word selects, it is not a focus");
+    double(&mut t, word, 19_000.0, 400.0);
+    assert_eq!(views(&mut t), 0, "nor with a slow second lift");
+    let blank = (PHONE.0 - 6.0, 6.0);
+    double(&mut t, blank, 21_000.0, 0.0);
+    assert!(t.whole, "a double tap on a blank shows the whole grid");
+    assert_eq!(views(&mut t), 0, "the toggle is not a focus");
+    double(&mut t, blank, 23_000.0, 0.0);
+    assert!(!t.whole);
+    assert_eq!(views(&mut t), 0);
+    // A single tap is a focus once no second tap can follow it.
+    touch(&mut t, 1, PointerPhase::Down, 120.0, 120.0, 30_000.0);
+    touch(&mut t, 1, PointerPhase::Up, 120.0, 120.0, 30_050.0);
+    t.tap_focus_due(30_100.0);
+    assert_eq!(views(&mut t), 0, "not before the double tap's window");
+    t.tap_focus_due(30_050.0 + regina_frame::gesture::MULTI_TAP_MS + 1.0);
     assert_eq!(views(&mut t), 1, "a tap is a focus");
+    // A wheel (a trackpad over the desktop's canvas) is reading: it never says `focused` again.
+    t.input(&InputEvent::Wheel { dx: 0.0, dy: 40.0, x: 100.0, y: 100.0, ctrl_key: false, shift_key: false, alt_key: false, meta_key: false, at_ms: 40_000.0 });
+    assert_eq!(views(&mut t), 0, "a wheel is not a focus");
 }
 
 /// Screenshots of the phone showing the desktop's 190x48 Claude-Code-like grid, before (the whole

@@ -641,8 +641,11 @@ kinds can view one terminal.
   reconnect, RESIZE, FOCUS, FACTS, AUTOMATIC_INPUT, SCHED_FOCUS and VIEW
   `visible`/`hidden` are not. A VIEW `focused` followed within the settle
   (below) by a VIEW `visible` or `hidden` from the same viewer is undone (the
-  viewer goes back to its place before it): a focus that did not last. MUST
-  [T: w7a_a_second_screen_never_changes_the_first_ones_grid].
+  viewer goes back to its place before it): a focus that did not last, on
+  every viewer that flapped within that settle; input from the viewer in
+  between confirms the focus (it is not undone). MUST
+  [T: w7a_a_second_screen_never_changes_the_first_ones_grid,
+  w7a_flaps_are_undone_on_every_screen_and_a_key_confirms_a_focus].
 - **The size owner** is the newest viewer that is not an observer and was
   ever focused (size-policy) or active (legacy, W7), wherever it is now:
   losing the focus, VIEW `visible` or `hidden` (a window covered, an app in
@@ -683,7 +686,12 @@ kinds can view one terminal.
 - After a reconnect a viewer reattaches `resumed` with its current `view`; it
   owns nothing until it is focused again (a reconnect is not a focus), and
   the size stays meanwhile (kept terminals keep their size across core
-  restarts the same way). MUST.
+  restarts the same way). MUST. A client then sends VIEW only for what the
+  core has not heard: a state that changed while the line was down, or a
+  focus that happened then (a tap, the app back in front). It never repeats
+  an unchanged `focused` after a reattach, which the core would take as a
+  focus. MUST (client; apps before 0.1.48 repeated it, so their reconnect
+  while focused is a focus).
 
 ### W8. Observers and resize notifications
 
