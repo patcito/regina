@@ -129,6 +129,8 @@ fn parse_cursor(c: &str) -> Result<(bool, &str), RpcError> {
     }
 }
 
+/// Permission bits as `ls` writes them (Unix only: Windows has none to show).
+#[cfg(any(unix, test))]
 fn mode_text(m: u32) -> String {
     let bits = [(0o400, 'r'), (0o200, 'w'), (0o100, 'x'), (0o040, 'r'), (0o020, 'w'), (0o010, 'x'), (0o004, 'r'), (0o002, 'w'), (0o001, 'x')];
     bits.iter().map(|(b, c)| if m & b != 0 { *c } else { '-' }).collect()
