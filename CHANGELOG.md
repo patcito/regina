@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Typing no longer freezes while an agent streams output.** In 0.1.47 what you typed was drawn in the right frame, but that frame could still reach the screen late: the app applied the server's output on the same thread that draws typing, inside the same answers, all of it at once. Each repaint an agent sends while it streams (dozens a second) also cost a copy of the whole screen, and loading history or a find bar left open read the whole scrollback there too, so the text froze for tens of milliseconds, sometimes much longer, then caught up. Now the server's output is applied on a thread of its own, in small pieces, and a key always goes first: it is drawn and handed to the screen without waiting for any of it. A run of repaints costs what its last one does, history and find's searches run only once you pause typing, and a frame is never shown half applied. In a test that types a sentence while an agent repaints its whole screen every 5 ms (a phone's speed), keys reach the screen in under 5 ms instead of up to 93 ms, and the screen never misses more than one refresh. The typing trace now times each key to the moment its frame reaches the screen (`key to presented`), counts a late one as a freeze, and names the longest stall and what caused it. Every key still reaches the program unchanged and in order. See docs/instant-typing.md, "Typing comes first".
+
 ## [0.1.47] - 2026-12-07
 
 ### Fixed

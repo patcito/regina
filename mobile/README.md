@@ -374,8 +374,11 @@ tick:
   real client, and Demo Mode from the mock.
 - The terminal canvas asks `terminalFrame(key, now)` (topic
   `regina.screen`), which also advances the clock: what the connections
-  gathered since the last ask is fed to the sessions and the new frame is
-  drawn.
+  gathered since the last ask is queued for the sessions and the frame is
+  drawn. The queue is applied off the thread that answers the view and draws
+  typing (`data/src/terminal/sync.rs`, docs/instant-typing.md "Typing comes
+  first"), in bounded units, each announced on `regina.screen` so the view
+  asks again; a key's answer never waits for the stream.
 - The bake runs on the build machine with no host and no secret store, so the
   frame answers `DeferredAtBake` there and nothing network-shaped is
   compiled into the plan; the device asks at boot. `REGINA_NET_ON_HOST=1`

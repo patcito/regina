@@ -1575,6 +1575,13 @@ impl AppCore {
         std::mem::take(&mut self.stream)
     }
 
+    /// One event of `key`'s attach stream, as if its connection had just delivered it: a test of how the
+    /// data crate schedules a stream against typing drives the stream with it.
+    #[doc(hidden)]
+    pub fn push_stream(&mut self, key: &str, event: TermStream) {
+        self.stream.push((key.to_string(), event));
+    }
+
     /// The terminal a create made, once its answer came (`host~terminal`).
     pub fn created(&self) -> &str {
         &self.created

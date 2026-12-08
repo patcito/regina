@@ -21,10 +21,19 @@
 //! - `frame`: a frame drawn with `predicting`.
 //! - `paint`: a frame given to the app after keys drawn at once: `keys` and `ms`, the slowest
 //!   key to local paint (the report's `key to local paint`).
+//! - `present`: the answer carrying that frame left the app's data source for the view: `keys` and
+//!   `ms`, the slowest key to presented (the report's `key to presented`): what the frame waited for
+//!   after it was drawn (work done in the same answer, on the same thread) is in it.
 //! - `freeze`: typing froze on the screen: `why` `"late paint"` (keys drawn at once reached a
-//!   frame more than one frame, [`ONE_FRAME`], after they were typed: `keys`, `ms`) or `"not
-//!   drawn"` (a character or an editing key typed right after one that was drawn at once was not
-//!   drawn itself: `seq`, `reason`, the predictor's). Never at a secret.
+//!   frame more than one frame, [`ONE_FRAME`], after they were typed: `keys`, `ms`), `"late
+//!   present"` (their frame was drawn in time but handed to the view more than one frame after
+//!   they were typed: `keys`, `ms`) or `"not drawn"` (a character or an editing key typed right
+//!   after one that was drawn at once was not drawn itself: `seq`, `reason`, the predictor's).
+//!   Never at a secret.
+//! - `stall`: a stretch of work longer than one frame on the thread that draws typing
+//!   (`thread` `"main"`: an answer of the app's data source, `span` the task that took the time,
+//!   `ms`), or the server's sync work holding the terminal (`thread` `"sync"`, `span`, `ms`: a
+//!   key typed meanwhile waits for it).
 //! - `focus`, `resize`, `agent` (an agent was recognised), `stop` (`why`).
 //!
 //! Typed and printed text is left out unless the trace was started with text, and even then
@@ -110,6 +119,8 @@ struct KeyStat {
     edit: Option<String>,
     /// The first frame the app was given after the key (a key drawn at once is in it).
     painted: Option<Instant>,
+    /// When that frame was handed to the view (the end of the answer that drew it).
+    presented: Option<Instant>,
     /// Typing froze at this key (see the `freeze` event).
     froze: bool,
 }
@@ -129,6 +140,12 @@ pub struct Trace {
     corrected: u32,
     /// The longest a key drawn at once waited for its frame past [`ONE_FRAME`].
     worst_freeze: Duration,
+    /// Keys drawn in time whose frame was handed to the view later than [`ONE_FRAME`].
+    late_present: u32,
+    /// The longest stretch of work on the main thread, and the task it was; how many passed one frame.
+    main_stall: (Duration, String, u32),
+    /// The longest the server's sync work held the terminal, and the task; how many passed one frame.
+    sync_stall: (Duration, String, u32),
 }
 
 impl Trace {
@@ -172,7 +189,7 @@ impl Trace {
                 }
             })
             .unwrap_or_else(|| Err(io::Error::other("no free trace file name")))?;
-        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0, corrected: 0, worst_freeze: Duration::ZERO };
+        let mut t = Trace { file, path, opts, start: now, written: 0, next_id: 1, keys: Vec::new(), drops: 0, dropped_after_contradiction: 0, corrected: 0, worst_freeze: Duration::ZERO, late_present: 0, main_stall: (Duration::ZERO, String::new(), 0), sync_stall: (Duration::ZERO, String::new(), 0) };
         let (label, text) = (t.opts.label.clone(), t.opts.text);
         t.write(now, "start", json!({"label": label, "keeps_text": text, "cols": cols, "rows": rows}));
         Ok(t)
@@ -233,7 +250,7 @@ impl Trace {
         if froze {
             self.write(at, "freeze", json!({"why": "not drawn", "seq": seq, "reason": why}));
         }
-        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string), painted: None, froze });
+        self.keys.push(KeyStat { seq, at, predicted, acked: None, answered: None, edit: edit.map(str::to_string), painted: None, presented: None, froze });
     }
 
     /// A frame was given to the app to draw: the keys typed since are on the screen if they were
@@ -263,6 +280,57 @@ impl Trace {
                 self.worst_freeze = self.worst_freeze.max(d);
                 self.write(at, "freeze", json!({"why": "late paint", "keys": late, "ms": ms}));
             }
+        }
+    }
+
+    /// The answer carrying the frames drawn since the last call was handed to the view: the keys painted in
+    /// them are on their way to the screen (`key to presented` in the report). A frame drawn in time but
+    /// handed over later than one frame after a key drawn at once is a freeze (`late present`).
+    pub fn presented(&mut self, at: Instant) {
+        let mut slowest: Option<Duration> = None;
+        let (mut n, mut late) = (0, 0);
+        for k in self.keys.iter_mut().rev() {
+            if k.presented.is_some() {
+                break;
+            }
+            if k.painted.is_none() {
+                continue;
+            }
+            k.presented = Some(at);
+            if k.predicted {
+                n += 1;
+                let d = at.saturating_duration_since(k.at);
+                slowest = slowest.max(Some(d));
+                if d > ONE_FRAME && !k.froze {
+                    k.froze = true;
+                    late += 1;
+                }
+            }
+        }
+        if let Some(d) = slowest {
+            let ms = (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            self.write(at, "present", json!({"keys": n, "ms": ms}));
+            if late > 0 {
+                self.late_present += late;
+                self.worst_freeze = self.worst_freeze.max(d);
+                self.write(at, "freeze", json!({"why": "late present", "keys": late, "ms": ms}));
+            }
+        }
+    }
+
+    /// A stretch of work that ended at `at` and took `took`: on the `"main"` thread (the app's data
+    /// source, which also draws typing) or the server's `"sync"` work holding the terminal. `span` names
+    /// the task. The longest of each is in the report; one longer than [`ONE_FRAME`] is logged.
+    pub fn stall(&mut self, at: Instant, thread: &str, span: &str, took: Duration) {
+        let worst = if thread == "main" { &mut self.main_stall } else { &mut self.sync_stall };
+        if took > worst.0 {
+            worst.0 = took;
+            worst.1 = span.to_string();
+        }
+        if took > ONE_FRAME {
+            worst.2 += 1;
+            let ms = (took.as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            self.write(at, "stall", json!({"thread": thread, "span": span, "ms": ms}));
         }
     }
 
@@ -378,6 +446,7 @@ impl Trace {
         let ack: Vec<f64> = self.keys.iter().filter_map(|k| k.acked.map(|a| ms(a - k.at))).collect();
         let lag: Vec<f64> = self.keys.iter().filter_map(|k| Some(ms(k.answered? - k.acked?))).collect();
         let paint: Vec<f64> = self.keys.iter().filter(|k| k.predicted).filter_map(|k| k.painted.map(|p| ms(p.saturating_duration_since(k.at)))).collect();
+        let present: Vec<f64> = self.keys.iter().filter(|k| k.predicted).filter_map(|k| k.presented.map(|p| ms(p.saturating_duration_since(k.at)))).collect();
         let predicted = self.keys.iter().filter(|k| k.predicted).count();
         let stall = visible.iter().copied().fold(0.0, f64::max);
         let line = |name: &str, v: &[f64]| format!("{name:<28} p50 {:>6} ms   p95 {:>6} ms   max {:>6} ms\n", pct(v.to_vec(), 50), pct(v.to_vec(), 95), pct(v.to_vec(), 100));
@@ -392,19 +461,28 @@ impl Trace {
         r += &line("keystroke to ACK", &ack);
         r += &line("program answer after ACK", &lag);
         r += &line("key to local paint", &paint);
+        if !present.is_empty() {
+            r += &line("key to presented", &present);
+        }
         let not_drawn = self.keys.iter().filter(|k| k.froze && !k.predicted).count();
-        let late = self.keys.iter().filter(|k| k.froze && k.predicted).count();
+        let late_present = self.late_present as usize;
+        let late = self.keys.iter().filter(|k| k.froze && k.predicted).count().saturating_sub(late_present);
         r += &format!(
-            "freezes: {} ({not_drawn} keys not drawn mid-line, {late} painted later than one frame, longest {:.0} ms)\n",
-            not_drawn + late,
+            "freezes: {} ({not_drawn} keys not drawn mid-line, {late} painted later than one frame, {late_present} presented later than one frame, longest {:.0} ms)\n",
+            not_drawn + late + late_present,
             ms(self.worst_freeze)
         );
+        for (name, (d, span, over)) in [("main thread", &self.main_stall), ("server sync holding the terminal", &self.sync_stall)] {
+            if !span.is_empty() {
+                r += &format!("{name}: longest {:.1} ms ({span}), {over} longer than one frame\n", ms(*d));
+            }
+        }
         r += &self.edit_report();
         r += &format!(
             "\npredictions dropped: {} ({} because the program drew something else)\ncorrected after the settle window: {}\nlongest wait for a key: {:.0} ms\n",
             self.drops, self.dropped_after_contradiction, self.corrected, stall
         );
-        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\nkey to local paint: from a key drawn at once to the first frame the app was given after it (the client's own time).\nfreezes: keys typed into a line drawn at once that the next frame did not show (not drawn, or painted later than one frame, 16.7 ms).\n";
+        r += "\nkeystroke to visible: 0 for a key drawn at once, else the first output after the key's ACK.\nkey to local paint: from a key drawn at once to the first frame the app was given after it (the client's own time).\nkey to presented: from a key drawn at once to the end of the answer that handed its frame to the view.\nfreezes: keys typed into a line drawn at once that the next frame did not show (not drawn, or painted or presented later than one frame, 16.7 ms).\nmain thread: the longest answer of the app's data source (it also draws typing) and the task in it that took the time; server sync: the longest the server's output, applied off the main thread, held the terminal (a key waits for it).\n";
         r
     }
 }
@@ -657,6 +735,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A frame drawn at once but handed to the view late (the answer that drew it went on with other
+    /// work on the same thread, as 0.1.47's applied the server's output after drawing the key) is a
+    /// freeze, and the stall that made it late is named.
+    #[test]
+    fn a_frame_presented_late_is_a_freeze_and_the_longest_stall_is_named() {
+        let d = dir("present");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut t = Trace::start(&d, TraceOptions::default(), 80, 24, t0).unwrap();
+        t.key(t0, b"a", 1, true, "drawn at once", false, None);
+        t.painted(ms(2));
+        t.stall(ms(3), "main", "terminalKey: input and frame", Duration::from_millis(3));
+        t.presented(ms(3));
+        // Drawn 2 ms after it was typed, handed over 90 ms later: the answer applied output after drawing it.
+        t.key(ms(100), b"b", 2, true, "drawn at once", false, None);
+        t.painted(ms(102));
+        t.stall(ms(190), "main", "terminalKey: apply output", Duration::from_millis(90));
+        t.presented(ms(190));
+        t.stall(ms(200), "sync", "apply", Duration::from_millis(2));
+        t.stall(ms(300), "sync", "history apply", Duration::from_millis(20));
+        let log = t.path().to_path_buf();
+        let r = std::fs::read_to_string(t.stop(ms(400), "test").unwrap()).unwrap();
+        assert!(r.contains("key to local paint           p50      2 ms   p95      2 ms   max      2 ms"), "{r}");
+        assert!(r.contains("key to presented             p50      3 ms   p95      3 ms   max     90 ms"), "{r}");
+        assert!(r.contains("freezes: 1 (0 keys not drawn mid-line, 0 painted later than one frame, 1 presented later than one frame, longest 90 ms)"), "{r}");
+        assert!(r.contains("main thread: longest 90.0 ms (terminalKey: apply output), 1 longer than one frame"), "{r}");
+        assert!(r.contains("server sync holding the terminal: longest 20.0 ms (history apply), 1 longer than one frame"), "{r}");
+        let events = lines(&log);
+        let stalls: Vec<&Value> = events.iter().filter(|l| l["ev"] == "stall").collect();
+        assert_eq!(stalls.len(), 2, "only stretches over one frame are logged: {stalls:?}");
+        assert_eq!((stalls[0]["thread"].as_str(), stalls[0]["span"].as_str(), stalls[0]["ms"].as_f64()), (Some("main"), Some("terminalKey: apply output"), Some(90.0)));
+        let late: Vec<&Value> = events.iter().filter(|l| l["ev"] == "freeze").collect();
+        assert_eq!((late.len(), late[0]["why"].as_str()), (1, Some("late present")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_freeze_is_recorded_when_a_key_misses_its_frame_or_is_not_drawn_mid_line() {
         let d = dir("freeze");
@@ -677,7 +791,7 @@ mod tests {
         t.key(t0 + Duration::from_millis(180), b"p", 7, false, "not drawn: a secret prompt", true, None);
         let log = t.path().to_path_buf();
         let r = std::fs::read_to_string(t.stop(t0, "test").unwrap()).unwrap();
-        assert!(r.contains("freezes: 2 (1 keys not drawn mid-line, 1 painted later than one frame, longest 120 ms)"), "{r}");
+        assert!(r.contains("freezes: 2 (1 keys not drawn mid-line, 1 painted later than one frame, 0 presented later than one frame, longest 120 ms)"), "{r}");
         let freezes: Vec<Value> = lines(&log).into_iter().filter(|l| l["ev"] == "freeze").collect();
         assert_eq!(freezes.len(), 2, "{freezes:?}");
         assert_eq!((freezes[0]["why"].as_str(), freezes[0]["ms"].as_f64()), (Some("late paint"), Some(120.0)));

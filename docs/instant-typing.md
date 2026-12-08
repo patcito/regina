@@ -38,8 +38,9 @@ afterwards. Nothing the link, the core or the agent does holds back or delays a 
   box) keeps the line as a frame showing other text does. A frame showing a secret prompt (a
   password, a token) drops it at once.
 - **A long line never fills up:** the oldest states the agent has not shown are folded.
-- **The client's own path:** a key is sent and drawn before the output waiting in the app is
-  parsed (a large frame, another terminal's flood, history), which goes in right after.
+- **The client's own path:** a key is sent, drawn and handed to the view before any of the output
+  waiting in the app is applied; that is applied on a thread of its own, never in the key's answer
+  ("Typing comes first", below).
 
 `mobile/crates/regina-terminal/tests/typing_freeze.rs` types a 124-key sentence with a typo fixed
 on the way at 14 keys a second into a Claude-like prompt over a link that delays, stalls with a
@@ -47,6 +48,70 @@ redraw left open, reorders and repeats ACKs, carries large frames, late and stal
 terminal queries, to an agent taking 15 to 300 ms a key, with a selection made part way. After
 every key the next frame must show everything typed so far, no later frame may show less, and
 the PTY gets every key unchanged and in order. It fails on 0.1.46 at the key past the row's end.
+
+## Typing comes first
+
+What 0.1.47 drew in the right frame could still reach the screen late: the displayed text froze from
+time to time while an agent was streaming, then caught up. The prediction was not at fault (the
+frame had the key in it); the thread was.
+
+**Where the time went.** The app's data source answers every source on one thread, the one that
+draws typing: a key's answer is the frame with the key in it, and the canvas shows it when the answer
+returns. Up to 0.1.47 that same thread applied the server's output, inside the same answers: every
+frame tick (and, after drawing it, every key's own answer, before it returned) parsed everything the
+connection had gathered since the last answer, all of it, into the terminal. Applying it cost far more
+than parsing:
+
+- **A frame kept for every synchronized redraw.** An agent sends each repaint as a synchronized update
+  (`CSI ? 2026 h ... l`), dozens a second while it streams. For each one the session read the whole grid
+  into a frame (kept to draw while the redraw is open), about as long as drawing a frame: 0.8 ms each on
+  a Ryzen 7700 against 0.06 ms to parse the repaint itself, a few times that on a phone. A tick with 30
+  repaints waiting cost 25 ms here; 2 MiB of an agent's repaints (774 of them, what the client buffers at
+  most before it stops reading) cost 650 ms in one answer.
+- **History put in above the scrollback** rebuilds the terminal with all of it (7 to 18 ms here per
+  chunk of 1000 lines), inside the answer that brought the chunk.
+- **Find's rescans** (the bar open, output arriving) read the whole scrollback every 400 ms from the
+  frame tick: 20 to 40 ms here for 7000 rows.
+
+A key typed meanwhile waited for whichever answer was running, and its own answer then applied what had
+come in since. `mobile/regina/data/tests/typing_priority.rs` replays this on 0.1.47 (an agent streaming
+a full-screen repaint every 5 ms, a sentence typed at 14 keys a second, a deferred history), weighing
+the work each answer did at a mid phone's speed: keys reached the view 15 ms after they were typed at
+the median, 22 ms at p95 and 93 ms at worst (51 of 124 keys later than one frame), and the view went
+86 ms without a frame; with the find bar open the thread never caught up (keys seconds late).
+
+**Now:**
+
+- **The output is applied off the typing thread** (`mobile/regina/data/src/terminal/sync.rs`). The
+  typing thread only queues the stream (a move into a queue under a lock of its own) and a thread of
+  its own applies it, in **units** of at most 32 KiB of one terminal's output (or 64 events), joining
+  consecutive output into one write. After each unit it asks the view for the frame again (the screen
+  topic), which draws what was applied with whatever was typed over it.
+- **Typing goes first.** The sessions are under one lock: the typing thread takes it ahead of the sync
+  work, which never starts a unit while an answer waits and lets go after every unit. A key waits at
+  most for the one unit being applied when it came (under 2 ms at a phone's speed in the test).
+- **Only the last of a run of repaints costs a frame.** A synchronized redraw that ends in the same
+  write that begins it keeps no frame (nobody can see it): applying an agent's animation costs what
+  parsing it does (2 MiB of repaints: 87 ms here on a loaded machine, from 650).
+- **The work that reads the whole scrollback waits for a pause.** History put in above the scrollback is
+  rebuilt without the lock (the output written meanwhile is replayed onto the rebuilt terminal; a
+  terminal resized meanwhile keeps its own and takes the rows again), and reading the scrollback out
+  for it, and find's rescans, run on the sync thread once typing paused for 400 ms. While keys come,
+  nothing reads the whole scrollback.
+- **The frame handed to the view is whole.** A key's answer, and a tick's, draw one frame from the
+  session as the last applied unit left it, under the lock: a unit applied later is in the next answer,
+  never half in this one, and a synchronized redraw still shows the screen from before it until it ends.
+
+The same test after it: every key handed to the view 3.2 ms after it was typed at the median and 4.8 ms
+at worst, a frame at every vsync (never more than one missed), nothing of the stream applied inside an
+answer, and the sync work done 18 ms after the last of it arrived. The test asserts each of those, and
+that the PTY gets every key unchanged and in order, the screen ends on the program's own line, the
+history loads and find counts the output; the same sentence across a change of the grid size too.
+
+The typing trace (docs/typing-trace.md) measures this on a device: `key to presented` (from a key to
+the end of the answer that handed its frame to the view: what `key to local paint` missed), a freeze
+for a frame presented later than one frame, and the longest stretch of work on the typing thread and
+of the sync work holding the terminal, each with the task that took it.
 
 ## What it does
 
@@ -228,8 +293,17 @@ With a typing trace on (docs/typing-trace.md) every editing key is logged with i
 (`"edit": "word_rubout"`, ...) and whether it was executed in the client, and the report
 counts them per key (`backspace 3/3, word_rubout 1/2`) with the corrections made after the
 settle window (`corrected after the settle window: 1`) and the freezes (`freezes: 0`): a key
-typed into a line drawn at once that the next frame did not show, either not drawn at all or
-painted more than one frame (16.7 ms) after it was typed.
+typed into a line drawn at once that the next frame did not show, either not drawn at all, or
+painted or handed to the view more than one frame (16.7 ms) after it was typed. It also names the
+longest stretch of work on the typing thread and of the sync work holding the terminal
+(`main thread: longest 4.1 ms (terminalKey: input and frame), 0 longer than one frame`).
+
+`mobile/regina/data/tests/typing_priority.rs` measures the app's own path while the server streams
+(above, "Typing comes first"):
+
+```sh
+cd mobile/regina/data && cargo test --test typing_priority -- --nocapture
+```
 
 `mobile/crates/regina-client/tests/latency.rs` measures the part prediction hides against
 a real core on a slowed loopback: key to ACK and key to the program's echo for bash, a
