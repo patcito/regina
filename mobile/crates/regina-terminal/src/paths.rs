@@ -55,6 +55,19 @@ enum Known {
     Asked(Instant),
 }
 
+/// What is known of one candidate path now (a Ctrl+click on it says which).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathState {
+    /// The core confirmed it (a link).
+    Confirmed(PathInfo),
+    /// The core said it is not there (or the question failed).
+    Missing,
+    /// Asked, not answered yet.
+    Asked,
+    /// Never asked (the screen has not been still yet).
+    Unknown,
+}
+
 /// What a session knows about the paths on its screen.
 #[derive(Debug, Default)]
 pub struct PathLinks {
@@ -71,6 +84,16 @@ impl PathLinks {
         match self.known.get(candidate) {
             Some(Known::Exists(info, at)) if now.saturating_duration_since(*at) < EXISTS_TTL => Some(info),
             _ => None,
+        }
+    }
+
+    /// What is known of `candidate` now.
+    pub fn state(&self, candidate: &str, now: Instant) -> PathState {
+        match self.known.get(candidate) {
+            Some(Known::Exists(info, at)) if now.saturating_duration_since(*at) < EXISTS_TTL => PathState::Confirmed(info.clone()),
+            Some(Known::Missing(_)) => PathState::Missing,
+            Some(Known::Asked(_)) => PathState::Asked,
+            _ => PathState::Unknown,
         }
     }
 
@@ -248,8 +271,15 @@ fn starts_token(chars: &[char], i: usize) -> bool {
     }
     match i.checked_sub(1).map(|p| chars[p]) {
         None => true,
-        Some(p) => p.is_whitespace() || "([{<\"'=,:`".contains(p),
+        Some(p) => p.is_whitespace() || "([{<\"'=,:`".contains(p) || opens_before(p),
     }
+}
+
+/// What an agent's or a TUI's output puts right before a path besides a blank: typographic quotes and
+/// brackets (`“/a/b”`, `«/a»`, `「/a」`), a bullet or an arrow (`•/a`, `→/a`), and box-drawing borders
+/// (`│/home/x│` in Claude Code's and Gemini's boxes, U+2500 to U+259F).
+fn opens_before(p: char) -> bool {
+    matches!(p as u32, 0x2500..=0x259F) || "“‘„‚«‹「『【〔（［｛•‣◦▸▹►→⇒⎿·—–".contains(p)
 }
 
 /// A character a terminal draws two columns wide (East Asian wide and full-width, emoji): the cell
@@ -439,6 +469,45 @@ mod tests {
         assert_eq!(paths("Saved to `/home/u/x.png`."), vec!["/home/u/x.png"]);
         // A path in markdown's link target is still one.
         assert_eq!(paths("[notes](docs/notes.md)"), vec!["docs/notes.md"]);
+    }
+
+    /// The forms an agent's markdown output takes (Claude Code, Gemini, Codex): inline code, bullets, a
+    /// directory with its trailing slash, the whole row, punctuation right after it, typographic quotes,
+    /// box-drawing borders right against it.
+    #[test]
+    fn paths_in_an_agents_output() {
+        let shots = "/home/pat/regina-viewport-shots/";
+        for (row, want) in [
+            ("Screenshots are in `/home/pat/regina-viewport-shots/` now.", shots),
+            ("The screenshots were saved to /home/pat/regina-viewport-shots/, one per screen.", shots),
+            ("/home/pat/regina-viewport-shots/", shots),
+            ("  - /home/pat/regina-viewport-shots/phone-dark.png", "/home/pat/regina-viewport-shots/phone-dark.png"),
+            ("- /home/pat/x/y.png", "/home/pat/x/y.png"),
+            ("* /home/pat/x/y.jpeg", "/home/pat/x/y.jpeg"),
+            ("1. /home/pat/x/report.pdf", "/home/pat/x/report.pdf"),
+            ("(see /home/pat/regina-viewport-shots/)", shots),
+            ("saved: /home/pat/regina-viewport-shots/:", shots),
+            ("in /home/pat/regina-viewport-shots/; done", shots),
+            ("“/home/pat/regina-viewport-shots/”", shots),
+            ("‘/home/pat/x/a.txt’", "/home/pat/x/a.txt"),
+            ("«/home/pat/x/a.txt»", "/home/pat/x/a.txt"),
+            ("│/home/pat/regina-viewport-shots/│", shots),
+            ("│ /home/pat/regina-viewport-shots/ │", shots),
+            ("╭─/home/pat/x/a.md─╮", "/home/pat/x/a.md"),
+            ("  ⎿  Wrote /home/pat/x/notes.md", "/home/pat/x/notes.md"),
+            ("● Saved to ~/regina-viewport-shots/", "~/regina-viewport-shots/"),
+            ("→/home/pat/x/a.log", "/home/pat/x/a.log"),
+        ] {
+            assert_eq!(paths(row), vec![want.to_string()], "{row:?}");
+        }
+        // Raw markdown bold is a glob's `*`: never a path's start (`src/**/x.rs` must not link `/x.rs`).
+        assert!(paths("**/home/pat/x/a.log**").is_empty());
+        assert!(paths("src/**/x.rs").is_empty());
+        // The cells of a bullet's path are the path's, the dash and the blank are not.
+        assert_eq!(spans_of("- /a/b.png"), vec![(2, 9, "/a/b.png".into())]);
+        // Mid-word slashes in prose are still no paths, a border or a quote does not change that.
+        assert!(paths("│ and/or 1/2 │").is_empty());
+        assert!(paths("“TCP/IP”").is_empty());
     }
 
     struct Text(Vec<(Vec<String>, bool)>, u16);

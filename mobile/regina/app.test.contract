@@ -4514,6 +4514,16 @@ test "a file path that exists where the terminal runs opens in the file manager 
   clock +1000
   clock data
   expect text "line-demoair~2-1" == "./README.md /home/dev/nope.txt and/or 1/2"
+  // The screen's own check waits for typing to pause (in wall time, which a headless run hardly spends): a secondary
+  // click asks the core about the path under it at once, and the menu offers it once the core answered.
+  tap "line-demoair~2-1" contextmenu at 20 8
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  tap "ctx-select-all"
+  clock data
+  clock settle
   tap "line-demoair~2-1" contextmenu at 20 8
   clock data
   clock settle
@@ -4530,3 +4540,77 @@ test "a file path that exists where the terminal runs opens in the file manager 
   expect state tf.ctxLink == ""
   expect tree missing "ctx-open-path"
   expect tree missing "ctx-open-link"
+
+// Pat's report (docs/file-links.md, "When a click does nothing"): Ctrl+click on a URL did nothing on the Linux
+// desktop, because Exact's Linux host has no openURL (it journals "unsupported" and opens nothing). The data crate
+// opens it there itself (the headless host runs with REGINA_NO_OPEN: the toast names what would have opened).
+// The text-only grid takes the Ctrl+click as the canvas does (`open-at <col> <row>`).
+test "Ctrl+click on a URL in a terminal opens it on Linux, and a plain click does not"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo https://example.com/regina/ctrl-click/opens" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "https://example.com/regina/ctrl-click/opens"
+  tap "line-demoair~2-1"
+  clock data
+  clock settle
+  expect state toast == ""
+  tap "line-demoair~2-1" modifiers "Control"
+  clock data
+  clock settle
+  expect state toast == "Opening https://example.com/regina/ctrl-click/opens"
+  expect state openLink == ""
+
+// docs/file-links.md: the core where the terminal runs is older than the app (staging-1's demo core lists no
+// terminal_paths, as a core not restarted since an update): its paths are links all the same, without the check,
+// and a Ctrl+click on a folder an agent printed in a bullet opens it over sftp as the user the core's home names,
+// at the paired address, with nothing set in Settings.
+test "a path printed in an older core's terminal still opens over sftp on Ctrl+click"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demostaging~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo /home/dev/regina-viewport-shots/phone-and-desktop-dark/" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demostaging~2-1" == "/home/dev/regina-viewport-shots/phone-and-desktop-dark/"
+  tap "line-demostaging~2-1" modifiers "Control"
+  clock data
+  clock settle
+  expect state toast == "Opening sftp://dev@staging-1.flaky.example/home/dev/regina-viewport-shots/phone-and-desktop-dark/ in the file manager"
+  tap "line-demostaging~2-1" contextmenu at 20 8
+  clock data
+  clock settle
+  expect state tf.ctxLink == "/home/dev/regina-viewport-shots/phone-and-desktop-dark/"
+  expect tree has "ctx-open-path"
