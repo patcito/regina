@@ -365,7 +365,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store, file links" 0 "test result: ok. 367 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store, file links, the file browser" 0 "test result: ok. 384 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 22 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
@@ -533,7 +533,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's)" 0 "test result: ok. 63 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 75 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
       # Typing comes first (docs/instant-typing.md): the data source driven as the view drives it, a sentence typed
       # while an agent streams full-screen repaints, a history loads, the grid changes and find is open; every key
@@ -567,7 +567,7 @@ if group screens; then
     # app.test.contract runs with settings.json off (every test writes settings: the file would
     # carry one test's choice into the next); files.test.contract runs with it on, on a file an
     # earlier install's shape, and the file is checked after.
-    expect "app.test.contract: every screen driven headless" 0 "^131 passed, 0 failed" -- \
+    expect "app.test.contract: every screen driven headless" 0 "^135 passed, 0 failed" -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-test && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 REGINA_NO_OPEN=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-test REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux app.test.contract'
     files_test() {
       wrap bash -c 'cd regina && rm -rf .exact/app-home-files && mkdir -p .exact/app-home-files &&
@@ -581,7 +581,7 @@ if group screens; then
     # offers to turn that kind off for that agent; Settings lists and undoes it.
     expect "notify.test.contract: a notification's click, the turn-off toast, re-enable" 0 '^2 passed, 0 failed' -- \
       wrap bash -c 'cd regina && rm -rf .exact/app-home-notify && REGINA_NOTIFY_CLICKED=1 REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 REGINA_APP_HOME=$PWD/.exact/app-home-notify REGINA_SETTINGS_FILE=off bun --no-env-file exact.mjs test linux notify.test.contract' 
-    expect "screenshots of every screen, light and dark" 0 "^146$" -- \
+    expect "screenshots of every screen, light and dark" 0 "^154$" -- \
       wrap bash -c "cd regina && REGINA_NO_OLD_IMPORT=1 REGINA_NO_SOUND=1 REGINA_NO_NOTIFY=1 REGINA_NO_UPDATE_CHECK=1 EXACT_FEEDBACK=0 tools/screenshots.sh"
   else
     echo "SKIP  screens: needs scripts/mobile/fetch-exact and mobile/libs/host"

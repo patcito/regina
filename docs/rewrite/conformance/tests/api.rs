@@ -915,3 +915,108 @@ async fn a22_paths_say_what_exists_where_the_terminal_runs() {
     }
     assert!(refused > 0, "40 calls at once are not all answered");
 }
+
+/// file.list (docs/file-manager.md): a folder's entries as the core's user sees them, folders first, paged,
+/// links described by what they point to, and the limits refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a23_file_list_pages_a_folder_where_the_core_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, mut p) = plain().await;
+    let hello = p.call("hello", hello_params()).await;
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "file_list"), "{hello}");
+    let work = s.work().join("browse");
+    std::fs::create_dir_all(work.join("Sub dir")).unwrap();
+    std::fs::create_dir_all(work.join("alpha")).unwrap();
+    std::fs::write(work.join("b.txt"), "hello").unwrap();
+    std::fs::write(work.join("A.md"), "# a").unwrap();
+    std::fs::write(work.join("run.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(work.join("tab\there"), "").unwrap();
+    std::os::unix::fs::symlink(work.join("alpha"), work.join("to-alpha")).unwrap();
+    std::os::unix::fs::symlink("/nonexistent/secret/path", work.join("dangling")).unwrap();
+    let fifo = std::ffi::CString::new(work.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let r = p.call("file.list", json!({"path": work})).await;
+    assert_eq!(r["path"], json!(work), "{r}");
+    assert_eq!(r["parent"], json!(s.work()), "{r}");
+    assert_eq!(r["truncated"], false);
+    assert_eq!(r["next"], Value::Null, "one page: {r}");
+    let names: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["alpha", "Sub dir", "to-alpha", "A.md", "b.txt", "dangling", "pipe", "run.sh", "tab\there"], "folders first, then names ignoring case");
+    let get = |n: &str| r["entries"].as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+    assert_eq!((get("b.txt")["kind"].clone(), get("b.txt")["size"].clone()), (json!("file"), json!(5)));
+    assert!(get("b.txt")["mtime_ms"].as_u64().unwrap() > 1_600_000_000_000);
+    assert_eq!(get("b.txt")["exec"], false);
+    assert_eq!((get("run.sh")["exec"].clone(), get("run.sh")["mode"].clone()), (json!(true), json!("rwxr-xr-x")));
+    assert_eq!((get("to-alpha")["kind"].clone(), get("to-alpha")["target"].clone()), (json!("symlink"), json!("dir")));
+    // A link is described by what it points to, never by its text.
+    assert_eq!((get("dangling")["kind"].clone(), get("dangling")["target"].clone()), (json!("symlink"), json!("")));
+    assert!(!r.to_string().contains("nonexistent"), "a link's text is not given: {r}");
+    assert_eq!(get("pipe")["kind"], "other", "a FIFO is listed, never opened");
+    // `~` is the core's home; `.` and `..` are cleaned.
+    let home = s.root.join("home");
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    let r = p.call("file.list", json!({"path": "~"})).await;
+    assert_eq!(r["path"], json!(home), "{r}");
+    assert!(r["entries"].as_array().unwrap().iter().any(|e| e["name"] == "notes"), "{r}");
+    let r = p.call("file.list", json!({"path": format!("{}/alpha/../.", work.display())})).await;
+    assert_eq!(r["path"], json!(work));
+    // Pages: 1200 entries, 500 a page at most, continued after the cursor with nothing twice or missed.
+    let big = s.work().join("big");
+    std::fs::create_dir_all(&big).unwrap();
+    for i in 0..1200 {
+        std::fs::write(big.join(format!("f{i:04}")), "").unwrap();
+    }
+    let mut seen = Vec::new();
+    let mut cursor = Value::Null;
+    let mut pages = 0;
+    loop {
+        let r = p.call("file.list", json!({"path": big, "cursor": cursor, "limit": 1000})).await;
+        let e = r["entries"].as_array().unwrap();
+        assert!(e.len() <= 500, "a page is at most 500 entries");
+        assert_eq!(r["total"], 1200);
+        seen.extend(e.iter().map(|e| e["name"].as_str().unwrap().to_string()));
+        pages += 1;
+        cursor = r["next"].clone();
+        if cursor.is_null() {
+            break;
+        }
+        assert!(pages < 10);
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), 1200);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "in order, nothing twice");
+    let r = p.call("file.list", json!({"path": big})).await;
+    assert_eq!(r["entries"].as_array().unwrap().len(), 200, "the default page");
+    // Errors: missing, a file, a folder the core's user cannot read (root reads everything: skipped).
+    let e = p.call_raw("file.list", json!({"path": work.join("nope")})).await;
+    assert_eq!(e["error"]["data"]["kind"], "not_found", "{e}");
+    let e = p.call_raw("file.list", json!({"path": work.join("b.txt")})).await;
+    assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{e}");
+    let locked = s.work().join("locked");
+    std::fs::create_dir_all(locked.join("inner")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let e = p.call_raw("file.list", json!({"path": locked})).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert_eq!(e["error"]["data"]["kind"], "denied", "{e}");
+    }
+    // Limits: a relative path, an empty one, a NUL, one too long, a bad cursor, a zero limit.
+    for bad in [json!({"path": "rel/x"}), json!({"path": ""}), json!({"path": "/a\u{0}b"}), json!({"path": format!("/{}", "x".repeat(4096))}),
+        json!({"path": work, "cursor": "nope"}), json!({"path": work, "limit": 0}), json!({})] {
+        let e = p.call_raw("file.list", bad.clone()).await;
+        assert_eq!(e["error"]["data"]["kind"], "invalid_params", "{bad}: {e}");
+    }
+    let e = p.call_raw("file.list", json!({"path": "/", "on": "no-such-machine"})).await;
+    assert_eq!(e["error"]["data"]["kind"], "machine_unknown", "{e}");
+    // The rate limit: a burst past 20 calls in a second is told to wait (`unavailable`).
+    let mut refused = 0;
+    for _ in 0..40 {
+        let e = p.call_raw("file.list", json!({"path": work})).await;
+        if e["error"]["data"]["kind"] == "unavailable" {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "40 calls at once are not all answered");
+}

@@ -524,9 +524,17 @@ impl Gesture {
                 // Ctrl+click opens a link, as in a desktop terminal; on a Mac
                 // Ctrl+click is the secondary click, so Command (Exact's SUPER,
                 // from the host's Cmd) opens it too.
+                let opening = held & (modbits::CTRL | modbits::SUPER) != 0;
                 match (view.link_at)(cell.0, cell.1) {
-                    Some(uri) if held & (modbits::CTRL | modbits::SUPER) != 0 => out.push(Msg::Open(uri)),
-                    _ => out.push(Msg::Tap { col: cell.0, row: cell.1 }),
+                    Some(uri) if opening => out.push(Msg::Open(uri)),
+                    _ => {
+                        out.push(Msg::Tap { col: cell.0, row: cell.1 });
+                        // No link drawn there (yet): the session looks at the text under it, so a
+                        // path still being checked, or one not found, says so instead of nothing.
+                        if opening {
+                            out.push(Msg::OpenAt { col: cell.0, row: cell.1 });
+                        }
+                    }
                 }
                 State::Idle
             }
@@ -1231,9 +1239,28 @@ mod tests {
             g.mouse(&v, Phase::Up, 0, modbits::SUPER, 35.0, 45.0, 10.0),
             vec![Msg::Open("https://regina.example".into())]
         );
-        // Off a link it is a plain click, with or without Command.
+        // Off a drawn link it is a plain click, and with Command the session is asked what is there (a
+        // path not confirmed yet says so instead of nothing).
         g.mouse(&v, Phase::Down, 1, modbits::SUPER, 5.0, 5.0, 1000.0);
-        assert_eq!(g.mouse(&v, Phase::Up, 0, modbits::SUPER, 5.0, 5.0, 1010.0), vec![Msg::Tap { col: 0, row: 0 }]);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, modbits::SUPER, 5.0, 5.0, 1010.0), vec![Msg::Tap { col: 0, row: 0 }, Msg::OpenAt { col: 0, row: 0 }]);
+        g.mouse(&v, Phase::Down, 1, 0, 5.0, 5.0, 2000.0);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, 0, 5.0, 5.0, 2010.0), vec![Msg::Tap { col: 0, row: 0 }], "a plain click asks nothing");
+    }
+
+    /// Ctrl+click on a link the frame marked opens it whatever the link is (a URL, a file path's absolute
+    /// form with its line); Ctrl+click elsewhere asks the session; a drag with Ctrl held selects, opens nothing.
+    #[test]
+    fn ctrl_click_on_a_path_link_opens_it_and_a_ctrl_drag_does_not() {
+        let path = |c: u16, r: u16| (r == 2 && (2..=6).contains(&c)).then(|| "/home/u/shots/:3".to_string());
+        let mut g = Gesture::new();
+        let v = view(false, &path);
+        g.mouse(&v, Phase::Down, 1, modbits::CTRL, 35.0, 45.0, 0.0);
+        assert_eq!(g.mouse(&v, Phase::Up, 0, modbits::CTRL, 35.0, 45.0, 10.0), vec![Msg::Open("/home/u/shots/:3".into())]);
+        g.mouse(&v, Phase::Down, 1, modbits::CTRL, 35.0, 45.0, 1000.0);
+        let moved = g.mouse(&v, Phase::Move, 1, modbits::CTRL, 75.0, 45.0, 1010.0);
+        assert!(matches!(moved[0], Msg::SelectStart { .. }), "{moved:?}");
+        let up = g.mouse(&v, Phase::Up, 0, modbits::CTRL, 75.0, 45.0, 1020.0);
+        assert!(!up.iter().any(|m| matches!(m, Msg::Open(_) | Msg::OpenAt { .. })), "{up:?}");
     }
 
     #[test]

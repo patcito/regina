@@ -8,9 +8,19 @@
 //! is always one argument of a program the system ships, never a shell line.
 //!
 //! - **Linux**: a file is shown selected in its folder through the freedesktop `FileManager1`
-//!   `ShowItems` call (`gdbus`; Dolphin, Nautilus, Nemo, Caja and Thunar answer it, also for an
-//!   `sftp://` item, which they mount over SSH through GIO's gvfs or KIO). Without it, and for a
-//!   folder, `gio open`, else `xdg-open`, opens the folder.
+//!   `ShowItems` call, a folder opened with its `ShowFolders` (`gdbus`; Dolphin, Nautilus, Nemo, Caja
+//!   and Thunar answer it, also for an `sftp://` item, which they mount over SSH through GIO's gvfs
+//!   or KIO). Without it, `gio open`, else `xdg-open`, opens the folder. `gio open` alone cannot open
+//!   an `sftp://` folder nothing mounted yet ("The specified location is not mounted"), which is why
+//!   the file manager is asked first.
+//!
+//! The Linux desktop also opens the terminal's URLs here ([`open_url`]): Exact's Linux host has no
+//! shell for `openURL` (it journals "openURL unsupported on the headless/DRM host" and opens nothing),
+//! so a Ctrl+click on `https://…` did nothing there.
+//!
+//! Every attempt, its exit status and what the program printed go to the links log
+//! ([`crate::links_log`]); a failure is the terminal's notice, with what to install when nothing on
+//! the system handles the link's scheme.
 //! - **macOS**: `open -R` shows a file of this Mac selected in Finder and `open` opens a folder.
 //!   Finder does not mount `sftp://`: such a link goes to whatever app registered the scheme
 //!   (Cyberduck, ForkLift, Transmit, Mountain Duck), and with none macOS says it cannot open it.
@@ -36,6 +46,7 @@ pub fn open(target: &str, folder: &str, dir: bool) -> Opened {
     // the system's default handler) must be one, and a file is only ever shown, never opened.
     let dir = dir && (!target.starts_with('/') || std::path::Path::new(target).is_dir());
     if std::env::var_os("REGINA_NO_OPEN").is_some_and(|v| v == "1") {
+        crate::links_log::line(|| format!("open {target:?} (folder {folder:?}, dir {dir}): REGINA_NO_OPEN, nothing started"));
         return Ok(target.to_string());
     }
     // The opener runs off the view's thread: a file manager can take a moment to answer. A failure
@@ -43,10 +54,138 @@ pub fn open(target: &str, folder: &str, dir: bool) -> Opened {
     let (t, f) = (target.to_string(), folder.to_string());
     let started = std::thread::Builder::new().name("regina-open".into()).spawn(move || {
         if let Err(e) = imp::open(&t, &f, dir) {
-            crate::terminal::set_notice(&e);
+            crate::terminal::set_notice(&redact(&e));
         }
     });
     started.map(|_| target.to_string()).map_err(|e| e.to_string())
+}
+
+/// Opens a URL the terminal showed (`https://…`, `mailto:…`) with the system's handler, on a desktop
+/// whose Exact host cannot (Linux): `None` elsewhere, where the view's `openURL` does it. A `file://`
+/// link is a local path, shown in the file manager like a file path ([`open`]), never run.
+pub fn open_url(url: &str) -> Option<Opened> {
+    if !cfg!(all(target_os = "linux", not(target_os = "android"))) {
+        return None;
+    }
+    // A local file (`file:///a`, `file://localhost/a`): shown in the file manager, never run.
+    if let Some(rest) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &url[7..]) {
+        let path = percent_decode(rest.strip_prefix("localhost").unwrap_or(rest));
+        if !path.starts_with('/') {
+            crate::links_log::line(|| "open-url refused: a file: link on another machine".to_string());
+            return Some(Err("Not opening a file: link of another machine".into()));
+        }
+        let dir = std::path::Path::new(&path).is_dir();
+        return Some(open(&path, &regina_app::file_links::parent(&path), dir));
+    }
+    let scheme = url_scheme(url);
+    if !url_openable(url) {
+        crate::links_log::line(|| format!("open-url refused {scheme:?}"));
+        return Some(Err(if scheme.is_empty() { "Not opening a link with no scheme".into() } else { format!("Not opening a {scheme}: link") }));
+    }
+    if std::env::var_os("REGINA_NO_OPEN").is_some_and(|v| v == "1") {
+        crate::links_log::line(|| format!("open-url {url:?}: REGINA_NO_OPEN, nothing started"));
+        return Some(Ok(redact(url)));
+    }
+    let u = url.to_string();
+    let started = std::thread::Builder::new().name("regina-open-url".into()).spawn(move || {
+        if let Err(e) = imp::open_url(&u) {
+            crate::terminal::set_notice(&redact(&e));
+        }
+    });
+    Some(started.map(|_| redact(url)).map_err(|e| e.to_string()))
+}
+
+/// The longest URL handed to an opener: far over any real link, well under the argument limit.
+const MAX_URL: usize = 8192;
+
+/// The scheme of `url`, lowercased (RFC 3986: a letter, then letters, digits, `+`, `-`, `.`), or `""`.
+fn url_scheme(url: &str) -> String {
+    let Some((s, _)) = url.split_once(':') else { return String::new() };
+    let mut b = s.bytes();
+    let ok = b.next().is_some_and(|c| c.is_ascii_alphabetic()) && b.all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c));
+    if ok { s.to_ascii_lowercase() } else { String::new() }
+}
+
+/// Whether a URL the terminal showed (plain text, or an OSC 8 link whose target the program chose
+/// and the screen does not show) may go to the system's handler: only what Exact's `openURL` takes
+/// on the other desktops (`http`, `https`, `mailto`, `tel`; its presenter's `requests/open_url.rs`),
+/// so never script or content (`javascript:`, `data:`), never a scheme whose handler takes a host
+/// to connect to or a command (`ssh:`, `sftp:`, `smb:`, an app's own scheme). A web link must name a
+/// host. No blank or control character (one argument, read as one link), no leading `-`, at most
+/// [`MAX_URL`] bytes.
+fn url_openable(url: &str) -> bool {
+    let scheme = url_scheme(url);
+    if url.is_empty() || url.len() > MAX_URL || url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    match scheme.as_str() {
+        "http" | "https" => url[scheme.len() + 1..].strip_prefix("//").is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '?', '#', '@', ':'])),
+        "mailto" | "tel" => url.len() > scheme.len() + 1,
+        _ => false,
+    }
+}
+
+/// `text` with what a URL in it may carry as a secret taken out, for the links log and the toasts: a
+/// password (`https://user:pw@host` keeps `user:***@`), the query and the fragment (`?…`). Every
+/// `scheme://…` and `mailto:`/`tel:` in the text is redacted, up to the next blank or quote.
+pub(crate) fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        // The next URL: a `scheme://`, or a `mailto:`/`tel:`.
+        let next = [rest.find("://"), find_ci(rest, "mailto:").map(|i| i + 6), find_ci(rest, "tel:").map(|i| i + 3)].into_iter().flatten().min();
+        let Some(colon) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        let start = rest[..colon].rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c))).map_or(0, |i| i + rest[i..].chars().next().map_or(1, char::len_utf8));
+        let end = rest[colon..].find(|c: char| c.is_whitespace() || "\"'`<>".contains(c)).map_or(rest.len(), |i| colon + i);
+        out.push_str(&rest[..start]);
+        out.push_str(&redact_url(&rest[start..end]));
+        rest = &rest[end..];
+    }
+}
+
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    hay.to_ascii_lowercase().find(needle)
+}
+
+/// One URL with its password, query and fragment taken out.
+fn redact_url(url: &str) -> String {
+    let (head, tail) = match url.find(['?', '#']) {
+        Some(i) => (&url[..i], "?…"),
+        None => (url, ""),
+    };
+    let head = match head.split_once("://") {
+        Some((scheme, after)) => {
+            let auth_end = after.find('/').unwrap_or(after.len());
+            let (auth, path) = after.split_at(auth_end);
+            match auth.rsplit_once('@') {
+                Some((user, host)) if user.contains(':') => format!("{scheme}://{}:***@{host}{path}", user.split(':').next().unwrap_or_default()),
+                _ => head.to_string(),
+            }
+        }
+        None => head.to_string(),
+    };
+    format!("{head}{tail}")
+}
+
+/// `%XX` escapes of a `file://` URL's path back to bytes (invalid UTF-8 replaced).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = if b[i] == b'%' && i + 2 < b.len() { std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) } else { None };
+        if let Some(v) = hex {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// What may be handed to an opener as its one argument: an absolute path, or a URL with a
@@ -60,22 +199,62 @@ fn openable(s: &str) -> bool {
 }
 
 /// Runs `program args` (on the opener's thread) and says whether it succeeded; one still running
-/// after half a second (the file manager itself) counts as started and is not waited for.
+/// after half a second (the file manager itself) counts as started and is not waited for. The
+/// attempt, its exit status and the first line it printed on stderr go to the links log.
 #[allow(dead_code)]
 fn run(program: &str, args: &[&str]) -> bool {
-    let Ok(mut child) = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    run_why(program, args).is_ok()
+}
+
+/// [`run`], with why it failed: the program's last stderr line, or how it ended.
+#[allow(dead_code)]
+fn run_why(program: &str, args: &[&str]) -> Result<(), String> {
+    let mut child = match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            crate::links_log::line(|| format!("run {program} {args:?}: not started ({e})"));
+            return Err(format!("{program} is not installed"));
+        }
+    };
     for _ in 0..20 {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut e, &mut err);
+                }
+                let last = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_string();
+                crate::links_log::line(|| format!("run {program} {args:?}: exit {:?} {last:?}", status.code()));
+                return if status.success() { Ok(()) } else { Err(if last.is_empty() { format!("{program} exited with {status}") } else { last }) };
+            }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Err(_) => return false,
+            Err(e) => return Err(e.to_string()),
         }
     }
-    // Still running (the opener itself is the file manager): it started.
+    // Still running (the opener itself is the file manager): it started. Its stderr is drained so it
+    // never blocks on a full pipe.
+    crate::links_log::line(|| format!("run {program} {args:?}: still running after 500 ms, taken as started"));
     std::thread::spawn(move || {
+        if let Some(mut e) = child.stderr.take() {
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+        }
         let _ = child.wait();
     });
-    true
+    Ok(())
+}
+
+/// What to tell the person when nothing on this system opened `url`: for an `sftp://` link, the
+/// package that teaches the file manager SSH.
+#[allow(dead_code)]
+fn failed_hint(url: &str, why: &str) -> String {
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+    match scheme.as_str() {
+        "sftp" | "ssh" | "fish" => format!(
+            "No file manager opened {url} ({why}). Install gvfs (Arch, Fedora) or gvfs-backends (Debian, Ubuntu) for Nautilus, Nemo, Caja and Thunar, or kio-extras for Dolphin, or set a File Manager Link in Settings > Terminal"
+        ),
+        "" => format!("No file manager opened {url} ({why})"),
+        _ => format!("Nothing opened {url} ({why}): set a default app for {scheme} links (xdg-settings)"),
+    }
 }
 
 /// The `file://` URI of a local path, for `ShowItems`.
@@ -96,18 +275,41 @@ mod imp {
     use super::*;
 
     pub fn open(target: &str, folder: &str, dir: bool) -> Opened {
-        if !dir {
-            let uri = if target.starts_with('/') { file_uri(target) } else { target.to_string() };
-            let items = gvariant_strv(&uri);
-            if run("gdbus", &["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems", &items, ""]) {
-                return Ok(target.to_string());
-            }
+        // The file manager itself first: a file selected in its folder (ShowItems), a folder opened
+        // (ShowFolders). It mounts an `sftp://` location itself, where `gio open` cannot.
+        let uri = if target.starts_with('/') { file_uri(target) } else { target.to_string() };
+        let items = gvariant_strv(&uri);
+        let method = if dir { "org.freedesktop.FileManager1.ShowFolders" } else { "org.freedesktop.FileManager1.ShowItems" };
+        if run("gdbus", &["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", method, &items, ""]) {
+            return Ok(target.to_string());
         }
         let at = if dir { target } else { folder };
-        if run("gio", &["open", at]) || run("xdg-open", &[at]) {
+        // What `gio open` and `xdg-open` get is a folder, never a file (they would open it with its
+        // default app): a local one is checked on disk; a remote one is a link to a folder (`…/`).
+        if at.starts_with('/') && !std::path::Path::new(at).is_dir() {
+            return Err(format!("No file manager opened {target}: {at} is not a folder here"));
+        }
+        // `--`: whatever follows is the location, never an option (GLib's option parser stops there).
+        let gio = run_why("gio", &["open", "--", at]);
+        if gio.is_ok() {
             return Ok(at.to_string());
         }
-        Err("no file manager answered (gdbus, gio and xdg-open failed)".into())
+        if let Err(why) = run_why("xdg-open", &[at]) {
+            let why = gio.err().filter(|g| !g.is_empty()).unwrap_or(why);
+            return Err(if at.starts_with('/') { format!("No file manager opened {at} ({why})") } else { failed_hint(at, &why) });
+        }
+        Ok(at.to_string())
+    }
+
+    /// A URL with the system's handler for its scheme: `gio open`, else `xdg-open`.
+    pub fn open_url(url: &str) -> Result<(), String> {
+        // `--` for gio; xdg-open (a shell script) refuses `--` itself, and a URL here never starts
+        // with `-` ([`url_openable`]).
+        let gio = run_why("gio", &["open", "--", url]);
+        if gio.is_ok() {
+            return Ok(());
+        }
+        run_why("xdg-open", &[url]).map_err(|why| failed_hint(url, &gio.err().filter(|g| !g.is_empty()).unwrap_or(why)))
     }
 }
 
@@ -128,6 +330,11 @@ mod imp {
             return Ok(folder.to_string());
         }
         Err(format!("macOS has no app for {}", at.split(':').next().unwrap_or("this link")))
+    }
+
+    #[allow(dead_code)]
+    pub fn open_url(url: &str) -> Result<(), String> {
+        if run("open", &[url]) { Ok(()) } else { Err(failed_hint(url, "open failed")) }
     }
 }
 
@@ -150,6 +357,12 @@ mod imp {
         run("explorer.exe", &[&format!("/select,{native}")]);
         Ok(target.to_string())
     }
+
+    #[allow(dead_code)]
+    pub fn open_url(url: &str) -> Result<(), String> {
+        run("explorer.exe", &[url]);
+        Ok(())
+    }
 }
 
 #[cfg(not(any(all(target_os = "linux", not(target_os = "android")), target_os = "macos", target_os = "windows")))]
@@ -158,6 +371,11 @@ mod imp {
 
     pub fn open(_target: &str, _folder: &str, _dir: bool) -> Opened {
         Err("this device has no file manager to open".into())
+    }
+
+    #[allow(dead_code)]
+    pub fn open_url(_url: &str) -> Result<(), String> {
+        Err("this device opens links itself".into())
     }
 }
 
@@ -193,5 +411,148 @@ mod tests {
         assert_eq!(super::file_uri("/a b/c"), "file:///a%20b/c");
         assert_eq!(super::file_uri("/it's"), "file:///it's", "a quote is escaped for gdbus, not here");
         assert_eq!(super::gvariant_strv("file:///it's\\x"), "['file:///it\\'s\\\\x']");
+    }
+
+    /// The Linux desktop opens a terminal's URL itself (Exact's Linux host has no openURL); elsewhere the
+    /// view's openURL does. Only ordinary links; a `file://` one is shown in the file manager, never run.
+    #[test]
+    fn urls_open_here_on_linux_and_only_ordinary_ones() {
+        // SAFETY: tests of this module only read it.
+        unsafe { std::env::set_var("REGINA_NO_OPEN", "1") };
+        let linux = cfg!(all(target_os = "linux", not(target_os = "android")));
+        let got = super::open_url("https://example.com/a?b=1");
+        // What it says it opens never shows the query (where a token travels).
+        assert_eq!(got, linux.then(|| Ok("https://example.com/a?…".to_string())));
+        if linux {
+            for bad in [
+                "javascript:alert(1)",
+                "JavaScript:alert(1)",
+                "data:text/html,x",
+                "vbscript:x",
+                "-x://y",
+                "--help",
+                "https://a/\nb",
+                "https://a/\0b",
+                "https://a/ b",
+                "https://a/\tb",
+                "https://a/\u{1b}]8;;x",
+                "ssh://-oProxyCommand=sh/x",
+                "ssh://host",
+                "sftp://h/a",
+                "smb://h/share",
+                "magnet:?xt=urn:btih:x",
+                "ftp://h/x",
+                "news:comp.lang",
+                "vscode://file/x",
+                "steam://run/1",
+                "x-scheme-handler/http:x",
+                "https:",
+                "https:/a",
+                "https://",
+                "https:///etc/passwd",
+                "https://@h/",
+                "mailto:",
+                "file://otherhost/etc/passwd",
+                "/etc/passwd",
+                "",
+            ] {
+                assert!(super::open_url(bad).unwrap().is_err(), "{bad:?}");
+            }
+            let long = format!("https://example.com/{}", "a".repeat(super::MAX_URL));
+            assert!(super::open_url(&long).unwrap().is_err(), "a URL over the limit");
+            for good in ["https://example.com", "HTTP://example.com/a", "https://[2001:db8::1]:8443/x", "https://user@example.com/", "https://bücher.example/ä", "tel:+15551234"] {
+                assert!(super::open_url(good).unwrap().is_ok(), "{good:?}");
+            }
+            assert_eq!(super::open_url("mailto:a@example.com"), Some(Ok("mailto:a@example.com".into())));
+            assert_eq!(super::open_url("file:///tmp/a%20b.txt"), Some(Ok("/tmp/a b.txt".into())), "a local file is shown, not opened");
+            assert_eq!(super::open_url("FILE://localhost/tmp/x"), Some(Ok("/tmp/x".into())));
+            assert!(super::open_url("file:///tmp/a%0Ab").unwrap().is_err(), "a line break decoded from the path");
+        }
+        assert_eq!(super::percent_decode("/a%20b/%C3%A9%zz%"), "/a b/é%zz%");
+    }
+
+    /// The links log and the toasts never carry a URL's password, query or fragment.
+    #[test]
+    fn urls_are_redacted_for_the_log_and_the_toasts() {
+        let r = super::redact;
+        assert_eq!(r("open \"https://example.com/cb?code=SECRET&state=1#frag\" now"), "open \"https://example.com/cb?…\" now");
+        assert_eq!(r("https://bob:hunter2@example.com/x"), "https://bob:***@example.com/x");
+        assert_eq!(r("[\"open\", \"--\", \"https://u:p@h/a?t=1\"]"), "[\"open\", \"--\", \"https://u:***@h/a?…\"]");
+        assert_eq!(r("sftp://pat@box/home/pat/a b"), "sftp://pat@box/home/pat/a b", "a user is no secret, a path is kept");
+        assert_eq!(r("mailto:a@example.com?subject=x"), "mailto:a@example.com?…");
+        assert_eq!(r("gio: HTTPS://h/?k=v: not found"), "gio: HTTPS://h/?… not found");
+        assert_eq!(r("é→https://h/?k=v"), "é→https://h/?…", "a URL right after a wide character");
+        assert_eq!(r("no link here: a://"), "no link here: a://");
+        assert_eq!(r("/home/pat/x?y"), "/home/pat/x?y", "a path is not a URL");
+        assert!(!r(&super::failed_hint("https://h/a?token=abc", "gio: https://h/a?token=abc: nope")).contains("abc"));
+    }
+
+    /// What the person is told when nothing handles an sftp:// link: what to install.
+    #[test]
+    fn a_failed_sftp_link_says_what_to_install() {
+        let m = super::failed_hint("sftp://pat@box/home/pat/x/", "The specified location is not mounted");
+        assert!(m.contains("gvfs (Arch, Fedora)") && m.contains("gvfs-backends (Debian, Ubuntu)") && m.contains("kio-extras") && m.contains("not mounted"), "{m}");
+        assert!(!m.contains("gvfs-sftp"), "no such package: Arch's sftp backend is in gvfs itself");
+        assert!(super::failed_hint("https://a/", "no").contains("xdg-settings"));
+    }
+
+    /// End to end on Linux with stub openers on PATH that only log their arguments (nothing real is
+    /// started): a remote folder goes to the file manager's ShowFolders first, a file to ShowItems; with
+    /// no file manager on the bus, `gio open` says "not mounted" for an sftp:// folder and the notice
+    /// says what to install; a URL goes to `gio open`.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn the_linux_chain_with_stub_openers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("regina-stub-openers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("argv.log");
+        let stub = |name: &str, code: i32, err: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\necho '{err}' >&2\nexit {code}\n", log.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: only this test runs gdbus, gio and xdg-open.
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        // A file manager answers ShowFolders: done.
+        stub("gdbus", 0, "");
+        stub("gio", 2, "gio: sftp://pat@box/home/pat/shots/: The specified location is not mounted");
+        stub("xdg-open", 4, "xdg-open: no method available");
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true), Ok("sftp://pat@box/home/pat/shots/".into()));
+        assert!(read().contains("org.freedesktop.FileManager1.ShowFolders ['sftp://pat@box/home/pat/shots/']"), "{}", read());
+        assert_eq!(super::imp::open("sftp://pat@box/home/pat/a.png", "sftp://pat@box/home/pat/", false), Ok("sftp://pat@box/home/pat/a.png".into()));
+        assert!(read().contains("org.freedesktop.FileManager1.ShowItems ['sftp://pat@box/home/pat/a.png']"), "{}", read());
+        // No file manager on the bus: gio's own words and what to install.
+        stub("gdbus", 1, "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown");
+        let e = super::imp::open("sftp://pat@box/home/pat/shots/", "sftp://pat@box/home/pat/", true).unwrap_err();
+        assert!(e.contains("not mounted") && e.contains("gvfs") && e.contains("kio-extras"), "{e}");
+        assert!(read().contains("gio open -- sftp://pat@box/home/pat/shots/") && read().contains("xdg-open sftp://pat@box/home/pat/shots/"), "{}", read());
+        // A local file whose folder is no folder (a hostile `/home/u/run.sh/x`): nothing gets the
+        // `run.sh` to open, only the file manager's ShowItems was asked.
+        let file = dir.join("run.sh");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        let before = read();
+        let target = format!("{}/x", file.display());
+        let e = super::imp::open(&target, &file.display().to_string(), false).unwrap_err();
+        assert!(e.contains("is not a folder"), "{e}");
+        let after = read()[before.len()..].to_string();
+        assert!(after.contains("ShowItems") && !after.contains("gio ") && !after.contains("xdg-open"), "{after}");
+        // A URL: gio open, after `--`.
+        stub("gio", 0, "");
+        assert_eq!(super::imp::open_url("https://example.com/a"), Ok(()));
+        assert!(read().contains("gio open -- https://example.com/a"), "{}", read());
+        unsafe { std::env::set_var("PATH", path) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program's failure is its own words (the last stderr line), and one that is not installed says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_opener_says_why() {
+        assert_eq!(super::run_why("sh", &["-c", "echo first >&2; echo 'gio: x: not mounted' >&2; exit 2"]), Err("gio: x: not mounted".into()));
+        assert_eq!(super::run_why("regina-no-such-opener", &[]), Err("regina-no-such-opener is not installed".into()));
+        assert!(super::run_why("true", &[]).is_ok());
     }
 }

@@ -4732,6 +4732,16 @@ test "a file path that exists where the terminal runs opens in the file manager 
   clock +1000
   clock data
   expect text "line-demoair~2-1" == "./README.md /home/dev/nope.txt and/or 1/2"
+  // The screen's own check waits for typing to pause (in wall time, which a headless run hardly spends): a secondary
+  // click asks the core about the path under it at once, and the menu offers it once the core answered.
+  tap "line-demoair~2-1" contextmenu at 20 8
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  tap "ctx-select-all"
+  clock data
+  clock settle
   tap "line-demoair~2-1" contextmenu at 20 8
   clock data
   clock settle
@@ -4748,3 +4758,366 @@ test "a file path that exists where the terminal runs opens in the file manager 
   expect state tf.ctxLink == ""
   expect tree missing "ctx-open-path"
   expect tree missing "ctx-open-link"
+
+// docs/file-manager.md: on the phone a tap on a file path the terminal's core confirmed (the demo core's terminal.paths,
+// resolved in the shell's folder ~/code/marketing) opens the app's file browser over the machine's files. The headless
+// host draws the text rows, not the canvas: its single press is a tap once no second press follows, as the canvas's.
+test "a tap on a file path opens the file browser at its folder with the file in the viewer, and Back walks up and closes"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo ./README.md ~/logs ./deploy.sh" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "./README.md ~/logs ./deploy.sh"
+  // A tap on the file: its folder, the file open in the viewer, as text.
+  tap "line-demoair~2-1" at 20 8
+  clock +1000
+  clock data
+  clock settle
+  expect tree has "route-files"
+  expect state filesDir == "/home/dev/code/marketing"
+  expect state filesView == "/home/dev/code/marketing/README.md"
+  clock +1000
+  clock data
+  expect text "files-title" == "README.md"
+  expect text "files-where" == "MacBook Air"
+  expect state fv.kind == "text"
+  expect text "files-line-0" == "# Marketing site"
+  expect text "files-line-2" == "The landing pages and the brochure."
+  // Back closes the viewer: the folder, the file highlighted in it, folders first.
+  tap "files-back"
+  clock data
+  clock settle
+  clock +1000
+  clock data
+  expect state filesView == ""
+  expect state filesSel == "README.md"
+  expect state fl.entries.length == 4
+  expect text "files-name-src" == "src"
+  expect text "files-detail-src" == "Folder · 3 h ago"
+  expect text "files-detail-README.md" == "167 bytes · 3 h ago"
+  expect text "files-note" == "4 items"
+  // The long press's menu: Copy Path, and Open, which a program is refused (it is never run).
+  tap "files-row-deploy.sh" contextmenu
+  clock settle
+  expect tree has "files-menu-copy"
+  expect tree has "files-menu-share"
+  tap "files-menu-open"
+  clock data
+  clock settle
+  expect state toast == "It is a program (it can be run): Regina does not open programs. Share it instead."
+  tap "files-row-src" contextmenu
+  clock settle
+  expect tree missing "files-menu-share"
+  tap "files-menu-copy"
+  clock data
+  clock settle
+  expect state toast == "Copied"
+  // The desktop's Open (this host's) shows a file in the file manager over sftp (REGINA_NO_OPEN: nothing starts).
+  tap "files-row-README.md" contextmenu
+  clock settle
+  tap "files-menu-open"
+  clock data
+  clock settle
+  expect state toast == "Opening sftp://dev@air.local/home/dev/code/marketing/README.md in the file manager"
+  // The system's Back goes up a folder, the folder left highlighted.
+  back
+  clock data
+  clock settle
+  clock +1000
+  clock data
+  expect state filesDir == "/home/dev/code"
+  expect state filesSel == "marketing"
+  expect tree has "route-files"
+  // The path bar goes to any folder above; at the root Back closes the browser.
+  tap "files-crumb-/"
+  clock data
+  clock settle
+  clock +1000
+  clock data
+  expect state filesDir == "/"
+  expect text "files-name-home" == "home"
+  back
+  clock data
+  clock settle
+  expect tree missing "route-files"
+  expect tree has "route-terminal"
+  expect state filesKey == ""
+  // A double press selects the word (as a double tap does) and opens nothing.
+  tap "line-demoair~2-1" at 20 8
+  tap "line-demoair~2-1" at 20 8
+  clock +1000
+  clock data
+  clock settle
+  expect tree missing "route-files"
+  expect state tapAt == ""
+
+// A folder the core confirmed opens listed; a large one pages; a folder that cannot be read says why; a picture, a long
+// log and a PDF in the viewer; Browse Files of the terminal's menu does what a tap does.
+test "the file browser pages a large folder, says why a folder cannot be opened, and shows text, pictures and other files"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo ~/logs ~/private ~/mnt/dead" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "~/logs ~/private ~/mnt/dead"
+  tap "line-demoair~2-1" contextmenu at 20 8
+  clock data
+  clock settle
+  expect tree has "ctx-browse-path"
+  tap "ctx-browse-path"
+  clock data
+  clock settle
+  clock +1000
+  clock data
+  expect tree has "route-files"
+  expect state filesDir == "/home/dev/logs"
+  expect state filesView == ""
+  // The first page; the list nearing its end asks for the next (its reachend), and Load More does too.
+  expect state fl.entries.length == 200
+  expect state fl.more == true
+  expect text "files-count" == "200 of 450 items"
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state fl.entries.length == 400
+  expect text "files-count" == "400 of 450 items"
+  tap "files-load-more"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state fl.entries.length == 450
+  expect state fl.more == false
+  expect tree missing "files-load-more"
+  tap "files-list" into "/home/dev/logs/day-448.log"
+  clock settle
+  expect text "files-note" == "450 items"
+  tap "files-list" into "/home/dev/logs/old"
+  clock settle
+  tap "files-row-old"
+  clock data
+  clock +1000
+  clock data
+  expect state filesDir == "/home/dev/logs/old"
+  expect text "files-note" == "This folder is empty."
+  tap "files-back"
+  clock data
+  clock +1000
+  clock data
+  // A long log: the first 256 KiB, then more.
+  tap "files-list" into "/home/dev/logs/build.log"
+  clock settle
+  tap "files-row-build.log"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state fv.kind == "text"
+  expect text "files-line-0" == "2027-01-15 07:00:00 build 000000 passed"
+  expect text "files-view-note" == "Showing 262 KB of 9.0 MB."
+  tap "files-show-more"
+  clock data
+  clock +1000
+  clock data
+  expect text "files-view-note" == "Showing 524 KB of 9.0 MB."
+  tap "files-back"
+  clock data
+  // A folder this machine's user cannot read, and one on a disk that does not answer.
+  tap "files-crumb-/home/dev"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-private"
+  clock data
+  clock +1000
+  clock data
+  expect state fl.error == "Permission denied: this machine's user cannot read it."
+  expect tree has "files-retry"
+  tap "files-crumb-/home/dev"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-mnt"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-dead"
+  clock data
+  clock +1000
+  clock data
+  expect state fl.error == "The folder did not answer in time (a slow or unreachable disk). Pull down to try again."
+  tap "files-retry"
+  clock data
+  clock +1000
+  clock data
+  expect state fl.error == "The folder did not answer in time (a slow or unreachable disk). Pull down to try again."
+  // A picture is drawn from its bytes; a PDF is offered to Share or Open.
+  tap "files-crumb-/home/dev"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-shots"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-a b.png"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state fv.kind == "image"
+  expect tree has "files-image"
+  tap "files-back"
+  clock data
+  tap "files-crumb-/home/dev"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-code"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-marketing"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-brochure.pdf"
+  clock data
+  clock +1000
+  clock data
+  expect state fv.kind == "other"
+  expect tree has "files-share"
+  expect state fv.openNote == ""
+  tap "files-back"
+  clock data
+  // Markup is shown as its text, and a page is never opened.
+  tap "files-row-src"
+  clock data
+  clock +1000
+  clock data
+  tap "files-row-index.html"
+  clock data
+  clock +1000
+  clock data
+  expect state fv.kind == "text"
+  expect text "files-line-1" == "<html><head><title>Hello</title><script>alert('never run')</script></head>"
+  expect state fv.openNote == "Regina does not open programs, installers or web pages. Share it instead."
+  tap "files-close"
+  clock data
+  clock settle
+  expect tree missing "route-files"
+
+// Pat's report (docs/file-links.md, "When a click does nothing"): Ctrl+click on a URL did nothing on the Linux
+// desktop, because Exact's Linux host has no openURL (it journals "unsupported" and opens nothing). The data crate
+// opens it there itself (the headless host runs with REGINA_NO_OPEN: the toast names what would have opened).
+// The text-only grid takes the Ctrl+click as the canvas does (`open-at <col> <row>`).
+test "Ctrl+click on a URL in a terminal opens it on Linux, and a plain click does not"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo https://example.com/regina/ctrl-click/opens" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "https://example.com/regina/ctrl-click/opens"
+  tap "line-demoair~2-1"
+  clock data
+  clock settle
+  expect state toast == ""
+  tap "line-demoair~2-1" modifiers "Control"
+  clock data
+  clock settle
+  expect state toast == "Opening https://example.com/regina/ctrl-click/opens"
+  expect state openLink == ""
+
+// docs/file-links.md: the core where the terminal runs is older than the app (staging-1's demo core lists no
+// terminal_paths, as a core not restarted since an update): its paths are links all the same, without the check,
+// and a Ctrl+click on a folder an agent printed in a bullet opens it over sftp as the user the core's home names,
+// at the paired address, with nothing set in Settings.
+test "a path printed in an older core's terminal still opens over sftp on Ctrl+click"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demostaging~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo /home/dev/regina-viewport-shots/phone-and-desktop-dark/" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demostaging~2-1" == "/home/dev/regina-viewport-shots/phone-and-desktop-dark/"
+  tap "line-demostaging~2-1" modifiers "Control"
+  clock data
+  clock settle
+  expect state toast == "Opening sftp://dev@staging-1.flaky.example/home/dev/regina-viewport-shots/phone-and-desktop-dark/ in the file manager"
+  tap "line-demostaging~2-1" contextmenu at 20 8
+  clock data
+  clock settle
+  expect state tf.ctxLink == "/home/dev/regina-viewport-shots/phone-and-desktop-dark/"
+  expect tree has "ctx-open-path"

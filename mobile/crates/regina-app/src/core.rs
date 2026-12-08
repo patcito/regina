@@ -28,6 +28,8 @@ mod agent_theme;
 mod telegram;
 mod file_links;
 pub use file_links::PathAnswer;
+mod file_browser;
+pub use file_browser::{Listing, Viewing};
 pub use worktrees::{WorktreeRow, WorktreeView};
 
 /// A task goes to a new program this long after it started (it needs a moment to listen).
@@ -751,6 +753,8 @@ pub struct AppCore {
     telegram: telegram::Telegram,
     /// File paths in a terminal: the `terminal.paths` calls in flight and their answers ([`file_links`]).
     file_links: file_links::FileLinks,
+    /// The phone's file browser: the folders and files it has read, and its calls in flight ([`file_browser`]).
+    file_browser: file_browser::FileBrowser,
     worktree: Option<worktrees::WorktreeJob>,
     worktree_seq: u64,
 }
@@ -829,6 +833,7 @@ impl AppCore {
             agent_theme: agent_theme::AgentTheme::default(),
             telegram: telegram::Telegram::default(),
             file_links: file_links::FileLinks::default(),
+            file_browser: file_browser::FileBrowser::default(),
             worktree: None,
             worktree_seq: 0,
         }
@@ -1505,7 +1510,7 @@ impl AppCore {
                         self.transfer_answer(&host, token, result);
                     } else if self.git_calls.contains_key(&(host.clone(), token)) {
                         self.git_answer(&host, token, result);
-                    } else if self.icon_answer(&host, token, &result) || self.agent_theme_answer(&host, token, &result) || self.telegram_answer(&host, token, &result) || self.paths_answer(&host, token, &result) {
+                    } else if self.icon_answer(&host, token, &result) || self.agent_theme_answer(&host, token, &result) || self.telegram_answer(&host, token, &result) || self.paths_answer(&host, token, &result) || self.files_answer(&host, token, &result) {
                     } else if self.line_calls.remove(&(host.clone(), token)) {
                         self.line_answered(&host, token, result);
                     } else if self.previous_answer(&host, token, &result) {

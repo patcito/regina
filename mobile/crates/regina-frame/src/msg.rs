@@ -153,6 +153,15 @@ pub enum Msg {
     },
     /// Open a link.
     Open(String),
+    /// A Ctrl+click (Cmd+click on a Mac) on a cell the canvas drew no link on: the session looks at
+    /// what is there (a file path not confirmed yet, or one the core did not find) and the app opens
+    /// it or says why it does not (docs/file-links.md): a click never does nothing silently.
+    OpenAt {
+        /// Column.
+        col: u16,
+        /// Row.
+        row: u16,
+    },
     /// A hardware key while the canvas has focus (`KeyboardEvent.code` and `.key`).
     Key {
         /// The physical key (`KeyA`, `Enter`, `ArrowUp`).
@@ -298,6 +307,7 @@ impl Msg {
             Msg::SelectMenu => "select-menu".into(),
             Msg::Context { col, row } => format!("context {col} {row}"),
             Msg::Open(uri) => format!("open {}", enc(uri)),
+            Msg::OpenAt { col, row } => format!("open-at {col} {row}"),
             Msg::Key { code, key, mods, action } => {
                 let a = match action {
                     KeyAction::Down => "down",
@@ -379,6 +389,7 @@ impl Msg {
             "select-menu" if want(0) => Msg::SelectMenu,
             "context" if want(2) => Msg::Context { col: n(0)?, row: n(1)? },
             "open" if want(1) => Msg::Open(dec(f[0])?),
+            "open-at" if want(2) => Msg::OpenAt { col: n(0)?, row: n(1)? },
             "key" if want(4) => Msg::Key {
                 code: dec(f[0])?,
                 key: dec(f[1])?,
@@ -436,6 +447,7 @@ mod tests {
             Msg::Open("https://example.com/a b?c=d&e=%f".into()),
             Msg::Open(String::new()),
             Msg::Context { col: 12, row: 3 },
+            Msg::OpenAt { col: 7, row: 2 },
             Msg::Key { code: "KeyA".into(), key: "a".into(), mods: 0, action: KeyAction::Down },
             Msg::Key { code: "Space".into(), key: " ".into(), mods: mods::SHIFT, action: KeyAction::Repeat },
             Msg::Key { code: "".into(), key: "é".into(), mods: 0, action: KeyAction::Up },

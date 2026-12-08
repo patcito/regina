@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agent_theme;
 pub mod files;
+pub mod listing;
 pub mod paths;
 pub mod project;
 pub mod server;
@@ -156,6 +157,7 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "file.write_bytes" => files::write_bytes(ctx, p).await,
         "file.edit" => files::edit(ctx, p).await,
         "file.copy" => files::copy(ctx, p).await,
+        "file.list" => listing::list(ctx, p).await,
         "doc.get" => files::doc_get(ctx, p).await,
         "doc.set" => files::doc_set(ctx, p).await,
         "events.subscribe" => server::subscribe(ctx, p).await,

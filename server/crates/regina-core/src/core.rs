@@ -61,6 +61,8 @@ pub struct Core {
     pub complete_slots: tokio::sync::Semaphore,
     /// `terminal.paths`: its slots, rate window and cache (api/paths.rs).
     pub path_checks: crate::api::paths::PathChecks,
+    /// `file.list`: its slots and rate window (api/listing.rs).
+    pub listings: crate::api::listing::Listings,
     pub machines: crate::machines::Machines,
     pub installed_by: Option<String>,
     /// A previous server's state found at start (H9): offered once, until imported.
@@ -105,6 +107,7 @@ impl Core {
             exec_slots: tokio::sync::Semaphore::new(16),
             complete_slots: tokio::sync::Semaphore::new(4),
             path_checks: Default::default(),
+            listings: Default::default(),
             machines: crate::machines::Machines::default(),
             installed_by,
             previous: Mutex::new(None),
