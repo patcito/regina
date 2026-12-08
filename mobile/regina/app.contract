@@ -2661,6 +2661,9 @@ component Regina
   action openTerminal(key: string)
     aimed = key
     paneFocus = ""
+    selBar = false
+    autoCopyArmed = false
+    autoCopied = ""
     nav = top(nav).name == "switcher" or (desktop and top(nav).name == "terminal") ? replace(nav, path("terminal", key)) : push(nav, path("terminal", key))
   action buzz
     if haptics
@@ -2852,6 +2855,9 @@ component Regina
   action showKey(key: string)
     if key != ""
       aimed = key
+      selBar = false
+      autoCopyArmed = false
+      autoCopied = ""
       // A pane of the open tab takes the keyboard where it is; any other terminal is a route of its own.
       if top(nav).name == "terminal" and paneKeys.includes(key)
         paneFocus = key
@@ -3424,8 +3430,12 @@ component Regina
       if t.startsWith("select ")
         tapAt = ""
         autoCopyArmed = false
-      if t.startsWith("select-to ") or t.startsWith("select-handle ")
+      if t.startsWith("select-to ") or t.startsWith("handle ")
         autoCopyArmed = false
+      if t.startsWith("select-clear")
+        selBar = false
+        autoCopyArmed = false
+        autoCopied = ""
       if t.startsWith("font ")
         fontSize = match parseNumber(t.slice(5)) { case some(n) => max(8, min(28, n)), case none => fontSize }
       // A pinch over the viewport of another screen's grid: its size, kept on this device.

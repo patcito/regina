@@ -211,6 +211,8 @@ component TerminalCanvas
       // The Settings previews draw sample lines of no terminal: nothing to select there.
       if second and terminalKey != "preview" and terminalKey != "pick-preview"
         onMessage(`select ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row} word`)
+        if not phone
+          onMessage("select-done")
         onMessage("select-menu")
   view
     if frame != ""

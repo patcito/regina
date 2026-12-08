@@ -2292,6 +2292,57 @@ test "with Copy Selection Automatically off nothing is copied by itself, and the
   clock data
   expect text "line-demoair~2-1" == "~/code/marketing"
 
+test "a new selection within 300 ms disarms the pending copy, and switching terminals hides the selection bar"
+  stored layout "phone"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" "clear" append
+  type "terminal-input" key "Enter"
+  clock data
+  type "terminal-input" "echo alpha beta gamma" append
+  type "terminal-input" key "Enter"
+  clock data
+  clock +1000
+  clock data
+  expect text "line-demoair~2-1" == "alpha beta gamma"
+  // Select "alpha" (arms the 300 ms wait), then after 150 ms select "gamma": the first wait is disarmed.
+  tap "line-demoair~2-1" at 12 8
+  tap "line-demoair~2-1" at 12 8
+  clock data
+  clock data
+  expect state tf.selection == "alpha"
+  expect tree has "sel-bar"
+  expect state autoCopies == 0
+  clock +150
+  expect state autoCopies == 0
+  tap "line-demoair~2-1" at 106 8
+  tap "line-demoair~2-1" at 106 8
+  clock data
+  clock data
+  expect state tf.selection == "gamma"
+  // 200 ms after the second lift (350 ms after the first): still not copied because the timer restarted.
+  clock +200
+  expect state autoCopies == 0
+  // 150 ms more (350 ms after the second lift): only "gamma" is copied, once.
+  clock +150
+  clock data
+  expect state autoCopies == 1
+  expect state autoCopied == "gamma"
+  expect state toast == "Copied"
+  // Switching to another terminal clears the selection bar and its auto-copy state.
+  expect tree has "sel-bar"
+  tap "tab-demoair~1"
+  clock settle
+  expect tree missing "sel-bar"
+  expect state autoCopyArmed == false
+  expect state autoCopied == ""
+
 test "Settings > Terminal has the selection, clipboard and screen settings, which are kept and found by search"
   stored demoMode true
   clock +1000
