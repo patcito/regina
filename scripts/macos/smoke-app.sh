@@ -89,6 +89,37 @@ else
 fi
 tail -n 20 "$OUT/macos-app.log" || true
 
+# A failed launch says where the app is: its threads' stacks (`sample`: a
+# blocked main thread shows what it waits on), its app folder and links log,
+# a crash report, and the system log of the process. Written next to the
+# screenshot (uploaded as macos-logs); the main thread's top is printed here.
+if [ "$fails" -gt 0 ]; then
+  echo "==> diagnostics for the failed launch"
+  if kill -0 "$app_pid" 2>/dev/null; then
+    sample "$app_pid" 3 -file "$OUT/macos-app.sample.txt" >/dev/null 2>&1 || echo "     (sample could not read the app)"
+    if [ -s "$OUT/macos-app.sample.txt" ]; then
+      echo "     the app's threads (sample, the full report is macos-app.sample.txt):"
+      awk '/^Call graph:/ { on = 1 } on && n < 80 { print "       " $0; n++ }' "$OUT/macos-app.sample.txt"
+    fi
+  else
+    echo "     the app is no longer running"
+  fi
+  for d in "$HOME/.config/regina-app" "$HOME/Library/Application Support/regina-app"; do
+    [ -d "$d" ] || continue
+    echo "     $d:"
+    ls -la "$d" 2>&1 | sed 's/^/       /'
+    [ -f "$d/file-links.log" ] && tail -n 20 "$d/file-links.log" | sed 's/^/       /' || true
+  done
+  ls -t "$HOME/Library/Logs/DiagnosticReports/" 2>/dev/null | grep -i regina | head -3 | while read -r r; do
+    echo "     crash report $r:"
+    head -n 60 "$HOME/Library/Logs/DiagnosticReports/$r" | sed 's/^/       /'
+    cp "$HOME/Library/Logs/DiagnosticReports/$r" "$OUT/" 2>/dev/null || true
+  done || true
+  log show --last 2m --style compact --predicate "processID == $app_pid" >"$OUT/macos-app.syslog.txt" 2>&1 || true
+  echo "     system log of the app: $(wc -l <"$OUT/macos-app.syslog.txt" | tr -d ' ') lines (macos-app.syslog.txt), the last ones:"
+  tail -n 25 "$OUT/macos-app.syslog.txt" | sed 's/^/       /'
+fi
+
 if [ "$fails" -gt 0 ]; then
   echo "$fails check(s) failed" >&2
   exit 1

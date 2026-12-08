@@ -398,15 +398,19 @@ mod tests {
         std::fs::write(root.join("a.txt"), b"hello").unwrap();
         std::fs::write(root.join("new\nline"), b"").unwrap();
         #[cfg(unix)]
-        {
+        let bad_name = {
             use std::os::unix::fs::PermissionsExt;
             std::fs::write(root.join("run.sh"), b"#!/bin/sh\n").unwrap();
             std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
             std::os::unix::fs::symlink(root.join("sub"), root.join("to-sub")).unwrap();
             std::os::unix::fs::symlink("/nonexistent/x", root.join("dead")).unwrap();
             use std::os::unix::ffi::OsStrExt;
-            std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"").unwrap();
-        }
+            // APFS (macOS) refuses a name that is not UTF-8 (EILSEQ, "Illegal byte sequence"): such a
+            // name only exists where the file system takes any bytes (Linux).
+            let odd = std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"");
+            assert!(odd.is_ok() || cfg!(target_os = "macos"), "{odd:?}");
+            odd.is_ok()
+        };
         let (all, truncated) = read_folder(&root, MAX_SCAN).unwrap();
         assert!(!truncated);
         let get = |n: &str| all.iter().find(|e| e.name == n).unwrap_or_else(|| panic!("{n} in {all:?}"));
@@ -421,7 +425,7 @@ mod tests {
             assert_eq!((get("dead").kind, get("dead").target), (Kind::Symlink, ""));
             assert!(get("run.sh").exec && get("run.sh").mode == "rwxr-xr-x");
             assert!(!get("a.txt").exec);
-            assert!(all.iter().any(|e| e.lossy && e.name.starts_with("bad")));
+            assert_eq!(all.iter().any(|e| e.lossy && e.name.starts_with("bad")), bad_name, "a name that is not UTF-8 is listed lossy where it can exist");
         }
         let (few, truncated) = read_folder(&root, 2).unwrap();
         assert!(truncated && few.len() == 2, "the scan stops at its cap");
