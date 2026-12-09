@@ -1594,7 +1594,7 @@ component Regina
   // When the app returns to the foreground (or window regains focus), wake any host
   // currently waiting in QUIC reconnect backoff so it dials immediately.
   task wakeOnFocus when page.hasFocus and reconnect key="focus"
-    after(0, wakeHostsNow)
+    after(1, wakeHostsNow)
   action wakeHostsNow
     send woke = wakeHosts(demoMode)
   // A desktop window has a hardware keyboard: a terminal that opens takes the keys at once, without
