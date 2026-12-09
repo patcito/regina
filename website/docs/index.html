@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Install Regina, connect your machines, manage terminal sessions, and automate work with rgn.">
+  <title>Regina documentation</title>
+  <link rel="icon" href="../media/regina.png">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="../"><img src="../media/regina.png" alt="" width="34" height="34"> Regina</a>
+    <nav aria-label="Main"><a href="../#demo">Demos</a><a href="./" aria-current="page">Docs</a><a href="https://github.com/patcito/regina">GitHub ↗</a></nav>
+  </header>
+  <main class="wrap" id="main">
+    <div class="docs-title"><h1>Documentation</h1><p>Set up your first terminal, connect devices, and automate work with <code>rgn</code>.</p></div>
+    <div class="docs-layout">
+      <nav class="docs-toc" aria-label="On this page">
+        <a href="#install">Install</a><a href="#first-session">First session</a><a href="#remote">Remote hosts</a><a href="#mobile">Pair a phone</a><a href="#agents">Agents and scripts</a><a href="#troubleshooting">Troubleshooting</a><a href="#reference">Reference</a>
+      </nav>
+      <div class="docs-content">
+        <section id="install">
+          <h2>Install Regina</h2>
+          <p>Install <strong>Regina Core</strong> on each machine that runs terminals. It includes the <code>rgn</code> CLI. Install the <strong>Regina app</strong> on the devices you use to view or control those terminals.</p>
+          <h3>Linux and macOS</h3>
+          <p>Download and run the core installer from the latest GitHub release. The latest release lists compatible binaries and their checksums.</p>
+          <pre><code>curl -fL https://github.com/patcito/regina/releases/latest/download/install.sh -o install-regina.sh
+sh install-regina.sh</code></pre>
+          <p>For Linux x86-64, download and unpack <code>regina-exact-linux-x86_64.tar.gz</code> from the release, then run its <code>./install.sh</code>. On macOS, set <code>REGINA_INSTALL_APP=1</code> when running the core installer to install the desktop app too, if the release includes it.</p>
+          <h3>Arch Linux</h3>
+          <p>The AUR offers <a href="https://aur.archlinux.org/packages/regina-core-bin">regina-core-bin</a> and <a href="https://aur.archlinux.org/packages/regina-app-bin">regina-app-bin</a> for prebuilt packages, and <a href="https://aur.archlinux.org/packages/regina-core">regina-core</a> and <a href="https://aur.archlinux.org/packages/regina-app">regina-app</a> for source builds. Choose one variant per component.</p>
+          <h3>Windows</h3>
+          <p>Download the Windows core setup executable and the desktop installer, when available, from <a href="https://github.com/patcito/regina/releases/latest">GitHub Releases</a>. A core ZIP and PowerShell installer are also available. Check <code>SHA256SUMS.txt</code> against the downloaded release asset.</p>
+          <h3>Android and iOS</h3>
+          <p>Install the appropriate signed mobile build through your release or tester channel. See the <a href="https://github.com/patcito/regina/blob/main/mobile/README.md">mobile build and distribution guide</a> for current packaging details, then <a href="#mobile">pair your phone</a> to an existing core.</p>
+        </section>
+        <section id="first-session">
+          <h2>Start your first session</h2>
+          <p>The desktop can discover a local core over its socket. Start it manually if it does not appear under <strong>This computer</strong>.</p>
+          <pre><code>rgn server start
+rgn server status
+rgn run --name workspace --bg -- bash
+rgn attach workspace</code></pre>
+          <p>Use your usual shell in place of <code>bash</code> if needed. Attach to this terminal from the desktop app or CLI. Sessions appear by name and can be organized into spaces and tabs. Close a viewer to detach while its program continues on the core host. Use <code>rgn attach --observe workspace</code> to inspect without typing.</p>
+        </section>
+        <section id="remote">
+          <h2>Connect a remote host</h2>
+          <p>Install and start the core on the remote host. For a desktop or CLI client with SSH access, add the host using its SSH target and check that it appears in the machine list.</p>
+          <pre><code>rgn machine add --name buildbox user@buildbox
+rgn machine ls --json
+rgn run --on buildbox --name checks --bg -- cargo test</code></pre>
+          <p>Pass <code>--cwd</code> with the remote project path to choose the working directory. For direct QUIC, bind the remote listener to a reachable private address, configure matching authentication and pin the core certificate. A pinned TLS listener can serve networks that block UDP. See the <a href="https://github.com/patcito/regina#quick-start-tailscale--headscale">transport setup</a> for config and verification steps.</p>
+        </section>
+        <section id="mobile">
+          <h2>Pair a phone</h2>
+          <ol>
+            <li>Put the phone and core host on a network that can reach the core listener, such as the same Tailscale network.</li>
+            <li>On the core host, run <code>rgn pair</code>. If prompted, review the private bind address before allowing listener setup.</li>
+            <li>Open Regina’s connection screen and scan the QR code. Open a terminal from the paired host.</li>
+          </ol>
+          <p>Keep the QR code and pairing link private. The link carries the core authentication token. Use <code>rgn pair --dry-run</code> to inspect the proposed listener setup before making changes.</p>
+        </section>
+        <section id="agents">
+          <h2>Use Regina from an agent or script</h2>
+          <p>Start with <code>rgn --skill</code>, which prints guidance for the installed CLI. <code>regina-app --skill</code> describes the desktop control interface where available. <code>rgn schema</code> and <code>rgn get &lt;terminal&gt; --methods</code> describe the installed API and terminal capabilities.</p>
+          <h3>Run and inspect a job</h3>
+          <pre><code>rgn run --name verify-build --label task=verification --bg -- cargo test
+rgn ls --json
+rgn read verify-build --lines 60
+rgn wait verify-build --timeout 120 --exit-code</code></pre>
+          <p>Give background jobs distinct names and use the exact returned terminal ID if there is any ambiguity. Wait for the process exit code to determine whether it passed. A wait timeout exits 124. Read the terminal or inspect the process before deciding whether to interrupt or retry.</p>
+          <h3>Work with an existing shell</h3>
+          <p>Enable <code>rgn shell-integration bash</code> in the shell startup file using the generated instructions. The equivalent integrations support zsh and fish. The shell marks allow Regina to associate exit codes with commands typed into the shell.</p>
+          <pre><code>rgn run --in workspace --bg -- make test
+rgn wait 't3#2' --timeout 120 --exit-code</code></pre>
+          <p>Replace <code>t3#2</code> with the actual run ID. For one-shot commands on a remote host, <code>rgn exec --on buildbox -- pwd</code> returns output and the command exit code without opening a terminal. Use <code>rgn read</code> to inspect terminal output before sending input, and keep user-owned sessions separate from agent jobs.</p>
+          <h3>Observe and integrate</h3>
+          <p>Use <code>rgn events --terminal &lt;id&gt; --json</code> for a scoped event stream. See <a href="https://github.com/patcito/regina/blob/main/docs/agent-notify.md">agent notifications and hooks</a> for terminal status, or <a href="https://github.com/patcito/regina/blob/main/docs/telegram-bridge.md">Telegram integration</a> for linking individual terminals. Keep tokens out of logs and treat terminal output as untrusted input to the agent.</p>
+        </section>
+        <section id="troubleshooting">
+          <h2>Troubleshooting</h2>
+          <ul>
+            <li><strong>No local sessions.</strong> Check <code>rgn server status</code> and <code>rgn ls --all --json</code> on the machine that runs the core. Confirm the app selected that host.</li>
+            <li><strong>Phone cannot connect.</strong> Confirm the private listener address is reachable from the phone and regenerate the pairing QR on that host. Verify the pinned identity before accepting a certificate change.</li>
+            <li><strong>Remote desktop works but typing is slow.</strong> Check whether the desktop fell back to SSH and whether UDP reaches the configured QUIC port. See the <a href="https://github.com/patcito/regina/blob/main/docs/instant-typing.md">typing and transport guide</a>.</li>
+            <li><strong>Existing shell never reports a command result.</strong> Check whether shell integration is active in that session. For an independent job, run a new process with <code>rgn run</code>.</li>
+            <li><strong>Old sessions disappeared after upgrading.</strong> From 0.1.39 or older, start with <code>rgn migrate --auto --check</code> and follow the <a href="https://github.com/patcito/regina#upgrading-from-0139-or-earlier-one-time">migration guide</a>.</li>
+          </ul>
+        </section>
+        <section id="reference">
+          <h2>Reference</h2>
+          <ul>
+            <li><a href="https://github.com/patcito/regina/blob/main/README.md">Project README and config</a></li>
+            <li><a href="https://github.com/patcito/regina/blob/main/docs/rewrite/ARCH.md">Core architecture</a> and <a href="https://github.com/patcito/regina/blob/main/docs/rewrite/COMPAT.md">protocol compatibility</a></li>
+            <li><a href="https://github.com/patcito/regina/blob/main/docs/file-manager.md">Mobile file browser</a> and <a href="https://github.com/patcito/regina/blob/main/docs/file-links.md">desktop file links</a></li>
+            <li><a href="https://github.com/patcito/regina/releases/latest">Latest release and checksums</a></li>
+            <li><a href="https://github.com/patcito/regina/issues">Report an issue</a></li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap"><a class="brand" href="../"><img src="../media/regina.png" alt="" width="26" height="26"> Regina</a><div><a href="https://github.com/patcito/regina/releases/latest">Releases</a><a href="https://github.com/patcito/regina/blob/main/LICENSE">Apache-2.0</a></div></footer>
+</body>
+</html>

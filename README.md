@@ -4,6 +4,8 @@
 
 # Regina
 
+[Website and documentation](https://patcito.github.io/regina/)
+
 **Open-source** — a native GPU-accelerated terminal workspace manager with **QUIC/UDP transport** and **local echo prediction** built for high-latency remote servers (such as Tailscale / Headscale links across continents).
 
 ## What Regina Adds
