@@ -29,11 +29,31 @@
       <article><h2>Give agents a terminal</h2><p>Start named jobs with <code>rgn</code>, read their screens and wait for an exit code. Agent activity can appear next to your sessions.</p></article>
     </section>
     <section id="demo" class="demo wrap" aria-labelledby="demo-title">
-      <div class="section-title"><h2 id="demo-title">From desk to pocket.</h2><p>Two short walkthroughs from Regina’s Demo Mode.</p></div>
+      <div class="section-title"><h2 id="demo-title">From desk to pocket.</h2><p>See how Regina organizes active work on desktop and on your phone.</p></div>
+      <article id="sidebar-demo" class="demo-card sidebar-demo">
+        <h3>Watch an agent move through the sidebar</h3>
+        <p>Follow one session from Working to Blocked, back to Working, and into Done.</p>
+        <video controls playsinline preload="none" poster="media/sidebar-status.webp" aria-label="Agent status changes in the Regina sidebar">
+          <source src="media/sidebar-status.mp4" type="video/mp4">
+          <track kind="captions" label="English" srclang="en" src="media/sidebar-status.vtt" default>
+          <a href="media/sidebar-status.mp4">Download the sidebar demo</a>.
+        </video>
+      </article>
       <div class="demos">
         <article class="demo-card"><video controls playsinline preload="none" poster="media/sidebar-wide.webp" aria-label="Desktop walkthrough"><source src="media/desktop.mp4" type="video/mp4"><track kind="captions" label="English" srclang="en" src="media/desktop.vtt" default><a href="media/desktop.mp4">Download the desktop walkthrough</a>.</video><h3>Desktop workspaces</h3><p>Open panes, check agent status, find a command, and search scrollback.</p></article>
         <article class="demo-card phone"><video controls playsinline preload="none" poster="media/terminal.webp" aria-label="Mobile walkthrough"><source src="media/mobile.mp4" type="video/mp4"><track kind="captions" label="English" srclang="en" src="media/mobile.vtt" default><a href="media/mobile.mp4">Download the mobile walkthrough</a>.</video><h3>Mobile sessions</h3><p>Browse terminals, switch sessions, and attach from your phone.</p></article>
       </div>
+    </section>
+    <section id="integrations" class="integration wrap" aria-labelledby="integrations-title">
+      <div class="section-title">
+        <h2 id="integrations-title">Your terminal can reach you.</h2>
+        <p>Regina Core runs on your machine, sees what your terminal programs report, and can send the events you care about to the tools you already use.</p>
+      </div>
+      <div class="integration-details">
+        <article><h3>Get the useful updates in Telegram</h3><p>Link a tab to a chat and keep the updates you want, such as a request for approval, an error, or a finished turn. Optional screen text and redaction rules are controlled by your core. You can also let approved senders reply to the session.</p></article>
+        <article><h3>Connect your own tools</h3><p>Regina recognizes notification signals that programs use with terminals like Ghostty. Subscribe to structured events and filter by terminal or label, then route them to a webhook, your team chat, or a dashboard. The core and apps are open source, so you can inspect the filters, run the integration yourself, or change how it works.</p></article>
+      </div>
+      <a class="text-link" href="docs/#integrations">Set up Telegram or build an integration →</a>
     </section>
     <section class="cli wrap" aria-labelledby="cli-title">
       <div><h2 id="cli-title">Script your workspace.</h2><p>Give an agent the installed command reference or let it use the JSON CLI.</p><a class="text-link" href="docs/#agents">Read the agent guide →</a></div>

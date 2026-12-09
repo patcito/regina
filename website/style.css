@@ -76,3 +76,13 @@ footer { border-top: 1px solid var(--line); }
   footer { align-items: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) { :root { scroll-behavior: auto; } }
+.sidebar-demo { margin-top: 1.75rem; }
+.sidebar-demo video { aspect-ratio: 960 / 608; margin: .9rem 0 0; }
+.integration { border-top: 1px solid var(--line); padding-block: 3.5rem; }
+.integration .section-title p { margin-top: .8rem; max-width: 62ch; color: var(--muted); }
+.integration-details { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.5rem; margin-block: 1.5rem .3rem; }
+.integration-details article { border-top: 1px solid var(--line); padding-top: .85rem; }
+.integration-details p { margin-top: .35rem; color: var(--muted); }
+@media (max-width: 730px) {
+  .integration-details { grid-template-columns: 1fr; }
+}

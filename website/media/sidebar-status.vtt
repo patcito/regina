@@ -1,0 +1,13 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:03.000
+checkout-tests starts in Working.
+
+00:00:03.000 --> 00:00:06.500
+It moves to Blocked and asks for permission to run the browser smoke test.
+
+00:00:06.500 --> 00:00:09.500
+After approval it returns to Working.
+
+00:00:09.500 --> 00:00:13.000
+The tests pass and checkout-tests moves to Done.
