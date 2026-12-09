@@ -63,7 +63,7 @@ check_versions() {
 check_versions
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE" 2>/dev/null || true' EXIT
 
 # Tools default TMPDIR to /var/tmp, which does not exist inside safewrap.
 # Fall back to our own stage dir.
@@ -203,10 +203,13 @@ elif ! docker info >/dev/null 2>&1; then
   exit 1
 else
   docker run --rm \
+    -e "HOST_UID=$(id -u)" \
+    -e "HOST_GID=$(id -g)" \
     -v "${STAGE}:/work/stage" \
     -v "${OUT_DIR}:/work/out" \
     archlinux:latest \
     bash -euo pipefail -c '
+      trap "chown -R \"\${HOST_UID}:\${HOST_GID}\" /work/stage /work/out" EXIT
       pacman -Syu --noconfirm base-devel zstd
       useradd -m builder
       chown -R builder:builder /work/stage /work/out
