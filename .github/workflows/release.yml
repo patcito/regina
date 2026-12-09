@@ -1,32 +1,38 @@
-# Publishing-only release workflow for patcito/regina.
+# Release workflow for patcito/regina.
 #
-# All builds (core static musl tarball, the Windows core zip and setup exe
-# cross-built by scripts/windows/build.sh, Linux desktop app tarball, and Arch
-# .pkg.tar.zst packages) happen on vm-ft via `scripts/build-release-local.sh`,
-# which uploads the built assets to the GitHub Release for `<tag>`.
+# By default (`build_linux: true`), the `build-linux` job runs on standard
+# `ubuntu-latest` to build and upload all Linux/Arch/Windows-core release assets:
+#   - static Linux musl `regina-core-linux-x86_64.tar.gz`
+#   - cross-built Windows core (`regina-core-windows-x86_64.zip` and `-setup.exe`)
+#   - Linux desktop app tarball (`regina-exact-linux-x86_64.tar.gz`)
+#   - Arch `.pkg.tar.zst` packages (`regina-core`, `regina-app`) via `archlinux:latest`
+#   - `install.sh`, `install.ps1`, and `regina-core.json`
 #
-# This workflow takes those uploaded release assets for `<tag>`, verifies them,
-# checks that install.sh / install.ps1 / regina-core.json describe the core
-# archives, computes & uploads SHA256SUMS.txt + release notes (with asset and
-# unpacked binary SHA-256 checksums), and optionally publishes all four AUR packages
-# (regina-core, regina-app, regina-core-bin, regina-app-bin).
+# Then `publish-release` verifies every release asset for `<tag>`, computes and
+# uploads `SHA256SUMS.txt` + release notes (with asset and unpacked binary
+# SHA-256 checksums), publishes the release, optionally publishes all four AUR
+# packages (`regina-core`, `regina-app`, `regina-core-bin`, `regina-app-bin`),
+# and optionally dispatches `desktop-builds.yml` for Windows/macOS desktop apps
+# and the macOS core.
 #
-# The Windows and macOS desktop apps and the macOS core cannot be built on vm-ft:
-# desktop-builds.yml builds them on GitHub's Windows and macOS runners. This
-# workflow starts it once the release is published (input `desktop`); it attaches
-# what it built, rewrites install.sh / install.ps1 / regina-core.json to cover
-# it and runs this workflow again (desktop: false) so SHA256SUMS.txt and the notes
-# include those assets. They are optional here: a release without them is
-# published as before, and when present they are checked like the rest.
+# When `desktop-builds.yml` finishes, it attaches its assets, refreshes
+# `install.sh` / `install.ps1` / `regina-core.json`, and dispatches this
+# workflow with `build_linux: false`, `desktop: false`, `publish_aur: false`
+# to refresh `SHA256SUMS.txt` and release notes.
 name: release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag whose vm-ft-built assets are uploaded (e.g. v0.1.23)'
+        description: 'Release tag to build and/or publish (e.g. v0.1.53)'
         required: true
         type: string
+      build_linux:
+        description: 'Build and upload Linux core, Windows core, Linux desktop app, and Arch packages on ubuntu-latest'
+        required: false
+        default: true
+        type: boolean
       publish_aur:
         description: 'Also publish regina-core, regina-app, regina-core-bin, regina-app-bin to AUR'
         required: false
@@ -46,8 +52,140 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-linux:
+    name: build Linux, Windows core & Arch packages
+    if: inputs.build_linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      BUN_VERSION: 1.4.4
+      ZIG_VERSION: 0.16.0
+      REGINA_NO_SAFEWRAP: '1'
+      REGINA_MIN_FREE_GB: '8'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
+            || { echo "Invalid release tag: $TAG" >&2; exit 1; }
+
+      - name: Free disk space on runner
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout tag if it already exists
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git checkout --detach "refs/tags/${TAG}"
+          fi
+          echo "Building from commit $(git rev-parse HEAD)"
+
+      - name: Initialize Ghostty submodule
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig1-dev libdbus-1-dev libasound2-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libssl-dev zip unzip file
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+          workspaces: |
+            server
+            mobile/crates/regina-app
+
+      - name: Build libghostty-vt for Linux host
+        run: |
+          set -euo pipefail
+          ZIG="$(command -v zig)" scripts/build-mobile-libs.sh --target host
+
+      - name: Restore Exact Linux build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-linux-
+
+      - name: Fetch Exact SDK and install its Rust toolchain
+        run: |
+          set -euo pipefail
+          scripts/mobile/fetch-exact --no-install
+          TOOLCHAIN="$(grep -m1 '^channel' mobile/regina/.vendor/exact/rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
+          scripts/mobile/fetch-exact
+          (cd mobile/regina && bun --no-env-file install --frozen-lockfile)
+
+      - name: Build Linux desktop app tarball
+        id: linux_app
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/${TAG}" dist/linux-app
+          scripts/mobile/package-linux --out dist/linux-app
+          tarball="$(ls -1 dist/linux-app/regina-exact-linux-*.tar.gz | head -n 1)"
+          test -s "$tarball" || { echo "No regina-exact-linux-*.tar.gz produced" >&2; exit 1; }
+          cp "$tarball" "dist/${TAG}/regina-exact-linux-x86_64.tar.gz"
+
+      - name: Save Exact Linux build cache
+        uses: actions/cache/save@v4
+        if: always() && steps.linux_app.outcome != 'skipped'
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+
+      - name: Build core, Windows core, Arch packages and upload release assets
+        run: |
+          set -euo pipefail
+          ZIG="$(command -v zig)" scripts/build-release-local.sh "$TAG" --upload
+
   publish-release:
     name: publish checksums & release notes
+    needs: [build-linux]
+    if: always() && !cancelled() && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -61,9 +199,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Download vm-ft-built release assets
+      - name: Download built release assets
         run: |
           set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
+            || { echo "Invalid release tag: $TAG" >&2; exit 1; }
           VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
           mkdir -p release-assets inspect
 

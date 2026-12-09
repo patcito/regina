@@ -379,5 +379,5 @@ jobs:
           done
           scripts/release-installers.sh "$TAG" assets
           gh release upload "$TAG" "${new[@]}" assets/install.sh assets/install.ps1 assets/regina-core.json --clobber
-      - name: Checksums and notes (release.yml, without AUR or another desktop run)
-        run: gh workflow run release.yml --ref main -f tag="$TAG" -f publish_aur=false -f desktop=false
+      - name: Checksums and notes (release.yml, without Linux rebuild, AUR or another desktop run)
+        run: gh workflow run release.yml --ref main -f tag="$TAG" -f build_linux=false -f publish_aur=false -f desktop=false
