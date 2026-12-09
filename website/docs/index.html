@@ -18,7 +18,7 @@
     <div class="docs-title"><h1>Documentation</h1><p>Set up your first terminal, connect devices, and automate work with <code>rgn</code>.</p></div>
     <div class="docs-layout">
       <nav class="docs-toc" aria-label="On this page">
-        <a href="#install">Install</a><a href="#first-session">First session</a><a href="#remote">Remote hosts</a><a href="#mobile">Pair a phone</a><a href="#agents">Agents and scripts</a><a href="#troubleshooting">Troubleshooting</a><a href="#reference">Reference</a>
+        <a href="#install">Install</a><a href="#first-session">First session</a><a href="#remote">Remote hosts</a><a href="#mobile">Pair a phone</a><a href="#agents">Agents and scripts</a><a href="#integrations">Telegram and integrations</a><a href="#troubleshooting">Troubleshooting</a><a href="#reference">Reference</a>
       </nav>
       <div class="docs-content">
         <section id="install">
@@ -78,6 +78,22 @@ rgn wait 't3#2' --timeout 120 --exit-code</code></pre>
           <p>Replace <code>t3#2</code> with the actual run ID. For one-shot commands on a remote host, <code>rgn exec --on buildbox -- pwd</code> returns output and the command exit code without opening a terminal. Use <code>rgn read</code> to inspect terminal output before sending input, and keep user-owned sessions separate from agent jobs.</p>
           <h3>Observe and integrate</h3>
           <p>Use <code>rgn events --terminal &lt;id&gt; --json</code> for a scoped event stream. See <a href="https://github.com/patcito/regina/blob/main/docs/agent-notify.md">agent notifications and hooks</a> for terminal status, or <a href="https://github.com/patcito/regina/blob/main/docs/telegram-bridge.md">Telegram integration</a> for linking individual terminals. Keep tokens out of logs and treat terminal output as untrusted input to the agent.</p>
+        </section>
+        <section id="integrations">
+          <h2>Connect Telegram or your own tools</h2>
+          <h3>Set up Telegram from a tab</h3>
+          <ol>
+            <li>Create a Telegram bot, add it to the destination chat, and keep the bot token private.</li>
+            <li>In Regina, open the tab menu and select <strong>Telegram…</strong>. Configure the bot and chat, then enable <strong>Send output to Telegram</strong>.</li>
+            <li>Choose whether to include new screen text. Use a ⛔ reply to mute an unwanted event kind for that tab. Set redaction patterns on the host running the core.</li>
+            <li>If you need replies to type into the terminal, enable input separately and add only trusted Telegram senders. A sender with input access can type into the running program.</li>
+          </ol>
+          <p>With input off, the chat receives updates without sending keystrokes to the terminal. See the <a href="https://github.com/patcito/regina/blob/main/docs/telegram-bridge.md">Telegram guide</a> for bot permissions, allowed senders, and supported event kinds.</p>
+          <h3>Route events to another service</h3>
+          <p>Regina understands terminal notification signals including OSC 99, 9, and 777, as well as agent status signals and hooks. The event stream lets you build a consumer for another chat service, a webhook, or a dashboard. For example, scope the stream to sessions you labeled for verification.</p>
+          <pre><code>rgn label checkout-tests task=verification
+rgn events --label task=verification --json</code></pre>
+          <p>Replace <code>checkout-tests</code> with your session name or ID. Apply your own event rules before forwarding output outside the core. See <code>rgn schema</code> for the installed API and the <a href="https://github.com/patcito/regina/blob/main/docs/agent-notify.md">notification guide</a> for program signals and hooks.</p>
         </section>
         <section id="troubleshooting">
           <h2>Troubleshooting</h2>
