@@ -808,6 +808,13 @@ pub fn connection(key: &str) -> Option<u64> {
     }
 }
 
+/// Whether `key`'s session received `StreamEvent::Closed` and is no longer
+/// accepting input (e.g. a daemon/session restart where the resumed attach
+/// failed while the session was coming back up).
+pub fn is_ended(key: &str) -> bool {
+    registry().sessions.get(key).is_some_and(|e| e.session.ended().is_some())
+}
+
 /// The text rows of `key`'s screen down to its last written one, for the
 /// switcher's thumbnail: only a session attached to a connection, never a
 /// preview made up for a key nothing attached. A paired host's screen is the
@@ -1743,6 +1750,13 @@ mod tests {
         assert_eq!(f.row_text(0), "remote$");
         ingest(key, StreamEvent::Closed("exited".into()));
         assert_eq!(frame(key).unwrap().ended, "exited");
+        assert!(is_ended(key), "Closed session reports is_ended");
+        // Re-attaching on the same connection ID (e.g. after a session/daemon restart) clears ended
+        // and restores typing immediately.
+        attach_on(key, 20, 5, Box::new(regina_terminal::RecordingLink::new(true)), 1).unwrap();
+        assert!(!is_ended(key), "re-attached session is live again");
+        assert_eq!(frame(key).unwrap().ended, "");
+        assert!(send(key, "a").is_ok());
         detach(key);
     }
 }

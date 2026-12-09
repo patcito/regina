@@ -803,6 +803,7 @@ fn term_value(core: &AppCore, key: &str, theme: &themes::TerminalTheme) -> Term 
         tile: v.app.tile().into(),
         chip: chip(v.status),
         connected: v.connected,
+        reconnecting: v.reconnecting,
         offline: v.offline,
         echo: v.echo_channel,
         background: theme.bg.clone(),
@@ -965,6 +966,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
                 tile: AppKind::Shell.tile().into(),
                 chip: String::new(),
                 connected: true,
+                reconnecting: false,
                 offline: String::new(),
                 echo: false,
                 background: theme.bg.clone(),
@@ -1144,6 +1146,7 @@ fn placeholder(source: &str) -> Option<Value> {
             tile: AppKind::Generic.tile().into(),
             chip: String::new(),
             connected: false,
+            reconnecting: false,
             offline: String::new(),
             echo: false,
             background: themes::by_id(themes::DEFAULT).bg,
@@ -1749,6 +1752,11 @@ impl Regina {
                 core.refresh();
                 ok("")
             }
+            "wakeHosts" => {
+                core.set_demo(flag(args, 0));
+                core.wake_reconnecting();
+                ok("")
+            }
             "renameSession" => {
                 core.set_demo(flag(args, 2));
                 match core.rename_terminal(&text(args, 0), &text(args, 1)) {
@@ -2317,18 +2325,19 @@ impl Regina {
             let Some(conn) = self.wire.connection(&tk.host) else { return };
             match terminal::connection(key) {
                 // Attached on the connection the host runs on now: its stream
-                // (and the client's own resume after a loss) carries it. One
-                // attached before it was opened is opened now: what opening a
-                // terminal asks of the backend (its space's git) happens once.
-                Some(on) if on == conn => {
+                // (and the client's own resume after a loss) carries it — unless
+                // the session ended (e.g. a daemon/session restart closed the
+                // old stream while the terminal is live again), in which case
+                // we must re-attach on a fresh link so typing resumes.
+                Some(on) if on == conn && !terminal::is_ended(key) => {
                     if let Some((cols, rows)) = terminal::take_warm(key) {
                         _ = self.core.attach(key, cols, rows);
                     }
                     return;
                 }
                 // Attached on a connection that was hung up (the person's
-                // Disconnect then Connect, Demo Mode on and off): the link
-                // would write to nothing for good. Attach again, on this one.
+                // Disconnect then Connect, Demo Mode on and off), or a stream
+                // that ended before the session came back: re-attach cleanly.
                 Some(_) => {}
                 None if !terminal::is_local(key) => return,
                 None => {}
@@ -2391,9 +2400,10 @@ impl Regina {
             }
             let Some(tk) = regina_app::TerminalKey::decode(key) else { continue };
             let Some(conn) = self.wire.connection(&tk.host) else { continue };
-            // Not attached yet, or attached on a connection that was hung up since (a reconnect): its
-            // stream is gone, so it would show a dead screen until opened.
-            let stale = terminal::connection(key).is_some_and(|c| c != conn);
+            // Not attached yet, attached on a connection that was hung up since
+            // (a reconnect), or its stream ended before the session came back:
+            // re-attach so it never stays stuck on a dead screen.
+            let stale = terminal::connection(key).is_some_and(|c| c != conn) || terminal::is_ended(key);
             if !terminal::is_local(key) && !stale {
                 continue;
             }

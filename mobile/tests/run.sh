@@ -67,7 +67,7 @@ if group terminal; then
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --lib
   expect "regina-terminal: input encoding tables through libghostty's encoders" 0 "test result: ok. 17 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test input
-  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 57 passed" -- \
+  expect "regina-terminal: recorded bash sessions, prediction safety, frames, selection by row id" 0 "test result: ok. 58 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test session
   expect "regina-terminal: find over the screen and scrollback, secondary-click links, selection by command" 0 "test result: ok. 8 passed" -- \
     wrap cargo test --manifest-path crates/regina-terminal/Cargo.toml --test find
@@ -367,7 +367,7 @@ fi
 if group app; then
   expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store, file links, the file browser" 0 "test result: ok. 385 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
-  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 22 passed" -- \
+  expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 23 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios
   expect "regina-app: the previous desktop app's machines and settings, from a real fixture on disk" 0 "test result: ok. 14 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test legacy_import
