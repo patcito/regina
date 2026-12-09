@@ -106,8 +106,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            llvm pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev \
-            libfontconfig1-dev libdbus-1-dev libasound2-dev libxcb1-dev \
+            llvm clang lld pkg-config libudev-dev libinput-dev libdrm-dev libgbm-dev \
+            libwayland-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev libdbus-1-dev libasound2-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libssl-dev zip unzip file
@@ -162,7 +163,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "dist/${TAG}" dist/linux-app
-          scripts/mobile/package-linux --out dist/linux-app
+          if ! scripts/mobile/package-linux --out dist/linux-app; then
+            for log in dist/linux-app/*.exact.log dist/linux-app/*.cli.log; do
+              if [ -f "$log" ]; then
+                echo "=== tail -n 200 ${log} ===" >&2
+                tail -n 200 "$log" >&2
+              fi
+            done
+            exit 1
+          fi
           tarball="$(ls -1 dist/linux-app/regina-exact-linux-*.tar.gz | head -n 1)"
           test -s "$tarball" || { echo "No regina-exact-linux-*.tar.gz produced" >&2; exit 1; }
           cp "$tarball" "dist/${TAG}/regina-exact-linux-x86_64.tar.gz"
