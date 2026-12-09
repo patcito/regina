@@ -298,6 +298,9 @@ pub struct TerminalView {
     pub app: AppKind,
     pub status: Status,
     pub connected: bool,
+    /// True while the host is actively connecting or auto-reconnecting (QUIC backoff):
+    /// the UI shows a subtle non-blocking progress indicator instead of a Retry screen.
+    pub reconnecting: bool,
     /// Why the host is not connected (`""` while it is): what the terminal
     /// screen shows with a Retry button instead of loading forever.
     pub offline: String,
@@ -1409,6 +1412,25 @@ impl AppCore {
         for c in self.all_configs() {
             if !self.backend().state(&c.id).is_connected() && !self.held.contains(&c.id) {
                 self.connect(&c.id);
+            }
+        }
+    }
+
+    /// Wakes any host currently waiting in backoff/reconnecting (e.g. when the
+    /// app returns to the foreground) so it dials immediately instead of
+    /// waiting out its backoff timer. Leaves manually disconnected (`held`),
+    /// `dropped`, `Failed`, and already-connected hosts untouched.
+    pub fn wake_reconnecting(&mut self) {
+        if !self.auto_reconnect {
+            return;
+        }
+        let now = self.now;
+        for c in self.all_configs() {
+            if !self.held.contains(&c.id)
+                && !self.dropped.contains(&c.id)
+                && matches!(self.backend().state(&c.id), ConnectionState::Reconnecting { .. })
+            {
+                self.backend_mut().connect(&c, now);
             }
         }
     }
@@ -2554,6 +2576,7 @@ impl AppCore {
             app: AppKind::Generic,
             status: Status::Idle,
             connected: false,
+            reconnecting: false,
             offline: String::new(),
             screen: Screen::default(),
             echo_channel: false,
@@ -2569,6 +2592,7 @@ impl AppCore {
         let Some(key) = TerminalKey::decode(key_text) else { return missing(key_text) };
         let state = self.backend().state(&key.host);
         let connected = state.is_connected();
+        let reconnecting = matches!(state, ConnectionState::Connecting | ConnectionState::Reconnecting { .. });
         let offline = self.offline_of(&key.host);
         // While the host is away there is no attach to wait for: the screen
         // says why and offers Retry, rather than "Attaching…" for ever.
@@ -2585,6 +2609,7 @@ impl AppCore {
                 app: row.app,
                 status: row.status,
                 connected,
+                reconnecting,
                 offline,
                 screen: self.backend().screen(&key).unwrap_or_default(),
                 echo_channel: *self.attached.get(key_text).unwrap_or(&false),
@@ -2615,6 +2640,7 @@ impl AppCore {
                             app: row.app,
                             status: row.status,
                             connected,
+                            reconnecting,
                             offline,
                             screen: self.backend().screen(&key).unwrap_or_default(),
                             echo_channel: *self.attached.get(key_text).unwrap_or(&false),
@@ -2631,6 +2657,7 @@ impl AppCore {
                 }
                 let mut v = missing(key_text);
                 v.connected = connected;
+                v.reconnecting = reconnecting;
                 v.offline = offline;
                 v.host_name = self.config(&key.host).map(|h| h.name).unwrap_or_default();
                 v.pending = pending;

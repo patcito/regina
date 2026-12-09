@@ -659,3 +659,36 @@ fn a_download_is_kept_in_memory_for_the_share_sheet() {
     let done = app.take_transfers();
     assert!(done[0].file.is_none() && done[0].notice.contains("missing.txt"));
 }
+
+#[test]
+fn reconnecting_terminal_sets_reconnecting_and_wake_skips_held_hosts() {
+    let mut app = demo();
+    let staging_key = app
+        .home(&HomeQuery::default())
+        .hosts
+        .into_iter()
+        .find(|h| h.id == "demostaging")
+        .unwrap()
+        .workspaces[0]
+        .rows[0]
+        .key
+        .clone();
+    // Manually disconnect demoair (held).
+    app.disconnect("demoair");
+    // The flaky sample host drops 45 s after connecting (T0 + 1 s) and comes back 3 s later.
+    app.tick(T0 + 48_000.0);
+    // Flaky demostaging is actively auto-reconnecting: terminal view reports reconnecting=true (non-blocking).
+    let t = app.terminal(&staging_key);
+    assert!(!t.connected);
+    assert!(t.reconnecting, "reconnecting host must report reconnecting=true on TerminalView");
+    // Foreground wake re-dials reconnecting hosts without touching manually disconnected (held) hosts.
+    app.wake_reconnecting();
+    app.tick(T0 + 49_000.0);
+    let hosts = app.home(&HomeQuery::default()).hosts;
+    assert_eq!(hosts.iter().find(|h| h.id == "demoair").unwrap().state_kind, "offline", "held host stays offline");
+    // Once demostaging reconnects, reconnecting clears and connected is true.
+    app.tick(T0 + 52_000.0);
+    let t = app.terminal(&staging_key);
+    assert!(t.connected);
+    assert!(!t.reconnecting);
+}

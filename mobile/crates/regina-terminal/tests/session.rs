@@ -1584,3 +1584,16 @@ fn an_erased_screen_ends_a_selection_on_it_and_keeps_one_in_the_scrollback() {
     data(&mut s, b"\x1b[H\x1b[2Jfresh\r\n", t0);
     assert_eq!(s.selection_text().as_deref(), Some("row-0"));
 }
+
+#[test]
+fn resumed_stream_clears_ended_and_accepts_input() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    s.ingest(StreamEvent::Closed("gone".into()), now);
+    assert_eq!(s.ended(), Some("gone"));
+    s.ingest(StreamEvent::Resumed, now);
+    assert_eq!(s.ended(), None, "Resumed must clear ended so typing works again");
+    s.link_mut().take();
+    s.key("KeyA", "a", 0, KeyAction::Down, now);
+    assert!(s.link().sent.iter().any(|x| matches!(x, Sent::Input(_, b) if b == b"a")), "input sent after resume");
+}

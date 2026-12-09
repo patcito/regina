@@ -788,6 +788,7 @@ impl<L: Link> TerminalSession<L> {
                 self.history_job = None;
                 self.end_hold();
                 self.attached = true;
+                self.ended = None;
                 self.history = None;
                 self.selection = None;
                 // A new attachment: the core says again (RESIZE first) if it sizes the screen.

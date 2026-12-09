@@ -308,7 +308,9 @@ shape Term
   tile: string
   chip: string
   connected: bool
-  // Why the host is not connected ("" while it is): shown with a Retry button.
+  // True while the host is actively connecting or auto-reconnecting (QUIC backoff).
+  reconnecting: bool
+  // Why the host is not connected ("" while it is): shown with a Retry button when halted.
   offline: string
   echo: bool
   // A request to the core in flight ("Attaching…") or the last one that failed.
@@ -1252,6 +1254,7 @@ component Regina
   mutation hostRemoved as shape Reply refreshes home, hostList then afterHostRemove
   mutation connected as shape Reply parallel refreshes home, hostList, term
   mutation refreshed as shape Reply refreshes home, hostList
+  mutation woke as shape Reply parallel refreshes home, hostList, term
   mutation sessionEdited as shape Reply queue refreshes home, term, sw then afterSessionEdit
   mutation created as shape Reply refreshes home then afterCreate
   mutation workspaceEdited as shape Reply queue refreshes home, term then afterWorkspace
@@ -1588,12 +1591,18 @@ component Regina
       clearAppBadge()
     badged = home.attention
 
+  // When the app returns to the foreground (or window regains focus), wake any host
+  // currently waiting in QUIC reconnect backoff so it dials immediately.
+  task wakeOnFocus when page.hasFocus and reconnect key="focus"
+    after(0, wakeHostsNow)
+  action wakeHostsNow
+    send woke = wakeHosts(demoMode)
   // A desktop window has a hardware keyboard: a terminal that opens takes the keys at once, without
   // a click (the route's own focus lands on its heading, so this waits for it).
   // It is also given back when the terminal's connection comes up (the field is disabled until then, so the
   // focus the first try asked for could not land), when the route returns to the terminal, and after a click
   // on a sidebar row or a tab (the click leaves the focus on the row: typing went nowhere).
-  task focusTerm when desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" and focusId != "switcher-input" key=`${termKey}|${top(nav).id}|${focusTick}`
+  task focusTerm when desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" and focusId != "switcher-input" key=`${termKey}|${top(nav).id}|${term.connected}|${focusTick}`
     after(120, focusTermInput)
   action focusTermInput
     focus("term-input")
@@ -4189,7 +4198,11 @@ component Regina
                   image "symbol:icon.key-down" color=ui.fg
                 button press=closeFind aria-label="Close Find" appearance="none" width=28 height=28 border-radius=14 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId="find-close"
                   image "symbol:close" color=ui.muted
-            if not term.exists and term.offline != ""
+            if not term.exists and term.reconnecting
+              column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-reconnecting-empty"
+                progress aria-label="Reconnecting"
+                text (term.offline != "" ? term.offline : "Reconnecting…") role="status" font="-exact-footnote" color=ui.muted testId="terminal-reconnecting-text"
+            else if not term.exists and term.offline != ""
               column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty"
                 image "symbol:icon.offline" font-size=36 color=ui.muted
                 text "Not Connected" role="heading" font="-exact-headline" color=ui.fg
@@ -4279,9 +4292,13 @@ component Regina
                         text "Find" font="-exact-footnote" font-weight=600 color=ui.fg
                       button press=selClose retainFocus=true aria-label="Clear Selection" appearance="none" width=28 height=28 border-radius=14 display="flex" align-items="center" justify-content="center" testId="sel-close"
                         image "symbol:close" color=ui.muted
-              // Never "loading for ever": a host that is away says why, with a
-              // Retry that dials it again, over the last screen it showed.
-              if term.offline != ""
+              // Subtle non-blocking progress indicator while QUIC is actively auto-reconnecting;
+              // only show a Retry button when genuinely halted (Failed or manually Disconnected).
+              if term.reconnecting
+                row role="status" gap=8 align-items="center" padding="4px 12px" testId="terminal-reconnecting"
+                  progress aria-label="Reconnecting"
+                  text (term.offline != "" ? term.offline : "Reconnecting…") flex=1 min-width=0 font="-exact-footnote" color=ui.muted testId="terminal-reconnecting-text"
+              else if term.offline != ""
                 row role="status" gap=8 align-items="center" padding="4px 12px" testId="terminal-offline"
                   text term.offline flex=1 min-width=0 font="-exact-footnote" color=ui.muted testId="terminal-offline-text"
                   button press=retryTerminal(term.host) buttonStyle="bordered" testId="terminal-retry-screen"
