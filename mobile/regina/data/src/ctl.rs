@@ -11,9 +11,9 @@
 //!   answered by `controlAck`.
 //! - `ls` and `status` are published from here at every poll.
 
-use regina_app::core::AppCore;
 use regina_app::control::{self, Cmd, Hub};
-use regina_app::core::RunOnCreate;
+use regina_app::core::{AppCore, PairError, PairOutcome, RunOnCreate};
+use regina_app::pairing::{self, PairingInfo};
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 
@@ -137,8 +137,120 @@ fn direct(core: &mut AppCore, view: &View, name: &str, args: &Value) -> Option<V
             let key = core.terminal_key_for(&host, &id);
             done(core.close_terminal(&key).map_err(|e| e.to_string()), json!({ "ok": true, "terminal": key }))
         }
+        "hosts.list" => Some(hosts_list(core)),
+        "hosts.pair" => Some(hosts_pair(core, args)),
+        "hosts.remove" => Some(hosts_remove(core, args)),
         _ => None,
     }
+}
+
+/// Paired hosts only (never demo hosts, never bearer tokens).
+fn hosts_list(core: &AppCore) -> Value {
+    let rows = core.host_rows();
+    let hosts: Vec<Value> = core
+        .paired()
+        .iter()
+        .map(|h| {
+            let row = rows.iter().find(|r| r.id == h.id);
+            let state = row.map(|r| r.state_kind.as_str()).unwrap_or("offline");
+            let fingerprint = row.map(|r| r.fingerprint.clone()).unwrap_or_else(|| pairing::display_fingerprint(&h.cert_sha256));
+            json!({
+                "id": h.id,
+                "name": h.name,
+                "address": h.endpoint(),
+                "fingerprint": fingerprint,
+                "cert_sha256": h.cert_sha256,
+                "core_id": h.core_id,
+                "local": !h.local_socket.is_empty(),
+                "state": state,
+            })
+        })
+        .collect();
+    json!({ "hosts": hosts })
+}
+
+fn hosts_pair(core: &mut AppCore, args: &Value) -> Value {
+    let Some(info_val) = args.get("info") else {
+        return json!({ "error": "pair: missing info" });
+    };
+    let Ok(info) = serde_json::from_value::<PairingInfo>(info_val.clone()) else {
+        return json!({ "error": "pair: invalid pairing info" });
+    };
+    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    match core.pair(info, replace) {
+        Ok(outcome) => {
+            let (kind, id) = match outcome {
+                PairOutcome::Added(id) => {
+                    core.connect(&id);
+                    ("added", id)
+                }
+                PairOutcome::Updated(id) => {
+                    core.connect(&id);
+                    ("updated", id)
+                }
+                PairOutcome::Unchanged(id) => {
+                    core.connect_unless_live(&id);
+                    ("unchanged", id)
+                }
+            };
+            let paired = core.paired().iter().find(|h| h.id == id);
+            json!({
+                "ok": true,
+                "outcome": kind,
+                "id": id,
+                "name": paired.map(|h| h.name.as_str()).unwrap_or(""),
+                "address": paired.map(|h| h.endpoint()).unwrap_or_default(),
+                "fingerprint": paired.map(|h| pairing::display_fingerprint(&h.cert_sha256)).unwrap_or_default(),
+            })
+        }
+        Err(PairError::PinChanged { host, name }) => json!({
+            "error": format!("{name} ({host}) is already paired with another certificate; re-run with --replace to replace it"),
+            "code": "pin-changed",
+            "id": host,
+            "name": name,
+        }),
+        Err(PairError::Invalid(e)) => json!({ "error": e }),
+    }
+}
+
+fn hosts_remove(core: &mut AppCore, args: &Value) -> Value {
+    let target = args.get("target").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if target.is_empty() {
+        return json!({ "error": "hosts remove: specify a host name or id" });
+    }
+    let resolved = resolve_host(core, target);
+    let (id, name) = match resolved {
+        Ok(pair) => pair,
+        Err(e) => return json!({ "error": e }),
+    };
+    match core.remove_host(&id) {
+        Ok(()) => json!({ "ok": true, "id": id, "name": name }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
+fn resolve_host(core: &AppCore, target: &str) -> Result<(String, String), String> {
+    let paired = core.paired();
+    if let Some(h) = paired.iter().find(|h| h.id == target) {
+        return Ok((h.id.clone(), h.name.clone()));
+    }
+    let exact: Vec<_> = paired.iter().filter(|h| h.name == target).collect();
+    if exact.len() == 1 {
+        return Ok((exact[0].id.clone(), exact[0].name.clone()));
+    }
+    if exact.len() > 1 {
+        let ids: Vec<&str> = exact.iter().map(|h| h.id.as_str()).collect();
+        return Err(format!("multiple hosts are named {target:?} ({}); pass the host id instead", ids.join(", ")));
+    }
+    let ci: Vec<_> = paired.iter().filter(|h| h.name.eq_ignore_ascii_case(target)).collect();
+    if ci.len() == 1 {
+        return Ok((ci[0].id.clone(), ci[0].name.clone()));
+    }
+    if ci.len() > 1 {
+        let ids: Vec<&str> = ci.iter().map(|h| h.id.as_str()).collect();
+        return Err(format!("multiple hosts match {target:?} ({}); pass the host id instead", ids.join(", ")));
+    }
+    Err(format!("no paired host matches {target:?}; run `regina-app hosts list` to see them"))
 }
 
 fn active_space(core: &AppCore, view: &View) -> Option<String> {
@@ -251,5 +363,102 @@ mod tests {
         assert!(direct(&mut core, &view, "space.next", &Value::Null).is_none(), "the view's commands are not ours");
         let r = direct(&mut core, &view, "tab.close", &json!({"id": "nope"})).unwrap();
         assert!(r["error"].as_str().unwrap().contains("no tab"), "{r}");
+    }
+
+    #[test]
+    fn hosts_pair_list_and_remove_persist_and_never_leak_tokens() {
+        let mut core = AppCore::default();
+        let view = View { host: String::new(), route: String::new(), focus: String::new(), tab: String::new(), page: "home".into(), font_size: 13.0 };
+        let token = "secret-bearer-token-0123456789abcdef";
+        let fp1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let fp2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let info = PairingInfo {
+            address: "studio.example".into(),
+            port: 4433,
+            cert_sha256: fp1.into(),
+            token: token.into(),
+            name: "studio".into(),
+            tcp_address: String::new(),
+            quic: vec!["studio.example:4433".into()],
+            tcp: vec![],
+            core_id: "core-abc".into(),
+        };
+
+        // Initially empty.
+        let listed = direct(&mut core, &view, "hosts.list", &Value::Null).unwrap();
+        assert_eq!(listed["hosts"].as_array().unwrap().len(), 0);
+
+        // Pair adds the host, marks dirty for persistence, and never leaks the token.
+        let paired = direct(&mut core, &view, "hosts.pair", &json!({ "info": info, "replace": false })).unwrap();
+        assert_eq!(paired["ok"], true, "{paired}");
+        assert_eq!(paired["outcome"], "added");
+        assert_eq!(paired["name"], "studio");
+        assert_eq!(paired["address"], "studio.example:4433");
+        assert!(!paired.to_string().contains(token), "pair reply must never contain token");
+        assert!(core.hosts_dirty && core.secrets_dirty);
+        let id = paired["id"].as_str().unwrap().to_string();
+
+        // Listing shows id, name, address, fingerprint, and never the token.
+        let listed = direct(&mut core, &view, "hosts.list", &Value::Null).unwrap();
+        assert!(!listed.to_string().contains(token), "hosts.list reply must never contain token");
+        let hosts = listed["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["id"], id);
+        assert_eq!(hosts[0]["name"], "studio");
+        assert_eq!(hosts[0]["address"], "studio.example:4433");
+        assert_eq!(hosts[0]["cert_sha256"], fp1);
+
+        // Re-pairing with the same info is unchanged.
+        let again = direct(&mut core, &view, "hosts.pair", &json!({ "info": info, "replace": false })).unwrap();
+        assert_eq!(again["outcome"], "unchanged");
+
+        // Changing the pin without --replace is refused; with --replace it updates.
+        let mut rotated = info.clone();
+        rotated.cert_sha256 = fp2.into();
+        let refused = direct(&mut core, &view, "hosts.pair", &json!({ "info": rotated, "replace": false })).unwrap();
+        assert_eq!(refused["code"], "pin-changed");
+        assert!(!refused.to_string().contains(token));
+        let updated = direct(&mut core, &view, "hosts.pair", &json!({ "info": rotated, "replace": true })).unwrap();
+        assert_eq!(updated["outcome"], "updated");
+        assert!(!updated.to_string().contains(token));
+
+        // Remove by name (case-insensitive) succeeds and marks dirty.
+        core.hosts_dirty = false;
+        core.secrets_dirty = false;
+        let removed = direct(&mut core, &view, "hosts.remove", &json!({ "target": "STUDIO" })).unwrap();
+        assert_eq!(removed["ok"], true, "{removed}");
+        assert_eq!(removed["id"], id);
+        assert!(core.hosts_dirty && core.secrets_dirty);
+        assert!(core.paired().is_empty());
+
+        // Removing again reports not found.
+        let missing = direct(&mut core, &view, "hosts.remove", &json!({ "target": "studio" })).unwrap();
+        assert!(missing["error"].as_str().unwrap().contains("no paired host"), "{missing}");
+    }
+
+    #[test]
+    fn hosts_remove_refuses_ambiguous_name_and_accepts_id() {
+        let mut core = AppCore::default();
+        let view = View { host: String::new(), route: String::new(), focus: String::new(), tab: String::new(), page: "home".into(), font_size: 13.0 };
+        let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for addr in ["a.example", "b.example"] {
+            let info = PairingInfo {
+                address: addr.into(),
+                port: 4433,
+                cert_sha256: fp.into(),
+                token: "secret-bearer-token-0123456789abcdef".into(),
+                name: "dup".into(),
+                quic: vec![format!("{addr}:4433")],
+                ..Default::default()
+            };
+            let r = direct(&mut core, &view, "hosts.pair", &json!({ "info": info, "replace": false })).unwrap();
+            assert_eq!(r["ok"], true);
+        }
+        let err = direct(&mut core, &view, "hosts.remove", &json!({ "target": "dup" })).unwrap();
+        assert!(err["error"].as_str().unwrap().contains("multiple hosts"), "{err}");
+        let first_id = core.paired()[0].id.clone();
+        let ok = direct(&mut core, &view, "hosts.remove", &json!({ "target": first_id })).unwrap();
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(core.paired().len(), 1);
     }
 }

@@ -6,8 +6,8 @@ what the person sees. For starting, reading, messaging, waiting on or cleaning
 up agents and programs, read `rgn --skill` and use rgn.
 Your terminal address is `$REGINA_TERMINAL_ID`; it is not a pane ID.
 
-`regina-app` is the Exact app's command line and takes the same names as
-0.1.27's `regina-app` (`do`, `ls`, `commands`, `status`, `check`, `--skill`).
+`regina-app` is the Exact app's command line (`pair`, `hosts`, `do`, `ls`,
+`commands`, `status`, `check`, `--skill`).
 It talks to the window over `$REGINA_APP_HOME/regina-app.sock` (home defaults to
 `~/.config/regina-app`), one JSON line each way.
 
@@ -17,6 +17,15 @@ It talks to the window over `$REGINA_APP_HOME/regina-app.sock` (home defaults to
 regina-app ls          # spaces > tabs > terminals, including pane IDs
 regina-app status      # what the window shows: space, tab, focused pane, page, file errors
 regina-app commands    # every command, its arguments, what it does, and "ready" (the Exact app runs it)
+regina-app hosts list  # paired hosts (id, name, address, state, fingerprint; never prints tokens)
+```
+
+To pair or remove a host from the command line without putting the token in argv:
+
+```sh
+rgn pair | regina-app pair               # reads regina://pair?... from stdin and confirms host + fingerprint
+regina-app pair --file pair.txt --yes    # reads from a file, non-interactive
+regina-app hosts remove <name-or-id>     # removes a paired host
 ```
 
 `ls` and `status` talk to the running window, not a new app. `commands` prints
