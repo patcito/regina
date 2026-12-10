@@ -66,7 +66,7 @@ Or download the Windows core and desktop installers directly from [GitHub Releas
 
 ### Android & iOS
 
-Install a signed mobile build (see [mobile/README.md](mobile/README.md)), then pair your phone to any running core with `rgn pair`.
+Install a signed mobile build (see [mobile/README.md](mobile/README.md)), or compile and sideload Regina onto an iPhone from source using the [iOS Install Agent Skill](https://patcito.github.io/regina/docs/regina-ios-install/SKILL.md), then pair your phone to any running core with `rgn pair`.
 
 ## Quick Start
 

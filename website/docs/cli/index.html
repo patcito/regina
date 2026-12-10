@@ -47,14 +47,16 @@
         </section>
         <section id="skills">
           <h2>Install the agent skills</h2>
-          <p>Download the <a href="../regina-setup/SKILL.md">Regina setup skill</a> and the <a href="../regina-operator/SKILL.md">Regina operator skill</a>. Each is a standalone <code>SKILL.md</code> file. For Codex, save them in the matching folders under its skills directory. Other agents can read the same Markdown as task instructions.</p>
+          <p>Download the <a href="../regina-setup/SKILL.md">Regina setup skill</a>, the <a href="../regina-operator/SKILL.md">Regina operator skill</a>, and the <a href="../regina-ios-install/SKILL.md">Regina iOS install skill</a>. Each is a standalone <code>SKILL.md</code> file. For Codex, save them in the matching folders under its skills directory. Other agents can read the same Markdown as task instructions.</p>
           <pre><code>skill_root="${CODEX_HOME:-$HOME/.codex}/skills"
-        install -d "$skill_root/regina-setup" "$skill_root/regina-operator"
+        install -d "$skill_root/regina-setup" "$skill_root/regina-operator" "$skill_root/regina-ios-install"
         curl -fL https://patcito.github.io/regina/docs/regina-setup/SKILL.md \
           -o "$skill_root/regina-setup/SKILL.md"
         curl -fL https://patcito.github.io/regina/docs/regina-operator/SKILL.md \
-          -o "$skill_root/regina-operator/SKILL.md"</code></pre>
-          <p>Read any existing file at these paths before replacing it. Start a new agent session and use <code>$regina-setup</code> or <code>$regina-operator</code>. The skills use the installed CLI’s <code>--skill</code> output for version-specific details. To script the desktop window, use <code>regina-app --skill</code> and inspect <code>regina-app commands</code>.</p>
+          -o "$skill_root/regina-operator/SKILL.md"
+        curl -fL https://patcito.github.io/regina/docs/regina-ios-install/SKILL.md \
+          -o "$skill_root/regina-ios-install/SKILL.md"</code></pre>
+          <p>Read any existing file at these paths before replacing it. Start a new agent session and use <code>$regina-setup</code>, <code>$regina-operator</code>, or <code>$regina-ios-install</code>. The skills use the installed CLI’s <code>--skill</code> output for version-specific details. To script the desktop window, use <code>regina-app --skill</code> and inspect <code>regina-app commands</code>.</p>
         </section>
       </div>
     </div>
