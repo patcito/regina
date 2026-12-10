@@ -218,6 +218,8 @@ if group scripts; then
     # timer (typing on a host with no echo prediction, such as a 0.1.19 core).
     expect "the Exact patch that draws a canvas's new screen is applied to the SDK checkout" 0 "" -- \
       git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0003-painted-frame-for-new-canvas-inputs.patch"
+    expect "the Exact patch for Linux desktop clipboard and Ctrl+A is applied to the SDK checkout" 0 "" -- \
+      git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0005-linux-desktop-text-editing-shortcuts.patch"
   fi
   expect "package-macos --dry-run names the Mac target and the build" 0 "EXACT_MAC_TARGET=aarch64-apple-darwin" -- "$S/package-macos" --dry-run
   expect "package-macos --dry-run names the Apple silicon tarball" 0 "-> .*/regina-exact-macos-[0-9a-f]{8}\.tar\.gz" -- "$S/package-macos" --dry-run

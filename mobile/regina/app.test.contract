@@ -5231,3 +5231,86 @@ test "selecting a file path on mobile offers Open in the selection bar and opens
   expect tree has "route-files"
   expect state filesDir == "/home/dev/code/marketing"
   expect state filesView == "/home/dev/code/marketing/README.md"
+
+// Desktop text inputs keep standard editing shortcuts (paste, select all, undo/redo, word moves
+// and word selection) even when a terminal is open in the background, while terminal focus keeps
+// its terminal shortcuts.
+test "desktop text inputs accept standard editing shortcuts without terminal bindings stealing them"
+  stored demoMode true
+  clock +1000
+  clock +1000
+  clock data
+  tap "row-demoair~2"
+  clock settle
+  clock +1000
+  clock data
+  expect state desktop == true
+  expect state termKey == "demoair~2"
+
+  // Open Settings > Remote Hosts > Connect to Remote Host while a terminal is open behind it.
+  type "app" key "Control+,"
+  clock settle
+  tap "settings-hosts"
+  clock settle
+  tap "hosts-connect"
+  clock settle
+  expect tree has "route-connect"
+  expect tree has "connect-link"
+
+  // Paste (Ctrl+V first, then ClipboardEvent): terminal's ctrl-v (paste_image) must not steal it.
+  type "connect-link" paste "hello world"
+  expect state pasteLink == "hello world"
+
+  // Word move (Ctrl+ArrowLeft) + word selection (Ctrl+Shift+ArrowLeft) + Backspace:
+  // terminal's ctrl-left (send Esc b) must not steal it.
+  type "connect-link" key "Control+ArrowLeft"
+  type "connect-link" key "Control+Shift+ArrowLeft"
+  type "connect-link" key "Backspace"
+  expect state pasteLink == "world"
+
+  // Undo (Ctrl+Z) and Redo (Ctrl+Shift+Z, normally global pane.zoom; and Ctrl+Y).
+  type "connect-link" key "Control+z"
+  expect state pasteLink == "hello world"
+  type "connect-link" key "Control+Shift+Z"
+  expect state pasteLink == "world"
+  type "connect-link" key "Control+z"
+  expect state pasteLink == "hello world"
+  type "connect-link" key "Control+y"
+  expect state pasteLink == "world"
+
+  // Select all (Ctrl+A) + Backspace clears the whole field.
+  type "connect-link" key "Control+a"
+  type "connect-link" key "Backspace"
+  expect state pasteLink == ""
+
+  // Typing character-by-character keeps focus on connect-link after the first character.
+  type "connect-link" key "r"
+  type "app" key "e"
+  type "app" key "g"
+  type "app" key "i"
+  type "app" key "n"
+  type "app" key "a"
+  expect state pasteLink == "regina"
+  type "connect-link" key "Control+a"
+  type "connect-link" key "Backspace"
+  expect state pasteLink == ""
+
+  // Return to the terminal: terminal shortcuts still work when the terminal has focus,
+  // and the in-terminal find input also accepts paste/undo/redo/select-all.
+  tap "connect-close"
+  clock settle
+  tap "settings-close"
+  clock settle
+  type "terminal-input" key "Control+Shift+F"
+  clock settle
+  clock data
+  expect tree has "find-input"
+  type "find-input" paste "alpha beta"
+  expect state findQuery == "alpha beta"
+  type "find-input" key "Control+Backspace"
+  expect state findQuery == "alpha "
+  type "find-input" key "Control+z"
+  expect state findQuery == "alpha beta"
+  type "find-input" key "Control+a"
+  type "find-input" key "Backspace"
+  expect state findQuery == ""
