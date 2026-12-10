@@ -4884,8 +4884,12 @@ component Regina
                   image "symbol:back" color=ui.fg
               text pageTitle(e.params.page) role="heading" aria-level=2 flex-grow=(desktop ? 1 : 0) min-width=0 testId="page-title"
               if e.params.page == "hosts"
-                button press=openConnect aria-label="Add Host" testId="hosts-add"
-                  image "symbol:add"
+                if desktop
+                  button press=openConnect aria-label="Add Host" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="hosts-add"
+                    image "symbol:add" color=ui.fg
+                else
+                  button press=openConnect aria-label="Add Host" testId="hosts-add"
+                    image "symbol:add"
               if desktop
                 button press=closeSettings aria-label="Close Settings" appearance="none" width=32 height=32 border-radius=16 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="page-close"
                   image "symbol:close" color=ui.fg
