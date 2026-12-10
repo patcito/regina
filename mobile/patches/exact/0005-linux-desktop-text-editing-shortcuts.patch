@@ -1,0 +1,391 @@
+Linux desktop host: attach a system clipboard and allow Ctrl+A without a clipboard.
+
+Exact's Linux window host never called `presenter.set_clipboard(...)`, leaving
+`Presenter::clipboard` as `None`. Because `clipboard_chord` returned `None`
+whenever `self.clipboard.is_none()`, every desktop text field on Linux ignored
+Ctrl+V (paste), Ctrl+C (copy), Ctrl+X (cut), Shift+Insert, Ctrl+Insert,
+Shift+Delete, and even Ctrl+A (select all).
+
+Attach a Linux Wayland/X11 system clipboard adapter (`wl-copy`/`wl-paste`,
+`xclip`, `xsel`, with an in-process fallback when no tool is available) in
+`host/linux/src/window.rs`, and allow `Ctrl+A` in `host/painted` even when no
+clipboard is attached (and only without Shift, so Ctrl+Shift+A is not treated
+as select-all).
+
+diff --git a/host/linux/src/window.rs b/host/linux/src/window.rs
+index 99b1d6ee..b96089d7 100644
+--- a/host/linux/src/window.rs
++++ b/host/linux/src/window.rs
+@@ -11,6 +11,7 @@
+ mod accessibility;
+ mod activate;
+ mod caret;
++mod clipboard;
+ mod drop;
+ mod input;
+ mod instance;
+@@ -362,6 +363,7 @@ impl<D: DataSource + Default> App<'_, D> {
+         presenter.presents_pictures(true);
+         presenter.set_live_clock(Some(wall_since(self.started)));
+         presenter.set_system_scheme(dark.unwrap_or_else(|| defaults.unwrap_or_default().dark));
++        presenter.set_clipboard(Box::new(clipboard::System::new()));
+         presenter.refuse_window_fullscreen();
+         warn(spec::apply_initial_desktop_page(&mut presenter));
+ 
+diff --git a/host/linux/src/window/clipboard.rs b/host/linux/src/window/clipboard.rs
+new file mode 100644
+index 00000000..74c52c80
+--- /dev/null
++++ b/host/linux/src/window/clipboard.rs
+@@ -0,0 +1,250 @@
++//! System clipboard adapter for Linux desktop windows (Wayland and X11).
++//!
++//! Uses `wl-copy`/`wl-paste` on Wayland and `xclip`/`xsel` on X11 with bounded
++//! timeouts so a stalled clipboard owner cannot freeze the window loop. When no
++//! external clipboard tool is available (or in a headless session), falls back
++//! to an in-process buffer so copy/cut/paste within the app still works.
++
++use exact_painted::presenter::clipboard::Clipboard;
++use std::io::{Read, Write};
++use std::process::{Child, Command, Stdio};
++use std::time::{Duration, Instant};
++
++const LIMIT: usize = 1 << 20;
++const BUDGET: Duration = Duration::from_millis(1500);
++
++pub(super) struct System {
++    internal: Option<String>,
++    use_external: bool,
++}
++
++impl System {
++    pub(super) fn new() -> Self {
++        Self {
++            internal: None,
++            use_external: true,
++        }
++    }
++
++    #[cfg(test)]
++    fn in_process() -> Self {
++        Self {
++            internal: None,
++            use_external: false,
++        }
++    }
++}
++
++fn has_env(var: &str) -> bool {
++    std::env::var_os(var).is_some_and(|v| !v.is_empty())
++}
++
++fn write_tools() -> Vec<(&'static str, &'static [&'static str])> {
++    let mut out: Vec<(&str, &[&str])> = Vec::new();
++    if has_env("WAYLAND_DISPLAY") {
++        out.push(("wl-copy", &["--type", "text/plain;charset=utf-8"]));
++    }
++    if has_env("DISPLAY") {
++        out.push(("xclip", &["-selection", "clipboard", "-in"]));
++        out.push(("xsel", &["--clipboard", "--input"]));
++    }
++    out
++}
++
++fn read_tools() -> Vec<(&'static str, &'static [&'static str])> {
++    let mut out: Vec<(&str, &[&str])> = Vec::new();
++    if has_env("WAYLAND_DISPLAY") {
++        out.push(("wl-paste", &["--no-newline"]));
++    }
++    if has_env("DISPLAY") {
++        out.push(("xclip", &["-selection", "clipboard", "-out"]));
++        out.push(("xsel", &["--clipboard", "--output"]));
++    }
++    out
++}
++
++fn wait_with_budget(mut child: Child) -> Option<std::process::ExitStatus> {
++    let deadline = Instant::now() + BUDGET;
++    loop {
++        match child.try_wait() {
++            Ok(Some(status)) => return Some(status),
++            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
++            _ => {
++                let _ = child.kill();
++                let _ = child.wait();
++                return None;
++            }
++        }
++    }
++}
++
++impl Clipboard for System {
++    fn read_text(&mut self) -> Result<Option<String>, String> {
++        if self.use_external {
++            let mut spawned = false;
++            for (tool, args) in read_tools() {
++                let Ok(mut child) = Command::new(tool)
++                    .args(args)
++                    .stdin(Stdio::null())
++                    .stdout(Stdio::piped())
++                    .stderr(Stdio::null())
++                    .spawn()
++                else {
++                    continue;
++                };
++                spawned = true;
++                let Some(stdout) = child.stdout.take() else {
++                    let _ = wait_with_budget(child);
++                    continue;
++                };
++                let (tx, rx) = std::sync::mpsc::channel();
++                std::thread::spawn(move || {
++                    let mut buf = Vec::new();
++                    let _ = stdout.take(LIMIT as u64 + 1).read_to_end(&mut buf);
++                    let _ = tx.send(buf);
++                });
++                let buf = match rx.recv_timeout(BUDGET) {
++                    Ok(buf) => buf,
++                    Err(_) => {
++                        let _ = child.kill();
++                        let _ = child.wait();
++                        continue;
++                    }
++                };
++                let ok = wait_with_budget(child).is_some_and(|s| s.success());
++                if ok && buf.len() <= LIMIT {
++                    if let Ok(text) = String::from_utf8(buf) {
++                        return Ok((!text.is_empty()).then_some(text));
++                    }
++                }
++            }
++            if spawned {
++                // A system clipboard tool ran and reported empty or non-text content.
++                return Ok(None);
++            }
++        }
++        Ok(self.internal.clone())
++    }
++
++    fn write_text(&mut self, text: &str) -> Result<(), String> {
++        self.internal = Some(text.to_owned());
++        if self.use_external {
++            for (tool, args) in write_tools() {
++                let Ok(mut child) = Command::new(tool)
++                    .args(args)
++                    .stdin(Stdio::piped())
++                    .stdout(Stdio::null())
++                    .stderr(Stdio::null())
++                    .spawn()
++                else {
++                    continue;
++                };
++                if let Some(mut stdin) = child.stdin.take() {
++                    let _ = stdin.write_all(text.as_bytes());
++                }
++                if wait_with_budget(child).is_some_and(|s| s.success()) {
++                    return Ok(());
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use exact_painted::presenter::{PainterChoice, Presenter};
++    use exact_runner::FieldSelection;
++    use std::path::PathBuf;
++
++    fn chord(p: &mut Presenter<()>, shift: bool, code: &str, key: &str) {
++        p.hardware_key("ControlLeft", "Control", true, false);
++        if shift {
++            p.hardware_key("ShiftLeft", "Shift", true, false);
++        }
++        p.hardware_key(code, key, true, false);
++        p.hardware_key(code, key, false, false);
++        if shift {
++            p.hardware_key("ShiftLeft", "Shift", false, false);
++        }
++        p.hardware_key("ControlLeft", "Control", false, false);
++    }
++
++    #[test]
++    fn desktop_field_editing_shortcuts_work_with_linux_clipboard() {
++        let source = r#"component App
++  state link = "hello world"
++  action edited(v: string)
++    link = v
++  view
++    column
++      input value=link input=edited testId="field"
++"#;
++        let plan = contract::compile(source).unwrap();
++        let (mut p, err) = Presenter::boot_with(
++            &plan,
++            (),
++            (400., 200.),
++            1.,
++            PathBuf::new(),
++            PainterChoice::Cpu,
++        )
++        .unwrap();
++        assert!(err.is_none(), "{err:?}");
++        p.set_clipboard(Box::new(System::in_process()));
++
++        let id = p
++            .host()
++            .kernel()
++            .node_by_key(p.host().kernel().find_by_test_id("field")[0])
++            .unwrap()
++            .id;
++        p.set_focus(Some(id), 0.);
++
++        // Ctrl+A selects all, Ctrl+C copies, Ctrl+X cuts, Ctrl+V pastes.
++        chord(&mut p, false, "KeyA", "a");
++        assert_eq!(p.field_selection(id), FieldSelection::range(0, 11));
++        chord(&mut p, false, "KeyC", "c");
++        chord(&mut p, false, "KeyX", "x");
++        assert_eq!(p.field_text(id), "");
++        chord(&mut p, false, "KeyV", "v");
++        assert_eq!(p.field_text(id), "hello world");
++
++        // Ctrl+Z undoes, Ctrl+Shift+Z redoes, Ctrl+Z then Ctrl+Y redoes.
++        chord(&mut p, false, "KeyZ", "z");
++        assert_eq!(p.field_text(id), "");
++        chord(&mut p, true, "KeyZ", "Z");
++        assert_eq!(p.field_text(id), "hello world");
++        chord(&mut p, false, "KeyZ", "z");
++        assert_eq!(p.field_text(id), "");
++        chord(&mut p, false, "KeyY", "y");
++        assert_eq!(p.field_text(id), "hello world");
++
++        // Word move (Ctrl+ArrowLeft) and word selection (Ctrl+Shift+ArrowLeft).
++        chord(&mut p, false, "ArrowLeft", "ArrowLeft");
++        assert_eq!(p.field_selection(id), FieldSelection::caret(6));
++        chord(&mut p, true, "ArrowLeft", "ArrowLeft");
++        let sel = p.field_selection(id);
++        assert_eq!((sel.start, sel.end), (0, 6));
++
++        // Character-by-character typing keeps focus on the field after every keystroke.
++        chord(&mut p, false, "KeyA", "a");
++        p.hardware_key("Backspace", "Backspace", true, false);
++        p.hardware_key("Backspace", "Backspace", false, false);
++        assert_eq!(p.field_text(id), "");
++        for (code, key) in [
++            ("KeyR", "r"),
++            ("KeyE", "e"),
++            ("KeyG", "g"),
++            ("KeyI", "i"),
++            ("KeyN", "n"),
++            ("KeyA", "a"),
++        ] {
++            p.hardware_key(code, key, true, false);
++            p.hardware_key(code, key, false, false);
++            assert_eq!(p.focus(), Some(id), "field lost focus after typing {key}");
++        }
++        assert_eq!(p.field_text(id), "regina");
++    }
++}
+diff --git a/host/painted/src/presenter/clipboard.rs b/host/painted/src/presenter/clipboard.rs
+index 8b307d8c..fc9caa05 100644
+--- a/host/painted/src/presenter/clipboard.rs
++++ b/host/painted/src/presenter/clipboard.rs
+@@ -36,17 +36,18 @@ impl<D: DataSource> Presenter<D> {
+     /// The editing chord a key is with the modifiers held: `a`, `c`, `x` or `v`.
+     fn clipboard_chord(&self, name: &str) -> Option<&'static str> {
+         let modifiers = self.modifiers();
+-        if self.clipboard.is_none() || modifiers.alt || modifiers.meta {
++        if modifiers.alt || modifiers.meta {
+             return None;
+         }
+         let key = name.to_ascii_lowercase();
+-        Some(match (key.as_str(), modifiers.ctrl, modifiers.shift) {
++        let action = match (key.as_str(), modifiers.ctrl, modifiers.shift) {
++            ("a", true, false) => return Some("a"),
+             ("insert", true, false) | ("c", true, _) => "c",
+             ("insert", false, true) | ("v", true, _) => "v",
+             ("delete", false, true) | ("x", true, _) => "x",
+-            ("a", true, _) => "a",
+             _ => return None,
+-        })
++        };
++        self.clipboard.is_some().then_some(action)
+     }
+ 
+     pub(super) fn clipboard_key(&mut self, id: ViewId, name: &str, now: f64) -> bool {
+@@ -125,9 +126,6 @@ impl<D: DataSource> Presenter<D> {
+     }
+ 
+     pub(super) fn clipboard_action(&mut self, id: ViewId, key: &str, now: f64) -> bool {
+-        if self.clipboard.is_none() {
+-            return false;
+-        }
+         if key == "a" {
+             let value = self.field_text(id);
+             let selection = FieldSelection {
+@@ -140,6 +138,9 @@ impl<D: DataSource> Presenter<D> {
+             self.dirty = true;
+             return true;
+         }
++        if self.clipboard.is_none() {
++            return false;
++        }
+         let Some(node) = self.host.kernel().node(id) else {
+             return true;
+         };
+@@ -566,4 +567,53 @@ pub(super) mod tests {
+         );
+         exact_data::documents::forget(other_owner);
+     }
++
++    #[test]
++    fn select_all_works_without_a_clipboard() {
++        let source = r#"component App
++  state value = "hello world"
++  action edited(v: string)
++    value = v
++  view
++    input value=value input=edited testId="field"
++"#;
++        let (mut p, error) = Presenter::boot_with(
++            &crate::test_plan(source),
++            (),
++            (400., 200.),
++            1.,
++            PathBuf::new(),
++            PainterChoice::Cpu,
++        )
++        .unwrap();
++        assert!(error.is_none(), "{error:?}");
++        let id = p
++            .host
++            .kernel()
++            .node_by_key(p.host.kernel().find_by_test_id("field")[0])
++            .unwrap()
++            .id;
++        p.set_focus(Some(id), 0.);
++        assert!(p.clipboard.is_none());
++
++        // Ctrl+Shift+A does not select all.
++        p.hardware_key("ControlLeft", "Control", true, false);
++        p.hardware_key("ShiftLeft", "Shift", true, false);
++        p.hardware_key("KeyA", "A", true, false);
++        p.hardware_key("KeyA", "A", false, false);
++        p.hardware_key("ShiftLeft", "Shift", false, false);
++        p.hardware_key("ControlLeft", "Control", false, false);
++        assert_eq!(p.field_selection(id), FieldSelection::caret(11));
++
++        // Ctrl+A selects all even without a clipboard attached.
++        chord(&mut p, "a");
++        assert_eq!(
++            p.field_selection(id),
++            FieldSelection {
++                start: 0,
++                end: 11,
++                direction: SelectionDirection::None,
++            }
++        );
++    }
+ }

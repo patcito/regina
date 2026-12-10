@@ -803,6 +803,10 @@ fn accName(k: string): string = k == "pipe" ? "|" : k == "tilde" ? "~" : k == "s
 // modifier alone or a dead key.
 fn keyName(k: string): string = k == " " ? "space" : k == "ArrowLeft" ? "left" : k == "ArrowRight" ? "right" : k == "ArrowUp" ? "up" : k == "ArrowDown" ? "down" : k == "Control" or k == "Shift" or k == "Alt" or k == "Meta" or k == "Dead" or k == "Process" or k == "Unidentified" ? "" : k.toLowerCase()
 fn chordOf(k: string, e: KeyboardEvent): string = keyName(k) == "" ? "" : `${e.ctrlKey ? "ctrl-" : ""}${e.altKey ? "alt-" : ""}${e.shiftKey ? "shift-" : ""}${e.metaKey ? "cmd-" : ""}${keyName(k)}`
+// Non-terminal text fields keep standard editing shortcuts (paste, copy, cut, select all, undo/redo,
+// word moves and word selection) instead of letting terminal or global bindings intercept them.
+fn isTextFieldFocus(id: string): bool = id == "search-input" or id == "find-input" or id == "switcher-input" or id == "theme-pick-input" or id == "palette-input" or id.startsWith("field-")
+fn isTextEditChord(c: string, mac: bool): bool = mac ? ["cmd-a", "cmd-c", "cmd-x", "cmd-v", "cmd-z", "cmd-shift-z", "alt-left", "alt-right", "alt-shift-left", "alt-shift-right", "cmd-left", "cmd-right", "cmd-shift-left", "cmd-shift-right", "cmd-up", "cmd-down", "cmd-shift-up", "cmd-shift-down", "alt-backspace", "alt-delete", "cmd-backspace", "cmd-delete"].includes(c) : ["ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v", "ctrl-z", "ctrl-shift-z", "ctrl-y", "ctrl-insert", "shift-insert", "shift-delete", "ctrl-left", "ctrl-right", "ctrl-shift-left", "ctrl-shift-right", "ctrl-home", "ctrl-end", "ctrl-shift-home", "ctrl-shift-end", "ctrl-backspace", "ctrl-delete"].includes(c)
 fn numArg(a: string): number = match parseNumber(a) { case some(n) => n, case none => 0 }
 fn keyAt(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => "" }
 fn afterOf(xs: string[], k: string): string = xs.length < 2 or not xs.includes(k) ? "" : keyAt(xs, xs.indexOf(k) > 0 ? xs.indexOf(k) - 1 : 1)
@@ -1410,6 +1414,8 @@ component Regina
   // A terminal is open and the keyboard is on something that takes no text: a sidebar row or a tab.
   // A terminal is open and the keyboard is on its canvas (Exact gives a canvas no Ctrl chord),
   // or on nothing at all (a removed element, a closed popover, or a late blur after tab return).
+  derive textFieldFocused = isTextFieldFocus(focusId)
+  derive termShortcutsActive = desktop and not overlayOpen and termKey != "" and not onOverview and top(nav).name == "terminal" and not textFieldFocused
   derive canvasKeys = desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and focusId == "term-canvas"
   derive noFocusKeys = desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "none" or focusId == "")
   derive typeToFocus = desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and (focusId == "row" or focusId == "tabbtn" or focusId == "term-title")
@@ -1617,10 +1623,11 @@ component Regina
   // It is also given back when the terminal's connection comes up (the field is disabled until then, so the
   // focus the first try asked for could not land), when the route returns to the terminal, and after a click
   // on a sidebar row or a tab (the click leaves the focus on the row: typing went nowhere).
-  task focusTerm when desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and term.connected and focusId != "search-input" and focusId != "find-input" and focusId != "switcher-input" key=`${termKey}|${top(nav).id}|${term.connected}|${focusTick}`
+  task focusTerm when desktop and not overlayOpen and termKey != "" and top(nav).name == "terminal" and term.connected and not textFieldFocused key=`${termKey}|${top(nav).id}|${term.connected}|${focusTick}`
     after(120, focusTermInput)
   action focusTermInput
-    focus("term-input")
+    if desktop and not overlayOpen and top(nav).name == "terminal" and not textFieldFocused
+      focus("term-input")
   // The open tab and the row Go to... holds stay in view when there are more than fit.
   task revealTab when desktop and activeTabKey != "" and top(nav).name == "terminal" key=activeTabKey
     after(60, revealTabNow)
@@ -1990,8 +1997,9 @@ component Regina
     focusTick = focusTick + 1
   action shortcut(k: string, e: KeyboardEvent)
     let c = desktop and not e.isComposing ? chordOf(k, e) : ""
-    let th = termBinds.filter(b => termKey != "" and not onOverview and b.chord == c)
-    let gh = globalBinds.filter(b => b.chord == c)
+    let editKeep = (textFieldFocused or isDialogRoute(top(nav).name)) and isTextEditChord(c, isMac)
+    let th = termBinds.filter(b => termShortcutsActive and b.chord == c)
+    let gh = globalBinds.filter(b => not editKeep and b.chord == c)
     let tk = th.map(b => b.kind).join("")
     let tc = th.map(b => b.command).join("")
     let gk = gh.map(b => b.kind).join("")
@@ -4687,7 +4695,7 @@ component Regina
               column gap=6 testId="connect-paste"
                 text "Or paste the pairing link `rgn pair` prints." text-align="center" color=ui.muted font="-exact-footnote"
                 row gap=8 align-items="center"
-                  input value=pasteLink input=editPasteLink submit=openPasted placeholder="regina://pair?…" aria-label="Pairing Link" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop flex=1 min-width=0 testId="connect-link"
+                  input id="field-connect-link" value=pasteLink input=editPasteLink submit=openPasted placeholder="regina://pair?…" aria-label="Pairing Link" autocapitalize="off" autocorrect="off" spellcheck=false autofocus=desktop flex=1 min-width=0 testId="connect-link"
                   if painted
                     button press=openPasted buttonStyle="filled" padding-top=9 padding-bottom=7 disabled=(not pasteOk) aria-label="Pair" testId="connect-link-pair"
                       text "Pair"
@@ -4708,27 +4716,27 @@ component Regina
                   text "Host"
                 row
                   column flex=1 min-width=0 gap=4
-                    input value=mAddress input=editAddress placeholder="Address (studio.local or 10.0.0.2)" aria-label="Address" autocapitalize="off" autocorrect="off" inputmode="url" autofocus=true aria-invalid=(mAddress != "" and check.address != "") testId="manual-address"
+                    input id="field-manual-address" value=mAddress input=editAddress placeholder="Address (studio.local or 10.0.0.2)" aria-label="Address" autocapitalize="off" autocorrect="off" inputmode="url" autofocus=true aria-invalid=(mAddress != "" and check.address != "") testId="manual-address"
                     if mAddress != "" and check.address != ""
                       text check.address font="-exact-footnote" color=ui.danger testId="manual-address-error"
                 row
                   column flex=1 min-width=0 gap=4
-                    input value=mPort input=editPort placeholder="Port (4433)" aria-label="Port" inputmode="numeric" testId="manual-port"
+                    input id="field-manual-port" value=mPort input=editPort placeholder="Port (4433)" aria-label="Port" inputmode="numeric" testId="manual-port"
                     if check.port != ""
                       text check.port font="-exact-footnote" color=ui.danger testId="manual-port-error"
                 row
-                  input value=mName input=editName placeholder="Name (optional)" aria-label="Name" testId="manual-name" flex=1 min-width=0
+                  input id="field-manual-name" value=mName input=editName placeholder="Name (optional)" aria-label="Name" testId="manual-name" flex=1 min-width=0
               section
                 header
                   text "Security"
                 row
                   column flex=1 min-width=0 gap=4
-                    input value=mToken input=editToken placeholder="Token" aria-label="Token" type="password" autocapitalize="off" autocorrect="off" testId="manual-token"
+                    input id="field-manual-token" value=mToken input=editToken placeholder="Token" aria-label="Token" type="password" autocapitalize="off" autocorrect="off" testId="manual-token"
                     if mToken != "" and check.token != ""
                       text check.token font="-exact-footnote" color=ui.danger testId="manual-token-error"
                 row
                   column flex=1 min-width=0 gap=4
-                    textarea value=mFingerprint input=editFingerprint placeholder="Certificate fingerprint (SHA-256)" aria-label="Certificate Fingerprint" rows=2 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" testId="manual-fingerprint"
+                    textarea id="field-manual-fingerprint" value=mFingerprint input=editFingerprint placeholder="Certificate fingerprint (SHA-256)" aria-label="Certificate Fingerprint" rows=2 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" testId="manual-fingerprint"
                     if mFingerprint != "" and check.fingerprint != ""
                       text check.fingerprint font="-exact-footnote" color=ui.danger testId="manual-fingerprint-error"
                 footer
@@ -4847,7 +4855,7 @@ component Regina
                 section
                   SettingLink(page="about", icon="symbol:icon.set-about", tile="#ff9f0a", label="About", value=about.version)
             row padding="8px 16px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))"
-              input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
+              input id="field-settings-search" type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
         if e.name == "page"
           column navigationKey=`${e.id}` navigationScroll="page-list" position="absolute" inset=0 display="flex" flex-direction="column" padding-left=(desktop and wideSettings ? 241 : 0) background-color=(desktop ? ui.bg : "transparent") testId=`route-page-${e.params.page}`
             if desktop
@@ -4856,7 +4864,7 @@ component Regina
               column position="absolute" left=0 top=0 bottom=0 width=240 display="flex" flex-direction="column" background-color=ui.raised testId="settings-nav"
                 text "Settings" role="heading" aria-level=1 font="-exact-headline" color=ui.fg padding="14px 16px 6px" testId="settings-nav-title"
                 row padding="4px 12px 8px"
-                  input type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
+                  input id="field-settings-search" type="search" value=settingsQuery input=searchSettings placeholder="Search Settings" aria-label="Search Settings" testId="settings-search" flex=1 min-width=0
                 scroll flex=1 min-height=0
                   column gap=2 padding="0 8px 12px"
                     if settingsQuery.trim() != ""
@@ -4968,7 +4976,7 @@ component Regina
                       text "General Bot" flex=1
                       text (tgGen.token ? tgGen.bot : "None") color=ui.muted testId="set-tg-bot"
                     row gap=8
-                      input value=tgGenToken input=tgEditGenToken submit=tgSaveGenToken type="password" placeholder=(tgGen.token ? "Replace the general bot's token" : "Bot token from @BotFather") aria-label="General Bot Token" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="set-tg-token"
+                      input id="field-set-tg-token" value=tgGenToken input=tgEditGenToken submit=tgSaveGenToken type="password" placeholder=(tgGen.token ? "Replace the general bot's token" : "Bot token from @BotFather") aria-label="General Bot Token" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="set-tg-token"
                       button press=tgSaveGenToken disabled=(tgGenToken.trim() == "" or tgGen.busy) testId="set-tg-token-save"
                         text "Set"
                       if tgGen.token
@@ -4978,7 +4986,7 @@ component Regina
                       text "Redact Secrets"
                       input type="checkbox" switch checked=tgGen.redactDefaults change=tgGenSwitch("redact_defaults") aria-label="Redact Secrets" testId="set-tg-redact-defaults"
                     row gap=8
-                      textarea value=(tgRedactEdit ? tgRedact : tgGen.redact) input=tgEditRedact placeholder="More patterns to redact, one per line (regular expressions)" aria-label="More Patterns to Redact" rows=3 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="set-tg-redact"
+                      textarea id="field-set-tg-redact" value=(tgRedactEdit ? tgRedact : tgGen.redact) input=tgEditRedact placeholder="More patterns to redact, one per line (regular expressions)" aria-label="More Patterns to Redact" rows=3 autocapitalize="off" autocorrect="off" spellcheck=false font-family="ui-monospace, monospace" flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="set-tg-redact"
                       button press=tgSaveRedact disabled=(not tgRedactEdit or tgGen.busy) testId="set-tg-redact-save"
                         text "Save"
                     footer
@@ -5006,10 +5014,10 @@ component Regina
                     input type="checkbox" switch checked=soundsOn change=setSoundsOn aria-label="Attention Sounds" testId="set-sounds"
                   row
                     text "Done Sound"
-                    input type="text" value=soundDone change=setSoundDone placeholder="Built in" disabled=(not soundsOn) aria-label="Done Sound" testId="set-sound-done" width=340 flex-shrink=0
+                    input id="field-set-sound-done" type="text" value=soundDone change=setSoundDone placeholder="Built in" disabled=(not soundsOn) aria-label="Done Sound" testId="set-sound-done" width=340 flex-shrink=0
                   row
                     text "Blocked Sound"
-                    input type="text" value=soundBlocked change=setSoundBlocked placeholder="Built in" disabled=(not soundsOn) aria-label="Blocked Sound" testId="set-sound-blocked" width=340 flex-shrink=0
+                    input id="field-set-sound-blocked" type="text" value=soundBlocked change=setSoundBlocked placeholder="Built in" disabled=(not soundsOn) aria-label="Blocked Sound" testId="set-sound-blocked" width=340 flex-shrink=0
                   row
                     button press=tryDone aria-label="Play Done Sound" testId="try-sound-done"
                       text "Play Done Sound"
@@ -5136,7 +5144,7 @@ component Regina
                       button press=removeBg buttonStyle="bordered" destructive=true testId="theme-bg-remove"
                         text "Remove"
                   row
-                    input type="text" value=bgDraft input=editBgDraft placeholder="/path/to/picture.png" aria-label="Background image path" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="theme-bg-path"
+                    input id="field-theme-bg-path" type="text" value=bgDraft input=editBgDraft placeholder="/path/to/picture.png" aria-label="Background image path" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="theme-bg-path"
                     button press=useBgDraft disabled=(bgDraft.trim() == "") buttonStyle="bordered" testId="theme-bg-use"
                       text "Use"
                   if bgNow != ""
@@ -5153,7 +5161,7 @@ component Regina
                     text (bgError != "" ? bgError : "A PNG or JPEG, at most 32 MB, drawn behind the terminal text of every terminal in this theme. A low opacity keeps the text easy to read.") color=(bgError != "" ? ui.danger : ui.muted) testId="theme-bg-note"
                 section
                   row
-                    input type="search" value=themeQuery input=filterThemes placeholder="Filter Themes" aria-label="Filter Themes" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="themes-filter"
+                    input id="field-themes-filter" type="search" value=themeQuery input=filterThemes placeholder="Filter Themes" aria-label="Filter Themes" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 testId="themes-filter"
                 // The same list the theme picker of a tab, a space or a host shows (ThemeSection).
                 if themeShown.filter(t => not t.light).length > 0
                   ThemeSection(title="Dark", themes=themeShown.filter(t => not t.light), chosen=themeId, hi="", prefix="theme-", first=0, onPick=setTheme, onHover=noHover)
@@ -5227,7 +5235,7 @@ component Regina
                     text "Behaviour"
                   row
                     text "Scrollback Lines"
-                    input type="number" value=`${scrollback}` change=setScrollback min=500 max=100000 step=500 aria-label="Scrollback Lines" testId="set-scrollback"
+                    input id="field-set-scrollback" type="number" value=`${scrollback}` change=setScrollback min=500 max=100000 step=500 aria-label="Scrollback Lines" testId="set-scrollback"
                   row
                     text "Bell Haptic"
                     input type="checkbox" switch checked=bellHaptic change=setBell aria-label="Bell Haptic" testId="set-bell"
@@ -5248,16 +5256,16 @@ component Regina
                       text "File Manager Link"
                     row
                       text "Link" flex-shrink=0
-                      input value=fileLinkTemplate change=setFileLinkTemplate placeholder="sftp://{user}@{host}{port}{path}" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link" flex=1 min-width=0 testId="set-file-link"
+                      input id="field-set-file-link" value=fileLinkTemplate change=setFileLinkTemplate placeholder="sftp://{user}@{host}{port}{path}" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link" flex=1 min-width=0 testId="set-file-link"
                     row
                       text "User" flex-shrink=0
-                      input value=fileLinkUser change=setFileLinkUser placeholder="From the host" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link User" flex=1 min-width=0 testId="set-file-link-user"
+                      input id="field-set-file-link-user" value=fileLinkUser change=setFileLinkUser placeholder="From the host" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link User" flex=1 min-width=0 testId="set-file-link-user"
                     row
                       text "Host" flex-shrink=0
-                      input value=fileLinkHost change=setFileLinkHost placeholder="From the connection" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Host" flex=1 min-width=0 testId="set-file-link-host"
+                      input id="field-set-file-link-host" value=fileLinkHost change=setFileLinkHost placeholder="From the connection" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Host" flex=1 min-width=0 testId="set-file-link-host"
                     row
                       text "Port" flex-shrink=0
-                      input value=fileLinkPort change=setFileLinkPort placeholder="22" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Port" flex=1 min-width=0 testId="set-file-link-port"
+                      input id="field-set-file-link-port" value=fileLinkPort change=setFileLinkPort placeholder="22" autocapitalize="off" autocorrect="off" spellcheck=false aria-label="File Manager Link Port" flex=1 min-width=0 testId="set-file-link-port"
                     footer
                       text "Ctrl+click (Cmd+click on a Mac) a file path a program printed, or right-click it, to open it in your file manager. Only paths that exist where the terminal runs are links. A terminal on this computer opens the folder itself; one on another machine opens this link, which the file manager mounts over SSH: {user}, {host}, {port} and {path} are filled in, and an empty field is taken from the connection." testId="file-link-hint"
                 else
@@ -5281,23 +5289,23 @@ component Regina
                     input type="checkbox" switch checked=fontLigatures change=setFontLigatures aria-label="Ligatures" testId="set-ligatures"
                   row
                     text "Padding Sides"
-                    input type="number" value=`${paddingX}` change=setPaddingX min=0 max=64 step=1 aria-label="Padding Sides" testId="set-padding-x"
+                    input id="field-set-padding-x" type="number" value=`${paddingX}` change=setPaddingX min=0 max=64 step=1 aria-label="Padding Sides" testId="set-padding-x"
                   row
                     text "Padding Top and Bottom"
-                    input type="number" value=`${paddingY}` change=setPaddingY min=0 max=64 step=1 aria-label="Padding Top and Bottom" testId="set-padding-y"
+                    input id="field-set-padding-y" type="number" value=`${paddingY}` change=setPaddingY min=0 max=64 step=1 aria-label="Padding Top and Bottom" testId="set-padding-y"
                   row
                     text "Minimum Contrast"
-                    input type="number" value=`${minimumContrast}` change=setContrast min=1 max=21 step=0.5 aria-label="Minimum Contrast" testId="set-contrast"
+                    input id="field-set-contrast" type="number" value=`${minimumContrast}` change=setContrast min=1 max=21 step=0.5 aria-label="Minimum Contrast" testId="set-contrast"
                   row
                     text "Cell Width"
-                    input type="number" value=`${cellWidth}` change=setCellWidth min=0.8 max=2 step=0.1 aria-label="Cell Width" testId="set-cell-width"
+                    input id="field-set-cell-width" type="number" value=`${cellWidth}` change=setCellWidth min=0.8 max=2 step=0.1 aria-label="Cell Width" testId="set-cell-width"
                   row
                     text "Scroll Speed"
-                    input type="number" value=`${scrollSpeed}` change=setScrollSpeed min=0.1 max=5 step=0.1 aria-label="Scroll Speed" testId="set-scroll-speed"
+                    input id="field-set-scroll-speed" type="number" value=`${scrollSpeed}` change=setScrollSpeed min=0.1 max=5 step=0.1 aria-label="Scroll Speed" testId="set-scroll-speed"
                   // Another screen's larger grid, shown through a viewport (a pinch over it sets this too); 0 is the smallest that reads.
                   row
                     text "Other Screen's Text Size"
-                    input type="number" value=`${viewFont}` change=setViewFont min=0 max=36 step=0.5 aria-label="Other Screen's Text Size, 0 for Automatic" testId="set-view-font"
+                    input id="field-set-view-font" type="number" value=`${viewFont}` change=setViewFont min=0 max=36 step=0.5 aria-label="Other Screen's Text Size, 0 for Automatic" testId="set-view-font"
                   footer
                     text "Minimum Contrast moves text colours until they reach that ratio (1 leaves them as the program drew them). Cell Width stretches or narrows each cell around the font's own."
                 section
@@ -5343,7 +5351,7 @@ component Regina
                   header
                     text "Keyboard Shortcuts"
                   row
-                    input type="search" value=keyQuery input=searchKeys placeholder="Search shortcuts" aria-label="Search Shortcuts" testId="keys-search" flex=1 min-width=0
+                    input id="field-keys-search" type="search" value=keyQuery input=searchKeys placeholder="Search shortcuts" aria-label="Search Shortcuts" testId="keys-search" flex=1 min-width=0
                   footer
                     text "Click a shortcut, then type the new keys. Esc cancels, Backspace removes it. Changes are saved to keys.json and work at once."
                 if keysState.problem != ""
@@ -5449,7 +5457,7 @@ component Regina
                     header
                       text machSel
                     row
-                      input type="text" value=machDraft input=setMachDraft aria-label="New name" testId="machine-rename-input" flex=1 min-width=0
+                      input id="field-machine-rename" type="text" value=machDraft input=setMachDraft aria-label="New name" testId="machine-rename-input" flex=1 min-width=0
                     button press=renameMachine testId="machine-rename"
                       text "Rename"
                     button press=removeMachine testId="machine-remove"
@@ -5458,9 +5466,9 @@ component Regina
                   header
                     text "Add a Machine"
                   row
-                    input type="text" value=machTarget input=setMachTarget placeholder=(machVia ? "Command that reaches it" : "user@host or an ssh name") aria-label="Machine address" testId="machine-target" flex=1 min-width=0
+                    input id="field-machine-target" type="text" value=machTarget input=setMachTarget placeholder=(machVia ? "Command that reaches it" : "user@host or an ssh name") aria-label="Machine address" testId="machine-target" flex=1 min-width=0
                   row
-                    input type="text" value=machName input=setMachName placeholder="Name (optional)" aria-label="Machine name" testId="machine-name" flex=1 min-width=0
+                    input id="field-machine-name" type="text" value=machName input=setMachName placeholder="Name (optional)" aria-label="Machine name" testId="machine-name" flex=1 min-width=0
                   row
                     text "Reach It With a Command"
                     input type="checkbox" switch checked=machVia change=setMachVia aria-label="Reach It With a Command" testId="machine-via"
@@ -5960,7 +5968,7 @@ component Regina
       // showModal'd dialog with a field that is not author-painted). Hence the
       // surface: `-exact-secondary-background`, padding, corners and width.
       dialog id="rename" role="alertdialog" aria-label="Rename Session" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
-        input value=renameDraft input=editRename aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="rename-field"
+        input id="field-rename" value=renameDraft input=editRename aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="rename-field"
         button press=rename commandfor="rename" command="close" disabled=(renameDraft.trim() == "") testId="rename-save"
           text "Rename"
         button commandfor="rename" command="close" testId="rename-cancel"
@@ -5972,7 +5980,7 @@ component Regina
         button commandfor="close" command="close" testId="close-cancel"
           text "Cancel"
       dialog id="ws-rename" role="alertdialog" aria-label=(wsTab != "" ? "Rename Tab" : "Rename Space") background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
-        input value=wsDraft input=editWsDraft aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="ws-rename-field"
+        input id="field-ws-rename" value=wsDraft input=editWsDraft aria-label="Name" autofocus=true width="18rem" max-width="100%" testId="ws-rename-field"
         button press=wsRenameSave commandfor="ws-rename" command="close" testId="ws-rename-save"
           text "Rename"
         button commandfor="ws-rename" command="close" testId="ws-rename-cancel"
@@ -5987,7 +5995,7 @@ component Regina
         if wtSeq == "" or wt.loading
           progress aria-label="Looking at the repository" testId="wt-loading"
         if wt.ready
-          input value=wtText input=wtEdit submit=wtSubmit placeholder=(wtMode == "open" ? "Filter worktrees" : "Branch name") aria-label=(wtMode == "open" ? "Filter Worktrees" : "Branch Name") autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true width="100%" box-sizing="border-box" testId="wt-field"
+          input id="field-wt" value=wtText input=wtEdit submit=wtSubmit placeholder=(wtMode == "open" ? "Filter worktrees" : "Branch name") aria-label=(wtMode == "open" ? "Filter Worktrees" : "Branch Name") autocapitalize="off" autocorrect="off" spellcheck=false autofocus=true width="100%" box-sizing="border-box" testId="wt-field"
         if wtMode == "open" and wt.ready
           scroll display="flex" flex-direction="column" max-height=280 overflow-y="auto" testId="wt-list"
             for r in wt.rows key=r.path
@@ -6021,7 +6029,7 @@ component Regina
               text "Bot" font-weight=500
               text (tg.token == "own" ? `This tab's own ${tg.bot}` : (tg.generalBot != "" ? `The general ${tg.generalBot}, from Settings > General > Telegram` : "No general bot yet: set one in Settings > General > Telegram, or give this tab its own.")) font="-exact-footnote" color=ui.muted testId="tg-bot"
               row gap=8
-                input value=tgToken input=tgEditToken submit=tgSaveToken type="password" placeholder=(tg.token == "own" ? "Replace this tab's bot token" : "This tab's own bot token (from @BotFather)") aria-label="Bot Token for This Tab" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-token"
+                input id="field-tg-token" value=tgToken input=tgEditToken submit=tgSaveToken type="password" placeholder=(tg.token == "own" ? "Replace this tab's bot token" : "This tab's own bot token (from @BotFather)") aria-label="Bot Token for This Tab" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-token"
                 button press=tgSaveToken disabled=(tgToken.trim() == "" or tg.busy) testId="tg-token-save"
                   text "Set"
               if tg.token == "own"
@@ -6030,7 +6038,7 @@ component Regina
             column gap=4
               text "Chat" font-weight=500
               row gap=8
-                input value=(tgChatEdit ? tgChat : tg.chat) input=tgEditChat submit=tgSaveChat placeholder="Chat id, such as -1001234567890" aria-label="Chat ID" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-chat"
+                input id="field-tg-chat" value=(tgChatEdit ? tgChat : tg.chat) input=tgEditChat submit=tgSaveChat placeholder="Chat id, such as -1001234567890" aria-label="Chat ID" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-chat"
                 button press=tgSaveChat disabled=(not tgChatEdit or tg.busy) testId="tg-chat-save"
                   text (tg.linked ? "Set" : "Link")
               if tg.chats.length > 0
@@ -6064,7 +6072,7 @@ component Regina
               column gap=4
                 text "Allowed Senders" font-weight=500
                 row gap=8
-                  input value=(tgAllowEdit ? tgAllow : tg.allow) input=tgEditAllow submit=tgSaveAllow placeholder="Telegram user ids, such as 12345678, 23456789" aria-label="Allowed Senders" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-allow"
+                  input id="field-tg-allow" value=(tgAllowEdit ? tgAllow : tg.allow) input=tgEditAllow submit=tgSaveAllow placeholder="Telegram user ids, such as 12345678, 23456789" aria-label="Allowed Senders" autocapitalize="off" autocorrect="off" spellcheck=false flex=1 min-width=0 background-color=ui.bg color=ui.fg border-width=1 border-style="solid" border-color=ui.border border-radius=8 padding="6px 8px" testId="tg-allow"
                   button press=tgSaveAllow disabled=(not tgAllowEdit or tg.busy) testId="tg-allow-save"
                     text "Save"
               row align-items="center" gap=8
@@ -6143,13 +6151,13 @@ component Regina
               text "Save"
       dialog id="file-download" role="alertdialog" aria-label="Download File" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="30rem"
         text (desktop ? "Save a file of this terminal's machine into Downloads." : "Get a file of this terminal's machine: pick where to save it in the share sheet.") font="-exact-footnote" color=ui.muted
-        input value=dlDraft input=editDlDraft aria-label="Path" placeholder="Path (relative: from the terminal's folder)" autofocus=true width="24rem" max-width="100%" testId="download-field"
+        input id="field-download" value=dlDraft input=editDlDraft aria-label="Path" placeholder="Path (relative: from the terminal's folder)" autofocus=true width="24rem" max-width="100%" testId="download-field"
         button press=dlSave commandfor="file-download" command="close" testId="download-save"
           text "Download"
         button commandfor="file-download" command="close" testId="download-cancel"
           text "Cancel"
       dialog id="pane-rename" role="alertdialog" aria-label="Rename Pane" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
-        input value=paneDraft input=editPaneDraft aria-label="Name" placeholder="Name (empty: unnamed)" autofocus=true width="18rem" max-width="100%" testId="pane-rename-field"
+        input id="field-pane-rename" value=paneDraft input=editPaneDraft aria-label="Name" placeholder="Name (empty: unnamed)" autofocus=true width="18rem" max-width="100%" testId="pane-rename-field"
         button press=paneRenameSave commandfor="pane-rename" command="close" testId="pane-rename-save"
           text "Rename"
         button commandfor="pane-rename" command="close" testId="pane-rename-cancel"
@@ -6167,7 +6175,7 @@ component Regina
         button commandfor="ws-close" command="close" testId="ws-close-cancel"
           text "Cancel"
       dialog id="host-rename" role="alertdialog" aria-label="Rename Host" background-color=ui.raised padding=20 border-radius=16 width="calc(100% - 48px)" max-width="26rem"
-        input value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true width="18rem" max-width="100%" testId="host-rename-field"
+        input id="field-host-rename" value=hostDraft input=editHostDraft aria-label="Host Name" autofocus=true width="18rem" max-width="100%" testId="host-rename-field"
         button press=saveHostName commandfor="host-rename" command="close" disabled=(hostDraft.trim() == "") testId="host-rename-save"
           text "Rename"
         button commandfor="host-rename" command="close" testId="host-rename-cancel"
