@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Packages Regina's Exact macOS app (the native AppKit host, mobile/regina) as a
+# tarball to unpack on a Mac, built here on Linux through the Apple cross SDK:
+# Exact's own macOS build assumes a Mac, so Regina patches the SDK
+# (mobile/patches/exact/0001-macos-cross-from-linux.patch) and this script
+# drives that cross build, checks the .app and wraps it.
+#
+#   scripts/mobile/package-macos                  # build the app, then package it
+#   scripts/mobile/package-macos --arch x86_64    # an Intel Mac build
+#   scripts/mobile/package-macos --skip-build     # package the .app Exact already built
+#   scripts/mobile/package-macos --dry-run        # print what it would do
+#   scripts/mobile/package-macos --out DIR        # where to write (default ~/apk-outbox)
+#
+# Output, named after HEAD's short sha (inside: the tarball and its checksum):
+#   $OUT_DIR/regina-exact-macos-<sha8>.tar.gz             Apple silicon (the default)
+#   $OUT_DIR/regina-exact-macos-x86_64-<sha8>.tar.gz      Intel Macs (--arch x86_64)
+#   ... .tar.gz.sha256                                    sha256sum format, the file name only
+#
+# The tarball, all owned root:root and sorted for reproducibility (mtime is the
+# commit's), under regina-exact-macos[-x86_64]-<sha8>/:
+#   Regina.app/        the whole bundle exactly as Exact built it (symlinks and modes kept)
+#   README.txt         how to launch it past Gatekeeper, the keyboard, pairing
+#
+# Nothing is signed with a credential: Exact signs the app ad hoc with rcodesign
+# (no Developer ID, no notarization, no Apple account), and nothing here needs a
+# key or the network.
+#
+# Environment:
+#   REGINA_MACOS_APP      package this Regina.app instead of building (no build at all)
+#   REGINA_OUT_DIR        default output directory (~/apk-outbox)
+#   REGINA_MIN_FREE_GB    free space required before starting (25)
+#   EXACT_APPLE_SDK       the Apple cross SDK (default ~/.swiftpm/swift-sdks/darwin.artifactbundle)
+#   RCODESIGN             rcodesign, which signs ad hoc (default: PATH, then ~/.local/bin)
+#   ZIG                   zig 0.16.0 for libghostty-vt (default: mise's zig@0.16.0)
+#
+# The build takes /tmp/exact-rust-build.lock (REGINA_BUILD_LOCK) so two Exact
+# Rust builds never run at once on a shared machine, and refuses to start with
+# less than REGINA_MIN_FREE_GB GB free.
+set -euo pipefail
+# shellcheck source=scripts/mobile/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+OUT_DIR="${REGINA_OUT_DIR:-$HOME/apk-outbox}"
+ARCH="arm64"
+SKIP_BUILD=0
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --arch) [ "$#" -ge 2 ] || die "--arch needs arm64 or x86_64"; ARCH="$2"; shift 2 ;;
+    --arch=*) ARCH="${1#*=}"; shift ;;
+    --out) [ "$#" -ge 2 ] || die "--out needs a directory"; OUT_DIR="$2"; shift 2 ;;
+    --out=*) OUT_DIR="${1#*=}"; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+
+# --arch sparc: an Exact app exists for the two Mac architectures only.
+case "$ARCH" in
+  arm64)
+    triple=aarch64-apple-darwin
+    libs_arch=arm64
+    file_arch=arm64
+    suffix=""
+    ;;
+  x86_64)
+    triple=x86_64-apple-darwin
+    libs_arch=x86_64
+    file_arch=x86_64
+    suffix="-x86_64"
+    ;;
+  *) die "unknown architecture: $ARCH (arm64 = Apple silicon, the default; x86_64 = Intel Macs)" ;;
+esac
+
+sha8="$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null)" || die "no git checkout at $ROOT"
+[ -n "$sha8" ] || die "no HEAD commit in $ROOT"
+mtime="$(git -C "$ROOT" log -1 --format=%ct HEAD)"
+name="regina-exact-macos$suffix-$sha8"
+tar="$OUT_DIR/$name.tar.gz"
+sumfile="$tar.sha256"
+log="$OUT_DIR/$name.exact.log"
+libs_csv="host,macos-$libs_arch"
+patch="$ROOT/mobile/patches/exact/0001-macos-cross-from-linux.patch"
+sdk="${EXACT_APPLE_SDK:-$HOME/.swiftpm/swift-sdks/darwin.artifactbundle}"
+members=(Regina.app/Contents/MacOS/Regina Regina.app/Contents/Info.plist README.txt)
+
+# rcodesign signs the app ad hoc; Exact and the check below both run it.
+signer="${RCODESIGN:-$(command -v rcodesign || true)}"
+[ -n "$signer" ] || [ ! -x "$HOME/.local/bin/rcodesign" ] || signer="$HOME/.local/bin/rcodesign"
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "dry-run: lock $BUILD_LOCK, need ${MIN_FREE_GB} GB free on $OUT_DIR"
+  if [ -n "${REGINA_MACOS_APP:-}" ]; then
+    echo "dry-run: app $REGINA_MACOS_APP (REGINA_MACOS_APP: no build)"
+  else
+    [ "$SKIP_BUILD" = 1 ] && echo "dry-run: --skip-build: no fresh build; the command only reports the .app Exact has"
+    echo "dry-run: EXACT_MAC_TARGET=$triple; scripts/build-mobile-libs.sh --target $libs_csv (when not built)"
+    echo "dry-run: stage $sdk into mobile/.build/darwin.artifactbundle and ${signer:-rcodesign} into mobile/.build/bin/rcodesign"
+    echo "dry-run: (cd mobile/regina && bun --no-env-file .vendor/exact/host/apple/build.mjs . --distribution --unsigned --json)  # log: $log"
+  fi
+  echo "dry-run: verify Regina.app: Mach-O $file_arch, LC_BUILD_VERSION macos 14.0, every dylib incl libexact_gpu.dylib, AppIcon.icns, Info.plist, ad hoc signature, no ELF"
+  echo "dry-run: stage $name/ as root:root, mtime @$mtime"
+  echo "dry-run:   $name/Regina.app/  (the whole bundle, symlinks and modes kept)"
+  for m in "${members[@]}"; do echo "dry-run:   $name/$m"; done
+  echo "dry-run: tar -C <stage> --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
+  echo "dry-run: sha256sum -> $sumfile"
+  echo "dry-run: verify tar tzf and sha256sum -c"
+  echo "dry-run: -> $tar"
+  exit 0
+fi
+
+mkdir -p "$OUT_DIR"
+gb="$(free_gb "$OUT_DIR")"
+[ "$gb" -ge "$MIN_FREE_GB" ] || die "only ${gb} GB free on $OUT_DIR, need ${MIN_FREE_GB} (REGINA_MIN_FREE_GB)"
+
+# The lock is never held around a script that takes it too: here it is taken and
+# released around the libraries, then taken again for the Exact build.
+lock() {
+  exec 9>"$BUILD_LOCK"
+  note "waiting for $BUILD_LOCK"
+  flock -w 3600 9 || die "could not take $BUILD_LOCK within an hour"
+}
+unlock() { exec 9>&-; }
+
+app=""
+if [ -n "${REGINA_MACOS_APP:-}" ]; then
+  dir="$(cd "$(dirname "${REGINA_MACOS_APP%/}")" 2>/dev/null && pwd)" \
+    || die "REGINA_MACOS_APP=$REGINA_MACOS_APP is not a path this machine has"
+  app="$dir/$(basename "${REGINA_MACOS_APP%/}")"
+  [ -d "$app" ] || die "REGINA_MACOS_APP=$REGINA_MACOS_APP is not an .app bundle (a directory)"
+  note "packaging $app (REGINA_MACOS_APP: no build)"
+else
+  # libghostty-vt for this Mac and for this Linux host: Exact links the crossterm
+  # slice into the app. build-mobile-libs.sh works them out; this only runs it.
+  if [ "$SKIP_BUILD" = 1 ]; then
+    note "--skip-build: not building the libraries either"
+  elif ! "$ROOT/scripts/build-mobile-libs.sh" --verify-only --target "$libs_csv" >/dev/null 2>&1; then
+    if [ -z "${ZIG:-}" ]; then
+      zig_root=""
+      if command -v mise >/dev/null 2>&1; then zig_root="$(mise where zig@0.16.0 2>/dev/null || true)"; fi
+      [ -z "$zig_root" ] || ZIG="$zig_root/zig"
+    fi
+    [ -z "${ZIG:-}" ] || [ -x "$ZIG" ] || die "no zig at $ZIG (ZIG): install it with 'mise install zig@0.16.0' or set ZIG"
+    [ -n "${ZIG:-}" ] || die "no zig: install it with 'mise install zig@0.16.0' or set ZIG"
+    lock
+    note "building libghostty-vt for $libs_csv"
+    in_mobile ZIG -- ../scripts/build-mobile-libs.sh --target "$libs_csv"
+    unlock
+  fi
+
+  # The Exact SDK at the pin, with Regina's macOS patch applied (fetch-exact
+  # does both): without the patch Exact takes the Mac target from this host.
+  sdk_dir="$APP_DIR/.vendor/exact"
+  [ -d "$sdk_dir" ] || die "no Exact SDK at $sdk_dir: run scripts/mobile/fetch-exact"
+  [ -f "$patch" ] || die "no $patch"
+  git -C "$sdk_dir" apply --check --reverse "$patch" >/dev/null 2>&1 \
+    || die "Regina's macOS patch is not applied to the Exact SDK at $sdk_dir: run scripts/mobile/fetch-exact"
+  [ -d "$APP_DIR/node_modules" ] \
+    || die "no $APP_DIR/node_modules: run 'bun install --frozen-lockfile' in mobile/regina (or 'bun --no-env-file install --frozen-lockfile' via in_mobile)"
+  # rustup writes ~/.rustup, which safewrap cannot, so it is checked and never run here.
+  command -v rustup >/dev/null 2>&1 || die "rustup not found: it installs the Mac target Exact cross-compiles to"
+  # The SDK's own pin (rust-toolchain.toml), which Exact's scripts build with: it moves with EXACT_SDK_PIN.
+  rust="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$sdk_dir/rust-toolchain.toml" 2>/dev/null | head -1)"
+  [ -n "$rust" ] || die "no Rust channel in $sdk_dir/rust-toolchain.toml"
+  rustup target list --toolchain "$rust" --installed 2>/dev/null | grep -qx "$triple" \
+    || die "the pinned Rust toolchain has no $triple target: run 'rustup target add --toolchain $rust $triple'"
+
+  [ -d "$sdk" ] || die "no Apple SDK at $sdk (EXACT_APPLE_SDK: Exact's scripts/fetch-sdk.sh makes a darwin.artifactbundle)"
+  [ -n "$signer" ] || die "rcodesign not found: set RCODESIGN or put it on PATH (it signs the app ad hoc)"
+  [ -x "$signer" ] || die "rcodesign at $signer is not executable"
+  command -v llvm-otool >/dev/null 2>&1 || die "no llvm-otool (LLVM's llvm-otool): the .app cannot be checked without it"
+
+  # A sandbox that sees only the repository cannot read an SDK elsewhere: link it
+  # in (hard links cost no space on the same filesystem, else it is copied once).
+  sdk_staged="$MOBILE/.build/darwin.artifactbundle"
+  if use_safewrap; then
+    if [ "${sdk#"$MOBILE"/}" = "$sdk" ]; then
+      if [ ! -d "$sdk_staged" ]; then
+        note "staging $sdk into $sdk_staged"
+        mkdir -p "$MOBILE/.build"
+        cp -al "$sdk" "$sdk_staged" 2>/dev/null || { rm -rf -- "$sdk_staged"; cp -a "$sdk" "$sdk_staged"; }
+      fi
+      sdk="$sdk_staged"
+    fi
+    if [ "${signer#"$MOBILE"/}" = "$signer" ]; then
+      mkdir -p "$MOBILE/.build/bin"
+      cp -f "$signer" "$MOBILE/.build/bin/rcodesign"
+      signer="$MOBILE/.build/bin/rcodesign"
+    fi
+  fi
+
+  # A Mac target built on Linux: Exact's macTriple and bakeTarget read this.
+  export EXACT_MAC_TARGET="$triple"
+  export EXACT_FEEDBACK=0
+  export EXACT_APPLE_SDK="$sdk"
+  export EXACT_APPLE_CODESIGN="$signer"
+  lock
+  if [ "$SKIP_BUILD" = 1 ]; then
+    # Exact has no "report the path only": this is the same command, and its
+    # cargo build relinks nothing while the sources are unchanged.
+    note "--skip-build: asking Exact for the .app it already built"
+  fi
+  note "bun exact host/apple/build.mjs . --distribution --unsigned --json ($triple; log: $log)"
+  set +e
+  REGINA_APP_VERSION="$(regina_version)"; export REGINA_APP_VERSION
+  REGINA_GIT_SHA="$(regina_git_sha)"; export REGINA_GIT_SHA
+  in_mobile EXACT_FEEDBACK EXACT_APPLE_SDK EXACT_APPLE_CODESIGN ZIG EXACT_MAC_TARGET EXACT_VERSION EXACT_BUILD_NUMBER REGINA_APP_VERSION REGINA_GIT_SHA \
+    -- bash -c 'cd regina && exec bun --no-env-file .vendor/exact/host/apple/build.mjs . "$@"' bash --distribution --unsigned --json \
+    >"$log.json" 2>"$log"
+  status=$?
+  set -e
+  unlock
+  result="$(tail -n 1 "$log.json" 2>/dev/null || true)"
+  [ "$status" = 0 ] || die "exact macos failed ($status): ${result:-no JSON}; see $log"
+  app="$(printf '%s' "$result" | bun -e 'const r = JSON.parse(await Bun.stdin.text()); if (!r.path) { console.error(r.error ?? "no path"); process.exit(1) } console.log(r.path)')" \
+    || die "exact printed no .app path: $result"
+  # Relative paths are the working directory's, which is mobile/.
+  case "$app" in /*) ;; *) app="$MOBILE/$app" ;; esac
+  app="${app%/}"
+  [ -d "$app" ] || die "exact reported $app, which is not an .app bundle"
+  rm -f "$log.json"
+  note "built $app"
+fi
+
+app="${app%/}"
+[ -d "$app" ] || die "no .app bundle at $app"
+
+# The bundle is checked before it is packaged: a Mac cannot be asked here, so
+# everything a wrong cross build gets wrong is looked at from this side, by name.
+exe="$app/Contents/MacOS/Regina"
+plist="$app/Contents/Info.plist"
+icns="$app/Contents/Resources/AppIcon.icns"
+[ -f "$exe" ] || die "no Contents/MacOS/Regina in $app (CFBundleExecutable is Regina)"
+[ -f "$plist" ] || die "no Contents/Info.plist in $app"
+file_out="$(file -b "$exe")"
+case "$file_out" in
+  *"Mach-O 64-bit $file_arch executable"*) ;;
+  *) die "Contents/MacOS/Regina is not a Mach-O 64-bit $file_arch executable: $file_out" ;;
+esac
+note "Contents/MacOS/Regina: $file_out"
+
+otool_out="$(llvm-otool -l "$exe")" || die "llvm-otool cannot read Contents/MacOS/Regina"
+build_platform="$(printf '%s\n' "$otool_out" | awk '/cmd LC_BUILD_VERSION/{ seen = 1 } seen && /platform /{ print $2; exit }')"
+build_minos="$(printf '%s\n' "$otool_out" | awk '/cmd LC_BUILD_VERSION/{ seen = 1 } seen && /minos /{ print $2; exit }')"
+[ "$build_platform" = 1 ] || die "Contents/MacOS/Regina has no LC_BUILD_VERSION platform 1 (macos): '${build_platform:-none}'"
+[ "$build_minos" = "14.0" ] || die "Contents/MacOS/Regina targets macOS '${build_minos:-none}', not 14.0"
+note "Contents/MacOS/Regina: LC_BUILD_VERSION platform 1 (macos), minos $build_minos"
+
+dylibs=("$app/Contents/MacOS/"*.dylib)
+[ -e "${dylibs[0]}" ] || die "no .dylib in $app/Contents/MacOS, so the terminal canvas (libexact_gpu.dylib) is missing"
+gpu_seen=0
+for dylib in "${dylibs[@]}"; do
+  file_out="$(file -b "$dylib")"
+  case "$file_out" in
+    *Mach-O*"$file_arch"*) ;;
+    *) die "Contents/MacOS/${dylib##*/} is not a Mach-O $file_arch library: $file_out" ;;
+  esac
+  [ "${dylib##*/}" = libexact_gpu.dylib ] && gpu_seen=1
+done
+[ "$gpu_seen" = 1 ] || die "no libexact_gpu.dylib in $app/Contents/MacOS (the terminal canvas draws nothing without it)"
+note "Contents/MacOS/*.dylib: ${#dylibs[@]} Mach-O $file_arch libraries, libexact_gpu.dylib among them"
+
+[ -f "$icns" ] || die "no Contents/Resources/AppIcon.icns in $app"
+icns_magic="$(head -c 4 "$icns")" || die "cannot read Contents/Resources/AppIcon.icns"
+[ "$icns_magic" = icns ] || die "Contents/Resources/AppIcon.icns does not start with 'icns' (got '$icns_magic')"
+note "Contents/Resources/AppIcon.icns: an icns ($(wc -c <"$icns" | tr -d ' ') bytes)"
+
+grep -aEq 'CFBundleExecutable</key>[[:space:]]*<string>Regina</string>' "$plist" \
+  || die "Contents/Info.plist does not name CFBundleExecutable Regina"
+grep -aEq 'CFBundleIdentifier</key>[[:space:]]*<string>com\.patcito\.regina</string>' "$plist" \
+  || die "Contents/Info.plist does not name CFBundleIdentifier $APP_ID"
+note "Contents/Info.plist: CFBundleExecutable Regina, CFBundleIdentifier $APP_ID"
+
+# Ad hoc is what this build is: no Developer ID, no notarization, no credentials.
+[ -n "$signer" ] && [ -x "$signer" ] || die "no rcodesign to check the signature (set RCODESIGN or put it on PATH)"
+sig="$("$signer" print-signature-info "$exe" 2>&1)" || die "rcodesign cannot read the signature of Contents/MacOS/Regina: $sig"
+case "$sig" in
+  *ADHOC*) ;;
+  *) die "Contents/MacOS/Regina is not ad hoc signed: $(printf '%s\n' "$sig" | grep -m1 'flags:' || true)" ;;
+esac
+note "Contents/MacOS/Regina: ad hoc signed (rcodesign: CodeSignatureFlags(ADHOC))"
+
+elf="$(find "$app" -type f -exec file {} + | grep 'ELF' || true)"
+[ -z "$elf" ] || die "the bundle holds an ELF file, so it is not a Mac build:
+$elf"
+note "the bundle holds no ELF file"
+
+stage="$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+pkg="$stage/$name"
+mkdir -p "$pkg"
+
+note "staging $name/"
+cp -a "$app" "$pkg/Regina.app"
+
+cat >"$pkg/README.txt" <<EOF
+Regina $sha8 — the Exact native macOS app
+========================================
+
+Regina is a terminal for regina-core hosts. This tarball holds one app:
+Regina.app, the native macOS app Exact built for this release, for Apple
+silicon (the -x86_64 tarball is the Intel Mac build). It pairs with a
+regina-core host (rgn or regina-core) running on a machine you own; on its own it
+shows the app and its Connect screen. It needs macOS 14 or newer.
+
+This build is NOT signed by an Apple Developer ID and NOT notarized
+--------------------------------------------------------------------
+It is only ad hoc signed, so Gatekeeper blocks the first launch with "Regina
+can't be opened because Apple cannot check it for malicious software" (or "is
+damaged"). That is expected: nothing here went through Apple. There is no
+Apple account, key or certificate behind this app.
+
+Launching it anyway
+-------------------
+1. Unpack the tarball and drag Regina.app to /Applications.
+2. Either right-click (or Control-click) Regina.app and choose Open, then
+   Open again in the dialog;
+   or run this in Terminal and open it normally:
+     xattr -dr com.apple.quarantine /Applications/Regina.app
+3. On macOS 15 and later the dialog may have no Open button. After the first
+   blocked launch, open System Settings, go to Privacy & Security, scroll down
+   to the message about Regina and press "Open Anyway".
+
+Keyboard and mouse
+------------------
+  Cmd+C                     copy the selection
+  Cmd+V                     paste
+  Cmd+plus / Cmd+minus      larger / smaller font
+  Cmd+0                     the default font size
+  Option                    sends Alt to the program (Settings, Keyboard)
+  Ctrl+C                    plain Ctrl+C is the program's own interrupt
+  mouse drag                select text
+  double click              select the word under the pointer
+  triple click              select the line
+  Shift + drag              select even while a program has the mouse
+  two-finger scroll         scroll the scrollback
+  resizing the window       resizes the terminal
+
+Connecting to a host
+--------------------
+Run "rgn pair" (or "regina-core pair") on the machine with the sessions. It
+prints a QR code and a regina://pair?... link: copy that link and paste it into
+the app's Connect to Remote Host field, confirm, and the session list appears.
+A Mac has no pairing camera in the window, so the app shows a paste field
+instead of a scanner.
+
+Pairing tokens and host pins are kept in the macOS Keychain, as the app's own
+login keychain items ("regina-hosts"). macOS may ask once, the first time, to
+allow Regina access to the Keychain.
+
+How this build was made
+-----------------------
+It was cross-compiled on Linux with the Apple cross SDK: there is no Mac behind
+it, so its author has not launched it on one. This is built on Linux with the
+Apple cross SDK; report problems.
+EOF
+chmod 644 "$pkg/README.txt"
+
+note "tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
+tar -C "$stage" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$mtime" -czf "$tar" "$name"
+sha="$(sha256sum "$tar" | awk '{print $1}')"
+( cd "$OUT_DIR" && printf '%s  %s\n' "$sha" "$name.tar.gz" >"$name.tar.gz.sha256" )
+
+note "verifying $tar"
+tar tzf "$tar" >/dev/null || die "tar tzf cannot read $tar"
+for m in "${members[@]}"; do
+  tar tzf "$tar" "$name/$m" >/dev/null 2>&1 || die "the tarball has no $name/$m"
+done
+( cd "$OUT_DIR" && sha256sum -c "$name.tar.gz.sha256" >/dev/null ) || die "$sumfile does not match $tar"
+
+note "wrote $sumfile"
+printf '%s\n' "$tar"
+printf '%s  %s\n' "$sha" "$name.tar.gz"

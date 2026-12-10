@@ -1,0 +1,25 @@
+# Code shared by the Regina apps that is not part of the core: local echo
+# prediction (mobile/crates/regina-terminal and the Exact desktop host use it),
+# the direct-connection wire format the clients speak (regina-wire, used by
+# mobile/crates/regina-client) and the libghostty-vt bindings (ghostty-sys,
+# raw and generated, used by the server and the echo tests; ghostty-vt, safe,
+# used by mobile/crates/regina-vt). The pinned Ghostty checkout all of them
+# build from lives in vendor/ghostty.
+[workspace]
+members = ["echo-predict", "ghostty-sys", "regina-wire"]
+# ghostty-vt links the same native library as ghostty-sys, which Cargo refuses
+# within one workspace: it is its own workspace (ghostty-vt/Cargo.toml).
+exclude = ["ghostty-vt"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# On top of clippy's defaults.
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"

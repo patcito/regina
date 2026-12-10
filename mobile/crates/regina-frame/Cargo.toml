@@ -1,0 +1,14 @@
+[package]
+name = "regina-frame"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Regina mobile: the terminal frame a canvas draws, its wire codec, themes, cell metrics and the canvas's touch gestures (no libghostty)"
+
+# Standalone so `cargo test` runs here; as a path dependency of the Exact data
+# crate and the GPU module this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_frame"

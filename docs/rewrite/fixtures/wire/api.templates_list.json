@@ -1,0 +1,20 @@
+{
+  "example": {
+    "templates": [
+      {
+        "command": "cat",
+        "description": "echoes its task",
+        "name": "echoer"
+      }
+    ]
+  },
+  "shape": {
+    "templates": [
+      {
+        "command": "string",
+        "description": "string",
+        "name": "string"
+      }
+    ]
+  }
+}

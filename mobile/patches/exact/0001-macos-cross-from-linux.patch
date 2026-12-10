@@ -1,0 +1,96 @@
+Regina patch to the Exact SDK pin (mobile/EXACT_SDK_PIN): building the macOS app on Linux.
+Applied by scripts/mobile/fetch-exact after it checks the pin out; the pin itself does not move.
+
+Exact's own macOS build assumes a Mac: it takes the Mac target from the build machine
+(`rustc -vV` host, `process.arch`), makes the app icon with `iconutil` and checks signatures with
+`codesign --verify`. With the Apple cross SDK (EXACT_APPLE_SDK, the same one the iOS cross build uses)
+the rest of the pipeline already works on Linux: the Rust crates link through ld64.lld, SwiftPM builds
+ExactMac for macosx, and rcodesign signs ad hoc. This patch supplies what was missing, all of it on
+Linux only (a Mac runs the unpatched paths):
+  - scripts/app.mjs     bakeTarget('macos') is the Mac target (aarch64-apple-darwin, or EXACT_MAC_TARGET)
+  - host/apple/build.mjs macTriple follows that target, not the Linux host's architecture
+  - host/apple/toolchain.mjs  `iconutil` and `codesign --verify` have portable stand-ins
+  - host/apple/iconutil.mjs   builds the .icns from the iconset's PNGs
+
+diff --git a/host/apple/build.mjs b/host/apple/build.mjs
+index 7c168e8a0..e7160e61b 100644
+--- a/host/apple/build.mjs
++++ b/host/apple/build.mjs
+@@ -139,7 +139,7 @@ export { compiledTargets, deploymentTargets };
+ /** The Swift triple for an app's iOS build, at its `minimumOS` or at `os`. */
+ export const iosTripleFor = (app, device, tv = false, os = deploymentTargets(app).ios) =>
+   tv ? `arm64-apple-tvos${os}${device ? '' : '-simulator'}` : device ? `arm64-apple-ios${os}` : `${iosTriple.split('-')[0]}-apple-ios${os}-simulator`;
+-export const macTriple = `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macosx`;
++export const macTriple = `${(process.platform === 'linux' ? (process.env.EXACT_MAC_TARGET ?? 'aarch64-apple-darwin').startsWith('aarch64') : process.arch === 'arm64') ? 'arm64' : 'x86_64'}-apple-macosx`;
+ export const moduleTripleFor = (app, ios, device = false, tv = false, targets = deploymentTargets(app)) =>
+   ios ? iosTripleFor(app, device, tv, targets.ios) : `${macTriple}${targets.macos}`;
+ /** App-owned Apple paths, shared by builder and launchers. @ref LLP 1036.000 §2 */
+diff --git a/host/apple/iconutil.mjs b/host/apple/iconutil.mjs
+new file mode 100644
+index 000000000..ce30393f9
+--- /dev/null
++++ b/host/apple/iconutil.mjs
+@@ -0,0 +1,29 @@
++// `iconutil -c icns <dir>.iconset -o <file>.icns` for builds without macOS: the .icns container
++// is a big-endian `icns` header and one chunk per PNG (type, length, PNG bytes).
++import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
++import { resolve } from 'node:path';
++
++// The iconset's file names and the chunk type each becomes (Apple's icns PNG types).
++const TYPES = {
++  'icon_16x16.png': 'icp4', 'icon_16x16@2x.png': 'ic11', 'icon_32x32.png': 'icp5', 'icon_32x32@2x.png': 'ic12',
++  'icon_128x128.png': 'ic07', 'icon_128x128@2x.png': 'ic13', 'icon_256x256.png': 'ic08', 'icon_256x256@2x.png': 'ic14',
++  'icon_512x512.png': 'ic09', 'icon_512x512@2x.png': 'ic10',
++};
++
++export function icns(directory) {
++  const chunks = readdirSync(directory).filter(name => TYPES[name]).sort().map(name => {
++    const png = readFileSync(resolve(directory, name)), head = Buffer.alloc(8);
++    head.write(TYPES[name], 0, 'ascii'); head.writeUInt32BE(8 + png.length, 4);
++    return Buffer.concat([head, png]);
++  });
++  if (!chunks.length) throw new Error(`iconutil: no icon_*.png in ${directory}`);
++  const body = Buffer.concat(chunks), head = Buffer.alloc(8);
++  head.write('icns', 0, 'ascii'); head.writeUInt32BE(8 + body.length, 4);
++  return Buffer.concat([head, body]);
++}
++
++if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.argv[1])}`).href) {
++  const args = process.argv.slice(2), set = args[args.indexOf('icns') + 1] ?? args[2], out = args[args.indexOf('-o') + 1];
++  if (args[0] !== '-c' || args[1] !== 'icns' || !set || !out) { console.error('usage: iconutil -c icns <dir>.iconset -o <file>.icns'); process.exit(2); }
++  writeFileSync(out, icns(set));
++}
+diff --git a/host/apple/toolchain.mjs b/host/apple/toolchain.mjs
+index 631b9f19a..d7bd7ae74 100644
+--- a/host/apple/toolchain.mjs
++++ b/host/apple/toolchain.mjs
+@@ -227,6 +227,8 @@ export function appleCommand(command, args, { macDevelopmentSign, ...options } =
+     if (basename(source) !== 'Payload') throw new Error('host/apple: portable IPA archives require a Payload directory');
+     return ['zip', ['-q', '-r', '-y', output, 'Payload'], { ...options, cwd: dirname(source) }];
+   }
++  // A signature check (codesign --verify) is rcodesign's signature read (its verify is documented as unreliable), on the path the check names.
++  if (command === 'codesign' && args.includes('--verify')) return [env.EXACT_APPLE_CODESIGN ?? 'rcodesign', ['print-signature-info', args.at(-1)], options];
+   if (command === 'codesign' && args.includes('--sign')) return [...portableSigning(args, env), options];
+   if (command === 'plutil') return [...plistCommand(args), options];
+   if (command === 'swift' && args[0] === 'build') {
+@@ -275,6 +277,7 @@ export function appleCommand(command, args, { macDevelopmentSign, ...options } =
+   }
+   if (command === 'actool') return [process.execPath, [fileURLToPath(new URL('./car.mjs', import.meta.url)), ...args], options];
+   if (command === 'assetutil' && args[0] === '--info' && args.length === 2) return [process.execPath, [fileURLToPath(new URL('./car.mjs', import.meta.url)), ...args], options];
++  if (command === 'iconutil') return [process.execPath, [fileURLToPath(new URL('./iconutil.mjs', import.meta.url)), ...args], options];
+   if (command === 'sips') return [process.execPath, [fileURLToPath(new URL('./image.mjs', import.meta.url)), ...args], options];
+   const llvm = { dsymutil: 'dsymutil', lipo: 'llvm-lipo', otool: 'llvm-otool', nm: 'llvm-nm', size: 'llvm-size', strip: 'llvm-strip', install_name_tool: 'llvm-install-name-tool' };
+   if (Object.hasOwn(llvm, command)) command = appleLLVMTool(llvm[command], env);
+diff --git a/scripts/app.mjs b/scripts/app.mjs
+index af5f7600f..a4192c2b5 100644
+--- a/scripts/app.mjs
++++ b/scripts/app.mjs
+@@ -868,6 +868,8 @@ export const windowsFile = (app, path) => basename(path) === `${app.crate('windo
+ export function bakeTarget(platform) {
+   if (platform === 'web') return 'wasm32-unknown-unknown';
+   if (platform === 'ios') return 'aarch64-apple-ios';
++  // A Mac app built on Linux (the Apple cross SDK) is cross-compiled: its target is the Mac's, not this host's.
++  if (platform === 'macos' && process.platform === 'linux') return process.env.EXACT_MAC_TARGET ?? 'aarch64-apple-darwin';
+   // Ask the pinned toolchain's rustc for the host triple, which names the build's output folder (the Linux host builds on macOS too); the pinned rustc answers even when rustup has no default.
+   const result = spawnSync('rustc', ['-vV'], { cwd: ROOT, env: PINNED_RUST ? { ...process.env, RUSTUP_TOOLCHAIN: PINNED_RUST } : process.env, encoding: 'utf8' });
+   const host = /^host: (.+)$/m.exec(result.stdout ?? '')?.[1];

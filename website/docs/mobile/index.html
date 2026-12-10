@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Pair Android or iOS and pick up a terminal from your phone.">
+  <title>Mobile guide · Regina</title>
+  <link rel="icon" href="../../media/regina.png">
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="../../"><img src="../../media/regina.png" alt="" width="34" height="34"> Regina</a>
+    <nav aria-label="Main"><a href="../">Docs</a><a href="../../#demo">Demos</a><a href="https://github.com/patcito/regina">GitHub ↗</a></nav>
+  </header>
+  <main class="wrap" id="main">
+    <div class="docs-title"><h1>Mobile guide</h1><p>Pair Android or iOS and pick up a terminal from your phone.</p></div>
+    <div class="docs-layout">
+      <nav class="docs-toc" aria-label="Documentation">
+        <a href="../">Quick start</a><a href="../desktop/">Desktop guide</a><a href="../mobile/" aria-current="page">Mobile guide</a><a href="../cli/">CLI and agent skills</a><a href="../network/">Tailscale and Headscale</a><a href="../#integrations">Integrations</a>
+      </nav>
+      <div class="docs-content">
+        <section id="install">
+          <h2>Install Regina for Android or iOS</h2>
+          <p>Install the signed app from your project’s distribution or tester channel. Availability depends on the release. The <a href="https://github.com/patcito/regina/releases/latest">latest release</a> lists downloadable artifacts, and the <a href="https://github.com/patcito/regina/blob/main/mobile/README.md#releasing-the-mobile-apps">mobile build guide</a> covers distributing your own build. Keep the same signing identity on Android to update without reinstalling. To compile, sign, and sideload Regina onto an iPhone from source, use the <a href="../regina-ios-install/SKILL.md">iOS install agent skill</a>.</p>
+          <p>Register the phone and core host on the same <a href="../network/">Tailscale or Headscale network</a>, then connect the VPN on the phone. For LAN use, the phone still needs a route to the private address where the core listens.</p>
+        </section>
+        <section id="pairing">
+          <h2>Pair with a core</h2>
+          <ol>
+            <li>On the machine that will run your terminals, install the core and run <code>rgn server start</code> under your own account.</li>
+            <li>Inspect the listener setup with <code>rgn pair --dry-run</code>. When the bind address is correct, run <code>rgn pair</code> at the terminal and review any prompt before accepting.</li>
+            <li>In Regina on the phone, open <strong>Connect</strong> and scan the QR code. You can also open the pairing link on the device. Pair each terminal host you want to reach directly.</li>
+            <li>Select that host and attach to a terminal. To verify that you are using the same session, type a harmless command such as <code>pwd</code> and check the matching terminal on desktop.</li>
+          </ol>
+          <p>The pairing QR contains the shared Regina authentication token and the host’s certificate fingerprint. Keep it private and use it only from a trusted host. If someone saw it, rotate the token on the core, restart it, and pair your devices again. Removing a host from one phone does not rotate the server’s shared token.</p>
+        </section>
+        <section id="daily-use">
+          <h2>Use your terminals from a phone</h2>
+          <p>Choose the host and session on Home. Use the session switcher to move between terminals and the Agents view to jump to a blocked task. The accessory keyboard provides keys such as Ctrl, Esc, Tab, and arrows. Attach again after moving between networks or between your phone and desktop.</p>
+          <p>Use Find for scrollback and long-press for selection. On supported terminals, tap a printed file path to open Regina’s file browser, then preview or share the file. <a href="https://github.com/patcito/regina/blob/main/docs/file-manager.md">Mobile file browser guide</a></p>
+        </section>
+        <section id="troubleshooting">
+          <h2>Troubleshoot a phone connection</h2>
+          <ul>
+            <li><strong>No direct listener.</strong> On the core host check the configured private bind, <code>rgn server status</code>, and whether the port is actually bound. A laptop’s SSH connection alone does not make the core reachable from the phone.</li>
+            <li><strong>Pairing times out.</strong> Confirm the VPN is connected to the expected control server. Verify network policy and the host firewall allow the Regina port from the phone’s identity. Reconnect the VPN after a network change if the client stopped syncing.</li>
+            <li><strong>Certificate mismatch.</strong> Verify the core identity with its administrator. Regenerate the pairing code after a deliberate reinstall or certificate rotation.</li>
+            <li><strong>Reinstall required.</strong> Android cannot update across signing keys. If you knowingly switch signing channels, use a fresh pairing after reinstalling because app-local connection settings can be lost.</li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap"><a class="brand" href="../../">Regina</a><div><a href="../">Documentation</a><a href="https://github.com/patcito/regina/releases/latest">Releases</a></div></footer>
+</body>
+</html>

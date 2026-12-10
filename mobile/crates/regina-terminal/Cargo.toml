@@ -1,0 +1,24 @@
+[package]
+name = "regina-terminal"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Regina mobile: one attached terminal (VT model, scrollback, selection, input encoding, echo prediction) and the frame its canvas draws"
+
+# Standalone so `cargo test` runs here; as a path dependency of the Exact data
+# crate and the GPU module this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_terminal"
+
+[dependencies]
+regina-vt = { path = "../regina-vt" }
+regina-frame = { path = "../regina-frame" }
+# Echo prediction and sequenced input, shared (shared/echo-predict).
+regina-echo = { path = "../../../shared/echo-predict" }
+serde_json = "1"
+regex = "1"
+fancy-regex = "0.16"
+

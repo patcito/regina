@@ -1,0 +1,14 @@
+# Mobile build output and scratch (see mobile/README.md). server/ keeps its
+# own .gitignore file.
+/mobile/libs/
+/mobile/dist/
+/mobile/.build/
+/mobile/crates/*/target/
+/mobile/**/.vendor/
+/shared/target/
+# scripts/check-mobile.sh (the mobile crates, checked on vm-ft)
+/target-mobile/
+/shared/ghostty-vt/target/
+/dist/
+/docs/rewrite/conformance/target
+/.p/

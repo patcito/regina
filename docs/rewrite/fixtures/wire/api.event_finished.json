@@ -1,0 +1,32 @@
+{
+  "example": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "data": {
+        "exit_code": 2,
+        "finished_ms": 0,
+        "reason": "exited",
+        "signal": null
+      },
+      "seq": 4,
+      "terminal": "t2",
+      "type": "finished"
+    }
+  },
+  "shape": {
+    "jsonrpc": "string",
+    "method": "string",
+    "params": {
+      "data": {
+        "exit_code": "number",
+        "finished_ms": "number",
+        "reason": "string",
+        "signal": null
+      },
+      "seq": "number",
+      "terminal": "string",
+      "type": "string"
+    }
+  }
+}

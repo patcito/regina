@@ -1,0 +1,83 @@
+{
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "Regina",
+  "short_name": "Regina",
+  "id": "com.patcito.regina",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "assets/icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icon-adaptive.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "maskable monochrome"
+    }
+  ],
+  "app": {
+    "id": "com.patcito.regina",
+    "name": "Regina"
+  },
+  "host": {
+    "ios": {
+      "minimumOS": "17.0",
+      "deviceFamily": [
+        "iphone",
+        "ipad"
+      ],
+      "urlSchemes": [
+        "regina"
+      ]
+    },
+    "android": {
+      "urlSchemes": [
+        "regina"
+      ]
+    },
+    "linux": {},
+    "windows": {
+      "window": {
+        "width": 1100,
+        "height": 720,
+        "minWidth": 480,
+        "minHeight": 360
+      }
+    },
+    "macos": {
+      "minimumOS": "14.0",
+      "window": {
+        "width": 1100,
+        "height": 720,
+        "minWidth": 480,
+        "minHeight": 360
+      },
+      "presenter": "native"
+    }
+  },
+  "deploy": {
+    "store": {
+      "ios": "0",
+      "linux": "0",
+      "macos": "0",
+      "windows": "0"
+    }
+  },
+  "variants": {
+    "dev": {
+      "idSuffix": ".dev",
+      "name": "Regina Dev"
+    }
+  },
+  "rust": {
+    "data": {
+      "crate": "regina-data",
+      "type": "regina_data::Regina"
+    }
+  }
+}

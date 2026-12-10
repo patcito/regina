@@ -1,0 +1,282 @@
+// The terminal canvas. With a frame (a phone: data/src/terminal.rs's session
+// for the terminal, encoded by regina-frame) it is the GPU canvas of gpu/
+// (regina-render: libghostty-vt's grid as quads over a glyph atlas, with the
+// selection, scrollback, the cursor and the echo-prediction overlay); the
+// canvas's taps, drags, pinches and size go back through `onMessage`. Without
+// one (the theme preview, the headless Linux host the screens' tests run on,
+// the bake) it draws `lines` as rows of styled text. Its props are the
+// interface the terminal screen and the theme preview use.
+//
+//   terminalKey   `host~terminal`, the session the canvas attaches to ("preview": none)
+//   frame         the encoded frame (terminalFrame's `frame`), "" for the text rows
+//   onMessage     the canvas's messages (regina-frame's `Msg`): send them to terminalMessage
+//   lines         rows of styled runs (colours already resolved against the theme)
+//   background, foreground, cursor     the theme's colours
+//   cursorCol, cursorRow               the cursor's cell (-1: hidden)
+//   fontFamily, fontSize, lineHeight   Settings › Terminal (the canvas uses the size)
+//   cursorShape   "block" | "bar" | "underline"; cursorBlink
+//   echoPrediction, predictionUnderline  Settings › Terminal (only when the host has regina_echo)
+//   scrollbackLines   lines of history to keep (Settings › Terminal; 0: none, the theme preview)
+//   bellHaptic        a BEL in the output plays a haptic
+//   viewFont      the text size of the viewport over another screen's larger grid (0: the smallest that reads)
+//   bgImage, bgOpacity, bgFit   the theme's background image behind the text: the data crate's prepared copy
+//                     (background.rs, "" for none), its opacity (0 to 1) and cover | contain | stretch
+//   tapLinks      a tap on the text-only grid opens a confirmed file path under it (the phone's layout: a tap on the
+//                 canvas does that itself, docs/file-manager.md)
+//   phone         phone layout: the canvas has no system context menu (its long press is its own, and the selection bar
+//                 replaces the menu, docs/selection.md), and the text-only grid selects on long press and drag
+
+shape Span
+  col: number
+  text: string
+  fg: string
+  bg: string
+  bold: bool
+  underline: bool
+
+shape Line
+  row: number
+  spans: Span[]
+
+// The terminal screen (data/src/terminal.rs): the frame the GPU canvas draws
+// (gpu/, regina-frame's codec), the program's title, the selected text, the
+// accessory bar's latches, and a link a tap opened.
+shape TermFrame
+  frame: string
+  title: string
+  selection: string
+  ended: string
+  ctrl: bool
+  alt: bool
+  // The bar's Shift: latched for the next key, and locked (a second tap) until tapped again.
+  shift: bool
+  shiftLock: bool
+  predicting: bool
+  preview: bool
+  generation: number
+  open: string
+  // What the input field holds after this answer (data/src/terminal.rs, regina-terminal's
+  // field.rs): a stock of sentinels, or "" while an input method composes.
+  reset: string
+  // What the view must write back with `setRangeText` because the field holds no
+  // sentinel at all (an empty field hears no Backspace): the stock, or "".
+  restock: string
+  // Text the view puts on the clipboard (a copy shortcut or the Copy menu on a host whose
+  // clipboard is Exact's own); "" when none, or when the data crate copied it itself (Linux).
+  copy: string
+  // The find bar of this terminal (regina-terminal's session): open, its query and flags, the number of
+  // matches, the one the bar is on (from 1, 0 none), and why the query cannot be searched.
+  findOpen: bool
+  findText: string
+  findCase: bool
+  findRegex: bool
+  findTotal: number
+  findIndex: number
+  findError: string
+  // The link under the last secondary click, and whether the program has the mouse (a secondary click is then its own).
+  // What a paste, a drop or a download wants said (sending, saved, refused): shown as a toast.
+  notice: string
+  ctxLink: string
+  mouse: bool
+  // A confirmed file path a tap (or Browse Files) opened in the app's file browser (docs/file-manager.md): its absolute
+  // path, ending in `/` for a folder; "" when none.
+  browse: string
+
+component TerminalCanvas
+  props
+    terminalKey: string
+    frame: string
+    onMessage: action
+    lines: Line[]
+    background: string
+    foreground: string
+    cursor: string
+    cursorCol: number
+    cursorRow: number
+    fontFamily: string
+    fontSize: number
+    lineHeight: number
+    cursorShape: string
+    cursorBlink: bool
+    echoPrediction: bool
+    predictionUnderline: bool
+    scrollbackLines: number
+    bellHaptic: bool
+    programMouse: bool
+    padding: number
+    paddingY: number
+    cellWidth: number
+    scrollbar: bool
+    scrollSpeed: number
+    viewFont: number
+    ligatures: bool
+    bgImage: string
+    bgOpacity: number
+    bgFit: string
+    tapLinks: bool
+    phone: bool
+  // The text-only grid's last press: its row and when (a double press selects).
+  state pressRow = -1
+  state pressAt = -1000
+  // The text-only grid's long press and drag (mirrors regina-frame's gesture on hosts that draw no canvas).
+  state holding = false
+  state selecting = false
+  state skipPress = false
+  state holdAt = 0
+  state holdRow = -1
+  state holdCol = 0
+  state holdX = 0
+  state holdY = 0
+  state holdOriginX = 0
+  state holdOriginY = 0
+  state selRow = -1
+  state selCol = -1
+  action heard(t: string)
+    onMessage(t)
+  // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
+  action menu(e: PointerEvent)
+    if programMouse and not e.shiftKey
+      preventDefault()
+  // The text-only grid's secondary click says which cell it was on, as the canvas's does (`context <col> <row>`): the menu
+  // then offers the link or file path under it. A cell is as wide as the cursor, a row as tall as a line.
+  action gridMenu(e: PointerEvent)
+    menu(e)
+    if terminalKey != "preview" and terminalKey != "pick-preview" and not (programMouse and not e.shiftKey)
+      let top = frame(`tline-${terminalKey}-0`)
+      onMessage(`context ${max(0, floor((e.clientX - top.x) / (fontSize * 0.6)))} ${max(0, floor((e.clientY - top.y) / (fontSize * lineHeight)))}`)
+  action lineDown(row: number, e: PointerEvent)
+    if phone and terminalKey != "preview" and terminalKey != "pick-preview"
+      let f = frame(`tline-${terminalKey}-${row}`)
+      holdOriginX = f.x
+      holdOriginY = f.y
+      holdRow = row
+      holdCol = max(0, floor((e.clientX - f.x) / (fontSize * 0.6)))
+      holdX = e.clientX
+      holdY = e.clientY
+      holdAt = performanceNow()
+      holding = true
+      selecting = false
+      skipPress = false
+  action lineMove(e: PointerEvent)
+    if holding
+      if not selecting
+        if performanceNow() - holdAt >= 450
+          selecting = true
+          selCol = holdCol
+          selRow = holdRow
+          onMessage(`select ${holdCol} ${holdRow} word`)
+        else if (e.clientX - holdX) * (e.clientX - holdX) + (e.clientY - holdY) * (e.clientY - holdY) > 100
+          holding = false
+      if selecting
+        let col = max(0, floor((e.clientX - holdOriginX) / (fontSize * 0.6)))
+        let r = max(0, holdRow + floor((e.clientY - holdOriginY) / (fontSize * lineHeight)))
+        if col != selCol or r != selRow
+          selCol = col
+          selRow = r
+          onMessage(`select-to ${col} ${r}`)
+  action lineUp(e: PointerEvent)
+    if holding
+      if not selecting and performanceNow() - holdAt >= 450
+        selecting = true
+        onMessage(`select ${holdCol} ${holdRow} word`)
+      if selecting
+        selecting = false
+        skipPress = true
+        onMessage("select-done")
+        onMessage("select-menu")
+      holding = false
+  action lineCancel
+    if selecting
+      selecting = false
+      onMessage("select-done")
+    holding = false
+  // The text-only grid (a host that draws no canvas: the headless one) selects as the canvas's double tap does: the
+  // word, or the whole URL over every row it wraps across, then the menu with Copy. A cell is as wide as the cursor.
+  action linePressed(row: number, e: MouseEvent)
+    if skipPress
+      skipPress = false
+    else
+      // Ctrl+click (Cmd+click on a Mac) opens the link or file path under the pointer, as the canvas's does
+      // (docs/file-links.md); the terminal says why when nothing there opens.
+      if (e.ctrlKey or e.metaKey) and terminalKey != "preview" and terminalKey != "pick-preview"
+        onMessage(`open-at ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
+      // A host that counts no clicks (the headless one says 1 each time) is told a second press by the time, as the canvas tells it.
+      let second = e.detail == 2 or (row == pressRow and performanceNow() - pressAt <= 320)
+      pressRow = row
+      pressAt = second ? -1000 : performanceNow()
+      // A single press may be a tap on a file path (`tap-wait <col> <row>`): the screen opens it once no second press
+      // follows, as the canvas waits before it opens a link, so a double press still selects the word and opens nothing.
+      if tapLinks and not second and terminalKey != "preview" and terminalKey != "pick-preview"
+        onMessage(`tap-wait ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
+      // The Settings previews draw sample lines of no terminal: nothing to select there.
+      if second and terminalKey != "preview" and terminalKey != "pick-preview"
+        onMessage(`select ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row} word`)
+        if not phone
+          onMessage("select-done")
+        onMessage("select-menu")
+  view
+    if frame != ""
+      if phone
+        canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+      else
+        canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+    else
+      scroll id=`grid-${terminalKey}` contextmenu=gridMenu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+        for l in lines key=l.row
+          row white-space="pre" min-height=(fontSize * lineHeight) id=`tline-${terminalKey}-${l.row}` pointerdown=lineDown(l.row) pointermove=lineMove pointerup=lineUp pointercancel=lineCancel press=linePressed(l.row) testId=`line-${terminalKey}-${l.row}`
+            for sp in l.spans key=sp.col
+              text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
+            if l.row == cursorRow
+              view width=(cursorShape == "bar" ? 2 : fontSize * 0.6) height=(cursorShape == "underline" ? 2 : fontSize * lineHeight) align-self=(cursorShape == "underline" ? "flex-end" : "auto") background-color=cursor opacity=0.8 aria-hidden=true testId=`cursor-${terminalKey}`
+
+// One pane of a split (desktop): the terminal canvas above, with its messages sent to `onMessage` together
+// with the pane's terminal key (the screen has one canvas per pane, and each message is for its own terminal).
+component PaneCanvas
+  props
+    terminalKey: string
+    focused: bool
+    frame: string
+    onMessage: action
+    lines: Line[]
+    background: string
+    foreground: string
+    cursor: string
+    cursorCol: number
+    cursorRow: number
+    fontFamily: string
+    fontSize: number
+    lineHeight: number
+    cursorShape: string
+    cursorBlink: bool
+    echoPrediction: bool
+    predictionUnderline: bool
+    scrollbackLines: number
+    bellHaptic: bool
+    programMouse: bool
+    padding: number
+    paddingY: number
+    cellWidth: number
+    scrollbar: bool
+    scrollSpeed: number
+    viewFont: number
+    ligatures: bool
+    bgImage: string
+    bgOpacity: number
+    bgFit: string
+  action heard(t: string)
+    onMessage(terminalKey, t)
+  // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
+  action menu(e: PointerEvent)
+    if programMouse and not e.shiftKey
+      preventDefault()
+  view
+    if frame != ""
+      canvas id="term-canvas" surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont) message=heard contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 aria-label="Terminal" testId=`canvas-${terminalKey}`
+    else
+      scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`
+        for l in lines key=l.row
+          row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`
+            for sp in l.spans key=sp.col
+              text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`) font-size=fontSize line-height=lineHeight white-space="pre" color=sp.fg background-color=sp.bg font-weight=(sp.bold ? 700 : 400) text-decoration=(sp.underline ? "underline" : "none")
+            if l.row == cursorRow
+              view width=(cursorShape == "bar" ? 2 : fontSize * 0.6) height=(cursorShape == "underline" ? 2 : fontSize * lineHeight) align-self=(cursorShape == "underline" ? "flex-end" : "auto") background-color=cursor opacity=0.8 aria-hidden=true testId=`cursor-${terminalKey}`

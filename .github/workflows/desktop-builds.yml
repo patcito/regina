@@ -1,0 +1,383 @@
+# What vm-ft cannot build: the Windows desktop app (Exact's Windows host needs
+# Windows, MSVC and the Windows SDK), the macOS desktop app and the macOS core
+# (a Mac), plus the tests only a real Windows can run on the core that vm-ft
+# cross-builds (ConPTY's own conhost, the named pipes' DACL and \\.\pipe\
+# listing, install.ps1 and both setup exes end to end).
+#
+# Triggers, and nothing else (no push, no pull_request, no schedule: macOS and
+# Windows runners are only spent on a release):
+#   - release: published (a release published by hand);
+#   - workflow_dispatch: started by release.yml after it publishes a release
+#     (with --ref <tag> and tag=<tag>), or by hand. With an empty `tag` it builds
+#     and tests and attaches nothing.
+#
+# With a tag, the last job attaches what passed its tests to that release,
+# regenerates install.sh / install.ps1 / regina-core.json with
+# scripts/release-installers.sh so they cover the new targets, and runs
+# release.yml again (desktop: false, publish_aur: false) to rewrite
+# SHA256SUMS.txt and the notes. The Linux release does not wait for any of it.
+#
+# Assets:
+#   regina-core-macos-aarch64.tar.gz, regina-core-macos-x86_64.tar.gz
+#   regina-app-macos-aarch64.zip                     Regina.app, ad hoc signed, not notarized
+#   regina-app-windows-x86_64.zip                    a Regina\ folder
+#   regina-app-windows-x86_64-setup.exe              per-user installer, carries regina-core.exe
+name: desktop-builds
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach the builds to (run with --ref <tag>); empty: build and test only'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-builds-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  BUN_VERSION: 1.4.4
+  ZIG_VERSION: 0.16.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos:
+    name: macOS core and app
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    # Xcode 27 (Swift 6.4): the Exact pin's Swift host needs Swift 6.4 or later,
+    # and macos-latest's default Xcode 26.6 has 6.3.
+    runs-on: xcode-27
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: The checkout is the tag being released
+        if: env.TAG != ''
+        run: |
+          [ "$GITHUB_REF" = "refs/tags/$TAG" ] || { echo "run with --ref $TAG (this run is on $GITHUB_REF)" >&2; exit 1; }
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: bash 5 first on PATH (macOS's /bin/bash is 3.2; the build scripts need 4+)
+        run: |
+          brew list bash >/dev/null 2>&1 || brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+          workspaces: |
+            server
+            docs/rewrite/conformance
+
+      # --- the core
+      - name: Server unit tests (macOS)
+        run: cargo test --manifest-path server/Cargo.toml --locked
+      - name: Build regina-core (aarch64, x86_64)
+        id: corebuild
+        run: scripts/macos/build-core.sh --out dist/macos
+      - name: Smoke test (launchd autostart, PTYs, restart and crash adoption, process facts, ports)
+        run: |
+          mkdir -p "$RUNNER_TEMP/core"
+          tar -xzf dist/macos/regina-core-macos-aarch64.tar.gz -C "$RUNNER_TEMP/core"
+          scripts/smoke-core.sh "$RUNNER_TEMP/core"
+      - name: install.sh and rgn update against a local release
+        if: ${{ !cancelled() && steps.corebuild.outcome == 'success' }}
+        run: scripts/test-release-installers.sh "$RUNNER_TEMP/core/regina-core"
+      - name: The Intel build runs (Rosetta)
+        if: ${{ !cancelled() && steps.corebuild.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/core-x86_64"
+          tar -xzf dist/macos/regina-core-macos-x86_64.tar.gz -C "$RUNNER_TEMP/core-x86_64"
+          file "$RUNNER_TEMP/core-x86_64/regina-core"
+          arch -x86_64 "$RUNNER_TEMP/core-x86_64/regina-core" --version
+      - name: Conformance suite (report only)
+        if: ${{ !cancelled() && steps.corebuild.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          cargo build --manifest-path server/Cargo.toml -p regina --locked
+          docs/rewrite/conformance/run.sh server/target/debug/regina-core --no-fail-fast -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/conformance.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-core
+          path: dist/macos/*.tar.gz
+          if-no-files-found: error
+
+      # --- the app (runs even when a core step failed: one run reports both)
+      - name: LLVM tools for the libghostty-vt archive check
+        if: ${{ !cancelled() }}
+        run: |
+          for f in llvm llvm@20 llvm@19 llvm@18; do
+            p="$(brew --prefix "$f" 2>/dev/null)/bin"
+            if [ -x "$p/llvm-ar" ]; then echo "LLVM_BIN=$p" >> "$GITHUB_ENV"; echo "LLVM at $p"; exit 0; fi
+          done
+          brew install llvm
+          echo "LLVM_BIN=$(brew --prefix llvm)/bin" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v4
+        if: ${{ !cancelled() }}
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-macos-
+      - name: Build Regina.app (Exact's macOS host)
+        id: app
+        if: ${{ !cancelled() }}
+        run: scripts/macos/build-app.sh --out dist/macos-app
+      - uses: actions/cache/save@v4
+        if: always() && steps.app.outcome != 'skipped'
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+      - name: App smoke test (install.sh --app, open, the app starts the core)
+        id: appsmoke
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        run: scripts/macos/smoke-app.sh dist/macos/regina-core-macos-aarch64.tar.gz dist/macos-app/regina-app-macos-aarch64.zip "$RUNNER_TEMP/shots"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.appsmoke.outcome == 'success' }}
+        with:
+          name: macos-app
+          path: dist/macos-app/regina-app-macos-*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-logs
+          path: |
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/conformance.log
+            dist/macos-app/*.json
+          if-no-files-found: ignore
+
+  windows-core:
+    # The release's own Windows core (cross-built on vm-ft) when it has one,
+    # else the same cross-build here on Linux (scripts/windows/build.sh).
+    name: Windows core (cross-built)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The release's Windows core
+        id: release
+        if: env.TAG != ''
+        run: |
+          mkdir -p dist/windows
+          if gh release download "$TAG" --pattern 'regina-core-windows-x86_64*' --dir dist/windows --clobber; then
+            ls -l dist/windows
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Ghostty sources (libghostty-vt)
+        if: steps.release.outputs.found != 'true'
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        if: steps.release.outputs.found != 'true'
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.release.outputs.found != 'true'
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        if: steps.release.outputs.found != 'true'
+        with:
+          key: windows
+          workspaces: server
+      - name: Cross-build the zip and the setup exe
+        if: steps.release.outputs.found != 'true'
+        run: scripts/windows/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-core
+          path: |
+            dist/windows/regina-core-windows-x86_64.zip
+            dist/windows/regina-core-windows-x86_64-setup.exe
+          if-no-files-found: error
+
+  windows-app:
+    name: Windows app
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    # Visual Studio 2022 (MSVC 14.4x): windows-latest's Visual Studio 18 STL
+    # refuses Zig 0.16's Clang 21, which builds libghostty-vt (build-app.sh).
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - name: LF line endings (the build applies patches and runs bash scripts)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Ghostty sources (libghostty-vt)
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-windows2022-
+      - name: Build the app (Exact's Windows host, x86_64-pc-windows-msvc)
+        id: app
+        run: scripts/windows/build-app.sh --out dist/windows-app
+      - uses: actions/cache/save@v4
+        if: always() && steps.app.outcome != 'skipped'
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-app-zip
+          path: |
+            dist/windows-app/regina-app-windows-x86_64.zip
+            dist/windows-app/app-exe.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-app-logs
+          path: dist/windows-app/*.json
+          if-no-files-found: ignore
+
+  windows-smoke:
+    # Real Windows, what Wine cannot show: the core on ConPTY's own conhost,
+    # \\.\pipe\ and the pipe's DACL, install.ps1 and both setup exes end to end,
+    # the installed app opening and starting the core.
+    name: Windows smoke tests and app installer
+    needs: [windows-core, windows-app]
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-core
+          path: dist/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-app-zip
+          path: dist/windows-app
+      - name: unzip in Git Bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
+      - name: Core smoke test (pipes, ConPTY, restart and crash adoption, DACL)
+        run: |
+          mkdir -p "$RUNNER_TEMP/core"
+          unzip -q dist/windows/regina-core-windows-x86_64.zip -d "$RUNNER_TEMP/core"
+          scripts/smoke-core.sh "$RUNNER_TEMP/core"
+      - name: Inno Setup
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] && ! command -v iscc >/dev/null; then
+            choco install innosetup -y --no-progress
+          fi
+      - name: The app installer (regina-app-windows-x86_64-setup.exe, with regina-core.exe)
+        id: setup
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/app"
+          unzip -q dist/windows-app/regina-app-windows-x86_64.zip -d "$RUNNER_TEMP/app"
+          scripts/windows/package-app.sh "$RUNNER_TEMP/app/Regina" "$(tr -d '\r\n' < dist/windows-app/app-exe.txt)" dist/windows-app "$RUNNER_TEMP/core/regina-core.exe"
+      - name: install.ps1, both setup exes, the installed app (opens, owns a window, starts the core)
+        id: installs
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          scripts/windows/smoke-install.sh dist/windows/regina-core-windows-x86_64.zip dist/windows/regina-core-windows-x86_64-setup.exe \
+            dist/windows-app/regina-app-windows-x86_64.zip dist/windows-app/regina-app-windows-x86_64-setup.exe "$RUNNER_TEMP/shots"
+      - uses: actions/upload-artifact@v4
+        if: ${{ success() }}
+        with:
+          name: windows-app
+          path: |
+            dist/windows-app/regina-app-windows-x86_64.zip
+            dist/windows-app/regina-app-windows-x86_64-setup.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-logs
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+
+  publish:
+    # Attaches what passed its tests (a failed job's assets are not there), then
+    # refreshes the installers, the manifest, SHA256SUMS.txt and the notes.
+    name: Attach to the release
+    needs: [macos, windows-core, windows-smoke]
+    if: always() && !cancelled() && (github.event.release.tag_name || inputs.tag) != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{macos-core,macos-app,windows-app}'
+          path: assets
+          merge-multiple: true
+      - name: Attach the desktop assets and refresh the installers
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          new=(assets/regina-core-macos-*.tar.gz assets/regina-app-*.zip assets/regina-app-*-setup.exe)
+          [ "${#new[@]}" -gt 0 ] || { echo "nothing passed its tests: nothing to attach" >&2; exit 1; }
+          printf 'attaching %s\n' "${new[@]}"
+          # The installers describe every core archive of the release.
+          for f in regina-core-linux-x86_64.tar.gz regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe; do
+            gh release download "$TAG" --pattern "$f" --dir assets --clobber
+          done
+          scripts/release-installers.sh "$TAG" assets
+          gh release upload "$TAG" "${new[@]}" assets/install.sh assets/install.ps1 assets/regina-core.json --clobber
+      - name: Checksums and notes (release.yml, without Linux rebuild, AUR or another desktop run)
+        run: gh workflow run release.yml --ref main -f tag="$TAG" -f build_linux=false -f publish_aur=false -f desktop=false

@@ -1,0 +1,58 @@
+{
+  "example": {
+    "agents": [
+      {
+        "agent": "claude",
+        "file": "<root>",
+        "live": true,
+        "note": "",
+        "status": "set",
+        "value": "auto"
+      },
+      {
+        "agent": "codex",
+        "file": null,
+        "live": false,
+        "note": "not installed here",
+        "status": "absent",
+        "value": null
+      },
+      {
+        "agent": "opencode",
+        "file": "<root>",
+        "live": true,
+        "note": "",
+        "status": "set",
+        "value": "system"
+      },
+      {
+        "agent": "agy",
+        "file": null,
+        "live": false,
+        "note": "not installed here",
+        "status": "absent",
+        "value": null
+      },
+      {
+        "agent": "grok",
+        "file": "<root>",
+        "live": false,
+        "note": "",
+        "status": "set",
+        "value": "groknight"
+      }
+    ]
+  },
+  "shape": {
+    "agents": [
+      {
+        "agent": "string",
+        "file": "string",
+        "live": "bool",
+        "note": "string",
+        "status": "string",
+        "value": "string"
+      }
+    ]
+  }
+}

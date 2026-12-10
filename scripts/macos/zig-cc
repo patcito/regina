@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# C compiler for type-checking the Apple targets on Linux (check-env.sh):
+# `zig cc` for the architecture cc-rs asks for. cc-rs names the target in
+# clang's spelling (--target=arm64-apple-macosx, -arch arm64), which Zig does
+# not take; the target is passed in Zig's instead.
+set -euo pipefail
+zig=${ZIG:-zig}
+target=aarch64-macos
+args=()
+skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case $a in
+    --target=x86_64-* | --target=x86_64h-*) target=x86_64-macos ;;
+    --target=*) ;;
+    -mmacosx-version-min=*) ;;
+    -arch) skip=1 ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec "$zig" cc -target "$target" "${args[@]}"

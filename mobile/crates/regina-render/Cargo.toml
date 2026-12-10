@@ -1,0 +1,31 @@
+[package]
+name = "regina-render"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Regina mobile: a terminal frame to positioned quads over a glyph atlas (what the GPU module draws), and the same picture rasterized on the CPU for tests"
+
+# Standalone so `cargo test` runs here; as a path dependency of the GPU module
+# this table is ignored.
+[workspace]
+
+[lib]
+name = "regina_render"
+
+[dependencies]
+regina-frame = { path = "../regina-frame" }
+# The glyph rasterizer Exact's own text stack and the desktop's render tests use.
+swash = "=0.2.10"
+
+[dev-dependencies]
+regina-terminal = { path = "../regina-terminal" }
+png = "0.17"
+
+[[bench]]
+name = "frame"
+harness = false
+
+[[bench]]
+name = "ligatures"
+harness = false

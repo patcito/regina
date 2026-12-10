@@ -1,0 +1,10 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:04.500
+Typing in Regina Desktop echoes immediately and mirrors live to the same session on Android.
+
+00:00:04.500 --> 00:00:09.500
+Agent diffs and test output stream in lockstep across desktop panes and the phone.
+
+00:00:09.500 --> 00:00:15.000
+Replying from Android syncs straight back to Regina Desktop without switching sessions.

@@ -1,0 +1,22 @@
+# regina-core: this computer's core (rgn)
+
+# How new shells start. An array: ignored by the import.
+shell = ["/bin/zsh", "-lc"]
+
+# Where `rgn attach` runs. The import leaves this alone.
+socket = "/run/user/1000/regina-core/default.sock"
+
+# Where clients connect, and the shared token they authenticate with.
+quic_listen = "0.0.0.0:4433"
+tcp_listen = "0.0.0.0:4434"
+quic_auth_token = "fixture-token-0123456789abcdef"
+
+notes = true
+detach_key = "ctrl+\\"
+
+# A client's own key: the import stops at the first table header, so nothing
+# below is read as this core's own settings.
+[quic_clients.phone]
+name = "phone"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+quic_listen = "203.0.113.9:9999"

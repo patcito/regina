@@ -1,0 +1,27 @@
+Painted desktop hosts on Linux: an Alt chord is a shortcut, as a Control chord is.
+
+`hardware_key` sends a Control or Meta chord to `key_down_with`, so the page's
+`keycapture` and `key` handlers hear it whatever has the focus. An Alt chord
+went down the typing path instead: with a text field focused (a terminal's
+input, any `input`), Alt+9 or Alt+H arrived as the text "9" or "h" and no
+`keycapture` handler heard it, so a keys.json binding on an Alt chord (Alt+1
+spaces, Alt+h/j/k/l panes, Alt+] tabs) did nothing while a terminal had the
+keyboard, and typed the character into the program instead. Alt+character types
+nothing on Linux (macOS's Option does, so this is Linux only).
+
+diff --git a/host/painted/src/surface_controls.rs b/host/painted/src/surface_controls.rs
+index 191e50624..8692e7bd4 100644
+--- a/host/painted/src/surface_controls.rs
++++ b/host/painted/src/surface_controls.rs
+@@ -422,7 +422,10 @@ impl<D: DataSource> Presenter<D> {
+         // A Control or Meta chord is a shortcut, as a browser's: the focus's
+         // `key` handlers hear it (the root's with nothing focused), and no
+         // canvas or control starts with it.
+-        if down && self.held & 0b1100_1100 != 0 {
++        // On Linux an Alt chord is one too: Alt+character types nothing there (macOS's Option does),
++        // and a focused text field must not take it as text before the page's `keycapture` hears it.
++        let chord = if cfg!(target_os = "linux") { 0b1111_1100 } else { 0b1100_1100 };
++        if down && self.held & chord != 0 {
+             let name = if code == "NumpadEnter" { "Enter" } else { key };
+             self.key_down_with(name, code, repeat, self.host.now());
+             return;

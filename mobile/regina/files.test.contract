@@ -1,0 +1,38 @@
+// The desktop's settings.json, driven headless against a scratch folder that
+// tests/run.sh fills before the run (REGINA_APP_HOME):
+//
+//   {"font_size": 17, "echo_prediction": false, "zoom": 1.5, "theme": "graphite"}
+//
+// the shape an earlier install's file has. run.sh checks the file afterwards: the
+// font size this run changed is written back, the keys the app does not own are not touched.
+// app.test.contract runs with REGINA_SETTINGS_FILE=off, so no test there sees another's choice.
+
+epoch "2027-01-15T10:00:00Z"
+
+test "settings.json seeds the settings it holds and leaves the others at the app's own"
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state fontSize == 17
+  expect state echoPrediction == false
+  expect state fontFamily == "System Mono"
+  expect state cursorBlink == true
+
+test "a setting changed in the app is written back to settings.json"
+  stored demoMode true
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  expect state fontSize == 17
+  tap "space-demostudio~storefront"
+  clock settle
+  clock +1000
+  clock data
+  type "terminal-input" key "Control+="
+  expect state fontSize == 18
+  clock +1000
+  clock data
+  clock +1000
+  clock data

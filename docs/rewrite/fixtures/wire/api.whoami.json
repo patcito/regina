@@ -1,0 +1,42 @@
+{
+  "example": {
+    "core": {
+      "id": "<id>",
+      "name": "<host>"
+    },
+    "host": "<host>",
+    "pid": 0,
+    "route": [
+      {
+        "addr": "<root>",
+        "kind": "local"
+      }
+    ],
+    "session": "c",
+    "user": {
+      "name": "pe",
+      "uid": 0
+    },
+    "version": "0.1.39"
+  },
+  "shape": {
+    "core": {
+      "id": "string",
+      "name": "string"
+    },
+    "host": "string",
+    "pid": "number",
+    "route": [
+      {
+        "addr": "string",
+        "kind": "string"
+      }
+    ],
+    "session": "string",
+    "user": {
+      "name": "string",
+      "uid": "number"
+    },
+    "version": "string"
+  }
+}

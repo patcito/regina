@@ -1,0 +1,12 @@
+{
+  "example": {
+    "started": null,
+    "status": null,
+    "turn": 0
+  },
+  "shape": {
+    "started": null,
+    "status": null,
+    "turn": "number"
+  }
+}

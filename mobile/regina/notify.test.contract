@@ -1,0 +1,99 @@
+// Clicking a desktop notification, driven headless. tests/run.sh runs this file with
+// REGINA_NOTIFY_CLICKED=1: the data crate then takes every Linux notification as clicked
+// at once (instead of `notify-send --wait`), so the click comes back through notifyClicks
+// as a real one does. The demo's Turborepo build finishes 20 s in, the Claude Code session
+// finishes its turn 40 s in, the Codex session asks for permission again 45 s in.
+
+epoch "2027-01-15T10:00:00Z"
+
+test "a notification's click opens its terminal and offers once to turn that kind off for that agent"
+  stored demoMode true
+  prefer permission.notifications granted
+  clock +1000
+  clock data
+  clock +20000
+  clock data
+  clock +2000
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  expect state home.alertKind == "done"
+  expect state home.alertAgent == "pnpm@design-system"
+  expect tree has "route-terminal"
+  expect tree has "opt-toast"
+  expect text "opt-toast-text" == "Turn off notifications about finished turns for Turborepo in design-system?"
+  tap "opt-toast-off"
+  clock settle
+  expect tree missing "opt-toast"
+  expect state notifyOff == ["done|pnpm@design-system|Turborepo in design-system"]
+  expect state notifyAsked == ["done|pnpm@design-system"]
+  // Another agent still notifies: Claude Code finishes its turn 40 s in.
+  clock +16000
+  clock data
+  clock +2000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  expect state home.alertKind == "done"
+  expect state home.alertAgent == "claude@storefront"
+  expect text "opt-toast-text" == "Turn off notifications about finished turns for Claude Code in storefront?"
+  // Closing it keeps these notifications and does not ask again.
+  tap "opt-toast-close"
+  clock settle
+  expect tree missing "opt-toast"
+  expect state notifyAsked == ["done|pnpm@design-system", "done|claude@storefront"]
+  // Another kind still notifies: Codex asks for permission 45 s in.
+  clock +2000
+  clock data
+  clock +1000
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  expect state home.alertKind == "waiting"
+  expect state home.alertAgent == "codex@storefront"
+  expect text "opt-toast-text" == "Turn off notifications about permission and input requests for Codex in storefront?"
+  tap "opt-toast-close"
+  clock settle
+  // Settings lists the agent's turned-off kind, and Re-enable undoes it.
+  type "app" key "Control+,"
+  clock settle
+  tap "settings-general"
+  clock settle
+  expect tree has "notify-off-list"
+  expect tree has "notify-off-done|pnpm@design-system"
+  tap "notify-on-done|pnpm@design-system"
+  clock settle
+  expect state notifyOff == []
+  expect state notifyAsked == ["done|claude@storefront", "waiting|codex@storefront"]
+  expect tree missing "notify-off-list"
+
+test "the turn-off toast goes away by itself and is offered again on a later click"
+  stored demoMode true
+  prefer permission.notifications granted
+  clock +1000
+  clock data
+  // No permission requests in this run: the Turborepo finish is the only notification for a while.
+  tap "open-settings"
+  clock settle
+  tap "settings-general"
+  clock settle
+  tap "set-notify-waiting"
+  back
+  clock settle
+  clock +20000
+  clock data
+  clock +2000
+  clock data
+  clock +1000
+  clock data
+  clock settle
+  expect text "opt-toast-text" == "Turn off notifications about finished turns for Turborepo in design-system?"
+  clock +9000
+  clock settle
+  expect tree missing "opt-toast"
+  expect state notifyAsked == []
