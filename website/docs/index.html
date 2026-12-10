@@ -18,7 +18,7 @@
     <div class="docs-title"><h1>Documentation</h1><p>Set up your first terminal, connect devices, and automate work with <code>rgn</code>.</p></div>
     <div class="docs-layout">
       <nav class="docs-toc" aria-label="On this page">
-        <a href="#install">Install</a><a href="#first-session">First session</a><a href="#remote">Remote hosts</a><a href="#mobile">Pair a phone</a><a href="#agents">Agents and scripts</a><a href="#integrations">Telegram and integrations</a><a href="#troubleshooting">Troubleshooting</a><a href="#reference">Reference</a>
+        <a href="desktop/">Desktop</a><a href="mobile/">Mobile</a><a href="cli/">CLI and skills</a><a href="network/">Tailscale and Headscale</a><a href="#install">Install</a><a href="#first-session">First session</a><a href="#remote">Remote hosts</a><a href="#mobile">Pair a phone</a><a href="#agents">Agents and scripts</a><a href="#integrations">Telegram and integrations</a><a href="#troubleshooting">Troubleshooting</a><a href="#reference">Reference</a>
       </nav>
       <div class="docs-content">
         <section id="install">
@@ -51,7 +51,7 @@ rgn attach workspace</code></pre>
           <pre><code>rgn machine add --name buildbox user@buildbox
 rgn machine ls --json
 rgn run --on buildbox --name checks --bg -- cargo test</code></pre>
-          <p>Pass <code>--cwd</code> with the remote project path to choose the working directory. For direct QUIC, bind the remote listener to a reachable private address, configure matching authentication and pin the core certificate. A pinned TLS listener can serve networks that block UDP. See the <a href="https://github.com/patcito/regina#quick-start-tailscale--headscale">transport setup</a> for config and verification steps.</p>
+          <p>Pass <code>--cwd</code> with the remote project path to choose the working directory. For direct QUIC, bind the remote listener to a reachable private address, configure matching authentication and pin the core certificate. A pinned TLS listener can serve networks that block UDP. See the <a href="network/">transport setup</a> for config and verification steps.</p>
         </section>
         <section id="mobile">
           <h2>Pair a phone</h2>
@@ -64,7 +64,7 @@ rgn run --on buildbox --name checks --bg -- cargo test</code></pre>
         </section>
         <section id="agents">
           <h2>Use Regina from an agent or script</h2>
-          <p>Start with <code>rgn --skill</code>, which prints guidance for the installed CLI. <code>regina-app --skill</code> describes the desktop control interface where available. <code>rgn schema</code> and <code>rgn get &lt;terminal&gt; --methods</code> describe the installed API and terminal capabilities.</p>
+          <p>Start with <code>rgn --skill</code>, which prints guidance for the installed CLI. <a href="cli/#skills">Install the Regina agent skills</a> for setup and operations. <code>regina-app --skill</code> describes the desktop control interface where available. <code>rgn schema</code> and <code>rgn get &lt;terminal&gt; --methods</code> describe the installed API and terminal capabilities.</p>
           <h3>Run and inspect a job</h3>
           <pre><code>rgn run --name verify-build --label task=verification --bg -- cargo test
 rgn ls --json
