@@ -159,6 +159,8 @@ pub struct Regina {
     dl_out: Option<DlOut>,
     /// Names of downloads the file browser's Open asked for (docs/file-manager.md): handed to the system's opener.
     dl_open: Vec<String>,
+    /// Names of video downloads requested by the embedded media viewer: played inline from `app:/cache/dl/<name>`.
+    dl_video: Vec<String>,
     /// The last file written under `app:/cache/dl` (removed when the next one is written).
     dl_last: Option<String>,
     /// The last pairing asked for and its answer (see [`RecentPair`]).
@@ -215,6 +217,8 @@ struct DlOut {
     stale: Option<String>,
     /// The file browser's Open asked for it: the system opens it rather than the share sheet.
     open: bool,
+    /// The embedded media viewer asked for it: plays inline in `<video>` from `app:/cache/dl/<name>`.
+    video: bool,
 }
 
 /// Bytes written to a file for the share sheet in one storage request (a JSON array of numbers).
@@ -282,7 +286,7 @@ impl Default for Regina {
         let screen = native.clone();
         terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_last: None, recent_pair: None, links_now: 0.0, pending_open: None, pending_context: None, files_memo: Default::default() }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_video: Vec::new(), dl_last: None, recent_pair: None, links_now: 0.0, pending_open: None, pending_context: None, files_memo: Default::default() }
     }
 }
 
@@ -2616,18 +2620,29 @@ impl Regina {
     fn download_ready(&mut self) -> Result<Answer, DataError> {
         if self.dl_out.is_none() {
             let Some((name, bytes)) = self.dl_ready.pop() else { return Ok(Answer::Now(Value::list(vec![]))) };
-            let open = match self.dl_open.iter().position(|n| *n == name) {
+            let video = match self.dl_video.iter().position(|n| *n == name) {
                 Some(i) => {
-                    self.dl_open.remove(i);
-                    // What the file holds is checked as well as its name: a program, an installer or a page goes to the
-                    // share sheet instead (its refusal says "Share it instead"), never to the system's opener.
-                    regina_app::file_browser::open_refusal_bytes(&bytes).is_none()
+                    self.dl_video.remove(i);
+                    true
                 }
                 None => false,
             };
+            let open = if video {
+                false
+            } else {
+                match self.dl_open.iter().position(|n| *n == name) {
+                    Some(i) => {
+                        self.dl_open.remove(i);
+                        // What the file holds is checked as well as its name: a program, an installer or a page goes to the
+                        // share sheet instead (its refusal says "Share it instead"), never to the system's opener.
+                        regina_app::file_browser::open_refusal_bytes(&bytes).is_none()
+                    }
+                    None => false,
+                }
+            };
             let path = format!("{DL_DIR}/{name}");
             let stale = self.dl_last.replace(path.clone()).filter(|p| *p != path);
-            self.dl_out = Some(DlOut { name, bytes, sent: 0, made: false, started: false, stale, open });
+            self.dl_out = Some(DlOut { name, bytes, sent: 0, made: false, started: false, stale, open, video });
         }
         self.download_next()
     }
@@ -2654,7 +2669,7 @@ impl Regina {
         }
         let out = self.dl_out.take().expect("a file");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let mode = if out.open { "open" } else { "share" };
+        let mode = if out.video { "video" } else if out.open { "open" } else { "share" };
         Ok(Answer::Now(Value::list(vec![Value::str(&format!("{DL_DIR}/{}", out.name)), Value::str(&out.name), Value::str(&stamp.to_string()), Value::str(mode)])))
     }
 
@@ -2743,6 +2758,13 @@ impl Regina {
             },
             "share" => match self.core.download_file(key, path, false) {
                 Ok(()) => ok(format!("Downloading {name}...")),
+                Err(why) => refused(why),
+            },
+            "video" => match self.core.download_to_memory(key, path) {
+                Ok(()) => {
+                    self.dl_video.push(regina_app::transfer::local_name(path));
+                    ok("")
+                }
                 Err(why) => refused(why),
             },
             "open" => {
@@ -3467,6 +3489,17 @@ mod tests {
         let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
         assert_eq!(l[3].as_str(), Some("share"));
         assert!(r.dl_open.is_empty());
+        // A video requested by the embedded media viewer is returned with mode "video" so `<video>` plays it inline.
+        r.dl_ready.push(("clip.mp4".into(), b"\x00\x00\x00\x18ftypmp42".to_vec()));
+        r.dl_video.push("clip.mp4".into());
+        let mut answer = r.download_ready().unwrap();
+        while let Answer::Later(_) = answer {
+            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+        }
+        let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
+        assert_eq!(l[0].as_str(), Some("app:/cache/dl/clip.mp4"));
+        assert_eq!(l[3].as_str(), Some("video"));
+        assert!(r.dl_video.is_empty());
         // A refused write ends the file with a notice, and nothing is shared.
         r.dl_ready.push(("nope.bin".into(), vec![1, 2, 3]));
         let _ = r.download_ready().unwrap();

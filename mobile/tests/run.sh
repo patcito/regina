@@ -365,7 +365,7 @@ FAKE
 fi
 
 if group app; then
-  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store, file links, the file browser" 0 "test result: ok. 385 passed" -- \
+  expect "regina-app: model, mock and real backends, pairing, keys, themes, settings, the old app's store, file links, the file browser" 0 "test result: ok. 386 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --lib
   expect "regina-app: scenarios through AppCore over the mock backend" 0 "test result: ok. 23 passed" -- \
     wrap cargo test --manifest-path crates/regina-app/Cargo.toml --test scenarios

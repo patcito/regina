@@ -5061,9 +5061,17 @@ test "the file browser pages a large folder, says why a folder cannot be opened,
   clock data
   clock +1000
   clock data
-  expect state fv.kind == "image"
-  expect tree has "files-image"
-  tap "files-back"
+  expect state mediaKind == "image"
+  expect state mv.kind == "image"
+  expect tree has "media-image"
+  expect tree has "media-zoom-reset"
+  expect tree has "media-download"
+  expect tree has "media-open"
+  tap "media-zoom-reset"
+  expect state mediaZoom == 2
+  tap "media-zoom-reset"
+  expect state mediaZoom == 1
+  tap "media-close"
   clock data
   tap "files-crumb-/home/dev"
   clock data

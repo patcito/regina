@@ -210,7 +210,7 @@ pub fn view(core: &mut AppCore, memo_of: &mut Memo, key: &str, path: &str, want:
             if first.size > 0 && first.size <= fb::VIEW_MAX { fb::VIEW_MAX } else { fb::READ_PIECE }
         }
         Shown::Text => (want.max(0.0) as u64).max(fb::VIEW_STEP),
-        Shown::Other => 1,
+        Shown::Video | Shown::Other => 1,
     };
     let v = core.files_view(key, path, want, generation.max(0.0) as u64);
     let exec = core.files_entry(key, path).is_some_and(|e| e.exec);
@@ -256,6 +256,9 @@ fn view_value(mut out: FileView, v: &regina_app::core::Viewing, shown_as: Shown,
                 out.note = "This file's name says it is a picture, but it is not one the phone can show.".into();
             }
         },
+        Shown::Video => {
+            out.kind = "video".into();
+        }
         Shown::Text if fb::looks_like_text(&v.bytes) => {
             let text = fb::text_of(&v.bytes);
             out.kind = "text".into();
