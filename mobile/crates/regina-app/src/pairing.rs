@@ -142,7 +142,7 @@ pub fn parse_payload(payload: &str) -> Result<PairingInfo, String> {
     let (mut version, mut name, mut id, mut pin, mut token) = (None, None, None, None, None);
     let (mut quic, mut tcp): (Vec<String>, Vec<String>) = (vec![], vec![]);
     for pair in query.split('#').next().unwrap_or("").split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').ok_or_else(|| format!("The pairing code's field {pair} has no value."))?;
+        let (k, v) = pair.split_once('=').ok_or_else(|| "A field in the pairing code has no value.".to_string())?;
         let v = percent_decode(v)?;
         let once = |slot: &mut Option<String>| match slot.replace(v.clone()) {
             Some(_) => Err(format!("The pairing code gives {k} twice.")),
