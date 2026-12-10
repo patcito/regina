@@ -1,13 +1,13 @@
 WEBVTT
 
 00:00:00.000 --> 00:00:03.000
-Open a workspace and keep two terminal panes in view.
+See each terminal’s title, program icon, and status in the tab strip.
 
 00:00:03.000 --> 00:00:06.000
-See sessions and agent status across your workspace.
+Split the view to keep the agent and a shell side by side.
 
 00:00:06.000 --> 00:00:09.000
-Open the command palette to jump to a session or action.
+Open the blocked agent’s tab to see what it needs.
 
 00:00:09.000 --> 00:00:12.000
-Find a line in a terminal's scrollback.
+Open the command palette to find a workspace action.
