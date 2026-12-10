@@ -8,6 +8,7 @@
   <title>Regina — Your terminals, within reach</title>
   <link rel="icon" href="media/regina.png">
   <link rel="stylesheet" href="style.css">
+  <script src="hero-video.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -17,11 +18,18 @@
   </header>
   <main id="main">
     <section class="hero wrap" aria-labelledby="headline">
-      <p class="platform">Open source · Desktop &amp; mobile</p>
-      <h1 id="headline">Your terminals,<br><em>within reach.</em></h1>
-      <p class="intro">Run shells and coding agents on your own machines. Pick up the same session from your desk or your phone.</p>
-      <div class="actions"><a class="button primary" href="docs/#install">Install Regina <span aria-hidden="true">↓</span></a><a class="button" href="#demo">See it in action</a></div>
-      <figure class="hero-shot"><img src="media/panes-2.webp" alt="Regina desktop with two terminal panes open and workspaces listed in the sidebar" fetchpriority="high"><figcaption>Regina desktop · Demo Mode</figcaption></figure>
+      <div class="hero-media">
+        <video id="hero-video" muted loop playsinline preload="none" poster="media/typing-sync.webp" aria-hidden="true">
+          <source src="media/typing-sync.mp4" type="video/mp4">
+        </video>
+        <button class="hero-playback" type="button" aria-controls="hero-video" hidden>Play background video</button>
+      </div>
+      <div class="hero-copy">
+        <p class="platform">Open source · Desktop &amp; mobile</p>
+        <h1 id="headline">Your terminals,<br><em>within reach.</em></h1>
+        <p class="intro">Run shells and coding agents on your own machines. Pick up the same session from your desk or your phone.</p>
+        <div class="actions"><a class="button primary" href="docs/#install">Install Regina <span aria-hidden="true">↓</span></a><a class="button" href="#typing-sync-demo">Watch the demo</a></div>
+      </div>
     </section>
     <section class="features wrap" aria-label="Capabilities">
       <article><h2>Work across machines</h2><p>Keep terminals from your laptop and remote hosts in one workspace. Use QUIC on links that support it and SSH from the desktop CLI.</p></article>
