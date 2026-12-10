@@ -57,6 +57,7 @@ routes nav
     keys "/keys"
     goto "/goto"
     files "/files"
+    media "/media"
 
 shape Time
   epochAtZero: number
@@ -814,6 +815,11 @@ fn nth(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, ca
 fn pathParent(p: string): string = p.split("/").slice(0, -1).join("/") == "" ? "/" : p.split("/").slice(0, -1).join("/")
 fn pathBase(p: string): string = match p.split("/").at(-1) { case some(v) => v, case none => "" }
 fn pathDir(p: string): string = p.endsWith("/") and p.length > 1 ? p.slice(0, -1) : p
+fn pathExt(p: string): string = pathBase(p).includes(".") ? match pathBase(p).toLowerCase().split(".").at(-1) { case some(v) => v, case none => "" } : ""
+fn isImagePath(p: string): bool = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "heif", "ico"].includes(pathExt(p))
+fn isVideoPath(p: string): bool = ["mp4", "mov", "webm", "m4v", "mkv"].includes(pathExt(p))
+fn isMediaPath(p: string): bool = isImagePath(p) or isVideoPath(p)
+fn clampMediaZoom(z: number): number = z < 1 ? 1 : (z > 4 ? 4 : z)
 fn reply(r: option<Reply>): string = match r { case some(x) => x.error, case none => "" }
 fn keyAtId(rs: Short[], id: string): string = match rs.at(0) { case some(r) => keyAt(r.keys, r.ids.indexOf(id)), case none => "" }
 fn firstId(rs: Short[]): string = match rs.at(0) { case some(r) => keyAt(r.ids, 0), case none => "" }
@@ -1063,6 +1069,14 @@ component Regina
   state filesAim = ""
   state filesAimDir = false
   state filesAimFile = false
+  // Embedded full-screen media viewer (images with pinch-to-zoom, inline video playback).
+  state mediaKey = ""
+  state mediaPath = ""
+  state mediaKind = ""
+  state mediaZoom = 1
+  state mediaVideoSrc = ""
+  state mediaVideoErr = ""
+  state mediaGen = 0
   // The text-only grid's press waiting to be a tap (`<col> <row>`), and its number (onCanvas).
   state tapAt = ""
   state tapSeq = 0
@@ -1183,10 +1197,11 @@ component Regina
   resource paneLay = paneLayout(routeKey, now, demoMode) when desktop and routeKey != "" as shape PaneLayout else empty(host="", space="", tab="", count=0, zoomed=false, panes=[], dividers=[], floats=[], keys=[]) transient
   // A file downloaded for the share sheet (a phone): its path, name and a stamp, once it is written, and whether the
   // file browser's Open asked for it ("open": the system opens it).
-  resource dlReady = downloadReady(now) when termKey != "" and not desktop as shape string[] else empty() transient
+  resource dlReady = downloadReady(now) when (termKey != "" or mediaKey != "") and not desktop as shape string[] else empty() transient
   // The file browser's folder and the file in its viewer (docs/file-manager.md), asked for only while it is open.
   resource fl = fileList(filesKey, filesDir, filesPages, filesGen, now, demoMode) when filesKey != "" and filesDir != "" as shape FileList else empty()
   resource fv = fileView(filesKey, filesView, filesWant, filesGen, now, demoMode) when filesKey != "" and filesView != "" as shape FileView else empty()
+  resource mv = fileView(mediaKey, mediaPath, 262144, mediaGen, now, demoMode) when mediaKey != "" and mediaPath != "" as shape FileView else empty()
   resource paneFrames = paneFrames(paneKeys, now, themeNow, themeScopes, themeBgs) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
   resource ov = overview(ovHost, now, demoMode, themeNow, ovActive, ovCols, settledTabs, themeScopes) when onOverview as shape Overview else empty(host="", hostName="", spaces=[]) transient
@@ -1671,26 +1686,72 @@ component Regina
   task dlShare when dlReady.length > 2 key=nth(dlReady, 2)
     after(1, shareDownload)
   action shareDownload
-    if nth(dlReady, 3) == "open"
+    if nth(dlReady, 3) == "video"
+      mediaVideoSrc = nth(dlReady, 0)
+    else if nth(dlReady, 3) == "open"
       showFile(nth(dlReady, 0), title=nth(dlReady, 1))
     else
       share(title=nth(dlReady, 1), files=[nth(dlReady, 0)])
+  // ---- embedded full-screen media viewer (images + videos) ----
+  action openMedia(key: string, path: string)
+    if key != "" and path != ""
+      mediaKey = key
+      mediaPath = path
+      mediaKind = isVideoPath(path) ? "video" : "image"
+      mediaZoom = 1
+      mediaVideoSrc = ""
+      mediaVideoErr = ""
+      mediaGen = mediaGen + 1
+      blur("term-input")
+      if isVideoPath(path)
+        send filesDid = filesDo("video", key, path, demoMode)
+      nav = top(nav).name == "media" ? nav : push(nav, "/media")
+  action mediaClose
+    mediaKey = ""
+    mediaPath = ""
+    mediaKind = ""
+    mediaZoom = 1
+    mediaVideoSrc = ""
+    mediaVideoErr = ""
+    if top(nav).name == "media"
+      nav = back(nav)
+  action mediaRetry
+    mediaGen = mediaGen + 1
+    mediaVideoSrc = ""
+    mediaVideoErr = ""
+    if mediaKind == "video" and mediaKey != "" and mediaPath != ""
+      send filesDid = filesDo("video", mediaKey, mediaPath, demoMode)
+  action mediaZoomToggle
+    mediaZoom = mediaZoom > 1.05 ? 1 : 2
+  action mediaScroll(scrollLeft: number, scrollTop: number, e: ScrollEvent)
+    mediaZoom = clampMediaZoom(e.scrollZoom)
+  action mediaVideoError(code: string)
+    mediaVideoErr = code == "" ? "Could not play this video." : `Could not play this video (${code}).`
+  action mediaDownload
+    if mediaKey != "" and mediaPath != ""
+      send filesDid = filesDo("share", mediaKey, mediaPath, demoMode)
+  action mediaOpen
+    if mediaKey != "" and mediaPath != ""
+      send filesDid = filesDo("open", mediaKey, mediaPath, demoMode)
   // ---- the file browser (docs/file-manager.md) ----
-  // A confirmed path of the terminal's machine: a folder opens listed, a file opens in the viewer over its folder,
-  // highlighted there. The keyboard goes down: the browser is read and tapped.
+  // A confirmed path of the terminal's machine: images and videos open directly in the embedded media viewer;
+  // folders open listed and other files open in the file browser viewer. The keyboard goes down.
   action openFiles(target: string)
     if target != "" and termKey != ""
       let folder = target.endsWith("/")
       let path = pathDir(target)
-      filesKey = termKey
-      filesDir = folder ? path : pathParent(path)
-      filesSel = folder ? "" : pathBase(path)
-      filesPages = 1
-      filesGen = filesGen + 1
-      filesView = folder ? "" : path
-      filesWant = 262144
-      blur("term-input")
-      nav = top(nav).name == "files" ? nav : push(nav, "/files")
+      if not folder and isMediaPath(path)
+        openMedia(termKey, path)
+      else
+        filesKey = termKey
+        filesDir = folder ? path : pathParent(path)
+        filesSel = folder ? "" : pathBase(path)
+        filesPages = 1
+        filesGen = filesGen + 1
+        filesView = folder ? "" : path
+        filesWant = 262144
+        blur("term-input")
+        nav = top(nav).name == "files" ? nav : push(nav, "/files")
   task tapLater when tapAt != "" key=tapSeq
     after(330, tapNow)
   action tapNow
@@ -1729,8 +1790,11 @@ component Regina
       filesGo(path)
     else if file
       filesSel = pathBase(path)
-      filesWant = 262144
-      filesView = path
+      if isMediaPath(path)
+        openMedia(filesKey, path)
+      else
+        filesWant = 262144
+        filesView = path
   // The list nears its end: the next page.
   action filesMore
     if fl.more and not fl.loading
@@ -4486,7 +4550,7 @@ component Regina
                       button press=filesShowMore buttonStyle="bordered" min-height=40 disabled=fv.loading testId="files-show-more"
                         text (fv.loading ? "Loading…" : "Show More")
               else if fv.kind == "image"
-                view flex=1 min-height=0 display="flex" align-items="center" justify-content="center" padding=12 background-color=ui.raised testId="files-image-box"
+                scroll -exact-max-zoom=4 flex=1 min-height=0 background-color=ui.raised testId="files-image-box"
                   image fv.image alt=fv.name object-fit="contain" width="100%" height="100%" testId="files-image"
               else
                 column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="files-other"
@@ -4512,6 +4576,55 @@ component Regina
                 button press=filesShare(filesAim) popovertarget="files-menu" popovertargetaction="hide" testId="files-menu-share"
                   image (desktop ? "symbol:download" : "symbol:share")
                   text (desktop ? "Download" : "Share")
+        if e.name == "media"
+          // Embedded full-screen media viewer: pinch-to-zoom images and inline video playback, with Download and Open With.
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="#000000" testId="route-media"
+            row gap=10 align-items="center" padding="8px 12px" background-color="#0b0b0f" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="#27272a" flex-shrink=0 testId="media-header"
+              column flex=1 min-width=0 gap=1
+                text (mediaPath != "" ? pathBase(mediaPath) : "Media") role="heading" aria-level=1 font="-exact-headline" color="#f4f4f5" line-clamp=1 testId="media-title"
+                text filesWhere font="-exact-caption1" color="#a1a1aa" line-clamp=1 testId="media-where"
+              if mediaKind == "image" and mv.kind == "image"
+                button press=mediaZoomToggle aria-label=(mediaZoom > 1.05 ? "Reset zoom" : "Zoom in") appearance="none" min-height=36 padding="0 12px" border-radius=18 background-color="#18181b" border-width=1 border-style="solid" border-color="#3f3f46" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="media-zoom-reset"
+                  text `${round(mediaZoom * 100)}%` font="-exact-caption1" font-weight=600 color="#f4f4f5"
+              button id="back" press=mediaClose aria-label="Close Media" appearance="none" width=44 height=44 border-radius=22 background-color="#18181b" display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="media-close"
+                image "symbol:close" color="#f4f4f5"
+            if mv.error != ""
+              column flex=1 min-height=0 align-items="center" justify-content="center" gap=12 padding=24 testId="media-error"
+                EmptyState(symbol="symbol:alert", title="Can't Open This File", message=mv.error)
+                button press=mediaRetry buttonStyle="bordered" testId="media-retry"
+                  text "Try Again"
+            else if mediaKind == "video"
+              if mediaVideoErr != ""
+                column flex=1 min-height=0 align-items="center" justify-content="center" gap=12 padding=24 testId="media-video-error"
+                  EmptyState(symbol="symbol:alert", title="Can't Play This Video", message=mediaVideoErr)
+                  button press=mediaRetry buttonStyle="bordered" testId="media-video-retry"
+                    text "Try Again"
+              else if mediaVideoSrc == ""
+                column flex=1 min-height=0 align-items="center" justify-content="center" gap=8 padding=24 testId="media-video-loading"
+                  text "Loading video…" role="status" font="-exact-footnote" color="#a1a1aa"
+                  if mv.sizeText != ""
+                    text mv.sizeText font="-exact-caption1" color="#71717a"
+              else
+                view flex=1 min-height=0 display="flex" align-items="center" justify-content="center" background-color="#000000" testId="media-video-box"
+                  video mediaVideoSrc id="media-video" width="100%" height="100%" object-fit="contain" autoplay=true playsinline=true controls=true preload="auto" error=mediaVideoError testId="media-video"
+            else
+              if not mv.ready
+                column flex=1 min-height=0 align-items="center" justify-content="center" testId="media-loading"
+                  text "Loading…" role="status" font="-exact-footnote" color="#a1a1aa"
+              else if mv.kind == "image"
+                scroll -exact-max-zoom=4 scrollZoom=mediaZoom scroll-behavior="smooth" scroll=mediaScroll flex=1 min-height=0 background-color="#000000" testId="media-image-scroll"
+                  image mv.image alt=mv.name object-fit="contain" width="100%" height="100%" testId="media-image"
+              else
+                column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="media-fallback"
+                  EmptyState(symbol="symbol:photo", title=pathBase(mediaPath), message=(mv.note != "" ? mv.note : "Download or open this image in another app."))
+            row gap=10 align-items="center" padding="10px 16px" padding-bottom="calc(10px + var(--exact-safe-area-inset-bottom))" background-color="#0b0b0f" border-top-width=1 border-top-style="solid" border-top-color="#27272a" flex-shrink=0 testId="media-bar"
+              text mv.sizeText font="-exact-caption1" color="#a1a1aa" flex=1 min-width=0 line-clamp=1 testId="media-size"
+              button press=mediaDownload buttonStyle="bordered" min-height=40 testId="media-download"
+                image "symbol:download"
+                text "Download"
+              button press=mediaOpen buttonStyle="bordered" min-height=40 disabled=(mv.openNote != "") aria-label=(mv.openNote != "" ? mv.openNote : "Open With") testId="media-open"
+                image "symbol:open-app"
+                text "Open With"
         if e.name == "goto"
           // Go to... on the phone (the desktop's Ctrl+K dialog as a sheet): every host's spaces, each a section of its
           // tabs with their status and agent, the active host first. Typing filters; a tap, or Return for the first

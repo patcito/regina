@@ -74,6 +74,7 @@ impl Entry {
         match shown_as(&self.name) {
             _ if self.exec => "symbol:package",
             Shown::Image => "symbol:photo",
+            Shown::Video => "symbol:play",
             Shown::Text => "symbol:article",
             Shown::Other => "symbol:document",
         }
@@ -250,8 +251,10 @@ fn civil(days: i64) -> (i64, u32, u32) {
 /// How the viewer shows a file, by its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// A picture the phone draws itself (PNG, JPEG, GIF, WebP, BMP).
+    /// A picture the phone draws itself (PNG, JPEG, GIF, WebP, BMP, AVIF, HEIC, ICO).
     Image,
+    /// A video played inline in the embedded media viewer (MP4, MOV, WebM, M4V, MKV).
+    Video,
     /// Text: code, logs, Markdown, settings. An SVG is text here: it is never drawn as a page.
     Text,
     /// Anything else: offered to Share or Open, never shown.
@@ -268,19 +271,36 @@ fn ext(name: &str) -> String {
     }
 }
 
+/// Whether a filename or path has an image extension handled by the embedded media viewer.
+pub fn is_image_name(name: &str) -> bool {
+    const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "heic", "heif", "ico"];
+    IMAGES.contains(&ext(base(name).as_str()).as_str())
+}
+
+/// Whether a filename or path has a video extension handled by the embedded media viewer.
+pub fn is_video_name(name: &str) -> bool {
+    const VIDEOS: &[&str] = &["mp4", "mov", "webm", "m4v", "mkv"];
+    VIDEOS.contains(&ext(base(name).as_str()).as_str())
+}
+
+/// Whether a filename or path opens directly in the embedded media viewer (image or video).
+pub fn is_media_name(name: &str) -> bool {
+    is_image_name(name) || is_video_name(name)
+}
+
 /// How a file is shown, by its name alone (its first bytes decide for a name that does not say).
 pub fn shown_as(name: &str) -> Shown {
-    const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
     const BINARY: &[&str] = &[
         "pdf", "zip", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "tar", "jar", "apk", "aab", "ipa", "exe", "dll", "so", "dylib", "o", "a",
-        "class", "wasm", "bin", "iso", "img", "dmg", "deb", "rpm", "mp3", "mp4", "m4a", "mov", "mkv", "avi", "webm", "ogg", "wav", "flac",
-        "heic", "heif", "tif", "tiff", "ico", "psd", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "sqlite", "db", "ttf", "otf",
+        "class", "wasm", "bin", "iso", "img", "dmg", "deb", "rpm", "mp3", "m4a", "avi", "ogg", "wav", "flac",
+        "tif", "tiff", "psd", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "sqlite", "db", "ttf", "otf",
         "woff", "woff2", "pyc",
     ];
-    let e = ext(name);
-    if IMAGES.contains(&e.as_str()) {
+    if is_image_name(name) {
         Shown::Image
-    } else if BINARY.contains(&e.as_str()) {
+    } else if is_video_name(name) {
+        Shown::Video
+    } else if BINARY.contains(&ext(name).as_str()) {
         Shown::Other
     } else {
         Shown::Text
@@ -637,6 +657,25 @@ mod tests {
         let jpeg = b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08\x02\x58\x03\x20\x03";
         assert_eq!(image_size(jpeg), Some((800, 600)));
         assert_eq!(image_size(&jpeg[..10]), None, "cut before its frame header");
+    }
+
+    #[test]
+    fn media_extensions_are_detected_case_insensitively() {
+        for img in ["/tmp/shot.png", "photo.JPG", "a.jpeg", "anim.WEBP", "cat.gif", "x.bmp", "hdr.AVIF", "phone.heic", "fav.ico"] {
+            assert!(is_image_name(img), "{img}");
+            assert!(is_media_name(img), "{img}");
+            assert!(!is_video_name(img), "{img}");
+            assert_eq!(shown_as(img), Shown::Image, "{img}");
+        }
+        for vid in ["/tmp/demo.mp4", "clip.MOV", "walk.webm", "out.M4V", "cap.mkv"] {
+            assert!(is_video_name(vid), "{vid}");
+            assert!(is_media_name(vid), "{vid}");
+            assert!(!is_image_name(vid), "{vid}");
+            assert_eq!(shown_as(vid), Shown::Video, "{vid}");
+        }
+        for other in ["/tmp/README.md", "src/main.rs", "doc.pdf", "archive.tar.gz", "logo.svg"] {
+            assert!(!is_media_name(other), "{other}");
+        }
     }
 
     #[test]
