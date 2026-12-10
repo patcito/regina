@@ -167,4 +167,247 @@
       if (rfToast && key && rfCopy[key]) rfToast.innerHTML = rfCopy[key];
     });
   });
+
+  // Buttery-smooth FLIP fullscreen lightbox for all demo videos and showcase images
+  const LIGHTBOX_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+  const OPEN_MS = 360;
+  const CLOSE_MS = 300;
+  const isTouch = window.matchMedia('(pointer: coarse)').matches;
+
+  const lightbox = document.createElement('div');
+  lightbox.className = 'media-lightbox';
+  lightbox.setAttribute('role', 'dialog');
+  lightbox.setAttribute('aria-modal', 'true');
+  lightbox.setAttribute('aria-hidden', 'true');
+  lightbox.setAttribute('aria-label', 'Fullscreen media preview');
+
+  const frame = document.createElement('div');
+  frame.className = 'media-lightbox-frame';
+
+  const hint = document.createElement('div');
+  hint.className = 'media-lightbox-hint';
+  hint.textContent = isTouch ? 'Tap anywhere to close' : 'Click or press Esc to close';
+
+  lightbox.appendChild(frame);
+  lightbox.appendChild(hint);
+  document.body.appendChild(lightbox);
+
+  let activeSource = null;
+  let activeClone = null;
+  let animating = false;
+  let closeTimer = null;
+
+  function mediaAspect(el, rect) {
+    if (el.tagName === 'VIDEO' && el.videoWidth && el.videoHeight) {
+      return el.videoWidth / el.videoHeight;
+    }
+    if (el.tagName === 'IMG' && el.naturalWidth && el.naturalHeight) {
+      return el.naturalWidth / el.naturalHeight;
+    }
+    return rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 16 / 9;
+  }
+
+  function sizeFrameForAspect(aspect) {
+    const maxW = Math.min(window.innerWidth * 0.94, 1680);
+    const maxH = Math.min(window.innerHeight * 0.86, 960);
+    let w = maxW;
+    let h = w / aspect;
+    if (h > maxH) {
+      h = maxH;
+      w = h * aspect;
+    }
+    frame.style.width = `${Math.round(w)}px`;
+    frame.style.height = `${Math.round(h)}px`;
+  }
+
+  function computeFlip(fromRect, toRect) {
+    const dx = (fromRect.left + fromRect.width / 2) - (toRect.left + toRect.width / 2);
+    const dy = (fromRect.top + fromRect.height / 2) - (toRect.top + toRect.height / 2);
+    const sx = toRect.width > 0 ? Math.max(0.05, fromRect.width / toRect.width) : 1;
+    const sy = toRect.height > 0 ? Math.max(0.05, fromRect.height / toRect.height) : 1;
+    return `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+  }
+
+  function openLightbox(source) {
+    if (activeSource || animating) return;
+    const srcRect = source.getBoundingClientRect();
+    if (srcRect.width < 4 || srcRect.height < 4) return;
+
+    animating = true;
+    activeSource = source;
+    frame.innerHTML = '';
+
+    const aspect = mediaAspect(source, srcRect);
+    sizeFrameForAspect(aspect);
+
+    let clone;
+    if (source.tagName === 'VIDEO') {
+      clone = document.createElement('video');
+      clone.className = 'media-lightbox-media';
+      clone.muted = true;
+      clone.loop = true;
+      clone.playsInline = true;
+      clone.setAttribute('playsinline', '');
+      clone.setAttribute('muted', '');
+      const srcUrl = source.currentSrc || source.querySelector('source')?.getAttribute('src') || '';
+      if (srcUrl) clone.src = srcUrl;
+      const poster = source.getAttribute('poster');
+      if (poster) clone.poster = poster;
+      const wasPaused = source.paused;
+      const syncTime = Number.isFinite(source.currentTime) ? source.currentTime : 0;
+      clone.addEventListener('loadedmetadata', () => {
+        try {
+          if (syncTime > 0 && clone.duration && syncTime < clone.duration) {
+            clone.currentTime = syncTime;
+          }
+        } catch {}
+        if (!wasPaused && !reduced) clone.play().catch(() => {});
+      }, { once: true });
+      if (!wasPaused && !reduced) {
+        clone.play().catch(() => {});
+      }
+    } else {
+      clone = document.createElement('img');
+      clone.className = 'media-lightbox-media';
+      clone.src = source.currentSrc || source.getAttribute('src') || '';
+      clone.alt = source.getAttribute('alt') || '';
+    }
+    activeClone = clone;
+    frame.appendChild(clone);
+
+    const label = source.getAttribute('aria-label') || source.getAttribute('alt') || 'Fullscreen media preview';
+    hint.textContent = window.matchMedia('(pointer: coarse)').matches ? 'Tap anywhere to close' : 'Click or press Esc to close';
+    lightbox.setAttribute('aria-label', label);
+    lightbox.setAttribute('aria-hidden', 'false');
+    document.documentElement.classList.add('lightbox-open');
+
+    frame.style.transition = 'none';
+    frame.style.transform = 'none';
+    lightbox.classList.remove('is-closing');
+    lightbox.classList.add('is-open');
+
+    if (reduced) {
+      source.style.visibility = 'hidden';
+      animating = false;
+      return;
+    }
+
+    const dstRect = frame.getBoundingClientRect();
+    frame.style.transform = computeFlip(srcRect, dstRect);
+    source.style.visibility = 'hidden';
+    void frame.offsetWidth;
+
+    frame.style.transition = `transform ${OPEN_MS}ms ${LIGHTBOX_EASE}`;
+    frame.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
+
+    window.setTimeout(() => {
+      animating = false;
+    }, OPEN_MS + 20);
+  }
+
+  function finishClose() {
+    if (closeTimer) {
+      window.clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+    const prevSource = activeSource;
+    if (prevSource) {
+      prevSource.style.visibility = '';
+    }
+    if (activeClone && activeClone.tagName === 'VIDEO') {
+      activeClone.pause();
+      activeClone.removeAttribute('src');
+      activeClone.load();
+    }
+    frame.innerHTML = '';
+    frame.style.transition = 'none';
+    frame.style.transform = 'none';
+    lightbox.classList.remove('is-open', 'is-closing');
+    lightbox.setAttribute('aria-hidden', 'true');
+    document.documentElement.classList.remove('lightbox-open');
+    activeSource = null;
+    activeClone = null;
+    animating = false;
+    if (prevSource && typeof prevSource.focus === 'function') {
+      try { prevSource.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function closeLightbox() {
+    if (!activeSource || animating) return;
+    animating = true;
+
+    if (activeSource.tagName === 'VIDEO' && activeClone && activeClone.tagName === 'VIDEO') {
+      try {
+        if (Number.isFinite(activeClone.currentTime) && activeClone.currentTime > 0) {
+          activeSource.currentTime = activeClone.currentTime;
+        }
+      } catch {}
+    }
+
+    if (reduced) {
+      finishClose();
+      return;
+    }
+
+    const dstRect = frame.getBoundingClientRect();
+    const srcRect = activeSource.getBoundingClientRect();
+    lightbox.classList.add('is-closing');
+    frame.style.transition = `transform ${CLOSE_MS}ms ${LIGHTBOX_EASE}`;
+    frame.style.transform = computeFlip(srcRect, dstRect);
+
+    closeTimer = window.setTimeout(finishClose, CLOSE_MS + 30);
+  }
+
+  lightbox.addEventListener('click', (e) => {
+    e.preventDefault();
+    closeLightbox();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && activeSource) {
+      e.preventDefault();
+      closeLightbox();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (!activeSource || animating) return;
+    const rect = activeSource.getBoundingClientRect();
+    sizeFrameForAspect(mediaAspect(activeSource, rect));
+  });
+
+  // Bind all demo videos and showcase/screenshot images (excluding nav/brand icons)
+  const lightboxTargets = Array.from(
+    document.querySelectorAll('.loop-video, .omarchy-frame img, .loop-still')
+  );
+  lightboxTargets.forEach((el) => {
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-haspopup', 'dialog');
+    el.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.video-toggle')) return;
+      e.stopPropagation();
+      openLightbox(el);
+    });
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openLightbox(el);
+      }
+    });
+  });
+
+  // Allow clicking anywhere on the 3D angled stage (outside its pause button) to expand its media
+  const angledStage = document.querySelector('.angled-stage');
+  if (angledStage) {
+    angledStage.style.cursor = 'zoom-in';
+    angledStage.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.video-toggle')) return;
+      const target = reduced
+        ? angledStage.querySelector('.loop-still')
+        : angledStage.querySelector('.loop-video');
+      if (target) openLightbox(target);
+    });
+  }
 })();

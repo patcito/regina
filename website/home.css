@@ -924,6 +924,98 @@ h1, h2, h3, p, ul, figure { margin: 0; }
 }
 .footer-col a:hover { color: #ffffff; }
 
+/* ================= FULLSCREEN MEDIA LIGHTBOX ================= */
+html.lightbox-open,
+html.lightbox-open body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.loop-video,
+.omarchy-frame img,
+.loop-still {
+  cursor: zoom-in;
+}
+
+.media-lightbox {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding:
+    max(16px, env(safe-area-inset-top))
+    max(16px, env(safe-area-inset-right))
+    max(44px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
+  background: rgba(5, 5, 9, 0.88);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  cursor: zoom-out;
+  touch-action: manipulation;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.34s;
+}
+.media-lightbox.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+}
+.media-lightbox.is-closing {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.3s;
+}
+
+.media-lightbox-frame {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: min(94vw, 1680px);
+  max-height: min(86dvh, 960px);
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0a0b10;
+  box-shadow: 0 36px 100px rgba(0, 0, 0, 0.85);
+  transform-origin: center center;
+  will-change: transform;
+}
+.media-lightbox-media {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: min(94vw, 1680px);
+  max-height: min(86dvh, 960px);
+  object-fit: contain;
+  cursor: zoom-out;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.media-lightbox-hint {
+  position: fixed;
+  left: 50%;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  padding: 5px 13px;
+  border-radius: 999px;
+  background: rgba(16, 17, 24, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #a1a1aa;
+  font-size: 0.76rem;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
 /* ================= REDUCED MOTION ================= */
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
@@ -932,6 +1024,12 @@ h1, h2, h3, p, ul, figure { margin: 0; }
   .mux-front, .mux-back, .quic-ring-a, .quic-ring-b,
   .iso-top, .iso-mid, .iso-bottom, .t-cursor {
     animation: none !important;
+  }
+  .media-lightbox,
+  .media-lightbox.is-open,
+  .media-lightbox.is-closing,
+  .media-lightbox-frame {
+    transition: none !important;
   }
 }
 
